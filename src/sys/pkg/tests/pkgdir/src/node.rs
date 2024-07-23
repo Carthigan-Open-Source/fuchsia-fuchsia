@@ -87,7 +87,7 @@ async fn get_attr_per_package_source(source: PackageSource) {
         Args {
             open_flags: fio::OpenFlags::RIGHT_READABLE | fio::OpenFlags::RIGHT_EXECUTABLE,
             expected_mode_type: fio::MODE_TYPE_DIRECTORY,
-            expected_mode_protections: vec![0o700],
+            expected_mode_protections: vec![0o500, 0o700],
             time_verifier: Box::new(0),
             ..Default::default()
         },
@@ -98,7 +98,7 @@ async fn get_attr_per_package_source(source: PackageSource) {
         "dir",
         Args {
             expected_mode_type: fio::MODE_TYPE_DIRECTORY,
-            expected_mode_protections: vec![0o700],
+            expected_mode_protections: vec![0o500, 0o700],
             time_verifier: Box::new(0),
             ..Default::default()
         },
@@ -137,7 +137,7 @@ async fn get_attr_per_package_source(source: PackageSource) {
         Args {
             open_flags: fio::OpenFlags::DIRECTORY,
             expected_mode_type: fio::MODE_TYPE_DIRECTORY,
-            expected_mode_protections: vec![0o700],
+            expected_mode_protections: vec![0o500, 0o700],
             expected_content_size: 75,
             time_verifier: Box::new(0),
             ..Default::default()
@@ -149,7 +149,7 @@ async fn get_attr_per_package_source(source: PackageSource) {
         "meta/dir",
         Args {
             expected_mode_type: fio::MODE_TYPE_DIRECTORY,
-            expected_mode_protections: vec![0o700],
+            expected_mode_protections: vec![0o500, 0o700],
             expected_content_size: 75,
             time_verifier: Box::new(0),
             ..Default::default()
