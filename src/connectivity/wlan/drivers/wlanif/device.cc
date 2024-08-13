@@ -115,9 +115,16 @@ zx::result<> Device::Start() {
 
 void Device::PrepareStop(fdf::PrepareStopCompleter completer) {
   client_.AsyncTeardown();
+
+  // Destroy the WlanFullmacImplIfc FFI bridge.
+  {
+    std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+    wlan_fullmac_impl_ifc_banjo_protocol_.reset();
+  }
   if (mlme_.get()) {
     mlme_->StopMainLoop();
   }
+
   completer(zx::ok());
 }
 
@@ -177,9 +184,9 @@ zx_status_t Device::ConnectToWlanFullmacImpl() {
 
 zx_status_t Device::StartFullmac(const rust_wlan_fullmac_ifc_protocol_copy_t* ifc,
                                  zx::channel* out_sme_channel) {
-  // We manually populate the protocol ops here so that we can verify at compile time that our rust
-  // bindings have the expected parameters.
-  wlan_fullmac_impl_ifc_protocol_ops_.reset(new wlan_fullmac_impl_ifc_protocol_ops_t{
+  // We manually populate the protocol ops here so that we can verify at compile time
+  // that our rust bindings have the expected parameters.
+  wlan_fullmac_impl_ifc_banjo_protocol_ops_.reset(new wlan_fullmac_impl_ifc_protocol_ops_t{
       .on_scan_result = ifc->ops->on_scan_result,
       .on_scan_end = ifc->ops->on_scan_end,
       .connect_conf = ifc->ops->connect_conf,
@@ -202,9 +209,12 @@ zx_status_t Device::StartFullmac(const rust_wlan_fullmac_ifc_protocol_copy_t* if
       .on_wmm_status_resp = ifc->ops->on_wmm_status_resp,
   });
 
-  wlan_fullmac_impl_ifc_protocol_ = std::make_unique<wlan_fullmac_impl_ifc_protocol_t>();
-  wlan_fullmac_impl_ifc_protocol_->ops = wlan_fullmac_impl_ifc_protocol_ops_.get();
-  wlan_fullmac_impl_ifc_protocol_->ctx = ifc->ctx;
+  {
+    std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+    wlan_fullmac_impl_ifc_banjo_protocol_ = std::make_unique<wlan_fullmac_impl_ifc_protocol_t>();
+    wlan_fullmac_impl_ifc_banjo_protocol_->ops = wlan_fullmac_impl_ifc_banjo_protocol_ops_.get();
+    wlan_fullmac_impl_ifc_banjo_protocol_->ctx = ifc->ctx;
+  }
 
   auto arena = fdf::Arena::Create(0, 0);
   if (arena.is_error()) {
@@ -808,21 +818,28 @@ void Device::WmmStatusReq() {
   }
 }
 
-// Implementation of fuchsia_wlan_fullmac::WlanFullmacImplBaseIfc.
+// Implementation of fuchsia_wlan_fullmac::WlanFullmacImplIfc.
 void Device::OnScanResult(OnScanResultRequestView request, fdf::Arena& arena,
                           OnScanResultCompleter::Sync& completer) {
-  wlan_fullmac_scan_result_t scan_result;
-  ConvertFullmacScanResult(request->result, &scan_result);
-  wlan_fullmac_impl_ifc_protocol_ops_->on_scan_result(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                      &scan_result);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_scan_result_t scan_result;
+    ConvertFullmacScanResult(request->result, &scan_result);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->on_scan_result(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &scan_result);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::OnScanEnd(OnScanEndRequestView request, fdf::Arena& arena,
                        OnScanEndCompleter::Sync& completer) {
-  wlan_fullmac_scan_end_t scan_end;
-  ConvertScanEnd(request->end, &scan_end);
-  wlan_fullmac_impl_ifc_protocol_ops_->on_scan_end(wlan_fullmac_impl_ifc_protocol_->ctx, &scan_end);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_scan_end_t scan_end;
+    ConvertScanEnd(request->end, &scan_end);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->on_scan_end(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &scan_end);
+  }
   completer.buffer(arena).Reply();
 }
 
@@ -830,160 +847,219 @@ void Device::ConnectConf(ConnectConfRequestView request, fdf::Arena& arena,
                          ConnectConfCompleter::Sync& completer) {
   wlan_fullmac_connect_confirm_t connect_conf;
   ConvertConnectConfirm(request->resp, &connect_conf);
-  wlan_fullmac_impl_ifc_protocol_ops_->connect_conf(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                    &connect_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->connect_conf(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &connect_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::RoamConf(RoamConfRequestView request, fdf::Arena& arena,
                       RoamConfCompleter::Sync& completer) {
-  wlan_fullmac_roam_confirm_t roam_conf;
-  ConvertRoamConfirm(request->resp, &roam_conf);
-  wlan_fullmac_impl_ifc_protocol_ops_->roam_conf(wlan_fullmac_impl_ifc_protocol_->ctx, &roam_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_roam_confirm_t roam_conf;
+    ConvertRoamConfirm(request->resp, &roam_conf);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->roam_conf(wlan_fullmac_impl_ifc_banjo_protocol_->ctx,
+                                                         &roam_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::AuthInd(AuthIndRequestView request, fdf::Arena& arena,
                      AuthIndCompleter::Sync& completer) {
-  wlan_fullmac_auth_ind_t auth_ind;
-  ConvertAuthInd(request->resp, &auth_ind);
-  wlan_fullmac_impl_ifc_protocol_ops_->auth_ind(wlan_fullmac_impl_ifc_protocol_->ctx, &auth_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_auth_ind_t auth_ind;
+    ConvertAuthInd(request->resp, &auth_ind);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->auth_ind(wlan_fullmac_impl_ifc_banjo_protocol_->ctx,
+                                                        &auth_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::DeauthConf(DeauthConfRequestView request, fdf::Arena& arena,
                         DeauthConfCompleter::Sync& completer) {
-  ZX_ASSERT(request->has_peer_sta_address());
-  ZX_ASSERT(request->peer_sta_address().size() == ETH_ALEN);
-  wlan_fullmac_impl_ifc_protocol_ops_->deauth_conf(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                   request->peer_sta_address().data());
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    ZX_ASSERT(request->has_peer_sta_address());
+    ZX_ASSERT(request->peer_sta_address().size() == ETH_ALEN);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->deauth_conf(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, request->peer_sta_address().data());
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::DeauthInd(DeauthIndRequestView request, fdf::Arena& arena,
                        DeauthIndCompleter::Sync& completer) {
-  wlan_fullmac_deauth_indication_t deauth_ind;
-  ConvertDeauthInd(request->ind, &deauth_ind);
-  wlan_fullmac_impl_ifc_protocol_ops_->deauth_ind(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                  &deauth_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_deauth_indication_t deauth_ind;
+    ConvertDeauthInd(request->ind, &deauth_ind);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->deauth_ind(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &deauth_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::AssocInd(AssocIndRequestView request, fdf::Arena& arena,
                       AssocIndCompleter::Sync& completer) {
-  wlan_fullmac_assoc_ind_t assoc_ind;
-  ConvertAssocInd(request->resp, &assoc_ind);
-  wlan_fullmac_impl_ifc_protocol_ops_->assoc_ind(wlan_fullmac_impl_ifc_protocol_->ctx, &assoc_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_assoc_ind_t assoc_ind;
+    ConvertAssocInd(request->resp, &assoc_ind);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->assoc_ind(wlan_fullmac_impl_ifc_banjo_protocol_->ctx,
+                                                         &assoc_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::DisassocConf(DisassocConfRequestView request, fdf::Arena& arena,
                           DisassocConfCompleter::Sync& completer) {
-  wlan_fullmac_disassoc_confirm_t disassoc_conf;
-  disassoc_conf.status = request->resp.status;
-  wlan_fullmac_impl_ifc_protocol_ops_->disassoc_conf(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                     &disassoc_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_disassoc_confirm_t disassoc_conf;
+    disassoc_conf.status = request->resp.status;
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->disassoc_conf(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &disassoc_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::DisassocInd(DisassocIndRequestView request, fdf::Arena& arena,
                          DisassocIndCompleter::Sync& completer) {
-  wlan_fullmac_disassoc_indication_t disassoc_ind;
-  ConvertDisassocInd(request->ind, &disassoc_ind);
-  wlan_fullmac_impl_ifc_protocol_ops_->disassoc_ind(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                    &disassoc_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_disassoc_indication_t disassoc_ind;
+    ConvertDisassocInd(request->ind, &disassoc_ind);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->disassoc_ind(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &disassoc_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::StartConf(StartConfRequestView request, fdf::Arena& arena,
                        StartConfCompleter::Sync& completer) {
-  wlan_fullmac_start_confirm_t start_conf;
-  start_conf.result_code = ConvertStartResultCode(request->resp.result_code);
-  wlan_fullmac_impl_ifc_protocol_ops_->start_conf(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                  &start_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_start_confirm_t start_conf;
+    start_conf.result_code = ConvertStartResultCode(request->resp.result_code);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->start_conf(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &start_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::StopConf(StopConfRequestView request, fdf::Arena& arena,
                       StopConfCompleter::Sync& completer) {
-  wlan_fullmac_stop_confirm_t stop_conf;
-  stop_conf.result_code = ConvertStopResultCode(request->resp.result_code);
-  wlan_fullmac_impl_ifc_protocol_ops_->stop_conf(wlan_fullmac_impl_ifc_protocol_->ctx, &stop_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_stop_confirm_t stop_conf;
+    stop_conf.result_code = ConvertStopResultCode(request->resp.result_code);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->stop_conf(wlan_fullmac_impl_ifc_banjo_protocol_->ctx,
+                                                         &stop_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::EapolConf(EapolConfRequestView request, fdf::Arena& arena,
                        EapolConfCompleter::Sync& completer) {
-  wlan_fullmac_eapol_confirm_t eapol_conf;
-  ConvertEapolConf(request->resp, &eapol_conf);
-  wlan_fullmac_impl_ifc_protocol_ops_->eapol_conf(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                  &eapol_conf);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_eapol_confirm_t eapol_conf;
+    ConvertEapolConf(request->resp, &eapol_conf);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->eapol_conf(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &eapol_conf);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::OnChannelSwitch(OnChannelSwitchRequestView request, fdf::Arena& arena,
                              OnChannelSwitchCompleter::Sync& completer) {
-  wlan_fullmac_channel_switch_info channel_switch_info;
-  channel_switch_info.new_channel = request->ind.new_channel;
-  wlan_fullmac_impl_ifc_protocol_ops_->on_channel_switch(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                         &channel_switch_info);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_channel_switch_info channel_switch_info;
+    channel_switch_info.new_channel = request->ind.new_channel;
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->on_channel_switch(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &channel_switch_info);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::SignalReport(SignalReportRequestView request, fdf::Arena& arena,
                           SignalReportCompleter::Sync& completer) {
-  wlan_fullmac_signal_report_indication_t signal_report_ind;
-  signal_report_ind.rssi_dbm = request->ind.rssi_dbm;
-  signal_report_ind.snr_db = request->ind.snr_db;
-  wlan_fullmac_impl_ifc_protocol_ops_->signal_report(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                     &signal_report_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_signal_report_indication_t signal_report_ind;
+    signal_report_ind.rssi_dbm = request->ind.rssi_dbm;
+    signal_report_ind.snr_db = request->ind.snr_db;
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->signal_report(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &signal_report_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::EapolInd(EapolIndRequestView request, fdf::Arena& arena,
                       EapolIndCompleter::Sync& completer) {
-  wlan_fullmac_eapol_indication_t eapol_ind;
-  ConvertEapolIndication(request->ind, &eapol_ind);
-  wlan_fullmac_impl_ifc_protocol_ops_->eapol_ind(wlan_fullmac_impl_ifc_protocol_->ctx, &eapol_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_eapol_indication_t eapol_ind;
+    ConvertEapolIndication(request->ind, &eapol_ind);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->eapol_ind(wlan_fullmac_impl_ifc_banjo_protocol_->ctx,
+                                                         &eapol_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::OnPmkAvailable(OnPmkAvailableRequestView request, fdf::Arena& arena,
                             OnPmkAvailableCompleter::Sync& completer) {
-  wlan_fullmac_pmk_info_t pmk_info;
-  pmk_info.pmk_list = request->info.pmk.data();
-  pmk_info.pmk_count = request->info.pmk.count();
-  pmk_info.pmkid_list = request->info.pmkid.data();
-  pmk_info.pmkid_count = request->info.pmkid.count();
-  wlan_fullmac_impl_ifc_protocol_ops_->on_pmk_available(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                        &pmk_info);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_pmk_info_t pmk_info;
+    pmk_info.pmk_list = request->info.pmk.data();
+    pmk_info.pmk_count = request->info.pmk.count();
+    pmk_info.pmkid_list = request->info.pmkid.data();
+    pmk_info.pmkid_count = request->info.pmkid.count();
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->on_pmk_available(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &pmk_info);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::SaeHandshakeInd(SaeHandshakeIndRequestView request, fdf::Arena& arena,
                              SaeHandshakeIndCompleter::Sync& completer) {
-  wlan_fullmac_sae_handshake_ind_t sae_handshake_ind;
-  memcpy(sae_handshake_ind.peer_sta_address, request->ind.peer_sta_address.data(), ETH_ALEN);
-  wlan_fullmac_impl_ifc_protocol_ops_->sae_handshake_ind(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                         &sae_handshake_ind);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_sae_handshake_ind_t sae_handshake_ind;
+    memcpy(sae_handshake_ind.peer_sta_address, request->ind.peer_sta_address.data(), ETH_ALEN);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->sae_handshake_ind(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &sae_handshake_ind);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::SaeFrameRx(SaeFrameRxRequestView request, fdf::Arena& arena,
                         SaeFrameRxCompleter::Sync& completer) {
-  wlan_fullmac_sae_frame_t sae_frame;
-  ConvertSaeFrame(request->frame, &sae_frame);
-  wlan_fullmac_impl_ifc_protocol_ops_->sae_frame_rx(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                    &sae_frame);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_fullmac_sae_frame_t sae_frame;
+    ConvertSaeFrame(request->frame, &sae_frame);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->sae_frame_rx(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, &sae_frame);
+  }
   completer.buffer(arena).Reply();
 }
 
 void Device::OnWmmStatusResp(OnWmmStatusRespRequestView request, fdf::Arena& arena,
                              OnWmmStatusRespCompleter::Sync& completer) {
-  wlan_wmm_parameters_t wmm_params;
-  ConvertWmmParams(request->wmm_params, &wmm_params);
-  wlan_fullmac_impl_ifc_protocol_ops_->on_wmm_status_resp(wlan_fullmac_impl_ifc_protocol_->ctx,
-                                                          request->status, &wmm_params);
+  std::lock_guard guard(wlan_fullmac_impl_ifc_banjo_protocol_lock_);
+  if (wlan_fullmac_impl_ifc_banjo_protocol_ != nullptr) {
+    wlan_wmm_parameters_t wmm_params;
+    ConvertWmmParams(request->wmm_params, &wmm_params);
+    wlan_fullmac_impl_ifc_banjo_protocol_ops_->on_wmm_status_resp(
+        wlan_fullmac_impl_ifc_banjo_protocol_->ctx, request->status, &wmm_params);
+  }
   completer.buffer(arena).Reply();
 }
 
