@@ -26,13 +26,20 @@ namespace {
 class AccessorTest : public zxtest::Test {};
 using namespace component_testing;
 
+constexpr std::string_view metadata_without_name = R"JSON({
+        "component_url": "COMPONENT_URL",
+        "timestamp": TIMESTAMP
+    })JSON";
+
+constexpr std::string_view metadata_with_name = R"JSON({
+        "component_url": "COMPONENT_URL",
+        "name": "root",
+        "timestamp": TIMESTAMP
+    })JSON";
+
 const char EXPECTED[] = R"JSON({
     "data_source": "Inspect",
-    "metadata": {
-        "component_url": "COMPONENT_URL",
-        "name": "inspect-publisher",
-        "timestamp": TIMESTAMP
-    },
+    "metadata": METADATA,
     "moniker": "MONIKER",
     "payload": {
         "root": {
@@ -172,6 +179,24 @@ std::string SortJsonFile(std::string input) {
   return buffer.GetString();
 }
 
+std::string expected_with_name(std::string_view timestamp, std::string_view child_name) {
+  std::string expected_with_name = EXPECTED;
+  re2::RE2::GlobalReplace(&expected_with_name, re2::RE2("CHILD_NAME"), child_name);
+  re2::RE2::GlobalReplace(&expected_with_name, re2::RE2("METADATA"), metadata_with_name);
+  re2::RE2::GlobalReplace(&expected_with_name, re2::RE2("TIMESTAMP"), timestamp);
+
+  return expected_with_name;
+}
+
+std::string expected_without_name(std::string_view timestamp, std::string_view child_name) {
+  std::string expected_without_name = EXPECTED;
+  re2::RE2::GlobalReplace(&expected_without_name, re2::RE2("CHILD_NAME"), child_name);
+  re2::RE2::GlobalReplace(&expected_without_name, re2::RE2("METADATA"), metadata_without_name);
+  re2::RE2::GlobalReplace(&expected_without_name, re2::RE2("TIMESTAMP"), timestamp);
+
+  return expected_without_name;
+}
+
 // Tests that reading inspect data returns expected data from the archive accessor.
 TEST_F(AccessorTest, StreamDiagnosticsInspect) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
@@ -236,15 +261,14 @@ TEST_F(AccessorTest, StreamDiagnosticsInspect) {
   std::string timestamp;
   EXPECT_TRUE(re2::RE2::PartialMatch(actual, re2::RE2("\"timestamp\": (\\d+)"), &timestamp));
 
-  std::string expected = EXPECTED;
-
-  // Replace non-deterministic expected values.
-  re2::RE2::GlobalReplace(&expected, re2::RE2("CHILD_NAME"), realm.component().GetChildName());
-  re2::RE2::GlobalReplace(&expected, re2::RE2("TIMESTAMP"), timestamp);
-
   std::string actual_sorted = SortJsonFile(actual);
 
-  EXPECT_TRUE(expected == actual_sorted, "Histogram format didn't match buckets or params");
+  const auto with_name = expected_with_name(timestamp, realm.component().GetChildName());
+  const auto without_name = expected_without_name(timestamp, realm.component().GetChildName());
+
+  EXPECT_TRUE(with_name == actual_sorted || without_name == actual_sorted,
+              "\nactual: %s\nexpected_with_name: %s\nexpected_without_name: %s",
+              actual_sorted.c_str(), with_name.c_str(), without_name.c_str());
 }
 
 }  // namespace
