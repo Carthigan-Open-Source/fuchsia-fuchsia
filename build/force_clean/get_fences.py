@@ -44,6 +44,9 @@ def print_fences():
     print(
         "fxr/1139175 triggers a hard-to-debug Ninja no-op flake in CI/CQ, see https://fxbug.dev/375300815"
     )
+    print(
+        "orchestrate changes prevents cherrypick to F25, see https://fxbug.dev/382263120"
+    )
 
 
 def main():
