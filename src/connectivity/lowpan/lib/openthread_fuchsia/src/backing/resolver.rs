@@ -83,11 +83,12 @@ impl Resolver {
             let dns_list_watcher_fut = async move {
                 loop {
                     let vec = proxy.watch_servers().await?;
-                    info!(tag = "resolver", "getting latest DNS server list: {:?}", vec);
-                    if let Err(e) = sender.send(vec).await {
+                    info!(tag = "resolver", "getting latest DNS server list");
+                    // TODO (b/383188428) add back logging in upcoming CL.
+                    if let Err(_e) = sender.send(vec).await {
                         warn!(
                             tag = "resolver",
-                            "error when sending out latest dns list to process_poll, {:?}", e
+                            "error when sending out latest dns list to process_poll"
                         );
                     }
                 }
@@ -196,17 +197,13 @@ impl Resolver {
                                 )),
                                 ipv4_sock_addr.port,
                             );
-                            info!(
-                                tag = "resolver",
-                                "sending DNS query to IPv4 server {}", sock_addr
-                            );
-                            if let Some(Err(e)) =
+                            // TODO (b/383188428) add back logging in upcoming CL.
+                            info!(tag = "resolver", "sending DNS query to IPv4 server");
+                            // TODO (b/383188428) add back logging in upcoming CL.
+                            if let Some(Err(_e)) =
                                 socket.send_to(&query_bytes, sock_addr).now_or_never()
                             {
-                                warn!(
-                                    tag = "resolver",
-                                    "Failed to send DNS query to IPv4 server {}: {}", sock_addr, e
-                                );
+                                warn!(tag = "resolver", "Failed to send DNS query to IPv4 server",);
                             }
                         }
                         fidl_fuchsia_net::SocketAddress::Ipv6(ipv6_sock_addr) => {
@@ -216,18 +213,13 @@ impl Resolver {
                                 )),
                                 ipv6_sock_addr.port,
                             );
-
-                            info!(
-                                tag = "resolver",
-                                "sending DNS query to IPv6 server {}", sock_addr
-                            );
-                            if let Some(Err(e)) =
+                            // TODO (b/383188428) add back logging in upcoming CL.
+                            info!(tag = "resolver", "sending DNS query to IPv6 server",);
+                            // TODO (b/383188428) add back logging in upcoming CL.
+                            if let Some(Err(_e)) =
                                 socket.send_to(&query_bytes, sock_addr).now_or_never()
                             {
-                                warn!(
-                                    tag = "resolver",
-                                    "Failed to send DNS query to IPv6 server {}: {}", sock_addr, e
-                                );
+                                warn!(tag = "resolver", "Failed to send DNS query to IPv6 server",);
                             }
                         }
                     }
@@ -251,21 +243,18 @@ impl Resolver {
 
             // Create a future that forward the DNS reply from socket to process_poll
             let fut = async move {
-                let (message_vec, sockaddr) =
+                let (message_vec, _sockaddr) =
                     receive_from_fut.await.context("error receiving from dns upstream socket")?;
 
-                info!(
-                    tag = "resolver",
-                    "Incoming {} bytes DNS response from {:?}",
-                    message_vec.len(),
-                    sockaddr
-                );
-                if let Err(e) =
+                // TODO (b/383188428) add back logging in upcoming CL.
+                info!(tag = "resolver", "Incoming {} bytes DNS response", message_vec.len());
+                // TODO (b/383188428) add back logging in upcoming CL.
+                if let Err(_e) =
                     sender.send((DnsUpstreamQueryRefWrapper(thread_context), message_vec)).await
                 {
                     warn!(
                         tag = "resolver",
-                        "error when sending out dns upstream reply to process_poll, {:?}", e
+                        "error when sending out dns upstream reply to process_poll"
                     );
                 }
                 Ok(())
