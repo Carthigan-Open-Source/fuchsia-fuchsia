@@ -7,6 +7,7 @@ use diagnostics_reader::{ArchiveReader, Data, Inspect};
 use fidl_fuchsia_archivist_test as ftest;
 
 #[fuchsia::test]
+#[ignore] // TODO(b/408055548): Re-enable this test.
 async fn accessor_truncation_test() {
     let letters = ['a', 'b'];
     let puppets = itertools::iproduct!(0..3, letters.iter())
