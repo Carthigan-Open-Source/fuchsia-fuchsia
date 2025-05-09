@@ -5,7 +5,6 @@
 #ifndef SRC_STORAGE_LIB_FTL_FTLN_FTLNP_H_
 #define SRC_STORAGE_LIB_FTL_FTLN_FTLNP_H_
 
-#include <stdint.h>
 #include <zircon/compiler.h>
 
 #include "src/storage/lib/ftl/ftl.h"
@@ -179,10 +178,10 @@ struct ftln {
   ui32 start_pn;     // First page on device for volume.
   void* ndm;         // Pointer to NDM this FTL belongs to.
 
-  ui32 flags;    // Holds various FTL flags.
-  ui32* bdata;   // Block metadata: flags and counts.
-  ui32* blk_wc;  // Block wear/erase counts.
-  ui32* mpns;    // Array holding phy page # of map pages.
+  ui32 flags;       // Holds various FTL flags.
+  ui32* bdata;      // Block metadata: flags and counts.
+  ui8* blk_wc_lag;  // Amount block erase counts lag 'high_wc'.
+  ui32* mpns;       // Array holding phy page # of map pages.
 
   FTLMC* map_cache;       // Handle to map page cache.
   ui32 free_vpn;          // Next free page for volume page write.
@@ -192,7 +191,6 @@ struct ftln {
   ui32 num_free_blks;     // Number of free blocks.
   ui32 num_map_pgs;       // Number of pages holding map data.
   ui32 high_wc;           // Highest block wear count.
-  ui32 low_wc;            // Lowest block wear count.
   ui32 high_bc;           // Highest map block write count.
   ui32 max_rc;            // Per block read wear limit.
   ui32 max_rc_blk;        // If not -1, # of block w/high read cnt.
@@ -207,16 +205,16 @@ struct ftln {
   ui32 vol_pg_writes;     // Metrics: sum of volume page writes.
   ui32 fl_pg_writes;      // Metrics: sum of flash page writes.
   ui32 recycle_needed;    // # times recycle needed in FtlnRecCheck().
+  ui32 wc_lag_sum;        // Sum of block wear count 'lag' values.
   ftl_ndm_stats stats;    // Driver call counts.
   FtlWearData wear_data;  // Wear leveling metrics.
 
   ui8* main_buf;   // NAND main page buffer.
   ui8* spare_buf;  // Spare buffer for single/multi-pg access.
 
-  ui8 eb_size;            // Spare area size in bytes.
-  ui8 copy_end_found;     // Vblk resume copy-end mark found.
-  ui8 deferment;          // # of recycles before applying wear limit.
-  ui8 new_wear_leveling;  // 1 to use new wear leveling.
+  ui8 eb_size;         // Spare area size in bytes.
+  ui8 copy_end_found;  // Vblk resume copy-end mark found.
+  ui8 deferment;       // # of recycles before applying wear limit.
 #if FS_ASSERT
   ui8 assert_no_recycle;  // Test no recycle changes physical page #.
 #endif
@@ -256,8 +254,6 @@ int FtlnRdPage(FTLN ftl, ui32 pn, void* buf);
 ui8 FtlnCalculateSpareValidity(const ui8* spare_buf);
 void FtlnSetSpareValidity(ui8* spare_buf);
 int FtlnCheckSpareValidity(const ui8* spare_bu);
-int FtlnGetNewWearLeveling(CFTLN ftl);
-void FtlnSetNewWearLeveling(FTLN ftl, int state);
 int FtlnIncompleteWrite(const ui8* spare_buf);
 int FtlnMapWr(void* vol, ui32 mpn, void* buf);
 int FtlnMetaWr(FTLN ftl, ui32 type);
