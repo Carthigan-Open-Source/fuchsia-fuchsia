@@ -1123,12 +1123,14 @@ void PageQueues::MoveToWired(vm_page_t* page) {
   MoveToQueueLocked(page, PageQueueWired, dps);
 }
 
-void PageQueues::SetAnonymous(vm_page_t* page, VmCowPages* object, uint64_t page_offset) {
+void PageQueues::SetAnonymous(vm_page_t* page, VmCowPages* object, uint64_t page_offset,
+                              bool skip_reclaim) {
   DeferPendingSignals dps{*this};
   Guard<SpinLock, IrqSave> guard{&lock_};
   DEBUG_ASSERT(object);
-  SetQueueBacklinkLocked(page, object, page_offset,
-                         anonymous_is_reclaimable_ ? mru_gen_to_queue() : PageQueueAnonymous, dps);
+  SetQueueBacklinkLocked(
+      page, object, page_offset,
+      anonymous_is_reclaimable_ && !skip_reclaim ? mru_gen_to_queue() : PageQueueAnonymous, dps);
 #if DEBUG_ASSERT_IMPLEMENTED
   if (debug_compressor_) {
     debug_compressor_->Add(page, object, page_offset);
@@ -1149,10 +1151,12 @@ void PageQueues::MoveToHighPriority(vm_page_t* page) {
   MoveToQueueLocked(page, PageQueueHighPriority, dps);
 }
 
-void PageQueues::MoveToAnonymous(vm_page_t* page) {
+void PageQueues::MoveToAnonymous(vm_page_t* page, bool skip_reclaim) {
   DeferPendingSignals dps{*this};
   Guard<SpinLock, IrqSave> guard{&lock_};
-  MoveToQueueLocked(page, anonymous_is_reclaimable_ ? mru_gen_to_queue() : PageQueueAnonymous, dps);
+  MoveToQueueLocked(
+      page, anonymous_is_reclaimable_ && !skip_reclaim ? mru_gen_to_queue() : PageQueueAnonymous,
+      dps);
 #if DEBUG_ASSERT_IMPLEMENTED
   if (debug_compressor_) {
     debug_compressor_->Add(page, reinterpret_cast<VmCowPages*>(page->object.get_object()),
