@@ -25,21 +25,21 @@ zx_status_t AnonymousPageRequest::Wait() {
   // end up waiting for a long time then this is probably a sign of a bug in reclamation somewhere,
   // so we want to make some noise here.
   constexpr zx_duration_mono_t kReportWaitTime = ZX_SEC(5);
+  constexpr unsigned int kMaxWaits = ZX_SEC(30) / kReportWaitTime;
 
   zx_status_t status = ZX_OK;
   uint32_t waited = 0;
   while ((status = pmm_wait_till_should_retry_single_alloc(
               Deadline::after_mono(kReportWaitTime))) == ZX_ERR_TIMED_OUT) {
     waited++;
-    // If we've been waiting for more than 20 mins without being able to get more memory and without
+
+    // If we've been waiting for a while without being able to get more memory and without
     // declaring OOM, the memory watchdog is probably wedged and the system is in an unrecoverable
     // state. It would be nice to get some diagnostics here but we don't want to risk trying to
     // acquire any locks; just panic.
-    if (waited >= ZX_MIN(20) / kReportWaitTime) {
-      panic("AnonymousPageRequest waited for %" PRIi64 " seconds\n",
-            (kReportWaitTime * waited) / ZX_SEC(1));
-      return ZX_ERR_NO_MEMORY;
-    }
+    ZX_ASSERT_MSG(waited < kMaxWaits, "Allocation stalled for %" PRIi64 " seconds",
+                  (kReportWaitTime * waited) / ZX_SEC(1));
+
     printf("WARNING: Waited %" PRIi64 " seconds to retry PMM allocations\n",
            (kReportWaitTime * waited) / ZX_SEC(1));
   }
