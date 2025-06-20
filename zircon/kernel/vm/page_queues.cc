@@ -337,7 +337,14 @@ void PageQueues::SynchronizeWithAging() {
   while (true) {
     // Wait for any in progress aging to complete. This is not an Autounsignal event and so waiting
     // on it without the lock is not manipulating its state.
-    no_pending_aging_signal_.Wait();
+    constexpr int kWarnTimeoutSeconds = 10;
+    zx_status_t status =
+        no_pending_aging_signal_.Wait(Deadline::after_mono(ZX_SEC(kWarnTimeoutSeconds)));
+    if (status == ZX_ERR_TIMED_OUT) {
+      printf("[pq]: WARNING Waited %d seconds so far for aging to complete\n", kWarnTimeoutSeconds);
+      // Only warn once, wait now with an infinite timeout.
+      no_pending_aging_signal_.Wait();
+    }
 
     // The MruThread may not have woken up yet to clear the pending signal, so we must check
     // ourselves.
@@ -860,6 +867,11 @@ ktl::optional<PageQueues::VmoBacklink> PageQueues::ProcessDontNeedList(list_node
   const bool do_sweeping = (pmm_count_loaned_free_pages() != 0) &&
                            pmm_physical_page_borrowing_config()->is_borrowing_on_mru_enabled();
 
+  // Calculate a worst case iterations for processing any given isolate list.
+  ActiveInactiveCounts active_inactive = GetActiveInactiveCounts();
+  const uint64_t max_isolate_iterations =
+      active_inactive.active + active_inactive.inactive + kNumReclaim;
+
   Guard<SpinLock, IrqSave> guard{&lock_};
   // If not peeking we must be processing the dont_need_processing_list_, otherwise we will
   // infinite loop taking items out and placing them back into the same list we are processing.
@@ -867,7 +879,14 @@ ktl::optional<PageQueues::VmoBacklink> PageQueues::ProcessDontNeedList(list_node
   // Count work done separately to all iterations so we can periodically drop the lock and process
   // the deferred_list.
   uint64_t work_done = 0;
+  // Separately count iterations for debug purposes.
+  uint64_t loop_iterations = 0;
   while (!list_is_empty(list)) {
+    if (loop_iterations++ == max_isolate_iterations) {
+      KERNEL_OOPS("[pq]: WARNING: %s exceeded expected max isolate loop iterations %" PRIu64 "",
+                  __FUNCTION__, max_isolate_iterations);
+    }
+
     // Take from the tail of the list as that represents the oldest item. That way if |peek| is true
     // pages will get returned in oldest->newest order.
     vm_page_t* page = list_remove_tail_type(list, vm_page_t, queue_node);

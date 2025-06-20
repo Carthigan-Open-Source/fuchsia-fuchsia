@@ -362,6 +362,12 @@ class PageQueues {
   void BeginAccessScan();
   void EndAccessScan();
 
+  // Debug methods to retrieve a reference to any lru and mru threads. These are intended for use
+  // during tests / debugging and hence bypass the lock normally needed to read these members. It is
+  // up to the caller to know if these objects are alive or not.
+  Thread* DebugGetLruThread() TA_NO_THREAD_SAFETY_ANALYSIS { return lru_thread_; }
+  Thread* DebugGetMruThread() TA_NO_THREAD_SAFETY_ANALYSIS { return mru_thread_; }
+
  private:
   // An enumeration of the various types of signals which could become
   // pending-dispatch while we are holding the main PageQueues lock.
