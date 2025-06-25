@@ -336,7 +336,10 @@ mod tests {
         assert!(signaled == Some(libc::POLLIN));
     }
 
+    // TODO(https://fxbug.dev/427759331): Fix ring-buffer bug and re-enable
+    // ingress filters and the test.
     #[test]
+    #[ignore]
     fn ebpf_ingress() {
         root_required!();
 

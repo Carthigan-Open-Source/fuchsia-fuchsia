@@ -351,9 +351,6 @@ impl CgroupSkbProgram {
     // Max value that can be returned from a `CGROUP_EGRESS` program.
     const EGRESS_MAX_RESULT: u64 = Self::RESULT_PASS_BIT | Self::RESULT_CONGESTION_BIT;
 
-    // Max value that can be returned from a `CGROUP_INGRESS` program.
-    const INGRESS_MAX_RESULT: u64 = Self::RESULT_PASS_BIT;
-
     pub fn new(
         program: ValidVerifiedProgram,
         map_cache: &Arc<EbpfMapCache>,
@@ -629,43 +626,16 @@ impl<D: StrongDeviceIdentifier + DeviceIfIndex> SocketOpsFilter<D> for &EbpfMana
 
     fn on_ingress(
         &self,
-        ip_version: IpVersion,
-        packet: FragmentedByteSlice<'_, &[u8]>,
-        device: &D,
-        socket_cookie: SocketCookie,
-        marks: &Marks,
+        _ip_version: IpVersion,
+        _packet: FragmentedByteSlice<'_, &[u8]>,
+        _device: &D,
+        _socket_cookie: SocketCookie,
+        _marks: &Marks,
     ) -> SocketIngressFilterResult {
-        let state = self.state.read();
-        let Some(prog) = state.root_cgroup_ingress.as_ref() else {
-            return SocketIngressFilterResult::Accept;
-        };
-
-        let ifindex = device.get_ifindex();
-
-        trace_duration!(c"ebpf::ingress");
-
-        let ether_type = EtherType::from_ip_version(ip_version);
-        let packet_len = packet.len();
-
-        // TODO(https://fxbug.dev/424212358): Implement lazy packet serialization.
-        let mut data = [0u8; SERIALIZED_HEAD_SIZE];
-        let bytes = std::cmp::min(packet_len, data.len());
-        packet.slice(0..bytes).copy_into_slice(&mut data[0..bytes]);
-
-        let result =
-            prog.run(ether_type, packet_len, &data[0..bytes], ifindex, socket_cookie, marks);
-        if result > CgroupSkbProgram::INGRESS_MAX_RESULT {
-            // TODO(https://fxbug.dev/413490751): Change this to panic once
-            // result validation is implemented in the verifier.
-            error!("eBPF program returned invalid result: {}", result);
-            return SocketIngressFilterResult::Accept;
-        }
-
-        if result & CgroupSkbProgram::RESULT_PASS_BIT > 0 {
-            SocketIngressFilterResult::Accept
-        } else {
-            SocketIngressFilterResult::Drop
-        }
+        // Ingress filters are bypassed to workaround bug in eBPF ring-buffer.
+        // TODO(https://fxbug.dev/427759331): Fix ring-buffer bug and call the
+        // filter here.
+        SocketIngressFilterResult::Accept
     }
 }
 
@@ -886,7 +856,6 @@ mod tests {
 
     #[ip_test(I)]
     #[test_case(AttachType::CgroupInetEgress; "Egress")]
-    #[test_case(AttachType::CgroupInetIngress; "Ingress")]
     fn run_skb_prog<I: TestIpExt + FilterIpExt>(attach_type: AttachType) {
         let prog =
             ebpf_loader::load_ebpf_program("/pkg/data/ebpf_test_progs.o", ".text", "skb_test_prog")
