@@ -3,11 +3,10 @@
 // found in the LICENSE file.
 
 use crate::{test_topology, utils};
-use diagnostics_data::Logs;
 use diagnostics_reader::{ArchiveReader, RetryConfig};
+use fidl_fuchsia_archivist_test as ftest;
+use fidl_fuchsia_diagnostics::Severity;
 use futures::StreamExt;
-use std::collections::VecDeque;
-use {fidl_fuchsia_archivist_test as ftest, fidl_fuchsia_diagnostics as fdiagnostics};
 
 const SPAM_COUNT: usize = 1001;
 
@@ -32,12 +31,15 @@ async fn test_budget() {
     spammer_puppet.wait_for_interest_change().await.unwrap();
     victim_puppet.wait_for_interest_change().await.unwrap();
 
-    let letters = ('A'..='Z').map(|c| c.to_string()).collect::<Vec<_>>();
-    let mut letters_iter = letters.iter().cycle();
-    let expected = letters_iter.next().unwrap().repeat(50);
+    let mut counter = 0;
+    let mut next_message = || {
+        counter += 1;
+        format!("{counter:50}")
+    };
+    let expected = next_message();
     victim_puppet
         .log(&ftest::LogPuppetLogRequest {
-            severity: Some(fdiagnostics::Severity::Info),
+            severity: Some(Severity::Info),
             message: Some(expected.clone()),
             ..Default::default()
         })
@@ -52,9 +54,9 @@ async fn test_budget() {
         .retry(RetryConfig::never());
 
     let (mut observed_logs, _errors) =
-        log_reader.snapshot_then_subscribe::<Logs>().unwrap().split_streams();
+        log_reader.snapshot_then_subscribe().unwrap().split_streams();
     let (mut observed_logs_2, _errors) =
-        log_reader.snapshot_then_subscribe::<Logs>().unwrap().split_streams();
+        log_reader.snapshot_then_subscribe().unwrap().split_streams();
 
     let msg_a = observed_logs.next().await.unwrap();
     let msg_a_2 = observed_logs_2.next().await.unwrap();
@@ -62,37 +64,37 @@ async fn test_budget() {
     assert_eq!(expected, msg_a_2.msg().unwrap());
 
     // Spam many logs.
-    let mut expected = VecDeque::new();
+    let mut expected = Vec::new();
     for i in 0..SPAM_COUNT {
-        let message = letters_iter.next().unwrap().repeat(50);
+        let message = next_message();
         spammer_puppet
             .log(&ftest::LogPuppetLogRequest {
-                severity: Some(fdiagnostics::Severity::Info),
+                severity: Some(Severity::Info),
                 message: Some(message.clone()),
                 ..Default::default()
             })
             .await
             .expect("emitted log");
-        expected.push_back(message);
+        expected.push(message);
 
-        // Each message is about 136 bytes.  We always keep 32 KiB free in the buffer, so we can
-        // hold nearly 500 messages before messages get rolled out.  Archivist delays processing
-        // sockets so that it's not constantly waking up, so we process the observer in batches.
-        if i % 400 == 0 {
-            while let Some(message) = expected.pop_front() {
+        // Each message is about 136 bytes.  Archivist delays rolling out messages to reduce CPU
+        // time, so we must take care to observe the messages in batches.  If we don't wait,
+        // the logs will get dropped when we try and send them.
+        if i % 100 == 0 {
+            for message in expected.drain(..) {
                 assert_eq!(message, observed_logs.next().await.unwrap().msg().unwrap());
             }
         }
     }
 
-    while let Some(message) = expected.pop_front() {
+    for message in expected.drain(..) {
         assert_eq!(message, observed_logs.next().await.unwrap().msg().unwrap());
     }
 
     // We observe some logs were rolled out.
     while observed_logs_2.next().await.unwrap().rolled_out_logs().is_none() {}
 
-    let mut observed_logs = log_reader.snapshot::<Logs>().await.unwrap().into_iter();
+    let mut observed_logs = log_reader.snapshot().await.unwrap().into_iter();
     let msg_b = observed_logs.next().unwrap();
     assert!(!msg_b.moniker.to_string().contains("puppet-victim"));
 
