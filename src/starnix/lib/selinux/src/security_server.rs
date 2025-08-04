@@ -25,7 +25,7 @@ use crate::{
 use anyhow::Context as _;
 use std::collections::HashMap;
 use std::ops::DerefMut;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const ROOT_PATH: &'static str = "/";
 
@@ -34,7 +34,7 @@ struct ActivePolicy {
     parsed: Arc<Policy>,
 
     /// The binary policy that was previously passed to `load_policy()`.
-    binary: PolicyData,
+    binary: Arc<PolicyData>,
 
     /// Allocates and maintains the mapping between `SecurityId`s (SIDs) and Security Contexts.
     sid_table: SidTable,
@@ -129,6 +129,12 @@ pub struct SecurityServer {
 
     /// Optional set of exceptions to apply to access checks, via `ExceptionsConfig`.
     exceptions: Vec<String>,
+    /// Cached policy (weak reference). If the reference is upgradeable,
+    /// it contains the latest policy. Otherwise, it must be
+    /// refreshed by getting it from the state.
+    /// This is used as a performance optimization to make reading
+    /// the policy file faster.
+    cached_policy_file: RwLock<Weak<PolicyData>>,
 }
 
 impl SecurityServer {
@@ -151,7 +157,12 @@ impl SecurityServer {
             policy_change_count: 0,
         });
 
-        let security_server = Arc::new(Self { avc_manager, state, exceptions: exceptions });
+        let security_server = Arc::new(Self {
+            avc_manager,
+            state,
+            exceptions: exceptions,
+            cached_policy_file: Default::default(),
+        });
 
         // TODO(http://b/304776236): Consider constructing shared owner of `AvcManager` and
         // `SecurityServer` to eliminate weak reference.
@@ -225,7 +236,8 @@ impl SecurityServer {
                     .collect(),
             );
 
-            state.active_policy = Some(ActivePolicy { parsed, binary, sid_table, exceptions });
+            state.active_policy =
+                Some(ActivePolicy { parsed, binary: binary.into(), sid_table, exceptions });
             state.policy_change_count += 1;
         });
 
@@ -238,7 +250,21 @@ impl SecurityServer {
 
     /// Returns the active policy in binary form, or `None` if no policy has yet been loaded.
     pub fn get_binary_policy(&self) -> Option<PolicyData> {
-        self.state.read().active_policy.as_ref().map(|p| p.binary.clone())
+        // Check the cache first before acquiring a lock
+        if let Some(policy) = self.cached_policy_file.read().upgrade() {
+            return Some((*policy).clone());
+        }
+
+        // Cache miss, grab the expensive global lock
+        let locked_state = self.state.read();
+        if let Some(policy) = &locked_state.active_policy {
+            // Update the cache
+            *self.cached_policy_file.write() = Arc::downgrade(&policy.binary);
+            return Some((*policy.binary).clone());
+        }
+
+        // No policy installed
+        return None;
     }
 
     /// Returns true if a policy has been loaded.
