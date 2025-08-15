@@ -56,11 +56,6 @@ const (
 	// Whether we should place the device in Zedboot if idling in fastboot.
 	// TODO(https://fxbug.dev/42075766): Remove once release branches no longer need this.
 	mustLoadThroughZedboot = false
-
-	// One of the possible InstallMode mode types.
-	// Indicates that the target device is idling in fastboot mode.
-	// TOD0(betramlalusha): Remove once NUC11 migration to flashing is complete.
-	fastbootMode = "fastboot"
 )
 
 // DeviceConfig contains the static properties of a target device.
@@ -93,12 +88,13 @@ type DeviceConfig struct {
 	// failure, not papering over it with retries.
 	MaxFlashAttempts int `json:"max_flash_attempts,omitempty"`
 
-	// InstallMode is an optional string that tells botanist what
-	// method to use to install fuchsia. This will be used to help
-	// botanist distinguish between NUC11s that should be paved and
-	// those that will be flashed (if the install_mode is fastboot).
-	// TOD0(betramlalusha): Remove once NUC11 migration to flashing is complete.
-	InstallMode string `json:"install_mode,omitempty"`
+	// TCPFastboot is an optional bool that tells botanist whether
+	// a device idles in TCP fastboot or not. Botanist uses TCP
+	// ffx commands to flash devices in fastboot TCP as opposed to
+	// devices in USB fastboot. This distinction is important for
+	// botanist to determine which commands to use to flash devices
+	// in fastboot.
+	TCPFastboot bool `json:"tcp_fastboot,omitempty"`
 }
 
 // NetworkProperties are the static network properties of a target.
@@ -151,7 +147,7 @@ func NewDevice(ctx context.Context, config DeviceConfig, opts Options) (*Device,
 	}
 	var s io.ReadWriteCloser
 	if config.SerialMux != "" {
-		if config.FastbootSernum == "" && config.InstallMode != fastbootMode {
+		if config.FastbootSernum == "" && !config.TCPFastboot {
 			s, err = serial.NewSocket(ctx, config.SerialMux)
 			if err != nil {
 				return nil, fmt.Errorf("unable to open: %s: %w", config.SerialMux, err)
@@ -231,7 +227,7 @@ func (t *Device) SSHClient() (*sshutil.Client, error) {
 }
 
 func (t *Device) mustLoadThroughZedboot() bool {
-	return mustLoadThroughZedboot || (t.config.FastbootSernum == "" && t.config.InstallMode != fastbootMode)
+	return mustLoadThroughZedboot || (t.config.FastbootSernum == "" && !t.config.TCPFastboot)
 }
 
 // Start starts the device target.
@@ -292,7 +288,7 @@ func (t *Device) Start(ctx context.Context, images []bootserver.Image, args []st
 	useFastbootFlashing := t.config.FastbootSernum != "" && (deviceType == "Kola" || deviceType == "Sorrel")
 
 	// Boot Fuchsia.
-	if t.config.FastbootSernum != "" || t.config.InstallMode == fastbootMode {
+	if t.config.FastbootSernum != "" || t.config.TCPFastboot {
 		// Copy images locally, as fastboot does not support flashing
 		// from a remote location.
 		// TODO(rudymathu): Transport these images via isolate for improved caching performance.
