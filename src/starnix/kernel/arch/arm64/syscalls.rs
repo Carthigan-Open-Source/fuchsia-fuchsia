@@ -84,7 +84,7 @@ mod arch32 {
         if end_addr < start_addr {
             return error!(EINVAL);
         }
-        current_task.mm()?.cache_flush(start_addr..end_addr)
+        current_task.mm().unwrap().cache_flush(start_addr..end_addr)
     }
 
     pub fn sys_arch32_vfork(
