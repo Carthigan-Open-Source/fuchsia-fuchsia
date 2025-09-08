@@ -17,8 +17,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
-#include <lib/driver/power/cpp/suspend.h>
-#include <lib/inspect/cpp/inspect.h>
 #include <lib/mmio/mmio.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/result.h>
@@ -38,7 +36,6 @@
 #include "src/devices/usb/drivers/dwc3/dwc3-event-fifo.h"
 #include "src/devices/usb/drivers/dwc3/dwc3-trb-fifo.h"
 #include "src/devices/usb/drivers/dwc3/dwc3-types.h"
-#include "src/devices/usb/drivers/dwc3/dwc3_config.h"
 
 namespace dwc3 {
 
@@ -52,31 +49,16 @@ class PlatformExtension {
   virtual zx::result<> Resume() = 0;
 };
 
-class Dwc3 : public fdf::DriverBase,
-             public fidl::Server<fuchsia_hardware_usb_dci::UsbDci>,
-             public fdf_power::Suspendable<Dwc3> {
+class Dwc3 : public fdf::DriverBase, public fidl::Server<fuchsia_hardware_usb_dci::UsbDci> {
  public:
   using fdf::DriverBase::incoming;
 
   Dwc3(fdf::DriverStartArgs start_args, fdf::UnownedSynchronizedDispatcher dispatcher)
-<<<<<<< HEAD   (7946a0a4f25d2ae6ed90024a273b36c1059bb257 [release] Snap to 7b7720e167)
       : fdf::DriverBase{"dwc3", std::move(start_args), std::move(dispatcher)} {}
   ~Dwc3() { FDF_LOG(INFO, "~Dwc3()"); }
-||||||| BASE   (8b659be43394487ebd0e0c5b8b92e9cc56ac0f02 [roll] Roll third_party/pigweed pw_kernel: Consistenty use s)
-      : fdf::DriverBase{"dwc3", std::move(start_args), std::move(dispatcher)} {}
-  ~Dwc3() { fdf::info("~Dwc3()"); }
-=======
-      : fdf::DriverBase{"dwc3", std::move(start_args), std::move(dispatcher)},
-        config_(take_config<dwc3_config::Config>()) {}
-  ~Dwc3() { fdf::info("~Dwc3()"); }
->>>>>>> CHANGE (270194b8dcd6f1cc0cc07e6d1dd4a9cca3c40a51 [dwc3]Update resource votes on suspend/resume)
 
   zx::result<> Start() override;
   void Stop() override;
-
-  void Suspend(fdf_power::SuspendCompleter cb) override;
-  void Resume(fdf_power::ResumeCompleter cb) override;
-  bool SuspendEnabled() override;
 
   // fuchsia_hardware_usb_dci::UsbDci protocol implementation.
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
@@ -363,7 +345,6 @@ class Dwc3 : public fdf::DriverBase,
   fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>
       serial_number_metadata_server_;
   fdf_metadata::MetadataServer<fuchsia_hardware_usb_phy::Metadata> usb_phy_metadata_server_;
-  dwc3_config::Config config_;
 };
 
 }  // namespace dwc3
