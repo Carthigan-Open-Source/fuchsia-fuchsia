@@ -134,6 +134,14 @@ where
 {
     let mut txt = get_openthread_meshcop_txt_data(ot_instance);
     txt.extend(get_vendor_meshcop_txt_data(vendor, product));
+    // We are acquiring meshcop txt entries from OpenThread, it is expected to
+    // have a `rv` field but it's not presented in some OpenThread versions.
+
+    // Add a `rv` txt entry with value that we suppose to get from OpenThread's
+    // border_agent.cpp: `const char BorderAgent::kTxtDataRecordVersion[] = "1";`
+    if !txt.iter().any(|(k, _)| k == "rv") {
+        txt.push(("rv".to_string(), b"1".to_vec()));
+    }
     txt
 }
 
@@ -516,7 +524,7 @@ impl<OT: ot::InstanceInterface, NI, BI> OtDriver<OT, NI, BI> {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use fidl::endpoints::{Proxy, create_proxy};
+    use fidl::endpoints::{create_proxy, Proxy};
     use fuchsia_async::TestExecutor;
     use lazy_static::lazy_static;
     use std::task::Poll;
