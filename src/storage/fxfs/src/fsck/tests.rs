@@ -18,9 +18,9 @@ use crate::object_store::transaction::{self, LockKey, ObjectStoreMutation, Optio
 use crate::object_store::volume::root_volume;
 use crate::object_store::{
     AttributeKey, ChildValue, DEFAULT_DATA_ATTRIBUTE_ID, EncryptionKeys, ExtentValue,
-    FSVERITY_MERKLE_ATTRIBUTE_ID, FsverityMetadata, HandleOptions, Mutation, NewChildStoreOptions,
+    FSVERITY_MERKLE_ATTRIBUTE_ID, FsverityMetadata, HandleOptions, Mutation, NO_OWNER,
     ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
-    ObjectValue, RootDigest, StoreInfo, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
+    ObjectValue, RootDigest, StoreInfo, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use crate::round::round_down;
 use crate::serialized_types::VersionedLatest;
@@ -407,19 +407,7 @@ async fn test_misaligned_extent_in_child_store() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         let mut transaction = fs
             .clone()
@@ -455,19 +443,7 @@ async fn test_malformed_extent_in_child_store() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         let mut transaction = fs
             .clone()
@@ -542,19 +518,8 @@ async fn test_volume_allocation_mismatch() {
         let device = fs.device();
         let store_id = {
             let root_volume = root_volume(fs.clone()).await.unwrap();
-            let volume = root_volume
-                .new_volume(
-                    "vol",
-                    NewChildStoreOptions {
-                        options: StoreOptions {
-                            crypt: Some(test.get_crypt()),
-                            ..StoreOptions::default()
-                        },
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+            let volume =
+                root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
             let root_directory = Directory::open(&volume, volume.root_directory_object_id())
                 .await
                 .expect("open failed");
@@ -757,19 +722,7 @@ async fn test_missing_object_tree_layer_file() {
     {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let volume = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let volume = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let mut transaction = fs
             .clone()
             .new_transaction(lock_keys![], Options::default())
@@ -802,19 +755,8 @@ async fn test_missing_object_store_handle() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let store_id = {
-            let volume = root_volume
-                .new_volume(
-                    "vol",
-                    NewChildStoreOptions {
-                        options: StoreOptions {
-                            crypt: Some(test.get_crypt()),
-                            ..StoreOptions::default()
-                        },
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+            let volume =
+                root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
             volume.store_object_id()
         };
         fs.root_store()
@@ -833,19 +775,7 @@ async fn test_misordered_layer_file() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         install_items_in_store(
             &fs,
             store.as_ref(),
@@ -872,19 +802,7 @@ async fn test_overlapping_keys_in_layer_file() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         install_items_in_store(
             &fs,
             store.as_ref(),
@@ -946,19 +864,7 @@ async fn test_unexpected_record_in_layer_file() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         install_items_in_store(
             &fs,
             store.as_ref(),
@@ -982,19 +888,7 @@ async fn test_mismatched_key_and_value() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         install_items_in_store(
             &fs,
             store.as_ref(),
@@ -1059,19 +953,7 @@ async fn test_multiple_links_to_directory() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -1149,19 +1031,7 @@ async fn test_volume_in_child_store() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -1195,19 +1065,7 @@ async fn test_children_on_file() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -1255,7 +1113,7 @@ async fn test_non_file_marked_as_verified() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, None).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1302,7 +1160,7 @@ async fn test_verified_file_merkle_attribute_missing() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, None).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1345,19 +1203,7 @@ async fn test_orphaned_extended_attribute_record() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1388,19 +1234,7 @@ async fn test_orphaned_large_extended_attribute_record() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1431,19 +1265,7 @@ async fn test_large_extended_attribute_nonexistent_attribute() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1474,19 +1296,7 @@ async fn test_orphaned_extended_attribute() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1517,19 +1327,7 @@ async fn test_orphaned_attribute() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1560,19 +1358,7 @@ async fn test_records_for_tombstoned_object() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1606,19 +1392,7 @@ async fn test_invalid_value_graveyard_attribute_entry() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1670,19 +1444,7 @@ async fn test_tombstoned_attribute_does_not_exist() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1730,19 +1492,7 @@ async fn test_invalid_object_in_store() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         install_items_in_store(
             &fs,
@@ -1883,19 +1633,7 @@ async fn test_incorrect_merkle_tree_size_empty_file() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -1952,19 +1690,7 @@ async fn test_incorrect_merkle_tree_size_one_data_block() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2025,19 +1751,7 @@ async fn test_incorrect_merkle_tree_size_data_unaligned() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2188,19 +1902,7 @@ async fn test_spurious_extents() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
 
         let mut transaction = fs
             .clone()
@@ -2247,19 +1949,7 @@ async fn test_missing_encryption_key() {
     let (store_id, object_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2369,19 +2059,7 @@ async fn test_missing_encryption_keys() {
     let (store_id, object_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2438,16 +2116,7 @@ async fn test_encrypted_symlink_has_missing_keys() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2538,16 +2207,7 @@ async fn test_encrypted_directory_has_unencrypted_child() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2661,16 +2321,7 @@ async fn test_unencrypted_directory_has_encrypted_child() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2758,16 +2409,7 @@ async fn test_parent_and_child_encrypted_with_different_wrapping_keys() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -2886,16 +2528,7 @@ async fn test_encrypted_directory_no_wrapping_key() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -3013,16 +2646,7 @@ async fn test_directory_missing_encryption_key_for_large_extended_attribute() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -3082,16 +2706,7 @@ async fn test_directory_missing_encryption_key_for_fscrypt() {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let crypt = test.get_crypt();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(crypt.clone())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -3182,19 +2797,7 @@ async fn test_duplicate_key() {
     let (store_id, object_id, key_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
 
@@ -3417,19 +3020,7 @@ async fn test_zombie_file() {
     let (store_id, object_id, root_object_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
         let handle;
@@ -3477,19 +3068,7 @@ async fn test_zombie_dir() {
     let (store_id, object_id, root_object_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
         let handle;
@@ -3536,19 +3115,7 @@ async fn test_zombie_symlink() {
     let (store_id, object_id, root_object_id) = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume
-            .new_volume(
-                "vol",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, Some(test.get_crypt())).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
         let mut transaction = fs
@@ -3593,7 +3160,7 @@ async fn test_empty_volume() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, None).await.unwrap();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
         let object_id = {
@@ -3757,7 +3324,7 @@ async fn test_delete_volume() {
     {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, None).await.unwrap();
         store_id = store.store_object_id();
         let root_directory =
             Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
@@ -4085,7 +3652,7 @@ async fn test_invalid_bloom_filter_for_volume() {
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
-        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store = root_volume.new_volume("vol", NO_OWNER, None).await.unwrap();
         let root_store = fs.root_store();
         let device = fs.device();
 
