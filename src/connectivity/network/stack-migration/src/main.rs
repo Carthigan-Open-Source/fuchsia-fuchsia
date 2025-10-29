@@ -20,7 +20,7 @@ use {
     fidl_fuchsia_power_internal as fpower,
 };
 
-const DEFAULT_NETSTACK: NetstackVersion = NetstackVersion::Netstack3;
+const DEFAULT_NETSTACK: NetstackVersion = NetstackVersion::Netstack2;
 
 /// The number of times a device is allowed to fail to migrate to Netstack3,
 /// before abandoning migration attempts during the `CURRENT_EPOCH`.
@@ -1434,11 +1434,11 @@ mod tests {
         assert_matches!(migration.persisted.rollback, Some(rollback::Persisted::Success));
     }
 
-    #[test_case(SetMechanism::User, Some(NetstackVersion::Netstack2), false)]
-    #[test_case(SetMechanism::User, Some(NetstackVersion::Netstack3), true)]
+    #[test_case(SetMechanism::User, Some(NetstackVersion::Netstack2), true)]
+    #[test_case(SetMechanism::User, Some(NetstackVersion::Netstack3), false)]
     #[test_case(SetMechanism::User, None, false)]
-    #[test_case(SetMechanism::Automated, Some(NetstackVersion::Netstack2), false)]
-    #[test_case(SetMechanism::Automated, Some(NetstackVersion::Netstack3), true)]
+    #[test_case(SetMechanism::Automated, Some(NetstackVersion::Netstack2), true)]
+    #[test_case(SetMechanism::Automated, Some(NetstackVersion::Netstack3), false)]
     #[test_case(SetMechanism::Automated, None, true)]
     #[fuchsia::test]
     async fn cancel_collaborative_reboot(
@@ -1457,13 +1457,13 @@ mod tests {
             NoCrashReports,
         );
 
-        // Start of by updating the automated setting to Netstack2; this ensures
+        // Start of by updating the automated setting to Netstack3; this ensures
         // there is a pending request to cancel.
         let (serve, control, _) = serve_migration(migration);
         let fut = async move {
             control
                 .set_automated_netstack_version(Some(&fnet_migration::VersionSetting {
-                    version: fnet_migration::NetstackVersion::Netstack2,
+                    version: fnet_migration::NetstackVersion::Netstack3,
                 }))
                 .await
                 .expect("set automated netstack version");
