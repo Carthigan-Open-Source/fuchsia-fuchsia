@@ -216,63 +216,63 @@
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/arm64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "Wli4uuywPluZZlhWwOyOXlnTz69rNW5QAKHLQ2kLEj4C"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-arm64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "h-3O9dWKAMnPATYymVsGH1rVE7soDchQ62das1P-C2YC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-riscv64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "WoHr4pe8ZHUkp_QF-LY3GjRDDPGY8sN9p1Ub6Zjb0swC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/debug-symbols-x86_64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "_G8zGqPPTbxMRjmwlwH9CZI1R4FjqWQJISR1QgX-ZiMC"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/riscv64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "gcWe6FMTTzPG4jw6jc8_QyMN4HVRr7XHP75IbkAzD84C"
     },
     {
         "package": "fuchsia/prebuilt/bt-hci-virtual/x86_64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
         "instance_id": "Lo61robETqy9Sk_feexNJPzqFo8yjmKjdK90PRA5rr4C"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/arm64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "SkfYSRR-arU4t3AvV_02bIXM5LKr5oHSCl2lPERtvBgC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "9mm6CdExM9os7SV3pCFwhLXRHI70YerAgiUlpTM2C8kC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-arm64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "emBitfdLZOnFOdRAUM5XqnWqIIedXpgGJtkJZmlB0joC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "S5VRGSXD-1n0gjuJb_D5azRvUvaxCv4ciOXRDmHIFlQC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-riscv64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "WEkvDrv0FzqKrOIn7kcRbI7N646N5aqU-qTSe0uEczwC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "x1veqiWRXiseXvnLa4jNQPx8TOEmd_WJKcUO4P0PAPIC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/debug-symbols-x86_64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "eh1pVPtim2KlQYsg1RtIM4KBa97Ugkm7R48Z302DQ9YC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "aS_pdBiTsop7ARUwCD0JfSi4dBKRVC983t0ho52LhSEC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/riscv64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "Np1YiLewo9vcP85sfXRpJAg4raRZxtBIf-d8YaquxwEC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "ID9xQQpJCUCrbWp1nUd6TspwlqzThM78AEU5XYneDaMC"
     },
     {
         "package": "fuchsia/prebuilt/bt-host/x86_64",
-        "version": "git_revision:2a3969beb3d4bccf6c737ef03ff4085583429d90",
-        "instance_id": "lhNGZ86Ncaq4cYfW9u5nLghJVEaTFo3KhdD9SP_gqbgC"
+        "version": "git_revision:494303ae34955443289403e7ffd5c0d44aa42635",
+        "instance_id": "QJj-CfRZRCyOj22mYPvH3YTYJ85igwpzH9iofcPSuk0C"
     },
     {
         "package": "fuchsia/prebuilt/third_party/firmware/vim3",
