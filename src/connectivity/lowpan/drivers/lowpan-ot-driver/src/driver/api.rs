@@ -11,6 +11,7 @@ use lowpan_driver_common::lowpan_fidl::*;
 use lowpan_driver_common::{AsyncConditionWait, Driver as LowpanDriver};
 use openthread::ot::SrpServerLeaseInfo;
 use otsys::OT_BORDER_AGENT_MAX_EPHEMERAL_KEY_TIMEOUT;
+use std::net::Ipv6Addr;
 
 const EPSKC_PORT: u16 = 61632;
 
@@ -916,6 +917,9 @@ where
             remaining_key_lease_time_total: Some(0),
             ..Default::default()
         };
+        let mut srp_server_services: Vec<fidl_fuchsia_lowpan_experimental::SrpServerService> =
+            Vec::new();
+        let mut srp_server_hosts: Vec<fidl_fuchsia_lowpan_experimental::SrpServerHost> = Vec::new();
         for srp_host in ot.srp_server_hosts() {
             if srp_host.is_deleted() {
                 *hosts_registration.deleted_count.get_or_insert(0) += 1;
@@ -932,9 +936,36 @@ where
                 *hosts_registration.remaining_key_lease_time_total.get_or_insert(0) +=
                     lease_info.remaining_key_lease().into_nanos();
             }
+            // SRP host dump info.
+            let host = fidl_fuchsia_lowpan_experimental::SrpServerHost {
+                name: Some(match srp_host.full_name_cstr().to_str() {
+                    Ok(name) => name.to_string(),
+                    Err(e) => {
+                        warn!(tag = "api"; "fail to convert the UTF-8 host name {:?}.", e);
+                        format!("invalid host name: {:?}", srp_host.full_name_cstr())
+                    }
+                }),
+                deleted: Some(srp_host.is_deleted()),
+                addresses: Some(
+                    srp_host
+                        .addresses()
+                        .iter()
+                        .take(16) // Limit the number of address to 16 per the FIDL definition.
+                        .map(|addr| fidl_fuchsia_net::Ipv6Address { addr: addr.octets() })
+                        .collect::<Vec<_>>(),
+                ),
+                ..Default::default()
+            };
+            // Ensure the number of registered host dump entries does not exceed the limit (64).
+            if srp_server_hosts.len() < 64 {
+                srp_server_hosts.push(host.clone());
+            }
+
             for srp_service in srp_host.services() {
+                let mut service = fidl_fuchsia_lowpan_experimental::SrpServerService::default();
                 if srp_service.is_deleted() {
                     *services_registration.deleted_count.get_or_insert(0) += 1;
+                    service.deleted = Some(true);
                 } else {
                     *services_registration.fresh_count.get_or_insert(0) += 1;
                     let mut lease_info = SrpServerLeaseInfo::default();
@@ -947,7 +978,83 @@ where
                         lease_info.remaining_lease().into_nanos();
                     *services_registration.remaining_key_lease_time_total.get_or_insert(0) +=
                         lease_info.remaining_key_lease().into_nanos();
+                    // SRP service dump info.
+                    service.instance_name = Some(match srp_service.instance_name_cstr().to_str() {
+                        Ok(name) => name.to_string(),
+                        Err(e) => {
+                            warn!(tag = "api"; "fail to convert the UTF-8 instance name {:?}.", e);
+                            format!("invalid instance name: {:?}", srp_service.instance_name_cstr())
+                        }
+                    });
+                    service.deleted = Some(false);
+                    service.subtypes = Some(
+                        srp_service
+                            .subtypes()
+                            .take(6) // Limit the number of subtypes to 6 per the FIDL definition.
+                            .filter_map(|service_name| {
+                                match ot.parse_label_from_subtype_service_name(service_name) {
+                                    Ok(label) => match label.to_str() {
+                                        Ok(s) => Some(s.to_string()),
+                                        Err(e) => {
+                                            warn!(
+                                                "Parsed subtype label is not valid UTF-8: {:?}",
+                                                e
+                                            );
+                                            Some(format!("invalid subtype: {:?}", label))
+                                        }
+                                    },
+                                    Err(e) => {
+                                        warn!(
+                                            "Failed to parse subtype label from {:?}: {:?}",
+                                            service_name, e
+                                        );
+                                        None
+                                    }
+                                }
+                            })
+                            .collect(),
+                    );
+                    service.port = Some(srp_service.port());
+                    service.priority = Some(srp_service.priority());
+                    service.weight = Some(srp_service.weight());
+                    service.ttl = Some(srp_service.ttl().into_nanos());
+                    service.lease = Some(lease_info.lease().into_nanos());
+                    service.key_lease = Some(lease_info.key_lease().into_nanos());
+                    service.txt_data = Some(
+                        srp_service
+                            .txt_entries()
+                            .filter_map(|entry| {
+                                let txt = match entry {
+                                    Ok(e) => e,
+                                    Err(err) => {
+                                        warn!("Error iterating TXT entries: {:?}", err);
+                                        return None;
+                                    }
+                                };
+                                let key = txt.key()?;
+                                let value = txt.value()?;
+                                // Ensure the key length does not exceed 64 bytes and the value
+                                // length does not exceed 253 bytes (DNS-SD/SRP limits).
+                                if key.len() <= 64 && value.len() <= 253 {
+                                    Some(fidl_fuchsia_lowpan_experimental::DnsTxtEntry {
+                                        key: Some(key.to_string()),
+                                        value: Some(value.to_vec()),
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    warn!(
+                                        "Skipping TXT entry: key length ({}) or value length ({}) exceeds limits.",
+                                        key.len(),
+                                        value.len()
+                                    );
+                                    None
+                                }
+                            })
+                            .collect(),
+                    );
+                    service.host = Some(host.clone());
                 }
+                srp_server_services.push(service);
             }
         }
 
@@ -1054,6 +1161,108 @@ where
         // Get the extended pan id of current Thread network.
         let extended_pan_id = u64::from_ne_bytes(ot.get_extended_pan_id().into_array());
 
+        // Get the list of peer BRs found in Network Data entries.
+        let border_routing_peers = ot
+            .border_routing_peer_get_iterator()
+            .take(64) // Limit the number of peers to 64 per the FIDL definition.
+            .map(|peer| fidl_fuchsia_lowpan_experimental::BorderRoutingPeer {
+                thread_rloc: Some(peer.rloc16().into()),
+                age: Some(
+                    fuchsia_async::MonotonicDuration::from_seconds(peer.age().into())
+                        .into_nanos()
+                        .try_into()
+                        .unwrap(),
+                ),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        // Get the list of discovered routers by Border Routing Manager on the infrastructure link.
+        let border_routing_routers = ot
+            .border_routing_router_get_iterator()
+            .take(64) // Limit the number of routers to 64 per the FIDL definition.
+            .map(|router| fidl_fuchsia_lowpan_experimental::BorderRoutingRouter {
+                address: Some(Ipv6Addr::from(router.address().octets()).to_string()),
+                duration_since_last_update: Some(
+                    fuchsia_async::MonotonicDuration::from_millis(
+                        router.msec_since_last_update().into(),
+                    )
+                    .into_nanos()
+                    .try_into()
+                    .unwrap(),
+                ),
+                age: Some(
+                    fuchsia_async::MonotonicDuration::from_seconds(router.age().into())
+                        .into_nanos()
+                        .try_into()
+                        .unwrap(),
+                ),
+                managed_address_config_flag: Some(router.managed_address_config_flag()),
+                other_config_flag: Some(router.other_config_flag()),
+                snac_router_flag: Some(router.snac_router_flag()),
+                is_local_device: Some(router.is_local_device()),
+                is_reachable: Some(router.is_reachable()),
+                is_peer_br: Some(router.is_peer_br()),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        // Get the active dataset.
+        let mut active_dataset = fidl_fuchsia_lowpan_experimental::OperationalDataset::default();
+        let mut operational_dataset = Default::default();
+        match ot.dataset_get_active(&mut operational_dataset) {
+            Ok(_) => {
+                if let Some(x) = operational_dataset.get_active_timestamp() {
+                    active_dataset.active_timestamp = Some(
+                        fuchsia_async::MonotonicDuration::from_seconds(x.as_secs() as i64)
+                            .into_nanos()
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
+                if let Some(x) = operational_dataset.get_network_name() {
+                    active_dataset.network_name = Some(x.to_vec());
+                }
+                if let Some(x) = operational_dataset.get_extended_pan_id() {
+                    active_dataset.extended_pan_id = Some(x.to_vec());
+                }
+                if let Some(x) = operational_dataset.get_mesh_local_prefix() {
+                    active_dataset.mesh_local_prefix = Some(x.octets().to_vec());
+                }
+                if let Some(x) = operational_dataset.get_pan_id() {
+                    active_dataset.pan_id = Some(x.into());
+                }
+                if let Some(x) = operational_dataset.get_channel() {
+                    active_dataset.channel = Some(x.into());
+                }
+                if let Some(x) = operational_dataset.get_channel_mask() {
+                    active_dataset.channel_mask = Some(x.into());
+                }
+                if let Some(x) = operational_dataset.get_security_policy() {
+                    let mut policy = fidl_fuchsia_lowpan_experimental::SecurityPolicy::default();
+                    policy.rotation_time = Some(x.get_rotation_time_in_hours());
+                    policy.obtain_network_key_enabled = Some(x.is_obtain_network_key_enabled());
+                    policy.native_commissioning_enabled = Some(x.is_native_commissioning_enabled());
+                    policy.routers_enabled = Some(x.is_routers_enabled());
+                    policy.external_commissioning_enabled =
+                        Some(x.is_external_commissioning_enabled());
+                    policy.autonomous_enrollment_enabled =
+                        Some(x.is_autonomous_enrollment_enabled());
+                    policy.network_key_provisioning_enabled =
+                        Some(x.is_network_key_provisioning_enabled());
+                    policy.toble_link_enabled = Some(x.is_toble_link_enabled());
+                    policy.nonccm_routers_enabled = Some(x.is_non_ccm_routers_enabled());
+                    policy.version_threshold_for_routing =
+                        Some(x.get_version_threshold_for_routing());
+                    active_dataset.security_policy = Some(policy);
+                }
+                // TODO: implement the "Wake-up channel".
+            }
+            Err(e) => {
+                warn!("Could not retrieve active dataset: {:?}", e);
+            }
+        }
+
         Ok(Telemetry {
             rssi: Some(ot.get_rssi()),
             partition_id: Some(ot.get_partition_id()),
@@ -1079,6 +1288,8 @@ where
                 response_counters: Some(ot.srp_server_get_response_counters().into_ext()),
                 hosts_registration: Some(hosts_registration),
                 services_registration: Some(services_registration),
+                hosts: Some(srp_server_hosts),
+                services: Some(srp_server_services),
                 ..Default::default()
             }),
             dnssd_counters: Some(ot.dnssd_get_counters().into_ext()),
@@ -1107,6 +1318,9 @@ where
             border_agent_counters,
             multi_ail_detected: Some(multi_ail_detected),
             extended_pan_id: Some(extended_pan_id),
+            border_routing_peers: Some(border_routing_peers),
+            border_routing_routers: Some(border_routing_routers),
+            active_dataset: Some(active_dataset),
             ..Default::default()
         })
     }

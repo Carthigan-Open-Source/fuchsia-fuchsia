@@ -14,6 +14,7 @@ use fuchsia_inspect_contrib::inspect_log;
 use fuchsia_inspect_contrib::nodes::{BoundedListNode, MonotonicTimeProperty, NodeTimeExt};
 use fuchsia_sync::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv6Addr;
 
 type IfaceId = String;
 
@@ -989,6 +990,136 @@ async fn monitor_device(name: String, iface_tree: Arc<IfaceTreeHolder>) -> Resul
                                         },
                                     );
                                 }
+                                if let Some(y) = x.hosts {
+                                    srp_server_info_child.record_child(
+                                        "hosts",
+                                        |srp_server_hosts_child| {
+                                            for (index, host) in y.iter().enumerate() {
+                                                srp_server_hosts_child.record_child(
+                                                    format!("host_{}", index),
+                                                    |host_node| {
+                                                        if let Some(z) = &host.name {
+                                                            host_node.record_string("name", z);
+                                                        }
+                                                        if let Some(z) = host.deleted {
+                                                            host_node
+                                                                .record_bool("deleted", z.into());
+                                                        }
+                                                        if let Some(z) = &host.addresses {
+                                                            let address_string = if z.is_empty() {
+                                                                "none".to_string()
+                                                            } else {
+                                                                z.iter()
+                                                                    .map(|a| {
+                                                                        format!(
+                                                                            "{}",
+                                                                            Ipv6Addr::from(a.addr)
+                                                                        )
+                                                                    })
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(", ")
+                                                            };
+                                                            host_node.record_string(
+                                                                "addresses",
+                                                                address_string,
+                                                            );
+                                                        };
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                                if let Some(y) = x.services {
+                                    srp_server_info_child.record_child(
+                                        "services",
+                                        |srp_server_services_child| {
+                                            for (index, service) in y.iter().enumerate() {
+                                                srp_server_services_child.record_child(
+                                                    format!("service_{}", index),
+                                                    |service_node| {
+                                                        if let Some(z) = &service.instance_name {
+                                                            service_node.record_string("instance_name", z);
+                                                        }
+                                                        if let Some(z) = service.deleted {
+                                                            service_node
+                                                                .record_bool("deleted", z.into());
+                                                        }
+                                                        if let Some(z) = &service.subtypes {
+                                                            let sub_types_string = if z.is_empty() {
+                                                                "none".to_string()
+                                                            } else {
+                                                                z.join(", ")
+                                                            };
+                                                            service_node.record_string(
+                                                                "subtypes", sub_types_string);
+                                                        };
+                                                        if let Some(z) = service.port {
+                                                            service_node.record_uint("port", z.into());
+                                                        }
+                                                        if let Some(z) = service.priority {
+                                                            service_node.record_uint("priority", z.into());
+                                                        }
+                                                        if let Some(z) = service.weight {
+                                                            service_node.record_uint("weight", z.into());
+                                                        }
+                                                        if let Some(z) = service.ttl {
+                                                            service_node.record_uint("ttl", z.try_into().unwrap_or(0));
+                                                        }
+                                                        if let Some(z) = service.lease {
+                                                            service_node.record_uint("lease", z.try_into().unwrap_or(0));
+                                                        }
+                                                        if let Some(z) = service.key_lease {
+                                                            service_node.record_uint("key_lease", z.try_into().unwrap_or(0));
+                                                        }
+                                                        if let Some(z) = &service.txt_data {
+                                                            let txt_data_string = if z.is_empty() {
+                                                                "none".to_string()
+                                                            } else {
+                                                                z.iter()
+                                                                    .filter_map(|entry| {
+                                                                        let key = entry.key.as_ref()?;
+                                                                        let val_bytes = entry.value.as_ref()?;
+                                                                        let value = val_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+                                                                        Some(format!("{}={}", key, value))
+                                                                    })
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(", ")
+                                                            };
+                                                            service_node.record_string("txt_data", txt_data_string);
+                                                        }
+                                                        if let Some(z) = &service.host {
+                                                            service_node.record_child("host", |host_child| {
+                                                                if let Some(w) = &z.name {
+                                                                    host_child.record_string("name", w);
+                                                                }
+                                                                if let Some(w) = z.deleted {
+                                                                    host_child.record_bool("deleted", w.into());
+                                                                }
+                                                                if let Some(w) = &z.addresses {
+                                                                    let address_string = if w.is_empty() {
+                                                                        "none".to_string()
+                                                                    } else {
+                                                                        w.iter()
+                                                                            .map(|a| {
+                                                                                format!(
+                                                                                    "{}",
+                                                                                    Ipv6Addr::from(a.addr)
+                                                                                )
+                                                                            })
+                                                                            .collect::<Vec<_>>()
+                                                                            .join(", ")
+                                                                    };
+                                                                    host_child.record_string("addresses", address_string);
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    );
+                                }
                             });
                         }
                         if let Some(x) = telemetry_data.leader_data {
@@ -1328,6 +1459,205 @@ async fn monitor_device(name: String, iface_tree: Arc<IfaceTreeHolder>) -> Resul
                         }
                         if let Some(x) = telemetry_data.extended_pan_id {
                             inspector.root().record_uint("extended_pan_id", x.into());
+                        }
+                        if let Some(x) = telemetry_data.border_routing_peers {
+                            inspector.root().record_child(
+                                "border_routing_peers",
+                                |br_peers_child| {
+                                    for (index, br_peer) in x.iter().enumerate() {
+                                        br_peers_child.record_child(
+                                            format!("peer_{}", index),
+                                            |br_peer_node| {
+                                                br_peer_node.record_uint(
+                                                    "thread_rloc",
+                                                    br_peer.thread_rloc.unwrap_or(0).into(),
+                                                );
+                                                br_peer_node.record_uint(
+                                                    "age",
+                                                    br_peer
+                                                        .age
+                                                        .unwrap_or(0)
+                                                        .try_into()
+                                                        .unwrap_or(0),
+                                                );
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                        }
+                        if let Some(x) = telemetry_data.border_routing_routers {
+                            inspector.root().record_child(
+                                "border_routing_routers",
+                                |br_routers_child| {
+                                    for (index, br_router) in x.iter().enumerate() {
+                                        br_routers_child.record_child(
+                                            format!("router_{}", index),
+                                            |br_router_node| {
+                                                br_router_node.record_string(
+                                                    "address",
+                                                    br_router
+                                                        .address
+                                                        .as_deref()
+                                                        .unwrap_or("unknown"),
+                                                );
+                                                br_router_node.record_uint(
+                                                    "duration_since_last_update",
+                                                    br_router
+                                                        .duration_since_last_update
+                                                        .unwrap_or(0)
+                                                        .try_into()
+                                                        .unwrap_or(0),
+                                                );
+                                                br_router_node.record_uint(
+                                                    "age",
+                                                    br_router
+                                                        .age
+                                                        .unwrap_or(0)
+                                                        .try_into()
+                                                        .unwrap_or(0),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "managed_address_config_flag",
+                                                    br_router
+                                                        .managed_address_config_flag
+                                                        .unwrap_or(false),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "other_config_flag",
+                                                    br_router.other_config_flag.unwrap_or(false),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "snac_router_flag",
+                                                    br_router.snac_router_flag.unwrap_or(false),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "is_local_device",
+                                                    br_router.is_local_device.unwrap_or(false),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "is_reachable",
+                                                    br_router.is_reachable.unwrap_or(false),
+                                                );
+                                                br_router_node.record_bool(
+                                                    "is_peer_br",
+                                                    br_router.is_peer_br.unwrap_or(false),
+                                                );
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                        }
+                        if let Some(x) = telemetry_data.active_dataset {
+                            inspector.root().record_child(
+                                "active_dataset",
+                                |active_dataset_child| {
+                                    if let Some(y) = x.active_timestamp {
+                                        active_dataset_child.record_uint(
+                                            "active_timestamp",
+                                            y.try_into().unwrap_or(0),
+                                        );
+                                    }
+                                    if let Some(y) = x.network_name {
+                                        active_dataset_child.record_string(
+                                            "network_name",
+                                            String::from_utf8(y)
+                                                .expect("Found invalid UTF-8")
+                                                .trim_matches(char::from(0)),
+                                        );
+                                    }
+                                    if let Some(y) = x.extended_pan_id {
+                                        active_dataset_child.record_string(
+                                            "extended_pan_id",
+                                            y.iter()
+                                                .map(|b| format!("{:02x}", b))
+                                                .collect::<String>(),
+                                        );
+                                    }
+                                    if let Some(y) = x.mesh_local_prefix {
+                                        let mut prefix = [0u8; 16];
+                                        prefix[..8].copy_from_slice(&y[..8]);
+                                        active_dataset_child.record_string(
+                                            "mesh_local_prefix",
+                                            format!("{}/64", Ipv6Addr::from(prefix)),
+                                        );
+                                    }
+                                    if let Some(y) = x.pan_id {
+                                        active_dataset_child.record_uint("pan_id", y.into());
+                                    }
+                                    if let Some(y) = x.channel {
+                                        active_dataset_child.record_uint("channel", y.into());
+                                    }
+                                    if let Some(y) = x.channel_mask {
+                                        active_dataset_child.record_uint("channel_mask", y.into());
+                                    }
+                                    if let Some(y) = x.security_policy {
+                                        active_dataset_child.record_child(
+                                            "security_policy",
+                                            |security_policy_child| {
+                                                if let Some(z) = y.rotation_time {
+                                                    security_policy_child
+                                                        .record_uint("rotation_time", z.into());
+                                                }
+                                                if let Some(z) = y.obtain_network_key_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "obtain_network_key_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.native_commissioning_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "native_commissioning_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.routers_enabled {
+                                                    security_policy_child
+                                                        .record_bool("routers_enabled", z.into());
+                                                }
+                                                if let Some(z) = y.external_commissioning_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "external_commissioning_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.autonomous_enrollment_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "autonomous_enrollment_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.network_key_provisioning_enabled
+                                                {
+                                                    security_policy_child.record_bool(
+                                                        "network_key_provisioning_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.toble_link_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "toble_link_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.nonccm_routers_enabled {
+                                                    security_policy_child.record_bool(
+                                                        "nonccm_routers_enabled",
+                                                        z.into(),
+                                                    );
+                                                }
+                                                if let Some(z) = y.version_threshold_for_routing {
+                                                    security_policy_child.record_uint(
+                                                        "version_threshold_for_routing",
+                                                        z.into(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    }
+                                },
+                            )
                         }
                     }
                     Err(e) => {
