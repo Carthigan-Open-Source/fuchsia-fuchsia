@@ -299,7 +299,8 @@ impl RemoteFs {
     pub(super) fn new(
         root: zx::Channel,
         root_rights: fio::Flags,
-    ) -> Result<(RemoteFs, Box<dyn FsNodeOps>, u64, Option<[u8; 16]>), Errno> {
+    ) -> Result<(RemoteFs, Box<dyn FsNodeOps>, zxio_node_attributes_t, Option<[u8; 16]>), Errno>
+    {
         let (client_end, server_end) = zx::Channel::create();
         let root_proxy = fio::DirectorySynchronousProxy::new(root);
         root_proxy
@@ -319,7 +320,6 @@ impl RemoteFs {
                 server_end,
             )
             .map_err(|_| errno!(EIO))?;
-
         // Use remote IDs if the filesystem is Fxfs which we know will give us unique IDs.  Hard
         // links need to resolve to the same underlying FsNode, so we can only support hard links if
         // the remote file system will give us unique IDs.  The IDs are also used as the key in
@@ -334,8 +334,6 @@ impl RemoteFs {
                 .map(|i| i.fs_type == fidl_fuchsia_fs::VfsType::Fxfs.into_primitive())
                 .unwrap_or(false);
 
-        // The OnRepresentation response will return an initial set of `attrs`, so create the node
-        // with `start_dirty=false`.
         let (remote_node, attrs, _) =
             create_with_on_representation(client_end.into(), Factory { assume_special: false })
                 .map_err(map_sync_io_client_error)?;
@@ -343,7 +341,7 @@ impl RemoteFs {
         Ok((
             RemoteFs { use_remote_ids, root_proxy, root_rights },
             remote_node,
-            attrs.id,
+            attrs,
             attrs.has.wrapping_key_id.then_some(attrs.wrapping_key_id),
         ))
     }
@@ -358,7 +356,7 @@ impl RemoteFs {
     where
         L: LockEqualOrBefore<FileOpsCore>,
     {
-        let (remotefs, root_node, node_id, wrapping_key_id) = RemoteFs::new(root, rights)?;
+        let (remotefs, root_node, attrs, wrapping_key_id) = RemoteFs::new(root, rights)?;
 
         if !rights.contains(fio::PERM_WRITABLE) {
             options.flags |= MountFlags::RDONLY;
@@ -372,11 +370,12 @@ impl RemoteFs {
             options,
         )?;
 
-        let info =
+        let mut info =
             FsNodeInfo { wrapping_key_id, ..FsNodeInfo::new(mode!(IFDIR, 0o777), FsCred::root()) };
+        update_info_from_attrs(&mut info, &attrs);
 
         if use_remote_ids {
-            fs.create_root_with_info(node_id, root_node, info);
+            fs.create_root_with_info(attrs.id, root_node, info);
         } else {
             let root_ino = fs.allocate_ino();
             fs.create_root_with_info(root_ino, root_node, info);
@@ -995,7 +994,6 @@ impl FsNodeOps for RemoteNode {
     fn update_attributes(
         &self,
         _locked: &mut Locked<FileOpsCore>,
-        _node: &FsNode,
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: zxio_node_attr_has_t,
