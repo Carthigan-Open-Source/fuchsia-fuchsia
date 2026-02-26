@@ -1,48 +1,48 @@
 [
     {
         "package": "chromium/fuchsia/host_tools/linux/amd64/chromedriver",
-        "version": "version:146.0.7633.0",
-        "instance_id": "Tq7huaAgqVDxoLz67IJ0D9P6IJ9bYPQMfmxOOz7BvtIC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "IwzqalL86coEIVeiIlR0UGlRmnHja5z8H3znrmuMmBsC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/debug-symbols",
-        "version": "version:146.0.7633.0",
-        "instance_id": "dDBYM3STDGnivWh8KewqKPBRfLlDamq9kyTr4o7rnwIC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "LxBzYfRSkPdCbtD-63cHslFFiIcPyI8QlJOsEQCIrTEC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/tests",
-        "version": "version:146.0.7633.0",
-        "instance_id": "zY603QnXgKjeo-zPXl5-i9T74WrefQt5VbeXkVsVL1kC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "LCR4JqzNHA52nEwz0c-ohjNFIE9ucEnj0Lok3TZhUUMC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/web_engine",
-        "version": "version:146.0.7633.0",
-        "instance_id": "CQy5l-WU0ebXO_0Bbr2gotJeR9sEqEjDWc0fIqLoPVYC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "xlQE_vEXuBBdvnuqb8cOYMG4Iq2t1IMb2FMhUQKgWfMC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/web_engine_shell",
-        "version": "version:146.0.7633.0",
-        "instance_id": "20c9kPo4zqugCL5hQkXMCHltMXgP211zsKCEWLKn3AsC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "VAZHiXh0ozCR5KYrwEoil1Kdk-NveKyVLOUvli09dwkC"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/debug-symbols",
-        "version": "version:146.0.7633.0",
-        "instance_id": "UkKlSXRl2FBRJH44-8uHR58y_BCAUZoWr-xXbU8z-u8C"
+        "version": "version:146.0.7680.36",
+        "instance_id": "Jqt_WDbvafZ_rc3LlXLhlCrNH8offA1a3v-kV8qUu6cC"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/tests",
-        "version": "version:146.0.7633.0",
-        "instance_id": "h9jO-hm9vlW4Q5CFRSEZlrSNKy3f5GPe-tFOSkG6hokC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "C7l5jMCsU-kDTMr9dyBDgVxbu3v7nSBDcF2MPITrRr8C"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/web_engine",
-        "version": "version:146.0.7633.0",
-        "instance_id": "q-Bvm9JHIJ5DsArjY_MoIaFZppX-6b6M4n8HhszlTMoC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "goq03b0FYtN0crV_DBPUvoasXIuG8e4ziN_mevT4DN8C"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/web_engine_shell",
-        "version": "version:146.0.7633.0",
-        "instance_id": "SSBRp-Ku2ObWnr8tsEsVssD_Xszr86Y7smJEZ8qJgqYC"
+        "version": "version:146.0.7680.36",
+        "instance_id": "0VYi-yhg2WXrJ1NZeVta0IKs1R0VmDkTld3Umgw-gXoC"
     },
     {
         "package": "fuchsia/cts/linux-amd64",
