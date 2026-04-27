@@ -1397,7 +1397,7 @@ impl FlushBatch {
                 // Zero out the tail.
                 if range.end > content_size {
                     let (head, tail) = slice.split_at_mut((range.end - content_size) as usize);
-                    head.fill(0);
+                    head.fill(0b01010101);
                     slice = tail;
                 }
                 dirty_ranges.push(range);
