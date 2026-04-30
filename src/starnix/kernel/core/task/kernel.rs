@@ -57,6 +57,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{VMADDR_CID_HOST, from_status_like_fdio};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
@@ -502,12 +503,16 @@ impl Kernel {
         // because the inspect node that owns this reference is owned by the kernel.
         let kernel = Arc::downgrade(&this);
         this.inspect_node.record_lazy_child("thread_groups", move || {
-            if let Some(kernel) = kernel.upgrade() {
-                let inspector = kernel.get_thread_groups_inspect();
-                async move { Ok(inspector) }.boxed()
-            } else {
-                async move { Err(anyhow::format_err!("kernel was dropped")) }.boxed()
+            let kernel = kernel.clone();
+            async move {
+                if let Some(kernel) = kernel.upgrade() {
+                    let inspector = kernel.get_thread_groups_inspect();
+                    Ok(inspector)
+                } else {
+                    Err(anyhow::format_err!("kernel was dropped"))
+                }
             }
+            .boxed()
         });
 
         let kernel = Arc::downgrade(&this);
@@ -880,6 +885,20 @@ impl Kernel {
                             );
                             node.record_string("state", format!("{scheduler_state:?}"));
                         });
+                    }
+                    if let Some(guard) = task.active_vfs_op.try_read() {
+                        if let Some(op) = &*guard {
+                            node.record_child("active_vfs_op", |node| {
+                                node.record_string("op", op.syscall);
+                                node.record_string("path", &op.path);
+                                node.record_int(
+                                    "duration_ms",
+                                    (zx::MonotonicInstant::get() - op.start_time).into_millis(),
+                                );
+                            });
+                        }
+                    } else {
+                        node.record_string("active_vfs_op", "blocked");
                     }
                 };
                 if task.tid == thread_group.leader {

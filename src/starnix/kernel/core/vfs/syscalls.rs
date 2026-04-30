@@ -5,7 +5,9 @@
 use crate::mm::{IOVecPtr, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::syscalls::time::{ITimerSpecPtr, TimeSpecPtr, TimeValPtr};
-use crate::task::{CurrentTask, EventHandler, ProcessEntryRef, ReadyItem, ReadyItemKey, Waiter};
+use crate::task::{
+    ActiveVfsOp, CurrentTask, EventHandler, ProcessEntryRef, ReadyItem, ReadyItemKey, Waiter,
+};
 use crate::time::{Timeline, TimerWakeup};
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
@@ -23,7 +25,52 @@ use crate::vfs::{
     SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind, ValueOrSize, WdNumber,
     WhatToMount, XattrOp, checked_add_offset_and_length, new_memfd, new_zombie_pidfd, splice,
 };
-use starnix_logging::{log_trace, track_stub};
+use starnix_logging::{log_trace, log_warn, track_stub};
+
+struct VfsOpGuard<'a> {
+    task: &'a CurrentTask,
+    syscall: &'static str,
+    path: String,
+    start_time: zx::MonotonicInstant,
+}
+
+impl<'a> VfsOpGuard<'a> {
+    fn new(task: &'a CurrentTask, syscall: &'static str, path: impl Into<String>) -> Self {
+        let path = path.into();
+        let start_time = zx::MonotonicInstant::get();
+
+        // Record in Task for post-mortem analysis via Inspect (under thread_groups).
+        // This is extremely fast and has no global lock contention.
+        *task.active_vfs_op.write() = Some(ActiveVfsOp { syscall, path: path.clone(), start_time });
+
+        Self { task, syscall, path, start_time }
+    }
+}
+
+impl<'a> Drop for VfsOpGuard<'a> {
+    fn drop(&mut self) {
+        // Remove from task first.
+        *self.task.active_vfs_op.write() = None;
+
+        let end_time = zx::MonotonicInstant::get();
+        let duration = end_time - self.start_time;
+        let millis = duration.into_millis();
+        if millis > 2000 {
+            let name = self.task.command().to_string();
+            // Skip known noisy processes that block by design or are part of the diagnostic storm.
+            if !name.contains("vending") && !name.contains("perfetto") {
+                log_warn!(
+                    "[VFS_HANG_TRACE] [{}] END {} on {} ({}ms)",
+                    name,
+                    self.syscall,
+                    self.path,
+                    millis
+                );
+            }
+        }
+    }
+}
+
 use starnix_sync::{FileOpsCore, LockEqualOrBefore, Locked, Mutex, Unlocked};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::ownership::TempRef;
@@ -215,6 +262,7 @@ pub fn sys_read(
     address: UserAddress,
     length: usize,
 ) -> Result<usize, Errno> {
+    let _guard = VfsOpGuard::new(current_task, "read", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     file.read(
         locked,
@@ -231,6 +279,7 @@ pub fn sys_write(
     address: UserAddress,
     length: usize,
 ) -> Result<usize, Errno> {
+    let _guard = VfsOpGuard::new(current_task, "write", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     file.write(
         locked,
@@ -239,14 +288,12 @@ pub fn sys_write(
     )
     .map_eintr(|| errno!(ERESTARTSYS))
 }
-
 pub fn sys_close(
     _locked: &mut Locked<Unlocked>,
     current_task: &CurrentTask,
     fd: FdNumber,
 ) -> Result<(), Errno> {
-    current_task.live().files.close(fd)?;
-    Ok(())
+    current_task.live().files.close(fd)
 }
 
 pub fn sys_close_range(
@@ -480,6 +527,7 @@ pub fn sys_pread64(
     length: usize,
     offset: off_t,
 ) -> Result<usize, Errno> {
+    let _guard = VfsOpGuard::new(current_task, "pread64", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     let offset = offset.try_into().map_err(|_| errno!(EINVAL))?;
     file.read_at(
@@ -498,6 +546,7 @@ pub fn sys_pwrite64(
     length: usize,
     offset: off_t,
 ) -> Result<usize, Errno> {
+    let _guard = VfsOpGuard::new(current_task, "pwrite64", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     let offset = offset.try_into().map_err(|_| errno!(EINVAL))?;
     file.write_at(
@@ -524,6 +573,7 @@ fn do_readv(
         track_stub!(TODO("https://fxbug.dev/322875072"), "preadv2 flags", flags);
     }
     let file = current_task.get_file(fd)?;
+    let _guard = VfsOpGuard::new(current_task, "readv", format!("fd={}", fd));
     let iovec = current_task.read_iovec(iovec_addr, iovec_count)?;
     let mut data = UserBuffersOutputBuffer::unified_new(current_task, iovec)?;
     if let Some(offset) = offset {
@@ -590,6 +640,7 @@ fn do_writev(
     }
 
     let file = current_task.get_file(fd)?;
+    let _guard = VfsOpGuard::new(current_task, "writev", format!("fd={}", fd));
     let iovec = current_task.read_iovec(iovec_addr, iovec_count)?;
     let mut data = UserBuffersInputBuffer::unified_new(current_task, iovec)?;
     let res = if let Some(offset) = offset {
@@ -873,6 +924,7 @@ pub fn sys_openat(
     flags: u32,
     mode: FileMode,
 ) -> Result<FdNumber, Errno> {
+    let _guard = VfsOpGuard::new(current_task, "openat", user_path.to_string());
     do_openat(locked, current_task, dir_fd, user_path, flags, mode, ResolveFlags::empty())
 }
 
@@ -1077,6 +1129,7 @@ pub fn sys_fstatat64(
     buffer: StatPtr,
     flags: u32,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "fstatat64", user_path.to_string());
     let lookup_flags =
         LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)?;
     let result = match lookup_at(locked, current_task, dir_fd, user_path, lookup_flags) {
@@ -1105,8 +1158,9 @@ pub fn sys_statx(
     user_path: UserCString,
     flags: u32,
     mask: u32,
-    statxbuf: UserRef<statx>,
+    statx_ref: UserRef<statx>,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "statx", user_path.to_string());
     let statx_flags = StatxFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
     if statx_flags & (StatxFlags::AT_STATX_FORCE_SYNC | StatxFlags::AT_STATX_DONT_SYNC)
         == (StatxFlags::AT_STATX_FORCE_SYNC | StatxFlags::AT_STATX_DONT_SYNC)
@@ -1128,7 +1182,7 @@ pub fn sys_statx(
             }
             Err(e) => return Err(e),
         };
-    current_task.write_object(statxbuf, &result)?;
+    current_task.write_object(statx_ref, &result)?;
     Ok(())
 }
 
@@ -1201,6 +1255,7 @@ pub fn sys_mkdirat(
     user_path: UserCString,
     mode: FileMode,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "mkdirat", user_path.to_string());
     let path = current_task.read_path(user_path)?;
 
     if path.is_empty() {
@@ -1294,6 +1349,7 @@ pub fn sys_unlinkat(
     user_path: UserCString,
     flags: u32,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "unlinkat", user_path.to_string());
     if flags & !AT_REMOVEDIR != 0 {
         return error!(EINVAL);
     }
@@ -1320,6 +1376,11 @@ pub fn sys_renameat2(
     new_user_path: UserCString,
     flags: u32,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(
+        current_task,
+        "renameat2",
+        format!("{} -> {}", old_user_path, new_user_path),
+    );
     let flags = RenameFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
     if flags.intersects(RenameFlags::INTERNAL) {
         return error!(EINVAL);
@@ -1928,6 +1989,7 @@ pub fn sys_mount(
     flags: u32,
     data_addr: UserCString,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "mount", target_addr.to_string());
     security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
 
     let flags = MountFlags::from_bits(flags).ok_or_else(|| {
@@ -2090,6 +2152,7 @@ pub fn sys_umount2(
     target_addr: UserCString,
     flags: u32,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "umount2", target_addr.to_string());
     security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
 
     let unmount_flags = UnmountFlags::from_bits(flags).ok_or_else(|| {
@@ -2825,6 +2888,7 @@ pub fn sys_flock(
     fd: FdNumber,
     operation: u32,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "flock", format!("fd={}, op={}", fd, operation));
     let file = current_task.get_file(fd)?;
     let operation = FlockOperation::from_flags(operation)?;
     security::check_file_lock_access(current_task, &file)?;
@@ -2832,6 +2896,7 @@ pub fn sys_flock(
 }
 
 pub fn sys_sync(locked: &mut Locked<Unlocked>, current_task: &CurrentTask) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "sync", "all mounts");
     current_task.kernel().mounts.sync_all(locked, current_task)
 }
 
@@ -2840,6 +2905,7 @@ pub fn sys_syncfs(
     current_task: &CurrentTask,
     fd: FdNumber,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "syncfs", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     file.fs.sync(locked, current_task)
 }
@@ -2849,6 +2915,7 @@ pub fn sys_fsync(
     current_task: &CurrentTask,
     fd: FdNumber,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "fsync", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     file.sync(current_task)
 }
@@ -2858,6 +2925,7 @@ pub fn sys_fdatasync(
     current_task: &CurrentTask,
     fd: FdNumber,
 ) -> Result<(), Errno> {
+    let _guard = VfsOpGuard::new(current_task, "fdatasync", format!("fd={}", fd));
     let file = current_task.get_file(fd)?;
     file.data_sync(current_task)
 }

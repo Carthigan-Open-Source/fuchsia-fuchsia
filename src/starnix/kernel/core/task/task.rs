@@ -49,6 +49,13 @@ use std::sync::{Arc, Weak};
 use std::{cmp, fmt};
 use zx::{Signals, Task as _};
 
+#[derive(Debug, Clone)]
+pub struct ActiveVfsOp {
+    pub syscall: &'static str,
+    pub path: String,
+    pub start_time: zx::MonotonicInstant,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExitStatus {
     Exit(u8),
@@ -985,6 +992,9 @@ pub struct Task {
     /// Tell you whether you are tracing syscall entry / exit without a lock.
     pub trace_syscalls: AtomicBool,
 
+    /// Currently active VFS operation, if any.
+    pub active_vfs_op: RwLock<Option<ActiveVfsOp>>,
+
     // The pid directory, so it doesn't have to be generated and thrown away on every access.
     // See https://fxbug.dev/291962828 for details.
     pub proc_pid_directory_cache: Mutex<Option<FsNodeHandle>>,
@@ -1169,6 +1179,7 @@ impl Task {
                 ),
                 seccomp_filter_state,
                 trace_syscalls: AtomicBool::new(false),
+                active_vfs_op: RwLock::new(None),
                 proc_pid_directory_cache: Mutex::new(None),
             };
 
