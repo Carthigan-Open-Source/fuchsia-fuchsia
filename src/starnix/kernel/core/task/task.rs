@@ -216,10 +216,6 @@ impl TaskMutableState {
         self.no_new_privs = true;
     }
 
-    pub fn get_timerslack<T: zx::Timeline>(&self) -> zx::Duration<T> {
-        zx::Duration::from_nanos(self.timerslack_ns as i64)
-    }
-
     /// Sets the current timerslack of the task to `ns`.
     ///
     /// If `ns` is zero, the current timerslack gets reset to the task's default timerslack.
@@ -1400,6 +1396,15 @@ impl Task {
             scheduler_state.normal_priority = nice;
             Ok(())
         })
+    }
+
+    pub fn get_timerslack<T: zx::Timeline>(&self) -> zx::Duration<T> {
+        // Under Linux, real-time scheduled tasks (FIFO or RoundRobin) do not use
+        // timer slack to ensure maximum precision and avoid jank.
+        if self.scheduler_state.lock().is_realtime() {
+            return zx::Duration::ZERO;
+        }
+        zx::Duration::from_nanos(self.read().timerslack_ns as i64)
     }
 
     /// Update the task's thread's role based on its current scheduler state without making any

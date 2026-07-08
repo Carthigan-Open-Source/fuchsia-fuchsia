@@ -176,13 +176,20 @@ impl fbl::WavlTreeAugmentedInvariantObserverTraits for MinRelativeDeadlineTraits
     unsafe fn get_node_value(node: &Self::Target) -> Self::Value {
         // SAFETY: Per this hook's contract, `node` is either blocked in the queue being operated
         // on (whose lock is held) or its own thread lock is held; either excludes concurrent
-        // mutation of its effective profile. The reference is only used with the
-        // `effective_profile_*` accessors and does not escape this function.
+        // mutation of its scheduler state. The reference does not escape this function.
+        //
+        // Read the deadline parameters directly from the synchronously updated base profile and
+        // inherited values, rather than the cached effective profile (which may be dirty if a
+        // running thread inherited deadline pressure and blocked before rescheduling).
+        //
+        // TODO(fifo_tier prototype): This goes beyond the documented contract of
+        // `Thread::scheduler_state_unchecked`, which only permits the `effective_profile_*`
+        // accessors under the wait queue lock. `min_inheritable_relative_deadline` also reads the
+        // base profile and inherited values; confirm those cannot change concurrently while only
+        // the wait queue lock (and not the thread lock) is held, or restructure to stay within
+        // the contract.
         let scheduler_state = unsafe { node.scheduler_state_unchecked() };
-        if scheduler_state.effective_profile_is_deadline() {
-            return scheduler_state.effective_profile_deadline_ns();
-        }
-        DurationMono::INFINITE
+        scheduler_state.min_inheritable_relative_deadline()
     }
 
     unsafe fn get_subtree_value(node: &Self::Target) -> Self::Value {
@@ -624,6 +631,19 @@ impl WaitQueueCollection {
         SchedDuration::from_raw(
             unsafe { *root_thread.wait_queue_state.subtree_min_deadline.get() }.0,
         )
+    }
+
+    /// The current maximum inheritable FIFO tier of the set of blocked threads.
+    #[inline]
+    pub(crate) fn max_inheritable_fifo_tier(&self) -> i32 {
+        let mut max_tier = 0;
+        for thread in self.threads.iter() {
+            // SAFETY: Each thread is a member of this collection and, by the safety invariant,
+            // the queue lock is held, which excludes concurrent mutation of its scheduler state.
+            let scheduler_state = unsafe { thread.scheduler_state_unchecked() };
+            max_tier = max_tier.max(scheduler_state.max_inheritable_fifo_tier());
+        }
+        max_tier
     }
 
     /// Peeks at the first [`Thread`] in the collection.

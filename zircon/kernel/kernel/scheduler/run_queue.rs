@@ -12,18 +12,23 @@ use super::profile::{
 };
 use super::{
     Affine, COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
-    K_CPU_UTILIZATION_LIMIT, K_DEFAULT_FAIR_PERIOD, K_MIN_FAIR_UTILIZATION,
-    K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
-    LOCAL_KTRACE_LEVEL, Placement, SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration,
-    SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, Slope,
-    ZX_TIME_INFINITE, enable_new_wakeup_accounting, peek_active_mask, placement_to_str, sched_s,
-    scheduler_get, thread_name, variable_demand_reservation_enabled,
+    K_CPU_UTILIZATION_LIMIT, K_DEFAULT_FAIR_PERIOD, K_FIFO_RESERVATION_DURATION,
+    K_MIN_FAIR_UTILIZATION, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
+    K_THREAD_UTILIZATION_MAX, LOCAL_KTRACE_LEVEL, Placement, QueueLockGuard,
+    SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration, SchedProcessingRate, SchedTime,
+    SchedUtilization, SchedWeight, Scheduler, Slope, ZX_TIME_INFINITE,
+    enable_new_wakeup_accounting, peek_active_mask, placement_to_str, sched_s, scheduler_get,
+    thread_name, variable_demand_reservation_enabled,
 };
 use crate::counters::define_kcounter;
+use crate::kconcurrent::ChainLockTransaction;
+use crate::kernel::mp;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
 use crate::kernel::thread::Thread;
-use crate::kernel::types::{INVALID_CPU, cpu_num_t as CpuNum, cpu_num_to_mask};
+use crate::kernel::types::{
+    INVALID_CPU, cpu_num_t as CpuNum, cpu_num_to_mask, remove_cpu_from_mask,
+};
 use crate::{flow_id, ktrace};
 use core::pin::Pin;
 use fbl::{
@@ -388,6 +393,7 @@ impl Scheduler {
                 let cnt = (*sched_state).fair_run_queue.len()
                     + (*sched_state).critical_deadline_run_queue.len()
                     + (*sched_state).deadline_run_queue.len()
+                    + (*sched_state).fifo_run_queue.len()
                     + (if active_is_not_idle { 1 } else { 0 });
 
                 let effective_cpu_mask =
@@ -434,6 +440,10 @@ impl Scheduler {
         debug_assert_eq!(state.state, ThreadState::Ready);
         // SAFETY: `thread` is valid.
         debug_assert!(!unsafe { Thread::is_idle_ptr(thread) });
+
+        if state.effective_profile.is_fifo() {
+            return;
+        }
 
         let update_trace = local_ktrace_begin_scope!(
             DETAILED,
@@ -666,6 +676,30 @@ impl Scheduler {
                     debug_assert!(weight_total.raw_value() >= 0);
                     self.set_weight_total(weight_total);
                     self.update_fair_bandwidth_period(now);
+                } else if discipline == SchedDiscipline::Fifo {
+                    // Add a 10 ms reservation to `bandwidth_reservation_cache` when a FIFO
+                    // thread blocks locally so brief handoffs to fair threads do not drop the
+                    // CPU's processing rate.
+                    let fifo_util = EffectiveProfile::fifo_utilization_raw(ep_ptr);
+                    let mut utilization_to_remove = fifo_util;
+                    let allow_reservation = stolen_by == INVALID_CPU
+                        && (*state_ptr).state != ThreadState::Ready
+                        && (*state_ptr).state != ThreadState::Death;
+                    if self.power_level_control_is_enabled() && allow_reservation {
+                        let (withdraw, slot) = self.bandwidth_reservation_cache_add(
+                            Thread::tid_ptr(thread),
+                            now + K_FIFO_RESERVATION_DURATION,
+                            utilization_to_remove,
+                        );
+                        utilization_to_remove = withdraw;
+                        if let Some(slot) = slot {
+                            (*state_ptr).deadline_reservation_cpu = self.this_cpu() as u8;
+                            (*state_ptr).deadline_reservation_slot = slot as u8;
+                            (*state_ptr).deadline_reservation_utilization = fifo_util;
+                        }
+                    }
+                    let delta_util = SchedUtilization::from_raw(-utilization_to_remove.raw_value());
+                    self.update_total_deadline_utilization(delta_util);
                 } else {
                     // Add the thread to the bandwidth demand cache and adjust the total
                     // demand if there was an eviction of another active entry. If the thread
@@ -834,6 +868,23 @@ impl Scheduler {
                             (*state_ptr).finish_time = now + period;
                         }
                     }
+                } else if (*state_ptr).effective_profile.is_fifo() {
+                    if dropped_variable_reservation.raw_value() > 0 {
+                        self.trace_fair_demand();
+                    }
+                    let utilization_to_remove = if self.power_level_control_is_enabled() {
+                        self.bandwidth_reservation_cache_remove(Thread::tid_ptr(thread))
+                    } else {
+                        SchedUtilization::from_raw(0)
+                    };
+                    (*state_ptr).time_slice_ns = SchedDuration::from_raw(ZX_TIME_INFINITE);
+                    (*state_ptr).time_slice_used_ns = SchedDuration::from_raw(0);
+                    if (*state_ptr).finish_time != SchedTime::from_raw(ZX_TIME_INFINITE) {
+                        (*state_ptr).start_time = now;
+                        (*state_ptr).finish_time = SchedTime::from_raw(ZX_TIME_INFINITE);
+                    }
+                    let fifo_util = (*state_ptr).effective_profile.fifo_utilization();
+                    self.update_total_deadline_utilization(fifo_util - utilization_to_remove);
                 } else {
                     // The thread blocked as a fair thread and wakes as a deadline thread (via
                     // inheritance or a profile change). The fair branch above refreshes the
@@ -1024,6 +1075,28 @@ impl Scheduler {
         out
     }
 
+    /// Returns true if there is at least one eligible critical deadline thread in
+    /// the critical deadline run queue.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    unsafe fn is_critical_deadline_thread_eligible(&self, eligible_time: SchedTime) -> bool {
+        // SAFETY: `queue_lock_` is held by the caller, which guards the critical
+        // deadline run queue and the `start_time` of threads enqueued in it.
+        unsafe {
+            let critical_queue = self.critical_deadline_queue();
+            if let Some(front_ref) = (*critical_queue).front() {
+                let front = core::ptr::from_ref(front_ref).cast_mut();
+                self.assert_in_run_queue(front);
+                let state_ptr = Thread::scheduler_state_raw(front);
+                if (*state_ptr).start_time <= eligible_time {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     /// Returns true if there is at least one eligible deadline thread in the
     /// run queue.
     ///
@@ -1087,6 +1160,54 @@ impl Scheduler {
         }
     }
 
+    /// Dequeues the eligible critical deadline thread with the earliest deadline.
+    /// The caller must ensure that there is at least one eligible thread in the
+    /// critical deadline run queue.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    unsafe fn dequeue_critical_deadline_thread(&self, eligible_time: SchedTime) -> DequeueResult {
+        let trace = local_ktrace_begin_scope!(DETAILED, "dequeue_critical_deadline_thread");
+        // SAFETY: `queue_lock_` is held by the caller, which guards the critical
+        // deadline run queue and the SOVs of threads enqueued in this scheduler.
+        unsafe {
+            let critical_queue = self.critical_deadline_queue_mut();
+            debug_assert!(!(*critical_queue).is_empty());
+
+            let eligible_thread =
+                self.find_earliest_eligible_thread(&*critical_queue, eligible_time, accept_all);
+            debug_assert!(
+                !eligible_thread.is_null(),
+                "eligible_time={}",
+                eligible_time.raw_value()
+            );
+
+            pin_run_queue(critical_queue).erase_raw(eligible_thread);
+            self.trace_thread_queue_event(
+                ktrace::resolve_string!("tqe_deque_deadline"),
+                eligible_thread,
+            );
+            debug_assert_eq!(
+                (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
+                QueueDisposition::Associated
+            );
+
+            let state_ptr = Thread::scheduler_state_raw(eligible_thread);
+            let start_time = (*state_ptr).start_time;
+            let finish_time = (*state_ptr).finish_time;
+            if finish_time <= eligible_time {
+                COUNTER_DEADLINE_PAST.add(1);
+            }
+
+            ktrace::end_scope!(
+                trace,
+                "start time" => start_time,
+                "finish time" => finish_time,
+            );
+
+            DequeueResult::from_thread(eligible_thread)
+        }
+    }
     /// Dequeues the eligible thread with the earliest deadline. The caller must
     /// ensure that there is at least one eligible thread in either the critical
     /// deadline run queue or the deadline run queue.
@@ -1107,17 +1228,15 @@ impl Scheduler {
             let critical_thread =
                 self.find_earliest_eligible_thread(&*critical_queue, eligible_time, accept_all);
 
-            let is_oversubscribed = self.normalized_utilization() > K_CPU_UTILIZATION_LIMIT;
-
-            let eligible_thread = if is_oversubscribed && !critical_thread.is_null() {
+            let eligible_thread = if !critical_thread.is_null() {
                 critical_thread
             } else {
                 let normal_thread =
                     self.find_earliest_eligible_thread(&*deadline_queue, eligible_time, accept_all);
                 // There must be at least one eligible deadline thread, whether critical or
                 // normal.
-                debug_assert!(!critical_thread.is_null() || !normal_thread.is_null());
-                self.earliest_deadline_thread(critical_thread, normal_thread)
+                debug_assert!(!normal_thread.is_null());
+                normal_thread
             };
 
             debug_assert!(
@@ -1375,6 +1494,193 @@ impl Scheduler {
         }
     }
 
+    unsafe fn dequeue_fifo_thread(&self) -> DequeueResult {
+        let _trace = local_ktrace_begin_scope!(DETAILED, "dequeue_fifo_thread");
+        unsafe {
+            let fifo_queue = self.fifo_run_queue_mut();
+            let eligible_thread = (*fifo_queue)
+                .front()
+                .map_or(core::ptr::null_mut(), |t| core::ptr::from_ref(t).cast_mut());
+            debug_assert!(!eligible_thread.is_null());
+            pin_fifo_run_queue(fifo_queue).erase_raw(eligible_thread);
+            self.trace_thread_queue_event(
+                ktrace::resolve_string!("tqe_deque_fifo"),
+                eligible_thread,
+            );
+            debug_assert_eq!(
+                (*Thread::scheduler_queue_state_raw(eligible_thread)).disposition(),
+                QueueDisposition::Associated
+            );
+            DequeueResult::from_thread(eligible_thread)
+        }
+    }
+
+    pub(super) unsafe fn should_fifo_preempt_active(
+        thread: *const Thread,
+        active: *const Thread,
+    ) -> bool {
+        unsafe {
+            if active.is_null() || Thread::is_idle_ptr(active) {
+                return true;
+            }
+            let active_ep =
+                &raw const (*Thread::scheduler_state_raw(active.cast_mut())).effective_profile;
+            let active_disc = EffectiveProfile::discipline_raw(active_ep);
+            if active_disc == SchedDiscipline::Fair {
+                return true;
+            }
+            if active_disc == SchedDiscipline::Deadline {
+                return !(*active_ep).critical;
+            }
+            if active_disc == SchedDiscipline::Fifo {
+                let thread_ep =
+                    &raw const (*Thread::scheduler_state_raw(thread.cast_mut())).effective_profile;
+                return EffectiveProfile::fifo_tier_raw(thread_ep)
+                    > EffectiveProfile::fifo_tier_raw(active_ep);
+            }
+            false
+        }
+    }
+
+    pub(super) unsafe fn should_deadline_preempt_active(
+        &self,
+        thread: *const Thread,
+        active: *const Thread,
+        now: SchedTime,
+    ) -> bool {
+        unsafe {
+            let thread_state = Thread::scheduler_state_raw(thread.cast_mut());
+            if (*thread_state).start_time > now {
+                return false;
+            }
+            if active.is_null() || Thread::is_idle_ptr(active) {
+                return true;
+            }
+            let active_state = Thread::scheduler_state_raw(active.cast_mut());
+            let active_ep = &raw const (*active_state).effective_profile;
+            let active_disc = EffectiveProfile::discipline_raw(active_ep);
+            if active_disc == SchedDiscipline::Fair {
+                return true;
+            }
+            if active_disc == SchedDiscipline::Fifo {
+                return self.is_critical_deadline_thread(thread);
+            }
+            if active_disc == SchedDiscipline::Deadline {
+                if self.is_critical_deadline_thread(thread)
+                    && !self.is_critical_deadline_thread(active)
+                {
+                    return true;
+                }
+                if !self.is_critical_deadline_thread(thread)
+                    && self.is_critical_deadline_thread(active)
+                {
+                    return false;
+                }
+                if (*thread_state).finish_time < (*active_state).finish_time {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    pub(super) unsafe fn notify_fair_cpu_to_steal_fifo(thread: *mut Thread, exclude_cpu: CpuNum) {
+        unsafe {
+            let online_mask = mp::get_online_mask() & !cpu_num_to_mask(exclude_cpu);
+            let active_mask = peek_active_mask();
+            let allowed_mask = SchedulerState::get_effective_cpu_mask_raw(
+                Thread::scheduler_state_raw(thread),
+                active_mask,
+            );
+            let mut target_mask = online_mask & allowed_mask;
+            while target_mask != 0 {
+                let cpu = remove_cpu_from_mask(&mut target_mask);
+                let target = scheduler_get(cpu);
+                let target_state = (*target).state.get();
+                let active = core::ptr::addr_of!((*target_state).active_thread).read_volatile();
+                if !active.is_null() {
+                    let active_ep =
+                        &raw const (*Thread::scheduler_state_raw(active)).effective_profile;
+                    let disc = EffectiveProfile::discipline_raw(active_ep);
+                    if disc == SchedDiscipline::Fair
+                        || (disc == SchedDiscipline::Deadline && !(*active_ep).critical)
+                    {
+                        (*target_state)
+                            .steal_fifo_pending
+                            .store(true, core::sync::atomic::Ordering::Release);
+                        mp::reschedule(cpu_num_to_mask(cpu), 0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn steal_fifo_work(&self, now: SchedTime) -> DequeueResult {
+        let current_cpu = self.this_cpu();
+        let current_cpu_mask = cpu_num_to_mask(current_cpu);
+        let active_cpu_mask = peek_active_mask();
+
+        let search_set = &PerCpu::get_current().search_set;
+
+        for entry in search_set.const_iterator() {
+            if entry.cpu != current_cpu && (active_cpu_mask & cpu_num_to_mask(entry.cpu)) != 0 {
+                let scheduler = unsafe { scheduler_get(entry.cpu) };
+                let _guard = unsafe { QueueLockGuard::acquire(scheduler) };
+
+                if unsafe {
+                    !(*scheduler).is_scheduler_active_locked()
+                        || (*(*scheduler).fifo_run_queue()).is_empty()
+                } {
+                    continue;
+                }
+
+                let check_affinity = |thread: *mut Thread| -> bool {
+                    let effective_cpu_mask = unsafe {
+                        SchedulerState::get_effective_cpu_mask_raw(
+                            Thread::scheduler_state_raw(thread),
+                            active_cpu_mask,
+                        )
+                    };
+                    (current_cpu_mask & effective_cpu_mask) != 0
+                };
+
+                let mut thread: *mut Thread = core::ptr::null_mut();
+                for candidate_ref in unsafe { &*(*scheduler).fifo_run_queue() }.iter() {
+                    let candidate = core::ptr::from_ref(candidate_ref).cast_mut();
+                    if !unsafe { Thread::has_migrate_fn_ptr(candidate) }
+                        && check_affinity(candidate)
+                    {
+                        thread = candidate;
+                        break;
+                    }
+                }
+
+                if !thread.is_null() {
+                    unsafe {
+                        debug_assert_eq!(
+                            (*Thread::scheduler_queue_state_raw(thread)).disposition(),
+                            QueueDisposition::Enqueued
+                        );
+                        pin_fifo_run_queue((*scheduler).fifo_run_queue_mut()).erase_raw(thread);
+                        (*scheduler).remove(now, thread, current_cpu);
+                        (*scheduler).trace_thread_queue_event(
+                            ktrace::resolve_string!("tqe_deque_steal_work"),
+                            thread,
+                        );
+                        debug_assert_eq!(
+                            (*Thread::scheduler_queue_state_raw(thread)).disposition(),
+                            QueueDisposition::Stolen
+                        );
+                    }
+                    return DequeueResult::from_thread(thread);
+                }
+            }
+        }
+
+        DequeueResult::empty()
+    }
+
     /// Adds a thread to the run queue tree. The thread must be active on this
     /// CPU.
     ///
@@ -1441,6 +1747,7 @@ impl Scheduler {
             }
 
             let is_fair = (*state_ptr).effective_profile.is_fair();
+            let is_fifo = (*state_ptr).effective_profile.is_fifo();
             let is_critical = (*state_ptr).effective_profile.critical;
 
             // Insert the thread into the appropriate run queue.
@@ -1452,6 +1759,14 @@ impl Scheduler {
 
                 let fair_queue = self.fair_run_queue_mut();
                 pin_run_queue(fair_queue).insert_raw(thread);
+            } else if is_fifo {
+                let fifo_queue = self.fifo_run_queue_mut();
+                pin_fifo_run_queue(fifo_queue).insert_raw(thread);
+                if self.is_scheduler_active_locked()
+                    && !Self::should_fifo_preempt_active(thread, (*self.state.get()).active_thread)
+                {
+                    Self::notify_fair_cpu_to_steal_fifo(thread, self.this_cpu());
+                }
             } else {
                 let queue = if is_critical {
                     self.critical_deadline_queue_mut()
@@ -1487,21 +1802,19 @@ impl Scheduler {
             debug_assert!((*Thread::scheduler_queue_state_raw(thread)).in_queue());
             let state_ptr = Thread::scheduler_state_raw(thread);
             let is_fair = (*state_ptr).effective_profile.is_fair();
+            let is_fifo = (*state_ptr).effective_profile.is_fifo();
             let is_critical = (*state_ptr).effective_profile.critical;
 
-            let queue = if is_fair {
-                self.fair_run_queue_mut()
-            } else if is_critical {
-                self.critical_deadline_queue_mut()
-            } else {
-                self.deadline_queue_mut()
-            };
-
-            pin_run_queue(queue).erase_raw(thread);
-
             if is_fair {
+                pin_run_queue(self.fair_run_queue_mut()).erase_raw(thread);
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
                 self.variable_to_monotonic_in_place(&mut (*state_ptr).finish_time);
+            } else if is_fifo {
+                pin_fifo_run_queue(self.fifo_run_queue_mut()).erase_raw(thread);
+            } else if is_critical {
+                pin_run_queue(self.critical_deadline_queue_mut()).erase_raw(thread);
+            } else {
+                pin_run_queue(self.deadline_queue_mut()).erase_raw(thread);
             }
         }
     }
@@ -1534,6 +1847,16 @@ impl Scheduler {
     unsafe fn dequeue_thread(&self, now: SchedTime) -> EvaluateResult {
         // SAFETY: `queue_lock_` is held by the caller.
         unsafe {
+            if self.is_critical_deadline_thread_eligible(now) {
+                let res = self.dequeue_critical_deadline_thread(now);
+                return EvaluateResult::selected(res);
+            }
+
+            if !(*self.fifo_run_queue()).is_empty() {
+                let res = self.dequeue_fifo_thread();
+                return EvaluateResult::selected(res);
+            }
+
             // During a relief cool-down, fair threads run ahead of deadline threads until they
             // have had their share of the window. See `fair_relief_owed`.
             if self.fair_relief_selects_fair(now) {
@@ -1550,6 +1873,16 @@ impl Scheduler {
             if self.is_deadline_thread_eligible(now) {
                 let res = self.dequeue_deadline_thread(now);
                 return EvaluateResult::selected(res);
+            }
+
+            {
+                self.unlock_queue();
+                let _ = ChainLockTransaction::assert_active();
+                let fifo_res = self.steal_fifo_work(now);
+                self.lock_queue();
+                if !fifo_res.thread.is_null() {
+                    return EvaluateResult::selected(fifo_res);
+                }
             }
 
             let fair_queue = self.fair_run_queue();
@@ -1592,10 +1925,43 @@ impl Scheduler {
             let is_idle = Thread::is_idle_ptr(current_thread);
             let is_runnable = (*state_ptr).state == ThreadState::Ready;
             let is_deadline = (*state_ptr).effective_profile.is_deadline();
+            let is_critical_deadline = is_deadline && (*state_ptr).effective_profile.critical;
+            let is_fair = (*state_ptr).effective_profile.is_fair();
+            let is_fifo = (*state_ptr).effective_profile.is_fifo();
 
             if is_runnable && !is_idle && !current_is_migrating {
                 // Start a new activation, if necessary, before comparing with other threads.
                 self.update_activation(current_thread, now);
+
+                if (is_fair || (is_deadline && !is_critical_deadline))
+                    && (*self.state.get())
+                        .steal_fifo_pending
+                        .swap(false, core::sync::atomic::Ordering::Relaxed)
+                {
+                    let next = self.dequeue_thread(now);
+                    if next.status == EvaluateStatus::StealWork {
+                        let stolen = {
+                            let rate = self.processing_rate();
+                            self.unlock_queue();
+                            let _ = ChainLockTransaction::assert_active();
+                            let stolen = self.steal_work(now, rate);
+                            self.lock_queue();
+                            stolen
+                        };
+                        if !stolen.thread.is_null() {
+                            return EvaluateResult::selected(stolen);
+                        }
+                        return EvaluateResult::selected(DequeueResult::from_thread(
+                            current_thread,
+                        ));
+                    }
+                    if Thread::is_idle_ptr(next.thread) && is_runnable {
+                        return EvaluateResult::selected(DequeueResult::from_thread(
+                            current_thread,
+                        ));
+                    }
+                    return next;
+                }
 
                 // Determine eligibility after updating the activation period.
                 let is_eligible = (*state_ptr).start_time <= now;
@@ -1603,6 +1969,50 @@ impl Scheduler {
                 if is_deadline && !is_eligible {
                     // Ineligible deadline threads must wait until they become eligible again.
                     return self.dequeue_thread(now);
+                }
+
+                if self.is_critical_deadline_thread_eligible(now) {
+                    if is_critical_deadline {
+                        let earlier_thread_result =
+                            self.dequeue_earlier_deadline_thread(now, current_thread);
+                        if !earlier_thread_result.thread.is_null() {
+                            return EvaluateResult::selected(earlier_thread_result);
+                        }
+
+                        return EvaluateResult::selected(DequeueResult::from_thread(
+                            current_thread,
+                        ));
+                    }
+
+                    let res = self.dequeue_critical_deadline_thread(now);
+                    return EvaluateResult::selected(res);
+                }
+
+                if is_critical_deadline {
+                    return EvaluateResult::selected(DequeueResult::from_thread(current_thread));
+                }
+
+                if !(*self.fifo_run_queue()).is_empty() {
+                    if is_fifo {
+                        let queued_fifo =
+                            core::ptr::from_ref((*self.fifo_run_queue()).front().unwrap())
+                                .cast_mut();
+                        let queued_ep = &raw const (*Thread::scheduler_state_raw(queued_fifo))
+                            .effective_profile;
+                        let queued_prio = EffectiveProfile::fifo_tier_raw(queued_ep);
+                        let current_prio = (*state_ptr).effective_profile.fifo_tier();
+                        if queued_prio > current_prio {
+                            return EvaluateResult::selected(self.dequeue_fifo_thread());
+                        }
+                        return EvaluateResult::selected(DequeueResult::from_thread(
+                            current_thread,
+                        ));
+                    }
+                    return EvaluateResult::selected(self.dequeue_fifo_thread());
+                }
+
+                if is_fifo {
+                    return EvaluateResult::selected(DequeueResult::from_thread(current_thread));
                 }
 
                 // During a relief cool-down, fair threads run ahead of deadline threads until
@@ -1735,6 +2145,27 @@ impl Scheduler {
         core::cmp::min(completion_time, unsafe { self.get_next_eligible_time() })
     }
 
+    /// Returns the completion time clamped to the start of the earliest critical
+    /// deadline thread that will become eligible in that time frame.
+    ///
+    /// # Safety
+    /// The caller must hold the scheduler's `queue_lock_`.
+    pub(super) unsafe fn clamp_to_critical_deadline(
+        &self,
+        completion_time: SchedTime,
+    ) -> SchedTime {
+        // SAFETY: `queue_lock_` is held.
+        let critical_deadline_queue = unsafe { &*self.critical_deadline_queue() };
+        let eligible_time = critical_deadline_queue.front().map_or(
+            SchedTime::from_raw(ZX_TIME_INFINITE),
+            |front| {
+                // SAFETY: `front` is in `critical_deadline_queue` and `queue_lock_` is held.
+                unsafe { (*Thread::scheduler_state_raw(front.as_raw())).start_time }
+            },
+        );
+        core::cmp::min(completion_time, eligible_time)
+    }
+
     /// Returns the eligible deadline thread in the run queue with a finish time
     /// earlier than the given reference thread's finish time and criticality, or
     /// null if one does not exist.
@@ -1752,29 +2183,6 @@ impl Scheduler {
         eligible_time: SchedTime,
         reference_thread: *const Thread,
     ) -> *mut Thread {
-        // The following logic governs how the scheduler finds an earlier deadline
-        // thread than the reference thread based on system load:
-        //
-        // 1. **Scenario A: Feasible Total Demand.** When the combined demand of both
-        //    critical and general queues is within CPU capacity:
-        //    a. If both queues contain eligible tasks, the scheduler selects the task
-        //       with the earliest eligible deadline, regardless of which queue it
-        //       resides in.
-        //    b. If only one queue has eligible tasks, the earliest eligible deadline
-        //       task from that queue is selected.
-        // 2. **Scenario B: Infeasible Total Demand (Oversubscription).** When total
-        //    demand exceeds capacity, the system prioritizes the critical tier:
-        //    a. If the critical deadline queue has eligible tasks, the scheduler
-        //       selects the earliest eligible deadline task from this queue
-        //       exclusively.
-        //    b. The general deadline queue is only serviced if the critical deadline
-        //       queue is empty or only has ineligible tasks.
-        //
-        // If the CPU is oversubscribed, an eligible critical deadline thread takes
-        // precedence over any eligible general deadline thread, including the
-        // reference thread. Otherwise, the scheduler selects the eligible deadline
-        // thread with the earliest deadline, regardless of which type, including the
-        // reference thread.
         // SAFETY: `queue_lock_` is held.
         let critical_deadline_queue = unsafe { self.critical_deadline_queue() };
         // SAFETY: `queue_lock_` is held.
@@ -1790,16 +2198,13 @@ impl Scheduler {
         let normalized_utilization = unsafe { self.normalized_utilization() };
         let is_oversubscribed = normalized_utilization > K_CPU_UTILIZATION_LIMIT;
 
-        let eligible_thread = if is_oversubscribed && !critical_thread.is_null() {
+        let eligible_thread = if !critical_thread.is_null() {
             critical_thread
         } else {
             // SAFETY: `queue_lock_` is held, keeping the run queue and its threads valid.
-            let normal_thread = unsafe {
+            unsafe {
                 self.find_earliest_eligible_thread(&*deadline_queue, eligible_time, accept_all)
-            };
-            // SAFETY: Both threads are either null or in this scheduler's run queues,
-            // which `queue_lock_` guards.
-            unsafe { self.earliest_deadline_thread(critical_thread, normal_thread) }
+            }
         };
 
         let mut selected_thread = core::ptr::null_mut();
@@ -1821,14 +2226,10 @@ impl Scheduler {
             let eligible_is_critical = unsafe { (*eligible_state).effective_profile.critical };
             let reference_is_critical = ref_state.effective_profile.critical;
 
-            if is_oversubscribed {
-                if eligible_is_critical && !reference_is_critical {
-                    selected_thread = eligible_thread;
-                } else if !eligible_is_critical && reference_is_critical {
-                    selected_thread = core::ptr::null_mut();
-                } else if unsafe { (*eligible_state).finish_time } < ref_state.finish_time {
-                    selected_thread = eligible_thread;
-                }
+            if eligible_is_critical && !reference_is_critical {
+                selected_thread = eligible_thread;
+            } else if !eligible_is_critical && reference_is_critical {
+                selected_thread = core::ptr::null_mut();
             } else if unsafe { (*eligible_state).finish_time } < ref_state.finish_time {
                 selected_thread = eligible_thread;
             }
@@ -1882,6 +2283,7 @@ impl Scheduler {
     /// Each non-null thread must be in one of this scheduler's run queues, and the
     /// caller must hold the scheduler's `queue_lock_`, which guards the
     /// queue-guarded fields of the queued threads' `SchedulerState`.
+    #[allow(dead_code)]
     unsafe fn earliest_deadline_thread(
         &self,
         primary: *mut Thread,
@@ -2003,6 +2405,30 @@ impl WavlTreeKeyable<(SchedTime, usize)> for Thread {
     }
 }
 
+/// Key type used for ordering threads in `FifoRunQueue` by `(-fifo_tier, start_time, thread_addr)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FifoKey(pub i32, pub SchedTime, pub usize);
+
+impl WavlTreeKeyable<FifoKey> for Thread {
+    type Key<'a> = FifoKey;
+
+    unsafe fn get_key(&self) -> FifoKey {
+        // SAFETY: Per `get_key`'s contract the caller holds the owning Scheduler's `queue_lock_`,
+        // which guards `start_time` and keeps `effective_profile` parameters stable while `self`
+        // is in (or being inserted into) the FifoRunQueue. Project through the raw pointer so no
+        // `&SchedulerState` or `&EffectiveProfile` is formed while thread-locked fields may be
+        // mutated concurrently under `self.lock()`.
+        unsafe {
+            let state = Thread::scheduler_state_raw(core::ptr::from_ref(self).cast_mut());
+            FifoKey(
+                -EffectiveProfile::fifo_tier_raw(&raw const (*state).effective_profile),
+                (*state).start_time,
+                state.addr(),
+            )
+        }
+    }
+}
+
 /// Observer traits that maintain the subtree invariant `min_finish_time` and
 /// `min_weight` as nodes are added to and removed from the run queue.
 pub struct SubtreeInvariantTraits;
@@ -2091,6 +2517,30 @@ pub(super) unsafe fn pin_run_queue<'a>(rq: *mut RunQueue) -> Pin<&'a mut RunQueu
     // SAFETY: The caller guarantees `rq` points to a valid `RunQueue` to which it has exclusive
     // access for `'a`, and that `*rq` stays pinned at `rq` until `rust_kernel_run_queue_destroy`
     // drops it in place.
+    unsafe { Pin::new_unchecked(&mut *rq) }
+}
+
+/// Alias of the `WavlTree` type for the FIFO run queue (ordered by `(-fifo_tier, start_time, thread_addr)`).
+pub type FifoRunQueue =
+    WavlTree<FifoKey, *mut Thread, DefaultObjectTag, TrackingSize, RunQueueObserver>;
+
+zr::static_assert!(core::mem::size_of::<FifoRunQueue>() == 32);
+zr::static_assert!(core::mem::align_of::<FifoRunQueue>() == 8);
+
+/// Returns a pinned mutable reference to the FIFO run queue at `rq`, for mutating it.
+///
+/// Like a `RunQueue` (see `pin_run_queue`), the FIFO run queue is embedded in the
+/// `RustSchedulerState` of a per-CPU `Scheduler` and is never moved.
+///
+/// # Safety
+///
+/// - `rq` must point to a valid, initialized `FifoRunQueue` that remains pinned at `rq` for `'a`.
+/// - The caller must have exclusive access to `*rq` for `'a`, i.e. hold the owning scheduler's
+///   `queue_lock_`.
+#[inline]
+pub(super) unsafe fn pin_fifo_run_queue<'a>(rq: *mut FifoRunQueue) -> Pin<&'a mut FifoRunQueue> {
+    // SAFETY: The caller guarantees `rq` points to a valid `FifoRunQueue` to which it has
+    // exclusive access for `'a`, and that `*rq` stays pinned at `rq`.
     unsafe { Pin::new_unchecked(&mut *rq) }
 }
 

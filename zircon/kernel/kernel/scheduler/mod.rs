@@ -215,12 +215,12 @@ pub use pi::{
 };
 pub use power::{PowerLevelControlState, update_power_level};
 pub use profile::{
-    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
-    SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
+    AffinityType, BaseProfile, EffectiveProfile, FifoProfile, InheritedProfileValues,
+    QueueDisposition, SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
     WaitQueueInheritedSchedulerState,
 };
 pub(crate) use reschedule::trampoline_lock_handoff;
-pub use run_queue::{RunQueue, find_earliest_eligible_thread};
+pub use run_queue::{FifoRunQueue, RunQueue, find_earliest_eligible_thread};
 
 #[cfg(ktest)]
 mod tests;
@@ -337,6 +337,9 @@ pub const K_THREAD_UTILIZATION_MAX: SchedUtilization = SchedUtilization::from_ra
 /// resources, when total utilization is high enough it may not be possible to
 /// honor this limit due to the bin packing problem.
 pub const K_CPU_UTILIZATION_LIMIT: SchedUtilization = SchedUtilization::from_raw(1 << 31);
+/// Duration to retain a blocked FIFO thread's bandwidth reservation in
+/// `bandwidth_reservation_cache`, preventing DVFS thrashing when ping-ponging with fair work.
+pub const K_FIFO_RESERVATION_DURATION: SchedDuration = sched_ms(10);
 pub const ZX_TIME_INFINITE: zx_types::zx_instant_mono_t = zx_types::zx_instant_mono_t::MAX;
 
 /// The default period for fair tasks when period expansion is not in effect.
@@ -896,6 +899,9 @@ pub struct RustSchedulerState {
     /// not currently running.
     pub critical_deadline_run_queue: RunQueue,
 
+    /// The run queue of FIFO scheduled threads ready to run, but not currently running.
+    pub fifo_run_queue: FifoRunQueue,
+
     /// Count of the threads running on this CPU, including threads in the run
     /// queue and the currently running thread. Does not include the idle thread.
     pub runnable_task_count: i32,
@@ -956,7 +962,8 @@ pub struct RustSchedulerState {
     /// deactivating the CPU will make sure to run the migration function of the
     /// thread on this CPU before finishing the deactivation process.
     pub cpu_deactivating: core::sync::atomic::AtomicBool,
-    _pad3: [u8; 7],
+    pub steal_fifo_pending: core::sync::atomic::AtomicBool,
+    _pad3: [u8; 6],
 
     // Values exported for lock-free access across CPUs. These are mirrors of the
     // members of the same name without the `exported_` prefix. This avoids
@@ -1115,49 +1122,51 @@ const _: fn(SchedProcessingRate) -> crate::power_management::ProcessingRate =
 const _: fn(SchedUtilization) -> crate::power_management::Utilization = core::convert::identity;
 
 // RustSchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 800);
+zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 832);
 zr::static_assert!(core::mem::align_of::<RustSchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_run_queue) == 0);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, deadline_run_queue) == 32);
 zr::static_assert!(core::mem::offset_of!(RustSchedulerState, critical_deadline_run_queue) == 64);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, runnable_task_count) == 96);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, weight_total) == 104);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, scheduled_weight_total) == 112);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread) == 120);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_period) == 128);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, reciprocal_fair_period) == 136);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, last_update_time_ns) == 144);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fifo_run_queue) == 96);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, runnable_task_count) == 128);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, weight_total) == 136);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, scheduled_weight_total) == 144);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread) == 152);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_period) == 160);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, reciprocal_fair_period) == 168);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, last_update_time_ns) == 176);
 zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, start_of_current_time_slice_ns) == 152
+    core::mem::offset_of!(RustSchedulerState, start_of_current_time_slice_ns) == 184
 );
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, target_preemption_time_ns) == 160);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, total_expected_runtime_ns) == 168);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, this_cpu) == 176);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cluster) == 184);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cpu_deactivating) == 192);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_weight_total) == 200);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_deadline_utilization) == 208);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, target_preemption_time_ns) == 192);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, total_expected_runtime_ns) == 200);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, this_cpu) == 208);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cluster) == 216);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, cpu_deactivating) == 224);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, steal_fifo_pending) == 225);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_weight_total) == 232);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_deadline_utilization) == 240);
 zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_deadline_utilization) == 216
+    core::mem::offset_of!(RustSchedulerState, exported_clamped_deadline_utilization) == 248
 );
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_utilization) == 224);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_fair_utilization) == 256);
 zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_fair_utilization) == 232
+    core::mem::offset_of!(RustSchedulerState, exported_clamped_fair_utilization) == 264
 );
 zr::static_assert!(
-    core::mem::offset_of!(RustSchedulerState, exported_clamped_total_utilization) == 240
+    core::mem::offset_of!(RustSchedulerState, exported_clamped_total_utilization) == 272
 );
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_processing_rate) == 248);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_max_processing_rate) == 256);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, previous_thread) == 264);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, critical_deadline_utilization) == 272);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread_weight) == 280);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_affine_transform) == 288);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time_ns) == 312);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 320);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 520);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 632);
-zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 736);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_processing_rate) == 280);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_max_processing_rate) == 288);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, previous_thread) == 296);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, critical_deadline_utilization) == 304);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, active_thread_weight) == 312);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, fair_affine_transform) == 320);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, processor_idle_time_ns) == 344);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, bandwidth_reservation_cache) == 352);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, power_level_control) == 552);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, variable_reservation_cache) == 664);
+zr::static_assert!(core::mem::offset_of!(RustSchedulerState, exported_reservation_tids) == 768);
 
 // RustSchedulerTail layout assertions
 zr::static_assert!(core::mem::size_of::<RustSchedulerTail>() == 64);
@@ -1447,6 +1456,25 @@ impl Scheduler {
         // SAFETY: The caller must hold the scheduler's queue lock, ensuring
         // exclusive mutable access to the run queues and task count.
         unsafe { (*self.state.get()).runnable_task_count = count };
+    }
+
+    /// The run queue of FIFO scheduled threads ready to run, ordered by
+    /// `(-fifo_tier, start_time, thread_addr)`.
+    ///
+    /// # Safety
+    /// The caller must ensure that the scheduler's queue lock is held.
+    unsafe fn fifo_run_queue(&self) -> *const FifoRunQueue {
+        // SAFETY: The caller must hold the scheduler's queue lock, ensuring
+        // exclusive access to the run queues.
+        unsafe { &raw const (*self.state.get()).fifo_run_queue }
+    }
+
+    /// # Safety
+    /// The caller must ensure that the scheduler's queue lock is held.
+    unsafe fn fifo_run_queue_mut(&self) -> *mut FifoRunQueue {
+        // SAFETY: The caller must hold the scheduler's queue lock, ensuring
+        // exclusive access to the run queues.
+        unsafe { &raw mut (*self.state.get()).fifo_run_queue }
     }
 
     /// The run queue of critical deadline scheduled threads ready to run, but
@@ -2214,11 +2242,26 @@ pub unsafe fn unblock_common(
                     (*target).insert(now, thread, Placement::Insertion);
 
                     if is_active {
+                        let mut immediate_preempt = 0;
+                        let active = (*(*target).state.get()).active_thread;
+                        if (*state_ptr).effective_profile.is_fifo() {
+                            if Scheduler::should_fifo_preempt_active(thread, active) {
+                                immediate_preempt = cpu_num_to_mask(target_cpu);
+                            } else {
+                                Scheduler::notify_fair_cpu_to_steal_fifo(thread, target_cpu);
+                            }
+                        } else if (*state_ptr).effective_profile.is_deadline()
+                            && (*target).should_deadline_preempt_active(thread, active, now)
+                        {
+                            immediate_preempt = cpu_num_to_mask(target_cpu);
+                        }
+
                         // If a power level change was requested during insertion, attempt to
                         // handle it immediately with the fast path and update any affected
                         // CPUs. If the fast path is not supported, the request will be left
                         // pending on the target CPU and flushed during its reschedule.
-                        cpus_to_reschedule = (*target).send_pending_power_level_request();
+                        cpus_to_reschedule =
+                            immediate_preempt | (*target).send_pending_power_level_request();
                     }
                 }
             }

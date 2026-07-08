@@ -3306,7 +3306,7 @@ pub struct zx_cpu_set_t {
 #[cfg_attr(feature = "zerocopy", derive(FromBytes, Immutable))]
 pub struct zx_profile_info_t {
     pub flags: u32,
-    padding1: [PadByte; 4],
+    pub fifo_tier: i32,
     pub zx_profile_info_union: zx_profile_info_union,
     pub cpu_affinity_mask: zx_cpu_set_t,
 }
@@ -3317,6 +3317,7 @@ pub const ZX_PROFILE_INFO_FLAG_DEADLINE: u32 = 1 << 2;
 pub const ZX_PROFILE_INFO_FLAG_NO_INHERIT: u32 = 1 << 3;
 pub const ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY: u32 = 1 << 4;
 pub const ZX_PROFILE_INFO_FLAG_CRITICAL: u32 = 1 << 5;
+pub const ZX_PROFILE_INFO_FLAG_FIFO_TIER: u32 = 1 << 6;
 
 pub const ZX_PRIORITY_LOWEST: i32 = 0;
 pub const ZX_PRIORITY_LOW: i32 = 8;
@@ -3329,7 +3330,7 @@ impl Default for zx_profile_info_t {
     fn default() -> Self {
         Self {
             flags: Default::default(),
-            padding1: Default::default(),
+            fifo_tier: Default::default(),
             zx_profile_info_union: FromZeros::new_zeroed(),
             cpu_affinity_mask: Default::default(),
         }
@@ -3347,9 +3348,18 @@ pub struct priority_params {
 #[repr(C)]
 #[derive(Copy, Clone)]
 #[cfg_attr(feature = "zerocopy", derive(FromBytes, Immutable))]
+pub struct fifo_params {
+    pub fifo_utilization: i64,
+    padding1: [PadByte; 16],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+#[cfg_attr(feature = "zerocopy", derive(FromBytes, Immutable))]
 pub union zx_profile_info_union {
     pub priority_params: priority_params,
     pub deadline_params: zx_sched_deadline_params_t,
+    pub fifo_params: fifo_params,
 }
 
 #[repr(C)]

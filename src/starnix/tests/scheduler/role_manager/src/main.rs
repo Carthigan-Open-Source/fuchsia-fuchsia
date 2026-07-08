@@ -249,6 +249,14 @@ enum ProfileConfig {
         #[allow(unused)]
         period: String,
     },
+    Fifo {
+        #[allow(unused)]
+        fifo_tier: i32,
+        #[allow(unused)]
+        utilization: f64,
+        #[allow(unused)]
+        affinity: Option<Vec<u32>>,
+    },
 }
 
 #[derive(Clone)]

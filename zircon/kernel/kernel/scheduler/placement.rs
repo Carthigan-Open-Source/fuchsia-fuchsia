@@ -9,7 +9,9 @@ use super::profile::{
     AffinityType, EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline,
     SchedulerState,
 };
-use super::run_queue::{DequeueResult, RunQueue, find_earliest_eligible_thread, pin_run_queue};
+use super::run_queue::{
+    DequeueResult, RunQueue, find_earliest_eligible_thread, pin_fifo_run_queue, pin_run_queue,
+};
 use super::{
     COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
     COUNTER_FIND_TARGET_CPU_RETRIES, COUNTER_UPDATE_IN_TRANSITION, CpuIdleState,
@@ -607,6 +609,8 @@ pub(super) struct ThreadDemand {
     /// or zero. Valid with `woken_thread_variable_reserved_until`; unlike
     /// `woken_thread_variable_utilization` it does not depend on variable demand placement.
     pub(super) woken_thread_variable_reservation: SchedUtilization,
+    pub(super) is_fifo: bool,
+    pub(super) fifo_tier: i32,
 }
 
 impl ThreadDemand {
@@ -653,9 +657,12 @@ impl ThreadDemand {
         let woken_thread_finish_time = woken_state.finish_time;
         // SAFETY: `woken_thread` is valid.
         let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
-        // A reservation is only consulted for a thread that is still deadline scheduled; a
-        // thread that became fair while blocked has its record cleared on insertion anyway.
-        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() {
+        let is_fifo = woken_state.effective_profile.is_fifo();
+        let fifo_tier = if is_fifo { woken_state.effective_profile.fifo_tier() } else { 0 };
+        // A reservation is only consulted for a thread that is still deadline or FIFO scheduled;
+        // a thread that became fair while blocked has its record cleared on insertion anyway.
+        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() || is_fifo
+        {
             woken_state.deadline_reservation_cpu
         } else {
             NO_RESERVATION_CPU
@@ -699,10 +706,9 @@ impl ThreadDemand {
             } else {
                 (SchedTime::min(), SchedUtilization::from_raw(0))
             };
-        let (woken_utilization, woken_variable_utilization) = if woken_state
-            .effective_profile
-            .is_deadline()
-        {
+        let (woken_utilization, woken_variable_utilization) = if is_fifo {
+            (woken_state.effective_profile.fifo_utilization(), SchedUtilization::from_raw(0))
+        } else if woken_state.effective_profile.is_deadline() {
             (woken_state.effective_profile.deadline().utilization, SchedUtilization::from_raw(0))
         } else {
             let estimated = Self::variable_utilization(
@@ -763,6 +769,8 @@ impl ThreadDemand {
                 preferred_cpu,
                 woken_thread_variable_reserved_until,
                 woken_thread_variable_reservation,
+                is_fifo,
+                fifo_tier,
             };
             local_ktrace_instant!(
                 QUEUE,
@@ -810,7 +818,9 @@ impl ThreadDemand {
                 (*current_state_ptr).expected_runtime_ns,
                 variable_demand_enabled,
             );
-            let util = if curr_discipline == SchedDiscipline::Deadline {
+            let util = if curr_discipline == SchedDiscipline::Fifo {
+                EffectiveProfile::fifo_utilization_raw(current_ep_ptr)
+            } else if curr_discipline == SchedDiscipline::Deadline {
                 EffectiveProfile::deadline_raw(current_ep_ptr).utilization
             } else {
                 SchedUtilization::from_raw(0)
@@ -853,6 +863,8 @@ impl ThreadDemand {
             preferred_cpu,
             woken_thread_variable_reserved_until,
             woken_thread_variable_reservation,
+            is_fifo,
+            fifo_tier,
         };
         local_ktrace_instant!(
             QUEUE,
@@ -1207,6 +1219,7 @@ pub(super) struct CandidatePlacement {
     /// (`surplus * w / (W + w)`). Breaks ties when `fair_headroom` is equal.
     fair_entitlement: SchedUtilization,
     pub(super) estimated_power_delta_nw: u64,
+    blocking_fifo_tier: i32,
 }
 
 impl CandidatePlacement {
@@ -1231,6 +1244,7 @@ impl CandidatePlacement {
             fair_headroom: SchedUtilization::from_raw(0),
             fair_entitlement: SchedUtilization::from_raw(0),
             estimated_power_delta_nw: 0,
+            blocking_fifo_tier: -1,
         }
     }
 
@@ -1385,6 +1399,7 @@ impl CandidatePlacement {
             fair_headroom,
             fair_entitlement,
             estimated_power_delta_nw: 0,
+            blocking_fifo_tier: -1,
         };
         (candidate, current_required_processing_rate)
     }
@@ -1582,6 +1597,27 @@ impl CandidatePlacement {
             "estimated power delta nw" => candidate.estimated_power_delta_nw,
         );
 
+        // Ignore `active_thread` on `current_thread_cpu`: for a synchronous wakeup, that thread is
+        // the waker and is about to block.
+        if demand.is_fifo && cpu_num != demand.current_thread_cpu {
+            let active =
+                unsafe { core::ptr::addr_of!((*sched_state).active_thread).read_volatile() };
+            if !active.is_null() {
+                unsafe {
+                    let active_ep =
+                        &raw const (*Thread::scheduler_state_raw(active)).effective_profile;
+                    if EffectiveProfile::discipline_raw(active_ep) == SchedDiscipline::Fifo {
+                        candidate.blocking_fifo_tier = EffectiveProfile::fifo_tier_raw(active_ep);
+                    } else if EffectiveProfile::discipline_raw(active_ep)
+                        == SchedDiscipline::Deadline
+                        && (*active_ep).critical
+                    {
+                        candidate.blocking_fifo_tier = i32::MAX;
+                    }
+                }
+            }
+        }
+
         candidate
     }
 
@@ -1641,6 +1677,10 @@ impl CandidatePlacement {
         demand: &ThreadDemand,
         policy: boot_options::FairPlacementAffinity,
     ) -> bool {
+        if demand.is_fifo && self.blocking_fifo_tier >= demand.fifo_tier {
+            return false;
+        }
+
         let fits = self.deficit(demand) == SchedUtilization::from_raw(0);
 
         // Bypass the remaining conditions for synchronous wakeups. For normal wakeups, the
@@ -1747,6 +1787,17 @@ impl CandidatePlacement {
             "Candidate effective queue time" => self.effective_queue_time_ns(),
             "Candidate idle exit latency" => self.idle_exit_latency_ns,
         );
+
+        if demand.is_fifo {
+            let this_blocked = self.blocking_fifo_tier >= demand.fifo_tier;
+            let current_blocked = current_target.blocking_fifo_tier >= demand.fifo_tier;
+            if this_blocked != current_blocked {
+                return !this_blocked;
+            }
+            if this_blocked && self.blocking_fifo_tier != current_target.blocking_fifo_tier {
+                return self.blocking_fifo_tier < current_target.blocking_fifo_tier;
+            }
+        }
 
         // Feasibility first: the candidate that leaves less of the thread's demand unmet wins,
         // when the difference is more than noise. This is what keeps a thread off a CPU that
@@ -2258,6 +2309,39 @@ impl Scheduler {
                     &deadline_predicate,
                 ) {
                     return res;
+                }
+
+                // Attempt to find a FIFO thread that can run on this CPU.
+                if unsafe { !(*(*scheduler).fifo_run_queue()).is_empty() } {
+                    let mut thread: *mut Thread = core::ptr::null_mut();
+                    for candidate_ref in unsafe { &*(*scheduler).fifo_run_queue() }.iter() {
+                        let candidate = core::ptr::from_ref(candidate_ref).cast_mut();
+                        if check_affinity(candidate)
+                            && !unsafe { Thread::has_migrate_fn_ptr(candidate) }
+                        {
+                            thread = candidate;
+                            break;
+                        }
+                    }
+                    if !thread.is_null() {
+                        unsafe {
+                            debug_assert_eq!(
+                                (*Thread::scheduler_queue_state_raw(thread)).disposition(),
+                                QueueDisposition::Enqueued
+                            );
+                            pin_fifo_run_queue((*scheduler).fifo_run_queue_mut()).erase_raw(thread);
+                            (*scheduler).remove(now, thread, current_cpu);
+                            (*scheduler).trace_thread_queue_event(
+                                ktrace::resolve_string!("tqe_deque_steal_work"),
+                                thread,
+                            );
+                            debug_assert_eq!(
+                                (*Thread::scheduler_queue_state_raw(thread)).disposition(),
+                                QueueDisposition::Stolen
+                            );
+                        }
+                        return DequeueResult::from_thread(thread);
+                    }
                 }
 
                 // Attempt to find a deadline thread that can run on this CPU.
@@ -2776,6 +2860,40 @@ impl Scheduler {
                     dequeue_from_queue((*this).critical_deadline_queue_mut(), false, deadline_tag)
                 })
                 .or_else(|| dequeue_from_queue((*this).deadline_queue_mut(), false, deadline_tag))
+                .or_else(|| {
+                    let fifo_queue = (*this).fifo_run_queue_mut();
+                    let mut found: *mut Thread = core::ptr::null_mut();
+                    for consider_ref in (*fifo_queue).iter() {
+                        let consider = core::ptr::from_ref(consider_ref).cast_mut();
+                        // Leave threads hard-pinned exclusively to `current_cpu` queued
+                        // here until `current_cpu` returns online; migrate all others.
+                        if (*Thread::scheduler_state_raw(consider)).hard_affinity
+                            != current_cpu_mask
+                        {
+                            found = consider;
+                            break;
+                        }
+                    }
+                    if found.is_null() {
+                        return None;
+                    }
+
+                    debug_assert_eq!(
+                        (*Thread::scheduler_queue_state_raw(found)).disposition(),
+                        QueueDisposition::Enqueued
+                    );
+                    pin_fifo_run_queue(fifo_queue).erase_raw(found);
+                    (*this).remove(dequeue_now, found, current_cpu);
+                    debug_assert_eq!(
+                        (*Thread::scheduler_queue_state_raw(found)).disposition(),
+                        QueueDisposition::Stolen
+                    );
+                    (*this).trace_thread_queue_event(
+                        ktrace::resolve_string!("tqe_deque_migrate_unpinned_fifo"),
+                        found,
+                    );
+                    Some(DequeueResult::from_thread(found))
+                })
             };
 
             let Some(dequeue_result) = next_to_migrate else {

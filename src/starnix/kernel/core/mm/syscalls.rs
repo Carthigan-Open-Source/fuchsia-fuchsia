@@ -686,13 +686,13 @@ fn do_futex_wait_with_restart<Key: FutexKey>(
             futexes.wait::<Key>(current_task, addr, value, mask, mono_deadline)
         }
         Some(TargetTime::BootInstant(boot_deadline)) => {
-            let timer_slack = current_task.read().get_timerslack();
+            let timer_slack = current_task.get_timerslack();
             futexes.wait_boot::<Key>(current_task, addr, value, mask, boot_deadline, timer_slack)
         }
         Some(TargetTime::RealTime(utc_deadline)) => {
             // Convert real time deadlines to boot time deadlines since waiting using a UTC deadline is unsupported.
             let (boot_deadline, _) = estimate_boot_deadline_from_utc(utc_deadline);
-            let timer_slack = current_task.read().get_timerslack();
+            let timer_slack = current_task.get_timerslack();
             futexes.wait_boot::<Key>(current_task, addr, value, mask, boot_deadline, timer_slack)
         }
     };

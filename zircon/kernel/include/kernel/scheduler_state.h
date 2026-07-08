@@ -112,6 +112,7 @@ static constexpr SchedDuration SchedDefaultFairPeriod = SchedMs(10);
 enum class SchedDiscipline {
   Fair,
   Deadline,
+  Fifo,
 };
 
 // Per-thread state used by the unified version of Scheduler.
@@ -134,6 +135,10 @@ class SchedulerState {
         SchedWeight weight{0};
       } fair;
       SchedDeadlineParams deadline;
+      struct {
+        int32_t tier{0};
+        SchedUtilization utilization{0};
+      } fifo;
     };
     static void AssertLayout() {
       static_assert(sizeof(BaseProfile) == 32);
@@ -143,6 +148,7 @@ class SchedulerState {
       static_assert(offsetof(BaseProfile, critical) == 5);
       static_assert(offsetof(BaseProfile, fair) == 8);
       static_assert(offsetof(BaseProfile, deadline) == 8);
+      static_assert(offsetof(BaseProfile, fifo) == 8);
     }
   };
 
@@ -153,25 +159,29 @@ class SchedulerState {
     EffectiveProfile& operator=(const EffectiveProfile&) = default;
 
    private:
+    [[maybe_unused]] SchedDiscipline discipline_{SchedDiscipline::Fair};
+    [[maybe_unused]] bool critical_{false};
     [[maybe_unused]] SchedWeight weight_{0};
     [[maybe_unused]] SchedCompactDuration capacity_ns_{0};
     [[maybe_unused]] SchedCompactDuration deadline_ns_{0};
     [[maybe_unused]] SchedUtilization utilization_{0};
-    [[maybe_unused]] bool critical_{false};
+    [[maybe_unused]] int32_t fifo_tier_{0};
 #if SCHEDULER_EXTRA_INVARIANT_VALIDATION
     [[maybe_unused]] uint32_t dirty_flags_{0};
 #endif
 
     static void AssertLayout() {
-      static_assert(sizeof(EffectiveProfile) == 32);
+      static_assert(sizeof(EffectiveProfile) == 40);
       static_assert(alignof(EffectiveProfile) == 8);
-      static_assert(offsetof(EffectiveProfile, weight_) == 0);
-      static_assert(offsetof(EffectiveProfile, capacity_ns_) == 8);
-      static_assert(offsetof(EffectiveProfile, deadline_ns_) == 12);
-      static_assert(offsetof(EffectiveProfile, utilization_) == 16);
-      static_assert(offsetof(EffectiveProfile, critical_) == 24);
+      static_assert(offsetof(EffectiveProfile, discipline_) == 0);
+      static_assert(offsetof(EffectiveProfile, critical_) == 4);
+      static_assert(offsetof(EffectiveProfile, weight_) == 8);
+      static_assert(offsetof(EffectiveProfile, capacity_ns_) == 16);
+      static_assert(offsetof(EffectiveProfile, deadline_ns_) == 20);
+      static_assert(offsetof(EffectiveProfile, utilization_) == 24);
+      static_assert(offsetof(EffectiveProfile, fifo_tier_) == 32);
 #if SCHEDULER_EXTRA_INVARIANT_VALIDATION
-      static_assert(offsetof(EffectiveProfile, dirty_flags_) == 28);
+      static_assert(offsetof(EffectiveProfile, dirty_flags_) == 36);
 #endif
     }
   };
@@ -187,6 +197,9 @@ class SchedulerState {
     SchedDuration min_deadline{SchedDuration::Max()};
     int32_t critical_count{0};
 
+    // Inherited from FIFO threads.
+    int32_t max_fifo_tier{0};
+
     static void AssertLayout() {
       static_assert(sizeof(InheritedProfileValues) == 32);
       static_assert(alignof(InheritedProfileValues) == 8);
@@ -194,6 +207,7 @@ class SchedulerState {
       static_assert(offsetof(InheritedProfileValues, uncapped_utilization) == 8);
       static_assert(offsetof(InheritedProfileValues, min_deadline) == 16);
       static_assert(offsetof(InheritedProfileValues, critical_count) == 24);
+      static_assert(offsetof(InheritedProfileValues, max_fifo_tier) == 28);
     }
   };
 
@@ -354,7 +368,7 @@ class SchedulerState {
     static_assert(offsetof(SubtreeInvariants, min_finish_time) == 0);
     static_assert(offsetof(SubtreeInvariants, min_weight) == 8);
 
-    static_assert(sizeof(SchedulerState) == 248);
+    static_assert(sizeof(SchedulerState) == 256);
     static_assert(alignof(SchedulerState) == 8);
     static_assert(offsetof(SchedulerState, start_time_) == 0);
     static_assert(offsetof(SchedulerState, finish_time_) == 8);
@@ -369,21 +383,21 @@ class SchedulerState {
     static_assert(offsetof(SchedulerState, base_profile_) == 48);
     static_assert(offsetof(SchedulerState, inherited_profile_values_) == 80);
     static_assert(offsetof(SchedulerState, effective_profile_) == 112);
-    static_assert(offsetof(SchedulerState, time_slice_ns_) == 144);
-    static_assert(offsetof(SchedulerState, time_slice_used_ns_) == 152);
-    static_assert(offsetof(SchedulerState, runtime_ns_) == 160);
-    static_assert(offsetof(SchedulerState, expected_runtime_ns_) == 168);
-    static_assert(offsetof(SchedulerState, banked_runtime_ns_) == 176);
-    static_assert(offsetof(SchedulerState, estimated_energy_consumption_nj) == 184);
-    static_assert(offsetof(SchedulerState, last_started_running_) == 192);
-    static_assert(offsetof(SchedulerState, flow_id_) == 200);
-    static_assert(offsetof(SchedulerState, curr_cpu_) == 208);
-    static_assert(offsetof(SchedulerState, last_cpu_) == 212);
-    static_assert(offsetof(SchedulerState, hard_affinity_) == 216);
-    static_assert(offsetof(SchedulerState, soft_affinity_) == 220);
-    static_assert(offsetof(SchedulerState, demand_migration_next_eval_time_) == 224);
-    static_assert(offsetof(SchedulerState, variable_reservation_until_) == 232);
-    static_assert(offsetof(SchedulerState, deadline_reservation_utilization_) == 240);
+    static_assert(offsetof(SchedulerState, time_slice_ns_) == 152);
+    static_assert(offsetof(SchedulerState, time_slice_used_ns_) == 160);
+    static_assert(offsetof(SchedulerState, runtime_ns_) == 168);
+    static_assert(offsetof(SchedulerState, expected_runtime_ns_) == 176);
+    static_assert(offsetof(SchedulerState, banked_runtime_ns_) == 184);
+    static_assert(offsetof(SchedulerState, estimated_energy_consumption_nj) == 192);
+    static_assert(offsetof(SchedulerState, last_started_running_) == 200);
+    static_assert(offsetof(SchedulerState, flow_id_) == 208);
+    static_assert(offsetof(SchedulerState, curr_cpu_) == 216);
+    static_assert(offsetof(SchedulerState, last_cpu_) == 220);
+    static_assert(offsetof(SchedulerState, hard_affinity_) == 224);
+    static_assert(offsetof(SchedulerState, soft_affinity_) == 228);
+    static_assert(offsetof(SchedulerState, demand_migration_next_eval_time_) == 232);
+    static_assert(offsetof(SchedulerState, variable_reservation_until_) == 240);
+    static_assert(offsetof(SchedulerState, deadline_reservation_utilization_) == 248);
   }
 };
 

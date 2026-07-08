@@ -378,10 +378,12 @@ impl ChainLockProof<'_, OwnedWaitQueue> {
 
         if let Some(iss) = self.inherited_scheduler_state_storage() {
             let min_deadline = self.collection().min_inheritable_relative_deadline();
+            let max_fifo_tier = self.collection().max_inheritable_fifo_tier();
             // SAFETY: `iss` points to the storage of a thread blocked in this queue, guarded by
             // this queue's lock (held per `self`), with no other references live.
             unsafe {
                 (*iss.as_ptr()).ipvs.min_deadline = min_deadline;
+                (*iss.as_ptr()).ipvs.max_fifo_tier = max_fifo_tier;
             }
         }
     }
@@ -448,6 +450,11 @@ impl OwnedWaitQueue {
         if bp.inheritable || force_inheritance == ForceInheritance::Yes {
             if bp.discipline() == SchedDiscipline::Fair {
                 ret.total_weight += bp.fair_weight();
+            } else if bp.discipline() == SchedDiscipline::Fifo {
+                ret.assert_consistency();
+                let fifo = bp.fifo();
+                ret.uncapped_utilization += fifo.utilization;
+                ret.max_fifo_tier = core::cmp::max(ret.max_fifo_tier, fifo.tier);
             } else {
                 ret.assert_consistency();
                 let deadline = bp.deadline();
@@ -505,7 +512,7 @@ impl OwnedWaitQueue {
         // accessed (through field projections), since a thread at the end of a PI chain may be in
         // another CPU's run queue, whose `queue_lock_` guards its other fields.
         thread_proof.effective_profile_mut().mark_inherited_profile_changed();
-        let thread_min_deadline = {
+        let (thread_min_deadline, thread_max_fifo_tier) = {
             let thread_ipv = thread_proof.inherited_profile_values_mut();
             thread_ipv.total_weight += weight_delta;
             thread_ipv.uncapped_utilization += util_delta;
@@ -514,7 +521,7 @@ impl OwnedWaitQueue {
             debug_assert!(thread_ipv.total_weight >= SchedWeight::from_raw(0));
             debug_assert!(thread_ipv.uncapped_utilization >= SchedUtilization::from_raw(0));
             debug_assert!(thread_ipv.critical_count >= 0);
-            thread_ipv.min_deadline
+            (thread_ipv.min_deadline, thread_ipv.max_fifo_tier)
         };
 
         // If a set of IPVs is going away, and the value which is going away was the
@@ -595,8 +602,41 @@ impl OwnedWaitQueue {
             }
         };
 
+        let new_max_fifo_tier = match new_ipv {
+            Some(new_ipv) if new_ipv.max_fifo_tier >= thread_max_fifo_tier => {
+                core::cmp::max(thread_max_fifo_tier, new_ipv.max_fifo_tier)
+            }
+            _ => {
+                let mut max_fifo_tier = thread_max_fifo_tier;
+                if old_ipv.is_some_and(|old_ipv| old_ipv.max_fifo_tier >= thread_max_fifo_tier) {
+                    max_fifo_tier = 0;
+
+                    for other_queue in thread_proof.owned_wait_queues().iter() {
+                        // SAFETY: As above.
+                        let other_queue_proof =
+                            unsafe { assume_synchronized_read_only(other_queue) };
+                        // SAFETY: `thread`'s lock is held per the caller.
+                        unsafe { Self::assert_owns_wait_queue(thread, other_queue) };
+                        if let Some(other_iss) =
+                            other_queue_proof.inherited_scheduler_state_storage()
+                        {
+                            // SAFETY: As above.
+                            let other_ipvs = unsafe { &other_iss.as_ref().ipvs };
+                            max_fifo_tier = core::cmp::max(max_fifo_tier, other_ipvs.max_fifo_tier);
+                        }
+                    }
+                }
+
+                match new_ipv {
+                    Some(new_ipv) => core::cmp::max(max_fifo_tier, new_ipv.max_fifo_tier),
+                    None => max_fifo_tier,
+                }
+            }
+        };
+
         let thread_ipv = thread_proof.inherited_profile_values_mut();
         thread_ipv.min_deadline = new_min_deadline;
+        thread_ipv.max_fifo_tier = new_max_fifo_tier;
         thread_ipv.assert_consistency();
     }
 
@@ -632,6 +672,7 @@ impl OwnedWaitQueue {
             .inherited_scheduler_state_storage()
             .expect("OwnedWaitQueue has inherited scheduler state storage");
         let min_deadline = owq_proof.collection().min_inheritable_relative_deadline();
+        let max_fifo_tier = owq_proof.collection().max_inheritable_fifo_tier();
         // SAFETY: `iss_ptr` is `owq`'s storage, guarded by `owq`'s lock (held per the caller),
         // with no other references live.
         let iss: &mut WaitQueueInheritedSchedulerState = unsafe { &mut *iss_ptr.as_ptr() };
@@ -640,6 +681,7 @@ impl OwnedWaitQueue {
         iss.ipvs.uncapped_utilization += util_delta;
         iss.ipvs.critical_count += critical_delta;
         iss.ipvs.min_deadline = min_deadline;
+        iss.ipvs.max_fifo_tier = max_fifo_tier;
 
         iss.ipvs.assert_consistency();
     }
@@ -694,6 +736,7 @@ impl OwnedWaitQueue {
         // unowned wait queue (such as a standard non-PI futex): update the queue's inherited
         // profile values in place without entering the multi-hop `finish_propagate` loop.
         if ipv_snapshot.uncapped_utilization == SchedUtilization::from_raw(0)
+            && ipv_snapshot.max_fifo_tier == 0
             && downstream_node.owner_thread().is_none()
         {
             if ipv_snapshot.total_weight == SchedWeight::from_raw(0) {

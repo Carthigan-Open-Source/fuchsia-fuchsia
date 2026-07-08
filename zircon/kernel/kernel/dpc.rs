@@ -12,13 +12,14 @@
 use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use crate::kernel::event::Event;
 use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler::K_THREAD_UTILIZATION_MAX;
 use crate::kernel::scheduler_state::SchedulerStateBaseProfile;
 use crate::kernel::thread::{
     AutoPreemptDisabler, DEFAULT_PRIORITY, HIGH_PRIORITY, ThreadLockGuard, ThreadPtr,
     create_with_priority, thread_lock_guard,
 };
 use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
-use crate::platform_rs::timer::{DurationMono, InstantMono};
+use crate::platform_rs::timer::InstantMono;
 use core::ffi::c_void;
 use core::fmt::Write as _;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
@@ -31,15 +32,10 @@ use zx_types::ZX_MAX_NAME_LEN;
 
 const DPC_THREAD_PRIORITY: i32 = HIGH_PRIORITY;
 
-/// The Dpc thread for timers may use up to 150us out of every 300us (i.e. 50% of the CPU) in
-/// the worst case. DPCs usually take only a small fraction of this and have a much lower
-/// frequency than 3.333KHz.
-///
-/// TODO(https://fxbug.dev/42114336): Make this runtime tunable. It may be necessary to change
-/// the Dpc deadline params later in boot, after configuration is loaded somehow.
-const PROFILE_LOW_LATENCY_CAPACITY: DurationMono = DurationMono::from_micros(150);
-/// Deadline period for the low-latency DPC worker thread.
-const PROFILE_LOW_LATENCY_DEADLINE: DurationMono = DurationMono::from_micros(300);
+/// FIFO priority tier for the low-latency DPC worker thread (`dpcll-`).
+/// Uses the maximum FIFO tier (200) so timer expirations and hardware IRQ bottom halves
+/// execute ahead of all user-space FIFO and deadline threads.
+const PROFILE_LOW_LATENCY_FIFO_TIER: i32 = 200;
 
 // A single spinlock protects the data members of all DpcRunners.
 //
@@ -442,9 +438,9 @@ impl DpcRunner {
             "dpcg-",
             &SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true),
         );
-        let profile_low_latency = SchedulerStateBaseProfile::deadline(
-            PROFILE_LOW_LATENCY_CAPACITY,
-            PROFILE_LOW_LATENCY_DEADLINE,
+        let profile_low_latency = SchedulerStateBaseProfile::fifo(
+            PROFILE_LOW_LATENCY_FIFO_TIER,
+            K_THREAD_UTILIZATION_MAX,
         );
         self.queue_low_latency.init(cpu, "dpcll-", &profile_low_latency);
     }

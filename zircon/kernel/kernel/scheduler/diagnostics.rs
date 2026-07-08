@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::profile::{EffectiveProfile, SchedDiscipline};
+use super::run_queue::RunQueue;
 use super::{
     QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
     SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
@@ -178,8 +179,65 @@ impl Scheduler {
                              deadline base profile ({}), nor a non-zero inherited utilization ({})",
                             // SAFETY: `t` is valid.
                             unsafe { Thread::tid_ptr(t) },
-                            if bp.is_fair() { "Fair" } else { "Deadline" },
+                            if bp.is_fair() {
+                                "Fair"
+                            } else if bp.is_fifo() {
+                                "Fifo"
+                            } else {
+                                "Deadline"
+                            },
                             ipv.uncapped_utilization.raw_value()
+                        );
+                    }
+                };
+
+                // SAFETY: See `observe_fair_thread`.
+                let token = unsafe { ChainLockTransaction::assert_active() };
+                // SAFETY: See `observe_fair_thread`.
+                let lock = unsafe { &*thread_get_lock(t) };
+                if lock.is_held(&token) {
+                    extra_checks(t);
+                } else if lock.try_acquire_with_options(
+                    AllowFinalized::Yes,
+                    RecordBackoff::Yes,
+                    &token,
+                ) {
+                    extra_checks(t);
+                    lock.release(&token);
+                }
+            }
+        };
+
+        let observe_fifo_thread = |t: *const Thread| {
+            // SAFETY: See `observe_fair_thread`.
+            let discipline = unsafe {
+                EffectiveProfile::discipline_raw(
+                    &raw const (*Thread::scheduler_state_raw(t.cast_mut())).effective_profile,
+                )
+            };
+            assert!(
+                discipline == SchedDiscipline::Fifo,
+                "FIFO thread {} has non-FIFO effective profile",
+                // SAFETY: `t` is valid.
+                unsafe { Thread::tid_ptr(t) }
+            );
+
+            #[cfg(scheduler_extra_invariant_validation)]
+            {
+                // Requires `t`'s lock to be held by the current CPU.
+                let extra_checks = |t: *const Thread| {
+                    // SAFETY: See `observe_fair_thread`.
+                    let ss = unsafe { &*Thread::scheduler_state_raw(t.cast_mut()) };
+                    let ep = &ss.effective_profile;
+                    let bp = &ss.base_profile;
+                    let ipv = &ss.inherited_profile_values;
+
+                    if ep.dirty_flags == EffectiveProfile::DIRTY_FLAG_CLEAN {
+                        assert!(
+                            bp.is_fifo() || (ipv.max_fifo_tier > 0),
+                            "FIFO thread {} has clean effective profile, but no FIFO demand.",
+                            // SAFETY: `t` is valid.
+                            unsafe { Thread::tid_ptr(t) }
                         );
                     }
                 };
@@ -217,6 +275,11 @@ impl Scheduler {
             observe_deadline_thread(t);
         }
 
+        // SAFETY: As above.
+        for t in unsafe { &*self.fifo_run_queue() }.iter() {
+            observe_fifo_thread(t);
+        }
+
         // SAFETY: `queue_lock_` is held, synchronizing access to `active_thread`.
         let active_thread = unsafe { (*self.state.get()).active_thread };
         assert!(!active_thread.is_null());
@@ -230,6 +293,8 @@ impl Scheduler {
         };
         if active_discipline == SchedDiscipline::Fair {
             observe_fair_thread(active_thread);
+        } else if active_discipline == SchedDiscipline::Fifo {
+            observe_fifo_thread(active_thread);
         } else {
             assert!(active_discipline == SchedDiscipline::Deadline);
             observe_deadline_thread(active_thread);
@@ -509,6 +574,22 @@ impl Scheduler {
                 expected_runtime_ns.raw_value(),
                 effective_period.raw_value(),
             );
+        } else if discipline == SchedDiscipline::Fifo {
+            // SAFETY: `thread` is a valid FIFO thread associated with this scheduler
+            // and `queue_lock_` is held.
+            let fifo_tier = unsafe {
+                let state = Thread::scheduler_state_raw(thread.cast_mut());
+                (*state).effective_profile.fifo_tier
+            };
+            let _ = writeln!(
+                writer,
+                "\t{} name={} fifo_tier={} start={} ema={}",
+                prefix,
+                name,
+                fifo_tier,
+                raw_start_time.raw_value(),
+                expected_runtime_ns.raw_value(),
+            );
         } else {
             // SAFETY: `thread` is a valid deadline thread associated with this scheduler
             // and `queue_lock_` is held.
@@ -572,8 +653,8 @@ impl Scheduler {
                 if !queue_state_only {
                     // SAFETY:
                     // - `_guard` holds `queue_lock_`, synchronizing access to `active_thread` and
-                    //   the three run queues (`critical_deadline_run_queue`, `deadline_run_queue`,
-                    //   and `fair_run_queue`) and ensuring no `&mut RunQueue` exists during the
+                    //   the four run queues (`critical_deadline_run_queue`, `fifo_run_queue`,
+                    //   `deadline_run_queue`, and `fair_run_queue`) and ensuring no `&mut RunQueue` exists during the
                     //   iteration.
                     // - `self.state.get()` and `&*run_queue`: `self.state` holds initialized
                     //   `RunQueue` fields, so `&*run_queue` forms a valid shared reference for
@@ -592,6 +673,7 @@ impl Scheduler {
                             &raw const (*state).critical_deadline_run_queue,
                             &raw const (*state).deadline_run_queue,
                             &raw const (*state).fair_run_queue,
+                            (&raw const (*state).fifo_run_queue).cast::<RunQueue>(),
                         ] {
                             let mut cursor = (&*run_queue).front_cursor();
                             while cursor.is_valid() {

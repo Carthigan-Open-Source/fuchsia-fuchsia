@@ -10,9 +10,9 @@ use super::profile::{
 use super::{
     COUNTER_UPDATE_IN_TRANSITION, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
     LOCAL_KTRACE_LEVEL, Placement, QueueLockGuard, SchedDuration, SchedTime, SchedUtilization,
-    SchedWeight, Scheduler, pi_target_eligibility_enabled, sample_mono_time_and_boot_ticks,
-    sched_trace_context_switch, scheduler_get, thread_blocking_wait_queue, thread_disposition,
-    thread_name,
+    SchedWeight, Scheduler, ZX_TIME_INFINITE, pi_target_eligibility_enabled,
+    sample_mono_time_and_boot_ticks, sched_trace_context_switch, scheduler_get,
+    thread_blocking_wait_queue, thread_disposition, thread_name,
 };
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
@@ -384,6 +384,8 @@ where
 
             if old_ep.is_fair() {
                 weight_delta -= old_ep.weight_or(SchedWeight::from_raw(0));
+            } else if old_ep.is_fifo() {
+                utilization_delta -= old_ep.fifo_utilization();
             } else {
                 utilization_delta -= old_ep.deadline().utilization;
                 if old_ep.critical {
@@ -392,6 +394,8 @@ where
             }
             if new_ep.is_fair() {
                 weight_delta += new_ep.weight_or(SchedWeight::from_raw(0));
+            } else if new_ep.is_fifo() {
+                utilization_delta += new_ep.fifo_utilization();
             } else {
                 utilization_delta += new_ep.deadline().utilization;
                 if new_ep.critical {
@@ -497,6 +501,12 @@ where
                     let sched_state = (*scheduler).state.get();
                     (*sched_state).target_preemption_time_ns =
                         (*sched_state).start_of_current_time_slice_ns + remaining;
+                }
+            } else if new_ep.is_fifo() {
+                // SAFETY: `scheduler`'s `queue_lock_` is held.
+                unsafe {
+                    (*(*scheduler).state.get()).target_preemption_time_ns =
+                        SchedTime::from_raw(ZX_TIME_INFINITE);
                 }
             } else {
                 // SAFETY: `scheduler`'s `queue_lock_` is held.
@@ -669,6 +679,20 @@ pub(super) fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
 ) {
     let upstream_ep = upstream.effective_profile();
 
+    // If the target is now FIFO (either because it was already FIFO, or it just
+    // inherited FIFO pressure from upstream), ensure its dynamic parameters are
+    // set to infinite time slice and finish time.
+    if target_new_ep.is_fifo() {
+        if !target_old_ep.is_fifo() {
+            let mono_now = ctx().mono_now;
+            target.set_start_time(mono_now);
+            target.set_finish_time(SchedTime::max());
+            target.set_time_slice_ns(SchedDuration::from_raw(ZX_TIME_INFINITE));
+            target.set_time_slice_used_ns(SchedDuration::from_raw(0));
+        }
+        return;
+    }
+
     // If our upstream node is fair, then no changes to the target's dynamic
     // deadline scheduling parameters need to be done (since new pressure from a
     // fair thread currently has no effect on deadline utilization). Our
@@ -701,6 +725,12 @@ pub(super) fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         return;
     }
 
+    // If our upstream node is FIFO, then we have nothing more to do in the
+    // common path.
+    if upstream_ep.is_fifo() {
+        return;
+    }
+
     // Our upstream node is not a fair node, therefore it must be a deadline
     // node. In addition, no matter what it was before, our target node must now
     // be a deadline node.
@@ -716,7 +746,7 @@ pub(super) fn join_node_to_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         upstream_ep.deadline().deadline_ns,
     );
 
-    if target_old_ep.is_fair() {
+    if target_old_ep.is_fair() || target_old_ep.is_fifo() {
         // If target has just now become deadline, we can simply transfer the
         // dynamic deadline parameters from upstream to the target.
         target.set_start_time(upstream.start_time());
@@ -866,8 +896,29 @@ pub(super) fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
         return;
     }
 
+    if target_old_ep.is_fifo() {
+        if !target_new_ep.is_fifo() {
+            let mono_now = ctx().mono_now;
+            if target_new_ep.is_deadline() {
+                target.set_start_time(mono_now);
+                target.set_finish_time(mono_now + target_new_ep.deadline().deadline_ns);
+                target.set_time_slice_ns(target_new_ep.deadline().capacity_ns);
+                target.set_time_slice_used_ns(SchedDuration::from_raw(0));
+            } else {
+                target.set_start_time(mono_now);
+                target.set_finish_time(mono_now + K_DEFAULT_FAIR_PERIOD);
+                target.set_time_slice_ns(SchedDuration::from_raw(0));
+                target.set_time_slice_used_ns(SchedDuration::from_raw(0));
+            }
+        }
+        return;
+    }
+
     debug_assert!(target_old_ep.is_deadline());
-    if target_new_ep.is_fair() {
+    if target_new_ep.is_fair() || target_new_ep.is_fifo() {
+        if upstream_ep.is_fifo() {
+            return;
+        }
         // If target node is now a fair node, then the upstream node must have
         // been a deadline node. This split operation is what caused the target
         // node to change from deadline to fair, all of the deadline pressure must
@@ -947,15 +998,23 @@ pub(super) fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
             ));
         }
 
-        if pi_target_eligibility_enabled() {
-            // Start a new fair activation now so the target does not wait out
-            // the remainder of the deadline activation it just handed over
-            // before becoming eligible as a fair thread.
-            reset_pi_fair_activation(target, ctx());
+        if target_new_ep.is_fair() {
+            if pi_target_eligibility_enabled() {
+                // Start a new fair activation now so the target does not wait out
+                // the remainder of the deadline activation it just handed over
+                // before becoming eligible as a fair thread.
+                reset_pi_fair_activation(target, ctx());
+            } else {
+                // TODO(eieio): Just expire the time slice for now. This should actually
+                // be split out the same way as for deadline threads.
+                target.set_time_slice_used_ns(target.time_slice_ns());
+            }
         } else {
-            // TODO(eieio): Just expire the time slice for now. This should actually
-            // be split out the same way as for deadline threads.
-            target.set_time_slice_used_ns(target.time_slice_ns());
+            let mono_now = ctx().mono_now;
+            target.set_start_time(mono_now);
+            target.set_finish_time(SchedTime::max());
+            target.set_time_slice_ns(SchedDuration::from_raw(ZX_TIME_INFINITE));
+            target.set_time_slice_used_ns(SchedDuration::from_raw(0));
         }
     } else {
         // OK, the target node is still a deadline node. If the upstream node is a
@@ -1046,8 +1105,9 @@ pub(super) fn split_node_from_pi_graph_impl<U: PiNodeState, T: PiNodeState>(
 
 /// Updates a target PI node's dynamic scheduling parameters after a base profile
 /// change: a node that becomes or remains deadline gets parameters consistent
-/// with the deadline profile, and a node that goes from deadline to fair starts
-/// a new fair activation when PI target eligibility is enabled.
+/// with the deadline profile, a node that becomes FIFO gets FIFO parameters, and
+/// a node that transitions to fair starts a new fair activation when leaving FIFO
+/// or when leaving deadline with PI target eligibility enabled.
 pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
     target: &mut T,
     target_old_ep: &EffectiveProfile,
@@ -1055,17 +1115,25 @@ pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
     ctx: impl FnOnce() -> PiTargetContext,
 ) {
     // Make sure the start, finish, and time slice parameters are consistent with
-    // the bandwidth parameters of the deadline profile. Consistency in fair
-    // profiles is handled by `Scheduler::adjust_fair_bandwidth`, except for the
-    // deadline-to-fair transition below.
-    if target_new_ep.is_deadline() {
+    // the bandwidth parameters of the new effective profile. Consistency in fair
+    // profiles (other than transitions out of FIFO or deadline) is handled by
+    // `Scheduler::adjust_fair_bandwidth`.
+    if target_new_ep.is_fifo() {
+        if !target_old_ep.is_fifo() {
+            let mono_now = ctx().mono_now;
+            target.set_start_time(mono_now);
+            target.set_finish_time(SchedTime::max());
+            target.set_time_slice_ns(SchedDuration::from_raw(ZX_TIME_INFINITE));
+            target.set_time_slice_used_ns(SchedDuration::from_raw(0));
+        }
+    } else if target_new_ep.is_deadline() {
         let mono_now = ctx().mono_now;
         let deadline = target_new_ep.deadline();
         let target_relative_start_time = target.finish_time() - deadline.deadline_ns;
-        // If either the original profile is fair, or the original profile is deadline and the
-        // start_time calculated relative to the target's finish time is in the future, anchor
+        // If either the original profile is fair or FIFO, or the original profile is deadline and
+        // the start_time calculated relative to the target's finish time is in the future, anchor
         // start_time to now to avoid a delay.
-        if !target_old_ep.is_fair()
+        if target_old_ep.is_deadline()
             && target.finish_time() != SchedTime::from_raw(0)
             && target_relative_start_time <= mono_now
         {
@@ -1076,7 +1144,7 @@ pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
             // TODO(https://fxbug.dev/579947706): Extend the debt carryover to inter-slice transitions.
             let zero = SchedDuration::from_raw(0);
             let old_slice = target.time_slice_ns();
-            let used_fraction = if old_slice > zero {
+            let used_fraction = if !target_old_ep.is_fifo() && old_slice > zero {
                 let used = target.time_slice_used_ns().clamp(zero, old_slice);
                 SchedUtilization::from(used / old_slice)
             } else {
@@ -1091,6 +1159,12 @@ pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
             target.set_time_slice_ns(deadline.capacity_ns);
             target.set_time_slice_used_ns(used_ns);
         }
+    } else if target_old_ep.is_fifo() {
+        let mono_now = ctx().mono_now;
+        target.set_start_time(mono_now);
+        target.set_finish_time(mono_now + K_DEFAULT_FAIR_PERIOD);
+        target.set_time_slice_ns(SchedDuration::from_raw(0));
+        target.set_time_slice_used_ns(SchedDuration::from_raw(0));
     } else if target_old_ep.is_deadline() && pi_target_eligibility_enabled() {
         // The target just became a fair node. Start a new fair activation now
         // so that it does not wait out the remainder of its stale deadline

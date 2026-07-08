@@ -298,6 +298,7 @@ lock_ordering! {
     TimerFileInfoLock => HrTimerManagerStateLock,
     TimerFileInfoLock => MemoryManagerStateLock,
     TimerFileInfoLock => TaskMutableStateLock,
+    TimerFileInfoLock => TaskSchedulerStateLock,
     TimerTableStateLock => HrTimerIsIntervalLock,
     TimerTableStateLock => IntervalTimerState,
     TracePerformanceEventManagerStateLock => PidToKoidMapInnerLock,

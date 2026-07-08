@@ -10,10 +10,10 @@ use super::{
     K_DEFAULT_FAIR_PERIOD, K_EXPECTED_RUNTIME_ALPHA, K_EXPECTED_RUNTIME_BETA,
     K_RECIPROCAL_DEFAULT_FAIR_PERIOD, LOCAL_KTRACE_LEVEL, Placement,
     SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration, SchedProcessingRate, SchedTime,
-    SchedUtilization, SchedWeight, Scheduler, cpp_scheduler_lock_queue, cpp_scheduler_unlock_queue,
-    cpu_stats_get, fair_demand_weighted_decay_enabled, sample_mono_time,
-    sample_mono_time_and_boot_ticks, sched_ns, sched_trace_context_switch, scheduler_get,
-    thread_get_lock,
+    SchedUtilization, SchedWeight, Scheduler, ZX_TIME_INFINITE, cpp_scheduler_lock_queue,
+    cpp_scheduler_unlock_queue, cpu_stats_get, fair_demand_weighted_decay_enabled,
+    sample_mono_time, sample_mono_time_and_boot_ticks, sched_ns, sched_trace_context_switch,
+    scheduler_get, thread_get_lock,
 };
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
@@ -180,6 +180,11 @@ impl Scheduler {
             // SAFETY: `thread`'s lock and `queue_lock_` are held exclusively and no
             // reference to its `SchedulerState` is live.
             unsafe { (*state_ptr).time_slice_ns = time_slice_ns };
+        } else if unsafe { (*state_ptr).effective_profile.is_fifo() } {
+            // SAFETY: `thread`'s lock and `queue_lock_` are held exclusively and no
+            // reference to its `SchedulerState` is live.
+            unsafe { (*state_ptr).time_slice_ns = SchedDuration::from_raw(ZX_TIME_INFINITE) };
+            return SchedTime::from_raw(ZX_TIME_INFINITE);
         }
 
         // SAFETY: As above, no other reference to the `SchedulerState` is live and the
@@ -664,6 +669,13 @@ impl Scheduler {
         // SAFETY: `current_thread`'s lock and `queue_lock_` are held.
         debug_assert!(!unsafe { (*current_queue_state).in_queue() });
 
+        unsafe {
+            if let Some(queued_fifo_ref) = (*self.fifo_run_queue()).front() {
+                let queued_fifo = core::ptr::from_ref(queued_fifo_ref).cast_mut();
+                Self::notify_fair_cpu_to_steal_fifo(queued_fifo, current_cpu);
+            }
+        }
+
         // Flush pending preemptions.
         // SAFETY: `current_thread` is valid and running on the current CPU with IRQs disabled.
         let ps = unsafe { &*Thread::preemption_state_ptr(current_thread) };
@@ -955,6 +967,7 @@ impl Scheduler {
                 next_is_idle
                     && (*self.critical_deadline_queue()).is_empty()
                     && (*self.deadline_queue()).is_empty()
+                    && (*self.fifo_run_queue()).is_empty()
             };
             // SAFETY: `self`'s `queue_lock_` is held exclusively, synchronizing access
             // to `bandwidth_reservation_cache`.
@@ -1092,11 +1105,13 @@ impl Scheduler {
             preemption_time_ns = unsafe {
                 if (*next_state_ptr).effective_profile.is_fair() {
                     self.clamp_fair_to_deadline(target, now)
-                } else {
+                } else if (*next_state_ptr).effective_profile.is_deadline() {
                     self.clamp_deadline_to_relief(
                         self.clamp_to_earlier_deadline(target, next_thread),
                         now,
                     )
+                } else {
+                    self.clamp_to_critical_deadline(target)
                 }
             };
             debug_assert!(preemption_time_ns <= target);
@@ -1156,11 +1171,13 @@ impl Scheduler {
             preemption_time_ns = unsafe {
                 if (*next_state_ptr).effective_profile.is_fair() {
                     self.clamp_fair_to_deadline(target, now)
-                } else {
+                } else if (*next_state_ptr).effective_profile.is_deadline() {
                     self.clamp_deadline_to_relief(
                         self.clamp_to_earlier_deadline(target, next_thread),
                         now,
                     )
+                } else {
+                    self.clamp_to_critical_deadline(target)
                 }
             };
             debug_assert!(preemption_time_ns <= target);
@@ -1528,9 +1545,16 @@ impl Scheduler {
         // Assert that there is no path beside running the idle thread can leave the
         // preemption timer unarmed. However, the preemption timer may or may not be
         // armed when running the idle thread.
-        // SAFETY: Interrupts are disabled on `current_cpu`, and `PerCpu::get_current()` returns
-        // the calling CPU's `PerCpu`, so this is the current CPU's timer queue.
-        debug_assert!(next_is_idle || unsafe { PerCpu::get_current().timer_queue.preempt_armed() });
+        // SAFETY: `next_thread`'s lock is held, interrupts are disabled on `current_cpu`, and
+        // `PerCpu::get_current()` returns the calling CPU's `PerCpu`, so this is the current CPU's
+        // timer queue.
+        debug_assert!(
+            next_is_idle
+                || unsafe {
+                    (*Thread::scheduler_state_raw(next_thread)).effective_profile.is_fifo()
+                }
+                || unsafe { PerCpu::get_current().timer_queue.preempt_armed() }
+        );
 
         // Almost done, we need to handle the actual context switch (if any).
         if result.need_context_switch {

@@ -22,6 +22,7 @@ __BEGIN_CDECLS
 #define ZX_PROFILE_INFO_FLAG_NO_INHERIT ((uint32_t)(1u << 3u))
 #define ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY ((uint32_t)(1u << 4u))
 #define ZX_PROFILE_INFO_FLAG_CRITICAL ((uint32_t)(1u << 5u))
+#define ZX_PROFILE_INFO_FLAG_FIFO_TIER ((uint32_t)(1u << 6u))
 
 typedef struct zx_profile_info {
   // A bitmask of ZX_PROFILE_INFO_FLAG_* values. Controls overall profile
@@ -29,7 +30,7 @@ typedef struct zx_profile_info {
   // Other fields are considered unset.
   uint32_t flags;
 
-  uint8_t padding1[4];
+  int32_t fifo_tier;
 
   union {
     struct {
@@ -41,6 +42,13 @@ typedef struct zx_profile_info {
 
     // Scheduling deadline. |flags| must have ZX_PROFILE_INFO_FLAG_DEADLINE set.
     zx_sched_deadline_params_t deadline_params;
+
+    struct {
+      // FIFO utilization in Q31 fixed-point ((0, 1LL << 31]). |flags| must have
+      // ZX_PROFILE_INFO_FLAG_FIFO_TIER set.
+      int64_t fifo_utilization;
+      uint8_t padding3[16];
+    };
   };
 
   // CPUs that threads may be scheduled on. |flags| must have

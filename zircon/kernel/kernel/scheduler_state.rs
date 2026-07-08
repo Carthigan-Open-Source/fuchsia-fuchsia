@@ -6,7 +6,9 @@
 
 //! Types and structures for kernel scheduler state (`include/kernel/scheduler_state.h`).
 
-use crate::kernel::scheduler::{BaseProfile, SchedDeadlineParams, SchedDuration};
+use crate::kernel::scheduler::{
+    BaseProfile, K_THREAD_UTILIZATION_MAX, SchedDeadlineParams, SchedDuration, SchedUtilization,
+};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use object_constants_rs as object_constants;
@@ -136,6 +138,30 @@ impl SchedulerState {
         unsafe { (&raw const (*self.raw()).hard_affinity).read() }
     }
 
+    /// Raw place of the `base_profile` field of this scheduler state without forming a
+    /// reference to the whole `crate::kernel::scheduler::SchedulerState`.
+    #[inline]
+    fn base_profile_ptr(&self) -> *const crate::kernel::scheduler::BaseProfile {
+        let state = core::ptr::from_ref(self).cast::<crate::kernel::scheduler::SchedulerState>();
+        // SAFETY: `self` has the same address as the underlying `SchedulerState`, and `&raw const`
+        // projects the `base_profile` field place without forming a reference to the whole
+        // struct.
+        unsafe { &raw const (*state).base_profile }
+    }
+
+    /// Raw place of the `inherited_profile_values` field of this scheduler state without forming a
+    /// reference to the whole `crate::kernel::scheduler::SchedulerState`.
+    #[inline]
+    fn inherited_profile_values_ptr(
+        &self,
+    ) -> *const crate::kernel::scheduler::InheritedProfileValues {
+        let state = core::ptr::from_ref(self).cast::<crate::kernel::scheduler::SchedulerState>();
+        // SAFETY: `self` has the same address as the underlying `SchedulerState`, and `&raw const`
+        // projects the `inherited_profile_values` field place without forming a reference to the
+        // whole struct.
+        unsafe { &raw const (*state).inherited_profile_values }
+    }
+
     /// Raw place of the `effective_profile` field of this scheduler state without forming a
     /// reference to the whole `crate::kernel::scheduler::SchedulerState`.
     #[inline]
@@ -144,6 +170,39 @@ impl SchedulerState {
         // `&raw const` projects the `effective_profile` field place without forming a reference
         // to the whole struct.
         unsafe { &raw const (*self.raw()).effective_profile }
+    }
+
+    /// Returns the minimum inheritable relative deadline directly from the synchronously updated
+    /// base profile and inherited profile values (rather than the cached effective profile, which
+    /// may be dirty).
+    #[inline]
+    pub fn min_inheritable_relative_deadline(&self) -> DurationMono {
+        // SAFETY: By `SchedulerState`'s safety invariant, the caller excludes concurrent mutation
+        // of `base_profile` and `inherited_profile_values` (by holding the owning thread's lock or
+        // the wait queue lock of the queue the thread is blocked in).
+        unsafe {
+            let mut min_deadline = (*self.inherited_profile_values_ptr()).min_deadline;
+            let base_profile = &*self.base_profile_ptr();
+            if base_profile.is_deadline() {
+                min_deadline = min_deadline.min(base_profile.deadline().deadline_ns);
+            }
+            DurationMono(min_deadline.raw_value())
+        }
+    }
+
+    /// Returns the maximum inheritable FIFO tier directly from the synchronously updated base
+    /// profile and inherited profile values.
+    #[inline]
+    pub fn max_inheritable_fifo_tier(&self) -> i32 {
+        // SAFETY: As in `min_inheritable_relative_deadline`.
+        unsafe {
+            let mut thread_fifo = (*self.inherited_profile_values_ptr()).max_fifo_tier;
+            let base_profile = &*self.base_profile_ptr();
+            if base_profile.inheritable && base_profile.is_fifo() {
+                thread_fifo = thread_fifo.max(base_profile.fifo().tier);
+            }
+            thread_fifo
+        }
     }
 
     /// Returns whether the effective profile is a deadline profile
@@ -266,5 +325,27 @@ impl SchedulerStateBaseProfile {
             SchedDeadlineParams::new(capacity_ns, deadline_ns),
             critical,
         ))
+    }
+
+    /// Creates a FIFO `SchedulerStateBaseProfile` with the given FIFO priority tier (`1..=200`)
+    /// and utilization (`(0, 1.0]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fifo_tier` is outside `1..=200` or `utilization` is outside `(0, 1.0]`.
+    pub fn fifo(fifo_tier: i32, utilization: SchedUtilization) -> Self {
+        assert!((1..=200).contains(&fifo_tier));
+        assert!(utilization.raw_value() > 0 && utilization <= K_THREAD_UTILIZATION_MAX);
+        Self::fifo_with_inheritable(fifo_tier, utilization, true)
+    }
+
+    /// Creates a FIFO `SchedulerStateBaseProfile` with the given FIFO priority tier,
+    /// utilization, and inheritable flag.
+    pub fn fifo_with_inheritable(
+        fifo_tier: i32,
+        utilization: SchedUtilization,
+        inheritable: bool,
+    ) -> Self {
+        Self(BaseProfile::new_fifo(fifo_tier, utilization, inheritable))
     }
 }

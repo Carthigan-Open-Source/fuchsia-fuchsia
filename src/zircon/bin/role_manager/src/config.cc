@@ -70,6 +70,10 @@ std::string ToString(const zx_profile_info_t& info) {
   if (info.flags & ZX_PROFILE_INFO_FLAG_PRIORITY) {
     stream << "\"priority\": " << info.priority << ", ";
   }
+  if (info.flags & ZX_PROFILE_INFO_FLAG_FIFO_TIER) {
+    stream << "\"fifo_tier\": " << info.fifo_tier << ", \"utilization\": "
+           << (static_cast<double>(info.fifo_utilization) / static_cast<double>(1LL << 31)) << ", ";
+  }
   if (info.flags & ZX_PROFILE_INFO_FLAG_DEADLINE) {
     stream << "\"capacity\": " << info.deadline_params.capacity
            << ", \"deadline\": " << info.deadline_params.relative_deadline
@@ -343,11 +347,16 @@ std::optional<zx_profile_info_t> ParseThreadProfile(const std::string& filename,
                                                     const char* profile_name,
                                                     const rapidjson::Value::Member& profile) {
   const bool has_priority = profile.value.HasMember("priority");
+  const bool has_fifo_tier = profile.value.HasMember("fifo_tier");
+  const bool has_utilization = profile.value.HasMember("utilization");
   const bool has_capacity = profile.value.HasMember("capacity");
   const bool has_deadline = profile.value.HasMember("deadline");
   const bool has_period = profile.value.HasMember("period");
   const bool has_affinity = profile.value.HasMember("affinity");
   const bool has_critical = profile.value.HasMember("critical");
+
+  const bool has_complete_fifo = has_fifo_tier && has_utilization;
+  const bool has_some_fifo = has_fifo_tier || has_utilization;
 
   // The Zircon scheduler treats deadline as equal to period, so consider the profile as complete if
   // either deadline or period (or both) are present.
@@ -355,7 +364,34 @@ std::optional<zx_profile_info_t> ParseThreadProfile(const std::string& filename,
   const bool has_some_deadline = has_capacity || has_deadline || has_period || has_critical;
 
   zx_profile_info_t info{};
-  if (has_priority && !has_some_deadline) {
+  if (has_complete_fifo && !has_some_deadline && !has_priority) {
+    auto result = GetInt("fifo_tier", profile.value, "Profile ", profile_name);
+    if (result.is_error()) {
+      FX_LOG_KV(WARNING, result.error_value().c_str(), FX_KV("profile_name", profile_name),
+                FX_KV("tag", "RoleManager"));
+      return std::nullopt;
+    }
+    const auto& util_member = profile.value["utilization"];
+    if (!util_member.IsNumber()) {
+      FX_LOG_KV(WARNING, "Profile member \"utilization\" must be a number!",
+                FX_KV("filename", filename), FX_KV("profile_name", profile_name),
+                FX_KV("tag", "RoleManager"));
+      return std::nullopt;
+    }
+    const double utilization = util_member.GetDouble();
+    if (!(utilization > 0.0 && utilization <= 1.0)) {
+      FX_LOG_KV(WARNING, "Profile member \"utilization\" must be in (0.0, 1.0]!",
+                FX_KV("filename", filename), FX_KV("profile_name", profile_name),
+                FX_KV("tag", "RoleManager"));
+      return std::nullopt;
+    }
+    constexpr double kFifoUtilizationScale = static_cast<double>(1LL << 31);
+    const int64_t raw_utilization =
+        std::clamp<int64_t>(std::llround(utilization * kFifoUtilizationScale), 1, 1LL << 31);
+    info.flags = ZX_PROFILE_INFO_FLAG_FIFO_TIER;
+    info.fifo_tier = result.value();
+    info.fifo_utilization = raw_utilization;
+  } else if (has_priority && !has_some_deadline && !has_some_fifo) {
     auto result = GetInt("priority", profile.value, "Profile ", profile_name);
     if (result.is_ok()) {
       info.flags = ZX_PROFILE_INFO_FLAG_PRIORITY;
@@ -365,7 +401,7 @@ std::optional<zx_profile_info_t> ParseThreadProfile(const std::string& filename,
                 FX_KV("tag", "RoleManager"));
       return std::nullopt;
     }
-  } else if (!has_priority && has_complete_deadline) {
+  } else if (!has_priority && !has_some_fifo && has_complete_deadline) {
     auto capacity_result = ParseDuration(profile.value["capacity"]);
     if (capacity_result.is_error()) {
       FX_LOG_KV(WARNING, capacity_result.error_value().c_str(), FX_KV("profile_name", profile_name),
@@ -412,16 +448,14 @@ std::optional<zx_profile_info_t> ParseThreadProfile(const std::string& filename,
         zx_sched_deadline_params_t{.capacity = capacity_result->get(),
                                    .relative_deadline = has_deadline ? deadline : period,
                                    .period = has_period ? period : deadline};
-  } else if (has_priority && has_some_deadline) {
-    FX_LOG_KV(WARNING, "Priority and deadline parameters are mutually exclusive!",
-              FX_KV("filename", filename), FX_KV("profile_name", profile_name),
-              FX_KV("tag", "RoleManager"));
-    return std::nullopt;
-  } else if (!has_priority && !has_complete_deadline && has_some_deadline) {
-    FX_LOG_KV(WARNING,
-              "Deadline profiles must specify \"capacity\" and (\"deadline\" or \"period\")!",
-              FX_KV("filename", filename), FX_KV("profile_name", profile_name),
-              FX_KV("tag", "RoleManager"));
+  } else if (!has_priority && !has_some_fifo && !has_some_deadline) {
+    // Valid: No scheduling parameters specified (e.g. affinity only, or empty)
+  } else {
+    FX_LOG_KV(
+        WARNING,
+        "Invalid profile configuration. Profiles must be one of: Fair (priority only), FIFO (fifo_tier and utilization), or Deadline (capacity and deadline/period).",
+        FX_KV("filename", filename), FX_KV("profile_name", profile_name),
+        FX_KV("tag", "RoleManager"));
     return std::nullopt;
   }
 
@@ -940,6 +974,12 @@ void Profile::PopulateInspect(inspect::Node& node) const {
 
   if (info.flags & ZX_PROFILE_INFO_FLAG_PRIORITY) {
     node.RecordInt("priority", info.priority);
+  }
+
+  if (info.flags & ZX_PROFILE_INFO_FLAG_FIFO_TIER) {
+    node.RecordInt("fifo_tier", info.fifo_tier);
+    node.RecordDouble("utilization",
+                      static_cast<double>(info.fifo_utilization) / static_cast<double>(1LL << 31));
   }
 
   if (info.flags & ZX_PROFILE_INFO_FLAG_DEADLINE) {

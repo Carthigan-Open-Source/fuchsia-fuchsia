@@ -46,11 +46,13 @@ cpu_mask_t rust_scheduler_peek_active_mask();
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
 }
+
 // Implements fair and deadline scheduling algorithms and manages the associated
 // per-CPU state.
 class Scheduler {
  public:
   class RunQueue;
+  class FifoRunQueue;
 
   // Minimum fair time slice. Set to avoid excessive reschedule overhead.
   // TODO(eieio): This needs to be revised and/or scaled for lower OPPs.
@@ -131,41 +133,43 @@ class Scheduler {
     // The overall size of Scheduler depends on build configuration (e.g. lockdep
     // changes sizeof(MonitoredSpinLock)); the Rust side derives it from the
     // bindgen-generated percpu bindings instead of a fixed constant.
-    static_assert(sizeof(RustSchedulerState) == 800);
+    static_assert(sizeof(RustSchedulerState) == 832);
     static_assert(alignof(RustSchedulerState) == 8);
     static_assert(offsetof(RustSchedulerState, fair_run_queue) == 0);
     static_assert(offsetof(RustSchedulerState, deadline_run_queue) == 32);
     static_assert(offsetof(RustSchedulerState, critical_deadline_run_queue) == 64);
-    static_assert(offsetof(RustSchedulerState, runnable_task_count) == 96);
-    static_assert(offsetof(RustSchedulerState, weight_total) == 104);
-    static_assert(offsetof(RustSchedulerState, scheduled_weight_total) == 112);
-    static_assert(offsetof(RustSchedulerState, active_thread) == 120);
-    static_assert(offsetof(RustSchedulerState, fair_period) == 128);
-    static_assert(offsetof(RustSchedulerState, reciprocal_fair_period) == 136);
-    static_assert(offsetof(RustSchedulerState, last_update_time_ns) == 144);
-    static_assert(offsetof(RustSchedulerState, start_of_current_time_slice_ns) == 152);
-    static_assert(offsetof(RustSchedulerState, target_preemption_time_ns) == 160);
-    static_assert(offsetof(RustSchedulerState, total_expected_runtime_ns) == 168);
-    static_assert(offsetof(RustSchedulerState, this_cpu) == 176);
-    static_assert(offsetof(RustSchedulerState, cluster) == 184);
-    static_assert(offsetof(RustSchedulerState, cpu_deactivating) == 192);
-    static_assert(offsetof(RustSchedulerState, exported_fair_weight_total) == 200);
-    static_assert(offsetof(RustSchedulerState, exported_deadline_utilization) == 208);
-    static_assert(offsetof(RustSchedulerState, exported_clamped_deadline_utilization) == 216);
-    static_assert(offsetof(RustSchedulerState, exported_fair_utilization) == 224);
-    static_assert(offsetof(RustSchedulerState, exported_clamped_fair_utilization) == 232);
-    static_assert(offsetof(RustSchedulerState, exported_clamped_total_utilization) == 240);
-    static_assert(offsetof(RustSchedulerState, exported_processing_rate) == 248);
-    static_assert(offsetof(RustSchedulerState, exported_max_processing_rate) == 256);
-    static_assert(offsetof(RustSchedulerState, previous_thread) == 264);
-    static_assert(offsetof(RustSchedulerState, critical_deadline_utilization) == 272);
-    static_assert(offsetof(RustSchedulerState, active_thread_weight) == 280);
-    static_assert(offsetof(RustSchedulerState, fair_affine_transform) == 288);
-    static_assert(offsetof(RustSchedulerState, processor_idle_time_ns) == 312);
-    static_assert(offsetof(RustSchedulerState, bandwidth_reservation_cache) == 320);
-    static_assert(offsetof(RustSchedulerState, power_level_control) == 520);
-    static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 632);
-    static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 736);
+    static_assert(offsetof(RustSchedulerState, fifo_run_queue) == 96);
+    static_assert(offsetof(RustSchedulerState, runnable_task_count) == 128);
+    static_assert(offsetof(RustSchedulerState, weight_total) == 136);
+    static_assert(offsetof(RustSchedulerState, scheduled_weight_total) == 144);
+    static_assert(offsetof(RustSchedulerState, active_thread) == 152);
+    static_assert(offsetof(RustSchedulerState, fair_period) == 160);
+    static_assert(offsetof(RustSchedulerState, reciprocal_fair_period) == 168);
+    static_assert(offsetof(RustSchedulerState, last_update_time_ns) == 176);
+    static_assert(offsetof(RustSchedulerState, start_of_current_time_slice_ns) == 184);
+    static_assert(offsetof(RustSchedulerState, target_preemption_time_ns) == 192);
+    static_assert(offsetof(RustSchedulerState, total_expected_runtime_ns) == 200);
+    static_assert(offsetof(RustSchedulerState, this_cpu) == 208);
+    static_assert(offsetof(RustSchedulerState, cluster) == 216);
+    static_assert(offsetof(RustSchedulerState, cpu_deactivating) == 224);
+    static_assert(offsetof(RustSchedulerState, steal_fifo_pending) == 225);
+    static_assert(offsetof(RustSchedulerState, exported_fair_weight_total) == 232);
+    static_assert(offsetof(RustSchedulerState, exported_deadline_utilization) == 240);
+    static_assert(offsetof(RustSchedulerState, exported_clamped_deadline_utilization) == 248);
+    static_assert(offsetof(RustSchedulerState, exported_fair_utilization) == 256);
+    static_assert(offsetof(RustSchedulerState, exported_clamped_fair_utilization) == 264);
+    static_assert(offsetof(RustSchedulerState, exported_clamped_total_utilization) == 272);
+    static_assert(offsetof(RustSchedulerState, exported_processing_rate) == 280);
+    static_assert(offsetof(RustSchedulerState, exported_max_processing_rate) == 288);
+    static_assert(offsetof(RustSchedulerState, previous_thread) == 296);
+    static_assert(offsetof(RustSchedulerState, critical_deadline_utilization) == 304);
+    static_assert(offsetof(RustSchedulerState, active_thread_weight) == 312);
+    static_assert(offsetof(RustSchedulerState, fair_affine_transform) == 320);
+    static_assert(offsetof(RustSchedulerState, processor_idle_time_ns) == 344);
+    static_assert(offsetof(RustSchedulerState, bandwidth_reservation_cache) == 352);
+    static_assert(offsetof(RustSchedulerState, power_level_control) == 552);
+    static_assert(offsetof(RustSchedulerState, variable_reservation_cache) == 664);
+    static_assert(offsetof(RustSchedulerState, exported_reservation_tids) == 768);
 
     static_assert(sizeof(Thread::SaveStateList) == 8);
     static_assert(sizeof(RustSchedulerTail) == 64);
@@ -215,6 +219,20 @@ class Scheduler {
     alignas(8) uint8_t opaque_state_[32];
   };
 
+  class FifoRunQueue {
+   public:
+    FifoRunQueue() { rust_kernel_run_queue_init(opaque_state_); }
+    ~FifoRunQueue() { rust_kernel_run_queue_destroy(opaque_state_); }
+
+    FifoRunQueue(const FifoRunQueue&) = delete;
+    FifoRunQueue& operator=(const FifoRunQueue&) = delete;
+    FifoRunQueue(FifoRunQueue&&) = delete;
+    FifoRunQueue& operator=(FifoRunQueue&&) = delete;
+
+   private:
+    alignas(8) uint8_t opaque_state_[32];
+  };
+
   // Track bandwidth reservations for up to 8 recently blocked threads.
   static constexpr size_t kMaxBandwidthReservations = 8;
 
@@ -222,6 +240,7 @@ class Scheduler {
     Scheduler::RunQueue fair_run_queue;
     Scheduler::RunQueue deadline_run_queue;
     Scheduler::RunQueue critical_deadline_run_queue;
+    Scheduler::FifoRunQueue fifo_run_queue;
     int32_t runnable_task_count{0};
     SchedWeight weight_total{0};
     SchedWeight scheduled_weight_total{0};
@@ -235,6 +254,7 @@ class Scheduler {
     cpu_num_t this_cpu{INVALID_CPU};
     size_t cluster{0};
     ktl::atomic<bool> cpu_deactivating{false};
+    ktl::atomic<bool> steal_fifo_pending{false};
     // Total weight of the fair threads runnable on this CPU. Owned and
     // documented by the Rust scheduler; mirrored here only to keep the layout
     // in sync.
@@ -300,6 +320,8 @@ class Scheduler {
 
   static_assert(sizeof(RunQueue) == 32);
   static_assert(alignof(RunQueue) == 8);
+  static_assert(sizeof(FifoRunQueue) == 32);
+  static_assert(alignof(FifoRunQueue) == 8);
 
   // Protects run queues and associated metadata for this Scheduler instance.
   // The queue lock is the bottom most lock in the system for the CPU it is

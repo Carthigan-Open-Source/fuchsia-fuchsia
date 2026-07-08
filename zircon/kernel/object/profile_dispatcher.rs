@@ -13,8 +13,9 @@ use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_PROFILE_RIGHTS, ZX_OBJ_TYPE_PROFILE, ZX_PRIORITY_DEFAULT, ZX_PRIORITY_HIGH,
     ZX_PROFILE_INFO_FLAG_CPU_MASK, ZX_PROFILE_INFO_FLAG_CRITICAL, ZX_PROFILE_INFO_FLAG_DEADLINE,
-    ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY, ZX_PROFILE_INFO_FLAG_NO_INHERIT,
-    ZX_PROFILE_INFO_FLAG_PRIORITY, zx_cpu_set_t, zx_profile_info_t, zx_rights_t,
+    ZX_PROFILE_INFO_FLAG_FIFO_TIER, ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY,
+    ZX_PROFILE_INFO_FLAG_NO_INHERIT, ZX_PROFILE_INFO_FLAG_PRIORITY, zx_cpu_set_t,
+    zx_profile_info_t, zx_rights_t,
 };
 
 use super::KernelHandle;
@@ -22,7 +23,7 @@ use super::profile_dispatcher_ffi::cpp_profile_dispatcher_create;
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::{MemoryPriority, VmAddressRegionDispatcher};
 use crate::counters;
-use crate::kernel::scheduler::SchedCompactDuration;
+use crate::kernel::scheduler::{K_THREAD_UTILIZATION_MAX, SchedCompactDuration, SchedUtilization};
 use crate::kernel::scheduler_state::{
     HIGHEST_PRIORITY, LOWEST_PRIORITY, SchedulerStateBaseProfile,
 };
@@ -58,14 +59,16 @@ fn validate_and_create_profile(
         | ZX_PROFILE_INFO_FLAG_CPU_MASK
         | ZX_PROFILE_INFO_FLAG_DEADLINE
         | ZX_PROFILE_INFO_FLAG_NO_INHERIT
-        | ZX_PROFILE_INFO_FLAG_CRITICAL;
+        | ZX_PROFILE_INFO_FLAG_CRITICAL
+        | ZX_PROFILE_INFO_FLAG_FIFO_TIER;
     if (info.flags & !ALL_FLAGS) != 0 {
         return Err(Status::INVALID_ARGS);
     }
 
     // Ensure that exactly one of the "discipline selection" flags has been set.
-    const DISCIPLINE_SELECTION_FLAGS: u32 =
-        ZX_PROFILE_INFO_FLAG_PRIORITY | ZX_PROFILE_INFO_FLAG_DEADLINE;
+    const DISCIPLINE_SELECTION_FLAGS: u32 = ZX_PROFILE_INFO_FLAG_PRIORITY
+        | ZX_PROFILE_INFO_FLAG_DEADLINE
+        | ZX_PROFILE_INFO_FLAG_FIFO_TIER;
     if (info.flags & DISCIPLINE_SELECTION_FLAGS).count_ones() != 1 {
         return Err(Status::INVALID_ARGS);
     }
@@ -79,7 +82,26 @@ fn validate_and_create_profile(
 
     let inheritable = (info.flags & ZX_PROFILE_INFO_FLAG_NO_INHERIT) == 0;
 
-    if (info.flags & ZX_PROFILE_INFO_FLAG_PRIORITY) != 0 {
+    if (info.flags & ZX_PROFILE_INFO_FLAG_FIFO_TIER) != 0 {
+        if (info.flags & ZX_PROFILE_INFO_FLAG_CRITICAL) != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        let fifo_tier = info.fifo_tier;
+        if fifo_tier <= 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        // SAFETY: `zx_profile_info_t` is initialized from `FromBytes` (or zeroed), and
+        // `ZX_PROFILE_INFO_FLAG_FIFO_TIER` selects `fifo_params`.
+        let fifo_utilization = unsafe { info.zx_profile_info_union.fifo_params.fifo_utilization };
+        if fifo_utilization <= 0 || fifo_utilization > K_THREAD_UTILIZATION_MAX.raw_value() {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(SchedulerStateBaseProfile::fifo_with_inheritable(
+            fifo_tier,
+            SchedUtilization::from_raw(fifo_utilization),
+            inheritable,
+        ))
+    } else if (info.flags & ZX_PROFILE_INFO_FLAG_PRIORITY) != 0 {
         if (info.flags & ZX_PROFILE_INFO_FLAG_CRITICAL) != 0 {
             return Err(Status::INVALID_ARGS);
         }
@@ -135,7 +157,8 @@ fn parse_memory_priority(info: &zx_profile_info_t) -> Result<MemoryPriority, Sta
     }
 }
 
-const SCHED_FLAGS: u32 = ZX_PROFILE_INFO_FLAG_PRIORITY | ZX_PROFILE_INFO_FLAG_DEADLINE;
+const SCHED_FLAGS: u32 =
+    ZX_PROFILE_INFO_FLAG_PRIORITY | ZX_PROFILE_INFO_FLAG_DEADLINE | ZX_PROFILE_INFO_FLAG_FIFO_TIER;
 const AFFINITY_FLAGS: u32 = ZX_PROFILE_INFO_FLAG_CPU_MASK;
 const THREAD_FLAGS: u32 = SCHED_FLAGS | AFFINITY_FLAGS;
 const MEMORY_FLAGS: u32 = ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY;

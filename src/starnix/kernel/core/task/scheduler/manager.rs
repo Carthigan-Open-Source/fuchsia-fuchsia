@@ -18,7 +18,7 @@ use starnix_uapi::{
     SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RESET_ON_FORK,
     SCHED_RR, errno, error, sched_param,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Maximum Linux utilization clamp value (`SCHED_CAPACITY_SCALE`, 1024 = 100% capacity).
 pub const SCHED_CAPACITY_SCALE: u32 = 1024;
@@ -239,6 +239,11 @@ impl SchedulerManager {
         is_leader: bool,
         scheduler_state: &SchedulerState,
     ) -> (&str, bool) {
+        // Always prioritize SCHED_FIFO / SCHED_RR over static role overrides, so that overrides
+        // with wildcards don't clobber them
+        if scheduler_state.is_realtime() {
+            return (scheduler_state.role_name(), false);
+        }
         let scope = RcuReadScope::new();
         Self::resolve_role_name_with_overrides(
             &self.role_overrides,
@@ -843,7 +848,7 @@ impl SchedulerState {
         }
     }
 
-    fn is_realtime(&self) -> bool {
+    pub fn is_realtime(&self) -> bool {
         match self.policy {
             SchedulingPolicy::Normal | SchedulingPolicy::Batch | SchedulingPolicy::Idle => false,
             SchedulingPolicy::Fifo | SchedulingPolicy::RoundRobin => true,
@@ -878,12 +883,13 @@ impl SchedulerState {
                 FAIR_PRIORITY_ROLE_NAMES[(self.normal_priority.value as usize / 2) + 6]
             }
 
-            // Configured with priority 1-99, mapped to a constant bandwidth profile. Priority
-            // between realtime tasks is ignored because we don't currently have a way to tell the
-            // scheduler that a given realtime task is more important than another without
-            // specifying an earlier deadline for the higher priority task. We can't specify
-            // deadlines at runtime, so we'll treat their priorities all the same.
-            SchedulingPolicy::Fifo | SchedulingPolicy::RoundRobin => REALTIME_ROLE_NAME,
+            // Configured with priority 1-99, mapped to a constant bandwidth profile.
+            // We map the Linux realtime priority (1-99) to a corresponding Fuchsia profile
+            // which has a FIFO priority set.
+            SchedulingPolicy::Fifo | SchedulingPolicy::RoundRobin => {
+                let index = (self.realtime_priority.value as usize).clamp(1, 99) - 1;
+                REALTIME_ROLE_NAMES[index]
+            }
         }
     }
 }
@@ -956,7 +962,13 @@ const FAIR_PRIORITY_ROLE_NAMES: [&str; 32] = [
     "fuchsia.starnix.fair.30",
     "fuchsia.starnix.fair.31",
 ];
-const REALTIME_ROLE_NAME: &str = "fuchsia.starnix.realtime";
+static REALTIME_ROLE_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    (1..=99)
+        .map(|i| {
+            Box::leak(format!("fuchsia.starnix.realtime.{}", i).into_boxed_str()) as &'static str
+        })
+        .collect()
+});
 // LINT.ThenChange(//src/starnix/config/starnix.profiles)
 
 #[cfg(test)]
@@ -1121,7 +1133,7 @@ mod tests {
                 ..SchedulerState::default()
             }
             .role_name(),
-            "fuchsia.starnix.realtime",
+            "fuchsia.starnix.realtime.1",
         );
         assert_eq!(
             SchedulerState {
@@ -1130,7 +1142,7 @@ mod tests {
                 ..SchedulerState::default()
             }
             .role_name(),
-            "fuchsia.starnix.realtime",
+            "fuchsia.starnix.realtime.2",
         );
         assert_eq!(
             SchedulerState {
@@ -1139,7 +1151,7 @@ mod tests {
                 ..SchedulerState::default()
             }
             .role_name(),
-            "fuchsia.starnix.realtime",
+            "fuchsia.starnix.realtime.99",
         );
     }
 
@@ -1185,6 +1197,11 @@ mod tests {
 
             let role = manager.role_name(current_task, &state);
             assert_eq!(role, "overridden_role");
+
+            state.policy = SchedulingPolicy::Fifo;
+            state.realtime_priority = RealtimePriority { value: 2 };
+            let role = manager.role_name(current_task, &state).expect("role_name");
+            assert_eq!(role, "fuchsia.starnix.realtime.2");
         })
         .await;
     }

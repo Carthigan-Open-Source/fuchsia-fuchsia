@@ -131,10 +131,13 @@ impl Default for SchedDeadlineParams {
 pub enum SchedDiscipline {
     Fair = 0,
     Deadline = 1,
+    Fifo = 2,
 }
 
 mod base_profile {
-    use super::{SchedDeadlineParams, SchedDiscipline, SchedWeight, SchedulerState};
+    use super::{
+        SchedDeadlineParams, SchedDiscipline, SchedUtilization, SchedWeight, SchedulerState,
+    };
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,10 +146,18 @@ mod base_profile {
     }
 
     #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FifoProfile {
+        pub tier: i32,
+        pub utilization: SchedUtilization,
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy)]
     pub union BaseProfileUnion {
         pub fair: FairProfile,
         pub deadline: SchedDeadlineParams,
+        pub fifo: FifoProfile,
     }
 
     /// Specifies the base scheduling profile of a thread.
@@ -156,6 +167,7 @@ mod base_profile {
     /// - When `self.discipline == SchedDiscipline::Fair`, the active variant of `self.u` is `fair`.
     /// - When `self.discipline == SchedDiscipline::Deadline`, the active variant of `self.u` is
     ///   `deadline`.
+    /// - When `self.discipline == SchedDiscipline::Fifo`, the active variant of `self.u` is `fifo`.
     #[repr(C)]
     pub struct BaseProfile {
         discipline: SchedDiscipline,
@@ -195,6 +207,15 @@ mod base_profile {
             }
         }
 
+        pub const fn new_fifo(tier: i32, utilization: SchedUtilization, inheritable: bool) -> Self {
+            Self {
+                discipline: SchedDiscipline::Fifo,
+                inheritable,
+                critical: false,
+                u: BaseProfileUnion { fifo: FifoProfile { tier, utilization } },
+            }
+        }
+
         #[inline]
         pub const fn discipline(&self) -> SchedDiscipline {
             self.discipline
@@ -208,6 +229,11 @@ mod base_profile {
         #[inline]
         pub fn is_fair(&self) -> bool {
             self.discipline == SchedDiscipline::Fair
+        }
+
+        #[inline]
+        pub fn is_fifo(&self) -> bool {
+            self.discipline == SchedDiscipline::Fifo
         }
 
         #[inline]
@@ -236,6 +262,20 @@ mod base_profile {
             self.discipline = SchedDiscipline::Deadline;
             self.u = BaseProfileUnion { deadline };
         }
+
+        #[inline]
+        pub fn fifo(&self) -> FifoProfile {
+            debug_assert!(self.is_fifo());
+            // SAFETY: The type invariant guarantees `u.fifo` is the active variant when
+            // `self.is_fifo()`.
+            unsafe { self.u.fifo }
+        }
+
+        #[inline]
+        pub fn set_fifo(&mut self, tier: i32, utilization: SchedUtilization) {
+            self.discipline = SchedDiscipline::Fifo;
+            self.u = BaseProfileUnion { fifo: FifoProfile { tier, utilization } };
+        }
     }
 
     // BaseProfile layout assertions
@@ -247,7 +287,7 @@ mod base_profile {
     zr::static_assert!(core::mem::offset_of!(BaseProfile, u) == 8);
 }
 
-pub use base_profile::BaseProfile;
+pub use base_profile::{BaseProfile, FifoProfile};
 
 /// Values stored in the `SchedulerState` of `Thread` instances which track the
 /// aggregate profile values inherited from upstream contributors.
@@ -260,15 +300,19 @@ pub struct InheritedProfileValues {
     pub uncapped_utilization: SchedUtilization,
     pub min_deadline: SchedDuration,
     pub critical_count: i32,
+    /// Inherited from FIFO threads.
+    pub max_fifo_tier: i32,
 }
 
 impl InheritedProfileValues {
     /// Returns `true` if these values carry either some fair weight, some deadline utilization,
-    /// or both.
+    /// some FIFO tier, or any combination.
     #[inline]
-    pub fn is_consequential(&self) -> bool {
-        self.total_weight != SchedWeight::from_raw(0)
-            || self.uncapped_utilization != SchedUtilization::from_raw(0)
+    pub const fn is_consequential(&self) -> bool {
+        self.total_weight.raw_value() != 0
+            || self.uncapped_utilization.raw_value() != 0
+            || self.critical_count != 0
+            || self.max_fifo_tier != 0
     }
 
     #[inline(always)]
@@ -278,7 +322,8 @@ impl InheritedProfileValues {
                 && self.uncapped_utilization >= SchedUtilization::from_raw(0)
                 && self.min_deadline > SchedDuration::from_raw(0)
                 && (self.uncapped_utilization == SchedUtilization::from_raw(0)
-                    || self.min_deadline < SchedDuration::from_raw(i64::MAX)),
+                    || self.min_deadline < SchedDuration::from_raw(i64::MAX)
+                    || self.max_fifo_tier > 0),
             "inconsistent InheritedProfileValues"
         );
     }
@@ -292,6 +337,7 @@ impl Default for InheritedProfileValues {
             uncapped_utilization: SchedUtilization::from_raw(0),
             min_deadline: SchedDuration::from_raw(i64::MAX),
             critical_count: 0,
+            max_fifo_tier: 0,
         }
     }
 }
@@ -299,6 +345,8 @@ impl Default for InheritedProfileValues {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EffectiveProfile {
+    pub discipline: SchedDiscipline,
+    pub critical: bool,
     /// Internal weight values greater than or equal to zero indicate a fair
     /// profile with that weight. The internal deadline parameter values are
     /// arbitrary and reading them is not allowed.
@@ -309,7 +357,7 @@ pub struct EffectiveProfile {
     pub capacity_ns: SchedCompactDuration,
     pub deadline_ns: SchedCompactDuration,
     pub utilization: SchedUtilization,
-    pub critical: bool,
+    pub fifo_tier: i32,
     #[cfg(scheduler_extra_invariant_validation)]
     pub dirty_flags: u32,
 }
@@ -320,7 +368,7 @@ impl EffectiveProfile {
     pub const DIRTY_FLAG_INHERITED_DIRTY: u32 = 1 << 1;
 
     pub fn discipline(&self) -> SchedDiscipline {
-        if self.weight.raw_value() >= 0 { SchedDiscipline::Fair } else { SchedDiscipline::Deadline }
+        self.discipline
     }
 
     /// Returns the discipline of the effective profile at `this` without forming a
@@ -329,16 +377,12 @@ impl EffectiveProfile {
     /// by a CPU holding the thread's lock.
     ///
     /// # Safety
-    /// `this` must point to a valid `EffectiveProfile` whose `weight` is stable
+    /// `this` must point to a valid `EffectiveProfile` whose `discipline` is stable
     /// for the duration of the call.
     pub unsafe fn discipline_raw(this: *const Self) -> SchedDiscipline {
-        // SAFETY: Reading the `weight` field through the raw pointer per the
+        // SAFETY: Reading the `discipline` field through the raw pointer per the
         // caller's contract does not create a reference to the whole profile.
-        if unsafe { (*this).weight }.raw_value() >= 0 {
-            SchedDiscipline::Fair
-        } else {
-            SchedDiscipline::Deadline
-        }
+        unsafe { (*this).discipline }
     }
 
     /// Returns the deadline parameters of the effective profile at `this` without
@@ -364,12 +408,30 @@ impl EffectiveProfile {
         }
     }
 
+    pub unsafe fn fifo_tier_raw(this: *const Self) -> i32 {
+        unsafe {
+            debug_assert!(Self::discipline_raw(this) == SchedDiscipline::Fifo);
+            (*this).fifo_tier
+        }
+    }
+
+    pub unsafe fn fifo_utilization_raw(this: *const Self) -> SchedUtilization {
+        unsafe {
+            debug_assert!(Self::discipline_raw(this) == SchedDiscipline::Fifo);
+            (*this).utilization
+        }
+    }
+
     pub fn is_fair(&self) -> bool {
-        self.discipline() == SchedDiscipline::Fair
+        self.discipline == SchedDiscipline::Fair
     }
 
     pub fn is_deadline(&self) -> bool {
-        !self.is_fair()
+        self.discipline == SchedDiscipline::Deadline
+    }
+
+    pub fn is_fifo(&self) -> bool {
+        self.discipline == SchedDiscipline::Fifo
     }
 
     pub fn weight_or(&self, alternative: SchedWeight) -> SchedWeight {
@@ -405,6 +467,16 @@ impl EffectiveProfile {
             deadline_ns: SchedDuration::from(dead_fixed),
             utilization: self.utilization,
         }
+    }
+
+    pub fn fifo_tier(&self) -> i32 {
+        debug_assert!(self.is_fifo());
+        self.fifo_tier
+    }
+
+    pub fn fifo_utilization(&self) -> SchedUtilization {
+        debug_assert!(self.is_fifo());
+        self.utilization
     }
 
     #[inline]
@@ -691,11 +763,13 @@ impl Default for EffectiveProfile {
     #[inline]
     fn default() -> Self {
         Self {
+            discipline: SchedDiscipline::Fair,
+            critical: false,
             weight: SchedWeight::from_raw(0),
             capacity_ns: SchedCompactDuration::from_raw(0),
             deadline_ns: SchedCompactDuration::from_raw(0),
             utilization: SchedUtilization::from_raw(0),
-            critical: false,
+            fifo_tier: 0,
             #[cfg(scheduler_extra_invariant_validation)]
             dirty_flags: Self::DIRTY_FLAG_CLEAN,
         }
@@ -705,11 +779,13 @@ impl Default for EffectiveProfile {
 impl EffectiveProfile {
     pub fn new(base_profile: &BaseProfile) -> Self {
         let mut ep = Self {
+            discipline: base_profile.discipline(),
+            critical: false,
             weight: SchedWeight::from_raw(0),
             capacity_ns: SchedCompactDuration::from_raw(0),
             deadline_ns: SchedCompactDuration::from_raw(0),
             utilization: SchedUtilization::from_raw(0),
-            critical: false,
+            fifo_tier: 0,
             #[cfg(scheduler_extra_invariant_validation)]
             dirty_flags: Self::DIRTY_FLAG_CLEAN,
         };
@@ -717,6 +793,10 @@ impl EffectiveProfile {
             let weight = base_profile.fair_weight();
             debug_assert!(weight >= K_MIN_FAIR_WEIGHT);
             ep.weight = weight;
+        } else if base_profile.is_fifo() {
+            let fifo = base_profile.fifo();
+            ep.fifo_tier = fifo.tier;
+            ep.utilization = fifo.utilization;
         } else {
             let deadline = base_profile.deadline();
             debug_assert!(deadline.capacity_ns.raw_value() <= i32::MAX as i64);
@@ -732,6 +812,7 @@ impl EffectiveProfile {
         ep
     }
     pub fn set_deadline(&mut self, deadline_params: SchedDeadlineParams, is_critical: bool) {
+        self.discipline = SchedDiscipline::Deadline;
         self.weight = K_MAX_DEADLINE_WEIGHT;
         let cap_i32 = Fixed::<i32, 0>::from_fixed(deadline_params.capacity_ns.into_fixed());
         let dead_i32 = Fixed::<i32, 0>::from_fixed(deadline_params.deadline_ns.into_fixed());
@@ -741,8 +822,14 @@ impl EffectiveProfile {
         self.critical = is_critical;
     }
     pub fn set_fair(&mut self, weight: SchedWeight) {
-        debug_assert!(weight.raw_value() >= 0);
+        debug_assert!(weight >= K_MIN_FAIR_WEIGHT);
+        self.discipline = SchedDiscipline::Fair;
         self.weight = weight;
+    }
+    pub fn set_fifo(&mut self, fifo_tier: i32, utilization: SchedUtilization) {
+        self.discipline = SchedDiscipline::Fifo;
+        self.fifo_tier = fifo_tier;
+        self.utilization = utilization;
     }
 
     /// Returns a signed 32-bit diagnostic value representing the effective
@@ -756,7 +843,14 @@ impl EffectiveProfile {
     /// with a precision of 10us. This is useful for visualization in Perfetto,
     /// which only supports 32-bit signed priority values.
     pub fn get_weight_or_packed_deadline_params(&mut self) -> i32 {
-        if self.weight >= K_MIN_FAIR_WEIGHT || self.weight <= K_MAX_DIAGNOSTIC_WEIGHT {
+        if self.is_fair() {
+            return self.weight.raw_value() as i32;
+        }
+        if self.is_fifo() {
+            return self.fifo_tier;
+        }
+
+        if self.weight <= K_MAX_DIAGNOSTIC_WEIGHT {
             return self.weight.raw_value() as i32;
         }
 
@@ -775,11 +869,36 @@ impl EffectiveProfile {
         self.assert_dirty();
         ipv.assert_consistency();
 
-        if bp.is_deadline() {
-            let bp_deadline = bp.deadline();
-            let total_util = ipv.uncapped_utilization + bp_deadline.utilization;
-            let new_util = core::cmp::min(total_util, K_THREAD_UTILIZATION_MAX);
-            let new_deadline = core::cmp::min(ipv.min_deadline, bp_deadline.deadline_ns);
+        let has_fifo_demand = bp.is_fifo() || (ipv.max_fifo_tier > 0);
+        let has_deadline_demand =
+            bp.is_deadline() || (ipv.uncapped_utilization > SchedUtilization::from_raw(0));
+        let bp_util = if bp.is_fifo() {
+            bp.fifo().utilization
+        } else if bp.is_deadline() {
+            bp.deadline().utilization
+        } else {
+            SchedUtilization::from_raw(0)
+        };
+        let new_util = core::cmp::min(bp_util + ipv.uncapped_utilization, K_THREAD_UTILIZATION_MAX);
+
+        if has_fifo_demand {
+            let is_critical = (bp.is_deadline() && bp.critical) || (ipv.critical_count > 0);
+            let bp_fifo_tier = if bp.is_fifo() { bp.fifo().tier } else { 0 };
+            let eff_fifo_tier = if is_critical {
+                i32::MAX - 1
+            } else {
+                core::cmp::max(bp_fifo_tier, ipv.max_fifo_tier)
+            };
+            self.set_fifo(eff_fifo_tier, new_util);
+        } else if has_deadline_demand {
+            let is_critical_deadline =
+                (bp.is_deadline() && bp.critical) || (ipv.critical_count > 0);
+            let bp_deadline = if bp.is_deadline() {
+                bp.deadline().deadline_ns
+            } else {
+                SchedDuration::from_raw(i64::MAX)
+            };
+            let new_deadline = core::cmp::min(ipv.min_deadline, bp_deadline);
             let new_capacity = SchedDuration::from(new_util * new_deadline);
 
             self.set_deadline(
@@ -788,23 +907,11 @@ impl EffectiveProfile {
                     deadline_ns: new_deadline,
                     utilization: new_util,
                 },
-                bp.critical || ipv.critical_count > 0,
-            );
-        } else if ipv.uncapped_utilization > SchedUtilization::from_raw(0) {
-            let new_util = core::cmp::min(ipv.uncapped_utilization, K_THREAD_UTILIZATION_MAX);
-            let capacity = SchedDuration::from(new_util * ipv.min_deadline);
-            self.set_deadline(
-                SchedDeadlineParams {
-                    capacity_ns: capacity,
-                    deadline_ns: ipv.min_deadline,
-                    utilization: new_util,
-                },
-                ipv.critical_count > 0,
+                is_critical_deadline,
             );
         } else {
-            // Our thread is fair. We simply end up inheriting the total weight of the
-            // threads blocked behind us.
-            self.set_fair(bp.fair_weight() + ipv.total_weight);
+            let bp_weight = if bp.is_fair() { bp.fair_weight() } else { SchedWeight::from_raw(0) };
+            self.set_fair(bp_weight + ipv.total_weight);
         }
 
         self.clean();
@@ -845,6 +952,7 @@ impl SchedulerState {
                 uncapped_utilization: SchedUtilization::from_raw(0),
                 min_deadline: SchedDuration::from_raw(i64::MAX),
                 critical_count: 0,
+                max_fifo_tier: 0,
             },
             effective_profile: EffectiveProfile::new(&base_profile),
             time_slice_ns: SchedDuration::from_raw(0),
@@ -1310,6 +1418,7 @@ impl WaitQueueInheritedSchedulerState {
     pub fn assert_is_reset(&self) {
         if cfg!(scheduler_extra_invariant_validation) {
             assert!(self.ipvs.total_weight == SchedWeight::from_raw(0));
+            assert!(self.ipvs.max_fifo_tier == 0);
             self.assert_dynamic_parameters_are_reset();
         }
     }
@@ -1324,18 +1433,23 @@ impl WaitQueueInheritedSchedulerState {
     #[inline]
     pub fn get_effective_profile(&self) -> EffectiveProfile {
         let mut ep = EffectiveProfile {
+            discipline: SchedDiscipline::Fair,
+            critical: false,
             weight: SchedWeight::from_raw(0),
             capacity_ns: SchedCompactDuration::from_raw(0),
             deadline_ns: SchedCompactDuration::from_raw(0),
             utilization: SchedUtilization::from_raw(0),
-            critical: false,
+            fifo_tier: 0,
             #[cfg(scheduler_extra_invariant_validation)]
             dirty_flags: EffectiveProfile::DIRTY_FLAG_CLEAN,
         };
         self.ipvs.assert_consistency();
-        if self.ipvs.uncapped_utilization > SchedUtilization::from_raw(0) {
-            let utilization =
-                core::cmp::min(K_THREAD_UTILIZATION_MAX, self.ipvs.uncapped_utilization);
+        let utilization = core::cmp::min(K_THREAD_UTILIZATION_MAX, self.ipvs.uncapped_utilization);
+        if self.ipvs.max_fifo_tier > 0 {
+            let eff_fifo_tier =
+                if self.ipvs.critical_count > 0 { i32::MAX - 1 } else { self.ipvs.max_fifo_tier };
+            ep.set_fifo(eff_fifo_tier, utilization);
+        } else if self.ipvs.uncapped_utilization > SchedUtilization::from_raw(0) {
             let capacity = SchedDuration::from(utilization * self.ipvs.min_deadline);
             ep.set_deadline(
                 SchedDeadlineParams {
@@ -1365,20 +1479,24 @@ zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, total_weight) =
 zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, uncapped_utilization) == 8);
 zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, min_deadline) == 16);
 zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, critical_count) == 24);
+zr::static_assert!(core::mem::offset_of!(InheritedProfileValues, max_fifo_tier) == 28);
 
 // EffectiveProfile layout assertions
-zr::static_assert!(core::mem::size_of::<EffectiveProfile>() == 32);
+const EP_SIZE: usize = core::mem::size_of::<EffectiveProfile>();
+zr::static_assert!(EP_SIZE == 40);
 zr::static_assert!(core::mem::align_of::<EffectiveProfile>() == 8);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, weight) == 0);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, capacity_ns) == 8);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, deadline_ns) == 12);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, utilization) == 16);
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 24);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, discipline) == 0);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, critical) == 4);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, weight) == 8);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, capacity_ns) == 16);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, deadline_ns) == 20);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, utilization) == 24);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, fifo_tier) == 32);
 #[cfg(scheduler_extra_invariant_validation)]
-zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 28);
+zr::static_assert!(core::mem::offset_of!(EffectiveProfile, dirty_flags) == 36);
 
 // SchedulerState layout assertions
-zr::static_assert!(core::mem::size_of::<SchedulerState>() == 248);
+zr::static_assert!(core::mem::size_of::<SchedulerState>() == 216 + EP_SIZE);
 zr::static_assert!(core::mem::align_of::<SchedulerState>() == 8);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, start_time) == 0);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, finish_time) == 8);
@@ -1393,21 +1511,29 @@ zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_sl
 zr::static_assert!(core::mem::offset_of!(SchedulerState, base_profile) == 48);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, inherited_profile_values) == 80);
 zr::static_assert!(core::mem::offset_of!(SchedulerState, effective_profile) == 112);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_ns) == 144);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_used_ns) == 152);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, runtime_ns) == 160);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, expected_runtime_ns) == 168);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, banked_runtime_ns) == 176);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, estimated_energy_consumption_nj) == 184);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, last_started_running) == 192);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, flow_id) == 200);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, curr_cpu) == 208);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, last_cpu) == 212);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 216);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 220);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 224);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, variable_reservation_until) == 232);
-zr::static_assert!(core::mem::offset_of!(SchedulerState, deadline_reservation_utilization) == 240);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_ns) == 112 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, time_slice_used_ns) == 120 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, runtime_ns) == 128 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, expected_runtime_ns) == 136 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, banked_runtime_ns) == 144 + EP_SIZE);
+zr::static_assert!(
+    core::mem::offset_of!(SchedulerState, estimated_energy_consumption_nj) == 152 + EP_SIZE
+);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, last_started_running) == 160 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, flow_id) == 168 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, curr_cpu) == 176 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, last_cpu) == 180 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, hard_affinity) == 184 + EP_SIZE);
+zr::static_assert!(core::mem::offset_of!(SchedulerState, soft_affinity) == 188 + EP_SIZE);
+zr::static_assert!(
+    core::mem::offset_of!(SchedulerState, demand_migration_next_eval_time) == 192 + EP_SIZE
+);
+zr::static_assert!(
+    core::mem::offset_of!(SchedulerState, variable_reservation_until) == 200 + EP_SIZE
+);
+zr::static_assert!(
+    core::mem::offset_of!(SchedulerState, deadline_reservation_utilization) == 208 + EP_SIZE
+);
 
 // SchedulerQueueState layout assertions
 zr::static_assert!(core::mem::size_of::<SchedulerQueueState>() == 40);

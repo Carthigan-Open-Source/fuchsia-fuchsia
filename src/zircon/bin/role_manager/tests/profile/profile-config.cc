@@ -93,6 +93,17 @@ TEST(ProfileConfig, Parse) {
   }
 
   {
+    const auto iter = result->thread.find(*Role::Create("test.core.deadline_with_fifo_tier"));
+    ASSERT_TRUE(iter != result->thread.end());
+    EXPECT_EQ(iter->second.scope, ProfileScope::Core);
+    EXPECT_EQ(iter->second.info.flags,
+              ZX_PROFILE_INFO_FLAG_FIFO_TIER | ZX_PROFILE_INFO_FLAG_CPU_MASK);
+    EXPECT_EQ(iter->second.info.fifo_tier, 12);
+    EXPECT_EQ(iter->second.info.fifo_utilization, 1LL << 31);
+    EXPECT_EQ(iter->second.info.cpu_affinity_mask.mask[0], 0b11111100u);
+  }
+
+  {
     const auto iter = result->thread.find(*Role::Create("test.bringup.a"));
     ASSERT_TRUE(iter != result->thread.end());
     EXPECT_EQ(iter->second.scope, ProfileScope::Core);
@@ -298,6 +309,7 @@ TEST(ProfileConfig, Parse) {
       "test.core.a",
       "test.core.critical",
       "test.core.all_cpus",
+      "test.core.deadline_with_fifo_tier",
       "test.core.parameterized.role:input=foo",
       "test.core.parameterized.role:input=bar",
       "test.core.parameterized.role:param1=foo,param2=bar",

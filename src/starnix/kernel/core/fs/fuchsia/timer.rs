@@ -34,7 +34,7 @@ impl TimerOps for MonotonicZxTimer {
         _source: Option<Weak<dyn OnWakeOps>>,
         deadline: TargetTime,
     ) -> Result<(), Errno> {
-        let timerslack = current_task.read().get_timerslack();
+        let timerslack = current_task.get_timerslack();
         match deadline {
             TargetTime::Monotonic(t) => {
                 self.timer.set(t, timerslack).map_err(|status| from_status_like_fdio!(status))?
@@ -78,7 +78,7 @@ impl TimerOps for BootZxTimer {
         _source: Option<Weak<dyn OnWakeOps>>,
         deadline: TargetTime,
     ) -> Result<(), Errno> {
-        let timerslack = current_task.read().get_timerslack();
+        let timerslack = current_task.get_timerslack();
         match deadline {
             TargetTime::BootInstant(t) => {
                 self.timer.set(t, timerslack).map_err(|status| from_status_like_fdio!(status))?

@@ -664,6 +664,8 @@ mod tests {
             preferred_cpu: INVALID_CPU,
             woken_thread_variable_reserved_until: SchedTime::min(),
             woken_thread_variable_reservation: SchedUtilization::from_raw(0),
+            is_fifo: false,
+            fifo_tier: 0,
         }
     }
 
