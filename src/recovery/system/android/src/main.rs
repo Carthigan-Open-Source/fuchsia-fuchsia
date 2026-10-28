@@ -711,11 +711,14 @@ impl ViewAssistant for RecoveryViewAssistant {
 
 impl RecoveryActionHandler for RecoveryViewAssistant {
     fn wipe_data(&mut self) {
-        // We immediately start the wipe data flow in this case without user intervention.
-        log::info!("Starting factory data reset...");
+        log::info!(
+            "Temporarily ignoring wipe_data command, see https://b/579011954 for more details. Rebooting..."
+        );
         self.show_text = false;
-        self.message = Some("Erasing".to_string());
-        self.handle_message(carnelian::make_message(RecoveryMessages::WipeData))
+        self.message = Some("Rebooting".to_string());
+        self.handle_message(carnelian::make_message(RecoveryMessages::Shutdown {
+            action: ShutdownAction::Reboot,
+        }));
     }
 
     fn sideload(&mut self, auto_reboot: bool) {
