@@ -70,6 +70,9 @@ if (is_host) {
       "log-message:tests",
       "off:tests",
       "remove:tests",
+      "screenshot:tests",
+      "show:tests",
+      "ssh:tests",
       "wipe:tests",
     ]
   }
