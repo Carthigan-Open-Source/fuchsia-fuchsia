@@ -617,12 +617,20 @@ pub(crate) fn is_intree_link(
             }
         }
         // skip over any branch spec. The first part is empty. It is +, or +show, or +log, etc.
+        // Short URLs such as .../+/HEAD, .../+/refs/heads or .../+/refs/heads/main have no file
+        // path; they are not in-tree links and must not index past the end of `parts`.
         if parts.len() > 3 && parts[2].starts_with('+') {
             let filepath = PathBuf::from("/");
             // Include all refs/heads except for "releases", which should be directly linked.
-            if parts[3] == "refs" && parts[4] == "heads" && parts[5] != "releases" {
+            if parts[3] == "refs"
+                && parts.get(4) == Some(&"heads")
+                && parts.get(5).is_some_and(|branch| *branch != "releases")
+                && parts.get(6).is_some_and(|segment| !segment.is_empty())
+            {
                 return Ok(Some(filepath.join(parts[6..].join("/"))));
-            } else if parts[3] == "HEAD" && parts[4] == docs_folder.to_string_lossy() {
+            } else if parts[3] == "HEAD"
+                && parts.get(4).is_some_and(|folder| *folder == docs_folder.to_string_lossy())
+            {
                 return Ok(Some(filepath.join(parts[4..].join("/"))));
             } else {
                 return Ok(None);
@@ -667,14 +675,20 @@ fn check_link_authority(
                 &format!("Obsolete or invalid project {}: {}", project, uri),
             ));
         }
-        if !on_gerrit_master(uri) && project == project_being_checked {
-            let branch_index = parts.iter().position(|x| *x == "+").unwrap();
-            let file_path =
-                if parts[branch_index + 1] == "refs" && parts[branch_index + 2] == "heads" {
-                    parts[branch_index + 4..].join("/")
-                } else {
-                    parts[branch_index + 2..].join("/")
-                };
+        if !on_gerrit_main(uri) && project == project_being_checked {
+            // on_gerrit_main returns true when there is no "+" segment, so one exists here.
+            let Some(branch_index) = parts.iter().position(|x| *x == "+") else {
+                return Ok(());
+            };
+            // `file_path` is only the hint in the error below; a branch spec with no trailing
+            // path (.../+/refs/heads) yields an empty hint rather than a panic.
+            let file_path = if parts.get(branch_index + 1) == Some(&"refs")
+                && parts.get(branch_index + 2) == Some(&"heads")
+            {
+                parts.get(branch_index + 4..).map_or_else(String::new, |rest| rest.join("/"))
+            } else {
+                parts.get(branch_index + 2..).map_or_else(String::new, |rest| rest.join("/"))
+            };
 
             //Possible point of discussion: Non-HEAD links are open discussion for non- //docs links.
 
@@ -772,35 +786,21 @@ fn handle_shortcut_unknown(
     errors
 }
 
-/// Checks whether the URI points to the master branch of a Gerrit (i.e.,
+/// Checks whether the URI points to the main branch of a Gerrit (i.e.,
 /// googlesource.com) project.
-fn on_gerrit_master(uri: &Uri) -> bool {
-    let path_segments: Vec<&str> =
-        uri.path().split('/').skip_while(|p| p != &"+").skip(1).take(3).collect();
-    if path_segments.is_empty() {
+fn on_gerrit_main(uri: &Uri) -> bool {
+    let parts: Vec<&str> = uri.path().split('/').collect();
+    let Some(branch_index) = parts.iter().position(|p| *p == "+") else {
         // no + branch spec in the URL, so defaults to main.
         return true;
-    }
+    };
     // Links to gerrit are of the form:
-    // https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/README.md
-    //  https://fuchsia.googlesource.com/<project>/+/refs/heads/<branch>/<path>
-
-    // path_segments is the path (everything after the server name) split on /
-    // branch_index is the index of the + in the path.
-
-    match path_segments[0] {
-        "master" | "main" | "HEAD" => true,
-        "refs" => {
-            // There can be refs/ to other things, so make sure there are at least 3 segments after
-            // the +. Then join these together for comparison.
-            if 3 < path_segments.len() {
-                let ref_path = path_segments[1..4].join("/");
-                return ref_path == "refs/heads/main" || ref_path == "refs/heads/master";
-            }
-            false
-        }
-        _ => false,
-    }
+    // https://fuchsia.googlesource.com/<project>/+/refs/heads/<branch>/<path>
+    // https://fuchsia.googlesource.com/<project>/+/<HEAD|main>/<path>
+    matches!(
+        parts.get(branch_index + 1..),
+        Some([]) | Some(["main" | "HEAD", ..]) | Some(["refs", "heads", "main", ..])
+    )
 }
 
 pub async fn check_external_links(links: &Vec<LinkReference>) -> Option<Vec<DocCheckError>> {
@@ -1087,6 +1087,11 @@ mod tests {
             ),
             // Exclude releases
             ("https://fuchsia.googlesource.com/fuchsia/+/refs/heads/releases/f16", None),
+            // A branch spec followed by a single path segment is the shortest in-tree form.
+            (
+                "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/.gitignore",
+                Some(PathBuf::from("/.gitignore")),
+            ),
             // Absolute paths under root_dir are re-rooted at "/", with anchors stripped.
             ("/some/root/dir/docs/README.md#heading", Some(PathBuf::from("/docs/README.md"))),
             // A sibling directory sharing a string prefix with root_dir is not under root_dir.
@@ -1105,6 +1110,57 @@ mod tests {
             None,
             "empty root_dir must not strip-prefix a URL"
         );
+        // Gerrit URLs with a branch spec but no file path are not in-tree links and must not
+        // index past the end of the path segments or resolve to the repository root.
+        for short_url in [
+            "https://fuchsia.googlesource.com/fuchsia/+/HEAD",
+            "https://fuchsia.googlesource.com/fuchsia/+/refs",
+            "https://fuchsia.googlesource.com/fuchsia/+/refs/heads",
+            "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main",
+            "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/",
+        ] {
+            assert_eq!(
+                is_intree_link(project, root_dir, &docs_folder, short_url)?,
+                None,
+                "link: {short_url}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_gerrit_branch_links() -> Result<()> {
+        let doc_line = DocLine { line_num: 1, file_name: PathBuf::from("/docs/README.md") };
+        // The project being checked is "cobalt" so these fixtures exercise the same-project
+        // branch rules without being documentation links to fuchsia/+/.../docs.
+        // Links to the main branch of the project being checked are valid.
+        for ok_link in [
+            "https://fuchsia.googlesource.com/cobalt/+/HEAD/docs/README.md",
+            "https://fuchsia.googlesource.com/cobalt/+/main/docs/README.md",
+            "https://fuchsia.googlesource.com/cobalt/+/refs/heads/main/docs/README.md",
+            // Branch specs with no file path report nothing rather than panicking.
+            "https://fuchsia.googlesource.com/cobalt/+/refs",
+            "https://fuchsia.googlesource.com/cobalt/+/refs/heads",
+            "https://fuchsia.googlesource.com/cobalt/+/HEAD",
+        ] {
+            assert!(
+                do_check_link(&doc_line, ok_link, "cobalt", false).is_ok(),
+                "expected ok: {ok_link}"
+            );
+        }
+        // Markdown links to docs on any other branch, including the legacy default branch
+        // name, are rejected with a filepath hint.
+        for bad_link in [
+            "https://fuchsia.googlesource.com/cobalt/+/refs/heads/feature/docs/README.md",
+            "https://fuchsia.googlesource.com/cobalt/+/refs/heads/master/docs/README.md",
+            "https://fuchsia.googlesource.com/cobalt/+/master/docs/README.md",
+            "https://fuchsia.googlesource.com/cobalt/+/abc123/docs/README.md",
+        ] {
+            let err = do_check_link(&doc_line, bad_link, "cobalt", false)
+                .expect_err(&format!("expected non-main branch error: {bad_link}"));
+            assert!(err.message.contains("Invalid link to non-main branch"), "{}", err.message);
+            assert_eq!(err.help_suggestion.as_deref(), Some("filepath: /docs/README.md"));
+        }
         Ok(())
     }
 
