@@ -789,8 +789,16 @@ RAW = { "-- raw" ~ EOL ~
                         index: 100,
                         name: "null_or",
                         signature: FunctionSignatureBuilder {
-                            args: vec![Type::ScalarValueParameter],
-                            return_value: Type::NullOrParameter(Box::new(Type::UNKNOWN_SCALAR)),
+                            args: vec![Type::MemoryParameter {
+                                size: MemoryParameterSize::Value(8),
+                                input: true,
+                                output: true,
+                            }],
+                            return_value: Type::NullOrParameter(Box::new(Type::MemoryParameter {
+                                size: MemoryParameterSize::Value(8),
+                                input: true,
+                                output: true,
+                            })),
                             invalidate_array_bounds: false,
                         }
                         .build(),
@@ -997,6 +1005,19 @@ RAW = { "-- raw" ~ EOL ~
                         name: "with_context",
                         signature: FunctionSignatureBuilder {
                             args: vec![Type::ContextParameter { parameter_index: 0 }],
+                            return_value: Type::UNKNOWN_SCALAR,
+                            invalidate_array_bounds: false,
+                        }
+                        .build(),
+                    },
+                    EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
+                ),
+                (
+                    HelperDefinition {
+                        index: 112,
+                        name: "take_any",
+                        signature: FunctionSignatureBuilder {
+                            args: vec![Type::AnyParameter],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
                         }
@@ -1462,6 +1483,7 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("cmpxchg_prune_point.data"))]
     #[test_case(local_test_data!("compare_with_r10.data"))]
     #[test_case(local_test_data!("div_by_range_with_zero.data"))]
+    #[test_case(local_test_data!("err_any_parameter_use_after_free.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned32.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned64.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned_stack.data"))]
@@ -1473,6 +1495,7 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("err_cmpxchg_both_outcomes.data"))]
     #[test_case(local_test_data!("err_cmpxchg_uninit_src_stack.data"))]
     #[test_case(local_test_data!("err_context_parameter.data"))]
+    #[test_case(local_test_data!("err_context_parameter_releasable_alias.data"))]
     #[test_case(local_test_data!("err_infinite_loop_counter.data"))]
     #[test_case(local_test_data!("err_infinite_loop_same_state.data"))]
     #[test_case(local_test_data!("err_lddw_punning.data"))]

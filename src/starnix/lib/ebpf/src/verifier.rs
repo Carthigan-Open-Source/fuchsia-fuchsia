@@ -796,7 +796,6 @@ impl Type {
             ) if id1 == id2 => {
                 Self::constrain_equal_offsets(context, &type1, &type2, *offset1, *offset2)?
             }
-            (JumpWidth::W64, JumpType::Eq, _, _) => (type1.clone(), type1),
             _ => (type1, type2),
         };
         Ok(result)
@@ -926,6 +925,7 @@ impl Type {
                 }
             }
             (Type::ContextParameter { parameter_index }, arg_type) => {
+                let _ = arg_type.inner(next)?;
                 if verification_context.calling_context.args.get(*parameter_index as usize)
                     == Some(arg_type)
                 {
@@ -937,6 +937,9 @@ impl Type {
             (Type::ReleaseParameter { id: id1 }, Type::Releasable { id: id2, inner })
                 if id2.has_parent(id1) =>
             {
+                if !next.resources.contains(id2) {
+                    return Err(VerifierErrorKind::DoubleRelease);
+                }
                 // Only the unmodified base pointer of a releasable resource may be released.
                 let base_offset = match inner.as_ref() {
                     Type::PtrToMemory { offset, .. } | Type::PtrToStruct { offset, .. } => offset,
@@ -945,11 +948,8 @@ impl Type {
                 if !base_offset.is_zero() {
                     return Err(VerifierErrorKind::HelperArgumentTypeMismatch(index));
                 }
-                if next.resources.remove(id2) {
-                    Ok(())
-                } else {
-                    Err(VerifierErrorKind::DoubleRelease)
-                }
+                next.resources.remove(id2);
+                Ok(())
             }
             (_, Type::Releasable { id, inner }) => {
                 if !next.resources.contains(id) {
@@ -986,15 +986,8 @@ impl Type {
     }
 
     fn unregister_resource(&self, context: &mut ComputationContext) {
-        match self {
-            Type::Releasable { id, inner } => {
-                context.resources.remove(id);
-                inner.unregister_resource(context);
-            }
-            Type::NullOr { inner, .. } => {
-                inner.unregister_resource(context);
-            }
-            _ => {}
+        if let Type::Releasable { id, .. } = self {
+            context.resources.remove(id);
         }
     }
 
@@ -1035,10 +1028,30 @@ impl Type {
                 debug_assert!(*parameter_index < ARGUMENT_COUNT);
             }
             Type::NullOrParameter(inner) => {
+                debug_assert!(matches!(
+                    inner.as_ref(),
+                    Type::PtrToMemory { .. }
+                        | Type::PtrToStruct { .. }
+                        | Type::ConstPtrToMapParameter { .. }
+                        | Type::MapKeyParameter { .. }
+                        | Type::MapValueParameter { .. }
+                        | Type::MemoryParameter { .. }
+                        | Type::StructParameter { .. }
+                        | Type::ContextParameter { .. }
+                        | Type::ReleasableParameter { .. }
+                ));
                 inner.debug_assert_valid_signature_type(args);
             }
             Type::ReleasableParameter { inner, .. } => {
-                debug_assert!(!matches!(inner.as_ref(), Type::NullOrParameter(_)));
+                debug_assert!(matches!(
+                    inner.as_ref(),
+                    Type::PtrToMemory { .. }
+                        | Type::PtrToStruct { .. }
+                        | Type::MemoryParameter { .. }
+                        | Type::MapKeyParameter { .. }
+                        | Type::MapValueParameter { .. }
+                        | Type::StructParameter { .. }
+                ));
                 inner.debug_assert_valid_signature_type(args);
             }
             _ => {}
@@ -5686,8 +5699,64 @@ mod tests {
             0,
             &mut next_uaf,
         );
-        assert!(err.is_err());
-        assert_eq!(err.unwrap_err(), VerifierErrorKind::UseAfterRelease);
+        assert_eq!(err, Err(VerifierErrorKind::UseAfterRelease));
+
+        // Passing released t1 to ContextParameter or AnyParameter must also report UseAfterRelease.
+        assert_eq!(
+            t1.match_parameter_type(
+                &verification_context,
+                &comp_ctx,
+                "test_ctx",
+                &Type::ContextParameter { parameter_index: 0 },
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::UseAfterRelease),
+        );
+        assert_eq!(
+            t1.match_parameter_type(
+                &verification_context,
+                &comp_ctx,
+                "test_any",
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::UseAfterRelease),
+        );
+
+        // Releasing an already-released resource reports DoubleRelease even at a non-zero offset.
+        let t1_offset = t1.with_offset(8.into());
+        assert_eq!(
+            t1_offset.match_parameter_type(
+                &verification_context,
+                &comp_ctx,
+                "test_free",
+                &Type::ReleaseParameter { id: static_id },
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::DoubleRelease),
+        );
+
+        // Comparing an unreleased Releasable pointer for 64-bit equality with an unrelated pointer
+        // must preserve the Releasable wrapper on `t2`.
+        let other_ptr = Type::PtrToMemory {
+            id: MemoryId::new(),
+            offset: 0.into(),
+            buffer_size: 64,
+            origin: PointerOrigin::KernelReadOnly,
+        };
+        assert_eq!(
+            Type::constraint(
+                &mut next_after_free,
+                JumpType::Eq,
+                JumpWidth::W64,
+                other_ptr.clone(),
+                t2.clone(),
+            ),
+            Ok((other_ptr, t2)),
+        );
     }
 
     #[test]
@@ -6500,6 +6569,58 @@ mod tests {
                 Type::AnyParameter,
             ],
             return_value: Type::UNKNOWN_SCALAR,
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn test_signature_nested_null_or_panics() {
+        FunctionSignatureBuilder {
+            args: vec![],
+            return_value: Type::NullOrParameter(Box::new(Type::NullOrParameter(Box::new(
+                Type::MemoryParameter {
+                    size: MemoryParameterSize::Value(8),
+                    input: true,
+                    output: true,
+                },
+            )))),
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn test_signature_non_pointer_null_or_panics() {
+        FunctionSignatureBuilder {
+            args: vec![],
+            return_value: Type::NullOrParameter(Box::new(Type::UNINITIALIZED)),
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn test_signature_nested_releasable_panics() {
+        FunctionSignatureBuilder {
+            args: vec![],
+            return_value: Type::ReleasableParameter {
+                id: MemoryId::new(),
+                inner: Box::new(Type::ReleasableParameter {
+                    id: MemoryId::new(),
+                    inner: Box::new(Type::MemoryParameter {
+                        size: MemoryParameterSize::Value(8),
+                        input: true,
+                        output: true,
+                    }),
+                }),
+            },
             invalidate_array_bounds: false,
         }
         .build();
