@@ -273,6 +273,38 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.ad_obj._device_info = orig_device_info
 
+    @mock.patch.object(adb_transport, "Adb", autospec=True)
+    def test_adb_transport_on_loopback_target(
+        self, mock_adb_cls: mock.Mock
+    ) -> None:
+        """Test adb auto-detects TCP on loopback targets unless use_adb_usb is set."""
+        for addr_str, config, expected_serial in (
+            ("[::1]:8022", None, "[::1]:5555"),
+            ("127.0.0.1:8022", None, "127.0.0.1:5555"),
+            (
+                "[::1]:8022",
+                {"transports": {"adb": {"use_adb_usb": True}}},
+                "12345678",
+            ),
+            ("[fe80::1%eth0]:8022", None, "12345678"),
+            ("192.168.1.2:8022", None, "12345678"),
+        ):
+            with self.subTest(addr=addr_str, config=config):
+                self.ad_obj.__dict__.pop("adb", None)
+                mock_adb_cls.reset_mock()
+                self.ad_obj._device_info = dataclasses.replace(
+                    self.ad_obj._device_info,
+                    address=custom_types.IpPort.create_using_ip_and_port(
+                        addr_str
+                    ),
+                )
+                self.ad_obj._config = config
+                _ = self.ad_obj.adb
+                self.assertEqual(
+                    mock_adb_cls.call_args.kwargs["serial_number"],
+                    expected_serial,
+                )
+
     @mock.patch.object(
         adb_transport.Adb,
         "check_connection",

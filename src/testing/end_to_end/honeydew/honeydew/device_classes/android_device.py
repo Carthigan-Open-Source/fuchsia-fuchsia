@@ -196,6 +196,14 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         """
         return self._get_pontis_target_addr() is not None
 
+    def _is_loopback_target(self) -> bool:
+        """Returns True if the target device is connected via loopback."""
+        target_addr = self._get_target_addr()
+        return (
+            isinstance(target_addr, custom_types.IpPort)
+            and target_addr.ip.is_loopback
+        )
+
     def _resolve_pontis_adb_serial(
         self,
         pontis_addr: custom_types.IpPort,
@@ -431,7 +439,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         use_adb_usb: bool = (
             adb_config["use_adb_usb"]
             if "use_adb_usb" in adb_config
-            else not self._is_pontis_target()
+            else not (self._is_pontis_target() or self._is_loopback_target())
         )
         adb_serial: str = self._resolve_adb_serial(use_adb_usb=use_adb_usb)
 
