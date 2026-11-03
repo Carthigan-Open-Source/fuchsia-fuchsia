@@ -718,7 +718,7 @@ func (t *genericFuchsiaTarget) CaptureSyslog(client *sshutil.Client, filename st
 			// then there's likely an issue with the syslogger so return an err.
 			// LINT.IfChange(syslog_failed)
 			return fmt.Errorf("failed to stream syslog multiple times within 1 minute: %d attempts", maxAttempts)
-			// LINT.ThenChange(/tools/testing/tefmocheck/string_in_log_check.go:syslog_failed)
+			// LINT.ThenChange(/tools/testing/tefmocheck/check-configs.yaml:syslog_failed)
 		}
 		if !syslogger.IsRunning() {
 			return nil

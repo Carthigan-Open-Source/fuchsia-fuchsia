@@ -335,6 +335,10 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 		logger.Debugf(ctx, "successfully started all targets")
 
 		defer func() {
+			// Cancel ctx before stopping targets so caller goroutines watching
+			// t.Wait(ctx) treat target shutdown as intentional rather than an
+			// unexpected mid-test failure.
+			cancel()
 			ctx, cancel := context.WithTimeout(botanist.GetLoggerCtx(ctx), time.Minute)
 			defer cancel()
 			targets.StopTargets(ctx, fuchsiaTargets)
