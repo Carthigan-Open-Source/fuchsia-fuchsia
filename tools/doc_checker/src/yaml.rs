@@ -561,8 +561,10 @@ impl DocYamlCheck for YamlChecker {
                 }
                 Some("_supported_sys_config.yaml") => check_supported_sys_config(
                     &self.root_dir,
+                    &self.project,
                     filename,
                     yaml_value,
+                    self.allow_fuchsia_src_links,
                     &mut self.external_links,
                 ),
                 Some("_toc.yaml") => toc_checker::check_toc(
@@ -574,8 +576,14 @@ impl DocYamlCheck for YamlChecker {
                     self.allow_fuchsia_src_links,
                 ),
                 Some("_tools.yaml") => {
-                    let (entries, errors) =
-                        check_tools(&self.root_dir, filename, yaml_value, &mut self.external_links);
+                    let (entries, errors) = check_tools(
+                        &self.root_dir,
+                        &self.project,
+                        filename,
+                        yaml_value,
+                        self.allow_fuchsia_src_links,
+                        &mut self.external_links,
+                    );
                     if let Some(entries) = entries {
                         for entry in entries {
                             self.tools.insert(entry.name.clone());
@@ -2115,10 +2123,27 @@ static VALID_CPU_ARCHS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::
     serde_yaml::from_str(s).expect("Failed to parse supported CPU architectures")
 });
 
+/// Applies the URL policy to an external link found in `filename` and, if it passes, queues
+/// it for batch validation.
+fn queue_external_link(
+    filename: &Path,
+    link: &str,
+    project: &str,
+    allow_fuchsia_src_links: bool,
+    external_links: &mut Vec<LinkReference>,
+) -> Result<(), DocCheckError> {
+    let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
+    do_check_link(&doc_line, link, project, allow_fuchsia_src_links)?;
+    external_links.push(LinkReference { link: normalize_external_link(link), location: doc_line });
+    Ok(())
+}
+
 fn check_supported_sys_config(
     root_dir: &Path,
+    project: &str,
     filename: &Path,
     yaml_value: &Value,
+    allow_fuchsia_src_links: bool,
     external_links: &mut Vec<LinkReference>,
 ) -> Option<Vec<DocCheckError>> {
     let (items, errors) = parse_entries::<SysConfigEntry>(filename, yaml_value);
@@ -2161,10 +2186,15 @@ fn check_supported_sys_config(
             // Check that manufacturer_link is a valid URL if present.
             if let Some(link) = &config.manufacturer_link {
                 if link.starts_with("http://") || link.starts_with("https://") {
-                    external_links.push(LinkReference {
-                        link: normalize_external_link(link),
-                        location: DocLine { line_num: 1, file_name: filename.to_path_buf() },
-                    });
+                    if let Err(err) = queue_external_link(
+                        filename,
+                        link,
+                        project,
+                        allow_fuchsia_src_links,
+                        external_links,
+                    ) {
+                        errs.push(err);
+                    }
                 } else {
                     errs.push(DocCheckError::new_error(
                         1,
@@ -2191,8 +2221,10 @@ fn check_supported_sys_config(
 
 fn check_tools(
     root_dir: &Path,
+    project: &str,
     filename: &Path,
     yaml_value: &Value,
+    allow_fuchsia_src_links: bool,
     external_links: &mut Vec<LinkReference>,
 ) -> (Option<Vec<ToolsEntry>>, Option<Vec<DocCheckError>>) {
     let (items, errors) = parse_entries::<ToolsEntry>(filename, yaml_value);
@@ -2215,10 +2247,15 @@ fn check_tools(
                             ));
                         }
                     } else if link_str.starts_with("http://") || link_str.starts_with("https://") {
-                        external_links.push(LinkReference {
-                            link: normalize_external_link(link_str),
-                            location: DocLine { line_num: 1, file_name: filename.to_path_buf() },
-                        });
+                        if let Err(err) = queue_external_link(
+                            filename,
+                            link_str,
+                            project,
+                            allow_fuchsia_src_links,
+                            external_links,
+                        ) {
+                            errs.push(err);
+                        }
                     } else {
                         errs.push(DocCheckError::new_error(
                             1,
@@ -2979,7 +3016,14 @@ included:
           "#,
         )?;
 
-        let result = check_supported_sys_config(&root_dir, &filename, &yaml_value, &mut vec![]);
+        let result = check_supported_sys_config(
+            &root_dir,
+            "fuchsia",
+            &filename,
+            &yaml_value,
+            false,
+            &mut vec![],
+        );
 
         assert!(result.is_some());
         let errors = result.unwrap();
@@ -3006,13 +3050,39 @@ included:
         let mut external_links = vec![];
         let result = check_supported_sys_config(
             &root_dir,
+            "fuchsia",
             &filename,
             &external_link_yaml,
+            false,
             &mut external_links,
         );
         assert!(result.is_none());
         assert_eq!(external_links.len(), 1);
         assert_eq!(external_links[0].link, "https://external.com/device");
+
+        // manufacturer_link goes through the same URL policy as every other link.
+        let policy_yaml: Value = serde_yaml::from_str(
+            r#"
+- name: 'Policy Board'
+  description: 'Board with a disallowed manufacturer link'
+  architecture: 'x64'
+  manufacturer_link: 'https://fuchsia.googlesource.com/obsolete-project/+/HEAD/README.md'
+  board_driver_location: '/src/devices/board/drivers/vim3'
+"#,
+        )?;
+        let mut external_links = vec![];
+        let errors = check_supported_sys_config(
+            &root_dir,
+            "fuchsia",
+            &filename,
+            &policy_yaml,
+            false,
+            &mut external_links,
+        )
+        .expect("invalid gerrit project must be rejected");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.starts_with("Obsolete or invalid project obsolete-project"));
+        assert!(external_links.is_empty());
 
         Ok(())
     }
@@ -3054,7 +3124,8 @@ included:
         )?;
 
         let root_dir = PathBuf::from(".");
-        let (_tools, errors) = check_tools(&root_dir, &filename, &yaml_value, &mut vec![]);
+        let (_tools, errors) =
+            check_tools(&root_dir, "fuchsia", &filename, &yaml_value, false, &mut vec![]);
 
         assert!(errors.is_some());
         let errors = errors.unwrap();
@@ -3078,11 +3149,37 @@ included:
             "#,
         )?;
         let mut external_links = vec![];
-        let (_tools, errors) =
-            check_tools(&root_dir, &filename, &external_link_yaml, &mut external_links);
+        let (_tools, errors) = check_tools(
+            &root_dir,
+            "fuchsia",
+            &filename,
+            &external_link_yaml,
+            false,
+            &mut external_links,
+        );
         assert!(errors.is_none());
         assert_eq!(external_links.len(), 1);
         assert_eq!(external_links[0].link, "https://external.com/tool");
+
+        // External tool links go through the same URL policy as every other link.
+        let policy_yaml: Value = serde_yaml::from_str(
+            r#"
+- name: Policy Tool
+  team: Test
+  links:
+    Published: https://fuchsia.dev/fuchsia-src/development/tools
+  description: ""
+"#,
+        )?;
+        let mut external_links = vec![];
+        let (_tools, errors) =
+            check_tools(&root_dir, "fuchsia", &filename, &policy_yaml, false, &mut external_links);
+        let errors = errors.expect("fuchsia-src link must be rejected");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].message.starts_with("Should not link to https://fuchsia.dev/fuchsia-src")
+        );
+        assert!(external_links.is_empty());
 
         Ok(())
     }
