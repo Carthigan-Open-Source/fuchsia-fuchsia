@@ -22,7 +22,6 @@ rustc_binary(
     crate_name = "always_pass_actor",
     crate_root = "actor/main.rs",
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//src/lib/fuchsia",
         "//src/sys/test_runners/stress_test/actor",

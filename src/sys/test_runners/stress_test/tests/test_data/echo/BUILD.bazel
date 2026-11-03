@@ -22,7 +22,6 @@ rustc_binary(
     crate_name = "echo_subject",
     crate_root = "subject/main.rs",
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//examples/components/routing/fidl:echo_rust",
         "//src/lib/fuchsia",
@@ -64,7 +63,6 @@ rustc_binary(
     crate_name = "echo_actor",
     crate_root = "actor/main.rs",
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//examples/components/routing/fidl:echo_rust",
         "//src/lib/fuchsia",
