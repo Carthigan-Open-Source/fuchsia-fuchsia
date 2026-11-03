@@ -27,8 +27,16 @@ mechanical invariants; this prompt covers workflow, GN-to-Bazel semantics, and r
    - A label in a `.gni` template is checked in the invoking `BUILD.gn` package; grant visibility
      to the caller package, not the `.gni` directory.
    - `idk_*` macros already add `"//sdk:__pkg__"`; do not repeat it.
-   - Omit `":__pkg__"` (implicit), never use `"//visibility:public"` outside `//build/bazel_sdk/...`,
+   - Omit `":__pkg__"` (implicit; bazel2gn adds GN `":*"` itself, so never add it via
+     `raw_attribute`), never use `"//visibility:public"` outside `//build/bazel_sdk/...`,
      and expose vendor callers via `"//vendor/google:__subpackages__"`.
+   - A target that re-exports another (e.g. `fx_cc_library("<dir>")` with `deps = [":headers"]`)
+     needs the re-exported target's `visibility` (never broader), even with no external rdeps;
+     omitting it makes the GN copy public and bypasses the narrower list.
+   - When a sibling target or the dep's existing list already uses a covering
+     `"//<subsystem>:__subpackages__"` rollup, reuse it instead of appending another leaf package.
+   - Never `# @bazel2gn:skip` a `visibility` attribute (the GN copy becomes public). If a GN
+     `group("tests")` in another package needs the target, add that package to `visibility`.
 **Build-only scope**: Edit only build files (`BUILD.gn`, `BUILD.bazel`, `*.gni`, `*.bzl`, plus a
 new custom test `.cml` when required). Never edit `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
@@ -37,7 +45,12 @@ updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbu
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
-`summary`). Carry target comments into `BUILD.bazel`; pair path-sync comments with `LINT.IfChange`.
+`summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
+mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
+`LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
+`"%s/..." % "prebuilt"`); fix the cause or use the check's documented allowlist flow (for
+`//prebuilt` files: `exports_files(...)` in `build/bazel/toplevel.BUILD.bazel`, then
+`build/prebuilt/on_demand_migration/scripts/ratchet/ratchet.py --update-allowlists`).
 
 ## Target & Language Recipes
 
@@ -46,8 +59,11 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
   (`:fx_cc_binary.bzl`), or `fx_cc_test_binary` (`:fx_cc_test_binary.bzl`); never use raw `@rules_cc` rules.
 - Set `alwayslink = True` on `fx_cc_library` iff the GN target was `source_set()` (omit for
   `static_library()`), and `gn_output_name = "<out>"` on `fx_cc_binary`/`fx_cc_test_binary` when GN
-  `output_name != name` (never `# @bazel2gn:raw_attribute:output_name`). Add `"//sdk/lib/fdio"` to
-  `fx_cc_binary` `deps` (automatic in `rustc_*`).
+  `output_name != name` and `BUILD.gn` keeps the target (never
+  `# @bazel2gn:raw_attribute:output_name`; omit in Case 1, where `fx_packaged_binary(binary_name)`
+  names it). Add `"//sdk/lib/fdio"` to `fx_cc_binary` `deps` (automatic in `rustc_*`).
+- Declare each header in one target: never add to `srcs` a header that a dep already exports in
+  `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`**: In-tree C/C++ is built
   statically. Mapping to `fx_cc_binary(linkshared = True)` drops `CcInfo` headers and breaks Bazel
   dependents. Map in-tree libraries to `fx_cc_library`, system libraries to `cc_shared_library_zx`,
@@ -67,7 +83,14 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
 ### 2. Rust (`rustc_*`), Go (`go_*`), FIDL & `.gni` Build Args
 - **Rust**: Load `rustc_library`, `rustc_binary`, `rustc_proc_macro`, `rustc_test` from
   `//build/bazel/rules/rust:rustc_<rule>.bzl`. Omit default `crate_name == name` (modulo `-`/`_`),
-  `version = "0.1.0"`, and default `crate_root`.
+  `version = "0.1.0"`, and default `crate_root`. Map a GN `rustc_binary` `output_name` to
+  `binary_name`, not `crate_name` (rules_rust names the executable from `binary_name`).
+  - **Host tools**: For GN host-tool binaries (often in `install_host_tools()`), use
+    `{rustc,cc,go}_binary_host_tool` (`//build/bazel/rules/host:defs.bzl`) and replace the GN
+    binary with `bazel_host_tool` (`//build/bazel/bazel_host_tool.gni`; `bazel_target`,
+    `bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/<name>"` or `.../<name>_/<name>` for Go, and
+    `install_host_tool = true` only if GN installed it) in `if (is_host)` above the sentinel,
+    marking the Bazel binary `# @bazel2gn:skip` rather than syncing a duplicate GN binary.
   - **Standalone unit tests**: `with_unit_tests`/`with_host_unit_tests` on `rustc_*` are
     allowlist-restricted. Decompose GN `rustc_*(with_unit_tests = true)` into standalone
     `rustc_test` or `host_rustc_test` (`name = "<name>_test"`, `crate = ":<name>"`,
@@ -126,8 +149,10 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
 - **Manifests & packaged binaries**: Set `component_name` on `fx_component_manifest` (or
   `fx_unittest_component`; never on `fx_component` or `fx_test_component`) matching GN (`<n>` for
   `fuchsia_component`, `package_name` for `fuchsia_package_with_single_component`) and list shards in
-  `includes` (prefer `cml_shard`). Wrap binaries in `fx_packaged_binary(..., binary_name = "<elf>")`
-  and pass to `fx_component(deps)` or `fx_package(tools)`. Never add `tags = ["manual"]` to any
+  `includes` (reuse the shard's existing `exports_files`/`cml_shard`, adding your package to its
+  `visibility`; otherwise prefer a new `cml_shard`). Wrap binaries in
+  `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
+  `fx_package(tools)`. Never add `tags = ["manual"]` to any
   target. Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
 - **`BUILD.gn` & assembly cleanup**: `bazel2gn` converts `fx_component`/`fx_component_manifest`,
   not non-test `fx_package` or `resource`. Keep `fuchsia_package` in `BUILD.gn` only for non-assembly
@@ -180,6 +205,8 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
   (`target_tests` or `host_tests`), setting `visibility = ["//<ancestor_dir>:__pkg__"]`, and delete
   `BUILD.gn` if no GN consumers remain (Case 1). Only when no ancestor `test_suite` exists, declare
   `bazel_test_suite("bazel_tests")` above the sentinel in `BUILD.gn` and list it in `group("tests")`.
+  Never wrap `test_suite`, `bazel_test_suite`, or `group("tests")` lists in `LINT.IfChange`: Bazel
+  and GN test lists diverge by design as more packages migrate.
 - **Dual-build test copies & `# @bazel2gn:skip`**: `bazel2gn` generates GN test copies
   (`<package_name>-gn` for packages) wired into `group("tests")`. Skip a test rule/attr **only** when:
   1. Same-package target under test is skipped (`# @bazel2gn:skip`).
@@ -201,9 +228,11 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
   (`target_blocked_by_unmigrated_deps`), stop early, revert any partial changes, leave `<dir>`
   completely unmigrated (`modified_files: []`), and list blockers in `summary` (report any
   unavoidable local exception in `disputed_findings` in `CoderReport`).
-- For `//third_party/rust_crates` Bazel failures, add `crate.annotation(...)` in
-  `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl` (plus any
-  `compat/<crate>-<ver>/BUILD.bazel`), run `fx update-rustc-third-party`, and note
+- For `//third_party/rust_crates` Bazel failures, never hand-edit the generated
+  `vendor/*/BUILD.bazel` files (`fx update-rustc-third-party` regenerates them). Add
+  `crate.annotation(...)` in `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl`
+  (plus any `compat/<crate>-<ver>/BUILD.bazel`, or `postprocess_crates_vendor.py` for edits
+  annotations can't express), run `fx update-rustc-third-party`, and note
   `Also fixed third-party Bazel build: <crate> (needed by //target)` in `summary`.
 
 ## Verification, `Test:` Footers & `CoderReport`

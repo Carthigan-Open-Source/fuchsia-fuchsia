@@ -992,6 +992,13 @@ def check_custom_output_or_crate_name_dropped(
         if any(v.replace("-", "_") == expected.replace("-", "_") for v in cur_vals):
             return None
         exp_crate = expected.replace("-", "_")
+        # rules_rust names a binary's executable from binary_name, not crate_name, so crate_name
+        # would only rename the GN output and leave the Bazel binary misnamed. binary_name is the
+        # literal file name, so keep any hyphens GN's output_name had.
+        if tmpl == "rustc_binary":
+            name_attr, name_val = "binary_name", expected
+        else:
+            name_attr, name_val = "crate_name", exp_crate
         return {
             "source": "gn_attr_parity",
             "category": "gn_custom_output_name_dropped",
@@ -1005,9 +1012,9 @@ def check_custom_output_or_crate_name_dropped(
                 f"name to `{name.replace('-', '_')}` and risking duplicate output collisions)."
             ),
             "remediation": (
-                f'Set `crate_name = "{exp_crate}"` on `{bt_rule}(name = "{name}")` in '
+                f'Set `{name_attr} = "{name_val}"` on `{bt_rule}(name = "{name}")` in '
                 f"'{bazel_rel}' and re-run `fx bazel2gn -d {pkg}` so the generated GN target "
-                f'keeps `output_name = "{exp_crate}"`.'
+                f'keeps `output_name = "{name_val}"`.'
             ),
         }
     if tmpl in rust_lib_tmpls:

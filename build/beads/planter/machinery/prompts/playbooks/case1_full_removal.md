@@ -5,6 +5,8 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Convert every GN target to its Bazel equivalent (`fx_package`, `fx_component`,
   `fx_component_manifest`, `fx_packaged_binary`, `resource`, or library/binary rules) and delete
   `BUILD.gn` (`git rm <dir>/BUILD.gn`).
+- With no GN copy left to avoid colliding with, name `fx_package`/`fx_unittest_package` targets
+  after the package and omit `package_name` (it defaults to `name`).
 - Tests never force Case 2: every test (C++ or Rust, device or host) migrates to Bazel per
   "Migrating Tests" in the coder prompt, using `fx_unittest_package` / `fx_unittest_component`
   (for unit tests without custom manifests) or explicit `meta/<component>.cml` and
