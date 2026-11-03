@@ -16,8 +16,10 @@ test_suite(
         "//src/storage/conformance:tests",
         "//src/storage/fxfs/remote_volume:fxfs-remote-volume-tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
+        "//src/storage/lib/key-bag:key-bag-tests",
         "//src/storage/lib/range/test:range-test-pkg",
         "//src/storage/lib/sparse/rust:sparse-test",
+        "//src/storage/lib/super_parser:super_parser_tests",
         "//src/storage/lib/units:storage-units-tests",
     ],
 )
