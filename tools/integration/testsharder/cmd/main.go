@@ -114,7 +114,7 @@ func main() {
 	defer cancel()
 
 	if err := mainImpl(ctx); err != nil {
-		logger.Fatalf(ctx, err.Error())
+		logger.Fatalf(ctx, "%s", err.Error())
 	}
 }
 

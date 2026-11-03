@@ -689,7 +689,7 @@ func TestExecute(t *testing.T) {
 				if diff := cmp.Diff(want, got, cmp.FilterValues(func(s1, s2 fintpb.SetArtifacts_Metadata) bool {
 					return true
 				}, cmp.Ignore())); diff != "" {
-					t.Errorf(strings.Join([]string{
+					t.Errorf("%s", strings.Join([]string{
 						"Golden file mismatch!",
 						"To fix, run `tools/integration/testsharder/update_goldens.sh",
 						diff,
