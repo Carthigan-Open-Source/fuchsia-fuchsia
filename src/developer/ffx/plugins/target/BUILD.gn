@@ -69,6 +69,7 @@ if (is_host) {
       "get-time:tests",
       "log-message:tests",
       "off:tests",
+      "package:tests",
       "remove:tests",
       "screenshot:tests",
       "show:tests",
