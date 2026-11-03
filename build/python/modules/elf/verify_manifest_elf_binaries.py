@@ -210,6 +210,19 @@ def find_unstripped_file(
             else:
                 subdir = "exe.unstripped"
             debugfile = os.path.join(dir, subdir, file)
+            if (
+                subdir == "lib.unstripped"
+                and not os.path.exists(debugfile)
+                and os.path.basename(dir) == "dist"
+            ):
+                # Rust dylibs emit a stripped distribution copy under
+                # .../dist/libfoo.so while keeping the unstripped file under
+                # .../lib.unstripped/libfoo.so.
+                dist_debugfile = os.path.join(
+                    os.path.dirname(dir), subdir, file
+                )
+                if os.path.exists(dist_debugfile):
+                    debugfile = dist_debugfile
             while not os.path.exists(debugfile):
                 # For dir/foo/bar, if dir/foo/exe.unstripped/bar
                 # didn't exist, try dir/exe.unstripped/foo/bar.

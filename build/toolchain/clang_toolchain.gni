@@ -418,7 +418,6 @@ template("clang_toolchain") {
           }
         }
 
-        # TODO(https://fxbug.dev/42137337): Strip .rustc section from packaged dylibs.
         command_suffix += " && {{REMOTE_STRIP_PREFIX}}$strip {{STRIP_ARGS}} \"{{UNSTRIPPED_OUTFILE}}\" \"$outfile\""
 
         if (use_buildidtool) {
@@ -556,7 +555,10 @@ template("clang_toolchain") {
       }
 
       # Append command suffix and expand {{STRIP_ARGS}} and
-      # {{REMOTE_STRIP_PREFIX}}
+      # {{REMOTE_STRIP_PREFIX}}. Keep .rustc on $outfile so downstream Rust
+      # compilations can link against dylibs via GN's --extern path; packaged
+      # Fuchsia dylibs strip .rustc into a separate dist output in
+      # tool("rust_dylib").
       _strip_args = "--strip-all --keep-section=.rustc"
       command += string_replace(_link_common.command_suffix,
                                 "{{STRIP_ARGS}}",
@@ -780,6 +782,30 @@ template("clang_toolchain") {
       rmeta = "{{output_dir}}/{{target_output_name}}.rmeta"
       command = string_replace(command, "{{EMIT_RMETA}}", ",metadata=${rmeta}")
       outputs += [ rmeta ]
+
+      if (use_strip && invoker.toolchain_os == "fuchsia") {
+        # Keep $outfile retaining .rustc so GN's built-in --extern path works
+        # for downstream Rust compilations, and strip .rustc into $dist_outfile
+        # for runtime packaging. Stripping from $outfile (rather than
+        # $unstripped_outfile) works even when
+        # rust_rbe_download_unstripped_binaries = false and preserves the ELF
+        # .note.gnu.build-id.
+        dist_outfile = "{{output_dir}}/dist/$outname"
+        outputs += [ dist_outfile ]
+        runtime_outputs = [ dist_outfile ]
+        _dist_strip_cmd = "mkdir -p {{output_dir}}/dist && $strip --strip-all \"$outfile\" \"$dist_outfile\""
+        if (use_buildidtool) {
+          command = string_replace(
+                  command,
+                  " && $buildidtool_invocation_path ",
+                  " && $_dist_strip_cmd && $buildidtool_invocation_path ")
+          command = string_replace(command,
+                                   " -entry \"=$outfile\"",
+                                   " -entry \"=$dist_outfile\"")
+        } else {
+          command += " && $_dist_strip_cmd"
+        }
+      }
     }
 
     tool("rust_macro") {

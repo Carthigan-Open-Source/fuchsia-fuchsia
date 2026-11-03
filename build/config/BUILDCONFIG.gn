@@ -3319,6 +3319,13 @@ template("_fuchsia_shared_library") {
     output_file = "$output_dir/$output_file_name"
     rebased_output_file = rebase_path(output_file, root_build_dir)
 
+    dist_output_file = output_file
+    if (zircon_toolchain == false && current_os == "fuchsia" &&
+        defined(invoker.crate_type) && invoker.crate_type == "dylib") {
+      dist_output_file = "$output_dir/dist/$output_file_name"
+    }
+    rebased_dist_output_file = rebase_path(dist_output_file, root_build_dir)
+
     install_name = output_file_name
     if (defined(invoker.install_name)) {
       install_name = invoker.install_name
@@ -3367,7 +3374,7 @@ template("_fuchsia_shared_library") {
       if (!defined(distribution_entries)) {
         distribution_entries = [
           {
-            source = rebased_output_file
+            source = rebased_dist_output_file
             destination = "lib/${toolchain_variant.libprefix}$install_name"
             label = _label
           },
@@ -3381,7 +3388,7 @@ template("_fuchsia_shared_library") {
         sdk_runtime_deps = [
           {
             label = _label
-            source = rebased_output_file
+            source = rebased_dist_output_file
           },
         ]
       }
@@ -3394,7 +3401,7 @@ template("_fuchsia_shared_library") {
           cpu = current_cpu
           os = current_os
           debug = rebase_path(link_output_file, root_build_dir)
-          dist = rebased_output_file
+          dist = rebased_dist_output_file
           if (is_elf) {
             elf_build_id = rebased_output_file + ".build-id.stamp"
           }
