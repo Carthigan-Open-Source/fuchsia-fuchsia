@@ -57,6 +57,7 @@ group("tests") {
     # aggregated by `:ffx_bluetooth_tests`.
     "src/controller:tests",
     "src/pairable:tests",
+    "src/pandora:tests",
     "src/peer:tests",
   ]
 }
