@@ -54,6 +54,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/utf-utils:utf-utils_idk",
     "//sdk/lib/vfs/cpp:cpp_idk",
     "//sdk/lib/virtgralloc:virtgralloc_headers_idk",
+    "//sdk/lib/zbi-format:zbi-format_idk",
     "//zircon/system/ulib/inspect:inspect_idk",
     "//zircon/system/ulib/sync:sync-cpp_idk",
     "//zircon/system/ulib/trace-engine:trace-engine-headersonly_idk",
