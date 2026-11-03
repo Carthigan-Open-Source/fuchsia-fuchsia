@@ -98,6 +98,8 @@ test_suite(
         "//src/developer/ffx/plugins/target/log-message:ffx_target_log_message_test",
         "//src/developer/ffx/plugins/target/off:ffx_off_test",
         "//src/developer/ffx/plugins/target/remove:ffx_target_remove_test",
+        "//src/developer/ffx/plugins/target/repository/list:ffx_target_repository_list_test",
+        "//src/developer/ffx/plugins/target/repository/rule/replace:ffx_target_repository_rule_replace_test",
         "//src/developer/ffx/plugins/target/screenshot:ffx_target_screenshot_test",
         "//src/developer/ffx/plugins/target/show:ffx_target_show_test",
         "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_args_test",
