@@ -7,10 +7,10 @@
 use crate::scalar_value::{ScalarValueData, U32Range, U32ScalarValueData, U64Range};
 use crate::visitor::{BpfVisitor, ProgramCounter, Register, Source};
 use crate::{
-    BPF_ATOMIC, BPF_CALL, BPF_CLS_MASK, BPF_CMPXCHG, BPF_DW, BPF_EXIT, BPF_JA, BPF_JMP, BPF_JMP32,
-    BPF_LDDW, BPF_MAX_INSTS, BPF_PSEUDO_MAP_IDX, BPF_PSEUDO_MAP_IDX_VALUE, BPF_STACK_SIZE, BPF_STX,
-    BPF_SUB_OP_MASK, BPF_W, DataWidth, EbpfInstruction, GENERAL_REGISTER_COUNT, MapFlags,
-    MapSchema, REGISTER_COUNT, VerifierError, VerifierErrorKind,
+    ARGUMENT_COUNT, BPF_ATOMIC, BPF_CALL, BPF_CLS_MASK, BPF_CMPXCHG, BPF_DW, BPF_EXIT, BPF_JA,
+    BPF_JMP, BPF_JMP32, BPF_LDDW, BPF_MAX_INSTS, BPF_PSEUDO_MAP_IDX, BPF_PSEUDO_MAP_IDX_VALUE,
+    BPF_STACK_SIZE, BPF_STX, BPF_SUB_OP_MASK, BPF_W, DataWidth, EbpfInstruction,
+    GENERAL_REGISTER_COUNT, MapFlags, MapSchema, REGISTER_COUNT, VerifierError, VerifierErrorKind,
 };
 use byteorder::{BigEndian, ByteOrder, LittleEndian, NativeEndian};
 use linux_uapi::{bpf_map_type, bpf_map_type_BPF_MAP_TYPE_ARRAY};
@@ -281,6 +281,7 @@ impl MemoryParameterSize {
         match self {
             Self::Value(size) => Ok(*size),
             Self::Reference { index } => {
+                assert!(*index < ARGUMENT_COUNT);
                 let size_type = context.reg(index + 1)?;
                 match size_type {
                     Type::ScalarValue(data) if data.is_known() => Ok(data.value),
@@ -1011,6 +1012,34 @@ impl Type {
         }
     }
 
+    fn debug_assert_valid_signature_type(&self, args: &[Type]) {
+        match self {
+            Type::MapKeyParameter { map_ptr_index } | Type::MapValueParameter { map_ptr_index } => {
+                debug_assert!(matches!(
+                    args.get(usize::from(*map_ptr_index)),
+                    Some(Type::ConstPtrToMapParameter { .. })
+                ));
+            }
+            Type::MemoryParameter { size: MemoryParameterSize::Reference { index }, .. } => {
+                debug_assert!(matches!(
+                    args.get(usize::from(*index)),
+                    Some(Type::ScalarValueParameter)
+                ));
+            }
+            Type::ContextParameter { parameter_index } => {
+                debug_assert!(*parameter_index < ARGUMENT_COUNT);
+            }
+            Type::NullOrParameter(inner) => {
+                inner.debug_assert_valid_signature_type(args);
+            }
+            Type::ReleasableParameter { inner, .. } => {
+                debug_assert!(!matches!(inner.as_ref(), Type::NullOrParameter(_)));
+                inner.debug_assert_valid_signature_type(args);
+            }
+            _ => {}
+        }
+    }
+
     /// Partially Compares two iterators of comparable items.
     ///
     /// This function iterates through both input iterators simultaneously and compares the corresponding elements.
@@ -1037,9 +1066,31 @@ impl Type {
 
 #[derive(Clone, Debug)]
 pub struct FunctionSignature {
+    args: Vec<Type>,
+    return_value: Type,
+    invalidate_array_bounds: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FunctionSignatureBuilder {
     pub args: Vec<Type>,
     pub return_value: Type,
     pub invalidate_array_bounds: bool,
+}
+
+impl FunctionSignatureBuilder {
+    pub fn build(self) -> FunctionSignature {
+        assert!(self.args.len() <= usize::from(ARGUMENT_COUNT));
+        for arg in &self.args {
+            arg.debug_assert_valid_signature_type(&self.args);
+        }
+        self.return_value.debug_assert_valid_signature_type(&self.args);
+        FunctionSignature {
+            args: self.args,
+            return_value: self.return_value,
+            invalidate_array_bounds: self.invalidate_array_bounds,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1251,6 +1302,7 @@ pub fn verify_program(
     }
 
     let mut context = ComputationContext::default();
+    assert!(calling_context.args.len() <= usize::from(ARGUMENT_COUNT));
     for (i, t) in calling_context.args.iter().enumerate() {
         // The parameter registers are r1 to r5.
         context
@@ -1913,6 +1965,7 @@ impl ComputationContext {
     }
 
     fn get_map_schema(&self, argument: u8) -> Result<MapSchema, VerifierErrorKind> {
+        assert!(argument < ARGUMENT_COUNT);
         match self.reg(argument + 1)? {
             Type::ConstPtrToMap { schema, .. } => Ok(schema),
             _ => Err(VerifierErrorKind::HelperArgumentNotMap(argument)),
@@ -4074,7 +4127,6 @@ impl BpfVisitor for &ComputationContext {
             return Err(VerifierErrorKind::UnknownHelper(index));
         };
         let HelperDefinition { signature, name, .. } = helper;
-        debug_assert!(signature.args.len() <= 5);
         let mut next = self.next()?;
         for (arg_index, arg) in signature.args.iter().enumerate() {
             let reg = (arg_index + 1) as u8;
@@ -4086,7 +4138,7 @@ impl BpfVisitor for &ComputationContext {
         }
         let value = self.resolve_return_value(context, &signature.return_value, &mut next)?;
         next.set_reg(0, value)?;
-        for i in 1..=5 {
+        for i in 1..=ARGUMENT_COUNT {
             next.set_reg(i, Type::default())?;
         }
         context.states.push(next);
@@ -4980,7 +5032,7 @@ impl BpfVisitor for &ComputationContext {
         // Handle the case where the load succeed.
         let mut next = self.next()?;
         next.set_reg(dst, Type::UNKNOWN_SCALAR)?;
-        for i in 1..=5 {
+        for i in 1..=ARGUMENT_COUNT {
             next.set_reg(i, Type::default())?;
         }
         context.states.push(next);
@@ -6227,7 +6279,7 @@ mod tests {
             std::sync::LazyLock::new(|| HelperDefinition {
                 index: 1,
                 name: "read_mem",
-                signature: FunctionSignature {
+                signature: FunctionSignatureBuilder {
                     args: vec![
                         Type::MemoryParameter {
                             size: MemoryParameterSize::Reference { index: 1 },
@@ -6238,13 +6290,14 @@ mod tests {
                     ],
                     return_value: Type::UNKNOWN_SCALAR,
                     invalidate_array_bounds: false,
-                },
+                }
+                .build(),
             });
         static WRITE_MEM_HELPER: std::sync::LazyLock<HelperDefinition> =
             std::sync::LazyLock::new(|| HelperDefinition {
                 index: 2,
                 name: "write_mem",
-                signature: FunctionSignature {
+                signature: FunctionSignatureBuilder {
                     args: vec![
                         Type::MemoryParameter {
                             size: MemoryParameterSize::Reference { index: 1 },
@@ -6255,13 +6308,14 @@ mod tests {
                     ],
                     return_value: Type::UNKNOWN_SCALAR,
                     invalidate_array_bounds: false,
-                },
+                }
+                .build(),
             });
         static UNTOUCHED_MEM_HELPER: std::sync::LazyLock<HelperDefinition> =
             std::sync::LazyLock::new(|| HelperDefinition {
                 index: 3,
                 name: "untouched_mem",
-                signature: FunctionSignature {
+                signature: FunctionSignatureBuilder {
                     args: vec![
                         Type::MemoryParameter {
                             size: MemoryParameterSize::Reference { index: 1 },
@@ -6272,7 +6326,8 @@ mod tests {
                     ],
                     return_value: Type::UNKNOWN_SCALAR,
                     invalidate_array_bounds: false,
-                },
+                }
+                .build(),
             });
 
         let make_context = || CallingContext {
@@ -6506,5 +6561,47 @@ mod tests {
         assert_eq!(verified.code()[4], dead_insn);
         assert_eq!(verified.code()[5], dead_insn);
         assert_eq!(verified.code()[6], dead_insn);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_signature_too_many_args_panics() {
+        FunctionSignatureBuilder {
+            args: vec![Type::ScalarValueParameter; usize::from(ARGUMENT_COUNT) + 1],
+            return_value: Type::UNKNOWN_SCALAR,
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn test_signature_map_param_not_pointing_to_map_panics() {
+        FunctionSignatureBuilder {
+            args: vec![Type::ScalarValueParameter, Type::MapKeyParameter { map_ptr_index: 0 }],
+            return_value: Type::UNKNOWN_SCALAR,
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn test_signature_mem_size_ref_not_pointing_to_scalar_panics() {
+        FunctionSignatureBuilder {
+            args: vec![
+                Type::MemoryParameter {
+                    size: MemoryParameterSize::Reference { index: 1 },
+                    input: true,
+                    output: false,
+                },
+                Type::AnyParameter,
+            ],
+            return_value: Type::UNKNOWN_SCALAR,
+            invalidate_array_bounds: false,
+        }
+        .build();
     }
 }

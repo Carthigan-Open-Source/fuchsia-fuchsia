@@ -16,10 +16,10 @@ pub mod test {
         BPF_MOV, BPF_MUL, BPF_NEG, BPF_OR, BPF_RSH, BPF_SRC_IMM, BPF_SRC_REG, BPF_ST, BPF_STX,
         BPF_SUB, BPF_TO_BE, BPF_TO_LE, BPF_W, BPF_XCHG, BPF_XOR, BpfValue, CallingContext,
         DataWidth, EbpfHelperImpl, EbpfInstruction, EbpfProgramContext, FieldDescriptor, FieldType,
-        FromBpfValue, FunctionSignature, HelperDefinition, MapFlags, MapReference, MapSchema,
-        MapTypeFilter, MemoryId, MemoryParameterSize, NullVerifierLogger, Packet, PointerOrigin,
-        ProgramArgument, StructDescriptor, Type, link_program_dynamic, static_helper_set,
-        verify_program,
+        FromBpfValue, FunctionSignatureBuilder, HelperDefinition, MapFlags, MapReference,
+        MapSchema, MapTypeFilter, MemoryId, MemoryParameterSize, NullVerifierLogger, Packet,
+        PointerOrigin, ProgramArgument, StructDescriptor, Type, link_program_dynamic,
+        static_helper_set, verify_program,
     };
     use pest::Parser;
     use pest::iterators::Pair;
@@ -704,7 +704,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 0,
                         name: "gather_bytes",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ScalarValueParameter,
                                 Type::ScalarValueParameter,
@@ -714,7 +714,8 @@ RAW = { "-- raw" ~ EOL ~
                             ],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(gather_bytes),
                 ),
@@ -722,7 +723,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 1,
                         name: "memfrob",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::MemoryParameter {
                                     size: MemoryParameterSize::Reference { index: 1 },
@@ -737,7 +738,8 @@ RAW = { "-- raw" ~ EOL ~
                                 output: true,
                             },
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(memfrob),
                 ),
@@ -745,11 +747,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 2,
                         name: "trash_registers",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -757,11 +760,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 3,
                         name: "sqrti",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ScalarValueParameter],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(sqrti),
                 ),
@@ -769,13 +773,14 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 4,
                         name: "strcmp_ext",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             // Args cannot be correctly verified as the verifier cannot check the string
                             // are correctly 0 terminated.
                             args: vec![],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(strcmp_ext),
                 ),
@@ -783,11 +788,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 100,
                         name: "null_or",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ScalarValueParameter],
                             return_value: Type::NullOrParameter(Box::new(Type::UNKNOWN_SCALAR)),
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(null_or),
                 ),
@@ -795,7 +801,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 101,
                         name: "read_only",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::MemoryParameter {
                                 size: MemoryParameterSize::Value(8),
                                 input: true,
@@ -803,7 +809,8 @@ RAW = { "-- raw" ~ EOL ~
                             }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(read_only),
                 ),
@@ -811,7 +818,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 102,
                         name: "write_only",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::MemoryParameter {
                                     size: MemoryParameterSize::Value(8),
@@ -822,7 +829,8 @@ RAW = { "-- raw" ~ EOL ~
                             ],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(write_only),
                 ),
@@ -830,7 +838,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 103,
                         name: "malloc",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ScalarValueParameter],
                             return_value: Type::NullOrParameter(Box::new(
                                 Type::ReleasableParameter {
@@ -843,7 +851,8 @@ RAW = { "-- raw" ~ EOL ~
                                 },
                             )),
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(malloc),
                 ),
@@ -851,11 +860,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 104,
                         name: "free",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ReleaseParameter { id: MALLOC_ID.clone() }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(free),
                 ),
@@ -863,7 +873,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 105,
                         name: "maps_sk_storage_get",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::AllowList(&[
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
@@ -872,7 +882,8 @@ RAW = { "-- raw" ~ EOL ~
                             }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -880,7 +891,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 106,
                         name: "map_lookup",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::DenyList(&[
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
@@ -889,7 +900,8 @@ RAW = { "-- raw" ~ EOL ~
                             }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -897,7 +909,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 108,
                         name: "map_update",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::DenyList(&[
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
@@ -906,7 +918,8 @@ RAW = { "-- raw" ~ EOL ~
                             }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -914,7 +927,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 109,
                         name: "map_lookup_value",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
                                     filter: MapTypeFilter::DenyList(&[
@@ -928,7 +941,8 @@ RAW = { "-- raw" ~ EOL ~
                                 Type::MapValueParameter { map_ptr_index: 0 },
                             )),
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(map_lookup_value),
                 ),
@@ -936,7 +950,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 110,
                         name: "map_update_elem",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
                                     filter: MapTypeFilter::DenyList(&[
@@ -949,7 +963,8 @@ RAW = { "-- raw" ~ EOL ~
                             ],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -957,7 +972,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 111,
                         name: "map_null_or_value",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
                                     filter: MapTypeFilter::DenyList(&[
@@ -971,7 +986,8 @@ RAW = { "-- raw" ~ EOL ~
                             ],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -979,11 +995,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 107,
                         name: "with_context",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::ContextParameter { parameter_index: 0 }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -991,11 +1008,12 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 200,
                         name: "mock_sk_storage_get",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![Type::StructParameter { id: MemoryId::from_raw(4) }],
                             return_value: Type::UNKNOWN_SCALAR,
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -1003,7 +1021,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 201,
                         name: "mock_get_ptr",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![],
                             return_value: Type::MemoryParameter {
                                 size: MemoryParameterSize::Value(100),
@@ -1011,7 +1029,8 @@ RAW = { "-- raw" ~ EOL ~
                                 output: true,
                             },
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_zero),
                 ),
@@ -1019,7 +1038,7 @@ RAW = { "-- raw" ~ EOL ~
                     HelperDefinition {
                         index: 202,
                         name: "get_test_struct",
-                        signature: FunctionSignature {
+                        signature: FunctionSignatureBuilder {
                             args: vec![],
                             return_value: Type::PtrToStruct {
                                 id: TEST_STRUCT_ID.clone(),
@@ -1027,7 +1046,8 @@ RAW = { "-- raw" ~ EOL ~
                                 descriptor: TEST_STRUCT_DESCRIPTOR.clone(),
                             },
                             invalidate_array_bounds: false,
-                        },
+                        }
+                        .build(),
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_test_struct),
                 ),

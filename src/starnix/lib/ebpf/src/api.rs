@@ -16,6 +16,9 @@ pub const REGISTER_COUNT: u8 = 11;
 /// The number of general r/w registers.
 pub const GENERAL_REGISTER_COUNT: u8 = 10;
 
+/// The maximum number of arguments passed in registers (r1..r5) to an ebpf program or helper.
+pub const ARGUMENT_COUNT: u8 = 5;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataWidth {
     U8,

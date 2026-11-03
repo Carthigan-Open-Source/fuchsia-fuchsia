@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use ebpf::{
-    CallingContext, CbpfConfig, CbpfLenInstruction, FieldDescriptor, FieldType, FunctionSignature,
-    HelperDefinition, MapSchema, MapTypeFilter, MemoryId, MemoryParameterSize, PointerOrigin,
-    StructDescriptor, Type,
+    CallingContext, CbpfConfig, CbpfLenInstruction, FieldDescriptor, FieldType,
+    FunctionSignatureBuilder, HelperDefinition, MapSchema, MapTypeFilter, MemoryId,
+    MemoryParameterSize, PointerOrigin, StructDescriptor, Type,
 };
 use fidl_fuchsia_ebpf as febpf;
 use linux_uapi::{
@@ -109,7 +109,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_map_lookup_elem,
                     name: "map_lookup_elem",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
@@ -121,7 +121,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             map_ptr_index: 0,
                         })),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -129,7 +130,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_map_update_elem,
                     name: "map_update_elem",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
@@ -141,7 +142,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -149,7 +151,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_map_delete_elem,
                     name: "map_delete_elem",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
@@ -159,7 +161,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -167,12 +170,13 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_trace_printk,
                     name: "trace_printk",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         // TODO("https://fxbug.dev/287120494"): Specify arguments
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -180,11 +184,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ktime_get_ns,
                     name: "ktime_get_ns",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -192,7 +197,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_probe_read_user,
                     name: "probe_read_user",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::MemoryParameter {
                                 size: MemoryParameterSize::Reference { index: 1 },
@@ -204,7 +209,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -212,7 +218,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_probe_read_user_str,
                     name: "probe_read_user_str",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::MemoryParameter {
                                 size: MemoryParameterSize::Reference { index: 1 },
@@ -224,7 +230,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -238,11 +245,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_socket_uid,
                     name: "get_socket_uid",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::StructParameter { id: SK_BUF_ID.clone() }],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -257,11 +265,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_current_uid_gid,
                     name: "get_current_uid_gid",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -276,11 +285,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_current_pid_tgid,
                     name: "get_current_pid_tgid",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -288,14 +298,15 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_pull_data,
                     name: "skb_pull_data",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -303,7 +314,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ringbuf_reserve,
                     name: "ringbuf_reserve",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::AllowList(&[
@@ -323,7 +334,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             }),
                         })),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -331,14 +343,15 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ringbuf_submit,
                     name: "ringbuf_submit",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ReleaseParameter { id: RING_BUFFER_RESERVATION.clone() },
                             Type::ScalarValueParameter,
                         ],
                         return_value: Type::default(),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -346,14 +359,15 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ringbuf_discard,
                     name: "ringbuf_discard",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ReleaseParameter { id: RING_BUFFER_RESERVATION.clone() },
                             Type::ScalarValueParameter,
                         ],
                         return_value: Type::default(),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -361,7 +375,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_change_proto,
                     name: "skb_change_proto",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -369,7 +383,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -377,14 +392,15 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_csum_update,
                     name: "csum_update",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -392,12 +408,13 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_probe_read_str,
                     name: "probe_read_str",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         // TODO(347257215): Implement verifier feature
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -413,11 +430,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_socket_cookie,
                     name: "get_socket_cookie",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::ContextParameter { parameter_index: 0 }],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -425,11 +443,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_redirect,
                     name: "redirect",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::ScalarValueParameter, Type::ScalarValueParameter],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -437,7 +456,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_adjust_room,
                     name: "skb_adjust_room",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -446,7 +465,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -454,7 +474,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_l3_csum_replace,
                     name: "l3_csum_replace",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -464,7 +484,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -472,7 +493,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_l4_csum_replace,
                     name: "l4_csum_replace",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -482,7 +503,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -490,7 +512,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_store_bytes,
                     name: "skb_store_bytes",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -504,7 +526,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -512,7 +535,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_change_head,
                     name: "skb_change_head",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -520,7 +543,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: true,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -534,7 +558,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_load_bytes,
                     name: "skb_load_bytes",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -547,7 +571,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -561,7 +586,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_skb_load_bytes_relative,
                     name: "skb_load_bytes_relative",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::ScalarValueParameter,
@@ -575,7 +600,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                         ],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -583,11 +609,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ktime_get_boot_ns,
                     name: "ktime_get_boot_ns",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -595,11 +622,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_ktime_get_coarse_ns,
                     name: "ktime_get_coarse_ns",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -613,7 +641,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_sk_storage_get,
                     name: "sk_storage_get",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
                                 filter: MapTypeFilter::AllowList(&[
@@ -631,7 +659,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             map_ptr_index: 0,
                         })),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -639,11 +668,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_smp_processor_id,
                     name: "get_smp_processor_id",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -651,13 +681,14 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_sk_fullsock,
                     name: "sk_fullsock",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::StructParameter { id: BPF_SOCK_ID.clone() }],
                         return_value: Type::NullOrParameter(Box::new(ptr_to_mem_type::<bpf_sock>(
                             BPF_SOCK_ID.clone(),
                         ))),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -670,11 +701,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_set_retval,
                     name: "set_retval",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::ScalarValueParameter],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -687,11 +719,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_retval,
                     name: "get_retval",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -707,7 +740,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_sk_lookup_tcp,
                     name: "sk_lookup_tcp",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::MemoryParameter {
@@ -724,7 +757,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             inner: Box::new(BPF_SOCK_TYPE.clone()),
                         })),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -740,7 +774,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_sk_lookup_udp,
                     name: "sk_lookup_udp",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::StructParameter { id: SK_BUF_ID.clone() },
                             Type::MemoryParameter {
@@ -757,7 +791,8 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                             inner: Box::new(BPF_SOCK_TYPE.clone()),
                         })),
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -773,11 +808,12 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_sk_release,
                     name: "sk_release",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::ReleaseParameter { id: RELEASABLE_BPF_SOCK_PTR.clone() }],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
             (
@@ -796,13 +832,14 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                 HelperDefinition {
                     index: bpf_func_id_BPF_FUNC_get_netns_cookie,
                     name: "bpf_get_netns_cookie",
-                    signature: FunctionSignature {
+                    signature: FunctionSignatureBuilder {
                         args: vec![Type::NullOrParameter(Box::new(Type::ContextParameter {
                             parameter_index: 0,
                         }))],
                         return_value: Type::UNKNOWN_SCALAR,
                         invalidate_array_bounds: false,
-                    },
+                    }
+                    .build(),
                 },
             ),
         ]
@@ -1957,5 +1994,10 @@ mod tests {
             .unwrap_err(),
             febpf::LinkError::InvalidStructMapping
         );
+    }
+
+    #[test]
+    fn test_helper_definitions() {
+        assert!(!BPF_HELPERS_DEFINITIONS.is_empty());
     }
 }
