@@ -13,11 +13,14 @@
 #
 # See //docs/development/build/bazel_concepts/tests.md and
 # //docs/development/languages/bazel/style/tests.md for details. In a
-# nutshell:
+# nutshell, this template is used to add Bazel aggregation `test_suite()`
+# targets (see
+# https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#aggregation-test-suite-targets)
+# to the GN tests build graph. Use it as follows:
 #
 # - Add a GN bazel_test_suite() target referencing the aggregation Bazel
 #   test_suite() targets in the same directory.
-# - Add it to the `group("tests")` in the same BUILD.gn, so the existing GN
+# - Add it to `group("tests")` in the same BUILD.gn, so the existing GN
 #   test groups make it reachable from builders.
 #
 # Args:
