@@ -242,14 +242,95 @@ def advance_rebased_base(cur_head, cur_base):
     return cur_base
 
 base_rev = advance_rebased_base(head, base_rev)
+
+
+# Return (build_dir, labels) for the configured `<build_dir>/tests.json`; labels is None
+# when `.fx-build-dir` or tests.json is missing, unreadable, or empty.
+def load_tests_json_labels():
+    bdir = ""
+    try:
+        with open(f"{workdir}/.fx-build-dir") as fh:
+            bdir = fh.read().strip()
+        if bdir:
+            with open(f"{workdir}/{bdir}/tests.json") as fh:
+                tj_data = json.load(fh)
+            if isinstance(tj_data, list) and tj_data:
+                labels = set()
+                for entry in tj_data:
+                    t_obj = entry.get("test", {}) if isinstance(entry, dict) else {}
+                    for k in ("label", "source_label", "name", "package_url"):
+                        val = t_obj.get(k)
+                        if isinstance(val, str) and val.strip():
+                            labels.add(re.sub(r"^@@?//", "//", val.strip()).split("(", 1)[0])
+                return bdir, labels
+    except (OSError, ValueError):
+        pass
+    return bdir, None
+
+
+# Warn when a target directory defines a test package absent from <build_dir>/tests.json
+# during uncommitted working-tree rounds so the coder does not emit an `fx test` footer
+# that fails `test_verifier` (`missing_fx_test_target`).
+def check_unindexed_working_tree_test_packages():
+    if not dirs or (head and base_rev and head != base_rev):
+        return
+    bdir, tj_lbls = load_tests_json_labels()
+    if not tj_lbls:
+        return
+    pkg_rule_re = re.compile(
+        r'\b(?:fuchsia_test_package|fuchsia_unittest_package)\(\s*"([^"]+)"\s*\)'
+    )
+    for d in dirs:
+        gn_p = os.path.join(workdir, d, "BUILD.gn")
+        bz_p = os.path.join(workdir, d, "BUILD.bazel")
+        if not (os.path.isfile(gn_p) and os.path.isfile(bz_p)):
+            continue
+        try:
+            gn_txt = open(gn_p, encoding="utf-8").read()
+            bz_txt = open(bz_p, encoding="utf-8").read()
+        except OSError:
+            continue
+        bz_names = re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M)
+        if not bz_names:
+            continue
+        for m_pkg in pkg_rule_re.finditer(gn_txt):
+            t_pkg = m_pkg.group(1)
+            lbl = f"//{d}:{t_pkg}"
+            if lbl in tj_lbls or any(t.startswith(f"//{d}:") for t in tj_lbls):
+                continue
+            ln_no = gn_txt[: m_pkg.start()].count("\n") + 1
+            findings.append({
+                "source": "commit_message_format",
+                "category": "unindexed_fx_test_package_in_tests_json",
+                "severity": "info",
+                "file": f"{d}/BUILD.gn",
+                "line": ln_no,
+                "message": (
+                    f"Test package `{lbl}` is not present in `{bdir}/tests.json`, so "
+                    f"listing `fx test {lbl}` in `CoderReport.test_footers` or `Test:` "
+                    "footers will fail `test_verifier` with `missing_fx_test_target`."
+                ),
+                "remediation": (
+                    f"Do NOT include `fx test {lbl}` in `CoderReport.test_footers` or "
+                    f"`Test:` footers; verify migrated Bazel target(s) in `//{d}` with "
+                    f"`fx bazel build --config=fuchsia_platform @//{d}:{bz_names[0]}` "
+                    "instead."
+                ),
+            })
+
+
+check_unindexed_working_tree_test_packages()
 if head and base_rev and head != base_rev:
     msg = git("log", "-1", "--format=%B", head)
     lines = msg.splitlines()
     subject = lines[0] if lines else ""
     env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
+    env_base_rev = resolve_rev(
+        os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip() or base
+    )
     changed = (
         [f.strip() for f in env_changed.splitlines() if f.strip()]
-        if env_changed
+        if (env_changed and env_base_rev and env_base_rev == base_rev)
         else [f for f in git("diff", "--name-only", base_rev, head).splitlines() if f]
     )
     changed_dirs = [
@@ -258,28 +339,134 @@ if head and base_rev and head != base_rev:
     first = (changed_dirs[0] if changed_dirs else dirs[0]) if dirs else "<dir>"
 
     # Subsystem tags used by earlier commits touching the directory.
-    # Ignore cross-cutting language/sweep tags unless the tag is itself a
-    # path segment of the migrated directory.
-    sweep_tags = {
+    # Ignore cross-cutting language, migration, sanitizer, and chore sweep tags
+    # unless the tag is itself an informative path segment of the migrated directory.
+    always_ignored_tags = {
         "bazel_migration", "bazel", "bazel2gn", "build", "gn", "roll", "release",
+    }
+    sweep_tags = always_ignored_tags | {
         "rust", "rs", "cpp", "c++", "cxx", "go", "py", "python", "fidl",
         "clippy", "rustfmt", "clang", "lint", "format", "cleanup", "refactor",
         "flake", "fix", "trivial",
+        "lsc", "cmxtinction", "cmx", "v2", "fxbug.dev", "fxbug", "fxb",
+        "doc", "docs", "readme", "owners", "license", "copyright",
+        "spelling", "typo", "typos", "style", "various", "misc", "treewide",
+        "revert", "reland", "deps", "visibility", "allowlist",
+        "src", "lib", "libs", "bin", "bins", "test", "tests", "testing",
+        "unittest", "unittests", "util", "utils", "common",
+        "asan", "lsan", "ubsan", "tsan", "hwasan", "msan", "kasan", "sancov",
+        "lto", "fatlto", "thinlto", "wconversion", "werror", "warnings",
+        "warning", "toolchain", "llvm", "rustc",
     }
-    dir_segments = {seg.lower() for d in dirs for seg in d.split("/") if seg}
+    generic_dir_segments = {
+        "src", "lib", "libs", "bin", "bins", "test", "tests", "testing",
+        "util", "utils", "common", "internal", "build", "secondary", "third_party",
+    }
+    dir_segments = {
+        seg.lower()
+        for d in dirs
+        for seg in d.split("/")
+        if seg and seg.lower() not in generic_dir_segments
+    }
     leaves = [d.rsplit("/", 1)[-1] for d in dirs]
-    tags = collections.Counter()
-    if dirs:
-        log = git("log", "-n", "200", "--format=%s", base_rev, "--", *dict.fromkeys(raw_dirs + dirs))
-        for s in log.splitlines():
-            for t in re.findall(r"\[([A-Za-z0-9_.\-]+)\]", s):
-                tl = t.lower()
-                if tl in ("bazel_migration", "bazel", "bazel2gn", "build", "gn", "roll", "release"):
+
+    # Read commit subjects touching path_args, preserving newest-first output if git log times out.
+    def read_directory_git_log_subjects(rev, path_args):
+        cmd = ["git", "-C", workdir, "log", "-n", "200", "--format=%s", rev, "--", *path_args]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            return res.stdout.strip() if res.returncode == 0 else ""
+        except subprocess.TimeoutExpired as exc:
+            raw = exc.stdout or ""
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            # Drop the trailing line in case timeout cut off mid-subject.
+            complete_lines = raw.splitlines()[:-1] if "\n" in raw else []
+            return "\n".join(complete_lines).strip()
+        except Exception:
+            return ""
+
+    # Collect net tag counts from directory git history, discounting reverted commits
+    # so a commit + revert (+ reland) cycle does not inflate one-off sweep tags.
+    def collect_directory_subsystem_tags():
+        tag_counts = collections.Counter()
+        non_revert_count = 0
+        if not dirs:
+            return tag_counts, non_revert_count
+        log_out = read_directory_git_log_subjects(
+            base_rev, list(dict.fromkeys(raw_dirs + dirs))
+        )
+        for subj_line in log_out.splitlines():
+            is_revert = bool(re.match(r"^(?:\[Revert\]\s*)?Revert\b", subj_line, re.I))
+            if not is_revert:
+                non_revert_count += 1
+            for tok in re.findall(r"\[([A-Za-z0-9_.\-]+)\]", subj_line):
+                tl = tok.lower()
+                if tl in always_ignored_tags:
                     continue
                 if tl in sweep_tags and tl not in dir_segments:
                     continue
-                tags[t] += 1
-    common = [t for t, n in tags.most_common() if n >= 2]
+                if is_revert:
+                    tag_counts[tok] -= 1
+                else:
+                    tag_counts[tok] += 1
+        return tag_counts, non_revert_count
+
+    tags, non_revert_commits = collect_directory_subsystem_tags()
+    max_leaf_count = max((tags[lf] for lf in leaves), default=0)
+
+    # Filter out incidental non-path tags (e.g., two-commit foreign dependency
+    # sweeps) that neither match a directory path segment nor account for a
+    # substantial share of the directory's commit history.
+    def is_established_subsystem_tag(tag_name, count):
+        if count < 2:
+            return False
+        if tag_name.lower() in dir_segments:
+            return True
+        min_non_path = max(3, int(0.15 * non_revert_commits))
+        if max_leaf_count > 0:
+            min_non_path = max(min_non_path, max_leaf_count // 2)
+        return count >= min_non_path
+
+    raw_common = [
+        t for t, n in tags.most_common() if is_established_subsystem_tag(t, n)
+    ]
+
+    # Prefer a component-level path tag over an area-wide one. A tag naming a shallow
+    # area segment (e.g. the `<area>` in src/<area>/<component>/tests/test_data/<leaf>) is
+    # too broad when a more specific non-leaf component segment sits more than one level
+    # below it; exclude area-wide tags from `common`/`preferred_tags` without fabricating
+    # an unestablished component tag that never appeared in `git log`.
+    fixture_dir_segments = {
+        "test_data", "testdata", "data", "fixtures", "examples", "example", "integration",
+    }
+
+    # Return (index, name) of the deepest informative non-leaf segment of rel_dir.
+    def narrowest_component_segment(rel_dir):
+        segs = rel_dir.split("/")[:-1]
+        for idx in range(len(segs) - 1, -1, -1):
+            low = segs[idx].lower()
+            if low in generic_dir_segments or low in fixture_dir_segments:
+                continue
+            return idx, segs[idx]
+        return -1, ""
+
+    # Return the narrower component tag when tag_name is an area-wide or unestablished grouping segment.
+    def narrower_tag_for(tag_name):
+        segs_low = [s.lower() for s in first.split("/")]
+        if not tag_name or tag_name.lower() not in segs_low:
+            return ""
+        comp_idx, comp_seg = narrowest_component_segment(first)
+        if comp_idx < 0:
+            return ""
+        tag_idx = segs_low.index(tag_name.lower())
+        if tag_idx >= comp_idx:
+            return ""
+        if tag_idx == comp_idx - 1 and tag_name in raw_common:
+            return ""
+        return comp_seg
+
+    common = [t for t in raw_common if not narrower_tag_for(t)]
     shown = " ".join(dict.fromkeys(raw_dirs[:1] + dirs[:1])) or "<dir>"
     hint = (f"Tags used for this directory in `git log --format=%s -- {shown}`: "
             + ", ".join(f"[{t}]" for t in common[:5]) + ".") if common else (
@@ -290,6 +477,7 @@ if head and base_rev and head != base_rev:
                  + ", ".join(moved) + ".")
 
     non_leaf_common = [t for t in common if t not in leaves]
+    preferred_tags = non_leaf_common or common
 
     # Build a single-line commit subject <= 65 chars by abbreviating leading path segments when needed.
     def abbreviate_subject_path(prefix, rel_dir, limit=65):
@@ -303,8 +491,8 @@ if head and base_rev and head != base_rev:
                 return cand
         return f"{prefix} //.../{segs[-1]}" if segs else full
 
-    if non_leaf_common:
-        tag0 = non_leaf_common[0]
+    if preferred_tags:
+        tag0 = preferred_tags[0]
         tagged_full = f"[bazel_migration][{tag0}] //{first}"
         untagged_full = f"[bazel_migration] //{first}"
         if len(tagged_full) <= 65:
@@ -329,8 +517,6 @@ if head and base_rev and head != base_rev:
         if f"{rel_dir}/BUILD.gn" in changed:
             return True
         base_btxt = git("show", f"{base_rev}:{rel_dir}/BUILD.bazel")
-        if not base_btxt:
-            return True
         try:
             with open(os.path.join(workdir, rel_dir, "BUILD.bazel")) as fh:
                 cur_btxt = fh.read()
@@ -338,7 +524,9 @@ if head and base_rev and head != base_rev:
             cur_btxt = ""
         base_names = set(re.findall(r'^\s*name\s*=\s*"([^"]+)"', base_btxt, re.M))
         cur_names = set(re.findall(r'^\s*name\s*=\s*"([^"]+)"', cur_btxt, re.M))
-        return bool(cur_names - base_names)
+        if cur_names - base_names:
+            return True
+        return not base_btxt and rel_dir in dirs
 
     is_multi_dir_change = len(dirs) > 1 or len([
         f
@@ -389,6 +577,21 @@ if head and base_rev and head != base_rev:
         if not dirs and not subject.startswith("[bazel_migration]")
         else None
     )
+    # Emit an advisory note for leaf-directory tags absent from directory git history.
+    def emit_unestablished_leaf_tag_info(tag_name):
+        if tags[tag_name] >= 1:
+            return
+        untagged = abbreviate_subject_path("[bazel_migration]", first)
+        msg_text = (
+            f"Commit subject tag [{tag_name}] is just the leaf directory name, "
+            "which may be too narrow to be a subsystem tag."
+        )
+        rem_text = (
+            "Keep it only if the history or reviewer guidance shows it is an established "
+            f"subsystem; otherwise, with no parent subsystem, use '{untagged}'. {hint}"
+        )
+        add("commit_subject_leaf_tag", 1, msg_text, rem_text, severity="info")
+
     if not changed and not git("status", "--porcelain", "--ignore-submodules=all"):
         add("commit_subject_empty_change", 1,
             "The change modifies no file versus its parent, so nothing is migrated and the "
@@ -396,6 +599,30 @@ if head and base_rev and head != base_rev:
             "Do not announce a migration that did not happen: keep a subject that describes the commit and "
             "report the blocker and the steps it needs first in the summary. Once the change migrates "
             f"targets, use '{pref_subj}'{alt_note}. {hint}", severity="info")
+    # Detect a follow-up that only edits already-migrated BUILD.bazel files (no BUILD.gn
+    # change, no new BUILD.bazel, no new Bazel target names): it migrates nothing, so a
+    # '[bazel_migration] //<dir>' subject overstates it and a plain descriptive subject is fine.
+    elif (
+        changed
+        and all(os.path.basename(f) == "BUILD.bazel" for f in changed)
+        and not any(_bz_dir_migrated(os.path.dirname(f)) for f in changed)
+    ):
+        if subject.startswith("[bazel_migration]"):
+            add("commit_subject_overstates_migration", 1,
+                f"Commit subject {subject!r} announces a migration, but the change only edits "
+                "pre-existing BUILD.bazel files (no BUILD.gn change, no new BUILD.bazel file "
+                "and no new Bazel target), so nothing is migrated.",
+                "Use a plain '[<subsystem>] <imperative summary>' subject (<= 65 chars) that "
+                "says what the follow-up does, e.g. '[<subsystem>] Run Bazel tests in :all', "
+                "and keep '[bazel_migration] //<dir>' for commits that move targets from GN "
+                "to Bazel.", severity="warning")
+        elif not re.match(r"^(?:\[[A-Za-z0-9_.\-]+\])+ \S.*(?<![.,;:])$", subject) \
+                or len(subject) > 65:
+            add("commit_subject_format", 1,
+                f"Commit subject {subject!r} of this non-migration follow-up does not follow "
+                "'[<subsystem>] <imperative summary>' (<= 65 chars, no trailing punctuation).",
+                "Describe what the follow-up does, e.g. '[<subsystem>] Run Bazel tests in :all'.",
+                severity="error")
     elif not (m_tag or m_none or m_infra):
         add("commit_subject_format", 1,
             f"Commit subject {subject!r} does not follow '[bazel_migration][<subsystem>] //<migrated dir>' "
@@ -406,7 +633,7 @@ if head and base_rev and head != base_rev:
             "or abbreviate leading path segments as `//.../<suffix>` rather than wrapping `//<dir>` onto the next line. "
             f"{hint}", severity="error")
     elif len(subject) > 65:
-        subj_tag = m_tag.group(1) if m_tag else (non_leaf_common[0] if non_leaf_common else "")
+        subj_tag = m_tag.group(1) if m_tag else (preferred_tags[0] if preferred_tags else "")
         over_untagged = f"[bazel_migration] //{first}"
         if len(over_untagged) <= 65:
             over_pref = over_untagged
@@ -450,35 +677,118 @@ if head and base_rev and head != base_rev:
             "65 characters).",
             severity="error",
         )
+    # Reject cross-cutting sweep/chore tags and unestablished non-subsystem tags
+    # on `[bazel_migration][<tag>] //<dir>` commit subjects.
     elif (
         m_tag
         and m_tag.group(1).lower() in sweep_tags
         and m_tag.group(1).lower() not in dir_segments
     ):
         rec_subj = (
-            abbreviate_subject_path(f"[bazel_migration][{non_leaf_common[0]}]", first)
-            if non_leaf_common
+            abbreviate_subject_path(f"[bazel_migration][{preferred_tags[0]}]", first)
+            if preferred_tags
             else abbreviate_subject_path("[bazel_migration]", first)
         )
+        msg_text = (
+            f"Commit subject tag [{m_tag.group(1)}] is a cross-cutting "
+            "migration/language/chore tag from tree-wide sweeps rather than an "
+            f"established subsystem tag for `//{first}`."
+        )
+        rem_text = f"Remove `[{m_tag.group(1)}]` and use '{rec_subj}' instead. {hint}"
         add(
             "commit_subject_sweep_tag",
             1,
-            f"Commit subject tag [{m_tag.group(1)}] is a cross-cutting "
-            "language/chore tag from tree-wide sweeps rather than the "
-            f"subsystem tag for `//{first}`.",
-            f"Use '{rec_subj}' instead. {hint}",
+            msg_text,
+            rem_text,
+            severity="error",
         )
-    elif m_tag and m_tag.group(1) in leaves and not non_leaf_common:
-        add("commit_subject_leaf_tag", 1,
-            f"Commit subject tag [{m_tag.group(1)}] is just the leaf directory name, which may be too narrow to be "
-            "a subsystem tag.",
-            f"Keep it only if the history shows it is an established subsystem; otherwise, with no parent "
-            f"subsystem, use '{abbreviate_subject_path('[bazel_migration]', first)}'. {hint}")
+    elif (
+        m_tag
+        and not non_leaf_common
+        and m_tag.group(1) not in leaves
+        and m_tag.group(1).lower() not in dir_segments
+        and tags[m_tag.group(1)] < 3
+    ):
+        rec_subj = (
+            abbreviate_subject_path(f"[bazel_migration][{preferred_tags[0]}]", first)
+            if preferred_tags
+            else abbreviate_subject_path("[bazel_migration]", first)
+        )
+        msg_text = (
+            f"Commit subject tag [{m_tag.group(1)}] is not an established "
+            f"subsystem tag for `//{first}`."
+        )
+        rem_text = f"Remove `[{m_tag.group(1)}]` and use '{rec_subj}' instead. {hint}"
+        add(
+            "commit_subject_sweep_tag",
+            1,
+            msg_text,
+            rem_text,
+            severity="error",
+        )
+    # Check leaf-directory subject tags when no broader parent subsystem tag exists in history.
+    elif (
+        m_tag
+        and m_tag.group(1) in leaves
+        and m_tag.group(1) not in common
+        and not non_leaf_common
+    ):
+        emit_unestablished_leaf_tag_info(m_tag.group(1))
+    # Check area-wide path tags when a narrower component segment exists.
+    elif m_tag and narrower_tag_for(m_tag.group(1)):
+        narrow = narrower_tag_for(m_tag.group(1))
+        untagged_subj = abbreviate_subject_path("[bazel_migration]", first)
+        narrow_subj = abbreviate_subject_path(f"[bazel_migration][{narrow}]", first)
+        if narrow in common:
+            rem_msg = f"Use the narrower component tag: '{narrow_subj}'. {hint}"
+        else:
+            rem_msg = (
+                f"Omit `[{m_tag.group(1)}]` and use '{untagged_subj}' "
+                f"(or '{narrow_subj}'). {hint}"
+            )
+        add(
+            "commit_subject_broad_tag",
+            1,
+            f"Commit subject tag [{m_tag.group(1)}] names a broad area of the tree rather "
+            f"than the component containing `//{first}`.",
+            rem_msg,
+            severity="warning",
+        )
+    # Emit an advisory note for path-segment tags absent from directory git history that
+    # force abbreviating that segment out of the `//.../` subject path, without blocking
+    # when reviewer guidance or task notes explicitly request that component tag.
+    elif (
+        m_tag
+        and not preferred_tags
+        and m_tag.group(1) not in common
+        and f"/{m_tag.group(1).lower()}/"
+        in abbreviate_subject_path("[bazel_migration]", first).lower()
+        and f"/{m_tag.group(1).lower()}/" not in subject.lower()
+    ):
+        untagged_subj = abbreviate_subject_path("[bazel_migration]", first)
+        msg_text = (
+            f"Commit subject tag [{m_tag.group(1)}] is not an established subsystem "
+            f"tag in `git log` for `//{first}` and forces abbreviating "
+            f"`{m_tag.group(1)}/` out of the subject path."
+        )
+        rem_text = (
+            f"Keep `[{m_tag.group(1)}]` only if reviewer guidance or task notes "
+            f"requested it; otherwise omit `[{m_tag.group(1)}]` and use "
+            f"'{untagged_subj}' so `{m_tag.group(1)}/` remains in the subject path. "
+            f"{hint}"
+        )
+        add(
+            "commit_subject_unestablished_tag",
+            1,
+            msg_text,
+            rem_text,
+            severity="info",
+        )
     elif (
         m_none
-        and non_leaf_common
-        and len(f"[bazel_migration][{non_leaf_common[0]}] //{first}") <= 65
-        and len(subject) + len(f"[{non_leaf_common[0]}]") <= 65
+        and preferred_tags
+        and len(f"[bazel_migration][{preferred_tags[0]}] //{first}") <= 65
+        and len(subject) + len(f"[{preferred_tags[0]}]") <= 65
     ):
         add("commit_subject_missing_tag", 1,
             "Commit subject has no subsystem tag although the directory's git log uses one.",
@@ -504,24 +814,7 @@ if head and base_rev and head != base_rev:
                 return f"{build_dir}/{rel_path}", lbl
         return None
 
-    bdir = ""
-    tj_targets = None
-    try:
-        with open(f"{workdir}/.fx-build-dir") as fh:
-            bdir = fh.read().strip()
-        if bdir:
-            with open(f"{workdir}/{bdir}/tests.json") as fh:
-                tj_data = json.load(fh)
-            if isinstance(tj_data, list) and tj_data:
-                tj_targets = set()
-                for entry in tj_data:
-                    t_obj = entry.get("test", {}) if isinstance(entry, dict) else {}
-                    for k in ("label", "source_label", "name", "package_url"):
-                        val = t_obj.get(k)
-                        if isinstance(val, str) and val.strip():
-                            tj_targets.add(re.sub(r"^@@?//", "//", val.strip()).split("(", 1)[0])
-    except (OSError, ValueError):
-        tj_targets = None
+    bdir, tj_targets = load_tests_json_labels()
     missing_fx_test_tool = find_missing_fx_test_tool(workdir, bdir)
 
     test_lines = [(i + 1, l) for i, l in enumerate(lines) if l.startswith("Test:")]
@@ -681,6 +974,188 @@ if head and base_rev and head != base_rev:
                         "selects all tests under the package in `tests.json` (both "
                         "`bazel_test_suite` and GN tests).",
                     )
+    # Blank out GN `#` comments outside string literals while preserving offsets.
+    def strip_gn_comments(gn_text):
+        return re.sub(
+            r'("(?:\\.|[^"\\])*")|#[^\n]*',
+            lambda m: m.group(1) or " " * len(m.group(0)),
+            gn_text,
+        )
+
+    # Check that `fx test` footers do not reference build-time GN action targets
+    # (which belong in `fx build [--host] //<pkg>:<target>`) or non-existent targets.
+    def collect_build_target_catalog(rel_paths):
+        gn_actions = {}
+        all_known = set()
+        gn_action_rules = {"action", "compiled_action", "python_action"}
+        for rel_p in sorted(rel_paths):
+            abs_p = os.path.join(workdir, rel_p)
+            if not os.path.isfile(abs_p):
+                continue
+            pkg_p = os.path.dirname(rel_p).strip("/")
+            bname = os.path.basename(rel_p)
+            try:
+                with open(abs_p, encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            if bname == "BUILD.gn":
+                clean_gn = strip_gn_comments(txt)
+                for m_t in re.finditer(r'^\s*([A-Za-z_]\w*)\(\s*"([^"]+)"\s*\)', clean_gn, re.M):
+                    r_name, t_name = m_t.group(1), m_t.group(2)
+                    all_known.add(t_name)
+                    if r_name in gn_action_rules:
+                        gn_actions[t_name] = (pkg_p, r_name)
+            elif bname in ("BUILD.bazel", "BUILD"):
+                for t_name in re.findall(r'\bname\s*=\s*"([^"]+)"', txt):
+                    all_known.add(t_name)
+                    if re.search(r"with_(?:host_)?unit_tests", txt):
+                        all_known.add(f"{t_name}_test")
+        return gn_actions, all_known
+
+    def extract_fx_test_tokens(cmd_str):
+        m_fx = re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b(.*)$", cmd_str)
+        if not m_fx:
+            return []
+        rest = m_fx.group(1).strip()
+        value_flags = {"-t", "-c", "--count", "--test-filter", "--parallel-cases", "--min-severity-logs"}
+        toks = rest.split()
+        out = []
+        skip_next = False
+        for tok in toks:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in value_flags:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            if tok in ("&&", "||", ";", "|"):
+                break
+            out.append(tok.rstrip(".,;"))
+        return out
+
+    def check_fx_test_footer_targets(test_footer_lines, changed_files):
+        fx_cmds = [
+            (ln_no, raw_l[len("Test:") :].strip())
+            for ln_no, raw_l in test_footer_lines
+            if re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b", raw_l[len("Test:") :])
+        ]
+        if not fx_cmds:
+            return
+        build_files = {
+            f
+            for f in changed_files
+            if os.path.basename(f) in ("BUILD.gn", "BUILD.bazel", "BUILD")
+        }
+        # Check whether a Bazel cutover test target was unwired in base BUILD.gn and
+        # remains unexported to any ancestor test_suite / bazel_test_suite (so fx test --dry
+        # cannot find it in tests.json).
+        def is_unwired_cutover_fx_test(pkg_p, t_name):
+            if os.path.isfile(os.path.join(workdir, pkg_p, "BUILD.gn")):
+                return False
+            base_gn = git("show", f"{base_rev}:{pkg_p}/BUILD.gn")
+            if not base_gn:
+                return False
+            decl_pat = (
+                r'\b(?:fuchsia_unittest_package|fuchsia_test_package)\(\s*"'
+                + re.escape(t_name)
+                + r'"\s*\)'
+            )
+            if not re.search(decl_pat, base_gn):
+                return False
+            if not re.search(r'\bgroup\(\s*"(?:tests|hermetic_tests)"\s*\)', base_gn):
+                return False
+            if re.search(r'":' + re.escape(t_name) + r'(?:\(|")', base_gn):
+                return False
+            parts = [p for p in pkg_p.split("/") if p]
+            for i in range(len(parts), 0, -1):
+                anc = "/".join(parts[:i])
+                for fn in ("BUILD.bazel", "BUILD.gn"):
+                    anc_p = os.path.join(workdir, anc, fn)
+                    if not os.path.isfile(anc_p):
+                        continue
+                    try:
+                        anc_txt = open(anc_p, encoding="utf-8").read()
+                    except OSError:
+                        continue
+                    if f"//{pkg_p}:{t_name}" in anc_txt:
+                        return False
+                    if t_name == os.path.basename(pkg_p) and f'"//{pkg_p}"' in anc_txt:
+                        return False
+            return True
+
+        gn_actions, _ = collect_build_target_catalog(build_files)
+        for ln_no, cmd_str in fx_cmds:
+            for tok in extract_fx_test_tokens(cmd_str):
+                m_lbl = re.match(r"^@?//([\w./\-]+):([\w.\-]+)$", tok)
+                if m_lbl:
+                    pkg_p, t_name = m_lbl.group(1).strip("/"), m_lbl.group(2)
+                    pkg_files = [
+                        f"{pkg_p}/{fn}"
+                        for fn in ("BUILD.gn", "BUILD.bazel", "BUILD")
+                        if os.path.isfile(os.path.join(workdir, pkg_p, fn))
+                    ]
+                    if not pkg_files:
+                        continue
+                    pkg_actions, pkg_known = collect_build_target_catalog(pkg_files)
+                    if t_name in pkg_actions and t_name not in (pkg_known - set(pkg_actions)):
+                        _, r_name = pkg_actions[t_name]
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` passes GN `{r_name}()` target "
+                            f"`//{pkg_p}:{t_name}` to `fx test`, but build-time GN actions "
+                            "are not runnable entries in `tests.json`."
+                        )
+                        rem_t = (
+                            f"Verify build-time actions with `fx build //{pkg_p}:{t_name}` (add "
+                            "`--host` only when the action is configured in the host toolchain; "
+                            "build_verification rejects `fx build` labels missing from the configured "
+                            "toolchain) rather than listing them in an `fx test` footer."
+                        )
+                        add("test_footer_non_test_target", ln_no, msg_t, rem_t, severity="error")
+                    elif t_name not in pkg_known and t_name != os.path.basename(pkg_p):
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` references `//{pkg_p}:{t_name}`, "
+                            f"which is not declared in `{pkg_p}/BUILD.bazel` or `{pkg_p}/BUILD.gn`."
+                        )
+                        rem_t = (
+                            f"Use the exact test target name declared in `{pkg_p}/BUILD.bazel` or "
+                            f"`{pkg_p}/BUILD.gn` (and ensure Bazel host/device tests are wired into "
+                            "`tests.json` before invoking `fx test`, or run `fx bazel test`)."
+                        )
+                        add("test_footer_unknown_target", ln_no, msg_t, rem_t, severity="error")
+                    elif is_unwired_cutover_fx_test(pkg_p, t_name):
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` passes `//{pkg_p}:{t_name}` to "
+                            f"`fx test`, but `//{pkg_p}:{t_name}` was unwired in base "
+                            f"`{pkg_p}/BUILD.gn` and is not exported by any `bazel_test_suite`, "
+                            "so `fx test --dry` cannot find it in `tests.json`."
+                        )
+                        rem_t = (
+                            f"Remove `//{pkg_p}:{t_name}` from `Test: fx test` (verify unwired "
+                            "cutover test packages with `fx bazel build --config=fuchsia "
+                            f"//{pkg_p}:{t_name}` instead), or wire `//{pkg_p}:{t_name}` into "
+                            "the ancestor `test_suite` / `bazel_test_suite`."
+                        )
+                        add("test_footer_unwired_fx_test_target", ln_no, msg_t, rem_t, severity="error")
+                elif re.match(r"^[A-Za-z0-9_.\-]+$", tok):
+                    if tok in gn_actions:
+                        pkg_p, r_name = gn_actions[tok]
+                        msg_t = (
+                            f"`Test:` footer `{cmd_str}` passes build-time GN `{r_name}()` target "
+                            f"`{tok}` (`//{pkg_p}:{tok}`) to `fx test`, which only runs entries "
+                            "registered in `tests.json`."
+                        )
+                        rem_t = (
+                            f"Remove `{tok}` from `fx test` and verify build-time actions with "
+                            f"`fx build //{pkg_p}:{tok}` (add `--host` only when the action is "
+                            "configured in the host toolchain), or run migrated Bazel tests via "
+                            "`fx bazel test --config=host @//<pkg>:<test>`."
+                        )
+                        add("test_footer_non_test_target", ln_no, msg_t, rem_t, severity="error")
+
+    check_fx_test_footer_targets(test_lines, changed)
     # Test footers: prefer an ancestor test_suite() that includes the migrated tests.
     suites, has_tests = [], False
     for d in dirs:
@@ -839,14 +1314,6 @@ if head and base_rev and head != base_rev:
         re.M,
     )
 
-    # Blank out GN `#` comments outside string literals while preserving offsets.
-    def strip_gn_comments(gn_text):
-        return re.sub(
-            r'("(?:\\.|[^"\\])*")|#[^\n]*',
-            lambda m: m.group(1) or " " * len(m.group(0)),
-            gn_text,
-        )
-
     # Yield `(rule, name, body)` for GN target declarations `rule("name") { ... }`,
     # ignoring GN built-in function calls such as `get_target_outputs(":foo")` that
     # have no trailing `{ ... }` block.
@@ -962,10 +1429,6 @@ if head and base_rev and head != base_rev:
             if rule not in ("package", "exports_files", "fx_packaged_binary", "fx_unittest_component"):
                 if tname not in base_bz_names:
                     new_bz_labels.append(f"//{rel_dir}:{tname}")
-        for m in re.finditer(r"^exports_files\(\s*\[(.*?)\]", btxt, re.M | re.S):
-            for exp in re.findall(r'"([^"]+)"', m.group(1)):
-                if f'"{exp}"' not in base_btxt:
-                    new_bz_labels.append(f"//{rel_dir}:{exp}")
         if not gtxt:
             return [], [], new_bz_labels
         unmigrated_all = []
@@ -1052,7 +1515,16 @@ if head and base_rev and head != base_rev:
 
     active_mig_dirs = [d for d in all_cand_dirs if is_dir_migrated_in_commit(d)]
     if active_mig_dirs:
-        first = active_mig_dirs[0]
+        new_pkg_dirs = [
+            d
+            for d in active_mig_dirs
+            if d.count("/") >= 2 and not git("show", f"{base_rev}:{d}/BUILD.bazel")
+        ]
+        first = (
+            new_pkg_dirs[0]
+            if (not dirs and new_pkg_dirs)
+            else active_mig_dirs[0]
+        )
     resolved_subj_dir = resolve_subject_dir(subj_path) if subj_path else ""
 
     # Check that commit message paths are relative to the Fuchsia checkout root
@@ -1085,14 +1557,85 @@ if head and base_rev and head != base_rev:
         idx = parts.index("third_party")
         return "/".join(parts[: idx + 2])
 
+    # Check whether a package directory listed under `Also migrated in this change:`
+    # belongs to the same subsystem area or coupled dependency graph as the change's
+    # reference directories (`first`, `resolved_subj_dir`, and `dirs`), without
+    # crossing `third_party/` project boundaries.
+    def is_also_migrated_in_scope(b_dir: str) -> bool:
+        ref_dirs = [
+            d for d in dict.fromkeys([first, resolved_subj_dir] + dirs) if d and d != "<dir>"
+        ]
+        if not ref_dirs:
+            return True
+        b_tp = third_party_project(b_dir)
+        for ref_d in ref_dirs:
+            if third_party_project(ref_d) != b_tp:
+                continue
+            if get_pkg_area(b_dir) == get_pkg_area(ref_d):
+                return True
+        if b_tp:
+            return False
+        coupled_dirs = set(ref_dirs) | {
+            d for d in active_mig_dirs if not third_party_project(d)
+        }
+        for other_d in sorted(coupled_dirs):
+            if other_d == b_dir:
+                continue
+            for src_d, dst_d in ((b_dir, other_d), (other_d, b_dir)):
+                try:
+                    with open(os.path.join(workdir, src_d, "BUILD.bazel")) as fh:
+                        btxt = fh.read()
+                except OSError:
+                    continue
+                if re.search(r'"@?//' + re.escape(dst_d) + r'(?=[:"])', btxt):
+                    return True
+        return False
+
+    def inspect_new_exports_files(rel_dir):
+        bz_path = os.path.join(workdir, rel_dir, "BUILD.bazel")
+        try:
+            with open(bz_path) as fh:
+                btxt = fh.read()
+        except OSError:
+            return []
+        base_btxt = git("show", f"{base_rev}:{rel_dir}/BUILD.bazel")
+        out = []
+        for m in re.finditer(r"^exports_files\(\s*\[(.*?)\]", btxt, re.M | re.S):
+            for exp in re.findall(r'"([^"]+)"', m.group(1)):
+                if f'"{exp}"' not in base_btxt:
+                    out.append(f"//{rel_dir}:{exp}")
+        return out
+
+    # Flag an `Also migrated in this change:` header that is not followed by any bullet.
+    def emit_empty_also_migrated_header(header_idx, header_text):
+        if header_idx is None:
+            return
+        add(
+            "commit_body_redundant_also_migrated",
+            header_idx,
+            f"Commit body contains an empty `{header_text}` header with no bullets.",
+            f"Remove the empty `{header_text}` line from the commit message body.",
+            severity="error",
+        )
+
     def check_checkout_relative_paths(msg_lines):
         in_also_migrated = False
+        header_idx = None
+        header_text = ""
+        header_has_bullets = False
         for idx, raw in enumerate(msg_lines, start=1):
             stripped = raw.strip()
             if stripped in migrated_list_headers:
+                if in_also_migrated and not header_has_bullets:
+                    emit_empty_also_migrated_header(header_idx, header_text)
                 in_also_migrated = True
+                header_idx = idx
+                header_text = stripped
+                header_has_bullets = False
                 continue
             if in_also_migrated and not stripped.startswith("- "):
+                if not header_has_bullets:
+                    emit_empty_also_migrated_header(header_idx, header_text)
                 in_also_migrated = False
             m_bad = non_checkout_path_re.search(raw)
             if m_bad:
@@ -1112,6 +1655,7 @@ if head and base_rev and head != base_rev:
                 add("commit_msg_non_checkout_path", idx, msg_text, rem_text, severity="error")
                 continue
             if in_also_migrated and stripped.startswith("- "):
+                header_has_bullets = True
                 bullet = stripped[2:].strip()
                 b_spec = bullet[2:].strip("/") if bullet.startswith("//") else ""
                 b_dir = b_spec.split(":", 1)[0].strip("/")
@@ -1141,28 +1685,51 @@ if head and base_rev and head != base_rev:
                     )
                     add("commit_body_redundant_also_migrated", idx, msg_text, rem_text)
                 elif not is_dir_migrated_in_commit(b_dir):
-                    msg_text = (
-                        f"`Also migrated in this change:` bullet `{bullet}` names "
-                        f"`//{b_dir}`, which was already migrated before this commit (no "
-                        f"targets in `//{b_dir}` are newly migrated against base)."
-                    )
-                    rem_text = (
-                        f"Remove `- {bullet}` from `Also migrated in this change:` (and "
-                        "remove the entire `Also migrated in this change:` block if only "
-                        f"`//{first}` is migrated in this change), and revert any leftover "
-                        f"rebase edits in `{b_dir}/`."
-                    )
-                    add(
-                        "also_migrated_already_migrated",
-                        idx,
-                        msg_text,
-                        rem_text,
-                        severity="error",
-                    )
-                elif first and (
-                    get_pkg_area(b_dir) != get_pkg_area(first)
-                    or third_party_project(b_dir) != third_party_project(first)
-                ):
+                    unmig_all, _, _ = inspect_dir_migration(b_dir)
+                    if unmig_all:
+                        sample = ", ".join(f"`{t}`" for t in unmig_all[:3])
+                        msg_text = (
+                            f"`Also migrated in this change:` bullet `{bullet}` names "
+                            f"`//{b_dir}`, while `{b_dir}/BUILD.gn` still defines unmigrated "
+                            f"targets ({sample}) and no targets in `//{b_dir}` are migrated in "
+                            "this change (only `exports_files()` / `visibility` wiring was added)."
+                        )
+                        rem_text = (
+                            f"Drop `- {bullet}` from `Also migrated in this change:` (and "
+                            "remove the `Also migrated in this change:` section if only "
+                            f"`//{first}` is migrated in this change); exporting files via "
+                            "`exports_files()` or updating `visibility` does not migrate "
+                            f"`//{b_dir}`."
+                        )
+                        add(
+                            "also_migrated_partial_directory",
+                            idx,
+                            msg_text,
+                            rem_text,
+                            severity="error",
+                        )
+                    else:
+                        msg_text = (
+                            f"`Also migrated in this change:` bullet `{bullet}` names "
+                            f"`//{b_dir}`, which was already migrated before this commit (no "
+                            f"targets in `//{b_dir}` are newly migrated against base)."
+                        )
+                        rem_text = (
+                            f"Remove `- {bullet}` from `Also migrated in this change:` (and "
+                            "remove the entire `Also migrated in this change:` block if only "
+                            f"`//{first}` is migrated in this change); `exports_files()` / "
+                            f"`visibility` updates in `//{b_dir}` are wiring edits rather than "
+                            f"newly migrated targets (revert `{b_dir}/` edits only if they are "
+                            "unrelated rebase leftovers)."
+                        )
+                        add(
+                            "also_migrated_already_migrated",
+                            idx,
+                            msg_text,
+                            rem_text,
+                            severity="error",
+                        )
+                elif first and not is_also_migrated_in_scope(b_dir):
                     msg_text = (
                         f"`Also migrated in this change:` bullet `{bullet}` names "
                         f"`//{b_dir}`, which is outside the subsystem area or third-party "
@@ -1198,10 +1765,9 @@ if head and base_rev and head != base_rev:
                         )
                         rem_text = (
                             f"Do not imply the entire `//{b_dir}` directory is migrated: "
-                            "be specific about which targets (or exported files) are "
-                            f"migrated by writing `- //{b_dir}:<target>` (e.g. {examples}), "
-                            "or remove the bullet if no targets in that directory were "
-                            "migrated."
+                            "be specific about which targets are migrated by writing "
+                            f"`- //{b_dir}:<target>` (e.g. {examples}), or remove the bullet "
+                            "if no targets in that directory were migrated."
                         )
                         add(
                             "also_migrated_partial_directory",
@@ -1210,6 +1776,8 @@ if head and base_rev and head != base_rev:
                             rem_text,
                             severity="error",
                         )
+        if in_also_migrated and not header_has_bullets:
+            emit_empty_also_migrated_header(header_idx, header_text)
 
     # Check that a bare directory subject does not name a directory that was already migrated
     # before this commit or imply an entire directory is migrated when BUILD.gn still retains
@@ -1247,9 +1815,10 @@ if head and base_rev and head != base_rev:
         if ":" in raw_spec or has_targets_suffix:
             return
         unmig_all, unmig_non_test, new_bz_lbls = inspect_dir_migration(subj_dir)
-        if unmig_non_test and new_bz_lbls:
+        cand_lbls = new_bz_lbls or inspect_new_exports_files(subj_dir)
+        if unmig_non_test and cand_lbls:
             sample = ", ".join(f"`{t}`" for t in unmig_non_test[:3])
-            ex_lbl = f"//{subj_dir} targets" if len(new_bz_lbls) > 1 else new_bz_lbls[0]
+            ex_lbl = f"//{subj_dir} targets" if len(cand_lbls) > 1 else cand_lbls[0]
             if len(f"[bazel_migration] {ex_lbl}") <= 65:
                 msg_text = (
                     f"Commit subject `{subj_str}` names the bare directory `//{subj_dir}`, "

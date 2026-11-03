@@ -341,6 +341,66 @@ class PlanterCheckLibTest(unittest.TestCase):
                 )
                 self.assertEqual(pcl.resolve_change_base(tmpdir), "HEAD~1")
 
+    def test_external_repo_test_blockers(self):
+        """Shared external-repo detection used by migration_sanity and cq_reachability."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def write(rel, text):
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            write(
+                "build/bazel/toplevel.MODULE.bazel",
+                'bazel_dep(name = "badmod", version = "1", repo_name = "rules_incompat")\n'
+                'local_path_override(module_name = "badmod", path = "third_party/badmod")\n',
+            )
+            write(
+                "third_party/badmod/BUILD.bazel",
+                'cc_library(name = "x", srcs = ["x.cc"])\n',
+            )
+            write(
+                "third_party/badmod/x.cc",
+                "#if defined(__Fuchsia__)\n#include <fuchsia/io/cpp/fidl.h>\n#endif\n",
+            )
+            write(
+                "build/tools/bazel2gn/third_party_target_map.json",
+                json.dumps({"@noinc//:lib": "//third_party/noinc:lib"}),
+            )
+            write(
+                "third_party/noinc/src/BUILD.bazel",
+                'cc_library(name = "lib")\n',
+            )
+            write("src/pkg/a.cc", "#include <noinc/api.h>\n")
+            bazel_text = 'fx_cc_test_binary(name = "t", deps = ["@rules_incompat//:x", "@noinc//:lib"])\n'
+
+            self.assertEqual(
+                pcl.fuchsia_incompatible_ext_repos(tmpdir),
+                {"badmod": "badmod", "rules_incompat": "badmod"},
+            )
+            self.assertEqual(
+                pcl.ext_repos_missing_angled_includes(
+                    tmpdir, "src/pkg", bazel_text
+                ),
+                ["//third_party/noinc"],
+            )
+            self.assertEqual(
+                pcl.external_repo_test_blockers(tmpdir, "src/pkg", bazel_text),
+                ["//third_party/noinc", "@rules_incompat"],
+            )
+            self.assertEqual(
+                pcl.external_repo_test_blockers(
+                    tmpdir, "src/pkg", bazel_text, device=False
+                ),
+                ["//third_party/noinc"],
+            )
+            rem = pcl.external_repo_blocked_test_remediation(
+                "src/pkg", "`:t`", ["@rules_incompat"]
+            )
+            self.assertIn("## BAZEL2GN SENTINEL", rem)
+            self.assertIn("do not list the Bazel test", rem)
+
 
 import rdeps_lib as rl
 

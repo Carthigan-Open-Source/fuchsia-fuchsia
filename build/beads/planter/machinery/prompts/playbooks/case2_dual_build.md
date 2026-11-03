@@ -12,7 +12,8 @@ Use when the package retains `BUILD.gn`.
   (see `prompts/coder.md`).
 - **Packages & components**: Migrate non-test `fuchsia_package` / `fuchsia_package_with_single_component`
   targets to `fx_package` / `fx_component` / `fx_component_manifest` / `fx_packaged_binary` in
-  `BUILD.bazel` and delete them from `BUILD.gn`. Standalone `fx_component` and `fx_component_manifest`
+  `BUILD.bazel` and delete them from `BUILD.gn` (unless the coder prompt's assembly/size-creep
+  fallback keeps `fuchsia_package` above the sentinel). Standalone `fx_component` and `fx_component_manifest`
   targets with GN consumers sync below the sentinel via `bazel2gn`.
 - **Dual-build tests & `# @bazel2gn:skip` rules**: Define tests in `BUILD.bazel` without
   `# @bazel2gn:skip` so `bazel2gn` generates the GN copies (`<package_name>-gn`) below the sentinel.

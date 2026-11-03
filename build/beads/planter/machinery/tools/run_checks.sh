@@ -134,18 +134,14 @@ if only:
     enabled = [s for s in enabled if s["name"] in wanted]
     disabled = [s for s in disabled if s["name"] in wanted]
 
+# Target directory arguments may be whitespace- or comma-delimited; order is preserved.
 workdir = os.environ.get("PLANTER_WORKDIR", "") or os.getcwd()
 if dir_args:
-    target_dirs = [d for d in (pcl.normalize_target_dir(a, workdir) for a in dir_args) if d]
+    target_dirs = pcl.parse_target_dirs(" ".join(dir_args), workdir)
 else:
-    target_dirs = [
-        pcl.normalize_target_dir(d, workdir)
-        for d in os.environ.get("PLANTER_TARGET_DIRS", "").split()
-        if pcl.normalize_target_dir(d, workdir)
-    ]
+    target_dirs = pcl.parse_target_dirs(os.environ.get("PLANTER_TARGET_DIRS", ""), workdir)
     if not target_dirs and os.environ.get("PLANTER_TARGET_DIR", "").strip():
-        td = pcl.normalize_target_dir(os.environ["PLANTER_TARGET_DIR"], workdir)
-        target_dirs = [td] if td else []
+        target_dirs = pcl.parse_target_dirs(os.environ["PLANTER_TARGET_DIR"], workdir)
 
 # Fetch origin/main at most once up front, then export PLANTER_SKIP_FETCH=1 to all checks.
 if os.environ.get("PLANTER_SKIP_FETCH", "").strip() in ("", "0"):
@@ -221,12 +217,35 @@ IDK_NAME_RENAME_MSG_RE = re.compile(
     r'^Target "([^"]+)" \(Target Attributes\): idk_name=(\S+) differs from '
     r'GN\'s default sdk_name "[^"]+" \(the target name\); the IDK atom is renamed$'
 )
+ATTR_ALIGN_ESCAPED_QUOTE_RE = re.compile(
+    r'^Target "([^"]+)" \(Target Attributes\): (rustflags|cflags\w*|defines)\s*\(\[.*\\.*\]\)\s*!=\s*(rustc_flags|copts|defines)\s*\(\['
+)
+ATTR_ALIGN_UNUSUAL_RULE_RE = re.compile(
+    r'^Target "([^"]+)" \(Rule & Directives\): '
+    r"Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)$"
+)
+
+# Standard Fuchsia GN-to-Bazel rule mappings flagged as unusual by review_diff.
+VALID_GN_TO_BAZEL_RULE_MAPPINGS = {
+    ("cc_test_executable", "fx_cc_test_binary"),
+    ("cm", "fx_compiled_manifest"),
+    ("cm", "fx_component_manifest"),
+    ("executable", "fx_cc_test_binary"),
+    ("fuchsia_component", "fx_test_component"),
+    ("fuchsia_package_with_single_component", "fx_package"),
+    ("fuchsia_test_component", "fx_component"),
+    ("fuchsia_test_package", "fx_package"),
+    ("rustc_test", "host_rustc_test"),
+    ("test", "fx_cc_test_binary"),
+    ("test", "host_rustc_test"),
+    ("test", "rustc_test"),
+}
 HOST_COMPAT_MSG_RE = re.compile(
     r'^Target "([^"]+)" .*missing `target_compatible_with = HOST_(?:OS_)?CONSTRAINTS` in BUILD\.bazel'
 )
 DEP_ALIGN_UNMATCHED_RE = re.compile(
     r'^Target "([^"]+)" dependencies differ between GN and Bazel:.*?'
-    r"unmatched in GN: \[([^\]]+)\]; unmatched in Bazel: \[([^\]]+)\]\s*$"
+    r"unmatched in GN: \[([^\]]+)\](?:; unmatched in Bazel: \[([^\]]+)\])?\s*$"
 )
 DEP_ALIGN_BAZEL_ONLY_RE = re.compile(
     r'^Target "([^"]+)" dependencies differ between GN and Bazel:'
@@ -322,6 +341,27 @@ KNOWN_GN_TARGET_ATTRS = {
 }
 
 
+_tp_target_map_cache = None
+
+
+# Load build/tools/bazel2gn/third_party_target_map.json mapping @repo//... labels to GN.
+def _load_third_party_target_map(wdir=""):
+    global _tp_target_map_cache
+    if _tp_target_map_cache is not None:
+        return _tp_target_map_cache
+    root = wdir or workdir
+    tp_path = os.path.join(
+        root, "build", "tools", "bazel2gn", "third_party_target_map.json"
+    )
+    try:
+        with open(tp_path, encoding="utf-8") as tf:
+            data = json.load(tf)
+        _tp_target_map_cache = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        _tp_target_map_cache = {}
+    return _tp_target_map_cache
+
+
 # Normalize GN/Bazel dependency labels (collapsing duplicate `/` inside package paths).
 def _canon_dep_label(raw, pkg_dir=""):
     lbl = raw.strip().strip('"').strip("'")
@@ -330,10 +370,15 @@ def _canon_dep_label(raw, pkg_dir=""):
     lbl = re.sub(r"\([^()]*\)$", "", lbl).strip()
     if not lbl or "$" in lbl:
         return None
+    if lbl.startswith("@@"):
+        lbl = lbl[1:]
     if lbl.startswith("@//"):
         lbl = lbl[1:]
     if lbl.startswith("@"):
-        return None
+        mapped = _load_third_party_target_map().get(lbl)
+        if not mapped:
+            return None
+        lbl = mapped
     if lbl.startswith("//"):
         body = re.sub(r"/+", "/", lbl[2:])
         path, sep, name = body.partition(":")
@@ -506,7 +551,42 @@ def _is_decomposed_unit_test_attr_false_positive(
     return False
 
 
-# Check whether attribute_alignment is a Starlark macro rename or local GN helper var false positive.
+# Check whether an unusual rule mapping attribute_alignment finding uses a valid Fuchsia rule pair.
+def _match_verified_unusual_rule_mapping(msg, wdir, rel_bz):
+    m_rule = ATTR_ALIGN_UNUSUAL_RULE_RE.match(msg)
+    if not m_rule:
+        return None
+    tname, gn_rule, bz_rule = m_rule.group(1), m_rule.group(2), m_rule.group(3)
+    if (gn_rule, bz_rule) not in VALID_GN_TO_BAZEL_RULE_MAPPINGS:
+        return None
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return None
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return None
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] == tname and bt["rule"] == bz_rule:
+            return (tname, f"{gn_rule} -> {bz_rule}", "rule_mapping")
+    return None
+
+
+# Return the 0-based [first, end) line slice of Bazel target `bt`, including the
+# contiguous `#` comment lines (e.g. `# @bazel2gn:` directives) directly above it.
+def _bazel_target_lines_with_leading_comments(lines, bt):
+    start_ln = max(1, bt.get("line", 1))
+    end_ln = min(len(lines), bt.get("end_line", start_ln))
+    idx = start_ln - 2
+    while idx >= 0 and lines[idx].strip().startswith("#"):
+        idx -= 1
+    return idx + 1, end_ln
+
+
+# Check whether attribute_alignment is a Starlark macro rename, IDK name rename, companion
+# manifest attribute, valid GN-to-Bazel rule mapping, escaped-quote flag, decomposed unit-test
+# attribute, or local GN helper var false positive.
 def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
     """Returns (target_name, gn_attr, kind) when BUILD.bazel / bazel2gn already carries gn_attr."""
     if finding.get("category") != "attribute_alignment":
@@ -539,6 +619,12 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         ):
             return (tname, "idk_name", "macro_attr")
         return None
+    m_esc = ATTR_ALIGN_ESCAPED_QUOTE_RE.match(msg)
+    if m_esc:
+        return (m_esc.group(1), m_esc.group(2), "escaped_quote_flag")
+    matched_rule = _match_verified_unusual_rule_mapping(msg, wdir, rel_bz)
+    if matched_rule:
+        return matched_rule
     m = ATTR_ALIGN_MSG_RE.match(msg)
     if not m:
         return None
@@ -574,7 +660,7 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                 if above_has_var and var_ref_re.search(gt["clean_body"]):
                     return (tname, gn_attr, "local_gn_var")
 
-    # Check 2: BUILD.bazel sets gn_attr counterpart, @bazel2gn var overwrite, or local helper attr.
+    # Check 2: BUILD.bazel sets gn_attr counterpart, companion manifest attr, @bazel2gn var overwrite, or local helper attr.
     bz_path = os.path.join(wdir, rel_bz)
     if os.path.isfile(bz_path):
         try:
@@ -583,7 +669,10 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         except OSError:
             bz_text = ""
         lines = bz_text.splitlines()
-        ow_var_re = re.compile(r"#\s*@bazel2gn:(?:value_overwrite|raw_overwrite):(.+)$")
+        ow_var_re = re.compile(
+            r"#\s*@bazel2gn:(?:value_overwrite|raw_overwrite|raw_attribute):(.+)$"
+        )
+        raw_assign_re = re.compile(rf"\b{re.escape(gn_attr)}\s*(?:\+?=|-=)")
         equivs = MACRO_ATTR_EQUIVALENTS.get(gn_attr, (gn_attr,))
         bz_targets = pcl.extract_bazel_targets(bz_text, filename=rel_bz)
         by_name = {bt["name"]: bt for bt in bz_targets}
@@ -604,15 +693,35 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                 )
                 cm_bt = by_name.get(cm_name)
                 if cm_bt and any(a in cm_bt["attrs"] for a in equivs):
+                    return (tname, gn_attr, "companion_manifest")
+            if (
+                gn_attr in ("component_name", "manifest", "restricted_features")
+                and bt.get("rule")
+                in (
+                    "fx_component",
+                    "fx_test_component",
+                    "fx_package",
+                    "fx_test",
+                    "fx_unittest_package",
+                )
+                and any(
+                    m_bt.get("rule") in ("fx_component_manifest", "fx_compiled_manifest")
+                    and any(a in m_bt["attrs"] for a in equivs)
+                    for m_bt in bz_targets
+                )
+            ):
+                return (tname, gn_attr, "companion_manifest")
+            span_first, span_end = _bazel_target_lines_with_leading_comments(lines, bt)
+            for raw_ln in lines[span_first:span_end]:
+                om = ow_var_re.search(raw_ln)
+                if om and raw_assign_re.search(om.group(1)):
                     return (tname, gn_attr, "macro_attr")
             if _is_decomposed_unit_test_attr_false_positive(
                 wdir, rel_bz, pkg_rel, base_rev, tname, gn_attr, bz_text, bz_targets
             ):
                 return (tname, gn_attr, "decomposed_unit_test")
             if gn_attr not in KNOWN_GN_TARGET_ATTRS:
-                start_ln = max(1, bt.get("line", 1))
-                end_ln = min(len(lines), bt.get("end_line", start_ln))
-                for ln in lines[start_ln - 1 : end_ln]:
+                for ln in lines[span_first:span_end]:
                     om = ow_var_re.search(ln)
                     if om and var_ref_re.search(om.group(1)):
                         return (tname, gn_attr, "local_gn_var")
@@ -760,29 +869,55 @@ def _expand_pure_gn_forwarding_group(canon_lbl, wdir, base_rev, stop_set, seen=(
     return expanded if expanded else None
 
 
-# Collect canonical Bazel deps and @bazel2gn:path_overwrite mappings on target `tname`.
+# Collect canonical Bazel deps, @bazel2gn:path_overwrite mappings, and @bazel2gn:raw_attribute
+# dependency labels on target `tname`.
 def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
     bz_path = os.path.join(wdir, rel_bz)
     if not os.path.isfile(bz_path):
-        return set(), {}
+        return set(), {}, set()
     try:
         with open(bz_path, encoding="utf-8") as bf:
             bz_text = bf.read()
     except OSError:
-        return set(), {}
+        return set(), {}, set()
     existing = set()
     overwrites = {}
+    raw_attr_deps = set()
     lines = bz_text.splitlines()
     ow_re = re.compile(r'"([^"]+)"\s*,?\s*#\s*@bazel2gn:path_overwrite:(\S+)')
-    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+    raw_attr_re = re.compile(r"#\s*@bazel2gn:raw_(?:attribute|overwrite):(.+)$")
+    bz_targets = pcl.extract_bazel_targets(bz_text, filename=rel_bz)
+    # Map same-package fx_packaged_binary targets to their wrapped binary labels.
+    pkg_bin_by_name = {}
+    for bt in bz_targets:
+        if bt.get("rule") == "fx_packaged_binary":
+            b_node = bt.get("keywords", {}).get("binary")
+            if isinstance(b_node, ast.Constant) and isinstance(b_node.value, str):
+                pkg_bin_by_name[bt["name"]] = b_node.value
+    for bt in bz_targets:
         if bt["name"] != tname:
             continue
         for d in bt.get("deps", ()):
             c = _canon_dep_label(d, pkg_rel)
             if c:
-                existing.add(_norm_vendor_crate_label(c))
+                norm_c = _norm_vendor_crate_label(c)
+                existing.add(norm_c)
+                d_name = d[1:] if d.startswith(":") else ""
+                if d_name and d_name in pkg_bin_by_name:
+                    inner_c = _canon_dep_label(pkg_bin_by_name[d_name], pkg_rel)
+                    if inner_c:
+                        norm_inner = _norm_vendor_crate_label(inner_c)
+                        existing.add(norm_inner)
+                        overwrites.setdefault(norm_inner, set()).add(norm_c)
         start_ln = max(1, bt.get("line", 1))
-        end_ln = min(len(lines), bt.get("end_line", start_ln))
+        span_first, end_ln = _bazel_target_lines_with_leading_comments(lines, bt)
+        for raw_ln in lines[span_first:end_ln]:
+            rm = raw_attr_re.search(raw_ln)
+            if rm:
+                for raw in re.findall(r'"([^"]+)"', rm.group(1)):
+                    c = _canon_dep_label(raw, pkg_rel)
+                    if c:
+                        raw_attr_deps.add(_norm_vendor_crate_label(c))
         block_text = "\n".join(lines[start_ln - 1 : end_ln])
         for attr in BAZEL_DEP_LIST_ATTRS:
             for am in re.finditer(
@@ -801,7 +936,7 @@ def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
                     overwrites.setdefault(_norm_vendor_crate_label(gn_c), set()).add(
                         _norm_vendor_crate_label(bz_c)
                     )
-    return existing, overwrites
+    return existing, overwrites, raw_attr_deps
 
 
 # Verify whether Bazel-only unmatched deps come from a shared `select(...)` list
@@ -840,8 +975,88 @@ def _is_conditional_select_dep_false_positive(wdir, pkg_rel, base_rev, bz_canon)
     return True
 
 
+# Verify that `tname` is a Go rule in BUILD.bazel whose same-named GN target lives
+# below the BAZEL2GN SENTINEL of the package BUILD.gn (i.e. generated by bazel2gn),
+# so GN/Bazel dep list differences are only label spelling or strict Go imports.
+def _is_sentinel_synced_go_target_in_wdir(wdir, rel_bz, pkg_rel, tname):
+    if not wdir or not tname:
+        return False
+    try:
+        with open(os.path.join(wdir, rel_bz), encoding="utf-8") as bf:
+            bz_text = bf.read()
+        with open(os.path.join(wdir, pkg_rel, "BUILD.gn"), encoding="utf-8") as gf:
+            gn_text = gf.read()
+    except OSError:
+        return False
+    is_go = any(
+        bt.get("name") == tname and str(bt.get("rule", "")).startswith("go_")
+        for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz)
+    )
+    if not is_go or not pcl.has_sentinel(gn_text):
+        return False
+    _, below = pcl.split_sentinel(gn_text)
+    return any(
+        gt.get("name") == tname and str(gt.get("type", "")).startswith("go_")
+        for gt in pcl.extract_gn_targets(below)
+    )
+
+
+NON_RUST_BAZEL_RULES_OMITTING_CRATE_DEPS = {
+    "cc_binary",
+    "cc_library",
+    "cc_test",
+    "fx_cc_binary",
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "fx_cc_test",
+    "fx_cc_test_binary",
+    "fx_component",
+    "fx_package",
+    "fx_test",
+    "fx_test_component",
+    "fx_unittest_component",
+    "fx_unittest_package",
+}
+
+
+# Check whether an unmatched GN dependency on a non-Rust Bazel target resolves to a Rust
+# crate (used in GN only for transitive expect_includes metadata) that Bazel rules reject.
+def _is_cross_lang_rust_dep_on_non_rust_target(wdir, rel_bz, tname, gn_canon, base_rev=""):
+    if not wdir or not gn_canon:
+        return False
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return False
+    t_rule = None
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] == tname:
+            t_rule = bt["rule"]
+            break
+    if t_rule not in NON_RUST_BAZEL_RULES_OMITTING_CRATE_DEPS:
+        return False
+    for g_lbl in gn_canon:
+        if _is_bazel_rust_crate_target(wdir, g_lbl):
+            continue
+        dep_pkg, _, dep_name = g_lbl[2:].partition(":")
+        gn_text = _read_dep_pkg_gn(wdir, dep_pkg, base_rev)
+        if any(
+            gt["name"] == dep_name
+            and gt["tmpl"] in ("rustc_library", "rustc_proc_macro")
+            for gt in pcl.extract_gn_targets(gn_text)
+        ):
+            continue
+        return False
+    return True
+
+
 # Check whether dep_alignment WARNING is a verified label-normalization, pure GN
-# forwarding-group expansion, conditional select(), or @bazel2gn:path_overwrite false positive.
+# forwarding-group expansion, conditional select(), @bazel2gn:path_overwrite, or
+# @bazel2gn:raw_attribute false positive.
 def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
     """Returns (target_name, kind) when unmatched GN/Bazel dep lists are equivalent."""
     if finding.get("category") != "dep_alignment":
@@ -865,26 +1080,43 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
             )
         ):
             return (tname, "conditional_select")
+        if _is_sentinel_synced_go_target_in_wdir(wdir, rel_bz, pkg_rel, tname):
+            return (tname, "go_strict_deps")
         return None
     m = DEP_ALIGN_UNMATCHED_RE.match(finding.get("message", ""))
     if not m:
         return None
     tname = m.group(1)
     gn_items = [s.strip() for s in m.group(2).split(",") if s.strip()]
-    bz_items = [s.strip() for s in m.group(3).split(",") if s.strip()]
+    bz_items = [s.strip() for s in (m.group(3) or "").split(",") if s.strip()]
     gn_canon = [_canon_dep_label(s, pkg_rel) for s in gn_items]
     bz_canon = [_canon_dep_label(s, pkg_rel) for s in bz_items]
-    if not gn_canon or not bz_canon or None in gn_canon or None in bz_canon:
+    if None in gn_canon or None in bz_canon:
         return None
-    if set(gn_canon) == set(bz_canon):
+    if gn_canon and bz_canon and set(gn_canon) == set(bz_canon):
+        if any(s.startswith("@") and not s.startswith("@//") for s in bz_items):
+            return (tname, "third_party_ext_repo")
         return (tname, "slash_or_shorthand")
     if not wdir:
         return None
-    existing_bz, overwrites = _collect_bazel_target_dep_context(
+    existing_bz, overwrites, raw_attr_deps = _collect_bazel_target_dep_context(
         wdir, rel_bz, tname, pkg_rel
     )
+    gn_norm_set = {_norm_vendor_crate_label(c) for c in gn_canon}
+    if not bz_canon and gn_canon and raw_attr_deps and gn_norm_set <= (
+        raw_attr_deps | existing_bz
+    ):
+        return (tname, "raw_attribute")
+    if _is_sentinel_synced_go_target_in_wdir(wdir, rel_bz, pkg_rel, tname):
+        return (tname, "go_strict_deps")
+    if not bz_canon and _is_cross_lang_rust_dep_on_non_rust_target(
+        wdir, rel_bz, tname, gn_canon, base_rev
+    ):
+        return (tname, "cross_lang_rust_dep")
+    if not gn_canon or not bz_canon:
+        return None
     bz_norm_set = {_norm_vendor_crate_label(c) for c in bz_canon}
-    stop_set = bz_norm_set | existing_bz
+    stop_set = bz_norm_set | existing_bz | raw_attr_deps
     expanded_gn = set()
     for g_lbl in gn_canon:
         g_norm = _norm_vendor_crate_label(g_lbl)
@@ -1206,9 +1438,35 @@ def _is_explicit_gn_rustc_test_omitting_template_deps(
     return all(_norm_vendor_crate_label(g) not in test_body_norms for g in gn_canon)
 
 
+# Check whether canon_lbl is a non-crate GN package/component/resource target that
+# cannot be added to Bazel rustc_test(deps = [...]).
+def _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, canon_lbl):
+    if not canon_lbl or not canon_lbl.startswith("//") or ":" not in canon_lbl:
+        return False
+    dep_pkg, dep_name = canon_lbl[2:].split(":", 1)
+    if not dep_pkg or not dep_name or _is_bazel_rust_crate_target(wdir, canon_lbl):
+        return False
+    gn_text = _read_dep_pkg_gn(wdir, dep_pkg, base_rev)
+    for gt in pcl.extract_gn_targets(gn_text):
+        if gt["name"] == dep_name and gt["tmpl"] in (
+            "fuchsia_package",
+            "fuchsia_package_with_single_component",
+            "fuchsia_component",
+            "fuchsia_test_component",
+            "fuchsia_component_manifest",
+            "fuchsia_structured_config_values",
+            "resource",
+            "resource_group",
+            "resource_tree",
+        ):
+            return True
+    return False
+
+
 # Check whether unit_test_parity ERROR/WARNING is a false positive on non-Rust
 # runtime/compile test data (`data`/`test_data`/`compile_data`), mapped test deps,
-# explicit standalone GN `rustc_test` targets, or unused GN `host_test_data` `test_deps`.
+# explicit standalone GN `rustc_test` targets, non-crate GN package/component test_deps,
+# or unused GN `host_test_data` `test_deps`.
 def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
     """Returns (test_name, kind) when reported GN test_deps are carried on test_name."""
     if finding.get("category") != "unit_test_parity":
@@ -1240,6 +1498,7 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
     stop_set = code_deps | data_deps
     used_runtime_data = False
     dropped_unused_test_data = False
+    dropped_non_crate_gn_target = False
     for g_lbl in gn_canon:
         g_norm = _norm_vendor_crate_label(g_lbl)
         if g_norm in code_deps:
@@ -1258,6 +1517,9 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
         if _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, g_lbl):
             dropped_unused_test_data = True
             continue
+        if _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, g_lbl):
+            dropped_non_crate_gn_target = True
+            continue
         exp = _expand_pure_gn_forwarding_group(g_lbl, wdir, base_rev, stop_set)
         if not exp:
             return None
@@ -1270,7 +1532,12 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
             if _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, e_lbl):
                 dropped_unused_test_data = True
                 continue
+            if _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, e_lbl):
+                dropped_non_crate_gn_target = True
+                continue
             return None
+    if dropped_non_crate_gn_target:
+        return (test_name, "non_crate_gn_target")
     if dropped_unused_test_data:
         return (test_name, "unused_host_test_data")
     return (test_name, "runtime_data" if used_runtime_data else "code_or_forwarding")
@@ -1634,15 +1901,219 @@ def is_verified_missing_sources_false_positive(finding, wdir="", base_rev=""):
         ):
             return None
         inc_pat = re.compile(
-            r"include_(?:str|bytes)?!\s*\([^)]*" + re.escape(base), re.S
+            r"include(?:_(?:str|bytes))?!\s*\([^)]*" + re.escape(base), re.S
         )
         if inc_pat.search(src_blob) or (
             "concat!" in src_blob
-            and re.search(r"include_(?:str|bytes)!", src_blob)
+            and re.search(r"include(?:_(?:str|bytes))?!", src_blob)
             and base in src_blob
         ):
             return None
     return tname
+# Check whether a review_diff/missing_sources finding only names GN source paths that are
+# explicitly mapped via `# @bazel2gn:path_overwrite:<gn_path>` in `BUILD.bazel`.
+def is_path_overwrite_missing_sources_false_positive(f, wdir):
+    if f.get("category") != "missing_sources":
+        return None
+    if f.get("severity") not in ("ERROR", "WARNING"):
+        return None
+    rel_bz = (f.get("file") or "").strip("/")
+    msg = (f.get("message") or "").strip()
+    if os.path.basename(rel_bz) != "BUILD.bazel":
+        return None
+    m = MISSING_SOURCES_MSG_RE.match(msg)
+    if not m:
+        return None
+    tname = m.group(1)
+    req_srcs = [s.strip() for s in m.group(2).split(",") if s.strip()]
+    if not req_srcs:
+        return None
+    bz_full = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_full):
+        return None
+    try:
+        src_text = open(bz_full, encoding="utf-8").read()
+        src_lines = src_text.splitlines()
+        tree = ast.parse(src_text, filename=bz_full)
+    except Exception:
+        return None
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        cname = ""
+        has_srcs = False
+        for kw in call.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                cname = kw.value.value
+            elif kw.arg == "srcs":
+                has_srcs = True
+        if cname != tname or not has_srcs:
+            continue
+        end_ln = getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
+        chunk = "\n".join(src_lines[max(0, stmt.lineno - 1) : end_ln])
+        overwrites = {
+            ow.group(1).strip()
+            for ow in re.finditer(r"#\s*@bazel2gn:path_overwrite:([^\s#]+)", chunk)
+        }
+        if all(r in overwrites for r in req_srcs):
+            return tname
+    return None
+
+
+# Check whether a review_diff/template_parity finding is a verified C++ test binary,
+# test package, or test-component rule mapping.
+def is_verified_template_parity_false_positive(f, wdir):
+    """Returns (target_name, kind) when a template_parity finding matches a valid Bazel rule mapping."""
+    if f.get("category") != "template_parity":
+        return None
+    if f.get("severity") not in ("ERROR", "WARNING"):
+        return None
+    rel_bz = (f.get("file") or "").strip("/")
+    msg = f.get("message") or ""
+    if os.path.basename(rel_bz) != "BUILD.bazel":
+        return None
+    m = re.match(r'^Target "([^"]+)"', msg)
+    if not m:
+        return None
+    tname = m.group(1)
+    bz_full = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_full):
+        return None
+    try:
+        tree = ast.parse(open(bz_full, encoding="utf-8").read(), filename=bz_full)
+    except Exception:
+        return None
+    pkg_dir = os.path.dirname(rel_bz).strip("/")
+    cand_refs = {tname, f":{tname}"}
+    if pkg_dir:
+        cand_refs.add(f"//{pkg_dir}:{tname}")
+    rule_of = {}
+    has_testonly = set()
+    has_no_fat_lto = set()
+    test_comp_refs = set()
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        cname = ""
+        is_to = False
+        is_no_fat_lto = False
+        tcomps = set()
+        for kw in call.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                cname = kw.value.value
+            elif (
+                kw.arg == "testonly"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+            ):
+                is_to = True
+            elif kw.arg == "build_flags":
+                for sub in ast.walk(kw.value):
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and sub.value == "//build/config/lto:no-fat-lto-objects-linking"
+                    ):
+                        is_no_fat_lto = True
+            elif kw.arg == "test_components":
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        tcomps.add(sub.value)
+        if cname:
+            rule_of[cname] = fn
+            if is_to:
+                has_testonly.add(cname)
+            if is_no_fat_lto:
+                has_no_fat_lto.add(cname)
+        if fn == "fx_package":
+            test_comp_refs.update(tcomps)
+    t_rule = rule_of.get(tname)
+    if (
+        t_rule == "fx_cc_test_binary"
+        and "cc_test_executable" in msg
+        and ("was test(" in msg or "was executable(" in msg)
+    ):
+        return (tname, "cc_test_executable")
+    if (
+        t_rule == "fx_cc_binary"
+        and tname in has_testonly
+        and tname in has_no_fat_lto
+        and "generated executable(" in msg
+        and "was cc_test_executable(" in msg
+    ):
+        return (tname, "cc_test_binary_lto")
+    if (
+        t_rule in ("fx_package", "fx_unittest_package")
+        and "generated fuchsia_test_package(" in msg
+        and "was fuchsia_unittest_package(" in msg
+    ):
+        return (tname, "unittest_package")
+    if "fuchsia_test_component" not in msg or (
+        "fuchsia_component" not in msg
+        and "fuchsia_unittest_component" not in msg
+    ):
+        return None
+    in_test_comps = bool(cand_refs & test_comp_refs)
+    if t_rule == "fx_test_component" and (
+        in_test_comps or "was fuchsia_unittest_component(" in msg
+    ):
+        return (tname, "test_root")
+    if (
+        t_rule == "fx_component"
+        and tname in has_testonly
+        and not in_test_comps
+    ):
+        return (tname, "test_helper")
+    return None
+
+
+GN_RETENTION_DROPPED_COMMENT_RE = re.compile(
+    r"\b(?:(?:retained|kept|stay(?:s|ing)?|remain(?:s|ing)?)\s+in\s+(?:gn|build\.gn)"
+    r"|keep\b[^\n]*\bin\s+(?:gn|build\.gn))\b",
+    re.I,
+)
+
+
+# Collect (file, target_name) pairs whose review_diff/dropped_comment findings
+# come from an obsolete "Retained in GN / stay in GN" comment block on a migrated target.
+def _collect_gn_retention_dropped_comment_targets(diff_findings, wdir):
+    candidates = set()
+    for f in diff_findings:
+        if f.get("category") != "dropped_comment":
+            continue
+        if f.get("severity") not in ("ERROR", "WARNING"):
+            continue
+        msg = f.get("message") or ""
+        m = re.match(r'^Target "([^"]+)"', msg)
+        if m and GN_RETENTION_DROPPED_COMMENT_RE.search(msg):
+            candidates.add((f.get("file", ""), m.group(1)))
+    verified = set()
+    for rel_bz, tname in candidates:
+        if not rel_bz.endswith("BUILD.bazel") or not wdir:
+            continue
+        bz_full = os.path.join(wdir, rel_bz)
+        gn_full = os.path.join(wdir, os.path.dirname(rel_bz), "BUILD.gn")
+        if not os.path.isfile(gn_full):
+            verified.add((rel_bz, tname))
+            continue
+        if os.path.isfile(bz_full):
+            try:
+                bz_txt = open(bz_full, encoding="utf-8").read()
+            except OSError:
+                bz_txt = ""
+            if re.search(r'name\s*=\s*"' + re.escape(tname) + r'"', bz_txt):
+                verified.add((rel_bz, tname))
+    return verified
 
 
 # Annotate verified review_diff false positives with accurate dispute instructions.
@@ -1651,56 +2122,126 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
     dispute_items = []
     seen_items = set()
     fp_ids = set()
+    gn_retention_dropped = _collect_gn_retention_dropped_comment_targets(
+        diff_findings, wdir
+    )
     for f in diff_findings:
         f_path = f.get("file", "")
         f_cat = f.get("category", "")
-        matched_attr = is_macro_synced_attr_false_positive(f, wdir, base_rev)
+        matched_dropped_comment = None
+        if f_cat == "dropped_comment" and f.get("severity") in ("ERROR", "WARNING"):
+            m_dc = re.match(r'^Target "([^"]+)"', f.get("message") or "")
+            if m_dc and (f_path, m_dc.group(1)) in gn_retention_dropped:
+                matched_dropped_comment = m_dc.group(1)
+        # Evaluate verifiers in priority order; each runs only if no earlier one matched.
+        prior = matched_dropped_comment
+        matched_attr = (
+            None if prior else is_macro_synced_attr_false_positive(f, wdir, base_rev)
+        )
+        prior = prior or matched_attr
         matched_host = (
-            None if matched_attr else is_host_only_macro_compat_false_positive(f, wdir)
+            None if prior else is_host_only_macro_compat_false_positive(f, wdir)
         )
+        prior = prior or matched_host
         matched_dep = (
-            None
-            if (matched_attr or matched_host)
-            else is_verified_dep_alignment_false_positive(f, wdir, base_rev)
+            None if prior else is_verified_dep_alignment_false_positive(f, wdir, base_rev)
         )
+        prior = prior or matched_dep
         matched_unit_test = (
             None
-            if (matched_attr or matched_host or matched_dep)
+            if prior
             else is_verified_unit_test_parity_false_positive(f, wdir, base_rev)
         )
+        prior = prior or matched_unit_test
         matched_sentinel = (
             None
-            if (matched_attr or matched_host or matched_dep or matched_unit_test)
+            if prior
             else is_verified_sentinel_drift_false_positive(f, wdir, base_rev)
         )
+        prior = prior or matched_sentinel
+        matched_tmpl = (
+            None if prior else is_verified_template_parity_false_positive(f, wdir)
+        )
+        prior = prior or matched_tmpl
         matched_missing_src = (
             None
-            if (
-                matched_attr
-                or matched_host
-                or matched_dep
-                or matched_unit_test
-                or matched_sentinel
-            )
+            if prior
             else is_verified_missing_sources_false_positive(f, wdir, base_rev)
         )
+        prior = prior or matched_missing_src
+        matched_path_ow_srcs = (
+            None
+            if prior
+            else is_path_overwrite_missing_sources_false_positive(f, wdir)
+        )
+        prior = prior or matched_path_ow_srcs
         matched_preexisting = (
             None
-            if (
-                matched_attr
-                or matched_host
-                or matched_dep
-                or matched_unit_test
-                or matched_sentinel
-                or matched_missing_src
-            )
-            else is_preexisting_collateral_target_false_positive(
-                f, wdir, base_rev
-            )
+            if prior
+            else is_preexisting_collateral_target_false_positive(f, wdir, base_rev)
         )
-        if matched_attr:
+        if matched_dropped_comment:
+            tname = matched_dropped_comment
+            f["remediation"] = (
+                f'Target "{tname}" in `{f_path}` is now migrated to `BUILD.bazel`, so '
+                "its transitional GN-retention comment from `BUILD.gn` is obsolete "
+                "(carrying it into `BUILD.bazel` is rejected by "
+                "`cc_header_deps_and_annotations/stale_gn_retention_comment_in_bazel`). "
+                "Once all deterministic check scripts pass, dispute this "
+                "`review_diff/dropped_comment` false positive in "
+                '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                f'`category: "dropped_comment"`, `file: "{f_path}"`) using a short, '
+                "factual justification addressed to the human reviewer."
+            )
+        elif matched_path_ow_srcs:
+            tname = matched_path_ow_srcs
+            f["remediation"] = (
+                f'Target "{tname}" in `{f_path}` maps every listed GN source path via '
+                "`# @bazel2gn:path_overwrite:` in `srcs` and generates matching GN "
+                "`sources` below `## BAZEL2GN SENTINEL`. Once all deterministic check "
+                "scripts pass, dispute this `review_diff/missing_sources` false positive "
+                'in `CoderReport.disputed_findings` (`source: "review_diff"`, '
+                f'`category: "missing_sources"`, `file: "{f_path}"`) using a short, '
+                "factual justification addressed to the human reviewer."
+            )
+        elif matched_attr:
             tname, gn_attr, attr_kind = matched_attr
-            if attr_kind == "local_gn_var":
+            if attr_kind == "companion_manifest":
+                f["remediation"] = (
+                    f'`fx_component` / `fx_test_component` does not accept `{gn_attr}` '
+                    f'in Bazel; `{gn_attr}` is set on the companion '
+                    f'`fx_component_manifest` target in `{f_path}`. Once all '
+                    "deterministic check scripts pass, dispute this `review_diff` false "
+                    'positive in `CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) using a '
+                    "short, factual justification addressed to the human reviewer "
+                    '(e.g., `"fx_component does not accept component_name in Bazel; it '
+                    'is set on the companion fx_component_manifest target"`). Never put '
+                    "instructions to other agents in `reason`."
+                )
+            elif attr_kind == "escaped_quote_flag":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` carries the exact `{gn_attr}` value '
+                    "(the `review_diff` string parser truncated at the escaped quote "
+                    '`\\"` in GN). Once all deterministic check scripts pass, dispute it '
+                    'in `CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
+                    "short, factual justification addressed to the human reviewer. Never "
+                    "put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "rule_mapping":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses the standard Fuchsia Bazel '
+                    f'rule mapping (`{gn_attr}`), which `gn_target_type_parity` '
+                    "verifies and check scripts cannot waive in `review_diff`. Once "
+                    "all deterministic check scripts pass, dispute this "
+                    "`review_diff/attribute_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
+                    "short, factual justification addressed to the human reviewer. "
+                    "Never put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "local_gn_var":
                 f["remediation"] = (
                     f'In `{f_path}`, `{gn_attr}` was a local GN helper variable '
                     "(not a standalone target parameter) whose value is already "
@@ -1709,7 +2250,9 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "finding is a parser false positive that check scripts cannot "
                     "waive. Once all deterministic check scripts pass, dispute it in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                    f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
+                    "short, factual justification addressed to the human reviewer. Never "
+                    "put instructions to other agents in `reason`."
                 )
             elif attr_kind == "decomposed_unit_test":
                 f["remediation"] = (
@@ -1730,7 +2273,9 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "parser false positive that check scripts cannot waive. Once all "
                     "deterministic check scripts pass, dispute it in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                    f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
+                    "short, factual justification addressed to the human reviewer. Never "
+                    "put instructions to other agents in `reason`."
                 )
         elif matched_host:
             tname, rule_name = matched_host
@@ -1746,12 +2291,53 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
             )
         elif matched_dep:
             tname, dep_kind = matched_dep
-            if dep_kind == "slash_or_shorthand":
+            if dep_kind == "third_party_ext_repo":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` maps GN `//third_party/...` '
+                    "dependency target(s) to their Bazel external repository "
+                    "counterpart(s) from "
+                    "`build/tools/bazel2gn/third_party_target_map.json` (which "
+                    "`bazel2gn` translates back to GN). Once all deterministic "
+                    "check scripts pass, dispute this `review_diff/dep_alignment` "
+                    'false positive in `CoderReport.disputed_findings` (`source: '
+                    f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "slash_or_shorthand":
                 f["remediation"] = (
                     f'Target "{tname}" has identical dependencies in GN and Bazel '
                     "after normalizing duplicate slashes (`//` inside package paths, "
                     "which Bazel rejects) and shorthand target labels. Once all "
                     "deterministic check scripts pass, dispute this "
+                    "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "raw_attribute":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` preserves the GN-only '
+                    "toolchain dependency in `BUILD.gn` below `## BAZEL2GN SENTINEL` "
+                    "via `# @bazel2gn:raw_attribute:`. Once all deterministic check "
+                    "scripts pass, dispute this `review_diff/dep_alignment` false "
+                    'positive in `CoderReport.disputed_findings` (`source: '
+                    f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "go_strict_deps":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a sentinel-synced Go target '
+                    "whose `BUILD.bazel` `deps` use canonical package labels and list "
+                    "strict direct Go package imports synced to `BUILD.gn` below "
+                    "`## BAZEL2GN SENTINEL` via `fx bazel2gn`. Once all deterministic "
+                    "check scripts pass, dispute this `review_diff/dep_alignment` "
+                    "false positive in `CoderReport.disputed_findings` (`source: "
+                    f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "cross_lang_rust_dep":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a non-Rust C/C++ or '
+                    "component/package target that omits a GN Rust crate dependency "
+                    "(used in GN only for transitive `expect_includes` manifest "
+                    "metadata, as Bazel non-Rust rules cannot depend on `CrateInfo` "
+                    "targets). Once all deterministic check scripts pass, dispute this "
                     "`review_diff/dep_alignment` false positive in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "dep_alignment"`, `file: "{f_path}"`).'
@@ -1783,7 +2369,22 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
             continue
         elif matched_unit_test:
             test_name, ut_kind = matched_unit_test
-            if ut_kind == "unused_host_test_data":
+            if ut_kind == "non_crate_gn_target":
+                f["remediation"] = (
+                    f'Target "{test_name}" in `{f_path}` intentionally omits '
+                    "non-crate GN package/component/resource `test_deps` entry/entries "
+                    "because Bazel `rustc_test(deps)` requires `CrateInfo` (and any "
+                    "packaged test helper components belong on the test package target "
+                    "rather than `rustc_test.deps`), which check scripts cannot waive "
+                    "in `review_diff`. Once all deterministic check scripts pass, "
+                    "dispute this `review_diff/unit_test_parity` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "unit_test_parity"`, `file: "{f_path}"`) using a '
+                    "short, factual justification addressed to the human reviewer "
+                    "(dropping any stale dispute entries for check scripts that now "
+                    "pass)."
+                )
+            elif ut_kind == "unused_host_test_data":
                 f["remediation"] = (
                     f'Target "{test_name}" in `{f_path}` intentionally omits unused '
                     "GN `host_test_data` `test_deps` entry/entries whose staged test "
@@ -1794,7 +2395,8 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "scripts pass, dispute this `review_diff/unit_test_parity` false "
                     'positive in `CoderReport.disputed_findings` (`source: '
                     f'"review_diff"`, `category: "unit_test_parity"`, `file: '
-                    f'"{f_path}"`).'
+                    f'"{f_path}"`) using a short, factual justification addressed to '
+                    "the human reviewer."
                 )
             elif ut_kind == "runtime_data":
                 f["remediation"] = (
@@ -1805,7 +2407,8 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "move them to `deps`; once all deterministic check scripts pass, "
                     "dispute this `review_diff/unit_test_parity` false positive in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                    f'`category: "unit_test_parity"`, `file: "{f_path}"`).'
+                    f'`category: "unit_test_parity"`, `file: "{f_path}"`) using a '
+                    "short, factual justification addressed to the human reviewer."
                 )
             else:
                 f["remediation"] = (
@@ -1817,7 +2420,67 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "pass, dispute this `review_diff/unit_test_parity` false "
                     'positive in `CoderReport.disputed_findings` (`source: '
                     f'"review_diff"`, `category: "unit_test_parity"`, `file: '
+                    f'"{f_path}"`) using a short, factual justification addressed to '
+                    "the human reviewer."
+                )
+        elif matched_tmpl:
+            tname, tmpl_kind = matched_tmpl
+            if tmpl_kind == "cc_test_executable":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses `fx_cc_test_binary` '
+                    "in Bazel, which is the canonical rule for C++ test "
+                    "binaries and causes `bazel2gn` to emit "
+                    "`cc_test_executable()` below `## BAZEL2GN SENTINEL` "
+                    "(verified by `gn_target_type_parity`). Once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/template_parity` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "template_parity"`, `file: "{f_path}"`).'
+                )
+            elif tmpl_kind == "cc_test_binary_lto":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses `fx_cc_binary` with '
+                    "`testonly = True` and "
+                    "`//build/config/lto:no-fat-lto-objects-linking`, which "
+                    "causes `bazel2gn` to emit `executable()` below "
+                    "`## BAZEL2GN SENTINEL` (verified by "
+                    "`gn_target_type_parity`). Once all deterministic check "
+                    "scripts pass, dispute this `review_diff/template_parity` "
+                    'false positive in `CoderReport.disputed_findings` (`source: '
+                    f'"review_diff"`, `category: "template_parity"`, `file: '
                     f'"{f_path}"`).'
+                )
+            elif tmpl_kind == "unittest_package":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` causes `bazel2gn` to emit '
+                    "`fuchsia_test_package` below `## BAZEL2GN SENTINEL` "
+                    "(verified by `gn_target_type_parity`). Once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/template_parity` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "template_parity"`, `file: "{f_path}"`).'
+                )
+            elif tmpl_kind == "test_root":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a test root component '
+                    "that requires `fx_test_component` in Bazel and causes "
+                    "`bazel2gn` to emit `fuchsia_test_component` below the "
+                    "sentinel. Once all deterministic check scripts pass, "
+                    "dispute this `review_diff/template_parity` false positive "
+                    'in `CoderReport.disputed_findings` (`source: '
+                    f'"review_diff"`, `category: "template_parity"`, `file: '
+                    f'"{f_path}"`).'
+                )
+            else:
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a test helper component not '
+                    "listed in `fx_package.test_components`, which requires "
+                    "`fx_component(testonly = True)` in Bazel and causes `bazel2gn` "
+                    "to emit `fuchsia_component` below the sentinel. Once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/template_parity` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "template_parity"`, `file: "{f_path}"`).'
                 )
         elif matched_sentinel == "collateral_non_sentinel_pkg":
             f["remediation"] = (
@@ -1873,6 +2536,22 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
         if f_cat and f_path and item_key not in seen_items:
             seen_items.add(item_key)
             dispute_items.append(item_key)
+    # Remind coder to combine multiple verified false positives sharing (category, file).
+    key_counts = {}
+    for f in diff_findings:
+        if id(f) in fp_ids:
+            k = (f.get("category", ""), f.get("file", ""))
+            key_counts[k] = key_counts.get(k, 0) + 1
+    for f in diff_findings:
+        if id(f) in fp_ids:
+            k = (f.get("category", ""), f.get("file", ""))
+            if key_counts.get(k, 0) >= 2:
+                f["remediation"] = (
+                    f"{f.get('remediation', '')} Multiple `review_diff/{k[0]}` "
+                    f"false positives exist in `{k[1]}`; emit one combined "
+                    "`CoderReport.disputed_findings` entry for this `(source, "
+                    "category, file)` whose `reason` covers all of them."
+                ).strip()
     return dispute_items, fp_ids
 
 
@@ -1968,7 +2647,7 @@ serial_specs = [s for s in enabled if s["name"] in SERIAL_BUILD_CHECKS]
 
 try:
     diff_start = time.monotonic()
-    if not only or "review_diff" in only or any(s["name"] in ("visibility_audit", "migration_sanity") for s in enabled):
+    if not only or "review_diff" in only or any(s["name"] in ("visibility_audit", "migration_sanity", "gn_attr_parity") for s in enabled):
         precompute_review_diff()
     diff_duration = time.monotonic() - diff_start
 
@@ -1996,11 +2675,14 @@ try:
         # hides a blocking review_diff finding.
         seen_blocking = {}
         waived = set()
+        check_waiver_reasons = {}
         for f in all_findings:
             key = (f["category"], f["file"], f["line"], f["message"])
             seen_blocking[key] = seen_blocking.get(key, False) or pcl.is_blocking_finding(f)
-            if f.get("waiver") and f["category"] in WAIVABLE_REVIEW_DIFF_CATEGORIES:
-                waived.add(key)
+            if f.get("waiver"):
+                check_waiver_reasons[key] = f["waiver"]
+                if f["category"] in WAIVABLE_REVIEW_DIFF_CATEGORIES:
+                    waived.add(key)
         diff_findings = []
         for raw_f in _precomputed_diff_findings:
             f = dict(raw_f, source="review_diff", severity=pcl.normalize_severity(raw_f.get("severity", "")))
@@ -2015,6 +2697,28 @@ try:
                 diff_findings, workdir, change_base
             )
         )
+        # Annotate review_diff findings verified safe by check waivers outside
+        # WAIVABLE_REVIEW_DIFF_CATEGORIES with human-facing dispute guidance.
+        seen_dispute_items = set(macro_dispute_items)
+        for f in diff_findings:
+            key = (f["category"], f["file"], f["line"], f["message"])
+            w_reason = check_waiver_reasons.get(key)
+            if not w_reason or id(f) in verified_diff_fp_ids:
+                continue
+            f_cat, f_path = f.get("category", ""), f.get("file", "")
+            f["remediation"] = (
+                f"{w_reason} Because planter's upload gate requires an explicit "
+                f"dispute for `review_diff/{f_cat}`, list this finding in "
+                '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                f'`category: "{f_cat}"`, `file: "{f_path}"`) using a short, '
+                "factual justification of the build structure addressed to the "
+                "human reviewer (do not reference internal check names in `reason`)."
+            )
+            verified_diff_fp_ids.add(id(f))
+            item_key = (f_cat, f_path)
+            if f_cat and f_path and item_key not in seen_dispute_items:
+                seen_dispute_items.add(item_key)
+                macro_dispute_items.append(item_key)
         rows.append(({"name": "review_diff", "enabled": True}, diff_findings, diff_duration))
         all_findings.extend(diff_findings)
 except KeyboardInterrupt:
@@ -2056,7 +2760,9 @@ def print_finding(prefix, f):
     print(f"{prefix}[{f['severity']}] {f['source']}/{f['category'] or '-'}" + (f"  {where}" if where else ""))
     for line in f["message"].splitlines() or [""]:
         print("    " + line)
-    if f["remediation"]:
+    if f.get("waiver"):
+        print("    Waiver: " + f["waiver"])
+    elif f["remediation"]:
         rem = f["remediation"].splitlines()
         print("    Remediation: " + rem[0])
         for line in rem[1:]:
@@ -2081,15 +2787,42 @@ if blocking_findings:
         print()
 others = [f for f in all_findings if not pcl.is_blocking_finding(f)]
 if others:
-    print(f"\nNon-blocking findings ({len(others)}):\n")
+    print(f"\nNon-blocking informational/waived notes ({len(others)}) — already satisfied, do NOT dispute:\n")
     for f in others:
         print_finding("- ", f)
         print()
 
 print()
+# Format deterministic check script blocking items for the run_checks.sh summary footer.
+def _format_script_blocking_summary(findings_list):
+    script_blocking = [
+        f for f in findings_list if f.get("source") and f.get("source") != "review_diff"
+    ]
+    if not script_blocking:
+        return None
+    item_labels = sorted(
+        {
+            f"`{f['source']}/{f['category']}` (`{f['file']}`)"
+            if f.get("file")
+            else f"`{f['source']}/{f['category']}`"
+            for f in script_blocking
+        }
+    )
+    return (
+        f"ACTION REQUIRED: fix all {len(script_blocking)} deterministic check "
+        f"finding(s) ({', '.join(item_labels)}) in the workspace and re-run "
+        "`run_checks.sh` BEFORE submitting `CoderReport` (including on rebased or "
+        "follow-up patchsets). Do NOT stop early or submit `disputed_findings` "
+        "while any deterministic check script reports ERROR/WARNING."
+    )
+
+
 if blocking_findings:
     sources = sorted({f["source"] for f in blocking_findings})
     print(f"RESULT: FAIL: {len(blocking_findings)} blocking finding(s) ({counts(blocking_findings)}) from {', '.join(sources)}.")
+    script_action_note = _format_script_blocking_summary(blocking_findings)
+    if script_action_note:
+        print(script_action_note)
     # Guide CoderReport.disputed_findings when all check scripts passed and only
     # review_diff WARNINGs or verified review_diff false positives remain.
     if all(
@@ -2106,16 +2839,29 @@ if blocking_findings:
                 "finding(s) remain (including verified macro/forwarding-group/label "
                 "false positive(s)). Undisputed blocking `review_diff` findings "
                 "still reject the round: fix any genuine parity gap in `BUILD.bazel`, "
-                f"or list EVERY verified false positive ({items_str}) in "
-                "`CoderReport.disputed_findings` instead of `[]`."
+                f"or list the active verified false positive(s) ({items_str}) in "
+                "`CoderReport.disputed_findings` instead of `[]` (dropping stale "
+                "dispute entries for check scripts that now pass, EXCEPT when the "
+                "exact same post-turn check finding absent from `run_checks.sh` "
+                "repeats across consecutive rounds due to host/container check-runner "
+                "skew, in which case also include a `disputed_findings` entry for "
+                "that repeating post-turn check finding). "
+                "Each `reason` in `disputed_findings` is posted directly to the human "
+                "reviewer as a Gerrit review thread, so write a short, factual "
+                "justification addressed to a human (never put instructions or notes "
+                "to other agents in `reason`)."
             )
         else:
             print(
                 "NOTE: all deterministic check scripts passed; only `review_diff` "
                 "WARNING finding(s) remain. Undisputed `review_diff` WARNINGs block "
-                "upload: fix genuine parity gaps in `BUILD.bazel`, or dispute verified "
-                "`review_diff` false positives for every affected file in "
-                "`CoderReport.disputed_findings`."
+                "upload: fix genuine parity gaps in `BUILD.bazel`, or dispute "
+                "active verified `review_diff` false positives in "
+                "`CoderReport.disputed_findings` (plus any post-turn check finding "
+                "absent from `run_checks.sh` that repeats across consecutive rounds "
+                "due to check-runner skew) using short, factual justifications "
+                "addressed to the human reviewer (never put instructions to other "
+                "agents in `reason`)."
             )
 else:
     # Distinguish one-turn mid-turn pin lag from persistent host/container check skew.

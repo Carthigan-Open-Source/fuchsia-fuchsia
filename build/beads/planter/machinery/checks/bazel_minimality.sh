@@ -19,6 +19,9 @@ set -euo pipefail
 #      * crate_root = "src/main.rs" on rustc_binary
 #      * output_name = "<x>" or out = "<x>" when identical to target name (and
 #        unsupported output_name on go_binary / go_binary_host_tool)
+#      * unsupported manifest attributes (`component_name`, `manifest`, `includes`,
+#        `restricted_features`) passed to `fx_component` or `fx_test_component`
+#        instead of `fx_component_manifest`
 #      * commented-out dependency or source labels (`# "//..."`, `# ":..."`) in
 #        BUILD.bazel list attributes (`deps`, `srcs`, etc.) carried over from BUILD.gn
 #    - missing //build/bazel/versioning:is_api_level_PLATFORM visibility in
@@ -48,6 +51,10 @@ set -euo pipefail
 #    shims).
 #    TODO: Evaluate each out-of-scope edit for validity/usefulness and apply or
 #    batch valid changes in a separate commit.
+# 4. Audits compiled_action() targets, Starlark action rule definitions under
+#    build/bazel/rules/, and bazel2gn compiled_action converters (rejecting
+#    depfile/deps $(location ...) substitutions, attr.output on GN-only forwarded
+#    attributes, missing explicit tool_output_name, and speculative auto-inference).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -64,17 +71,34 @@ import shutil
 import subprocess
 import sys
 
+# Normalize target directory arguments, mapping '.' and empty entries to ''.
+def _normalize_target_dir(raw_dir: str) -> str:
+    d = (raw_dir or "").strip()
+    while d.startswith("//") or d.startswith("./"):
+        d = d[2:]
+    d = d.strip("/")
+    return "" if d == "." else d
+
+
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 change_base = sys.argv[3].strip() or "HEAD"
-target_dirs = [d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")]
+target_dirs = [
+    norm_d
+    for d in re.split(r"[\s,]+", raw_dirs)
+    if (norm_d := _normalize_target_dir(d))
+]
 
 ALLOWED_GLOBAL_PREFIXES = (
     "build/bazel2gn",
+    "build/tools/bazel2gn/",
     "build/bazel/",
+    "build/bazel_sdk/",
+    "build/rust/",
     "build/config/rust/lints/",
     "bundles/assembly/",
     "build/images/",
+    "sdk/history/",
 )
 
 RUST_CRATES = "third_party/rust_crates/"
@@ -90,6 +114,11 @@ SHARED_BAZEL_RULE_PREFIXES = (
 
 def is_shared_bazel_rule_file(norm: str) -> bool:
     if not target_dirs:
+        return False
+    if any(
+        p.strip("/").startswith(("build/tools/bazel2gn/", "build/bazel2gn/"))
+        for p in changed
+    ):
         return False
     if any(norm == td or norm.startswith(td + "/") for td in target_dirs):
         return False
@@ -218,6 +247,26 @@ def resolve_effective_change_base(raw_base: str) -> str:
             any(p == td or p.startswith(td + "/") for td in target_dirs) for p in head_files
         ):
             parent_on_origin = bool(origin_main and is_ancestor(parent_sha, origin_main))
+            head_cids = re.findall(
+                r"(?mi)^Change-Id:\s*(I[0-9a-f]+)",
+                git_out(["log", "-1", "--format=%B", "HEAD"]),
+            )
+            parent_cids = re.findall(
+                r"(?mi)^Change-Id:\s*(I[0-9a-f]+)",
+                git_out(["log", "-1", "--format=%B", "HEAD~1"]),
+            )
+            distinct_stack_cl = bool(
+                head_cids and parent_cids and head_cids[-1] != parent_cids[-1]
+            )
+            stack_files = (
+                git_lines(["diff", "--name-only", base_sha, "HEAD~1"])
+                if (base_sha and base_sha != parent_sha and is_ancestor(base_sha, parent_sha))
+                else []
+            )
+            stack_touches_tdirs = bool(target_dirs) and any(
+                any(p == td or p.startswith(td + "/") for td in target_dirs)
+                for p in stack_files
+            )
             parent_is_upstream = not parent_subj.startswith(mig_prefixes)
             if (
                 base == "HEAD"
@@ -226,7 +275,13 @@ def resolve_effective_change_base(raw_base: str) -> str:
                     base_sha
                     and base_sha != parent_sha
                     and is_ancestor(base_sha, parent_sha)
-                    and (parent_is_upstream or not origin_main or parent_on_origin)
+                    and (
+                        parent_is_upstream
+                        or not origin_main
+                        or parent_on_origin
+                        or distinct_stack_cl
+                        or not stack_touches_tdirs
+                    )
                 )
             ):
                 return "HEAD~1"
@@ -249,16 +304,35 @@ def _emit(findings, category, severity, file, line, message, remediation=""):
 
 # Resolve changed and untracked files consistently even when PLANTER_CHANGED_FILES is set.
 _resolved_env = os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-change_base = (
-    normalize_git_rev(_resolved_env)
-    if _resolved_env
-    else resolve_effective_change_base(change_base)
+_raw_base = _resolved_env or change_base
+_raw_base_sha = git_out(["rev-parse", "--verify", "--quiet", f"{_raw_base}^{{commit}}"])
+_head_sha = git_out(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+_rebased_since_pin = bool(
+    _raw_base_sha and _head_sha and not is_ancestor(_raw_base_sha, _head_sha)
 )
-_env_changed = os.environ.get("PLANTER_CHANGED_FILES")
+change_base = resolve_effective_change_base(_raw_base)
+# Invalidate PLANTER_CHANGED_FILES when resolve_effective_change_base advances
+# change_base (e.g. from merge-base to HEAD~1 on a stacked prerequisite branch)
+# so parent-commit files are not flagged as out-of-scope edits in the child CL.
+_resolved_base_sha = git_out(
+    ["rev-parse", "--verify", "--quiet", f"{change_base}^{{commit}}"]
+)
+_base_advanced = bool(
+    _raw_base_sha and _resolved_base_sha and _raw_base_sha != _resolved_base_sha
+)
+_env_changed = (
+    None
+    if (_rebased_since_pin or _base_advanced)
+    else os.environ.get("PLANTER_CHANGED_FILES")
+)
 untracked = [
     f
     for f in git_lines(["ls-files", "--others", "--exclude-standard"])
-    if "/" in f or not re.fullmatch(r"CoderReport[\w.-]*\.json", f)
+    if not f.startswith("third_party/bazel_vendor/")
+    and "/__pycache__/" not in f
+    and not f.startswith("__pycache__/")
+    and not f.endswith(".pyc")
+    and ("/" in f or not re.fullmatch(r"CoderReport[\w.-]*\.json", f))
 ]
 if _env_changed is not None:
     changed = {
@@ -373,6 +447,77 @@ def was_unmigrated_dep_at_base(pkg: str, req_targets: set[str]) -> bool:
                 pass
     cur_names = extract_bazel_target_names(cur_txt, f"{pkg}/BUILD.bazel")
     return bool((req_targets & cur_names) - base_names)
+
+
+# Check whether a C/C++ library rule call only exposes headers/include paths without
+# compiling source files.
+def _is_header_only_cc_call(call: ast.Call) -> bool:
+    code_exts = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".s", ".S", ".rs", ".go", ".py")
+    for kw in call.keywords:
+        if kw.arg == "srcs":
+            for sub in ast.walk(kw.value):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and sub.value.endswith(code_exts)
+                ):
+                    return False
+    return True
+
+
+# Check whether `<pkg>/BUILD.bazel` is a minimal file-export, manifest-shard, or
+# header-only C/C++ interface package (with `BUILD.gn` untouched) exposing checked-in
+# files, `.shard.cml` shards, or include directories to an in-scope target without
+# compiling sources or migrating `BUILD.gn`.
+def is_upstream_file_or_header_stub_pkg(pkg: str) -> bool:
+    if not pkg or f"{pkg}/BUILD.gn" in changed:
+        return False
+    bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+    try:
+        with open(bz_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=f"{pkg}/BUILD.bazel")
+    except (OSError, SyntaxError):
+        return False
+    allowed_meta = (
+        "load",
+        "package",
+        "licenses",
+        # Package-local `license(...)` (rules_license) declarations are metadata: third-party
+        # stubs must attribute their own license text instead of the top-level license.
+        "license",
+        "exports_files",
+        "filegroup",
+        "cml_shard",
+        "expect_includes",
+        "fx_runner_shard",
+    )
+    header_cc_rules = ("cc_library", "fx_cc_library", "fx_cc_library_headers")
+    saw_stub = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+        ):
+            return False
+        fn_name = stmt.value.func.id
+        if fn_name in allowed_meta:
+            if fn_name in (
+                "exports_files",
+                "filegroup",
+                "cml_shard",
+                "expect_includes",
+                "fx_runner_shard",
+            ):
+                saw_stub = True
+            continue
+        if fn_name in header_cc_rules and _is_header_only_cc_call(stmt.value):
+            saw_stub = True
+            continue
+        return False
+    return saw_stub
 
 
 # Check whether `<pkg>/BUILD.bazel` is a pure `exports_files(...)` stub (with `BUILD.gn`
@@ -494,19 +639,26 @@ def is_collateral_existing_bazel_edit(pkg: str) -> bool:
     return all(collateral_pat.search(ln) for ln in changed_lines)
 
 
-# Collect transitive first-party workspace package dependencies reachable from `seed_pkgs`.
-def collect_transitive_dep_pkgs(seed_pkgs: list[str], max_Visited: int = 500) -> set[str]:
+# Collect the transitive first-party workspace package closure reachable from `seed_pkgs`
+# (seeds included) through non-visibility BUILD.bazel labels, skipping third_party/,
+# bundles/, and global build-infrastructure packages, so collateral or surgical edits on
+# direct or transitive upstream dependencies (e.g. from a stacked parent commit after
+# rebase) are recognized.
+def collect_transitive_dep_pkgs(seed_pkgs, max_visited: int = 500) -> set[str]:
     visited: set[str] = set()
-    queue = list(seed_pkgs)
-    while queue and len(visited) < max_Visited:
+    queue = [p for p in dict.fromkeys(seed_pkgs) if p]
+    while queue and len(visited) < max_visited:
         cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
         for dep_pkg in sorted(collect_non_visibility_dep_pkgs(cur)):
             if (
-                dep_pkg not in visited
-                and not dep_pkg.startswith("third_party/")
-                and os.path.isfile(os.path.join(workdir, dep_pkg, "BUILD.bazel"))
+                dep_pkg
+                and dep_pkg not in visited
+                and not dep_pkg.startswith(ALLOWED_GLOBAL_PREFIXES)
+                and not dep_pkg.startswith(("third_party/", "bundles/"))
             ):
-                visited.add(dep_pkg)
                 queue.append(dep_pkg)
     return visited
 
@@ -708,6 +860,228 @@ def references_in_scope_package_at_base(norm: str) -> bool:
     return False
 
 
+# Parse disabled (`None`) attributes from symbolic `macro(...)` definitions under build/bazel/rules.
+def load_disabled_symbolic_macro_attrs() -> dict[str, tuple[str, set[str]]]:
+    rules_dir = os.path.join(workdir, "build", "bazel", "rules")
+    if not os.path.isdir(rules_dir):
+        return {}
+    disabled_by_macro: dict[str, tuple[str, set[str]]] = {}
+    for root, _, filenames in os.walk(rules_dir):
+        for fn in sorted(filenames):
+            if not fn.endswith(".bzl"):
+                continue
+            bzl_abs = os.path.join(root, fn)
+            bzl_rel = os.path.relpath(bzl_abs, workdir).replace(os.sep, "/")
+            try:
+                with open(bzl_abs, "r", encoding="utf-8") as bf:
+                    bzl_tree = ast.parse(bf.read(), filename=bzl_rel)
+            except Exception:
+                continue
+            top_dicts: dict[str, dict[str, bool]] = {}
+            helper_fns: dict[str, ast.FunctionDef] = {}
+
+            def _eval_attr_map(node, depth: int = 0) -> dict[str, bool]:
+                if depth > 6 or node is None:
+                    return {}
+                if isinstance(node, ast.Dict):
+                    out: dict[str, bool] = {}
+                    for k_n, v_n in zip(node.keys, node.values):
+                        if isinstance(k_n, ast.Constant) and isinstance(k_n.value, str):
+                            out[k_n.value] = (
+                                isinstance(v_n, ast.Constant) and v_n.value is None
+                            )
+                    return out
+                if isinstance(node, ast.Name):
+                    return dict(top_dicts.get(node.id, {}))
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+                    merged = _eval_attr_map(node.left, depth + 1)
+                    merged.update(_eval_attr_map(node.right, depth + 1))
+                    return merged
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    h_fn = helper_fns.get(node.func.id)
+                    if h_fn is not None:
+                        ret_map: dict[str, bool] = {}
+                        for sub in ast.walk(h_fn):
+                            if isinstance(sub, ast.Return) and sub.value is not None:
+                                ret_map.update(_eval_attr_map(sub.value, depth + 1))
+                        return ret_map
+                return {}
+
+            for stmt in bzl_tree.body:
+                if isinstance(stmt, ast.FunctionDef):
+                    helper_fns[stmt.name] = stmt
+                elif (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                ):
+                    sym_name = stmt.targets[0].id
+                    val_n = stmt.value
+                    if (
+                        isinstance(val_n, ast.Call)
+                        and isinstance(val_n.func, ast.Name)
+                        and val_n.func.id == "macro"
+                    ):
+                        if sym_name.startswith("_"):
+                            continue
+                        for kw_n in val_n.keywords:
+                            if kw_n.arg == "attrs":
+                                amap = _eval_attr_map(kw_n.value)
+                                none_set = {k for k, is_n in amap.items() if is_n}
+                                if none_set:
+                                    disabled_by_macro[sym_name] = (
+                                        f"//{bzl_rel}",
+                                        none_set,
+                                    )
+                    else:
+                        dmap = _eval_attr_map(val_n)
+                        if dmap:
+                            top_dicts[sym_name] = dmap
+    return disabled_by_macro
+
+
+DISABLED_SYMBOLIC_MACRO_ATTRS = load_disabled_symbolic_macro_attrs()
+
+# Attributes declared on the companion `fx_component_manifest` (never on `fx_component` /
+# `fx_test_component`), and attributes disabled (`None`) on the component symbolic macros.
+FX_COMPONENT_MANIFEST_ONLY_ATTRS = (
+    "component_name",
+    "manifest",
+    "includes",
+    "restricted_features",
+)
+FX_COMPONENT_DISABLED_MACRO_ATTRS = (
+    "is_test",
+    "test_realm",
+    "moniker",
+    "is_driver",
+)
+
+
+# Check whether an already-existing upstream dependency BUILD.bazel only adds missing
+# hdrs, exports_files, cml_shard/expect_includes targets, or in-scope visibility entries,
+# or removes disabled/manifest-only attributes from pre-existing rules without rewriting
+# other rule attributes.
+def is_surgical_upstream_dep_repair(norm: str) -> bool:
+    if os.path.basename(norm) != "BUILD.bazel" or norm in newly_added_files:
+        return False
+    pkg_dir = os.path.dirname(norm).strip("/")
+    if not pkg_dir:
+        return False
+    referenced_by_td = pkg_dir in transitive_dep_pkgs
+    if not referenced_by_td:
+        dep_ref_re = re.compile(r'"@?//' + re.escape(pkg_dir) + r'(?=[:"/\s\'])')
+        search_dirs = dict.fromkeys(
+            list(target_dirs)
+            + sorted(dependency_dirs)
+            + [
+                os.path.dirname(p.strip("/"))
+                for p in changed
+                if os.path.basename(p) == "BUILD.bazel" and p.strip("/") != norm
+            ]
+        )
+        for td in search_dirs:
+            if not td:
+                continue
+            try:
+                with open(os.path.join(workdir, td, "BUILD.bazel"), encoding="utf-8") as f:
+                    if dep_ref_re.search(f.read()):
+                        referenced_by_td = True
+                        break
+            except OSError:
+                continue
+    if not referenced_by_td:
+        return False
+    base_bz = git_out(["show", f"{change_base}:{norm}"])
+    if not base_bz:
+        return False
+    try:
+        with open(os.path.join(workdir, norm), encoding="utf-8") as f:
+            cur_bz = f.read()
+        base_tree = ast.parse(base_bz, filename=norm)
+        cur_tree = ast.parse(cur_bz, filename=norm)
+    except Exception:
+        return False
+    if ("default_visibility" in base_bz) != ("default_visibility" in cur_bz):
+        return False
+
+    ancillary_repair_fns = (
+        "load",
+        "package",
+        "exports_files",
+        "licenses",
+        "visibility",
+        "cml_shard",
+        "expect_includes",
+        "fx_runner_shard",
+    )
+    equiv_rule_names = {
+        "fx_cc_library": "cc_library",
+        "fx_cc_binary": "cc_binary",
+        "rustc_library": "rust_library",
+        "rustc_binary": "rust_binary",
+        "rustc_proc_macro": "rust_proc_macro",
+        "rustc_test": "rust_test",
+    }
+
+    # Normalize wrapper rule names (e.g. fx_cc_library -> cc_library) when shac lint
+    # requires replacing direct @rules_cc / @rules_rust loads on a touched BUILD.bazel.
+    def _canon_repair_rule(fn: str) -> str:
+        return equiv_rule_names.get(fn, fn)
+
+    def _rule_map(tree):
+        out = {}
+        for stmt in tree.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            fn = stmt.value.func.id if isinstance(stmt.value.func, ast.Name) else ""
+            if fn in ancillary_repair_fns:
+                continue
+            for kw in stmt.value.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    out[kw.value.value] = _canon_repair_rule(fn)
+        return out
+
+    if _rule_map(base_tree) != _rule_map(cur_tree):
+        return False
+
+    comp_manifest_attrs = set(FX_COMPONENT_MANIFEST_ONLY_ATTRS)
+    comp_disabled_attrs = comp_manifest_attrs | set(FX_COMPONENT_DISABLED_MACRO_ATTRS)
+
+    def _repairable_attrs_for_rule(fn: str) -> set[str]:
+        extra = set(DISABLED_SYMBOLIC_MACRO_ATTRS.get(fn, ("", set()))[1])
+        if fn in ("fx_component", "fx_test_component"):
+            extra |= comp_disabled_attrs
+        elif fn in ("fx_component_manifest", "fx_compiled_manifest"):
+            extra |= comp_manifest_attrs
+        elif _canon_repair_rule(fn) == "cc_library":
+            extra.add("alwayslink")
+        return {"hdrs", "visibility"} | extra
+
+    def _non_repair_attrs(tree):
+        snap = []
+        for stmt in tree.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            fn = stmt.value.func.id if isinstance(stmt.value.func, ast.Name) else ""
+            if fn in ancillary_repair_fns:
+                continue
+            skip_attrs = _repairable_attrs_for_rule(fn)
+            kws = {
+                kw.arg: ast.dump(kw.value)
+                for kw in stmt.value.keywords
+                if kw.arg not in skip_attrs
+            }
+            snap.append((_canon_repair_rule(fn), kws))
+        return snap
+
+    return _non_repair_attrs(base_tree) == _non_repair_attrs(cur_tree)
+
+
 # Check whether a deleted out-of-package .cml file was referenced by an in-scope
 # package's pre-migration BUILD.gn and relocated into that Bazel package.
 def is_relocated_in_scope_cml(norm: str) -> bool:
@@ -795,6 +1169,109 @@ def is_host_os_constraints_upgrade_edit(norm: str) -> bool:
     return all(HOST_OS_UPGRADE_LINE_RE.search(ln) for ln in edited)
 
 
+# Check whether a shared .bzl rule file under build/bazel/rules/ only adds a required
+# bzl-load visibility([...]) entry not already covered by an existing prefix wildcard.
+def is_required_bzl_visibility_allowlist_edit(norm: str) -> bool:
+    base_bzl = git_out(["show", f"{change_base}:{norm}"])
+    if not base_bzl or "visibility([" not in base_bzl:
+        return False
+    diff_lines = [
+        dl
+        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        if dl[:1] in ("+", "-") and not dl.startswith(("+++", "---"))
+    ]
+    if not diff_lines or any(dl.startswith("-") for dl in diff_lines):
+        return False
+    vis_m = re.search(r"\bvisibility\(\s*\[([^\]]*)\]\s*\)", base_bzl, re.S)
+    base_vis = re.findall(r'"//([^"]+)"', vis_m.group(1)) if vis_m else []
+    base_prefixes = [
+        v[:-4].strip("/") for v in base_vis if v.endswith("/...")
+    ]
+    in_scope = list(target_dirs) + sorted(dependency_dirs)
+    for dl in diff_lines:
+        m = re.fullmatch(r'\+\s*"//([^"]+?)(?:/\.\.\.)?",?', dl.strip())
+        if not m:
+            return False
+        added_pkg = m.group(1).strip("/")
+        if not any(added_pkg == td or added_pkg.startswith(td + "/") for td in in_scope):
+            return False
+        if any(
+            not pref or added_pkg == pref or added_pkg.startswith(pref + "/")
+            for pref in base_prefixes
+        ):
+            return False
+    return True
+
+
+# Check whether `norm` belongs to the split that owners_allowlist_scope
+# (owners_scoped_allowlist_misplaced) prescribes: moving an in-scope package's allowlist
+# entry out of a parent `.bzl` into the OWNERS-gated child package `<sub>` (a `<sub>/*.bzl`
+# naming an in-scope package, a metadata-only `<sub>/BUILD.bazel`, comment-only
+# `LINT.IfChange` edits to `<sub>/BUILD.gn`, and the parent `.bzl` that loads and merges
+# `//<sub>:<f>.bzl`).
+def is_owners_scoped_allowlist_split(norm: str) -> bool:
+    in_scope = list(target_dirs) + sorted(dependency_dirs)
+    if not in_scope:
+        return False
+    ref_re = re.compile(
+        "|".join(r"//" + re.escape(td) + r"(?=[:\"/\s'])" for td in in_scope)
+    )
+
+    def _read(rel):
+        try:
+            with open(os.path.join(workdir, rel), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    changed_bzl = [c.strip("/") for c in changed if c.strip("/").endswith(".bzl")]
+
+    def _valid_sub(sub):
+        if not sub or not os.path.isfile(os.path.join(workdir, sub, "OWNERS")):
+            return False
+        parent = os.path.dirname(sub)
+        load_re = re.compile(r'load\(\s*"//' + re.escape(sub) + r':[^"]+\.bzl"')
+        if not any(
+            os.path.dirname(c) == parent and load_re.search(_read(c)) for c in changed_bzl
+        ):
+            return False
+        return any(os.path.dirname(c) == sub and ref_re.search(_read(c)) for c in changed_bzl)
+
+    pkg = os.path.dirname(norm)
+    base = os.path.basename(norm)
+    if norm.endswith(".bzl"):
+        if _valid_sub(pkg):
+            return True
+        for m in re.finditer(r'load\(\s*"//([^":]+):[^"]+\.bzl"', _read(norm)):
+            sub = m.group(1).strip("/")
+            if os.path.dirname(sub) == pkg and _valid_sub(sub):
+                return True
+        return False
+    if not _valid_sub(pkg):
+        return False
+    if base == "BUILD.bazel":
+        try:
+            tree = ast.parse(_read(norm), filename=norm)
+        except SyntaxError:
+            return False
+        return all(
+            isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Call)
+            and isinstance(st.value.func, ast.Name)
+            and st.value.func.id in ("load", "package", "licenses", "license", "exports_files")
+            for st in tree.body
+        )
+    if base == "BUILD.gn":
+        return all(
+            not l.startswith(("+", "-"))
+            or l.startswith(("+++", "---"))
+            or not l[1:].strip()
+            or l[1:].strip().startswith("#")
+            for l in git_lines(["diff", "-U0", change_base, "--", norm])
+        )
+    return False
+
+
 def is_allowed_scope(path: str) -> bool:
     if not target_dirs:
         return True
@@ -803,12 +1280,28 @@ def is_allowed_scope(path: str) -> bool:
     for td in list(target_dirs) + sorted(dependency_dirs):
         if norm == td or norm.startswith(td + "/"):
             return True
-        if pkg_dir and td.startswith(pkg_dir + "/") and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel"):
+        if (
+            pkg_dir
+            and td.startswith(pkg_dir + "/")
+            and (
+                os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel")
+                or norm.endswith((".bzl", ".gni"))
+            )
+        ):
             return True
     if is_host_os_constraints_upgrade_edit(norm):
         return True
+    if is_owners_scoped_allowlist_split(norm):
+        return True
     if is_shared_bazel_rule_file(norm):
-        return references_in_scope_package_at_base(norm)
+        base_txt = "\n".join(git_lines(["show", f"{change_base}:{norm}"]))
+        in_scope = list(target_dirs) + sorted(dependency_dirs)
+        if base_txt and any(
+            re.search(r"//"+ re.escape(td) + r'(?=[:"/\s\'])', base_txt)
+            for td in in_scope
+        ):
+            return True
+        return is_required_bzl_visibility_allowlist_edit(norm)
     if (
         os.path.basename(norm) in ("BUILD.bazel", "BUILD", "BUILD.gn")
         or norm.endswith((".bzl", ".gni", ".cml"))
@@ -819,7 +1312,15 @@ def is_allowed_scope(path: str) -> bool:
         # <pkg_dir>/BUILD.gn) is forbidden unless <pkg_dir> is in target_dirs or dependency_dirs.
         if pkg_dir and not pkg_dir.startswith(ALLOWED_GLOBAL_PREFIXES) and not pkg_dir.startswith("bundles/"):
             if f"{pkg_dir}/BUILD.bazel" in newly_added_files:
-                return False
+                # A new file-export / header-only stub depended on by an in-scope package (whose
+                # `visibility` names that package) is not a full migration of `pkg_dir`.
+                return (
+                    pkg_dir in in_scope_dep_pkgs
+                    or pkg_dir in transitive_dep_pkgs
+                ) and (
+                    is_exports_files_only_bazel_pkg(pkg_dir)
+                    or is_upstream_file_or_header_stub_pkg(pkg_dir)
+                )
             base_gn = "\n".join(git_lines(["show", f"{change_base}:{pkg_dir}/BUILD.gn"]))
             if base_gn and "BAZEL2GN SENTINEL" not in base_gn:
                 try:
@@ -831,12 +1332,24 @@ def is_allowed_scope(path: str) -> bool:
         return True
     if is_relocated_in_scope_cml(norm):
         return True
-    # Allow pure `exports_files(...)` BUILD.bazel stubs that expose checked-in files to
-    # in-scope migrated packages without migrating targets in that directory's BUILD.gn.
+    # Allow pure `exports_files(...)` or header-only C/C++ interface BUILD.bazel stubs
+    # that expose checked-in files/headers to in-scope migrated packages without
+    # compiling sources or modifying that directory's BUILD.gn.
     if (
         os.path.basename(norm) == "BUILD.bazel"
-        and pkg_dir in in_scope_dep_pkgs
-        and is_exports_files_only_bazel_pkg(pkg_dir)
+        and (pkg_dir in in_scope_dep_pkgs or pkg_dir in transitive_dep_pkgs)
+        and (
+            is_exports_files_only_bazel_pkg(pkg_dir)
+            or is_upstream_file_or_header_stub_pkg(pkg_dir)
+        )
+    ):
+        return True
+    if is_surgical_upstream_dep_repair(norm):
+        return True
+    if (
+        os.path.basename(norm) == "BUILD.gn"
+        and pkg_dir
+        and is_surgical_upstream_dep_repair(f"{pkg_dir}/BUILD.bazel")
     ):
         return True
     # Allow collateral compatibility edits (such as visibility or replacing legacy
@@ -945,11 +1458,21 @@ for path in sorted(changed):
                     "`output_name` matching `name` on `go_binary_host_tool`), omit or fix the "
                     "attribute in the target's BUILD.bazel."
                 )
-            _emit(findings, "out_of_scope_package_modified", "error", path, 1, f"File '{path}' is a shared Bazel rule or macro definition outside the "
+            _emit(
+                findings,
+                "out_of_scope_package_modified",
+                "error",
+                path,
+                1,
+                (
+                    f"File '{path}' is a shared Bazel rule or macro definition outside the "
                     f"assigned target directory scope ({', '.join(target_dirs)}). Package "
                     "migrations must never modify shared rules or macros under '//build/bazel/' "
                     "(such as loading private rule definitions, wrapping macros, editing debug "
-                    "symbol aspects, or adding custom attributes).", shared_rem)
+                    "symbol aspects, or adding custom attributes)."
+                ),
+                shared_rem,
+            )
         else:
             out_msg = (
                 f"File '{path}' is outside the assigned target directory scope "
@@ -1003,25 +1526,178 @@ def count_authored_added_lines(norm: str) -> int:
     )
 
 
+# Check whether a package's BUILD.bazel only declares @bazel2gn:skip bridge stubs
+# (without modifying BUILD.gn or performing a full target migration).
+def is_bridge_stub_bazel_package(pkg: str) -> bool:
+    bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+    if not os.path.isfile(bz_path) or f"{pkg}/BUILD.gn" in changed:
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as f:
+            bz_src = f.read()
+        tree = ast.parse(bz_src, filename=bz_path)
+    except Exception:
+        return False
+    src_lines = bz_src.splitlines()
+    rule_calls = 0
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        fn = (
+            stmt.value.func.id
+            if isinstance(stmt.value.func, ast.Name)
+            else (
+                stmt.value.func.attr
+                if isinstance(stmt.value.func, ast.Attribute)
+                else ""
+            )
+        )
+        if fn in ("load", "package", "exports_files", "licenses", "visibility"):
+            continue
+        rule_calls += 1
+        idx = getattr(stmt.value, "lineno", 1) - 2
+        has_skip = False
+        while idx >= 0:
+            s_ln = src_lines[idx].strip()
+            if not s_ln:
+                idx -= 1
+                continue
+            if s_ln.startswith("#"):
+                if "@bazel2gn:skip" in s_ln:
+                    has_skip = True
+                idx -= 1
+                continue
+            break
+        if not has_skip:
+            return False
+    return rule_calls > 0
+
+
+# Check whether a package's BUILD.bazel only defines test_suite() targets
+# (ancestor test-suite aggregation wiring rather than a migrated target package).
+def is_test_suite_only_bazel_package(pkg: str) -> bool:
+    bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+    if not os.path.isfile(bz_path):
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=bz_path)
+    except Exception:
+        return False
+    rule_calls = 0
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        fn = (
+            stmt.value.func.id
+            if isinstance(stmt.value.func, ast.Name)
+            else (
+                stmt.value.func.attr
+                if isinstance(stmt.value.func, ast.Attribute)
+                else ""
+            )
+        )
+        if fn in ("load", "package", "exports_files", "licenses", "visibility"):
+            continue
+        if fn != "test_suite":
+            return False
+        rule_calls += 1
+    return rule_calls > 0
+
+
+# Resolve migrated packages that belong directly to an assigned target directory
+# or its same-scope child subpackage hierarchy (Patterns 2.B & 2.D).
+def assigned_subtree_packages(pkgs):
+    return {
+        pkg
+        for pkg in pkgs
+        if any(
+            (pkg == td or pkg.startswith(td + "/"))
+            and is_same_third_party_scope(pkg, td)
+            for td in target_dirs
+        )
+    }
+
+
+# Also treat co-migrated dependency packages reachable from assigned target directories
+# (and their assigned subtree packages) as required upstream dependencies, in addition to
+# the unmigrated upstream dependencies found by migrated_dependency_packages().
+required_upstream_deps |= (
+    collect_transitive_dep_pkgs(
+        list(target_dirs) + sorted(assigned_subtree_packages(dependency_dirs))
+    )
+    & set(dependency_dirs)
+) - set(target_dirs)
+
+
+# Check whether a modified BUILD.bazel outside target_dirs only performs an ancillary
+# edit (exports_files/header stub, surgical upstream repair, collateral visibility or
+# HOST_OS_CONSTRAINTS edit on an existing package, or ancestor test_suite wiring).
+def _is_ancillary_only_bazel_edit(norm: str) -> bool:
+    pkg = os.path.dirname(norm.strip("/"))
+    if not pkg:
+        return True
+    if (
+        is_exports_files_only_bazel_pkg(pkg)
+        or is_upstream_file_or_header_stub_pkg(pkg)
+        or is_bridge_stub_bazel_package(pkg)
+        or is_test_suite_only_bazel_package(pkg)
+        or is_surgical_upstream_dep_repair(norm)
+        or is_collateral_existing_bazel_edit(pkg)
+        or is_host_os_constraints_upgrade_edit(norm)
+    ):
+        return True
+    if any(td.startswith(pkg + "/") for td in target_dirs) and f"{pkg}/BUILD.gn" not in changed:
+        base_bz = git_out(["show", f"{change_base}:{norm}"])
+        if base_bz:
+            base_non_suite = {
+                n
+                for n in extract_bazel_target_names(base_bz, norm)
+                if not re.search(
+                    r'\btest_suite\s*\([^)]*\bname\s*=\s*"' + re.escape(n) + r'"',
+                    base_bz,
+                    re.S,
+                )
+            }
+            try:
+                with open(os.path.join(workdir, norm), encoding="utf-8") as f:
+                    cur_bz = f.read()
+            except OSError:
+                cur_bz = ""
+            cur_non_suite = {
+                n
+                for n in extract_bazel_target_names(cur_bz, norm)
+                if not re.search(
+                    r'\btest_suite\s*\([^)]*\bname\s*=\s*"' + re.escape(n) + r'"',
+                    cur_bz,
+                    re.S,
+                )
+            }
+            if cur_non_suite == base_non_suite:
+                return True
+    return False
+
+
 # Enforce CL directory count (<= 5) and added-line count (<= ~500 for multi-directory CLs)
 # per //build/beads/references/migration/scoping_changelists.md when discretionary
 # co-migrated directories (consumers or siblings not required as upstream dependencies
 # of target_dirs) are included.
 def check_cl_scoping_guidelines():
+    if not target_dirs:
+        return
     migrated_pkgs = set()
     for p in sorted(changed):
         norm = p.strip("/")
         if os.path.basename(norm) != "BUILD.bazel":
             continue
-        if norm.startswith(ALLOWED_GLOBAL_PREFIXES) or norm.startswith(("bundles/", RUST_CRATES)):
+        if norm.startswith(ALLOWED_GLOBAL_PREFIXES) or norm.startswith(
+            ("bundles/", RUST_CRATES)
+        ):
             continue
         pkg = os.path.dirname(norm)
-        if (
-            not pkg
-            or is_exports_files_only_bazel_pkg(pkg)
-            or is_collateral_existing_bazel_edit(pkg)
-            or is_host_os_constraints_upgrade_edit(norm)
-        ):
+        if not pkg:
+            continue
+        if pkg not in target_dirs and _is_ancillary_only_bazel_edit(norm):
             continue
         if norm in newly_added_files or pkg in target_dirs or pkg in dependency_dirs:
             migrated_pkgs.add(pkg)
@@ -1046,9 +1722,12 @@ def check_cl_scoping_guidelines():
             continue
         if is_host_os_constraints_upgrade_edit(norm):
             continue
+        pkg = os.path.dirname(norm)
+        if pkg and is_test_suite_only_bazel_package(pkg):
+            continue
         if os.path.basename(norm) in ("BUILD.bazel", "BUILD.gn") and (
-            is_exports_files_only_bazel_pkg(os.path.dirname(norm))
-            or is_collateral_existing_bazel_edit(os.path.dirname(norm))
+            is_exports_files_only_bazel_pkg(pkg)
+            or is_collateral_existing_bazel_edit(pkg)
         ):
             continue
         added_lines += count_authored_added_lines(norm)
@@ -1384,7 +2063,12 @@ for rel_path, full_path in bazel_files:
     pkg_rustc_libs = {}
     for stmt_node in ast.walk(tree):
         if isinstance(stmt_node, ast.Call) and isinstance(stmt_node.func, ast.Name):
-            if stmt_node.func.id in ("rustc_library", "rustc_proc_macro"):
+            if stmt_node.func.id in (
+                "rustc_library",
+                "rustc_proc_macro",
+                "rustc_cdylib",
+                "fuchsia_rust_dso",
+            ):
                 l_name, l_crate = "", ""
                 for kw in stmt_node.keywords:
                     if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
@@ -2183,12 +2867,14 @@ for rel_path, full_path in bazel_files:
                 ).read()
             except OSError:
                 pass
+        # Legacy wrapper macros that forward **kwargs (such as host_go_test -> go_test)
+        # accept target_compatible_with for bazel2gn `if (is_host)` parity; symbolic
+        # macros that drop/omit target_compatible_with are caught dynamically below.
         forbid_tcw_macros = {
             "ffx_plugin",
             "idk_ffx_tool",
             "host_rustc_test",
             "wrap_host_rust_test",
-            "host_go_test",
             "host_py_test",
             "host_cc_test",
             "host_shac_test",
@@ -2767,6 +3453,570 @@ for rel_path, full_path in bazel_files:
                     rem,
                 )
 
+    # Check that device-only rustc_test sets target_compatible_with = ["@platforms//os:fuchsia"]
+    # (tags = ["manual"] is no substitute; migration_sanity unnecessary_manual_tag allows it on
+    # a rustc_test only when a Fuchsia test package wraps it or the package is Bazel-only) so
+    # host wildcard builds/tests skip incompatible targets cleanly and bazel2gn emits
+    # `if (is_fuchsia)`.
+    def check_fuchsia_only_rust_bin_and_test_attrs(tree_node, gn_text):
+        """Verify Fuchsia-only rustc_test targets set required constraints."""
+        fuchsia_only_deps = {
+            "//sdk/rust/zx",
+            "//src/lib/fdio/rust",
+            "//src/lib/fuchsia",
+            "//src/lib/fuchsia-component",
+            "//src/lib/fuchsia-runtime",
+            "//src/zircon/lib/zircon",
+        }
+        packaged_bins = set()
+        host_wrapped_tests = set()
+        crate_deps = {}
+        for stmt_n in tree_node.body:
+            if not (
+                isinstance(stmt_n, ast.Expr)
+                and isinstance(stmt_n.value, ast.Call)
+                and isinstance(stmt_n.value.func, ast.Name)
+            ):
+                continue
+            c_node = stmt_n.value
+            r_id = c_node.func.id
+            c_name = ""
+            c_deps = set()
+            for kw in c_node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    c_name = kw.value.value
+                elif kw.arg == "deps":
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            c_deps.add(sub.value)
+                elif (
+                    r_id in ("fx_packaged_binary", "fx_unittest_component")
+                    and kw.arg == "binary"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    packaged_bins.add(kw.value.value.lstrip(":"))
+                elif r_id == "fx_unittest_package" and kw.arg == "unit_tests":
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            packaged_bins.add(sub.value.lstrip(":"))
+                elif (
+                    r_id in ("wrap_host_rust_test", "host_test")
+                    and kw.arg in ("binary_name", "binary")
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    host_wrapped_tests.add(kw.value.value.lstrip(":"))
+            if c_name and r_id.startswith(("rustc_", "rust_")):
+                crate_deps[c_name] = c_deps
+
+        for stmt_n in tree_node.body:
+            if not (
+                isinstance(stmt_n, ast.Expr)
+                and isinstance(stmt_n.value, ast.Call)
+                and isinstance(stmt_n.value.func, ast.Name)
+            ):
+                continue
+            c_node = stmt_n.value
+            r_id = c_node.func.id
+            if r_id not in ("rustc_binary", "rust_binary", "rustc_test", "rust_test"):
+                continue
+            seg = ast.get_source_segment(source, stmt_n) or ""
+            if seg and re.sub(r"\s+", "", seg) in base_bazel_flat:
+                continue
+            t_name = ""
+            crate_ref = ""
+            tags_vals = set()
+            tcw_vals = set()
+            has_tcw = False
+            own_deps = set()
+            for kw in c_node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    t_name = kw.value.value
+                elif (
+                    kw.arg == "crate"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    crate_ref = kw.value.value.lstrip(":")
+                elif kw.arg == "tags":
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            tags_vals.add(sub.value)
+                elif kw.arg == "target_compatible_with":
+                    has_tcw = True
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            tcw_vals.add(sub.value)
+                        elif isinstance(sub, ast.Name):
+                            tcw_vals.add(sub.id)
+                elif kw.arg == "deps":
+                    for sub in ast.walk(kw.value):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            own_deps.add(sub.value)
+            if not t_name or is_preexisting_target_attr(r_id, t_name):
+                continue
+            eff_deps = own_deps | crate_deps.get(crate_ref, set())
+            target_only_used = sorted(eff_deps & fuchsia_only_deps)
+            if r_id in ("rustc_test", "rust_test"):
+                if (
+                    t_name in host_wrapped_tests
+                    or bool(tcw_vals & {"HOST_OS_CONSTRAINTS", "HOST_CONSTRAINTS"})
+                    or re.search(
+                        r'":' + re.escape(t_name) + r'\(\$host_toolchain\)"', gn_text
+                    )
+                ):
+                    continue
+                if (
+                    t_name in packaged_bins
+                    and target_only_used
+                    and "@platforms//os:fuchsia" not in tcw_vals
+                ):
+                    dep_str = ", ".join(f"`{d}`" for d in target_only_used)
+                    msg = (
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' is a Fuchsia "
+                        f"device test binary depending on target-only crates "
+                        f"({dep_str}) without "
+                        '`target_compatible_with = ["@platforms//os:fuchsia"]`. '
+                        "Without this constraint, Bazel includes the raw test binary "
+                        "in host wildcard test runs where target-only dependencies "
+                        "fail to build, and `bazel2gn` omits the `if (is_fuchsia)` "
+                        "guard in `BUILD.gn`."
+                    )
+                    rem = (
+                        "Add `target_compatible_with = [\"@platforms//os:fuchsia\"]` "
+                        f"to `{r_id}(name = \"{t_name}\")` "
+                        f"in '{rel_path}' and re-run `fx bazel2gn -d {pkg_dir}` if "
+                        "dual-building. `tags = [\"manual\"]` does not replace this "
+                        "constraint (keep a `manual` tag only if a Fuchsia test package "
+                        "wraps this `rustc_test` or the package has no "
+                        "`## BAZEL2GN SENTINEL`)."
+                    )
+                    _emit(
+                        findings,
+                        "missing_fuchsia_rust_test_constraints",
+                        "error",
+                        rel_path,
+                        getattr(c_node, "lineno", 1),
+                        msg,
+                        rem,
+                    )
+
+    # Check that fx_component and fx_test_component targets do not set manifest-only
+    # attributes (component_name, manifest, includes, restricted_features) or
+    # disabled/misplaced symbolic-macro attributes (is_test, test_realm, moniker,
+    # is_driver, or test_type on non-test fx_component).
+    def _emit_disabled_fx_component_attr(r_id, t_name, attr_name, lineno):
+        """Emit an error for symbolic-macro attributes set to None or wrong macro."""
+        if attr_name == "test_type":
+            detail = (
+                "`test_type` is only accepted on `fx_test_component`, never on "
+                "`fx_component` (`Error: no such attribute 'test_type' in "
+                "'fx_component' macro`)."
+            )
+            rem = (
+                f"If `{t_name}` is listed in the `test_components` of an `fx_package` in "
+                f"'{rel_path}', change `fx_component(name = \"{t_name}\")` to "
+                f"`fx_test_component` and re-run `fx bazel2gn -d {pkg_dir}` if "
+                "dual-building. Otherwise (its only users are GN test packages) delete the "
+                "Bazel target and its Bazel-only manifest/binary helpers and keep the GN "
+                "`fuchsia_test_component` hand-written above `## BAZEL2GN SENTINEL` (no "
+                "`# @bazel2gn:skip` twin): dropping `test_type` changes the GN template "
+                "(gn_target_type_parity) and an unpackaged `fx_test_component` is not a "
+                "test root (migration_sanity test_component_not_test_root)."
+            )
+        else:
+            detail = (
+                f"In `//build/bazel/rules/components:fx_component.bzl`, "
+                f"`{attr_name}` is explicitly disabled (`None`) on `{r_id}` and "
+                f"fails package loading (`Error: no such attribute '{attr_name}' "
+                f"in '{r_id}' macro`)."
+            )
+            rem = (
+                f"Remove `{attr_name}` from `{r_id}(name = \"{t_name}\")` in "
+                f"'{rel_path}' (for test components, use `fx_test_component` with "
+                f"`test_type` rather than `is_test`/`test_realm`) and re-run "
+                f"`fx bazel2gn -d {pkg_dir}` if dual-building."
+            )
+        _emit(
+            findings,
+            "unsupported_fx_component_attribute",
+            "error",
+            rel_path,
+            lineno,
+            f"Target '{t_name}' ({r_id}) in '{rel_path}' sets unsupported attribute "
+            f"`{attr_name}`. {detail}",
+            rem,
+        )
+
+    # Load live bazel2gn attribute allowlists from build/tools/bazel2gn/fx_component.go
+    # so upstream attribute removals or additions are enforced without manual list drift.
+    def _load_bazel2gn_component_allowlists() -> dict[str, set[str]]:
+        go_path = os.path.join(workdir, "build", "tools", "bazel2gn", "fx_component.go")
+        try:
+            go_src = open(go_path, encoding="utf-8").read()
+        except OSError:
+            return {}
+        var_to_rule = {
+            "allowedFxComponentAttrs": "fx_component",
+            "allowedFxComponentManifestAttrs": "fx_component_manifest",
+            "allowedFxCompiledManifestAttrs": "fx_compiled_manifest",
+            "allowedFxPackagedBinaryAttrs": "fx_packaged_binary",
+        }
+        allowlists: dict[str, set[str]] = {}
+        map_re = re.compile(
+            r"\b(allowedFx[A-Za-z]+Attrs)\s*=\s*map\[string\]bool\s*\{([^}]*)\}"
+        )
+        for m in map_re.finditer(go_src):
+            var_name, body = m.group(1), m.group(2)
+            rule_name = var_to_rule.get(var_name)
+            if not rule_name:
+                continue
+            attrs = set(re.findall(r'"([A-Za-z0-9_]+)"\s*:\s*true\b', body))
+            if attrs:
+                allowlists[rule_name] = attrs
+        if "fx_component" in allowlists:
+            allowlists["fx_test_component"] = allowlists["fx_component"] | {"test_type"}
+        return allowlists
+
+    # Check whether a Starlark statement or keyword argument carries # @bazel2gn:skip.
+    def _has_bazel2gn_skip_on_node(file_lines: list[str], node) -> bool:
+        start = max(1, getattr(node, "lineno", 1))
+        end = max(start, getattr(node, "end_lineno", start))
+        check_indices = range(max(0, start - 2), min(len(file_lines), end))
+        return any("@bazel2gn:skip" in file_lines[i] for i in check_indices)
+
+    def check_unsupported_fx_component_attrs(tree_node):
+        """Reject unsupported symbolic-macro and bazel2gn attributes on component rules."""
+        bz_full = os.path.join(workdir, rel_path)
+        try:
+            src_lines = open(bz_full, encoding="utf-8").read().splitlines()
+        except OSError:
+            src_lines = []
+        gn_rel = f"{pkg_dir}/BUILD.gn" if pkg_dir else "BUILD.gn"
+        gn_full = os.path.join(workdir, gn_rel)
+        gn_content = ""
+        if os.path.isfile(gn_full):
+            try:
+                gn_content = open(gn_full, encoding="utf-8").read()
+            except OSError:
+                gn_content = ""
+        sentinel_match = re.search(r"(?m)^##\s*BAZEL2GN SENTINEL", gn_content)
+        b2gn_allowlists = (
+            _load_bazel2gn_component_allowlists() if sentinel_match else {}
+        )
+
+        manifest_attrs_by_name: dict[str, set[str]] = {}
+        manifest_comp_name_by_name: dict[str, str] = {}
+        unskipped_fx_comp_deps: set[str] = set()
+        for stmt_n in tree_node.body:
+            if not (
+                isinstance(stmt_n, ast.Expr)
+                and isinstance(stmt_n.value, ast.Call)
+                and isinstance(stmt_n.value.func, ast.Name)
+            ):
+                continue
+            c_node = stmt_n.value
+            if c_node.func.id == "fx_component" and not _has_bazel2gn_skip_on_node(
+                src_lines, stmt_n
+            ):
+                for kw in c_node.keywords:
+                    if kw.arg in ("compiled_manifest", "deps") and not _has_bazel2gn_skip_on_node(
+                        src_lines, kw
+                    ):
+                        for sub in ast.walk(kw.value):
+                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                                if sub.value.startswith(":"):
+                                    unskipped_fx_comp_deps.add(sub.value.lstrip(":"))
+            if c_node.func.id not in ("fx_component_manifest", "fx_compiled_manifest"):
+                continue
+            m_name = ""
+            m_comp_name = ""
+            kw_names: set[str] = set()
+            for kw in c_node.keywords:
+                if not kw.arg:
+                    continue
+                kw_names.add(kw.arg)
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    m_name = kw.value.value
+                elif (
+                    kw.arg == "component_name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    m_comp_name = kw.value.value
+            if m_name:
+                manifest_attrs_by_name[m_name] = kw_names
+                manifest_comp_name_by_name[m_name] = m_comp_name or m_name
+
+        manifest_only_attrs = FX_COMPONENT_MANIFEST_ONLY_ATTRS
+        disabled_macro_attrs = FX_COMPONENT_DISABLED_MACRO_ATTRS
+        for stmt_n in tree_node.body:
+            if not (
+                isinstance(stmt_n, ast.Expr)
+                and isinstance(stmt_n.value, ast.Call)
+                and isinstance(stmt_n.value.func, ast.Name)
+            ):
+                continue
+            c_node = stmt_n.value
+            r_id = c_node.func.id
+            stmt_skipped = _has_bazel2gn_skip_on_node(src_lines, stmt_n)
+            t_name = ""
+            cm_target = ""
+            for kw in c_node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    t_name = kw.value.value
+                elif (
+                    kw.arg == "compiled_manifest"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    cm_target = kw.value.value.lstrip(":")
+
+            # Enforce live bazel2gn allowlists on un-skipped companion manifest/binary rules.
+            if (
+                r_id in ("fx_component_manifest", "fx_compiled_manifest", "fx_packaged_binary")
+                and r_id in b2gn_allowlists
+                and not stmt_skipped
+                and (r_id == "fx_compiled_manifest" or t_name in unskipped_fx_comp_deps)
+            ):
+                allowed_set = b2gn_allowlists[r_id]
+                for kw in c_node.keywords:
+                    if (
+                        not kw.arg
+                        or kw.arg in allowed_set
+                        or _has_bazel2gn_skip_on_node(src_lines, kw)
+                    ):
+                        continue
+                    kw_lineno = getattr(kw, "lineno", getattr(c_node, "lineno", 1))
+                    allowed_str = ", ".join(f"`{a}`" for a in sorted(allowed_set))
+                    msg = (
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' sets attribute "
+                        f"`{kw.arg}`, which `bazel2gn` does not support on `{r_id}` "
+                        f"(supported attributes: {allowed_str})."
+                    )
+                    rem = (
+                        f"Remove `{kw.arg}` from `{r_id}(name = \"{t_name}\")` in "
+                        f"'{rel_path}' (or move it to the rule that supports it) and "
+                        f"re-run `fx bazel2gn -d {pkg_dir}`."
+                    )
+                    _emit(
+                        findings,
+                        "unsupported_fx_component_attribute",
+                        "error",
+                        rel_path,
+                        kw_lineno,
+                        msg,
+                        rem,
+                    )
+
+            if r_id not in ("fx_component", "fx_test_component"):
+                continue
+            b2gn_comp_allowed = (
+                b2gn_allowlists.get(r_id) if not stmt_skipped else None
+            )
+            live_disabled_comp = (
+                DISABLED_SYMBOLIC_MACRO_ATTRS.get(r_id, ("", set()))[1]
+                | set(disabled_macro_attrs)
+            )
+            for kw in c_node.keywords:
+                kw_lineno = getattr(kw, "lineno", getattr(c_node, "lineno", 1))
+                if kw.arg in manifest_only_attrs:
+                    attr_name = kw.arg
+                    kw_val = (
+                        kw.value.value
+                        if isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        else ""
+                    )
+                    has_on_manifest = cm_target in manifest_attrs_by_name and (
+                        attr_name in manifest_attrs_by_name[cm_target]
+                        or (
+                            attr_name == "component_name"
+                            and bool(kw_val)
+                            and manifest_comp_name_by_name.get(cm_target) == kw_val
+                        )
+                    )
+                    msg = (
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' sets "
+                        f"`{attr_name}`, which neither `{r_id}` nor `bazel2gn` "
+                        f"supports (`Error: no such attribute '{attr_name}' in "
+                        f"'{r_id}' macro`; `bazel2gn doesn't support attribute "
+                        f'"{attr_name}" of {r_id}`). '
+                        "In `//build/bazel/rules/components:fx_component.bzl`, "
+                        f"`{attr_name}` is declared on the companion "
+                        "`fx_component_manifest` target referenced by "
+                        "`compiled_manifest`, never on `fx_component` or "
+                        "`fx_test_component` (do not add `# @bazel2gn:skip`)."
+                    )
+                    if has_on_manifest:
+                        rem = (
+                            f"Remove `{attr_name}` from `{r_id}(name = \"{t_name}\")` "
+                            f"in '{rel_path}' (companion manifest target "
+                            f"`:{cm_target}` already provides it) and re-run "
+                            f"`fx bazel2gn -d {pkg_dir}` if dual-building."
+                        )
+                    else:
+                        rem = (
+                            f"Move `{attr_name}` from `{r_id}(name = \"{t_name}\")` "
+                            "to its companion `fx_component_manifest` target "
+                            f"(`compiled_manifest`) in '{rel_path}', remove "
+                            f"`{attr_name}` from `{r_id}(name = \"{t_name}\")`, and "
+                            f"re-run `fx bazel2gn -d {pkg_dir}` if dual-building."
+                        )
+                    _emit(
+                        findings,
+                        "unsupported_fx_component_attribute",
+                        "error",
+                        rel_path,
+                        kw_lineno,
+                        msg,
+                        rem,
+                    )
+                    continue
+                if kw.arg in live_disabled_comp or (
+                    r_id == "fx_component" and kw.arg == "test_type"
+                ):
+                    _emit_disabled_fx_component_attr(r_id, t_name, kw.arg, kw_lineno)
+                    continue
+                if (
+                    b2gn_comp_allowed is not None
+                    and kw.arg
+                    and kw.arg not in b2gn_comp_allowed
+                    and not _has_bazel2gn_skip_on_node(src_lines, kw)
+                ):
+                    allowed_str = ", ".join(f"`{a}`" for a in sorted(b2gn_comp_allowed))
+                    msg = (
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' sets attribute "
+                        f"`{kw.arg}`, which `bazel2gn` does not support on `{r_id}` "
+                        f"(supported attributes: {allowed_str})."
+                    )
+                    rem = (
+                        f"Remove `{kw.arg}` from `{r_id}(name = \"{t_name}\")` in "
+                        f"'{rel_path}' (or move it to the companion "
+                        f"`fx_component_manifest` target if it is a manifest attribute) "
+                        f"and re-run `fx bazel2gn -d {pkg_dir}`."
+                    )
+                    _emit(
+                        findings,
+                        "unsupported_fx_component_attribute",
+                        "error",
+                        rel_path,
+                        kw_lineno,
+                        msg,
+                        rem,
+                    )
+
+        # Also check that dual-built BUILD.gn files do not retain stale component_name
+        # attributes on fuchsia_component / fuchsia_test_component blocks with cm_label
+        # below ## BAZEL2GN SENTINEL.
+        if sentinel_match:
+            sentinel_start_line = gn_content[: sentinel_match.start()].count("\n") + 1
+            post_sentinel = gn_content[sentinel_match.start() :]
+            comp_block_re = re.compile(
+                r'\b(fuchsia_(?:test_)?component)\(\s*"([^"]+)"\s*\)\s*\{([^}]*)\}',
+                re.DOTALL,
+            )
+            for m in comp_block_re.finditer(post_sentinel):
+                g_rule, g_name, g_body = m.group(1), m.group(2), m.group(3)
+                if "cm_label" in g_body and re.search(
+                    r"(?m)^\s*component_name\s*=", g_body
+                ):
+                    line_no = (
+                        sentinel_start_line
+                        + post_sentinel[: m.start()].count("\n")
+                    )
+                    msg = (
+                        f"Target '{g_name}' ({g_rule}) below `## BAZEL2GN SENTINEL` "
+                        f"in '{gn_rel}' sets both `cm_label` and `component_name`. "
+                        "`bazel2gn` sets `component_name` only on "
+                        "`fuchsia_component_manifest`, never on `fuchsia_component` "
+                        "or `fuchsia_test_component`."
+                    )
+                    rem = (
+                        f"Ensure `component_name` is removed from the corresponding "
+                        f"`fx_component` / `fx_test_component` in '{rel_path}' and "
+                        f"re-run `fx bazel2gn -d {pkg_dir}` to regenerate '{gn_rel}'."
+                    )
+                    _emit(
+                        findings,
+                        "unsupported_fx_component_attribute",
+                        "error",
+                        gn_rel,
+                        line_no,
+                        msg,
+                        rem,
+                    )
+
+    # Check that BUILD.bazel targets do not pass attributes disabled (`None`) in symbolic macros.
+    def check_disabled_symbolic_macro_attrs(tree_node):
+        if not DISABLED_SYMBOLIC_MACRO_ATTRS:
+            return
+        for stmt_n in tree_node.body:
+            if not (
+                isinstance(stmt_n, ast.Expr)
+                and isinstance(stmt_n.value, ast.Call)
+                and isinstance(stmt_n.value.func, ast.Name)
+            ):
+                continue
+            c_node = stmt_n.value
+            m_name = c_node.func.id
+            if m_name in ("fx_component", "fx_test_component"):
+                continue
+            entry = DISABLED_SYMBOLIC_MACRO_ATTRS.get(m_name)
+            if not entry:
+                continue
+            bzl_lbl, none_attrs = entry
+            t_name = ""
+            for kw in c_node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    t_name = kw.value.value
+                    break
+            for kw in c_node.keywords:
+                if not kw.arg or kw.arg not in none_attrs:
+                    continue
+                kw_lineno = getattr(kw, "lineno", getattr(c_node, "lineno", 1))
+                msg = (
+                    f"Target '{t_name}' ({m_name}) in '{rel_path}' sets attribute "
+                    f"`{kw.arg}`, which is explicitly disabled (`None`) in `{bzl_lbl}` "
+                    f"and fails package loading (`Error: no such attribute '{kw.arg}' "
+                    f"in '{m_name}' macro`)."
+                )
+                rem = (
+                    f"Remove `{kw.arg}` from `{m_name}(name = \"{t_name}\")` in "
+                    f"'{rel_path}' and re-run `fx bazel2gn -d {pkg_dir}` if "
+                    "dual-building."
+                )
+                _emit(
+                    findings,
+                    "unsupported_symbolic_macro_attribute",
+                    "error",
+                    rel_path,
+                    kw_lineno,
+                    msg,
+                    rem,
+                )
+
     check_single_use_private_vars(tree)
     check_wrap_host_rust_test_naming(tree, base_gn_text)
     check_unnecessary_test_check_cfg_flags(tree)
@@ -2775,6 +4025,9 @@ for rel_path, full_path in bazel_files:
     check_commented_out_deps(tree)
     check_host_constraints_parity(tree, base_gn_text)
     check_host_tool_transitive_constraints(tree)
+    check_fuchsia_only_rust_bin_and_test_attrs(tree, base_gn_text)
+    check_unsupported_fx_component_attrs(tree)
+    check_disabled_symbolic_macro_attrs(tree)
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -3198,6 +4451,29 @@ for rel_path, full_path in bazel_files:
         "wrap_host_rust_test",
     }
 
+    # Collect fx_test_component names referenced as ":name" (or "name") from any
+    # fx_package(test_components = [...]) in this file; bazel2gn translates those.
+    def _packaged_test_component_names(mod) -> set[str]:
+        names: set[str] = set()
+        for node in ast.walk(mod):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "fx_package"
+            ):
+                continue
+            for kw in node.keywords:
+                if kw.arg != "test_components":
+                    continue
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        lbl = sub.value.strip()
+                        if lbl.startswith(":"):
+                            names.add(lbl[1:])
+                        elif ":" not in lbl and "/" not in lbl:
+                            names.add(lbl)
+        return names
+
     def check_redundant_bazel2gn_overwrites() -> set[int]:
         tp_map: dict[str, str] = {}
         tp_path = os.path.join(
@@ -3210,6 +4486,11 @@ for rel_path, full_path in bazel_files:
                 tp_map = {str(k).strip(): str(v).strip() for k, v in raw_tp.items()}
         except OSError:
             pass
+
+        # fx_test_component has no standalone GN equivalent, but bazel2gn DOES translate it
+        # (to fuchsia_test_component) when an fx_package in the same file lists it in
+        # test_components, so overwrites inside such components are not redundant.
+        packaged_test_components = _packaged_test_component_names(tree)
 
         untranslated_spans: list[tuple[int, int, str, str, bool]] = []
         visibility_spans: list[tuple[int, int, str, str, bool]] = []
@@ -3246,7 +4527,12 @@ for rel_path, full_path in bazel_files:
                     idx -= 1
                     continue
                 break
-            if rule_name in untranslated_bazel2gn_rules or is_skipped:
+            is_packaged_test_component = (
+                rule_name == "fx_test_component" and t_name in packaged_test_components
+            )
+            if (
+                rule_name in untranslated_bazel2gn_rules and not is_packaged_test_component
+            ) or is_skipped:
                 untranslated_spans.append(
                     (stmt.lineno, end_line, rule_name, t_name, is_skipped)
                 )
@@ -3351,6 +4637,15 @@ for rel_path, full_path in bazel_files:
             )
             if enclosing is None and not is_tp_mapped:
                 continue
+            if is_tp_mapped and pkg_dir in target_dirs:
+                # In target dirs, cc_header_deps_and_annotations
+                # redundant_builtin_label_directive already reports a new directive that
+                # overrides a third_party_target_map.json label (also inside untranslated or
+                # skipped targets, where the remediation is the same: remove the directive);
+                # only keep the downstream path_overwrite suppression here so the line is not
+                # reported twice.
+                flagged.add(lno)
+                continue
 
             reasons: list[str] = []
             if enclosing is not None:
@@ -3373,7 +4668,9 @@ for rel_path, full_path in bazel_files:
                     f"`# @bazel2gn:{directive}:{gn_spec_val}` annotation because "
                     + " and ".join(reasons)
                     + ".", f"Remove the `# @bazel2gn:{directive}:{gn_spec_val}` comment on "
-                    f"line {lno} of '{rel_path}'.")
+                    f"line {lno} of '{rel_path}', re-run `fx bazel2gn -d {pkg_dir}` (which "
+                    "translates mapped external repository labels to the exact GN target "
+                    "automatically), and set `disputed_findings` to `[]`.")
         return flagged
 
     redundant_overwrite_lines = check_redundant_bazel2gn_overwrites()
@@ -3417,11 +4714,35 @@ for rel_path, full_path in bazel_files:
             #    and //<pkg> is not a pure forwarding group to :<bz_target>
             # 2) Same-package C/C++ library for a GN-only *_static wrapper (not a missing FIDL *_rust_next binding)
             # 3) Package-local forwarding group("...") in BUILD.gn that forwards to //<bz_pkg>
+            # 4) A cc_link_stub_from_ifs_file target in //<bz_pkg> whose ifs_file lives in
+            #    the overwritten GN target's package
+            def _is_ifs_link_stub_for_gn_label(stub_pkg: str, stub_name: str, gn_lbl: str) -> bool:
+                if not gn_lbl.startswith("//"):
+                    return False
+                gn_pkg = gn_lbl[2:].split(":", 1)[0].strip("/")
+                if not gn_pkg:
+                    return False
+                stub_bz = os.path.join(workdir, stub_pkg, "BUILD.bazel")
+                if not os.path.isfile(stub_bz):
+                    return False
+                try:
+                    with open(stub_bz, encoding="utf-8") as sf:
+                        stub_txt = sf.read()
+                except OSError:
+                    return False
+                return (
+                    "cc_link_stub_from_ifs_file" in stub_txt
+                    and f'name = "{stub_name}"' in stub_txt
+                    and f'"//{gn_pkg}:' in stub_txt
+                )
+
             is_missing_fidl_binding = bool(re.search(r":.+_(?:rust_next|rust|cpp|hlcpp|banjo)\b", gl))
             related = False
             if gl == f"//{bz_pkg}" and has_colon:
                 related = True
             elif gl.startswith(f"//{bz_pkg}:") and not is_missing_fidl_binding:
+                related = True
+            elif _is_ifs_link_stub_for_gn_label(bz_pkg, bz_target, gl):
                 related = True
             elif gl.startswith(":"):
                 gn_local = gl[1:]
@@ -3633,64 +4954,386 @@ check_cml_shard_targets(starlark_rels)
 check_new_starlark_copyright_headers(starlark_rels)
 
 
+# Resolve (target_name, gn_output_name) for a compiled_action(tool = ...) label.
+def _resolve_compiled_action_tool_output_name(cur_pkg, tool_lbl):
+    if tool_lbl.startswith("@"):
+        return "", ""
+    if tool_lbl.startswith("//"):
+        pkg_part, has_c, t_part = tool_lbl[2:].partition(":")
+        t_pkg = pkg_part.strip("/")
+        t_name = t_part if has_c else os.path.basename(t_pkg)
+    else:
+        t_pkg = cur_pkg
+        t_name = tool_lbl.lstrip(":")
+    if not t_name:
+        return "", ""
+    cand_bz = os.path.join(workdir, t_pkg, "BUILD.bazel") if t_pkg else ""
+    if not cand_bz or not os.path.isfile(cand_bz):
+        return t_name, t_name
+    try:
+        with open(cand_bz, "r", encoding="utf-8") as f:
+            bz_src = f.read()
+        bz_tree = ast.parse(bz_src, filename=cand_bz)
+    except Exception:
+        return t_name, t_name
+    for node in ast.walk(bz_tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            continue
+        r_id = node.func.id
+        if r_id not in (
+            "rustc_binary",
+            "rust_binary",
+            "fx_cc_binary",
+            "cc_binary",
+            "go_binary",
+            "py_binary",
+        ):
+            continue
+        k_strs = {
+            kw.arg: kw.value.value
+            for kw in node.keywords
+            if kw.arg
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        }
+        if k_strs.get("name") != t_name:
+            continue
+        if r_id in ("rustc_binary", "rust_binary"):
+            gn_out = (
+                k_strs.get("binary_name")
+                or k_strs.get("crate_name")
+                or t_name.replace("-", "_")
+            )
+        else:
+            gn_out = k_strs.get("output_name") or k_strs.get("binary_name") or t_name
+        return t_name, gn_out
+    return t_name, t_name
+
+
+# Audit compiled_action() target invocations in a BUILD / BUILD.bazel file.
+def _check_compiled_action_build_targets(rel, st_src, st_tree, loc_re):
+    base_flat = re.sub(
+        r"\s+", "", "\n".join(git_lines(["show", f"{change_base}:{rel}"]))
+    )
+    st_lines = st_src.splitlines()
+    cur_pkg = os.path.dirname(rel).strip("/")
+    for node in ast.walk(st_tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "compiled_action"
+        ):
+            continue
+        seg = ast.get_source_segment(st_src, node) or ""
+        if seg and base_flat and re.sub(r"\s+", "", seg) in base_flat:
+            continue
+        ca_name = ""
+        depfile_val = ""
+        tool_val = ""
+        tool_out_val = ""
+        tool_out_line = getattr(node, "lineno", 1)
+        unannotated_deps = set()
+        all_deps = set()
+        args_nodes = []
+        for kw in node.keywords:
+            if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                ca_name = str(kw.value.value)
+            elif kw.arg == "depfile" and isinstance(kw.value, ast.Constant):
+                depfile_val = str(kw.value.value)
+            elif kw.arg == "tool" and isinstance(kw.value, ast.Constant):
+                tool_val = str(kw.value.value)
+            elif kw.arg == "tool_output_name" and isinstance(kw.value, ast.Constant):
+                tool_out_val = str(kw.value.value)
+                tool_out_line = kw.lineno
+            elif kw.arg == "deps":
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        dlbl = sub.value
+                        dline = (
+                            st_lines[sub.lineno - 1]
+                            if 1 <= getattr(sub, "lineno", 0) <= len(st_lines)
+                            else ""
+                        )
+                        forms = {dlbl}
+                        if not dlbl.startswith(("//", "@")):
+                            bare = dlbl.lstrip(":")
+                            forms.update({bare, ":" + bare})
+                        all_deps.update(forms)
+                        if "@bazel2gn:path_overwrite:" not in dline:
+                            unannotated_deps.update(forms)
+            elif kw.arg == "args":
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        args_nodes.append(sub)
+        depfile_forms = (
+            {depfile_val, depfile_val.lstrip(":"), ":" + depfile_val.lstrip(":")}
+            if depfile_val
+            else set()
+        )
+        for a_node in args_nodes:
+            aline = (
+                st_lines[a_node.lineno - 1]
+                if 1 <= getattr(a_node, "lineno", 0) <= len(st_lines)
+                else ""
+            )
+            if "@bazel2gn:raw_overwrite:" in aline:
+                continue
+            for m in loc_re.finditer(a_node.value):
+                ref_lbl = m.group(1)
+                if depfile_forms and ref_lbl in depfile_forms:
+                    clean_df = depfile_val.lstrip(":")
+                    msg = (
+                        f"Target '{ca_name}' (compiled_action) references depfile "
+                        f"'{depfile_val}' via `{m.group(0)}` in `args`. `depfile` is "
+                        "a string attribute unused by Bazel and forwarded to GN by "
+                        "bazel2gn, so `$(location ...)` / `$(execpath ...)` cannot "
+                        "expand it in Bazel."
+                    )
+                    rem = (
+                        f"Replace `{m.group(0)}` with `$(RULEDIR)/{clean_df}` in "
+                        f"`args` of `{ca_name}` in '{rel}' (`bazel2gn` translates "
+                        "`$(RULEDIR)` to `rebase_path(target_gen_dir, root_build_dir)`)."
+                    )
+                    _emit(
+                        findings,
+                        "compiled_action_depfile_location_substitution",
+                        "error",
+                        rel,
+                        getattr(a_node, "lineno", node.lineno),
+                        msg,
+                        rem,
+                    )
+                elif ref_lbl in unannotated_deps or ref_lbl in all_deps:
+                    msg = (
+                        f"Target '{ca_name}' (compiled_action) references `deps` "
+                        f"entry '{ref_lbl}' via `{m.group(0)}` in `args`. "
+                        "`compiled_action` only expands `$(location ...)` for `srcs` "
+                        "and `outs`, and `bazel2gn` rejects un-annotated `deps` "
+                        "labels in `args`."
+                    )
+                    rem = (
+                        f"Move '{ref_lbl}' from `deps` to `srcs` in `{ca_name}` in "
+                        f"'{rel}' (adding `# @bazel2gn:path_overwrite:<gn_path>` if "
+                        "its GN path differs), or avoid `$(location ...)` on `deps`."
+                    )
+                    _emit(
+                        findings,
+                        "compiled_action_deps_location_substitution",
+                        "error",
+                        rel,
+                        getattr(a_node, "lineno", node.lineno),
+                        msg,
+                        rem,
+                    )
+        if tool_val:
+            t_name, gn_out = _resolve_compiled_action_tool_output_name(cur_pkg, tool_val)
+            if t_name and gn_out and gn_out != t_name and not tool_out_val:
+                msg = (
+                    f"Target '{ca_name}' (compiled_action) uses `tool = "
+                    f"\"{tool_val}\"` whose GN output filename is `{gn_out}` "
+                    f"(different from target name `{t_name}`), but omits "
+                    f"`tool_output_name = \"{gn_out}\"` (`bazel2gn` does not "
+                    "auto-infer `tool_output_name`)."
+                )
+                rem = (
+                    f"Add `tool_output_name = \"{gn_out}\"` to `{ca_name}` in "
+                    f"'{rel}' and re-run `fx bazel2gn -d {cur_pkg}`."
+                )
+                _emit(
+                    findings,
+                    "compiled_action_missing_tool_output_name",
+                    "error",
+                    rel,
+                    getattr(node, "lineno", 1),
+                    msg,
+                    rem,
+                )
+            elif t_name and tool_out_val and tool_out_val == t_name:
+                msg = (
+                    f"Target '{ca_name}' (compiled_action) sets "
+                    f"`tool_output_name = \"{tool_out_val}\"` matching the target "
+                    f"name of `tool = \"{tool_val}\"`, which is already the default."
+                )
+                rem = (
+                    f"Remove `tool_output_name = \"{tool_out_val}\"` from "
+                    f"`{ca_name}` in '{rel}'."
+                )
+                _emit(
+                    findings,
+                    "redundant_default_attribute",
+                    "error",
+                    rel,
+                    tool_out_line,
+                    msg,
+                    rem,
+                )
+
+
+# Audit Starlark action rule definitions under build/bazel/rules/ when modified.
+def _check_starlark_rule_action_hygiene(rel, bzl_txt):
+    # Reject declaring a GN-only bazel2gn-forwarded attribute as attr.output in any .bzl rule.
+    gn_only_out_re = re.compile(
+        r'"([a-z_][a-z0-9_]*)"\s*:\s*attr\.output(?:_list)?\([^)]*'
+        r"unused by Bazel[^)]*forwarded to GN",
+        re.S | re.I,
+    )
+    for m in gn_only_out_re.finditer(bzl_txt):
+        attr_name = m.group(1)
+        lineno = bzl_txt.count("\n", 0, m.start()) + 1
+        msg = (
+            f"'{rel}' declares GN-only forwarded attribute `{attr_name}` as "
+            "`attr.output` / `attr.output_list`, forcing Bazel actions to write a file "
+            "that Bazel ignores."
+        )
+        rem = (
+            f"Declare `{attr_name}` as `attr.string` in '{rel}', document it as unused "
+            "by Bazel and forwarded to GN by `bazel2gn`, and omit it from Bazel action "
+            "`outputs`."
+        )
+        _emit(findings, "gn_only_attr_declared_as_bazel_output", "error", rel, lineno, msg, rem)
+
+    if rel != "build/bazel/rules/compiled_action.bzl":
+        return
+    if (
+        "ctx.attr.deps" in bzl_txt.split("ctx.actions.run")[0]
+        or re.search(r"`srcs`,\s*`deps`", bzl_txt)
+        or re.search(
+            r'"deps"\s*:\s*attr\.label_list\([^)]*\$\(location', bzl_txt, re.S
+        )
+    ):
+        msg = (
+            f"'{rel}' includes `deps` in `ctx.expand_location` targets or documents "
+            "`deps` as supported in `$(location ...)`. `deps` are plain action inputs "
+            "and `bazel2gn` cannot translate an un-annotated `deps` label in `args` to "
+            "its GN output path."
+        )
+        rem = (
+            f"In '{rel}', pass `targets = ctx.attr.srcs` directly to "
+            "`ctx.expand_location` (without `ctx.attr.deps`), and remove `deps` from "
+            "the `$(location ...)` documentation at the top of the file and in the "
+            "`deps` docstring."
+        )
+        _emit(
+            findings,
+            "compiled_action_bzl_deps_in_expand_location",
+            "error",
+            rel,
+            54,
+            msg,
+            rem,
+        )
+    if (
+        re.search(r'"depfile"\s*:\s*attr\.output\b', bzl_txt)
+        or "ctx.outputs.depfile" in bzl_txt
+        or re.search(r"`outs`,\s*or\s*`depfile`", bzl_txt)
+    ):
+        msg = (
+            f"'{rel}' declares `depfile` as `attr.output` / action output or lists "
+            "`depfile` under `$(location ...)`. Fuchsia's Bazel build does not consume "
+            "depfiles, so declaring `depfile` as a Bazel output requires tools to write "
+            "a file Bazel ignores."
+        )
+        rem = (
+            f"In '{rel}', change `depfile` to `attr.string` documented as unused by "
+            "Bazel and forwarded to GN `compiled_action()` by `bazel2gn`, remove "
+            "`ctx.outputs.depfile` from `_compiled_action_impl` so "
+            "`outputs = ctx.outputs.outs`, and drop `depfile` from the "
+            "`$(location ...)` list in the module docstring (pass `$(RULEDIR)/<depfile>` "
+            "in `args` instead)."
+        )
+        _emit(
+            findings,
+            "compiled_action_bzl_depfile_output",
+            "error",
+            rel,
+            126,
+            msg,
+            rem,
+        )
+
+
+# Audit build/tools/bazel2gn/compiled_action.go and companion docs when modified.
+def _check_bazel2gn_compiled_action_converter():
+    ca_go = "build/tools/bazel2gn/compiled_action.go"
+    if ca_go not in changed or not os.path.isfile(os.path.join(workdir, ca_go)):
+        return
+    go_txt = open(os.path.join(workdir, ca_go), encoding="utf-8").read()
+    b2gn_go_path = os.path.join(workdir, "build/tools/bazel2gn/bazel2gn.go")
+    b2gn_txt = (
+        open(b2gn_go_path, encoding="utf-8").read()
+        if os.path.isfile(b2gn_go_path)
+        else ""
+    )
+    doc_txts = []
+    for doc_rel in ("build/tools/bazel2gn/README.md", "build/tools/bazel2gn/AGENTS.md"):
+        doc_path = os.path.join(workdir, doc_rel)
+        if os.path.isfile(doc_path):
+            doc_txts.append(open(doc_path, encoding="utf-8").read())
+    combined_docs = "\n".join(doc_txts)
+    claims_auto_infer = False
+    for line in combined_docs.splitlines():
+        if "tool_output_name" in line and re.search(r"\binfer\w*\b", line, re.I):
+            if not re.search(r"\b(?:not|never|no|without)\b[^.\n]*\binfer", line, re.I):
+                claims_auto_infer = True
+                break
+    if (
+        "resolveCompiledActionTargets" in go_txt
+        or "hasRawToolOutputNameAttr" in go_txt
+        or "rawToolOutputNameRE" in go_txt
+        or "resolveCompiledActionTargets" in b2gn_txt
+        or claims_auto_infer
+    ):
+        msg = (
+            f"'{ca_go}' (or companion bazel2gn files) implements or documents "
+            "same-file `tool_output_name` auto-inference, adding a whole-file rewrite "
+            "pass when `tool_output_name` should be specified explicitly."
+        )
+        rem = (
+            f"Remove same-file `tool_output_name` inference passes from '{ca_go}' and "
+            "'build/tools/bazel2gn/bazel2gn.go', and rely solely on explicit "
+            "`tool_output_name` attributes in `compiled_action()`."
+        )
+        _emit(
+            findings,
+            "bazel2gn_compiled_action_tool_output_name_inference",
+            "error",
+            ca_go,
+            97,
+            msg,
+            rem,
+        )
+    if (
+        not re.search(r'case\s+"deps"|case\s+"srcs",\s*"deps"', go_txt)
+        or "path_overwrite" not in go_txt
+    ):
+        msg = (
+            f"'{ca_go}' does not inspect `deps` in `compiledActionPaths` to reject "
+            "`$(location <label>)` / `$(execpath <label>)` on un-annotated `deps` "
+            "entries in `compiledActionArgToGN`."
+        )
+        rem = (
+            f"In `compiledActionPaths` in '{ca_go}', collect `deps` labels (both `:x` "
+            "and `x` forms) that lack `@bazel2gn:path_overwrite`, map path-overwritten "
+            "`deps` entries the same way as path-overwritten `srcs`, and in "
+            "`compiledActionArgToGN` return an error when an arg's label refers to an "
+            "un-annotated `deps` entry. Update doc comments in `compiled_action.go`, "
+            "`compiled_action.bzl`, and `README.md` to match."
+        )
+        _emit(
+            findings,
+            "bazel2gn_compiled_action_unannotated_deps_location",
+            "error",
+            ca_go,
+            392,
+            msg,
+            rem,
+        )
+
+
 # Check compiled_action() target hygiene in BUILD.bazel files and rule/converter invariants
-# when build/bazel/rules/compiled_action.bzl or build/tools/bazel2gn/* is modified.
+# when build/bazel/rules/*.bzl or build/tools/bazel2gn/* is modified.
 def check_compiled_action_hygiene(starlark_files):
     loc_re = re.compile(r"\$\((?:location|execpath)\s+([^()\s]+)\s*\)")
-
-    def resolve_tool_gn_output_name(cur_pkg, tool_lbl):
-        if tool_lbl.startswith("@"):
-            return "", ""
-        if tool_lbl.startswith("//"):
-            pkg_part, has_c, t_part = tool_lbl[2:].partition(":")
-            t_pkg = pkg_part.strip("/")
-            t_name = t_part if has_c else os.path.basename(t_pkg)
-        else:
-            t_pkg = cur_pkg
-            t_name = tool_lbl.lstrip(":")
-        if not t_name:
-            return "", ""
-        cand_bz = os.path.join(workdir, t_pkg, "BUILD.bazel") if t_pkg else ""
-        if not cand_bz or not os.path.isfile(cand_bz):
-            return t_name, t_name
-        try:
-            with open(cand_bz, "r", encoding="utf-8") as f:
-                bz_src = f.read()
-            bz_tree = ast.parse(bz_src, filename=cand_bz)
-        except Exception:
-            return t_name, t_name
-        for node in ast.walk(bz_tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
-                continue
-            r_id = node.func.id
-            if r_id not in (
-                "rustc_binary",
-                "rust_binary",
-                "fx_cc_binary",
-                "cc_binary",
-                "go_binary",
-                "py_binary",
-            ):
-                continue
-            k_strs = {
-                kw.arg: kw.value.value
-                for kw in node.keywords
-                if kw.arg
-                and isinstance(kw.value, ast.Constant)
-                and isinstance(kw.value.value, str)
-            }
-            if k_strs.get("name") != t_name:
-                continue
-            if r_id in ("rustc_binary", "rust_binary"):
-                gn_out = (
-                    k_strs.get("binary_name")
-                    or k_strs.get("crate_name")
-                    or t_name.replace("-", "_")
-                )
-            else:
-                gn_out = k_strs.get("output_name") or k_strs.get("binary_name") or t_name
-            return t_name, gn_out
-        return t_name, t_name
 
     # 1. Check compiled_action() target invocations in BUILD.bazel files.
     for rel in sorted(starlark_files):
@@ -3702,367 +5345,752 @@ def check_compiled_action_hygiene(starlark_files):
             st_tree = ast.parse(st_src, filename=rel)
         except Exception:
             continue
-        base_flat = re.sub(
-            r"\s+", "", "\n".join(git_lines(["show", f"{change_base}:{rel}"]))
-        )
-        st_lines = st_src.splitlines()
-        cur_pkg = os.path.dirname(rel).strip("/")
-        for node in ast.walk(st_tree):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "compiled_action"
-            ):
-                continue
-            seg = ast.get_source_segment(st_src, node) or ""
-            if seg and base_flat and re.sub(r"\s+", "", seg) in base_flat:
-                continue
-            ca_name = ""
-            depfile_val = ""
-            tool_val = ""
-            tool_out_val = ""
-            tool_out_line = getattr(node, "lineno", 1)
-            unannotated_deps = set()
-            all_deps = set()
-            args_nodes = []
-            for kw in node.keywords:
-                if kw.arg == "name" and isinstance(kw.value, ast.Constant):
-                    ca_name = str(kw.value.value)
-                elif kw.arg == "depfile" and isinstance(kw.value, ast.Constant):
-                    depfile_val = str(kw.value.value)
-                elif kw.arg == "tool" and isinstance(kw.value, ast.Constant):
-                    tool_val = str(kw.value.value)
-                elif kw.arg == "tool_output_name" and isinstance(kw.value, ast.Constant):
-                    tool_out_val = str(kw.value.value)
-                    tool_out_line = kw.lineno
-                elif kw.arg == "deps":
-                    for sub in ast.walk(kw.value):
-                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            dlbl = sub.value
-                            dline = (
-                                st_lines[sub.lineno - 1]
-                                if 1 <= getattr(sub, "lineno", 0) <= len(st_lines)
-                                else ""
-                            )
-                            forms = {dlbl}
-                            if not dlbl.startswith(("//", "@")):
-                                bare = dlbl.lstrip(":")
-                                forms.update({bare, ":" + bare})
-                            all_deps.update(forms)
-                            if "@bazel2gn:path_overwrite:" not in dline:
-                                unannotated_deps.update(forms)
-                elif kw.arg == "args":
-                    for sub in ast.walk(kw.value):
-                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            args_nodes.append(sub)
-            depfile_forms = (
-                {depfile_val, depfile_val.lstrip(":"), ":" + depfile_val.lstrip(":")}
-                if depfile_val
-                else set()
-            )
-            for a_node in args_nodes:
-                aline = (
-                    st_lines[a_node.lineno - 1]
-                    if 1 <= getattr(a_node, "lineno", 0) <= len(st_lines)
-                    else ""
-                )
-                if "@bazel2gn:raw_overwrite:" in aline:
-                    continue
-                for m in loc_re.finditer(a_node.value):
-                    ref_lbl = m.group(1)
-                    if depfile_forms and ref_lbl in depfile_forms:
-                        clean_df = depfile_val.lstrip(":")
-                        _emit(findings, "compiled_action_depfile_location_substitution", "error", rel, getattr(a_node, "lineno", node.lineno), f"Target '{ca_name}' (compiled_action) references depfile "
-                                f"'{depfile_val}' via `{m.group(0)}` in `args`. `depfile` is "
-                                "a string attribute unused by Bazel and forwarded to GN by "
-                                "bazel2gn, so `$(location ...)` / `$(execpath ...)` cannot "
-                                "expand it in Bazel.", f"Replace `{m.group(0)}` with `$(RULEDIR)/{clean_df}` in "
-                                f"`args` of `{ca_name}` in '{rel}' (`bazel2gn` translates "
-                                "`$(RULEDIR)` to `rebase_path(target_gen_dir, root_build_dir)`).")
-                    elif ref_lbl in all_deps:
-                        _emit(findings, "compiled_action_deps_location_substitution", "error", rel, getattr(a_node, "lineno", node.lineno), f"Target '{ca_name}' (compiled_action) references `deps` "
-                                f"entry '{ref_lbl}' via `{m.group(0)}` in `args`. "
-                                "`compiled_action` only expands `$(location ...)` for `srcs` "
-                                "and `outs`, and `bazel2gn` rejects un-annotated `deps` "
-                                "labels in `args`.", f"Move '{ref_lbl}' from `deps` to `srcs` in `{ca_name}` in "
-                                f"'{rel}' (adding `# @bazel2gn:path_overwrite:<gn_path>` if "
-                                "its GN path differs), or avoid `$(location ...)` on `deps`.")
-            if tool_val:
-                t_name, gn_out = resolve_tool_gn_output_name(cur_pkg, tool_val)
-                if t_name and gn_out and gn_out != t_name and not tool_out_val:
-                    _emit(findings, "compiled_action_missing_tool_output_name", "error", rel, getattr(node, "lineno", 1), f"Target '{ca_name}' (compiled_action) uses `tool = "
-                            f"\"{tool_val}\"` whose GN output filename is `{gn_out}` "
-                            f"(different from target name `{t_name}`), but omits "
-                            f"`tool_output_name = \"{gn_out}\"` (`bazel2gn` does not "
-                            "auto-infer `tool_output_name`).", f"Add `tool_output_name = \"{gn_out}\"` to `{ca_name}` in "
-                            f"'{rel}' and re-run `fx bazel2gn -d {cur_pkg}`.")
-                elif t_name and tool_out_val and tool_out_val == t_name:
-                    _emit(findings, "redundant_default_attribute", "error", rel, tool_out_line, f"Target '{ca_name}' (compiled_action) sets "
-                            f"`tool_output_name = \"{tool_out_val}\"` matching the target "
-                            f"name of `tool = \"{tool_val}\"`, which is already the default.", f"Remove `tool_output_name = \"{tool_out_val}\"` from "
-                            f"`{ca_name}` in '{rel}'.")
+        _check_compiled_action_build_targets(rel, st_src, st_tree, loc_re)
 
-    # 2. Check build/bazel/rules/compiled_action.bzl when modified in the change.
-    ca_bzl = "build/bazel/rules/compiled_action.bzl"
-    if ca_bzl in changed and os.path.isfile(os.path.join(workdir, ca_bzl)):
-        bzl_txt = open(os.path.join(workdir, ca_bzl), encoding="utf-8").read()
+    # 2. Check modified Starlark rule files under build/bazel/rules/.
+    for ch_rel in sorted(changed):
         if (
-            "ctx.attr.deps" in bzl_txt.split("ctx.actions.run")[0]
-            or re.search(r"`srcs`,\s*`deps`", bzl_txt)
-            or re.search(
-                r'"deps"\s*:\s*attr\.label_list\([^)]*\$\(location', bzl_txt, re.S
-            )
+            ch_rel.startswith("build/bazel/rules/")
+            and ch_rel.endswith(".bzl")
+            and os.path.isfile(os.path.join(workdir, ch_rel))
         ):
-            _emit(findings, "compiled_action_bzl_deps_in_expand_location", "error", ca_bzl, 54, f"'{ca_bzl}' includes `deps` in `ctx.expand_location` targets or "
-                    "documents `deps` as supported in `$(location ...)`. `deps` are plain "
-                    "action inputs and `bazel2gn` cannot translate an un-annotated `deps` "
-                    "label in `args` to its GN output path.", f"In '{ca_bzl}', pass `targets = ctx.attr.srcs` directly to "
-                    "`ctx.expand_location` (removing `location_targets = ctx.attr.srcs + "
-                    "ctx.attr.deps`), and remove `deps` from the `$(location ...)` "
-                    "documentation at the top of the file and in the `deps` docstring.")
-        if (
-            re.search(r'"depfile"\s*:\s*attr\.output\b', bzl_txt)
-            or "ctx.outputs.depfile" in bzl_txt
-            or re.search(r"`outs`,\s*or\s*`depfile`", bzl_txt)
-        ):
-            _emit(findings, "compiled_action_bzl_depfile_output", "error", ca_bzl, 126, f"'{ca_bzl}' declares `depfile` as `attr.output` / action output or "
-                    "lists `depfile` under `$(location ...)`. Fuchsia's Bazel build does "
-                    "not consume depfiles, so declaring `depfile` as a Bazel output "
-                    "requires tools to write a file Bazel ignores.", f"In '{ca_bzl}', change `depfile` to `attr.string` documented as unused "
-                    "by Bazel and forwarded to GN `compiled_action()` by `bazel2gn`, remove "
-                    "`ctx.outputs.depfile` from `_compiled_action_impl` so `outputs = "
-                    "ctx.outputs.outs`, and drop `depfile` from the `$(location ...)` list "
-                    "in the module docstring (pass `$(RULEDIR)/<depfile>` in `args` instead).")
+            bzl_txt = open(os.path.join(workdir, ch_rel), encoding="utf-8").read()
+            _check_starlark_rule_action_hygiene(ch_rel, bzl_txt)
 
     # 3. Check build/tools/bazel2gn/ compiled_action converter invariants when modified.
-    ca_go = "build/tools/bazel2gn/compiled_action.go"
-    if ca_go in changed and os.path.isfile(os.path.join(workdir, ca_go)):
-        go_txt = open(os.path.join(workdir, ca_go), encoding="utf-8").read()
-        b2gn_go_path = os.path.join(workdir, "build/tools/bazel2gn/bazel2gn.go")
-        b2gn_txt = (
-            open(b2gn_go_path, encoding="utf-8").read()
-            if os.path.isfile(b2gn_go_path)
-            else ""
-        )
-        readme_path = os.path.join(workdir, "build/tools/bazel2gn/README.md")
-        readme_txt = (
-            open(readme_path, encoding="utf-8").read()
-            if os.path.isfile(readme_path)
-            else ""
-        )
-        agents_path = os.path.join(workdir, "build/tools/bazel2gn/AGENTS.md")
-        agents_txt = (
-            open(agents_path, encoding="utf-8").read()
-            if os.path.isfile(agents_path)
-            else ""
-        )
-        if (
-            "resolveCompiledActionTargets" in go_txt
-            or "hasRawToolOutputNameAttr" in go_txt
-            or "rawToolOutputNameRE" in go_txt
-            or "resolveCompiledActionTargets" in b2gn_txt
-            or re.search(
-                r"infer\w*[^.\n]*tool_output_name|tool_output_name[^.\n]*infer\w*",
-                readme_txt + "\n" + agents_txt,
-                re.I,
-            )
-        ):
-            _emit(findings, "bazel2gn_compiled_action_tool_output_name_inference", "error", ca_go, 97, f"'{ca_go}' (or companion bazel2gn files) implements or documents "
-                    "same-file `tool_output_name` auto-inference "
-                    "(`resolveCompiledActionTargets`), adding a whole-file rewrite pass "
-                    "when `tool_output_name` should be specified explicitly.", "Remove `hasRawToolOutputNameAttr`, `rawToolOutputNameRE`, and "
-                    f"`resolveCompiledActionTargets` from '{ca_go}', remove the "
-                    "`resolveCompiledActionTargets` call from "
-                    "'build/tools/bazel2gn/bazel2gn.go', remove "
-                    "`TestCompiledActionFileToGN` from "
-                    "'build/tools/bazel2gn/compiled_action_test.go', and remove the "
-                    "`tool_output_name` inference sentences from "
-                    "'build/tools/bazel2gn/README.md' and 'build/tools/bazel2gn/AGENTS.md'.")
-        if (
-            not re.search(r'case\s+"deps"|case\s+"srcs",\s*"deps"', go_txt)
-            or "path_overwrite" not in go_txt
-        ):
-            _emit(findings, "bazel2gn_compiled_action_unannotated_deps_location", "error", ca_go, 392, f"'{ca_go}' does not inspect `deps` in `compiledActionPaths` to reject "
-                    "`$(location <label>)` / `$(execpath <label>)` on un-annotated `deps` "
-                    "entries in `compiledActionArgToGN`.", f"In `compiledActionPaths` in '{ca_go}', collect `deps` labels (both "
-                    "`:x` and `x` forms) that lack `@bazel2gn:path_overwrite`, map "
-                    "path-overwritten `deps` entries the same way as path-overwritten "
-                    "`srcs`, and in `compiledActionArgToGN` return an error when an arg's "
-                    "label refers to an un-annotated `deps` entry. Update doc comments in "
-                    "`compiled_action.go`, `compiled_action.bzl`, and `README.md` to match.")
+    _check_bazel2gn_compiled_action_converter()
 
 
 check_compiled_action_hygiene(starlark_rels)
 
 
+# Audit a rust_shared_library (`cdylib`) wrapper macro in build/bazel/rules/rust/
+# for DepInfo forwarding, distinct direct_cc_infos vs cc_infos merging, public_deps
+# on the generated headers library, and output_name reasoning comments.
+def _check_rust_shared_lib_hdrs_wrapper(rel, bzl_txt):
+    if "rust_shared_library" not in bzl_txt:
+        return
+    if "cc_common.merge_cc_infos" in bzl_txt:
+        if "cdylib[rust_common.dep_info]" not in bzl_txt:
+            msg = (
+                f"'{rel}' wraps `rust_shared_library` with `hdrs` without forwarding "
+                "`cdylib[rust_common.dep_info]`. Without `DepInfo` on the wrapper rule, "
+                "`fx_packaged_binary` cannot collect transitive runtime shared libraries "
+                "from `DepInfo.transitive_noncrates` when `hdrs` is set."
+            )
+            rem = (
+                f"In '{rel}', add `cdylib[rust_common.dep_info]` to the providers "
+                "returned by `_cdylib_with_hdrs_impl` and list `rust_common.dep_info` "
+                "in `shared_library` `providers` and `_cdylib_with_hdrs` `provides`."
+            )
+            _emit(
+                findings,
+                "rust_shared_lib_wrapper_missing_dep_info",
+                "error",
+                rel,
+                38,
+                msg,
+                rem,
+            )
+        m_merge = re.search(
+            r"cc_common\.merge_cc_infos\(\s*direct_cc_infos\s*=\s*\[([^\]]*)\]\s*,"
+            r"\s*cc_infos\s*=\s*\[([^\]]*)\]",
+            bzl_txt,
+            re.S,
+        )
+        if m_merge:
+            d_arg = re.sub(r"\s+", "", m_merge.group(1))
+            c_arg = re.sub(r"\s+", "", m_merge.group(2))
+            prefix_Window = bzl_txt[max(0, m_merge.start() - 260) : m_merge.start()]
+            has_merge_comment = "#" in prefix_Window and "direct_cc_infos" in prefix_Window
+            if d_arg == c_arg or "cdylib[CcInfo]" in d_arg or not has_merge_comment:
+                msg = (
+                    f"'{rel}' sets `direct_cc_infos` and `cc_infos` to the same value "
+                    "or lacks a comment explaining why `headers` goes in "
+                    "`direct_cc_infos` and `cdylib` goes in `cc_infos`."
+                )
+                rem = (
+                    f"In '{rel}', pass `direct_cc_infos = [ctx.attr.headers[CcInfo]]` "
+                    "and `cc_infos = [cdylib[CcInfo]]` to `cc_common.merge_cc_infos` "
+                    "with a comment explaining that `direct_cc_infos` re-exports public "
+                    "headers as direct headers while `cc_infos` merges the cdylib's "
+                    "linking context."
+                )
+                _emit(
+                    findings,
+                    "rust_shared_lib_wrapper_merge_cc_infos",
+                    "error",
+                    rel,
+                    33,
+                    msg,
+                    rem,
+                )
+    m_hdr_lib = re.search(r"fx_cc_library\(\s*name\s*=\s*headers_target_name\b.*?\)", bzl_txt, re.S)
+    if m_hdr_lib and not re.search(r"\bdeps\s*=\s*public_deps\b", m_hdr_lib.group(0)):
+        msg = (
+            f"'{rel}' generates `fx_cc_library(name = headers_target_name, hdrs = hdrs)` "
+            "without `deps = public_deps`, so C/C++ dependents in Bazel do not receive "
+            "header compilation contexts from `public_deps` as they do in GN."
+        )
+        rem = (
+            f"In '{rel}', pass `deps = public_deps` to "
+            "`fx_cc_library(name = headers_target_name, ...)` and document in the "
+            "`public_deps` attribute docstring that `public_deps` are also added to "
+            "`deps` of the generated headers library when `hdrs` is set."
+        )
+        _emit(
+            findings,
+            "rust_shared_lib_headers_missing_public_deps",
+            "error",
+            rel,
+            140,
+            msg,
+            rem,
+        )
+    if "Keep Bazel and GN rustc_cdylib() output filenames" in bzl_txt:
+        msg = (
+            f"'{rel}' comment above `if output_name:` restates behavior instead of "
+            "explaining why Bazel and GN `cdylib` output filenames (`lib<output_name>.so`) "
+            "must match."
+        )
+        rem = (
+            f"In '{rel}', update the comment above `if output_name:` to explain why "
+            "Bazel and GN must produce the same `lib<output_name>.so` filename (because "
+            "`.cml` `program.binary`, `dlopen()` callers, and `bazel2gn` component "
+            "unwrapping are shared between both build systems)."
+        )
+        _emit(
+            findings,
+            "rust_shared_lib_output_name_comment_reasoning",
+            "error",
+            rel,
+            84,
+            msg,
+            rem,
+        )
+
+
+# Audit modified .bzl files for custom C/C++ shared-library wrappers that should
+# use fx_cc_shared_library, and fx_packaged_binary rejecting CcSharedLibraryInfo.
+def _check_custom_cc_shared_library_macros():
+    for ch_rel in sorted(changed):
+        norm_rel = ch_rel.strip("/")
+        if not norm_rel.endswith(".bzl"):
+            continue
+        abs_p = os.path.join(workdir, norm_rel)
+        if not os.path.isfile(abs_p):
+            continue
+        bzl_txt = open(abs_p, encoding="utf-8").read()
+        if "_fx_packaged_binary_impl" in bzl_txt and "CcSharedLibraryInfo" in bzl_txt:
+            msg = (
+                f"'{norm_rel}' rejects `CcSharedLibraryInfo` targets with `fail()`, "
+                "preventing `fx_packaged_binary` from packaging `fx_cc_shared_library` "
+                "targets (whose `.so` is `DefaultInfo.files[0]`)."
+            )
+            rem = (
+                f"In '{norm_rel}', remove the `CcSharedLibraryInfo` `fail()` check in "
+                "`_fx_packaged_binary_impl` and remove the unused `CcSharedLibraryInfo` "
+                "load."
+            )
+            _emit(
+                findings,
+                "packaged_binary_rejects_cc_shared_library",
+                "error",
+                norm_rel,
+                87,
+                msg,
+                rem,
+            )
+        if not norm_rel.startswith("build/bazel/rules/cc/") and (
+            re.search(r"\blinkshared\s*=\s*True\b", bzl_txt)
+            or "create_library_to_link" in bzl_txt
+        ):
+            msg = (
+                f"'{norm_rel}' builds a C/C++ shared library using `fx_cc_binary("
+                "linkshared = True)` / `cc_common.create_library_to_link` and a custom "
+                "`rule()` wrapper instead of `fx_cc_shared_library()`."
+            )
+            rem = (
+                f"In '{norm_rel}', replace the `fx_cc_binary(linkshared = True)` and "
+                "custom wrapper rule with `fx_cc_library(name = name + \"_impl\", srcs = "
+                "srcs, deps = all_deps, alwayslink = True, ...)` plus "
+                "`fx_cc_shared_library(name = name, shared_lib_name = "
+                "\"lib{}.so\".format(out_name), user_link_flags = linkopts, deps = "
+                "[\":\" + name + \"_impl\"], ...)`, drop unused `hdrs`/`public_deps` "
+                "parameters, and drop the `CcSharedLibraryInfo` `fail()` in "
+                "`build/bazel/rules/packages/fx_packaged_binary.bzl`."
+            )
+            _emit(
+                findings,
+                "custom_cc_shared_library_wrapper",
+                "error",
+                norm_rel,
+                100,
+                msg,
+                rem,
+            )
+
+
+# Audit a Fuchsia rustc_*.bzl wrapper macro file for custom wrapper rules,
+# deprecated with_*_unit_tests attributes, and unprefixed bazel2gn attributes.
+def _check_rustc_macro_bzl(rel, bzl_txt):
+    if (
+        "_rustc_staticlib_cc_wrapper" in bzl_txt
+        or "create_crate_info" in bzl_txt
+        or re.search(r'"non_test_deps"\s*:\s*attr\.', bzl_txt)
+        or (
+            "rust_static_library" in bzl_txt
+            and re.search(r'"hdrs"\s*:\s*attr\.', bzl_txt)
+        )
+    ):
+        msg = (
+            f"'{rel}' defines a custom `rule()` wrapper (`_rustc_staticlib_cc_wrapper`) "
+            "or exposes `hdrs` / `non_test_deps` / archive-renaming `output_name`. "
+            "`rustc_staticlib()` must be a thin `rust_static_library` macro like "
+            "`rustc_library()`: GN never writes `lib<output_name>.a` (`output_name` is "
+            "a GN-only attribute ignored in Bazel), C/C++ headers use "
+            "`cc_library(hdrs = [...], deps = [\":<staticlib>\"])`, and tests that "
+            "exclude a library dependency use a standalone `rustc_test()` with own "
+            "`srcs`/`crate_root`/`deps`."
+        )
+        rem = (
+            f"In '{rel}', drop `_rustc_staticlib_cc_wrapper_impl` and "
+            "`_rustc_staticlib_cc_wrapper` (and unused `@bazel_tools//tools/cpp:...`, "
+            "`@rules_cc//...`, and `rust_common` loads), remove `hdrs` and "
+            "`non_test_deps`, accept `output_name` as a `bazel2gn`-only attribute "
+            "ignored in Bazel (`output_name,  # buildifier: disable=unused-variable`), "
+            "and call `rust_static_library(name = name, ...)` directly."
+        )
+        _emit(findings, "rustc_macro_custom_wrapper_rule", "error", rel, 28, msg, rem)
+
+    _check_rust_shared_lib_hdrs_wrapper(rel, bzl_txt)
+
+    if (
+        "generate_unit_tests" in bzl_txt
+        or re.search(
+            r'"(?:with_unit_tests|with_host_unit_tests|test_deps)"\s*:', bzl_txt
+        )
+    ):
+        msg = (
+            f"'{rel}' supports deprecated `with_unit_tests` / `with_host_unit_tests` "
+            "(`test_deps`, `generate_unit_tests`). New `rustc_*` macros must not "
+            "support `with_*_unit_tests`; unit tests must use standalone `rustc_test()` "
+            "or `host_rustc_test()` targets."
+        )
+        rem = (
+            f"In '{rel}', remove the `generate_unit_tests` load and call, "
+            "`test_lint_config`, and the `with_host_unit_tests`, `with_unit_tests`, "
+            "`test_deps`, and `non_test_deps` parameters/attributes and docstrings."
+        )
+        _emit(
+            findings,
+            "rustc_macro_deprecated_with_unit_tests",
+            "error",
+            rel,
+            180,
+            msg,
+            rem,
+        )
+
+    if re.search(r'"(?:quiet_clippy|disable_rustdoc)"\s*:\s*attr\.', bzl_txt):
+        msg = (
+            f"'{rel}' declares unprefixed `quiet_clippy` / `disable_rustdoc` "
+            "attributes. Attributes on `rustc_*` macros that exist only for `bazel2gn` "
+            "passthrough to GN must be prefixed with `gn_` (`gn_quiet_clippy` and "
+            "`gn_disable_rustdoc`)."
+        )
+        rem = (
+            f"In '{rel}', rename `quiet_clippy` and `disable_rustdoc` to "
+            "`gn_quiet_clippy` and `gn_disable_rustdoc` (both ignored in Bazel with "
+            "`# buildifier: disable=unused-variable`), and map "
+            "`\"gn_disable_rustdoc\": \"disable_rustdoc\"` and "
+            "`\"gn_quiet_clippy\": \"quiet_clippy\"` in `rustCommonAttrMap` in "
+            "'build/tools/bazel2gn/constants.go'."
+        )
+        _emit(
+            findings,
+            "rustc_macro_unprefixed_gn_passthrough_attrs",
+            "error",
+            rel,
+            190,
+            msg,
+            rem,
+        )
+
+
+# Audit companion clippy_test.bzl and rustc_staticlib.gni files when modified.
+def _check_rustc_macro_tests_and_gni():
+    ct_bzl = "build/bazel/rules/rust/tests/clippy_test.bzl"
+    if ct_bzl in changed and os.path.isfile(os.path.join(workdir, ct_bzl)):
+        ct_txt = open(os.path.join(workdir, ct_bzl), encoding="utf-8").read()
+        if (
+            re.search(r"rustc_staticlib\([^)]*with_unit_tests", ct_txt, re.S)
+            or "staticlib_default_test" in ct_txt
+            or "staticlib_disabled_test" in ct_txt
+        ):
+            msg = (
+                f"'{ct_bzl}' passes `with_unit_tests = True` to `rustc_staticlib` or "
+                "references `staticlib_*_test` targets, which `rustc_staticlib` must "
+                "not generate."
+            )
+            rem = (
+                f"In '{ct_bzl}', remove `with_unit_tests = True` from "
+                "`staticlib_default` and `staticlib_disabled` and remove the "
+                "`staticlib_default_unit_test` and `staticlib_disabled_unit_test` "
+                "entries from `clippy_test_suite`."
+            )
+            _emit(
+                findings,
+                "rustc_macro_deprecated_with_unit_tests",
+                "error",
+                ct_bzl,
+                139,
+                msg,
+                rem,
+            )
+
+    gni_rel = "build/rust/rustc_staticlib.gni"
+    if gni_rel in changed and os.path.isfile(os.path.join(workdir, gni_rel)):
+        gni_txt = open(os.path.join(workdir, gni_rel), encoding="utf-8").read()
+        expected_assert = 'assert(_with_unit_tests, "use deps if not generating unit tests")'
+        if expected_assert not in gni_txt:
+            msg = (
+                f"'{gni_rel}' removes `{expected_assert}` on `non_test_deps`. In "
+                "Bazel, a standalone `rustc_test()` with its own `srcs`/`crate_root`/"
+                "`deps` excludes non-test dependencies without filtering, so the GN "
+                "side uses plain `deps` when `with_unit_tests` is not set."
+            )
+            rem = (
+                f"In '{gni_rel}', restore `{expected_assert}` and the original "
+                "`non_test_deps` doc comment."
+            )
+            _emit(
+                findings,
+                "gn_staticlib_non_test_deps_assert_removed",
+                "error",
+                gni_rel,
+                298,
+                msg,
+                rem,
+            )
+
+
+# Audit bazel2gn converter and tests for rustc_staticlib attribute hygiene.
+def _check_bazel2gn_rust_staticlib_hygiene():
+    if not any(p.strip("/").startswith("build/tools/bazel2gn/") for p in changed):
+        return
+    const_go = "build/tools/bazel2gn/constants.go"
+    if const_go in changed and os.path.isfile(os.path.join(workdir, const_go)):
+        c_txt = open(os.path.join(workdir, const_go), encoding="utf-8").read()
+        if "rustc_staticlib" in c_txt and (
+            '"gn_quiet_clippy"' not in c_txt or '"gn_disable_rustdoc"' not in c_txt
+        ):
+            msg = (
+                f"'{const_go}' does not map `gn_quiet_clippy` to `quiet_clippy` and "
+                "`gn_disable_rustdoc` to `disable_rustdoc` in `rustCommonAttrMap`."
+            )
+            rem = (
+                f"In `rustCommonAttrMap` in '{const_go}', add "
+                "`\"gn_disable_rustdoc\": \"disable_rustdoc\"` and "
+                "`\"gn_quiet_clippy\": \"quiet_clippy\"`."
+            )
+            _emit(
+                findings,
+                "bazel2gn_missing_gn_prefixed_rust_attrs",
+                "error",
+                const_go,
+                328,
+                msg,
+                rem,
+            )
+
+    b2gn_go = "build/tools/bazel2gn/bazel2gn.go"
+    if b2gn_go in changed and os.path.isfile(os.path.join(workdir, b2gn_go)):
+        b_txt = open(os.path.join(workdir, b2gn_go), encoding="utf-8").read()
+        if '"non_test_deps"' in b_txt or re.search(
+            r'case\s+"api",\s*"outputs",\s*"public"', b_txt
+        ):
+            msg = (
+                f"'{b2gn_go}' adds `\"non_test_deps\"` or `\"public\"` to "
+                "`attrAssignmentToGN`, which are not used by `rustc_staticlib` "
+                "(and adding `\"public\"` alters `hdrs` path-overwrite behavior)."
+            )
+            rem = (
+                f"In '{b2gn_go}', remove `\"non_test_deps\"` and `\"public\"` from "
+                "`attrAssignmentToGN`, and revert "
+                "the change to `TestPathOverwriteAnnotations` in "
+                "'build/tools/bazel2gn/bazel2gn_test.go'."
+            )
+            _emit(
+                findings,
+                "bazel2gn_unneeded_staticlib_attr_transformers",
+                "error",
+                b2gn_go,
+                831,
+                msg,
+                rem,
+            )
+
+    b2gn_test = "build/tools/bazel2gn/bazel2gn_test.go"
+    if b2gn_test in changed and os.path.isfile(os.path.join(workdir, b2gn_test)):
+        bt_txt = open(os.path.join(workdir, b2gn_test), encoding="utf-8").read()
+        m_st = re.search(
+            r'name:\s*"rustc_staticlib".*?wantGN:\s*`.*?`\s*,', bt_txt, re.S
+        )
+        st_blk = m_st.group(0) if m_st else ""
+        if (
+            any(
+                k in st_blk
+                for k in (
+                    "hdrs =",
+                    "non_test_deps =",
+                    "test_deps =",
+                    "with_unit_tests =",
+                    "with_host_unit_tests =",
+                )
+            )
+            or re.search(
+                r"(?<![_\w])(?:quiet_clippy|disable_rustdoc)\s*=\s*True", st_blk
+            )
+            or "should_be_ignored.h" not in bt_txt
+        ):
+            msg = (
+                f"'{b2gn_test}' tests removed attributes (`hdrs`, `non_test_deps`, "
+                "`test_deps`, `with_unit_tests`, `with_host_unit_tests`) or unprefixed "
+                "`quiet_clippy` / `disable_rustdoc` on `rustc_staticlib` / "
+                "`rust_static_library`, or modifies `TestPathOverwriteAnnotations`."
+            )
+            rem = (
+                f"In '{b2gn_test}', update the `rustc_staticlib` test case to use "
+                "`gn_disable_rustdoc = True` and `gn_quiet_clippy = True`, remove "
+                "`hdrs`, `non_test_deps`, `test_deps`, `with_unit_tests`, and "
+                "`with_host_unit_tests` (and their `wantGN` lines), and restore "
+                "`should_be_ignored.h` in `TestPathOverwriteAnnotations`."
+            )
+            _emit(
+                findings,
+                "bazel2gn_test_deprecated_staticlib_attrs",
+                "error",
+                b2gn_test,
+                392,
+                msg,
+                rem,
+            )
+
+    rtc_test = "build/tools/bazel2gn/rust_test_crate_test.go"
+    if rtc_test in changed and os.path.isfile(os.path.join(workdir, rtc_test)):
+        rt_txt = open(os.path.join(workdir, rtc_test), encoding="utf-8").read()
+        if "non_test_deps" in rt_txt:
+            msg = (
+                f"'{rtc_test}' passes `non_test_deps` on `rustc_staticlib` in "
+                "`TestRustTestStaticlibCrate` (`rustc_staticlib` does not have "
+                "`non_test_deps`)."
+            )
+            rem = (
+                "Remove `non_test_deps` from `bazel` and `wantGN` in "
+                f"`TestRustTestStaticlibCrate` in '{rtc_test}'."
+            )
+            _emit(
+                findings,
+                "bazel2gn_test_deprecated_staticlib_attrs",
+                "error",
+                rtc_test,
+                277,
+                msg,
+                rem,
+            )
+
+    for tag_f in ("build/tools/bazel2gn/tags.go", "build/tools/bazel2gn/tags_test.go"):
+        if tag_f in changed and os.path.isfile(os.path.join(workdir, tag_f)):
+            t_txt = open(os.path.join(workdir, tag_f), encoding="utf-8").read()
+            if "rustc_staticlib" in t_txt:
+                msg = (
+                    f"'{tag_f}' adds `rustc_staticlib` `with_unit_tests` handling for "
+                    "`exclude_toolchain_tags`, but `rustc_staticlib` does not support "
+                    "`with_unit_tests`."
+                )
+                rem = f"Revert '{tag_f}' (`git checkout {change_base} -- {tag_f}`)."
+                _emit(
+                    findings,
+                    "bazel2gn_tags_staticlib_with_unit_tests",
+                    "error",
+                    tag_f,
+                    34,
+                    msg,
+                    rem,
+                )
+
+
+# Audit bazel2gn_test.go against newly added or modified Starlark macros so test
+# cases do not pass deprecated with_unit_tests or removed hdrs/public_deps attrs.
+def _check_bazel2gn_test_macro_attr_parity():
+    b2gn_test = "build/tools/bazel2gn/bazel2gn_test.go"
+    if b2gn_test not in changed or not os.path.isfile(os.path.join(workdir, b2gn_test)):
+        return
+    bt_txt = open(os.path.join(workdir, b2gn_test), encoding="utf-8").read()
+    for ch_rel in sorted(changed):
+        norm_rel = ch_rel.strip("/")
+        if not norm_rel.endswith(".bzl"):
+            continue
+        abs_p = os.path.join(workdir, norm_rel)
+        if not os.path.isfile(abs_p):
+            continue
+        bzl_txt = open(abs_p, encoding="utf-8").read()
+        for m_macro in re.finditer(
+            r"(?m)^(?:def\s+([a-z][a-z0-9_]*)\s*\(|([a-z][a-z0-9_]*)\s*=\s*macro\s*\()",
+            bzl_txt,
+        ):
+            m_name = m_macro.group(1) or m_macro.group(2)
+            if not m_name or m_name.startswith("_"):
+                continue
+            for m_call in re.finditer(
+                r"\b" + re.escape(m_name) + r"\(\s*(.*?)\n\)", bt_txt, re.S
+            ):
+                call_blk = m_call.group(1)
+                lineno = bt_txt.count("\n", 0, m_call.start()) + 1
+                if (
+                    "with_unit_tests" not in bzl_txt
+                    and re.search(r"\bwith_(?:host_)?unit_tests\s*=", call_blk)
+                ):
+                    msg = (
+                        f"'{b2gn_test}' passes `with_unit_tests` to `{m_name}()`, "
+                        f"which '{norm_rel}' does not support."
+                    )
+                    rem = (
+                        f"In '{b2gn_test}', remove `with_unit_tests` from the "
+                        f"`{m_name}` `bazel` input and `wantGN` output."
+                    )
+                    _emit(
+                        findings,
+                        "bazel2gn_test_deprecated_macro_attrs",
+                        "error",
+                        b2gn_test,
+                        lineno,
+                        msg,
+                        rem,
+                    )
+                if (
+                    "fx_cc_shared_library" in bzl_txt
+                    and "hdrs" not in bzl_txt
+                    and re.search(r"\b(?:hdrs|public_deps)\s*=", call_blk)
+                ):
+                    msg = (
+                        f"'{b2gn_test}' passes removed `hdrs` or `public_deps` "
+                        f"attributes to `{m_name}()`, which '{norm_rel}' omits."
+                    )
+                    rem = (
+                        f"In '{b2gn_test}', remove `hdrs`/`public` and `public_deps` "
+                        f"from the `{m_name}` `bazel` input and `wantGN` output."
+                    )
+                    _emit(
+                        findings,
+                        "bazel2gn_test_deprecated_macro_attrs",
+                        "error",
+                        b2gn_test,
+                        lineno,
+                        msg,
+                        rem,
+                    )
+
+
+# Audit BootFS package rule (.bzl) definitions for duplicated fx_packaged_binary
+# logic, unused binaries/renamed_binaries attributes, and dummy inherit_attrs
+# attribute declarations on _build_bootfs_files_package.
+def _check_bootfs_package_bzl(rel, bzl_txt):
+    if "fx_bootfs_files_package" not in bzl_txt:
+        return
+    if (
+        any(
+            sym in bzl_txt
+            for sym in (
+                "_fx_bootfs_packaged_binaries",
+                "_default_bootfs_binary_name",
+                "_dedupe_unstripped_binaries",
+                "_validate_raw_executable_target",
+            )
+        )
+        or re.search(
+            r'"(?:binaries|renamed_binaries|renamed_binary_deps)"\s*:', bzl_txt
+        )
+        or re.search(r"\b(?:binaries|renamed_binaries)\s*,", bzl_txt)
+    ):
+        msg = (
+            f"'{rel}' re-implements binary packaging (`_fx_bootfs_packaged_binaries`, "
+            "`binaries`, `renamed_binaries`, `_default_bootfs_binary_name`, "
+            "`_validate_raw_executable_target`, `_dedupe_unstripped_binaries`) "
+            "instead of reusing `fx_packaged_binary()` targets passed via `resources`."
+        )
+        rem = (
+            f"In '{rel}', remove `_fx_bootfs_packaged_binaries`, "
+            "`_fx_bootfs_packaged_binaries_impl`, `_default_bootfs_binary_name`, "
+            "`_dedupe_unstripped_binaries`, and `_validate_raw_executable_target` "
+            "(along with their unused loads), and drop `binaries`, "
+            "`renamed_binaries`, and `renamed_binary_deps` from the rules, macro, "
+            "and docstrings so callers pass `fx_packaged_binary()` targets in "
+            "`resources`."
+        )
+        _emit(
+            findings,
+            "bootfs_package_duplicates_packaged_binary",
+            "error",
+            rel,
+            119,
+            msg,
+            rem,
+        )
+
+    m_rule = re.search(
+        r"_build_bootfs_files_package\s*=\s*rule\((.*?)\n\)", bzl_txt, re.S
+    )
+    if m_rule and re.search(
+        r'"(?:binaries|components)"\s*:\s*attr\.', m_rule.group(1)
+    ):
+        msg = (
+            f"'{rel}' declares `binaries` or `components` on "
+            "`_build_bootfs_files_package` only to feed macro docs through "
+            "`inherit_attrs` while the macro always passes `[]` to the rule."
+        )
+        rem = (
+            f"In '{rel}', remove `binaries` and `components` from "
+            "`_build_bootfs_files_package`'s `attrs` dict (and remove "
+            "`binaries = []` from the `_build_bootfs_files_package(...)` call). "
+            "Either drop `components` completely (setting `\"components\": None` "
+            "in `fx_bootfs_files_package`'s `attrs` and removing `components` from "
+            "`_bootfs_rebase_resources`) or declare `\"components\"` directly in "
+            "`fx_bootfs_files_package`'s `attrs` dict."
+        )
+        _emit(
+            findings,
+            "bootfs_package_rule_dummy_inherited_attrs",
+            "error",
+            rel,
+            354,
+            msg,
+            rem,
+        )
+
+
+# Audit package rule tests and commit message for removed BootFS binary attributes.
+def _check_bootfs_package_tests_and_commit():
+    pkg_tests = "build/bazel/rules/packages/tests/BUILD.bazel"
+    if pkg_tests in changed and os.path.isfile(os.path.join(workdir, pkg_tests)):
+        pt_txt = open(os.path.join(workdir, pkg_tests), encoding="utf-8").read()
+        if (
+            "example_bootfs_non_executable_binary" in pt_txt
+            or "example_bootfs_rust_bin" in pt_txt
+            or re.search(
+                r"fx_bootfs_files_package\([^)]*\b(?:binaries|renamed_binaries)\s*=",
+                pt_txt,
+                re.S,
+            )
+        ):
+            msg = (
+                f"'{pkg_tests}' still tests removed `binaries` or "
+                "`renamed_binaries` attributes (`example_bootfs_rust_bin`, "
+                "`example_bootfs_non_executable_binary_failure_test`) on "
+                "`fx_bootfs_files_package()`."
+            )
+            rem = (
+                f"In '{pkg_tests}', remove `example_bootfs_non_executable_binary`, "
+                "`example_bootfs_non_executable_binary_failure_test` (and its entry "
+                "in `quick_build_only_tests`), and `example_bootfs_rust_bin`, and "
+                "update `example_bootfs_files_package_full` to pass "
+                "`fx_packaged_binary()` targets via `resources` instead of "
+                "`binaries` and `renamed_binaries`."
+            )
+            _emit(
+                findings,
+                "bootfs_package_test_removed_binary_attrs",
+                "error",
+                pkg_tests,
+                1487,
+                msg,
+                rem,
+            )
+
+    bootfs_bzl = "build/bazel/rules/packages/fx_bootfs_files_package.bzl"
+    if bootfs_bzl in changed:
+        msg_body = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
+        if (
+            "renamed_binaries" in msg_body
+            or "example_bootfs_non_executable_binary_failure_test" in msg_body
+        ):
+            msg = (
+                "Commit message still references removed `renamed_binaries` or "
+                "`example_bootfs_non_executable_binary_failure_test`."
+            )
+            rem = (
+                "Amend the commit message body and `Test:` footer to remove "
+                "references to `renamed_binaries` and "
+                "`example_bootfs_non_executable_binary_failure_test`."
+            )
+            _emit(
+                findings,
+                "commit_body_stale_bootfs_binary_claims",
+                "error",
+                bootfs_bzl,
+                1,
+                msg,
+                rem,
+            )
+
+
 # Check Fuchsia Rust wrapper macro (.bzl) and bazel2gn converter invariants when modified.
 def check_rust_wrapper_macro_hygiene():
-    # Audit changed rustc_*.bzl wrapper macros for custom wrapper rules, deprecated
-    # with_*_unit_tests attributes, and unprefixed bazel2gn passthrough attributes.
-    def _check_rustc_macro_bzl(rel, bzl_txt):
-        if (
-            "_rustc_staticlib_cc_wrapper" in bzl_txt
-            or "create_crate_info" in bzl_txt
-            or re.search(r'"(?:hdrs|non_test_deps)"\s*:\s*attr\.', bzl_txt)
-        ):
-            _emit(findings, "rustc_macro_custom_wrapper_rule", "error", rel, 28, f"'{rel}' defines a custom `rule()` wrapper (`_rustc_staticlib_cc_wrapper`) "
-                    "or exposes `hdrs` / `non_test_deps` / archive-renaming `output_name`. "
-                    "`rustc_staticlib()` must be a thin `rust_static_library` macro like "
-                    "`rustc_library()`: GN never writes `lib<output_name>.a` (`output_name` is "
-                    "a GN-only attribute ignored in Bazel), C/C++ headers use "
-                    "`cc_library(hdrs = [...], deps = [\":<staticlib>\"])`, and tests that "
-                    "exclude a library dependency use a standalone `rustc_test()` with own "
-                    "`srcs`/`crate_root`/`deps`.", f"In '{rel}', drop `_rustc_staticlib_cc_wrapper_impl` and "
-                    "`_rustc_staticlib_cc_wrapper` (and unused `@bazel_tools//tools/cpp:...`, "
-                    "`@rules_cc//...`, and `rust_common` loads), remove `hdrs` and "
-                    "`non_test_deps`, accept `output_name` as a `bazel2gn`-only attribute "
-                    "ignored in Bazel (`output_name,  # buildifier: disable=unused-variable`), "
-                    "and call `rust_static_library(name = name, ...)` directly.")
-        if (
-            "generate_unit_tests" in bzl_txt
-            or re.search(r'"(?:with_unit_tests|with_host_unit_tests|test_deps)"\s*:', bzl_txt)
-        ):
-            _emit(findings, "rustc_macro_deprecated_with_unit_tests", "error", rel, 180, f"'{rel}' supports deprecated `with_unit_tests` / `with_host_unit_tests` "
-                    "(`test_deps`, `generate_unit_tests`). New `rustc_*` macros must not "
-                    "support `with_*_unit_tests`; unit tests must use standalone `rustc_test()` "
-                    "or `host_rustc_test()` targets.", f"In '{rel}', remove the `generate_unit_tests` load and call, "
-                    "`test_lint_config`, and the `with_host_unit_tests`, `with_unit_tests`, "
-                    "`test_deps`, and `non_test_deps` parameters/attributes and docstrings.")
-        if re.search(r'"(?:quiet_clippy|disable_rustdoc)"\s*:\s*attr\.', bzl_txt):
-            _emit(findings, "rustc_macro_unprefixed_gn_passthrough_attrs", "error", rel, 190, f"'{rel}' declares unprefixed `quiet_clippy` / `disable_rustdoc` "
-                    "attributes. Attributes on `rustc_*` macros that exist only for `bazel2gn` "
-                    "passthrough to GN must be prefixed with `gn_` (`gn_quiet_clippy` and "
-                    "`gn_disable_rustdoc`).", f"In '{rel}', rename `quiet_clippy` and `disable_rustdoc` to "
-                    "`gn_quiet_clippy` and `gn_disable_rustdoc` (both ignored in Bazel with "
-                    "`# buildifier: disable=unused-variable`), and map "
-                    "`\"gn_disable_rustdoc\": \"disable_rustdoc\"` and "
-                    "`\"gn_quiet_clippy\": \"quiet_clippy\"` in `rustCommonAttrMap` in "
-                    "'build/tools/bazel2gn/constants.go'.")
-
-    # Audit companion clippy_test.bzl and rustc_staticlib.gni files when modified.
-    def _check_rustc_macro_tests_and_gni():
-        ct_bzl = "build/bazel/rules/rust/tests/clippy_test.bzl"
-        if ct_bzl in changed and os.path.isfile(os.path.join(workdir, ct_bzl)):
-            ct_txt = open(os.path.join(workdir, ct_bzl), encoding="utf-8").read()
-            if (
-                re.search(r"rustc_staticlib\([^)]*with_unit_tests", ct_txt, re.S)
-                or "staticlib_default_test" in ct_txt
-                or "staticlib_disabled_test" in ct_txt
-            ):
-                _emit(findings, "rustc_macro_deprecated_with_unit_tests", "error", ct_bzl, 139, f"'{ct_bzl}' passes `with_unit_tests = True` to `rustc_staticlib` or "
-                        "references `staticlib_*_test` targets, which `rustc_staticlib` must "
-                        "not generate.", f"In '{ct_bzl}', remove `with_unit_tests = True` from "
-                        "`staticlib_default` and `staticlib_disabled` and remove the "
-                        "`staticlib_default_unit_test` and `staticlib_disabled_unit_test` "
-                        "entries from `clippy_test_suite`.")
-
-        gni_rel = "build/rust/rustc_staticlib.gni"
-        if gni_rel in changed and os.path.isfile(os.path.join(workdir, gni_rel)):
-            gni_txt = open(os.path.join(workdir, gni_rel), encoding="utf-8").read()
-            if 'assert(_with_unit_tests, "use deps if not generating unit tests")' not in gni_txt:
-                _emit(findings, "gn_staticlib_non_test_deps_assert_removed", "error", gni_rel, 298, f"'{gni_rel}' removes `assert(_with_unit_tests, \"use deps if not "
-                        "generating unit tests\")` on `non_test_deps`. In Bazel, a standalone "
-                        "`rustc_test()` with its own `srcs`/`crate_root`/`deps` excludes "
-                        "non-test dependencies without filtering, so the GN side uses plain "
-                        "`deps` when `with_unit_tests` is not set.", f"In '{gni_rel}', restore `assert(_with_unit_tests, \"use deps if not "
-                        "generating unit tests\")` and the original `non_test_deps` doc comment.")
-
-    # Audit bazel2gn converter and tests for rustc_staticlib attribute hygiene.
-    def _check_bazel2gn_rust_staticlib_hygiene():
-        if not any(p.strip("/").startswith("build/tools/bazel2gn/") for p in changed):
-            return
-        const_go = "build/tools/bazel2gn/constants.go"
-        if const_go in changed and os.path.isfile(os.path.join(workdir, const_go)):
-            c_txt = open(os.path.join(workdir, const_go), encoding="utf-8").read()
-            if "rustc_staticlib" in c_txt and (
-                '"gn_quiet_clippy"' not in c_txt or '"gn_disable_rustdoc"' not in c_txt
-            ):
-                _emit(findings, "bazel2gn_missing_gn_prefixed_rust_attrs", "error", const_go, 328, f"'{const_go}' does not map `gn_quiet_clippy` to `quiet_clippy` and "
-                        "`gn_disable_rustdoc` to `disable_rustdoc` in `rustCommonAttrMap`.", f"In `rustCommonAttrMap` in '{const_go}', add "
-                        "`\"gn_disable_rustdoc\": \"disable_rustdoc\"` and "
-                        "`\"gn_quiet_clippy\": \"quiet_clippy\"`.")
-
-        b2gn_go = "build/tools/bazel2gn/bazel2gn.go"
-        if b2gn_go in changed and os.path.isfile(os.path.join(workdir, b2gn_go)):
-            b_txt = open(os.path.join(workdir, b2gn_go), encoding="utf-8").read()
-            if '"non_test_deps"' in b_txt or re.search(
-                r'case\s+"api",\s*"outputs",\s*"public"', b_txt
-            ):
-                _emit(findings, "bazel2gn_unneeded_staticlib_attr_transformers", "error", b2gn_go, 831, f"'{b2gn_go}' adds `\"non_test_deps\"` or `\"public\"` to "
-                        "`attrAssignmentToGN`, which are not used by `rustc_staticlib` "
-                        "(and adding `\"public\"` alters `hdrs` path-overwrite behavior).", f"In '{b2gn_go}', remove `\"non_test_deps\"` and `\"public\"` from "
-                        "`attrAssignmentToGN` (keeping `\"applicable_licenses\"`), and revert "
-                        "the change to `TestPathOverwriteAnnotations` in "
-                        "'build/tools/bazel2gn/bazel2gn_test.go'.")
-
-        b2gn_test = "build/tools/bazel2gn/bazel2gn_test.go"
-        if b2gn_test in changed and os.path.isfile(os.path.join(workdir, b2gn_test)):
-            bt_txt = open(os.path.join(workdir, b2gn_test), encoding="utf-8").read()
-            m_st = re.search(
-                r'name:\s*"rustc_staticlib".*?wantGN:\s*`.*?`\s*,', bt_txt, re.S
-            )
-            st_blk = m_st.group(0) if m_st else ""
-            if (
-                any(
-                    k in st_blk
-                    for k in (
-                        "hdrs =",
-                        "non_test_deps =",
-                        "test_deps =",
-                        "with_unit_tests =",
-                        "with_host_unit_tests =",
-                    )
-                )
-                or re.search(r"(?<![_\w])(?:quiet_clippy|disable_rustdoc)\s*=\s*True", st_blk)
-                or "should_be_ignored.h" not in bt_txt
-            ):
-                _emit(findings, "bazel2gn_test_deprecated_staticlib_attrs", "error", b2gn_test, 392, f"'{b2gn_test}' tests removed attributes (`hdrs`, `non_test_deps`, "
-                        "`test_deps`, `with_unit_tests`, `with_host_unit_tests`) or unprefixed "
-                        "`quiet_clippy` / `disable_rustdoc` on `rustc_staticlib` / "
-                        "`rust_static_library`, or modifies `TestPathOverwriteAnnotations`.", f"In '{b2gn_test}', update the `rustc_staticlib` test case to use "
-                        "`gn_disable_rustdoc = True` and `gn_quiet_clippy = True`, remove "
-                        "`hdrs`, `non_test_deps`, `test_deps`, `with_unit_tests`, and "
-                        "`with_host_unit_tests` (and their `wantGN` lines), and restore "
-                        "`should_be_ignored.h` in `TestPathOverwriteAnnotations`.")
-
-        rtc_test = "build/tools/bazel2gn/rust_test_crate_test.go"
-        if rtc_test in changed and os.path.isfile(os.path.join(workdir, rtc_test)):
-            rt_txt = open(os.path.join(workdir, rtc_test), encoding="utf-8").read()
-            if "non_test_deps" in rt_txt:
-                _emit(findings, "bazel2gn_test_deprecated_staticlib_attrs", "error", rtc_test, 277, f"'{rtc_test}' passes `non_test_deps` on `rustc_staticlib` in "
-                        "`TestRustTestStaticlibCrate` (`rustc_staticlib` does not have "
-                        "`non_test_deps`).", f"Remove `non_test_deps` from `bazel` and `wantGN` in "
-                        f"`TestRustTestStaticlibCrate` in '{rtc_test}'.")
-
-        for tag_f in ("build/tools/bazel2gn/tags.go", "build/tools/bazel2gn/tags_test.go"):
-            if tag_f in changed and os.path.isfile(os.path.join(workdir, tag_f)):
-                t_txt = open(os.path.join(workdir, tag_f), encoding="utf-8").read()
-                if "rustc_staticlib" in t_txt:
-                    _emit(findings, "bazel2gn_tags_staticlib_with_unit_tests", "error", tag_f, 34, f"'{tag_f}' adds `rustc_staticlib` `with_unit_tests` handling for "
-                            "`exclude_toolchain_tags`, but `rustc_staticlib` does not support "
-                            "`with_unit_tests`.", f"Revert '{tag_f}' (`git checkout {change_base} -- {tag_f}`).")
-
-    st_bzl = "build/bazel/rules/rust/rustc_staticlib.bzl"
-    if st_bzl in changed and os.path.isfile(os.path.join(workdir, st_bzl)):
-        _check_rustc_macro_bzl(
-            st_bzl, open(os.path.join(workdir, st_bzl), encoding="utf-8").read()
+    for ch_rel in sorted(changed):
+        norm_rel = ch_rel.strip("/")
+        is_new_rustc_macro = (
+            norm_rel in newly_added_files
+            and norm_rel.startswith("build/bazel/rules/rust/rustc_")
+            and norm_rel.endswith(".bzl")
         )
+        if (
+            norm_rel == "build/bazel/rules/rust/rustc_staticlib.bzl"
+            or is_new_rustc_macro
+        ) and os.path.isfile(os.path.join(workdir, norm_rel)):
+            bzl_txt = open(os.path.join(workdir, norm_rel), encoding="utf-8").read()
+            _check_rustc_macro_bzl(norm_rel, bzl_txt)
+        if (
+            norm_rel.startswith("build/bazel/rules/packages/")
+            and norm_rel.endswith(".bzl")
+            and os.path.isfile(os.path.join(workdir, norm_rel))
+        ):
+            bzl_txt = open(os.path.join(workdir, norm_rel), encoding="utf-8").read()
+            _check_bootfs_package_bzl(norm_rel, bzl_txt)
+    _check_bootfs_package_tests_and_commit()
+    _check_custom_cc_shared_library_macros()
     _check_rustc_macro_tests_and_gni()
     _check_bazel2gn_rust_staticlib_hygiene()
+    _check_bazel2gn_test_macro_attr_parity()
 
     # Verify the commit message body does not claim removed wrapper features.
+    st_bzl = "build/bazel/rules/rust/rustc_staticlib.bzl"
     if st_bzl in changed:
         msg_body = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
         if any(
             w in msg_body
             for w in ("LinkerInput", "TestCrateInfo", "non_test_deps", "hdrs (via CcInfo)")
         ):
-            _emit(findings, "commit_body_stale_staticlib_wrapper_claims", "error", "build/bazel/rules/rust/rustc_staticlib.bzl", 1, "Commit message body still describes removed `_rustc_staticlib_cc_wrapper` "
-                    "features (`hdrs`, `LinkerInput` re-owning, `non_test_deps` / "
-                    "`TestCrateInfo` filtering).", "Amend the commit message body so it describes `rustc_staticlib` as a "
-                    "thin `rust_static_library` macro supporting `output_name`, "
-                    "`dynamic_libstd`, `gn_quiet_clippy`, `gn_disable_rustdoc`, "
-                    "`applicable_licenses`, and `validations`.")
+            msg = (
+                "Commit message body still describes removed "
+                "`_rustc_staticlib_cc_wrapper` features (`hdrs`, `LinkerInput` "
+                "re-owning, `non_test_deps` / `TestCrateInfo` filtering)."
+            )
+            rem = (
+                "Amend the commit message body so it describes `rustc_staticlib` as a "
+                "thin `rust_static_library` macro supporting `output_name`, "
+                "`dynamic_libstd`, `gn_quiet_clippy`, `gn_disable_rustdoc`, "
+                "and `validations`."
+            )
+            _emit(
+                findings,
+                "commit_body_stale_staticlib_wrapper_claims",
+                "error",
+                st_bzl,
+                1,
+                msg,
+                rem,
+            )
 
 
 check_rust_wrapper_macro_hygiene()

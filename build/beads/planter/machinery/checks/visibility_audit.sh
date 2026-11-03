@@ -43,6 +43,40 @@ candidate_files = {
     if os.path.isfile(os.path.join(workdir, rel_bazel))
 }
 
+# Check whether a changed BUILD.bazel outside target_dirs is a @bazel2gn:skip bridge stub.
+def is_bridge_stub_bazel_file(workdir, rel_bazel, changed_set, target_bazel_files):
+    if rel_bazel in target_bazel_files:
+        return False
+    pkg_dir = os.path.dirname(rel_bazel).strip("/")
+    if not pkg_dir or f"{pkg_dir}/BUILD.gn" in changed_set:
+        return False
+    full_bz = os.path.join(workdir, rel_bazel)
+    try:
+        with open(full_bz, encoding="utf-8") as fh:
+            bz_src = fh.read()
+        tree = ast.parse(bz_src, filename=rel_bazel)
+    except Exception:
+        return False
+    src_lines = bz_src.splitlines()
+    saw_entry = False
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        fn = (
+            stmt.value.func.id
+            if isinstance(stmt.value.func, ast.Name)
+            else (stmt.value.func.attr if isinstance(stmt.value.func, ast.Attribute) else "")
+        )
+        if fn in ("load", "package", "licenses", "visibility"):
+            continue
+        saw_entry = True
+        if fn == "exports_files":
+            continue
+        if not pcl.has_bazel2gn_skip_comment(src_lines, stmt.value.lineno):
+            return False
+    return saw_entry
+
+
 change_base = pcl.resolve_change_base(workdir)
 changed_set = set(pcl.changed_files(workdir, change_base))
 for line in sorted(changed_set):
@@ -50,6 +84,9 @@ for line in sorted(changed_set):
         line.endswith("BUILD.bazel")
         and not line.startswith(rl.EXCLUDED_GLOBAL_VIS_PREFIXES)
         and os.path.isfile(os.path.join(workdir, line))
+        and not is_bridge_stub_bazel_file(
+            workdir, line, changed_set, target_bazel_files
+        )
     ):
         candidate_files.add(line)
 
@@ -59,6 +96,75 @@ gni_importer_cache = {}
 gni_grep_cache = {}
 bzl_macro_cache = {}
 ancestor_suite_cache = {}
+cml_shard_caller_cache = {}
+
+
+# Discover caller packages whose .cml manifests include a cml_shard file from pkg_path.
+def discover_cml_shard_rdeps(node, target_name, pkg_path):
+    shard_rel = ""
+    for kw in node.keywords:
+        if (
+            kw.arg == "shard"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            shard_rel = kw.value.value.strip().lstrip(":")
+            break
+    if not shard_rel:
+        shard_rel = (
+            target_name if target_name.endswith(".cml") else f"{target_name}.cml"
+        )
+    cache_key = (pkg_path, shard_rel)
+    if cache_key in cml_shard_caller_cache:
+        return cml_shard_caller_cache[cache_key]
+    inc_label = (
+        f"//{pkg_path}/{shard_rel.lstrip('/')}"
+        if pkg_path
+        else f"//{shard_rel.lstrip('/')}"
+    )
+    callers = set()
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                workdir,
+                "grep",
+                "--untracked",
+                "-l",
+                "--fixed-strings",
+                "-e",
+                inc_label,
+                "--",
+                "*.cml",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        for raw_line in proc.stdout.splitlines():
+            cml_rel = raw_line.strip().strip("/")
+            if not cml_rel:
+                continue
+            cur_dir = os.path.dirname(cml_rel)
+            while cur_dir:
+                if os.path.isfile(
+                    os.path.join(workdir, cur_dir, "BUILD.bazel")
+                ) or os.path.isfile(
+                    os.path.join(workdir, cur_dir, "BUILD.gn")
+                ):
+                    if cur_dir != pkg_path:
+                        callers.add(cur_dir)
+                    break
+                cur_dir = os.path.dirname(cur_dir)
+    except Exception:
+        pass
+    cml_shard_caller_cache[cache_key] = callers
+    return callers
+
 
 def emit_finding(category, severity, file_rel, line_no, message, remediation):
     pcl.emit(
@@ -466,7 +572,7 @@ matched_files = rl.discover_referencing_build_files(
     candidate_files=candidate_files,
     change_base=change_base,
     origin_main_sources=origin_main_sources,
-    refresh_origin_main=True,
+    refresh_origin_main=len(pkg_paths) <= 10,
 )
 file_cache = rl.build_file_cache(matched_files, origin_main_sources)
 
@@ -626,6 +732,270 @@ def record_diff_visibility_narrowed_info(clean_targets):
         entry["waiver"] = reason
         by_key[key] = entry
 
+# Collect (scope_pkg, kind) pairs declared in exports_files(..., visibility = [...]) calls.
+def collect_exports_files_vis_scopes(tree, var_table, pkg_path):
+    scopes = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if fn != "exports_files":
+            continue
+        vis_node = next((kw.value for kw in node.keywords if kw.arg == "visibility"), None)
+        if vis_node is None and len(node.args) >= 2:
+            vis_node = node.args[1]
+        if vis_node is None:
+            continue
+        entries = rl.extract_list_entries(vis_node, var_table, node.lineno) or []
+        for val, _ in entries:
+            m_sc = re.match(r"^(?://([^:]*))?:__(pkg|subpackages)__$", val)
+            if m_sc:
+                sp = pkg_path if m_sc.group(1) is None else m_sc.group(1).strip("/")
+                scopes.append((sp, m_sc.group(2)))
+    return scopes
+
+
+# Collect rule target names that already had an explicit narrow visibility list at change_base.
+def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
+    refs = [change_base, "HEAD~1"] if change_base != "HEAD" else ["HEAD~1"]
+    for ref in dict.fromkeys(refs):
+        try:
+            prev_src = subprocess.check_output(
+                ["git", "-C", workdir, "show", f"{ref}:{rel_path}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            prev_tree = ast.parse(prev_src, filename=rel_path)
+        except Exception:
+            continue
+        narrow_targets = set()
+        for node in ast.walk(prev_tree):
+            if not isinstance(node, ast.Call):
+                continue
+            tname = None
+            vis_vals = []
+            has_vis = False
+            for kw in node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    tname = kw.value.value
+                elif kw.arg == "visibility" and isinstance(kw.value, ast.List):
+                    has_vis = True
+                    vis_vals = [
+                        e.value
+                        for e in kw.value.elts
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    ]
+            if (
+                tname
+                and has_vis
+                and "//visibility:public" not in vis_vals
+                and "//:__subpackages__" not in vis_vals
+            ):
+                narrow_targets.add(tname)
+        return narrow_targets
+    return set()
+
+
+# Check cross-package dependency and exported file visibility
+_NON_LABEL_ATTRS = frozenset({
+    "name",
+    "visibility",
+    "default_visibility",
+    "applicable_licenses",
+    "default_applicable_licenses",
+    "tags",
+    "copts",
+    "linkopts",
+    "defines",
+    "local_defines",
+    "cxxopts",
+    "conlyopts",
+    "rustc_flags",
+    "test_rustc_flags",
+    "args",
+    "env",
+    "rustc_env",
+    "package_name",
+    "component_name",
+    "binary_name",
+    "crate_name",
+    "library_name",
+    "output_name",
+    "gn_output_name",
+    "install_root",
+    "max_log_severity",
+    "test_type",
+})
+
+dep_pkg_vis_cache = {}
+
+
+# Check whether a concrete Bazel visibility entry list allows caller_pkg.
+def _caller_covered_by_vis_entries(caller_pkg, dep_pkg, vis_entries):
+    if not vis_entries:
+        return False
+    for entry in vis_entries:
+        if entry == "//visibility:public":
+            return True
+        if entry == "//visibility:private":
+            if caller_pkg == dep_pkg:
+                return True
+            continue
+        m = re.match(r"^(?://([^:]*))?:__(pkg|subpackages)__$", entry)
+        if not m:
+            # Treat custom package_group labels conservatively as covered.
+            return True
+        scope = dep_pkg if m.group(1) is None else m.group(1).strip("/")
+        kind = m.group(2)
+        if kind == "pkg" and caller_pkg == scope:
+            return True
+        if kind == "subpackages" and (
+            scope == "" or caller_pkg == scope or caller_pkg.startswith(scope + "/")
+        ):
+            return True
+    return False
+
+
+# Parse explicit target and exports_files visibility declarations in dep_pkg/BUILD.bazel.
+def _load_dep_pkg_explicit_vis(dep_pkg):
+    if dep_pkg in dep_pkg_vis_cache:
+        return dep_pkg_vis_cache[dep_pkg]
+    vis_map = {}
+    dep_bazel = os.path.join(workdir, dep_pkg, "BUILD.bazel")
+    if not os.path.isfile(dep_bazel):
+        dep_pkg_vis_cache[dep_pkg] = vis_map
+        return vis_map
+    try:
+        with open(dep_bazel, "r", encoding="utf-8") as fh:
+            dep_src = fh.read()
+        dep_tree = ast.parse(dep_src, filename=f"{dep_pkg}/BUILD.bazel")
+    except Exception:
+        dep_pkg_vis_cache[dep_pkg] = vis_map
+        return vis_map
+    dep_lines = dep_src.splitlines()
+    dep_var_table = rl.parse_package_bazel_targets(dep_tree, dep_lines)["var_table"]
+    for dnode in ast.walk(dep_tree):
+        if not isinstance(dnode, ast.Call):
+            continue
+        dfn = (
+            dnode.func.id
+            if isinstance(dnode.func, ast.Name)
+            else (dnode.func.attr if isinstance(dnode.func, ast.Attribute) else "")
+        )
+        if dfn == "exports_files":
+            srcs_node = dnode.args[0] if dnode.args else None
+            vis_node = dnode.args[1] if len(dnode.args) >= 2 else None
+            vis_lineno = dnode.lineno
+            for dkw in dnode.keywords:
+                if dkw.arg == "srcs":
+                    srcs_node = dkw.value
+                elif dkw.arg == "visibility":
+                    vis_node = dkw.value
+                    vis_lineno = dkw.lineno
+            if srcs_node is None:
+                continue
+            exported_names = [
+                sub.value
+                for sub in ast.walk(srcs_node)
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+            ]
+            if vis_node is None:
+                vis_vals = ["//visibility:public"]
+            else:
+                parsed_entries = rl.extract_list_entries(vis_node, dep_var_table, vis_lineno)
+                if parsed_entries is None:
+                    continue
+                vis_vals = [v for (v, _) in parsed_entries]
+            for ename in exported_names:
+                if ename in vis_map and vis_map[ename][2] == "exports_files":
+                    merged = list(dict.fromkeys(vis_map[ename][1] + vis_vals))
+                    vis_map[ename] = (vis_map[ename][0], merged, "exports_files")
+                else:
+                    vis_map[ename] = (vis_lineno, vis_vals, "exports_files")
+            continue
+
+        dname = None
+        dvis_kw = None
+        for dkw in dnode.keywords:
+            if (
+                dkw.arg == "name"
+                and isinstance(dkw.value, ast.Constant)
+                and isinstance(dkw.value.value, str)
+            ):
+                dname = dkw.value.value
+            elif dkw.arg == "visibility":
+                dvis_kw = dkw
+        if dname and dvis_kw is not None:
+            parsed_entries = rl.extract_list_entries(
+                dvis_kw.value, dep_var_table, dvis_kw.lineno
+            )
+            if parsed_entries is not None:
+                vis_map[dname] = (
+                    dvis_kw.lineno,
+                    [v for (v, _) in parsed_entries],
+                    dfn or "rule",
+                )
+    dep_pkg_vis_cache[dep_pkg] = vis_map
+    return vis_map
+
+
+# Emit inaccessible_cross_package_dep when a cross-package label is not visible to pkg_path.
+def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
+    checked_pairs = set()
+    for kw in node.keywords:
+        if not kw.arg or kw.arg in _NON_LABEL_ATTRS:
+            continue
+        for sub in ast.walk(kw.value):
+            if not (isinstance(sub, ast.Constant) and isinstance(sub.value, str)):
+                continue
+            lbl = sub.value.strip()
+            if not lbl.startswith("//") or lbl.startswith(("//conditions:", "//visibility:")):
+                continue
+            body = lbl[2:]
+            if ":" in body:
+                dep_pkg, dep_target = body.split(":", 1)
+            else:
+                dep_pkg = body.strip("/")
+                dep_target = os.path.basename(dep_pkg)
+            dep_pkg = dep_pkg.strip("/")
+            if not dep_pkg or dep_pkg == pkg_path or not dep_target:
+                continue
+            pair = (dep_pkg, dep_target)
+            if pair in checked_pairs:
+                continue
+            checked_pairs.add(pair)
+            dep_vis_info = _load_dep_pkg_explicit_vis(dep_pkg).get(dep_target)
+            if dep_vis_info is None:
+                continue
+            vis_lineno, vis_vals, decl_kind = dep_vis_info
+            if not _caller_covered_by_vis_entries(pkg_path, dep_pkg, vis_vals):
+                ref_line = getattr(sub, "lineno", node.lineno)
+                emit_finding(
+                    "inaccessible_cross_package_dep",
+                    "error",
+                    rel_path,
+                    ref_line,
+                    (
+                        f"Target '{target_name}' references '{lbl}', which is not visible "
+                        f"from package '//{pkg_path}' ('{dep_pkg}/BUILD.bazel':{vis_lineno} "
+                        f"restricts '{dep_target}' via {decl_kind} visibility)."
+                    ),
+                    (
+                        f"Add '\"//{pkg_path}:__pkg__\"' (in sorted order) to the "
+                        f"'visibility' list for '{dep_target}' in '{dep_pkg}/BUILD.bazel' "
+                        f"(around line {vis_lineno}), leaving unrelated targets untouched."
+                    ),
+                )
+
+
 for rel_path in sorted(candidate_files):
     full_path = os.path.join(workdir, rel_path)
     pkg_path = os.path.dirname(rel_path).strip("/")
@@ -644,9 +1014,13 @@ for rel_path in sorted(candidate_files):
         preexisting_no_vis_targets,
         preexisting_pkg_default_vis,
     ) = rl.get_preexisting_vis_info(workdir, rel_path, change_base)
+    preexisting_narrow_vis_targets = collect_preexisting_narrow_vis_targets(
+        workdir, rel_path, change_base
+    )
     orig_gn_vis_map = rl.get_orig_gn_visibility_scopes(workdir, pkg_path, change_base)
     parsed = rl.parse_package_bazel_targets(tree, src_lines)
     var_table = parsed["var_table"]
+    exports_files_vis_scopes = collect_exports_files_vis_scopes(tree, var_table, pkg_path)
     bazel_targets = parsed["bazel_targets"]
     package_targets = parsed["package_targets"]
     non_gn_synced_targets = parsed["non_gn_synced_targets"]
@@ -756,6 +1130,8 @@ for rel_path in sorted(candidate_files):
         if not target_name:
             continue
 
+        check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path)
+
         is_test_rule = (
             func_name in (
                 "host_rustc_test", "host_test", "wrap_host_rust_test",
@@ -769,7 +1145,9 @@ for rel_path in sorted(candidate_files):
         )
         is_test_support_pkg = rl.is_test_support_package(rel_path)
         is_shard_rule = func_name in ("cml_shard", "expect_includes")
-        target_rdeps = per_target_rdeps.get(target_name, true_rdeps)
+        target_rdeps = set(per_target_rdeps.get(target_name, true_rdeps))
+        if func_name == "cml_shard":
+            target_rdeps |= discover_cml_shard_rdeps(node, target_name, pkg_path)
         distinct_areas = rl.get_distinct_areas(target_rdeps, pkg_path)
         is_multi_area_test_bench_lib = (
             not is_test_rule
@@ -891,11 +1269,19 @@ for rel_path in sorted(candidate_files):
             uncovered = set()
             for caller, kinds in per_target_direct_rdeps.get(target_name, {}).items():
                 for kind_bs in kinds:
-                    scopes = gn_scopes if kind_bs == "gn" else vis_scopes
+                    scopes = (
+                        gn_scopes
+                        if kind_bs == "gn"
+                        else (vis_scopes + exports_files_vis_scopes)
+                    )
                     if scopes is None:
                         continue
                     covered = any(
-                        caller == sp or (kind == "subpackages" and (sp == "" or caller.startswith(sp + "/")))
+                        caller == sp
+                        or (
+                            kind == "subpackages"
+                            and (sp == "" or caller.startswith(sp + "/"))
+                        )
                         for sp, kind in scopes
                     )
                     if not covered:
@@ -962,9 +1348,26 @@ for rel_path in sorted(candidate_files):
             )
             continue
 
-        sprawling_vis = bool(new_entries) and (
-            (len(entries) > max_rollup_entries and (is_globally_used or len(area_rollup_vis) < len(entries)))
-            or (len(entries) > 10 and len(distinct_areas) >= 3 and len(area_rollup_vis) < len(entries))
+        # Avoid forcing repository-wide rollup on targets whose BUILD.bazel already
+        # had an explicit narrow visibility allowlist before this change unless >10
+        # new visibility entries are added at once.
+        has_preexisting_narrow_vis = (
+            target_name in preexisting_narrow_vis_targets and len(new_entries) <= 10
+        )
+        sprawling_vis = (
+            bool(new_entries)
+            and not has_preexisting_narrow_vis
+            and (
+                (
+                    len(entries) > max_rollup_entries
+                    and (is_globally_used or len(area_rollup_vis) < len(entries))
+                )
+                or (
+                    len(entries) > 10
+                    and len(distinct_areas) >= 3
+                    and len(area_rollup_vis) < len(entries)
+                )
+            )
         )
         if sprawling_vis:
             if is_globally_used:

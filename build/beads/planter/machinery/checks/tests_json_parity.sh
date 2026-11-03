@@ -1000,6 +1000,12 @@ def kept(t, sets):
     names, labels, pkg_stems = sets
     if (t["os"], t["cpu"], t["name"]) in names:
         return True
+    # A temporary Case 2 dual-build GN device test copy (`<pkg>-gn#<component>`) is
+    # satisfied when the canonical non-`-gn` Bazel test URL (`<pkg>#<component>`) is kept.
+    if t["os"] == "fuchsia" and "-gn#" in t["name"]:
+        canonical_url = t["name"].replace("-gn#", "#", 1)
+        if (t["os"], t["cpu"], canonical_url) in names:
+            return True
     if t["os"] != "fuchsia" and any((t["os"], t["cpu"], l) in labels for l in (t["label"], t["source_label"]) if l):
         return True
     return bool(host_pkg_stems(t) & pkg_stems)

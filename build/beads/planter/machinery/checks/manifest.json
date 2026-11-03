@@ -4,135 +4,147 @@
     "checks": [
         {
             "name": "planter_version",
+            "description": "Errors when the planter running the checks is older than the minimum version these checks need (planter_too_old).",
             "script_file": "planter_version.sh",
-            "enabled": true,
-            "description": "Errors when the planter running the checks is older than the minimum version these checks need (planter_too_old)."
+            "enabled": true
         },
         {
             "name": "gn_secondary_tree",
+            "description": "Rejects Bazel files/deps in //build/secondary/ and MODULE.bazel repositories over current-layout third_party code (bazel_build_in_gn_secondary_tree, bazel_dep_on_gn_secondary_tree, repository_for_current_layout_third_party).",
             "script_file": "gn_secondary_tree.sh",
-            "enabled": true,
-            "description": "Rejects Bazel files/deps in //build/secondary/ (bazel_build_in_gn_secondary_tree, bazel_dep_on_gn_secondary_tree)."
+            "enabled": true
         },
         {
             "name": "migration_sanity",
+            "description": "Checks sentinel sync and @bazel2gn:skip rules (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unnecessary_manual_tag).",
             "script_file": "migration_sanity.sh",
-            "enabled": true,
-            "description": "Checks sentinel sync and @bazel2gn:skip rules (skipped_convertible_target, unjustified_test_skip)."
+            "enabled": true
         },
         {
             "name": "gn_dep_parity",
+            "description": "Checks GN dep labels, link deps, and public_deps configs (dep_label_removed, dep_label_substituted, dep_link_settings_dropped).",
             "script_file": "gn_dep_parity.sh",
-            "enabled": true,
-            "description": "Checks GN dep labels, link deps, and public_deps configs (dep_label_removed, dep_label_substituted, dep_link_settings_dropped)."
+            "enabled": true
         },
         {
             "name": "gn_attr_parity",
+            "description": "Checks GN-only attrs, output names, and local #include headers (gn_only_attr_dropped, undeclared_cc_local_header).",
             "script_file": "gn_attr_parity.sh",
-            "enabled": true,
-            "description": "Checks GN-only attrs, output names, and local #include headers (gn_only_attr_dropped, undeclared_cc_local_header)."
+            "enabled": true
         },
         {
             "name": "gn_target_type_parity",
+            "description": "Checks GN templates: alwayslink, test vs executable, LTO config (source_set_without_alwayslink, test_became_executable, cc_test_executable_lost_lto_config, host_test_lost; INFO test_became_cc_test_executable, executable_became_cc_test_executable).",
             "script_file": "gn_target_type_parity.sh",
-            "enabled": true,
-            "description": "Checks GN templates: alwayslink, test vs executable, LTO config (source_set_without_alwayslink, test_became_executable, cc_test_executable_lost_lto_config, host_test_lost; INFO test_became_cc_test_executable, executable_became_cc_test_executable)."
+            "enabled": true
         },
         {
             "name": "visibility_audit",
+            "description": "Audits BUILD.bazel visibility via find_rdeps, restricted rust_crates allowlists, and cross-package dep access (overbroad_public_visibility, visibility_narrowed, visibility_widened_beyond_gn, missing_rust_crates_visibility, inaccessible_cross_package_dep).",
             "script_file": "visibility_audit.sh",
-            "enabled": true,
-            "description": "Audits BUILD.bazel visibility via find_rdeps and restricted rust_crates allowlists (overbroad_public_visibility, visibility_narrowed, visibility_widened_beyond_gn, missing_rust_crates_visibility)."
+            "enabled": true
         },
         {
             "name": "build_only_scope",
+            "description": "Blocks non-build source edits except allowed test .cml or README labels (non_build_file_modified).",
             "script_file": "build_only_scope.sh",
-            "enabled": true,
-            "description": "Blocks non-build source edits except allowed test .cml or README labels (non_build_file_modified)."
+            "enabled": true
         },
         {
             "name": "lint_config_parity",
+            "description": "Flags lint-silencing source edits and custom lint_config missing defaults (lint_driven_source_edit).",
             "script_file": "lint_config_parity.sh",
-            "enabled": true,
-            "description": "Flags lint-silencing source edits and custom lint_config missing defaults (lint_driven_source_edit)."
+            "enabled": true
         },
         {
             "name": "shared_config_reuse",
+            "description": "Flags lint_config alias wrappers, copied lint dicts, and duplicated declare_args (alias_obscures_config, duplicated_default_lints, inline_gn_declare_args).",
             "script_file": "shared_config_reuse.sh",
-            "enabled": true,
-            "description": "Flags lint_config alias wrappers, copied lint dicts, and duplicated declare_args (alias_obscures_config, duplicated_default_lints, inline_gn_declare_args)."
+            "enabled": true
         },
         {
             "name": "bazel_minimality",
+            "description": "Audits Starlark wrapper rules, symbolic macro attrs, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, unsupported_fx_component_attribute, missing_idk_atom_allowlist, buildifier_lint).",
             "script_file": "bazel_minimality.sh",
-            "enabled": true,
-            "description": "Audits Starlark wrapper rules, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, missing_idk_atom_allowlist, buildifier_lint)."
+            "enabled": true
         },
         {
             "name": "cq_reachability",
+            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and ancestor test_suite, and HEAD merges cleanly onto origin/main and any composite dependency stack ref (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, prerequisite_bazel_targets_overwritten).",
             "script_file": "cq_reachability.sh",
-            "enabled": true,
-            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and ancestor test_suite, and HEAD merges cleanly (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests)."
+            "enabled": true
         },
         {
             "name": "confidentiality_check",
+            "description": "Blocks internal vendor paths, domains, emails, handles, and names (confidentiality_violation).",
             "script_file": "confidentiality_check.sh",
-            "enabled": true,
-            "description": "Blocks internal vendor paths, domains, emails, handles, and names (confidentiality_violation)."
+            "enabled": true
         },
         {
             "name": "gn_format",
+            "description": "Checks the GN prebuilt matches the pinned revision and runs `gn format --dry-run` on added or modified GN files (stale_gn_prebuilt, gn_format, gn_syntax_error).",
             "script_file": "gn_format.sh",
-            "enabled": true,
-            "description": "Checks the GN prebuilt matches the pinned revision and runs `gn format --dry-run` on added or modified GN files (stale_gn_prebuilt, gn_format, gn_syntax_error)."
+            "enabled": true
         },
         {
             "name": "bazel_shac_lint",
+            "description": "Runs scripts/shac/bazel_lint rules on modified Starlark files (category is the shac rule name).",
             "script_file": "bazel_shac_lint.sh",
-            "enabled": true,
-            "description": "Runs scripts/shac/bazel_lint rules on modified Starlark files (category is the shac rule name)."
+            "enabled": true
         },
         {
             "name": "commit_message_format",
+            "description": "Validates commit subject/body format, line lengths, footers, and NO_IFTTT lines (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt).",
             "script_file": "commit_message_format.sh",
-            "enabled": true,
-            "description": "Validates commit subject/body format, line lengths, footers, and NO_IFTTT lines (commit_subject_format, missing_bazel_migration_target_footer, agent_added_no_ifttt)."
+            "enabled": true
         },
         {
             "name": "test_data_attribute",
+            "description": "Flags test-only fixtures in `data` (test_only_data_in_data), host test data in `data` of host_rustc_test (host_test_data_in_data), attribute-level `@bazel2gn:skip` on `test_data` of unskipped host tests (skipped_test_data_attr_on_host_test), runtime test fixtures in `compile_data` (runtime_test_data_in_compile_data), unreferenced `test_data` targets (unused_test_data), undocumented omitted GN `host_test_data` entries (undocumented_omitted_host_test_data), GN `$root_build_dir` host_test_data/copy outputs colliding across variant toolchains (host_test_data_root_build_dir_outputs, unguarded_root_build_dir_outputs), runtime `.exists()` fallback probing (runtime_test_data_path_probing), and unskipped GN host tests missing staged test data (dual_build_test_data_fallback_dropped).",
             "script_file": "test_data_attribute.sh",
-            "enabled": true,
-            "description": "Flags test-only fixtures in `data` (test_only_data_in_data), host test data in `data` of host_rustc_test (host_test_data_in_data), attribute-level `@bazel2gn:skip` on `test_data` of unskipped host tests (skipped_test_data_attr_on_host_test), runtime test fixtures in `compile_data` (runtime_test_data_in_compile_data), unreferenced `test_data` targets (unused_test_data), GN `$root_build_dir` host_test_data/copy outputs colliding across variant toolchains (host_test_data_root_build_dir_outputs, unguarded_root_build_dir_outputs), runtime `.exists()` fallback probing (runtime_test_data_path_probing), and unskipped GN host tests missing staged test data (dual_build_test_data_fallback_dropped)."
+            "enabled": true
         },
         {
             "name": "build_verification",
+            "description": "Runs `fx build`, GN rdeps, `shac check`, `fx bazel build`, and host tests (build_failure_<step>, preexisting_failure_<step>).",
             "script_file": "build_verification.sh",
-            "enabled": true,
-            "description": "Runs `fx build`, GN rdeps, `shac check`, `fx bazel build`, and host tests (build_failure_<step>, preexisting_failure_<step>)."
+            "enabled": true
         },
         {
             "name": "tests_json_parity",
+            "description": "Compares tests.json before and after via `fx gen` for dropped tests (test_dropped_from_tests_json).",
             "script_file": "tests_json_parity.sh",
-            "enabled": true,
-            "description": "Compares tests.json before and after via `fx gen` for dropped tests (test_dropped_from_tests_json)."
+            "enabled": true
         },
         {
             "name": "speculative_unit_test",
+            "description": "Rejects empty unit tests, unrequested host test wrappers, and no-op with_unit_tests TODOs (speculative_empty_unit_test, redundant_empty_unit_test_todo).",
             "script_file": "speculative_unit_test.sh",
-            "enabled": true,
-            "description": "Rejects empty unit tests, unrequested host test wrappers, and no-op with_unit_tests TODOs (speculative_empty_unit_test, redundant_empty_unit_test_todo)."
+            "enabled": true
         },
         {
             "name": "cc_header_deps_and_annotations",
+            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments on migrated attributes/targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, inlined_file_list_missing_lint_ifchange, dropped_gn_comment_block, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
             "script_file": "cc_header_deps_and_annotations.sh",
-            "enabled": true,
-            "description": "Requires comments on new @bazel2gn directives and public header deps in `deps` (undocumented_bazel2gn_directive)."
+            "enabled": true
         },
         {
             "name": "package_boundary_labels",
+            "description": "Flags ancestor BUILD.bazel files naming files under a newly added Bazel package by relative path (crossed_package_boundary).",
             "script_file": "package_boundary_labels.sh",
-            "enabled": true,
-            "description": "Flags ancestor BUILD.bazel files naming files under a newly added Bazel package by relative path (crossed_package_boundary)."
+            "enabled": true
+        },
+        {
+            "name": "owners_allowlist_scope",
+            "description": "Verifies mirrored Starlark allowlist dict entries stay in OWNERS-gated subdirectories matching their GN group definitions (owners_scoped_allowlist_misplaced).",
+            "script_file": "owners_allowlist_scope.sh",
+            "enabled": true
+        },
+        {
+            "name": "macro_api_parity",
+            "description": "Audits changed symbolic macros and GN templates for API drift (macro_redeclares_inherited_attr, macro_list_attr_none_compare, gn_template_crate_name_not_forwarded).",
+            "script_file": "macro_api_parity.sh",
+            "enabled": true
         }
     ]
 }

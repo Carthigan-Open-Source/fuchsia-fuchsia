@@ -71,8 +71,14 @@ WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 
-first_dir="${TARGET_DIRS%% *}"
-if [[ -n "$TARGET_DIR" && -n "$first_dir" && "$TARGET_DIR" != "$first_dir" ]]; then
+norm_target_dir="${TARGET_DIR#//}"
+norm_target_dir="${norm_target_dir#./}"
+norm_target_dir="${norm_target_dir%/}"
+first_dir="${TARGET_DIRS%%[ ,]*}"
+first_dir="${first_dir#//}"
+first_dir="${first_dir#./}"
+first_dir="${first_dir%/}"
+if [[ -n "$norm_target_dir" && -n "$first_dir" && "$norm_target_dir" != "$first_dir" ]]; then
   echo "[]"
   exit 0
 fi
@@ -91,13 +97,38 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[3])))
+try:
+    import planter_check_lib as _pcl
+except ImportError:
+    _pcl = None
+
+# Parse whitespace- or comma-delimited target directory arguments into normalized
+# checkout-relative paths while preserving order (`planter_check_lib.parse_target_dirs`,
+# with an equivalent inline fallback when the library cannot be imported).
+def _parse_target_dirs(raw_dirs, wdir):
+    if _pcl is not None and hasattr(_pcl, "parse_target_dirs"):
+        return _pcl.parse_target_dirs(raw_dirs, wdir)
+    out = []
+    for tok in re.split(r"[\s,]+", raw_dirs or ""):
+        norm = re.sub(r"^(?://|\./)+", "", tok.strip()).strip("/")
+        if norm == ".":
+            norm = ""
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
 workdir = os.path.abspath(sys.argv[1])
-target_dirs = [d.strip().strip("/") for d in sys.argv[2].split() if d.strip().strip("/")]
-change_base = (
-    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
-    or "HEAD"
-)
+target_dirs = _parse_target_dirs(sys.argv[2], workdir)
+if _pcl is not None and hasattr(_pcl, "resolve_change_base"):
+    change_base = _pcl.resolve_change_base(workdir)
+else:
+    change_base = (
+        os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+        or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+        or "HEAD"
+    )
 timeout = int(os.environ.get("PLANTER_BUILD_TIMEOUT", "5400"))
 dry_run = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
 skip_build = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
@@ -182,11 +213,20 @@ if not changed:
 changed_set = set(changed)
 
 
-# Check whether an ancestor directory of a target_dir was only modified to wire tests
-# (test_suite in BUILD.bazel, bazel_test_suite or group("tests") in BUILD.gn) rather
-# than migrating non-test targets of its own.
+all_changed_build_dirs = {
+    os.path.dirname(p).strip("/")
+    for p in changed
+    if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn") and os.path.dirname(p).strip("/")
+}
+
+
+# Check whether an ancestor directory of a target_dir (or of another changed BUILD directory
+# when target_dirs is empty) was only modified to wire tests (test_suite in BUILD.bazel,
+# bazel_test_suite or group("tests") in BUILD.gn) rather than migrating non-test targets
+# of its own.
 def _is_ancestor_test_wiring_only(d):
-    if d in target_dirs or not any(td.startswith(d + "/") for td in target_dirs):
+    descendant_dirs = target_dirs or all_changed_build_dirs
+    if d in target_dirs or not any(td.startswith(d + "/") for td in descendant_dirs):
         return False
     for fn in ("BUILD.bazel", "BUILD.gn"):
         rel_f = f"{d}/{fn}"
@@ -285,6 +325,81 @@ def _has_substantive_bazel_target_change(d):
         return True
 
 
+# Check whether a changed file outside the target dirs is owned by a stacked parent commit:
+# the working tree leaves it as committed at HEAD, and every commit since the change base that
+# touched it touched none of the target dirs. Syncing such files (e.g. `fx bazel2gn` on the
+# parent's packages) belongs in the parent commit; doing it here makes the review diff report
+# the parent's targets as unmatched, so shac findings in them must not block this change.
+_stacked_parent_cache = {}
+
+
+def _existed_at_change_base(p):
+    try:
+        return (
+            subprocess.run(
+                ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{p}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
+
+
+# Find the nearest enclosing Bazel/GN package directory for a workspace-relative path.
+def _owning_pkg_dir(rel_p):
+    cur = os.path.dirname(rel_p).strip("/")
+    while cur:
+        if (
+            os.path.isfile(os.path.join(workdir, cur, "BUILD.bazel"))
+            or os.path.isfile(os.path.join(workdir, cur, "BUILD.gn"))
+            or _existed_at_change_base(f"{cur}/BUILD.bazel")
+            or _existed_at_change_base(f"{cur}/BUILD.gn")
+        ):
+            return cur
+        cur = os.path.dirname(cur).strip("/")
+    return ""
+
+
+# Check whether workspace-relative path `p` belongs directly to one of `pkg_dirs`
+# rather than to a nested child subpackage with its own BUILD.bazel/BUILD.gn.
+def _path_in_pkg_dirs(p, pkg_dirs):
+    norm_p = os.path.normpath(p).strip("/")
+    if not norm_p or not pkg_dirs:
+        return False
+    if norm_p in pkg_dirs:
+        return True
+    owner = _owning_pkg_dir(norm_p)
+    if owner:
+        return owner in pkg_dirs
+    return any(norm_p == d or norm_p.startswith(d + "/") for d in pkg_dirs)
+
+
+def _commit_touches_target_dirs(sha):
+    files = git_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
+    return any(_path_in_pkg_dirs(f, target_dirs) for f in files)
+
+
+def _owned_by_stacked_parent_commit(p):
+    if p in _stacked_parent_cache:
+        return _stacked_parent_cache[p]
+    owned = False
+    in_target = _path_in_pkg_dirs(p, target_dirs)
+    if target_dirs and change_base != "HEAD" and not in_target:
+        dirty = git_lines(["diff", "--name-only", "HEAD", "--", p])
+        untracked = git_lines(["ls-files", "--others", "--exclude-standard", "--", p])
+        commits = git_lines(["log", "--format=%H", f"{change_base}..HEAD", "--", p])
+        owned = (
+            not dirty
+            and not untracked
+            and bool(commits)
+            and not any(_commit_touches_target_dirs(c) for c in commits)
+        )
+    _stacked_parent_cache[p] = owned
+    return owned
+
+
 for p in changed:
     if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn"):
         d = os.path.dirname(p).strip("/")
@@ -294,6 +409,7 @@ for p in changed:
             and not any(d == ex or d.startswith(ex + "/") for ex in EXCLUDED_GLOBAL_DIRS)
             and not _is_ancestor_test_wiring_only(d)
             and (f"{d}/BUILD.gn" in changed_set or _has_substantive_bazel_target_change(d))
+            and not _owned_by_stacked_parent_commit(p)
             and d not in dirs
         ):
             dirs.append(d)
@@ -688,6 +804,50 @@ def missing_fx_test_tool():
     return None
 
 
+# Collect unmigrated pre-sentinel test targets in `<d>/BUILD.gn` that are explicitly
+# listed in `assert_no_deps` of an ancestor `BUILD.gn` or reverse-dependency `BUILD.gn`.
+def excluded_presen_test_labels(d, rdep_files):
+    gn_src = read(f"{d}/BUILD.gn") or ""
+    if "BAZEL2GN SENTINEL" not in gn_src and "#LOCAL_BAZEL_BUILD_SENTINEL" not in gn_src:
+        return set()
+    pre_sen = re.split(
+        r"(?m)^[ \t]*(?:##\s*BAZEL2GN SENTINEL|#LOCAL_BAZEL_BUILD_SENTINEL)",
+        gn_src,
+        maxsplit=1,
+    )[0]
+    pre_blocks = gn_blocks(pre_sen)
+    if not pre_blocks:
+        return set()
+    cand_files = list(rdep_files or [])
+    parts = [p for p in d.split("/") if p]
+    for i in range(1, len(parts)):
+        anc_rel = "/".join(parts[:i]) + "/BUILD.gn"
+        if anc_rel not in cand_files and os.path.isfile(os.path.join(workdir, anc_rel)):
+            cand_files.append(anc_rel)
+    asserted = set()
+    assert_re = re.compile(r"(?<![\w.])assert_no_deps\s*\+?=\s*\[([^\]]*)\]")
+    for rel in cand_files:
+        pkg = os.path.dirname(rel)
+        txt = gn_code(read(rel) or "")
+        for m in assert_re.finditer(txt):
+            for raw_lbl in re.findall(r'"([^"]+)"', m.group(1)):
+                clean_lbl = re.sub(r"\(.*\)$", "", raw_lbl.strip())
+                if label_dir(clean_lbl, pkg) != d:
+                    continue
+                tname = clean_lbl.split(":", 1)[1] if ":" in clean_lbl else d.rsplit("/", 1)[-1]
+                if tname in pre_blocks or (tname.endswith("_test") and tname[:-5] in pre_blocks):
+                    asserted.add(f"//{d}:{tname}")
+    if f"//{d}:tests" in asserted and "tests" in pre_blocks:
+        _, tests_body = pre_blocks["tests"]
+        for raw_dep in re.findall(r'"([^"]+)"', tests_body):
+            clean_dep = re.sub(r"\(.*\)$", "", raw_dep.strip())
+            if label_dir(clean_dep, d) == d:
+                dep_name = clean_dep.split(":", 1)[1] if ":" in clean_dep else d.rsplit("/", 1)[-1]
+                if dep_name in pre_blocks or (dep_name.endswith("_test") and dep_name[:-5] in pre_blocks):
+                    asserted.add(f"//{d}:{dep_name}")
+    return asserted
+
+
 def dependent_labels():
     """(labels, notes) for gn_build_dependents: the changed packages' `:tests` groups and test/binary/library targets,
     then GN targets of other packages that depend on a changed package (tests and binaries, `<name>_test` of
@@ -697,16 +857,27 @@ def dependent_labels():
         return [], [f"Cannot read the GN target list (<build dir>/ninja_outputs.json): {err}. GN dependents were not built."]
     own, linked, unit_tests, libraries = [], [], [], []
     unconfigured_own_tests = unconfigured_own_gn_labels(toolchains)
+    rdep_files = rdep_build_files()
+    excluded_presen = set()
     for d in dirs:
+        excl_d = excluded_presen_test_labels(d, rdep_files)
+        excluded_presen |= excl_d
         blocks = gn_blocks(read(f"{d}/BUILD.gn") or "")
-        if "tests" in blocks:
+        if "tests" in blocks and f"//{d}:tests" not in excl_d:
             own.append(f"//{d}:tests")
         for name, (tmpl, body) in sorted(blocks.items()):
-            if tmpl in LINKED_TEMPLATES or tmpl in LIBRARY_TEMPLATES or tmpl == "bazel_fuchsia_package":
-                own.append(f"//{d}:{name}")
-            if tmpl.startswith("rustc_") and UNIT_TESTS.search(body):
-                own.append(f"//{d}:{name}_test")
-    for rel in rdep_build_files():
+            lbl = f"//{d}:{name}"
+            if lbl in excl_d:
+                continue
+            if (
+                tmpl in LINKED_TEMPLATES
+                or tmpl in LIBRARY_TEMPLATES
+                or tmpl in ("bazel_fuchsia_package", "bazel_input_file")
+            ):
+                own.append(lbl)
+            if tmpl.startswith("rustc_") and UNIT_TESTS.search(body) and f"{lbl}_test" not in excl_d:
+                own.append(f"{lbl}_test")
+    for rel in rdep_files:
         pkg = os.path.dirname(rel)
         text = read(rel) or ""
 
@@ -747,6 +918,12 @@ def dependent_labels():
         if key and key not in labels:
             labels.append(key)
     notes = []
+    if excluded_presen:
+        shown_excl = " ".join(sorted(excluded_presen))
+        notes.append(
+            f"Skipped unmigrated pre-sentinel test target(s) excluded from ancestor "
+            f'group("tests") via assert_no_deps: {shown_excl}.'
+        )
     unconf_note = unconfigured_own_gn_note(unconfigured_own_tests)
     if unconf_note:
         notes.append(unconf_note)
@@ -920,20 +1097,25 @@ def bazel_target_args(pkg_dirs):
     return (["--"] + pos + neg) if neg else pos
 
 
-# Pin the @gn_targets repository the way `fx build --fuchsia_platform` / `--host` do
-# (tools/devshell/build). Otherwise @gn_targets resolves to whatever directory the last Ninja
-# bazel_action() pointed the workspace symlink at (e.g. ninja_delayed_action.gn_targets), which
-# may lack package-tool and cmc, so every fx_package()/fx_test() fails analysis with
-# "no such package '@@gn_targets+//.../package-tool'" regardless of the BUILD files.
+# Pin the @gn_targets repository the way `fx build --fuchsia_platform` / `--host` do.
+# Prefer `<build_dir>/build/bazel/tests_json.gn_targets` whenever generated by `fx gen` so
+# both target and host Bazel builds/tests can resolve exported `@gn_targets` inputs, falling
+# back to `empty_gn_targets` for host builds when `tests_json.gn_targets` is absent.
 def gn_targets_override(config):
+    build_dir = (read(".fx-build-dir") or "").strip()
+    if build_dir:
+        tests_json_repo = os.path.join(
+            workdir, build_dir, "build", "bazel", "tests_json.gn_targets"
+        )
+        if os.path.isdir(tests_json_repo):
+            return [f"--override_repository=gn_targets+={tests_json_repo}"]
     if config == "host":
-        path = os.path.join(workdir, "build/bazel/local_repositories/empty_gn_targets")
-    else:
-        build_dir = (read(".fx-build-dir") or "").strip()
-        if not build_dir:
-            return []
-        path = os.path.join(workdir, build_dir, "build/bazel/tests_json.gn_targets")
-    return [f"--override_repository=gn_targets+={path}"] if os.path.isdir(path) else []
+        empty_repo = os.path.join(
+            workdir, "build", "bazel", "local_repositories", "empty_gn_targets"
+        )
+        if os.path.isdir(empty_repo):
+            return [f"--override_repository=gn_targets+={empty_repo}"]
+    return []
 
 
 def fmt_cmd(cmd):
@@ -951,22 +1133,38 @@ steps.append(("shac_check", [fx, "host-tool", "shac", "check", "--fail-level", "
 fuchsia_bazel_dirs = [
     d for d in bazel_dirs if d in test_bazel_dirs_set and has_non_suite_bazel_targets(d)
 ]
+
+
+# Build Bazel command lines dynamically so `gn_targets_override(...)` reflects any
+# `<build_dir>/build/bazel/tests_json.gn_targets` repository created during `gn_build`.
+def build_bazel_step_cmd(step_name):
+    if step_name == "bazel_build_fuchsia":
+        return (
+            [fx, "bazel", "build", "--config=fuchsia_platform", "--config=remote", "--noexpand_test_suites"]
+            + gn_targets_override("fuchsia_platform")
+            + bazel_target_args(fuchsia_bazel_dirs)
+        )
+    if step_name == "bazel_build_host":
+        return (
+            [fx, "bazel", "build", "--config=host", "--config=remote"]
+            + gn_targets_override("host")
+            + bazel_target_args(host_dirs)
+        )
+    if step_name == "bazel_test_host":
+        return (
+            [fx, "bazel", "test", "--config=host", "--config=remote"]
+            + gn_targets_override("host")
+            + host_test_targets
+        )
+    return None
+
+
 if fuchsia_bazel_dirs:
-    steps.append((
-        "bazel_build_fuchsia",
-        [fx, "bazel", "build", "--config=fuchsia_platform", "--config=remote", "--noexpand_test_suites"]
-        + gn_targets_override("fuchsia_platform")
-        + bazel_target_args(fuchsia_bazel_dirs),
-    ))
+    steps.append(("bazel_build_fuchsia", build_bazel_step_cmd("bazel_build_fuchsia")))
 if host_dirs:
-    steps.append((
-        "bazel_build_host",
-        [fx, "bazel", "build", "--config=host", "--config=remote"]
-        + gn_targets_override("host")
-        + bazel_target_args(host_dirs),
-    ))
+    steps.append(("bazel_build_host", build_bazel_step_cmd("bazel_build_host")))
 if host_test_targets:
-    steps.append(("bazel_test_host", [fx, "bazel", "test", "--config=host", "--config=remote"] + gn_targets_override("host") + host_test_targets))
+    steps.append(("bazel_test_host", build_bazel_step_cmd("bazel_test_host")))
 if exported_tests["host_tests"] or exported_tests["target_tests"]:
     steps.append(("bazel_tests_exported", None))  # Checks <build dir>/tests.json after gn_build.
 
@@ -1078,9 +1276,11 @@ REMEDIATION = {
                            "or the dependents' BUILD files to make it pass.",
     "shac_check": "Fix the `shac check` findings above: if BUILD.gn is out of sync with BUILD.bazel (`verify_bazel2gn`), "
                   "run `fx bazel2gn -d <dir>` for every dual-build directory you touched (never hand-edit below the "
-                  "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code`); if a "
-                  "host static-check tool is missing or out of date, run `fx build --host //bundles/buildbot/static_checks`; "
-                  "then re-run this check.",
+                  "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code`); if "
+                  "`third_party_readme_update` failed on build-only `third_party/` edits, add "
+                  "`Skip-Readme-Check: No version change, Bazel build files only.` to the contiguous commit footer "
+                  "block (do not edit `README.fuchsia`); if a host static-check tool is missing or out of date, run "
+                  "`fx build --host //bundles/buildbot/static_checks`; then re-run this check.",
     "bazel_build_fuchsia": (
         "Fix BUILD.bazel so the `bazel_build_fuchsia` command passes. Never edit `.rs`/`.cc`/`.h` "
         "source files; if an unreferenced unit test from a GN template fails due to pre-existing "
@@ -1188,7 +1388,9 @@ if (change_base != "HEAD" or "[bazel_migration]" in head_subj) and not worktree_
                     "remediation": (
                         "Quote any GN label containing toolchain parentheses in the commit `Test:` footer and "
                         "`CoderReport.test_footers` (e.g. `fx build '//pkg:target(//build/toolchain:...)'`), or copy "
-                        "the exact quoted command from `PLANTER_BUILD_DRY_RUN=1 run_checks.sh --only build_verification`."
+                        "the exact quoted `fx build` command from `PLANTER_BUILD_DRY_RUN=1 run_checks.sh --only "
+                        "build_verification` (never its `fx bazel build ... :all` command: commit_message_format "
+                        "rejects `:all` and labels without `@` in `Test:` footers)."
                     ),
                 })
         if "fx bazel build" in m_line:
@@ -1211,9 +1413,11 @@ if (change_base != "HEAD" or "[bazel_migration]" in head_subj) and not worktree_
                         "applies it at the top level to `_validate_json_action`."
                     ),
                     "remediation": (
-                        f"Pass `-- ... {' '.join(missing_excls)}` in the commit `Test:` footer and "
-                        "`CoderReport.test_footers` (copy the exact command from "
-                        "`PLANTER_BUILD_DRY_RUN=1 run_checks.sh --only build_verification`)."
+                        "Do not use `:all` in the commit `Test:` footer or `CoderReport.test_footers` "
+                        "(commit_message_format rejects `:all` footers): name each migrated target explicitly "
+                        "as `@//<dir>:<target>` (e.g. `fx bazel build --config=fuchsia_platform "
+                        "@//<dir>:<target>`), which never applies `assert_no_deps_aspect` to "
+                        f"`{' '.join(missing_excls)}` at the top level."
                     ),
                 })
         # Check that `fx build` footers only pass GN labels configured in the active toolchain
@@ -1295,6 +1499,45 @@ if (change_base != "HEAD" or "[bazel_migration]" in head_subj) and not worktree_
                 or re.search(r'"' + re.escape(full_lbl) + r'"', gn_txt)
             ):
                 return True
+            # Parse top-level BUILD.bazel rule calls via AST so single-line calls
+            # (such as package(...) or exports_files(...)) do not swallow the next
+            # multi-line test target block under regex scanning.
+            try:
+                bz_tree = ast.parse(bz_txt)
+            except SyntaxError:
+                bz_tree = None
+            if bz_tree is not None:
+                for stmt in bz_tree.body:
+                    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                        continue
+                    call = stmt.value
+                    rule_fn = (
+                        call.func.id
+                        if isinstance(call.func, ast.Name)
+                        else (call.func.attr if isinstance(call.func, ast.Attribute) else "")
+                    )
+                    if not rule_fn:
+                        continue
+                    c_name = None
+                    has_unit_tests = False
+                    for kw in call.keywords:
+                        if (
+                            kw.arg == "name"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                        ):
+                            c_name = kw.value.value
+                        elif kw.arg in ("with_unit_tests", "with_host_unit_tests"):
+                            if not (
+                                isinstance(kw.value, ast.Constant) and kw.value.value is False
+                            ):
+                                has_unit_tests = True
+                    if not c_name:
+                        continue
+                    if c_name == t_name and re.match(bz_test_re, rule_fn + "("):
+                        return True
+                    if t_name == f"{c_name}_test" and has_unit_tests:
+                        return True
             for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\((.*?)\n\)", bz_txt, re.S):
                 rule_fn, blk = m.group(1), m.group(2)
                 nm = re.search(r'\bname\s*=\s*"([^"]+)"', blk)
@@ -1711,6 +1954,51 @@ if reused is not None or (skip_build and not dry_run):
             "message": unconf_note,
         })
 
+# Check that commit Test: footers do not run a Bazel config blocked by an external repo failure.
+def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs):
+    ext_cfgs = set()
+    for item in step_items or []:
+        if not isinstance(item, dict):
+            continue
+        cat = item.get("category", "")
+        if cat == "preexisting_failure_bazel_build_fuchsia":
+            ext_cfgs.add("fuchsia_platform")
+        elif cat == "preexisting_failure_bazel_build_host":
+            ext_cfgs.add("host")
+    if not ext_cfgs or not footer_lines:
+        return
+    for m_line in footer_lines:
+        for cfg in sorted(ext_cfgs):
+            if f"--config={cfg}" not in m_line or not re.search(
+                r"\bfx\s+bazel\s+(?:build|test)\b", m_line
+            ):
+                continue
+            if any(f"//{d}" in m_line for d in target_pkg_dirs):
+                findings.append({
+                    "source": "build_verification",
+                    "category": "test_footer_external_repo_failure",
+                    "severity": "ERROR",
+                    "file": "COMMIT_MSG",
+                    "line": 0,
+                    "message": (
+                        f"Commit `Test:` footer `{m_line}` runs `fx bazel` with "
+                        f"`--config={cfg}`, which exits non-zero due to a pre-existing "
+                        "upstream or stacked parent build failure and causes "
+                        "`test_verifier` to fail with `test_footer_command_failed`."
+                    ),
+                    "remediation": (
+                        f"Amend the commit message and `CoderReport.test_footers` to "
+                        f"replace `{m_line}` with runnable verification command(s) that "
+                        "exit 0 (such as `Test: fx build //<dir>:tests`, "
+                        "`Test: fx host-tool shac check`, or "
+                        "`Test: fx bazel build --config=host` for host-compatible "
+                        "targets), note the pre-existing upstream/prerequisite build "
+                        "limitation in the commit body, and report with "
+                        "`disputed_findings: []`."
+                    ),
+                })
+
+
 if reused is not None:
     # Refresh cached bazel_tests_note / dependents_note wording when reusing a build result.
     for rf in reused:
@@ -1733,6 +2021,7 @@ if reused is not None:
                    f"({time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(reused_time))}); "
                    "set PLANTER_BUILD_NO_REUSE=1 to rebuild.",
     })
+    check_ext_repo_failed_test_footers(reused, locals().get("test_footer_lines", []), dirs)
     print(json.dumps(findings, indent=2))
     sys.exit(0)
 
@@ -1877,6 +2166,80 @@ def unrelated_ninja_missing_source(lines, rdep_pkgs):
     )
 
 
+# Normalize a file path from `regenerator.py` / Bazel workspace output to a checkout-relative path.
+def _norm_regenerator_workspace_path(raw_p):
+    p = (raw_p or "").strip().replace("../../", "", 1)
+    if p.startswith(workdir + "/"):
+        p = p[len(workdir) + 1 :]
+    ws_marker = "/gen/build/bazel/workspace/"
+    if ws_marker in p:
+        p = p.split(ws_marker, 1)[1]
+    return os.path.normpath(p).strip("/")
+
+
+# Check whether `fx build` failed in `regenerator.py` (`build.ninja.stamp`) solely because
+# the `tests.json` Bazel query encountered errors in packages outside the current change
+# (such as a stacked parent commit or pre-existing upstream breakage), after `gn gen` succeeded.
+def unrelated_regenerator_bazel_query_failure(output):
+    if not bazel_dirs or any(p.endswith((".gni", ".bzl", "MODULE.bazel")) for p in changed):
+        return None
+    if re.search(r"ERROR at //", output) or not re.search(
+        r"Done\.\s+Made\s+\d+\s+targets\b", output
+    ):
+        return None
+    if "failed to generate tests.json: Failed to run bazel query:" not in output:
+        return None
+    lines = output.splitlines()
+    failed_lines = [l.strip() for l in lines if l.startswith("FAILED:")]
+    if not failed_lines or any(
+        not re.match(r"^FAILED:\s*(?:\[code=\d+\]\s+)?build\.ninja\.stamp\b", l)
+        for l in failed_lines
+    ):
+        return None
+    raw_paths = []
+    for m in re.finditer(r'File\s+"([^"]+)"', output):
+        raw_paths.append(m.group(1))
+    for m in re.finditer(
+        r"(?:^|[\s'\"(])((?:/[^\s:'\"]+|(?:\.\./\.\./)?[\w./+-]+)\.(?:bazel|bzl|gn|gni))(?::|\(|,|\s)",
+        output,
+        re.M,
+    ):
+        raw_paths.append(m.group(1))
+    for m in LOCATION.finditer(output):
+        raw_paths.append(m.group(1))
+    unrelated_files = []
+    for rp in raw_paths:
+        np = _norm_regenerator_workspace_path(rp)
+        if not np or np.startswith(("out/", "bazel-out/", "external/")):
+            continue
+        if any(np == d or np.startswith(d + "/") for d in dirs):
+            return None
+        if (
+            np in changed_set
+            and not _owned_by_stacked_parent_commit(np)
+            and not _is_ancestor_test_wiring_only(os.path.dirname(np).strip("/"))
+        ):
+            return None
+        if os.path.basename(np) in ("BUILD.bazel", "BUILD.gn") and np not in unrelated_files:
+            unrelated_files.append(np)
+    for m in re.finditer(r"//([A-Za-z0-9_./+-]+)(?::([A-Za-z0-9_./+-]+))?", output):
+        pkg = m.group(1).strip("/")
+        if any(pkg == d or pkg.startswith(d + "/") for d in dirs):
+            return None
+    if not unrelated_files:
+        return None
+    shown = " ".join(unrelated_files)
+    return (
+        f"GN generation succeeded, and the `tests.json` Bazel query in `regenerator.py` "
+        f"failed only in unrelated package(s) ({shown}) outside the changed packages "
+        "(e.g. a stacked parent commit or pre-existing upstream breakage). Do not edit "
+        "unrelated packages or report this pre-existing failure in `disputed_findings` "
+        "(set `disputed_findings` to `[]` in `CoderReport` and list only exit-0 commands "
+        "such as `fx bazel build` in `Test:` footers); the changed packages are verified "
+        "by the remaining steps."
+    )
+
+
 # Check whether a native Ninja failure in `fx build` is in an unrelated GN target
 # outside the changed packages and their reverse dependencies.
 def unrelated_gn_ninja_failure(output):
@@ -1888,6 +2251,9 @@ def unrelated_gn_ninja_failure(output):
         loc_path = m.group(1).replace("../../", "", 1)
         if any(loc_path == d or loc_path.startswith(d + "/") for d in dirs):
             return None
+    regen_note = unrelated_regenerator_bazel_query_failure(output)
+    if regen_note:
+        return regen_note
     rdep_pkgs = {os.path.dirname(f) for f in rdep_build_files()}
     lines = output.splitlines()
     if any("ninja: error:" in l for l in lines):
@@ -1915,11 +2281,197 @@ def unrelated_gn_ninja_failure(output):
     )
 
 
+# Detect Bazel failures confined to external repository targets outside the main repo.
+FROM_FULL_TARGET = re.compile(r"\(from target (@@?[\w.~+-]*)?(//[^\s)]+)\)")
+
+
+# Collect header directory prefixes from third_party_target_map.json external repos.
+def _external_repo_header_prefixes():
+    prefixes = set()
+    map_path = os.path.join(
+        workdir, "build", "tools", "bazel2gn", "third_party_target_map.json"
+    )
+    try:
+        with open(map_path, encoding="utf-8") as mf:
+            mapping = json.load(mf)
+        for gn_lbl in mapping.values():
+            if isinstance(gn_lbl, str) and gn_lbl.startswith("//third_party/"):
+                sub = gn_lbl[len("//third_party/") :].split(":", 1)[0].strip("/")
+                if sub:
+                    prefixes.add(sub.split("/", 1)[0])
+    except (OSError, ValueError):
+        pass
+    return prefixes
+
+
+# Collect compile error/fatal-error diagnostic lines in Bazel output that are not inside
+# an external repository (`external/...`).
+def _main_repo_compile_diag_lines(output):
+    return [
+        ln
+        for ln in output.splitlines()
+        if (": error:" in ln or ": fatal error:" in ln) and "external/" not in ln
+    ]
+
+
+# Match a `<subdir>/<header>` file-not-found diagnostic, capturing the top-level subdir.
+_SUBDIR_HEADER_NOT_FOUND = re.compile(
+    r"['\"<]([A-Za-z0-9_+-]+)/[^'\">]+['\">] file not found"
+)
+
+
+# Detect whether every non-external compile diagnostic in Bazel output is an
+# angled or subdirectory header-not-found error from an external repository
+# lacking `includes` in its upstream BUILD.bazel.
+def _only_ext_angled_include_main_diags(output):
+    non_ext = _main_repo_compile_diag_lines(output)
+    if not non_ext:
+        return True
+    ext_prefixes = _external_repo_header_prefixes()
+    for ln in non_ext:
+        if "file not found with <angled> include" in ln:
+            continue
+        m_hdr = _SUBDIR_HEADER_NOT_FOUND.search(ln)
+        if m_hdr and m_hdr.group(1) in ext_prefixes:
+            continue
+        return False
+    return True
+
+
+# Check whether changed files wire a migrated package into a Bazel test_suite
+# or GN bazel_test_suite that executes inside `fx build` on CQ builders.
+def _changed_wires_bazel_test_suite():
+    for rel_f in changed:
+        base_f = os.path.basename(rel_f)
+        if base_f not in ("BUILD.bazel", "BUILD.gn"):
+            continue
+        diff_txt = "\n".join(git_lines(["diff", "-U0", change_base, "--", rel_f]))
+        for raw_ln in diff_txt.splitlines():
+            if not raw_ln.startswith("+") or raw_ln.startswith("+++"):
+                continue
+            added = raw_ln[1:].strip()
+            if any(f"//{d}:" in added for d in dirs):
+                return True
+    return False
+
+
+# Collect third-party external repository targets inferred when main-repo C/C++ compile
+# actions fail exclusively on angled/subdir includes from an external repo lacking `includes`.
+def _matched_ext_angled_include_prefixes(output):
+    non_ext = _main_repo_compile_diag_lines(output)
+    if not non_ext or not _only_ext_angled_include_main_diags(output):
+        return []
+    ext_prefixes = _external_repo_header_prefixes()
+    matched = []
+    for ln in non_ext:
+        m_hdr = _SUBDIR_HEADER_NOT_FOUND.search(ln)
+        if m_hdr and m_hdr.group(1) in ext_prefixes:
+            pref = f"//third_party/{m_hdr.group(1)}"
+            if pref not in matched:
+                matched.append(pref)
+    return matched
+
+
+def external_repo_bazel_failure(output):
+    full_matches = FROM_FULL_TARGET.findall(output)
+    if not full_matches:
+        return None
+    ext_targets = []
+    main_targets = []
+    for repo_prefix, pkg_label in full_matches:
+        repo_name = (repo_prefix or "").lstrip("@")
+        if repo_name:
+            full_lbl = f"{repo_prefix}{pkg_label}"
+            if full_lbl not in ext_targets:
+                ext_targets.append(full_lbl)
+        else:
+            if pkg_label not in main_targets:
+                main_targets.append(pkg_label)
+    inferred_ext = _matched_ext_angled_include_prefixes(output) if not ext_targets else []
+    effective_ext = ext_targets or inferred_ext
+    if not effective_ext:
+        return None
+    if main_targets and not _only_ext_angled_include_main_diags(output):
+        return None
+    for m in LOCATION.finditer(output):
+        loc_path = m.group(1).replace("../../", "", 1)
+        if loc_path.startswith(workdir + "/"):
+            loc_path = loc_path[len(workdir) + 1 :]
+        if "external/" in loc_path:
+            continue
+        if (
+            any(loc_path == d or loc_path.startswith(d + "/") for d in dirs)
+            or loc_path in changed_set
+        ):
+            if not _only_ext_angled_include_main_diags(output):
+                return None
+    shown_ext = " ".join(effective_ext)
+    return (
+        f"all failing Bazel compile/link actions are inside external repository target(s) "
+        f"({shown_ext}) outside the main checkout, while all main-repository targets in "
+        "the migrated package(s) analyzed cleanly. Upstream external `BUILD.bazel` files "
+        "under `third_party/` cannot be edited in a scoped package migration CL "
+        "(`scoping_changelists.md`). Keep the migrated `BUILD.bazel` targets, set "
+        "`disputed_findings` to `[]`, and list only exit-0 commands in commit `Test:` "
+        "footers and `CoderReport.test_footers` (such as `Test: fx host-tool shac check` "
+        "or `Test: fx bazel build --config=host` when host-compatible)."
+    )
+
+
+# Return targeted remediation when gn_build fails inside an upstream external repository
+# only because the change wired a dual-built package's test into a Bazel test_suite.
+def wired_suite_external_repo_remediation(step_name, output):
+    if step_name not in ("gn_build", "gn_build_dependents"):
+        return None
+    if not _changed_wires_bazel_test_suite():
+        return None
+    if not external_repo_bazel_failure(output):
+        return None
+    has_sentinel = any(
+        "## BAZEL2GN SENTINEL" in (read(f"{d}/BUILD.gn") or "") for d in dirs
+    )
+    if not has_sentinel:
+        return None
+    explanation = (
+        "All failing compile/link actions are in upstream external repository targets under "
+        "`third_party/` (outside the main repository), which were pulled into `fx build` only "
+        "because this change wired a dual-built package's test target into an ancestor "
+        "`BUILD.bazel` `test_suite` (or `BUILD.gn` `bazel_test_suite`). Because `BUILD.gn` "
+        "retains `## BAZEL2GN SENTINEL`, the generated GN test package already builds and runs "
+        "in `fx build` via GN. Revert the ancestor `BUILD.bazel` `test_suite` addition (while "
+        "keeping `visibility` entries required by existing GN callers in parent `BUILD.gn` "
+        "files). "
+    )
+    # Same verdict and remediation as cq_reachability / migration_sanity
+    # (planter_check_lib.external_repo_blocked_test_remediation).
+    if _pcl is not None and hasattr(_pcl, "external_repo_blocked_test_remediation"):
+        shared = " ".join(
+            _pcl.external_repo_blocked_test_remediation(d, "the Bazel test") for d in dirs
+        )
+    else:
+        shared = (
+            "Keep the migrated `BUILD.bazel` targets synced with `BUILD.gn` and list only "
+            "exit-0 commands in commit `Test:` footers and `CoderReport.test_footers`."
+        )
+    return (
+        explanation
+        + shared
+        + " Do not dispute this failure; if cq_reachability or migration_sanity still asks to "
+        "export the Bazel test, dispute only that finding as a check contradiction (once no "
+        "other blocking findings remain), citing this external-repository failure."
+    )
+
+
 def unrelated_bazel_failure(output):
     """Returns a note when `fx build` failed only in Bazel actions of targets that live in another git
     repository than the change and have no Bazel dependency path to any changed package (typically a
-    checkout whose repositories are out of sync), or in native GN/Ninja actions whose transitive deps
-    do not include any changed package, else None."""
+    checkout whose repositories are out of sync), in external repository targets whose upstream
+    BUILD.bazel lacks Fuchsia target deps, or in native GN/Ninja actions whose transitive deps do
+    not include any changed package, else None."""
+    if not _changed_wires_bazel_test_suite():
+        ext_note = external_repo_bazel_failure(output)
+        if ext_note:
+            return ext_note
     targets = sorted(set(FROM_TARGET.findall(output)))
     if not targets:
         return unrelated_gn_ninja_failure(output)
@@ -1954,35 +2506,6 @@ def unrelated_bazel_failure(output):
     return (f"the failing Bazel targets ({' '.join(targets)}) are in another git repository and have no "
             "dependency path to a changed package, so the failure predates the change (out-of-sync checkout). "
             "Do not edit them; the changed packages are still verified by the remaining steps.")
-
-
-def _existed_at_change_base(p):
-    try:
-        return (
-            subprocess.run(
-                ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{p}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        )
-    except Exception:
-        return False
-
-
-# Find the nearest enclosing Bazel/GN package directory for a workspace-relative path.
-def _owning_pkg_dir(rel_p):
-    cur = os.path.dirname(rel_p).strip("/")
-    while cur:
-        if (
-            os.path.isfile(os.path.join(workdir, cur, "BUILD.bazel"))
-            or os.path.isfile(os.path.join(workdir, cur, "BUILD.gn"))
-            or _existed_at_change_base(f"{cur}/BUILD.bazel")
-            or _existed_at_change_base(f"{cur}/BUILD.gn")
-        ):
-            return cur
-        cur = os.path.dirname(cur).strip("/")
-    return ""
 
 
 # Check whether a `bazel_build_host` or `bazel_build_fuchsia` failure is solely in
@@ -2120,6 +2643,133 @@ def _top_level_starlark_spans(p):
     return spans
 
 
+# Check whether a file outside `target_dirs` was introduced or modified by a stacked
+# prerequisite commit above `origin/main` and received at most collateral edits in
+# the current change.
+def _is_collateral_stacked_parent_file(p):
+    pkg_d = os.path.dirname(p).strip("/")
+    if _path_in_pkg_dirs(p, target_dirs):
+        return False
+    if _owned_by_stacked_parent_commit(p):
+        return True
+    if not _existed_at_change_base(p):
+        return False
+    if os.path.basename(p) == "BUILD.bazel" and _has_substantive_bazel_target_change(pkg_d):
+        return False
+    mb = (git_lines(["merge-base", "origin/main", "HEAD"]) or [""])[0]
+    if mb and git_lines(["log", "--format=%H", f"{mb}..HEAD~1", "--", p]):
+        return True
+    return False
+
+
+# Check whether a `bazel_build_fuchsia` or `bazel_build_host` failure is solely a
+# package-loading or Starlark evaluation error in an untouched prerequisite package
+# from a stacked parent commit above `origin/main`.
+_PKG_LOAD_BZL_ERR = re.compile(
+    r"error loading package '([^']+)': "
+    r"(?:cannot load|Unable to load package for) '([^']+)':"
+)
+# Starlark traceback frames in a BUILD.bazel file; the captured path is normalized to
+# checkout-relative by `_norm_regenerator_workspace_path`.
+_STARLARK_TB_BUILD_FILE = re.compile(
+    r'File "([^"\s]+/BUILD\.bazel)"'
+    r",\s*line\s+\d+"
+)
+
+
+def _stacked_parent_pkg_eval_failure(output, err_lines):
+    tb_pkgs = []
+    for m in _STARLARK_TB_BUILD_FILE.finditer(output):
+        rel_bz = _norm_regenerator_workspace_path(m.group(1))
+        pkg_d = os.path.dirname(rel_bz).strip("/")
+        if not pkg_d or pkg_d in target_dirs:
+            return None
+        if not _is_collateral_stacked_parent_file(rel_bz):
+            return None
+        if pkg_d not in tb_pkgs:
+            tb_pkgs.append(pkg_d)
+    if not tb_pkgs:
+        return None
+    for line_txt in err_lines:
+        if re.search(
+            r"Traceback \(most recent call last\)|"
+            r"Analysis of target .* failed; build aborted",
+            line_txt,
+            re.I,
+        ):
+            continue
+        if any(
+            f"package '{dp}'" in line_txt
+            or f"'//{dp}:" in line_txt
+            or f"/{dp}/BUILD.bazel" in line_txt
+            or line_txt.startswith(f"ERROR: {dp}/BUILD.bazel")
+            for dp in tb_pkgs
+        ):
+            continue
+        return None
+    joined = " ".join(f"{dp}/BUILD.bazel" for dp in tb_pkgs)
+    return (
+        f"the failing Bazel package evaluation(s) ({joined}) originate from untouched "
+        "prerequisite `BUILD.bazel` file(s) in unlanded stacked parent commit(s) above "
+        "`origin/main` rather than this change. Do not rewrite unrelated rules in "
+        "prerequisite commits here (update the prerequisite CL separately so downstream "
+        "cherry-picks apply cleanly), ensure commit `Test:` footers use runnable "
+        "verification commands that exit 0 (such as `fx build //<dir>:tests`), "
+        "and set `disputed_findings` to `[]` in `CoderReport`."
+    )
+
+
+def unrelated_stacked_parent_bazel_load_failure(step_name, output):
+    _ = step_name
+    err_lines = [
+        l.strip()
+        for l in output.splitlines()
+        if l.strip().startswith("ERROR:")
+        and not l.strip().startswith("ERROR: Build did NOT complete successfully")
+    ]
+    if not err_lines:
+        return None
+    eval_note = _stacked_parent_pkg_eval_failure(output, err_lines)
+    if eval_note:
+        return eval_note
+    failing_pkgs = []
+    for line_txt in err_lines:
+        m = _PKG_LOAD_BZL_ERR.search(line_txt)
+        if not m:
+            return None
+        pkg_d = m.group(1).strip("/")
+        bzl_lbl = m.group(2).strip()
+        if not pkg_d or pkg_d in target_dirs:
+            return None
+        bz_rel = f"{pkg_d}/BUILD.bazel"
+        if not _is_collateral_stacked_parent_file(bz_rel):
+            return None
+        try:
+            base_src = subprocess.check_output(
+                ["git", "-C", workdir, "show", f"{change_base}:{bz_rel}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception:
+            return None
+        if bzl_lbl not in base_src:
+            return None
+        if bz_rel not in failing_pkgs:
+            failing_pkgs.append(bz_rel)
+    if not failing_pkgs:
+        return None
+    joined = " ".join(failing_pkgs)
+    return (
+        f"the failing Bazel package load(s) ({joined}) originate from untouched "
+        "`load(...)` statements in unlanded stacked prerequisite commit(s) above "
+        "`origin/main` rather than this change. Do not rewrite unrelated rules in "
+        "prerequisite commits here (update the prerequisite CL separately so "
+        "downstream cherry-picks apply cleanly), ensure commit `Test:` footers use "
+        "runnable verification commands that exit 0 (such as `fx build //<dir>:tests`), "
+        "and set `disputed_findings` to `[]` in `CoderReport`."
+    )
+
+
 def _is_unchanged_preexisting_warning(p, line_num):
     if p not in changed_set or line_num <= 0:
         return False
@@ -2138,7 +2788,7 @@ def _is_unchanged_preexisting_warning(p, line_num):
 
 
 def _path_in_change(p):
-    return p in changed_set or any(p == d or p.startswith(d + "/") for d in dirs)
+    return p in changed_set or _path_in_pkg_dirs(p, dirs)
 
 
 _GLOB_ALLOWLIST_STALE_ENTRY = re.compile(
@@ -2164,6 +2814,48 @@ def _shac_finding_in_change(p, msg):
     return False
 
 
+# Check whether every `shac check` finding is `third_party_readme_update` on build-only
+# `third_party/` edits in an uncommitted working tree (where `shac` cannot inspect
+# `Skip-Readme-Check:` in a commit message yet, while `build_only_scope` forbids editing
+# `README.fuchsia` and `commit_message_format` enforces the footer on commit).
+def _build_only_third_party_readme_shac_note(finding_lines):
+    if not finding_lines:
+        return None
+    if not all(
+        re.match(r"^\[third_party_readme_update/(?:warning|error)\]", l)
+        for l in finding_lines
+    ):
+        return None
+    tp_files = [f for f in changed_set if f.startswith("third_party/")]
+    if not tp_files:
+        return None
+    if not all(
+        os.path.basename(f) in BUILD_FILE_NAMES or f.endswith(BUILD_FILE_EXTS)
+        for f in tp_files
+    ):
+        return None
+    base_sha = (
+        git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or [""]
+    )[0]
+    uncommitted_worktree = bool(
+        worktree_dirty_vs_head or not head_sha or head_sha == base_sha
+    )
+    head_msg = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
+    has_skip_footer = bool(
+        re.search(r"(?m)^Skip-Readme-Check:\s*\S", head_msg)
+    )
+    if not uncommitted_worktree and not has_skip_footer:
+        return None
+    return (
+        "the only failing shac check is `third_party_readme_update` on build-only "
+        "`third_party/` file(s), where `build_only_scope` forbids modifying `README.fuchsia` "
+        "and `shac` only reads `Skip-Readme-Check:` from committed messages. Include "
+        "`Skip-Readme-Check: No version change, Bazel build files only.` in the commit "
+        "message footer block and set `disputed_findings` to `[]` in `CoderReport` "
+        "(except for any verified `review_diff` false positives)."
+    )
+
+
 # Check whether a `shac check` failure (such as repo-wide `verify_bazel2gn`, stacked
 # ancestor commit messages, or pre-existing `unchanged_lines_warning_only` warnings on
 # untouched targets of modified files) only reports items outside the task's change.
@@ -2180,6 +2872,9 @@ def unrelated_shac_failure(output):
     ]
     if not finding_lines:
         return None
+    tp_readme_note = _build_only_third_party_readme_shac_note(finding_lines)
+    if tp_readme_note:
+        return tp_readme_note
     parsed_findings = []
     for l in finding_lines:
         m = SHAC_FINDING.match(l)
@@ -2218,11 +2913,13 @@ def unrelated_shac_failure(output):
         if not p or p.startswith("out/"):
             return None
         in_change = _shac_finding_in_change(p, msg_text)
-        if not in_change:
+        if not in_change or _owned_by_stacked_parent_commit(p):
             if p not in unrelated_items:
                 unrelated_items.append(p)
             continue
-        if level == "warning" and _is_unchanged_preexisting_warning(p, line_num):
+        if (
+            level == "warning" or _is_collateral_stacked_parent_file(p)
+        ) and _is_unchanged_preexisting_warning(p, line_num):
             loc = f"{p}:{line_num}"
             if loc not in unchanged_line_warnings:
                 unchanged_line_warnings.append(loc)
@@ -2234,8 +2931,10 @@ def unrelated_shac_failure(output):
             f"the failing shac check item(s) ({joined}) are outside the changed "
             "packages/commits and were not modified by this change, so the failure "
             "predates the change (e.g. upstream verify_bazel2gn drift or parent commit). "
-            "Do not edit unrelated packages; the changed packages are still "
-            "verified by the remaining steps."
+            "Do not edit unrelated packages or report this pre-existing failure in "
+            "`disputed_findings` (set `disputed_findings` to `[]` in `CoderReport` and "
+            "omit `fx host-tool shac check` from `Test:` footers when it exits non-zero); "
+            "the changed packages are still verified by the remaining steps."
         )
     if unchanged_line_warnings and not unrelated_items:
         joined = " ".join(unchanged_line_warnings)
@@ -2256,6 +2955,48 @@ def unrelated_shac_failure(output):
             "and changed packages are still verified."
         )
     return None
+
+
+# Check whether every `shac check` finding is a HEAD commit-message finding on planter's own
+# single-line `[DO NOT SUBMIT/REVIEW]` banner (longer than shac's 72-column body wrap).
+# Planter inserts and strips that banner itself and commit_message_format forbids wrapping or
+# editing it, so such findings must not block the coder (who could only delete the banner).
+PLANTER_BANNER = (
+    "[DO NOT SUBMIT/REVIEW] waiting on uploader acknowledgement of planter findings"
+)
+
+
+def planter_banner_only_shac_failure(output):
+    finding_lines = [
+        l for l in output.splitlines()
+        if re.match(r"^\[[\w_-]+/(?:warning|error)\]", l)
+    ]
+    if not finding_lines or not head_sha:
+        return None
+    try:
+        raw_msg = subprocess.check_output(
+            ["git", "-C", workdir, "log", "-1", "--format=%B", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True,
+        )
+    except Exception:
+        return None
+    msg_lines = raw_msg.splitlines()
+    banner_lns = {i + 1 for i, l in enumerate(msg_lines) if l.rstrip() == PLANTER_BANNER}
+    if not banner_lns:
+        return None
+    for l in finding_lines:
+        m = SHAC_FINDING.match(l)
+        # Only commit findings on HEAD whose line is the banner line qualify.
+        if not m or not m.group(3) or not head_sha.startswith(m.group(3)):
+            return None
+        if not m.group(5) or int(m.group(5)) not in banner_lns:
+            return None
+    return (
+        "the only failing shac check finding(s) are on planter's own single-line "
+        f"`{PLANTER_BANNER}` commit-message banner. Planter adds and strips that banner "
+        "itself; leave it on one unmodified line (do not wrap or delete it) and do not "
+        "report this as a machinery conflict."
+    )
 
 
 # Probe that .git, the build output directory, and the checkout accept non-empty
@@ -2357,6 +3098,20 @@ if not dry_run:
         print(json.dumps(findings, indent=2))
         sys.exit(0)
 
+# Return any GN prerequisite targets needed before running `bazel_build_fuchsia`.
+def fuchsia_platform_gn_prereqs():
+    if not fuchsia_bazel_dirs:
+        return []
+    toolchains, _ = load_toolchains()
+    if toolchains is None:
+        return []
+    prereqs = []
+    for cand in ("//build/bazel:generate_main_workspace",):
+        if cand in toolchains:
+            prereqs.append(cand)
+    return prereqs
+
+
 failed = set()
 step_findings_start = len(findings)
 gn_build_scoped = False
@@ -2364,6 +3119,9 @@ for name, cmd in steps:
     if name == "gn_build":
         if os.environ.get("PLANTER_FULL_GN_BUILD", "").strip() not in ("1", "true"):
             labels, notes = dependent_labels()
+            for prereq in fuchsia_platform_gn_prereqs():
+                if prereq not in labels:
+                    labels.append(prereq)
             if labels:
                 cmd = [fx, "build"] + labels
                 gn_build_scoped = True
@@ -2397,6 +3155,10 @@ for name, cmd in steps:
             for n in bazel_tests_export_notes()
         )
         continue
+    # Refresh Bazel step commands after `gn_build` so newly generated `tests_json.gn_targets` is used.
+    refreshed_cmd = build_bazel_step_cmd(name)
+    if refreshed_cmd is not None:
+        cmd = refreshed_cmd
     if dry_run:
         findings.append({
             "source": "build_verification",
@@ -2481,6 +3243,7 @@ for name, cmd in steps:
     if (
         name == "shac_check"
         and code != "timeout"
+        and not unrelated_shac_failure(output)
         and SHAC_MISSING_TOOL.search(output)
         and not GIT_LOCK_WRITE_ERROR.search(output)
     ):
@@ -2512,7 +3275,7 @@ for name, cmd in steps:
         else:
             output += f"\n\n`{fmt_cmd(static_checks_cmd)}` also failed ({sc_code}):\n{sc_output}"
     if name == "shac_check":
-        note = unrelated_shac_failure(output)
+        note = planter_banner_only_shac_failure(output) or unrelated_shac_failure(output)
         if note:
             text, file, line = summarize(output, SHAC_FILE_LOCATION)
             findings.append({
@@ -2551,6 +3314,22 @@ for name, cmd in steps:
                     continue
             except subprocess.TimeoutExpired:
                 pass
+    if name in ("bazel_build_fuchsia", "bazel_build_host"):
+        ext_note = external_repo_bazel_failure(output)
+        if ext_note:
+            text, file, line = summarize(output, LOCATION)
+            findings.append({
+                "source": "build_verification",
+                "category": f"preexisting_failure_{name}",
+                "severity": "INFO",
+                "file": file,
+                "line": line,
+                "message": (
+                    f"`{fmt_cmd(cmd)}` failed ({code}) in external repository dependency: "
+                    f"{ext_note}\n{text}"
+                ),
+            })
+            continue
     if name in ("gn_build", "gn_build_dependents"):
         note = unrelated_bazel_failure(output)
         if note:
@@ -2567,7 +3346,9 @@ for name, cmd in steps:
             })
             continue
     if name in ("bazel_build_fuchsia", "bazel_build_host") and code != "timeout":
-        note = unrelated_upstream_bazel_compile_failure(name, output)
+        note = unrelated_upstream_bazel_compile_failure(
+            name, output
+        ) or unrelated_stacked_parent_bazel_load_failure(name, output)
         if note:
             text, file, line = summarize(output, LOCATION)
             findings.append({
@@ -2588,6 +3369,9 @@ for name, cmd in steps:
         else (BUILD_FILE_LOCATION if name == "gn_build_dependents" else LOCATION)
     )
     text, file, line = summarize(output, loc_re)
+    step_remediation = (
+        wired_suite_external_repo_remediation(name, output) or REMEDIATION[name]
+    )
     findings.append({
         "source": "build_verification",
         "category": f"build_failure_{name}",
@@ -2595,12 +3379,13 @@ for name, cmd in steps:
         "file": file,
         "line": line,
         "message": f"`{fmt_cmd(cmd)}` failed ({code}):\n{text}",
-        "remediation": REMEDIATION[name],
+        "remediation": step_remediation,
     })
     if name == "gn_build" and re.search(r"fx set|no build directory|Unable to find build directory", output, re.I):
         break  # The tree is not configured; the remaining steps would fail the same way.
 
 step_findings = findings[step_findings_start:]
+check_ext_repo_failed_test_footers(step_findings, locals().get("test_footer_lines", []), dirs)
 if reuse_key and not any(f.get("severity") in STEP_BLOCKING for f in step_findings):
     try:
         if _fingerprint() != reuse_key:

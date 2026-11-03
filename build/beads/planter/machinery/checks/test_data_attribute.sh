@@ -27,6 +27,12 @@ set -euo pipefail
 #   builds a host test without `$root_out_dir` staging, as well as runtime
 #   `.exists()` fallback probing or attribute-level `# @bazel2gn:skip` on
 #   `test_data` of an unskipped standalone host test.
+# - Flags host_test_data_map / host_test_data_files targets that stage a subset
+#   of entries into `test_data/<subdir>/` while omitting tools or files staged
+#   into `$root_out_dir/test_data/<subdir>/` by GN `host_test_data()` targets in
+#   the migrated packages without documenting the omitted entries in
+#   `BUILD.bazel` as pending migration prerequisites
+#   (undocumented_omitted_host_test_data).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -395,11 +401,11 @@ def check_runtime_test_data_in_compile_data(text, d):
             if src_blob is None:
                 src_blob = package_source_blob(d)
             inc_pat = re.compile(
-                r"include_(?:str|bytes)?!\s*\([^)]*" + re.escape(base), re.S
+                r"include(?:_(?:str|bytes))?!\s*\([^)]*" + re.escape(base), re.S
             )
             if inc_pat.search(src_blob) or (
                 "concat!" in src_blob
-                and re.search(r"include_(?:str|bytes)!", src_blob)
+                and re.search(r"include(?:_(?:str|bytes))?!", src_blob)
                 and base in src_blob
             ):
                 continue
@@ -474,7 +480,22 @@ def resolve_change_base():
             ):
                 head_sha = (git_lines(["rev-parse", "HEAD"]) or [""])[0]
                 base_sha = (git_lines(["rev-parse", "--verify", "--quiet", raw]) or [""])[0]
-                if raw == "HEAD" or base_sha == head_sha:
+                origin_sha = (
+                    git_lines(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"])
+                    or [""]
+                )[0]
+                # Like planter_check_lib.resolve_change_base, never step back from a HEAD
+                # already merged on origin/main: its edits are pre-existing upstream code.
+                head_on_origin = bool(
+                    head_sha
+                    and origin_sha
+                    and (
+                        head_sha == origin_sha
+                        or (git_lines(["merge-base", origin_sha, head_sha]) or [""])[0]
+                        == head_sha
+                    )
+                )
+                if (raw == "HEAD" or base_sha == head_sha) and not head_on_origin:
                     return "HEAD~1"
     return raw
 
@@ -837,9 +858,175 @@ def check_runtime_test_data_path_probing(bazel_text, d, change_base):
         )
 
 
+# Map each `test_data/<subdir>` destination of a host_test_data_map / host_test_data_files
+# rule block to the basenames it stages there.
+def host_test_data_dest_entries(rule_kind, blk):
+    dests = {}
+    if rule_kind == "host_test_data_map":
+        fm_m = re.search(r"^\s*files_map\s*=\s*\{(.*?)\}", blk, re.M | re.S)
+        if fm_m:
+            for dest_key, _ in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', fm_m.group(1)):
+                parts = dest_key.strip("/").split("/")
+                if len(parts) >= 3 and parts[0] == "test_data":
+                    dests.setdefault(f"{parts[0]}/{parts[1]}", set()).add(parts[-1])
+    else:
+        dm = re.search(r'^\s*dest_dir\s*=\s*"([^"]+)"', blk, re.M)
+        if dm:
+            parts = dm.group(1).strip("/").split("/")
+            if len(parts) >= 2 and parts[0] == "test_data":
+                names = dests.setdefault(f"{parts[0]}/{parts[1]}", set())
+                for src in list_attr(blk, "srcs") or []:
+                    bname = os.path.basename(src.split(":", 1)[-1]).strip()
+                    if bname:
+                        names.add(bname)
+    return dests
+
+
+# Collect GN host_test_data staged basenames per destination directory across migrated
+# packages (current and change-base `BUILD.gn`).
+def _collect_gn_host_test_data_by_dest(pkgs, change_base):
+    by_dest = {}
+    out_re = re.compile(
+        r"\$root_out_dir/(test_data/[^/\"{}]+)/(?:\{\{source_file_part\}\}|([^\"{}]+))"
+    )
+    for pkg in pkgs:
+        gn_path = os.path.join(workdir, pkg, "BUILD.gn")
+        codes = []
+        if os.path.isfile(gn_path):
+            try:
+                codes.append(
+                    strip_gn_comments(open(gn_path, encoding="utf-8", errors="ignore").read())
+                )
+            except OSError:
+                pass
+        base_code = read_base_gn(pkg, change_base)
+        if base_code:
+            codes.append(base_code)
+        for code in codes:
+            for m in GN_OUTPUT_RULE_RE.finditer(code):
+                if m.group(1) != "host_test_data":
+                    continue
+                htd_name = m.group(2)
+                open_b = m.end() - 1
+                blk = code[open_b : gn_closing_brace(code, open_b) + 1]
+                outs = list_attr(blk, "outputs") or []
+                for out_str in outs:
+                    om = out_re.search(out_str)
+                    if not om:
+                        continue
+                    dest_dir = om.group(1).strip("/")
+                    explicit_file = om.group(2)
+                    dest_map = by_dest.setdefault(dest_dir, {})
+                    origin = f"//{pkg}:{htd_name}"
+                    if explicit_file:
+                        bname = os.path.basename(explicit_file.strip("/"))
+                        if bname:
+                            dest_map.setdefault(bname, origin)
+                        continue
+                    src_m = re.search(r"^\s*sources\s*=\s*\[(.*?)\]", blk, re.M | re.S)
+                    if not src_m:
+                        continue
+                    src_body = re.sub(r"get_label_info\([^)]*\)", "", src_m.group(1))
+                    for s_lit in re.findall(r'"([^"]+)"', src_body):
+                        bname = os.path.basename(s_lit.strip().rstrip("/"))
+                        if bname and not bname.startswith(("$", "{")):
+                            dest_map.setdefault(bname, origin)
+    return by_dest
+
+
+# Collect Bazel host_test_data_map and host_test_data_files staged basenames per destination dir.
+def _collect_bazel_host_test_data_by_dest(pkgs):
+    by_dest = {}
+    for pkg in pkgs:
+        bz_path = os.path.join(workdir, pkg, "BUILD.bazel")
+        if not os.path.isfile(bz_path):
+            continue
+        try:
+            text = open(bz_path, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        for hm in HOST_TEST_DATA_RULE_RE.finditer(text):
+            blk = block_at(text, hm.end() - 1)
+            for dest_dir, names in host_test_data_dest_entries(hm.group(1), blk).items():
+                by_dest.setdefault(dest_dir, set()).update(names)
+    return by_dest
+
+
+# Check that host_test_data_map / host_test_data_files documents any omitted GN host_test_data
+# tools or files that were staged into the same test_data/<subdir>/ directory.
+def check_omitted_host_test_data_entries(text, d, gn_by_dest, bazel_by_dest):
+    comments_blob = "\n".join(
+        ln for ln in text.splitlines() if ln.lstrip().startswith("#")
+    )
+    for hm in HOST_TEST_DATA_RULE_RE.finditer(text):
+        rule_kind = hm.group(1)
+        blk = block_at(text, hm.end() - 1)
+        nm = re.search(r'^\s+name\s*=\s*"([^"]+)"', blk, re.M)
+        tname = nm.group(1) if nm else "?"
+        target_dests = set(host_test_data_dest_entries(rule_kind, blk))
+        for dest_dir in sorted(target_dests):
+            gn_entries = gn_by_dest.get(dest_dir, {})
+            staged = bazel_by_dest.get(dest_dir, set())
+            missing = [
+                b
+                for b in sorted(gn_entries)
+                if b not in staged
+                and not re.search(r"\b" + re.escape(b) + r"\b", comments_blob)
+            ]
+            if not missing:
+                continue
+            omitted_desc = ", ".join(f"`{b}` (from `{gn_entries[b]}`)" for b in missing)
+            names_list = ", ".join(f"`{b}`" for b in missing)
+            line_no = text[: hm.start()].count("\n") + 1
+            bz_rel = os.path.join(d, "BUILD.bazel")
+            _emit(
+                findings,
+                "undocumented_omitted_host_test_data",
+                "ERROR",
+                bz_rel,
+                line_no,
+                (
+                    f'{rule_kind}(name = "{tname}") stages files into `{dest_dir}/`, '
+                    f"but omits GN `host_test_data` entries ({omitted_desc}) without "
+                    "documenting them as pending migration prerequisites."
+                ),
+                (
+                    f"Either stage {names_list} in `{rule_kind}(name = \"{tname}\")` in "
+                    f"`{bz_rel}` if their producing targets/prebuilts are exported in "
+                    f"Bazel, or document each omitted tool/file ({omitted_desc}) in a "
+                    f"comment above `{tname}` (or above the `non_go_deps` / test data "
+                    f"target in `{bz_rel}`) as a pending migration prerequisite (e.g. "
+                    "`# Not staged yet: <file> needs <producer> exported to Bazel (pending "
+                    "migration prerequisite).`; avoid \"kept/remains/stays in GN\" wording, "
+                    "which stale_gn_retention_comment_in_bazel rejects)."
+                ),
+            )
+
+
+# Repo-relative paths changed since `change_base` (`$PLANTER_CHANGED_FILES` when set).
+def changed_files(change_base):
+    env_changed = os.environ.get("PLANTER_CHANGED_FILES")
+    if env_changed is not None:
+        return [l.strip() for l in env_changed.splitlines() if l.strip()]
+    return git_lines(["diff", "--name-only", change_base])
+
+
 change_base = resolve_change_base()
+changed = changed_files(change_base)
+# Packages whose BUILD.bazel or BUILD.gn changed; they stand in for target_dirs when none
+# are given.
+changed_pkg_dirs = list(
+    dict.fromkeys(
+        os.path.dirname(p).strip("/")
+        for p in changed
+        if os.path.basename(p) in ("BUILD.bazel", "BUILD.gn") and os.path.dirname(p).strip("/")
+    )
+)
+if not target_dirs:
+    target_dirs = list(changed_pkg_dirs)
+all_migrated_dirs = list(dict.fromkeys(target_dirs + changed_pkg_dirs))
 gn_check_dirs = list(target_dirs)
-for p in git_lines(["diff", "--name-only", change_base]):
+for p in changed:
     if os.path.basename(p) == "BUILD.gn":
         gd = os.path.dirname(p).strip("/")
         if gd and gd not in gn_check_dirs:
@@ -847,6 +1034,9 @@ for p in git_lines(["diff", "--name-only", change_base]):
 
 for gd in gn_check_dirs:
     check_gn_root_build_dir_outputs(gd, change_base)
+
+gn_htd_by_dest = _collect_gn_host_test_data_by_dest(all_migrated_dirs, change_base)
+bazel_htd_by_dest = _collect_bazel_host_test_data_by_dest(all_migrated_dirs)
 
 for d in target_dirs:
     path = os.path.join(workdir, d, "BUILD.bazel")
@@ -859,6 +1049,7 @@ for d in target_dirs:
     check_runtime_test_data_in_compile_data(text, d)
     check_dual_build_test_data_fallback(text, d, change_base)
     check_runtime_test_data_path_probing(text, d, change_base)
+    check_omitted_host_test_data_entries(text, d, gn_htd_by_dest, bazel_htd_by_dest)
     for m in RULE_RE.finditer(text):
         block = block_at(text, m.end() - 1)
         if not re.search(r"^\s+with_(host_)?unit_tests\s*=", block, re.M):

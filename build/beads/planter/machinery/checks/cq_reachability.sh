@@ -45,8 +45,9 @@ WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import hashlib
 import json
@@ -61,6 +62,11 @@ import time
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 change_base = sys.argv[3].strip() or "HEAD"
+# Shared Fuchsia-incompatible external repository detection and remediation
+# (planter_check_lib.py), also used by migration_sanity and build_verification.
+if len(sys.argv) > 4 and sys.argv[4]:
+    sys.path.insert(0, os.path.abspath(sys.argv[4]))
+import planter_check_lib as pcl
 target_dirs = [d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")]
 
 TEST_RULES = {
@@ -146,15 +152,19 @@ def gn_code(text):
     return re.sub(r'("(?:\\.|[^"\\])*")|#[^\n]*', lambda m: m.group(1) or " " * len(m.group(0)), text)
 
 
-# Check whether a dual-built test binary is packaged by a GN test package/component kept
-# above the BAZEL2GN SENTINEL in BUILD.gn.
-def _pre_sentinel_packages_test_bin(raw_gn, pkg_dir, rel_from_anc, bin_name):
+# Check whether a GN test package/component packages a test binary from pkg_dir.
+def _pre_sentinel_packages_test_bin(
+    raw_gn, pkg_dir, rel_from_anc, bin_name, allow_post_sentinel=False
+):
     if not raw_gn:
         return False
     m_sent = SENTINEL_RE.search(raw_gn)
-    pre_clean = gn_code(raw_gn[: m_sent.start()] if m_sent else raw_gn)
+    scan_txt = raw_gn if allow_post_sentinel else (raw_gn[: m_sent.start()] if m_sent else raw_gn)
+    pre_clean = gn_code(scan_txt)
     if not re.search(
-        r"\b(?:fuchsia_test_package|fuchsia_unittest_package)\s*\(", pre_clean
+        r"\b(?:fuchsia_test_package|fuchsia_unittest_package|"
+        r"fuchsia_test_component|fuchsia_unittest_component)\s*\(",
+        pre_clean,
     ):
         return False
     prefixes = [f"//{pkg_dir}:"]
@@ -179,10 +189,88 @@ def _pre_sentinel_packages_test_bin(raw_gn, pkg_dir, rel_from_anc, bin_name):
     return False
 
 
+# Check whether a cross-package BUILD.bazel packages //pkg_dir:bin_name.
+def _cross_bazel_packages_test_bin(cross_dir, pkg_dir, bin_name):
+    cross_bz = os.path.join(workdir, cross_dir, "BUILD.bazel")
+    if not os.path.isfile(cross_bz):
+        return False
+    try:
+        with open(cross_bz, "r", encoding="utf-8") as fh:
+            bz_txt = fh.read()
+    except OSError:
+        return False
+    if not re.search(
+        r"\b(?:fx_unittest_package|fx_packaged_binary|"
+        r"fx_test_component|fx_unittest_component|fx_component)\s*\(",
+        bz_txt,
+    ):
+        return False
+    clean_pkg = pkg_dir.strip("/")
+    lbl_re = r'"//' + re.escape(clean_pkg) + r":" + re.escape(bin_name) + r'"'
+    if bin_name == os.path.basename(clean_pkg):
+        lbl_re += r'|"//' + re.escape(clean_pkg) + r'"'
+    return bool(re.search(lbl_re, bz_txt))
+
+
+# Collect cross-package directories (explicit visibility targets, ancestors, and siblings)
+# whose BUILD.gn or BUILD.bazel may reference or package a target from pkg_dir.
+def _collect_cross_pkg_gn_dirs(pkg_dir):
+    clean_pkg = pkg_dir.strip("/")
+    cands = []
+    bz_path = os.path.join(workdir, clean_pkg, "BUILD.bazel")
+    if os.path.isfile(bz_path):
+        try:
+            with open(bz_path, "r", encoding="utf-8") as bf:
+                bz_txt = bf.read()
+            for m in re.finditer(r'"//([A-Za-z0-9_./-]+)(?::[^"]*)?"', bz_txt):
+                vp = m.group(1).strip("/")
+                if vp and vp != clean_pkg and not vp.startswith("visibility"):
+                    cands.append(vp)
+        except OSError:
+            pass
+    parent_dir = os.path.dirname(clean_pkg)
+    parent_abs = os.path.join(workdir, parent_dir) if parent_dir else ""
+    if parent_abs and os.path.isdir(parent_abs):
+        try:
+            for entry in sorted(os.listdir(parent_abs)):
+                if entry.startswith("."):
+                    continue
+                sub = f"{parent_dir}/{entry}" if parent_dir else entry
+                if sub != clean_pkg and (
+                    os.path.isfile(os.path.join(workdir, sub, "BUILD.gn"))
+                    or os.path.isfile(os.path.join(workdir, sub, "BUILD.bazel"))
+                ):
+                    cands.append(sub)
+        except OSError:
+            pass
+    return list(dict.fromkeys(cands))
+
+
+# Check whether a cross-package BUILD.gn or BUILD.bazel references //pkg_dir:target_name.
+def _is_referenced_by_cross_pkg_gn(pkg_dir, target_name):
+    clean_pkg = pkg_dir.strip("/")
+    lbl_re = (
+        r'"//' + re.escape(clean_pkg) + r":" + re.escape(target_name) + r'(?:\(|")'
+    )
+    if target_name == os.path.basename(clean_pkg):
+        lbl_re += r'|"//' + re.escape(clean_pkg) + r'(?:\(|")'
+    for cross_dir in _collect_cross_pkg_gn_dirs(clean_pkg):
+        cross_code = strip_bazel_test_suites(
+            read_gn(os.path.join(cross_dir, "BUILD.gn"))
+        )
+        if cross_code and re.search(lbl_re, cross_code):
+            return True
+        if _cross_bazel_packages_test_bin(cross_dir, clean_pkg, target_name):
+            return True
+    return False
+
+
+# Check whether a device test binary is packaged in local GN, ancestor GN/Bazel, or cross-pkg GN/Bazel.
 def is_packaged_by_kept_gn_test_package(gn_text, pkg_dir, bin_name):
-    if _pre_sentinel_packages_test_bin(gn_text, pkg_dir, "", bin_name):
+    clean_pkg = pkg_dir.strip("/")
+    if _pre_sentinel_packages_test_bin(gn_text, clean_pkg, "", bin_name):
         return True
-    anc = os.path.dirname(pkg_dir.strip("/"))
+    anc = os.path.dirname(clean_pkg)
     while anc:
         anc_gn = os.path.join(workdir, anc, "BUILD.gn")
         if os.path.isfile(anc_gn):
@@ -191,13 +279,31 @@ def is_packaged_by_kept_gn_test_package(gn_text, pkg_dir, bin_name):
                     anc_raw = fh.read()
             except OSError:
                 anc_raw = ""
-            rel_sub = os.path.relpath(pkg_dir.strip("/"), anc)
-            if _pre_sentinel_packages_test_bin(anc_raw, pkg_dir.strip("/"), rel_sub, bin_name):
+            rel_sub = os.path.relpath(clean_pkg, anc)
+            if _pre_sentinel_packages_test_bin(
+                anc_raw, clean_pkg, rel_sub, bin_name, allow_post_sentinel=True
+            ):
                 return True
+        if _cross_bazel_packages_test_bin(anc, clean_pkg, bin_name):
+            return True
         next_anc = os.path.dirname(anc)
         if next_anc == anc:
             break
         anc = next_anc
+    for cross_dir in _collect_cross_pkg_gn_dirs(clean_pkg):
+        cross_gn = os.path.join(workdir, cross_dir, "BUILD.gn")
+        if os.path.isfile(cross_gn):
+            try:
+                with open(cross_gn, "r", encoding="utf-8") as fh:
+                    cross_raw = fh.read()
+            except OSError:
+                cross_raw = ""
+            if _pre_sentinel_packages_test_bin(
+                cross_raw, clean_pkg, "", bin_name, allow_post_sentinel=True
+            ):
+                return True
+        if _cross_bazel_packages_test_bin(cross_dir, clean_pkg, bin_name):
+            return True
     return False
 
 
@@ -282,6 +388,15 @@ def refs_from_parent(parent_code, d, name):
     base = os.path.basename(d)
     pat = r'"(?://' + re.escape(d) + r"|" + re.escape(base) + r"):" + re.escape(name) + r'(?:\([^"]*\))?"'
     return bool(re.search(pat, parent_code))
+
+
+# Check whether a bazel2gn-generated GN twin test is already wired in BUILD.gn or parent BUILD.gn.
+def is_dual_build_gn_test_wired(gn_pre_text, parent_gn_text, pkg_dir, twin_name):
+    if re.search(r'":' + re.escape(twin_name) + r'"', gn_pre_text):
+        return True
+    if f"//{pkg_dir}:{twin_name}\"" in parent_gn_text:
+        return True
+    return refs_from_parent(parent_gn_text, pkg_dir, twin_name)
 
 
 ROOT_TEST_GROUPS = {
@@ -437,8 +552,11 @@ def find_gn_duplicate_list_assignments(gn_text):
             elif ch == '"':
                 b_in_str = True
             elif ch == "{":
+                # Blank out the interior of every nested `{ ... }` scope (including scope
+                # literals inside `[ ... ]` lists) while keeping the outer `{` and `}` tokens
+                # so enclosing list assignments still register as non-empty.
                 sub_end = closing(code, s_start + j) - s_start
-                for k in range(j, min(sub_end + 1, len(buf))):
+                for k in range(j + 1, min(sub_end, len(buf))):
                     if buf[k] != "\n":
                         buf[k] = " "
                 j = sub_end + 1
@@ -451,14 +569,19 @@ def find_gn_duplicate_list_assignments(gn_text):
             open_b = m.end() - 1
             close_b = closing_bracket(direct, open_b)
             inner = direct[open_b + 1 : close_b].strip()
-            line_no = code.count("\n", 0, s_start + m.start()) + 1
+            line_no = code.count("\n", 0, s_start + m.start(1)) + 1
             if op == "=":
                 if not inner:
                     seen_nonempty.pop(var_name, None)
                 elif var_name in seen_nonempty:
-                    dups.append((var_name, seen_nonempty[var_name], line_no))
+                    prev_ln, prev_end = seen_nonempty[var_name]
+                    between = code[s_start + prev_end : s_start + m.start(1)]
+                    clear_re = rf"(?m)^\s*{re.escape(var_name)}\s*=\s*\[\s*\]"
+                    if not re.search(clear_re, between):
+                        dups.append((var_name, prev_ln, line_no))
+                    seen_nonempty[var_name] = (line_no, close_b)
                 else:
-                    seen_nonempty[var_name] = line_no
+                    seen_nonempty[var_name] = (line_no, close_b)
     return dups
 
 
@@ -744,12 +867,12 @@ def find_direct_ancestor_suite_hookup(td, t_name):
     return None
 
 
-# Find the nearest ancestor BUILD.bazel test_suite exported by a wired ancestor bazel_test_suite.
-def nearest_ancestor_test_suite(td, param):
+# Find all wired ancestor BUILD.bazel test_suite targets covering td's subtree.
+def wired_ancestor_test_suites(td, param):
     parts = [p for p in td.split("/") if p]
     ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
     if not ancestors:
-        return None
+        return []
     anc_set = set(ancestors)
     queue = []
     discovered = []
@@ -797,11 +920,44 @@ def nearest_ancestor_test_suite(td, param):
         if ancestor_suite_covers_subtree(item[0], item[1], td)
     ]
     if not discovered:
-        return None
+        return []
     discovered.sort(
         key=lambda item: (item[0].count("/"), len(item[0]), item[1] == param)
     )
-    return discovered[-1]
+    return discovered
+
+
+# Find the nearest ancestor BUILD.bazel test_suite exported by a wired ancestor bazel_test_suite.
+def nearest_ancestor_test_suite(td, param):
+    suites = wired_ancestor_test_suites(td, param)
+    return suites[-1] if suites else None
+
+
+# Check whether a pre-migration GN test package existed in base BUILD.gn alongside an
+# explicit test group (`group("tests")`), yet was never wired into any test group or
+# parent BUILD.gn (so leaving it unexported preserves 1-to-1 tests.json parity).
+def was_unwired_gn_test_package_at_base(base_gn_text, parent_gn_text, target_name):
+    if not base_gn_text:
+        return False
+    pkg_decl_re = re.compile(
+        r'\b(?:fuchsia_unittest_package|fuchsia_test_package)\(\s*"'
+        + re.escape(target_name)
+        + r'"\s*\)'
+    )
+    if not pkg_decl_re.search(base_gn_text):
+        return False
+    if not re.search(
+        r'\bgroup\(\s*"(?:tests|hermetic_tests|non_hermetic_tests)"\s*\)',
+        base_gn_text,
+    ):
+        return False
+    if re.search(r'":' + re.escape(target_name) + r'(?:\(|")', base_gn_text):
+        return False
+    if parent_gn_text and re.search(
+        r":" + re.escape(target_name) + r'(?:\(|")', parent_gn_text
+    ):
+        return False
+    return True
 
 
 # Return the first wired bazel_test_suite target name in anc_pkg/BUILD.gn, if any.
@@ -849,13 +1005,22 @@ def preferred_ancestor_area_suite(td, param):
     return None
 
 
+_GIT_OUT_CACHE = {}
+_IS_ANCESTOR_CACHE = {}
+
+
 def git_out(args):
+    key = tuple(args)
+    if key in _GIT_OUT_CACHE:
+        return _GIT_OUT_CACHE[key]
     try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+        res = subprocess.check_output(
+            ["git", "-C", workdir] + list(key), stderr=subprocess.DEVNULL, text=True
         ).strip()
     except Exception:
-        return ""
+        res = ""
+    _GIT_OUT_CACHE[key] = res
+    return res
 
 
 def git_lines(args):
@@ -866,24 +1031,43 @@ def git_lines(args):
 def is_ancestor(anc, desc):
     if not anc or not desc:
         return False
-    return subprocess.run(
-        ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
-
-
-def git_success(args):
-    try:
-        return subprocess.run(
-            ["git", "-C", workdir] + args,
+    key = (anc, desc)
+    if key in _IS_ANCESTOR_CACHE:
+        return _IS_ANCESTOR_CACHE[key]
+    res = (
+        subprocess.run(
+            ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
-        ).returncode == 0
+        ).returncode
+        == 0
+    )
+    _IS_ANCESTOR_CACHE[key] = res
+    return res
+
+
+_GIT_SUCCESS_CACHE = {}
+
+
+def git_success(args):
+    key = tuple(args)
+    if key in _GIT_SUCCESS_CACHE:
+        return _GIT_SUCCESS_CACHE[key]
+    try:
+        res = (
+            subprocess.run(
+                ["git", "-C", workdir] + list(key),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
     except Exception:
-        return False
+        res = False
+    _GIT_SUCCESS_CACHE[key] = res
+    return res
 
 
 # Refresh local `refs/remotes/origin/main` when stale so `git merge-tree` checks
@@ -1039,9 +1223,24 @@ merge_base_with_origin = (
     git_out(["merge-base", origin_main, head_sha]) if (origin_main and head_sha) else ""
 )
 effective_diff_base = change_base
+# Filter untracked paths so generated Bazel vendor trees and Python bytecode caches are ignored.
+def list_untracked_worktree_files(extra_args=None):
+    cmd = ["ls-files", "--others", "--exclude-standard"]
+    if extra_args:
+        cmd.extend(extra_args)
+    return [
+        f
+        for f in git_lines(cmd)
+        if not f.startswith("third_party/bazel_vendor/")
+        and "/__pycache__/" not in f
+        and not f.startswith("__pycache__/")
+        and not f.endswith(".pyc")
+    ]
+
+
 wt_changed_files = (
     git_lines(["diff", "--name-only", "HEAD"])
-    + git_lines(["ls-files", "--others", "--exclude-standard"])
+    + list_untracked_worktree_files()
 )
 wt_dirty = bool(wt_changed_files)
 wt_touches_target = bool(target_dirs) and any(
@@ -1089,7 +1288,7 @@ if env_changed:
 else:
     changed_files = set(git_lines(["diff", "--name-only", effective_diff_base]))
     changed_files.update(git_lines(["diff", "--name-only", "HEAD"]))
-    changed_files.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
+    changed_files.update(list_untracked_worktree_files())
 for td in target_dirs:
     for bname in ("BUILD.bazel", "BUILD.gn"):
         rel_p = os.path.join(td, bname)
@@ -1109,6 +1308,23 @@ for td in target_dirs:
 
 worktree_gn_dups = {}
 worktree_bz_dups = {}
+pre_task_base_ref = "HEAD~1" if (head_is_task_commit and parent_sha) else "HEAD"
+
+
+# Collect pre-existing duplicate-list variable names from upstream/parent revisions of a GN file.
+def collect_preexisting_gn_dup_vars(rel_path):
+    dup_vars = set()
+    for base_ref in (origin_main, effective_diff_base, pre_task_base_ref):
+        if not base_ref:
+            continue
+        base_txt = git_out(["show", f"{base_ref}:{rel_path}"])
+        if base_txt:
+            dup_vars.update(
+                v for v, _, _ in find_gn_duplicate_list_assignments(base_txt)
+            )
+    return dup_vars
+
+
 for rel_p in sorted(audit_build_files):
     abs_p = os.path.join(workdir, rel_p)
     if not os.path.isfile(abs_p):
@@ -1121,7 +1337,10 @@ for rel_p in sorted(audit_build_files):
     if rel_p.endswith((".gn", ".gni")):
         gn_dups = find_gn_duplicate_list_assignments(src_txt)
         worktree_gn_dups[rel_p] = {(v, p_ln, c_ln) for v, p_ln, c_ln in gn_dups}
+        base_dup_vars = collect_preexisting_gn_dup_vars(rel_p) if gn_dups else set()
         for var_name, prev_ln, cur_ln in gn_dups:
+            if var_name in base_dup_vars:
+                continue
             findings.append({
                 "source": "cq_reachability",
                 "category": "duplicate_gn_list_assignment",
@@ -1191,105 +1410,637 @@ for rel_p in sorted(changed_files):
     except OSError:
         pass
 
+# Parse `git merge-tree --write-tree --name-only` stdout into (conflicted_files, conflict_msgs).
+def parse_merge_tree_conflicts(stdout_text):
+    mt_lines = [l.strip() for l in (stdout_text or "").splitlines()]
+    conflicted_files = []
+    conflict_msgs = []
+    in_files = True
+    for idx, line in enumerate(mt_lines):
+        if idx == 0 and re.fullmatch(r"[0-9a-f]{40}", line):
+            continue
+        if not line:
+            in_files = False
+            continue
+        if in_files and not line.startswith(("Auto-merging ", "CONFLICT ")):
+            if line not in conflicted_files:
+                conflicted_files.append(line)
+        elif line.startswith("CONFLICT "):
+            conflict_msgs.append(line)
+    return conflicted_files, conflict_msgs
+
+
+# Extract top-level named rule target names defined in a BUILD.bazel source string.
+def extract_bazel_target_names(bazel_text, filename_hint="<BUILD.bazel>"):
+    if not (bazel_text or "").strip():
+        return set()
+    try:
+        tree = ast.parse(bazel_text, filename=filename_hint)
+    except Exception:
+        return set()
+    names = set()
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        for kw in stmt.value.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                names.add(kw.value.value)
+                break
+    return names
+
+
+# Check whether a composite ref is a stale pre-rebase snapshot or a downstream task's
+# stack rather than an unapplied upstream dependency stack for the current commit.
+def _is_superseded_or_downstream_composite(
+    short_name, ref_sha, norm_targets, own_cids, dep_cids
+):
+    if not origin_main or not head_sha:
+        return False
+    ref_is_active_ancestor = bool(
+        ref_sha
+        and is_ancestor(ref_sha, head_sha)
+        and not is_ancestor(ref_sha, origin_main)
+    )
+    comp_log = git_out(["log", "--format=%B", f"{origin_main}..{ref_sha}"])
+    comp_cids = set(re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", comp_log, re.M))
+    if short_name not in norm_targets:
+        if not (dep_cids & comp_cids) and not ref_is_active_ancestor:
+            return True
+        if own_cids and (own_cids & comp_cids) and ref_sha != head_sha:
+            return True
+    head_mb = git_out(["merge-base", origin_main, head_sha])
+    ref_mb = git_out(["merge-base", origin_main, ref_sha])
+    if not head_mb or not ref_mb or not is_ancestor(ref_mb, head_mb):
+        return False
+    if head_mb == ref_mb:
+        return False
+    head_log = git_out(["log", "--format=%B", f"{origin_main}..{head_sha}"])
+    head_cids = set(re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", head_log, re.M))
+    needed_cids = (
+        (comp_cids - own_cids)
+        if (short_name in norm_targets or ref_is_active_ancestor)
+        else (dep_cids & comp_cids)
+    )
+    if not (bool(needed_cids) and needed_cids <= head_cids):
+        return False
+    # If any needed prerequisite commit in ref_sha has an updated patch not in head_sha,
+    # ref_sha is an updated stack rather than a superseded pre-rebase snapshot.
+    cherry_out = git_lines(["cherry", head_sha, ref_sha, ref_mb])
+    unapplied_shas = [l[2:].strip() for l in cherry_out if l.startswith("+ ")]
+    for u_sha in unapplied_shas:
+        u_msg = git_out(["log", "-1", "--format=%B", u_sha])
+        u_cids = set(re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", u_msg, re.M))
+        if u_cids & needed_cids:
+            return False
+    return True
+
+
+# Resolve the active `refs/planter/composite/<task>` ref and SHA for the current task.
+def resolve_task_composite_ref(head_msg_text):
+    ref_lines = git_lines(
+        ["for-each-ref", "--format=%(refname) %(objectname)", "refs/planter/composite"]
+    )
+    if not ref_lines:
+        return "", ""
+    norm_targets = set()
+    for td in target_dirs:
+        clean_td = td.strip("/")
+        full_slug = clean_td.replace("/", "-").replace("_", "-")
+        short_slug = (
+            re.sub(
+                r"^(?:src|sdk|build|tools|zircon|third_party)/",
+                "",
+                clean_td,
+            )
+            .replace("/", "-")
+            .replace("_", "-")
+        )
+        if full_slug:
+            norm_targets.add(full_slug)
+        if short_slug:
+            norm_targets.add(short_slug)
+    dep_cids = set(re.findall(r"\b(I[0-9a-f]{40})\b", head_msg_text or ""))
+    own_cids = set(
+        re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", head_msg_text or "", re.M)
+    )
+    dep_cids -= own_cids
+    parsed_refs = []
+    for entry in ref_lines:
+        parts = entry.split()
+        if len(parts) == 2:
+            ref_name, ref_sha = parts
+            short_name = ref_name.rsplit("/", 1)[-1].replace("_", "-")
+            parsed_refs.append((ref_name, ref_sha, short_name))
+    for ref_name, ref_sha, short_name in parsed_refs:
+        if short_name in norm_targets:
+            if not _is_superseded_or_downstream_composite(
+                short_name, ref_sha, norm_targets, own_cids, dep_cids
+            ):
+                return ref_name, ref_sha
+    if origin_main:
+        cands = []
+        for ref_name, ref_sha, short_name in parsed_refs:
+            ref_is_anc = bool(
+                head_sha
+                and is_ancestor(ref_sha, head_sha)
+                and not is_ancestor(ref_sha, origin_main)
+            )
+            if not dep_cids and not ref_is_anc:
+                continue
+            if _is_superseded_or_downstream_composite(
+                short_name, ref_sha, norm_targets, own_cids, dep_cids
+            ):
+                continue
+            comp_log = git_out(["log", "--format=%B", f"{origin_main}..{ref_sha}"])
+            comp_cids = set(
+                re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", comp_log, re.M)
+            )
+            cands.append(
+                (
+                    ref_is_anc,
+                    len(dep_cids & comp_cids),
+                    len(comp_cids),
+                    ref_name,
+                    ref_sha,
+                )
+            )
+        if cands:
+            cands.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            return cands[0][3], cands[0][4]
+    return "", ""
+
+
+# Check whether a package and target label already exist in origin/main's BUILD.bazel,
+# including macro-generated sub-targets (such as fidl_library's <name>_rust / <name>_cpp
+# or bind_library's <name>_rust / <name>_cpp across any package directory).
+def _bazel_dep_target_exists_on_ref(ref_name, dep_pkg, dep_tgt=""):
+    if not ref_name or not dep_pkg:
+        return False
+    bz_txt = ""
+    for bfile in ("BUILD.bazel", "BUILD"):
+        txt = git_out(["show", f"{ref_name}:{dep_pkg}/{bfile}"])
+        if txt:
+            bz_txt += "\n" + txt
+    if not bz_txt:
+        return False
+    if not dep_tgt:
+        return True
+    if dep_tgt.endswith(".bzl"):
+        return git_success(["cat-file", "-e", f"{ref_name}:{dep_pkg}/{dep_tgt}"])
+    defined_tgts = extract_bazel_target_names(bz_txt, f"{dep_pkg}/BUILD.bazel")
+    if dep_tgt in defined_tgts or any(
+        dep_tgt.startswith((t + "_", t + "-")) for t in defined_tgts
+    ):
+        return True
+    if defined_tgts and (
+        dep_pkg.startswith("sdk/fidl/")
+        or re.search(
+            r"\b(?:fidl_library|fuchsia_fidl_library|bind_library|fuchsia_bind_library)\s*\(",
+            bz_txt,
+        )
+    ):
+        return True
+    if f'"{dep_tgt}"' in bz_txt and git_success(
+        ["cat-file", "-e", f"{ref_name}:{dep_pkg}/{dep_tgt}"]
+    ):
+        return True
+    return False
+
+
+# Check whether all in-tree Bazel dependency packages and targets referenced by
+# target_dirs already exist on origin/main (so HEAD needs no unmerged parent commits).
+def all_target_bazel_deps_exist_on_origin_main():
+    if not origin_main or not target_dirs:
+        return False
+    target_set = set(target_dirs)
+    for td in target_dirs:
+        bz_full = os.path.join(workdir, td, "BUILD.bazel")
+        if not os.path.isfile(bz_full):
+            continue
+        try:
+            with open(bz_full, "r", encoding="utf-8") as bf:
+                bz_src = bf.read()
+        except OSError:
+            continue
+        for m in re.finditer(r'"@?//([A-Za-z0-9_./-]+)(?::([^"]*))?"', bz_src):
+            dep_pkg = m.group(1).strip("/")
+            dep_tgt = (m.group(2) or os.path.basename(dep_pkg)).strip()
+            if (
+                not dep_pkg
+                or dep_pkg in target_set
+                or dep_pkg in ("conditions", "visibility", "command_line_option")
+                or dep_pkg.startswith(("build/", "tools/", "third_party/"))
+            ):
+                continue
+            # Ignore visibility-only entries (`:__pkg__` / `:__subpackages__`).
+            full_tok = m.group(0)
+            if full_tok.endswith((":__pkg__\"", ":__subpackages__\"")):
+                continue
+            if not _bazel_dep_target_exists_on_ref(origin_main, dep_pkg, dep_tgt):
+                return False
+    return True
+
+
+# Build rebase command guidance preserving stacked prerequisite commits only when still needed.
+def build_rebase_command_hint(
+    composite_ref, has_stacked_parents, drop_obsolete_ancestors=False
+):
+    if composite_ref and not (
+        composite_sha and head_sha and is_ancestor(composite_sha, head_sha)
+    ):
+        return (
+            f"Rebase onto `{composite_ref}` (`git rebase {composite_ref}` after "
+            "committing or stashing any uncommitted edits with `git stash push -u`; "
+            "never drop prerequisite commits with `git rebase --onto origin/main "
+            "HEAD~1`), drop any duplicate prerequisite `BUILD.bazel` target "
+            "definitions now provided by the dependency commit (keeping only minimal "
+            "caller `visibility` or `exports_files(...)` additions), keep both "
+            "upstream/dependency and task entries in sorted order without duplicates, "
+            "stage resolved files with `git add <file>`, finish with "
+            "`git -c core.editor=true rebase --continue` (preserving `Change-Id`), "
+            "and restore stashed working-tree edits with `git stash pop`."
+        )
+    if drop_obsolete_ancestors:
+        return (
+            "All in-tree Bazel dependencies of this package already exist on "
+            "`origin/main`, while local ancestor commits between `merge-base` and "
+            "`HEAD~1` have already landed on `origin/main` or are unrelated stale "
+            "stack commits that cause Gerrit `jiri patch` to fail with `Failed to "
+            "rebase`. Detach `HEAD` onto the latest `origin/main` by running "
+            "`git fetch origin main && git rebase --onto origin/main HEAD~1` (commit "
+            "or `git stash push -u` any uncommitted edits first, then `git stash pop` "
+            "after rebasing), revert any redundant edit to shared `.bzl` rules under "
+            "`build/bazel/rules/` already satisfied on `origin/main` "
+            "(`git checkout origin/main -- <file>`), resolve any remaining conflict "
+            "keeping entries in sorted order without duplicates, and preserve the "
+            "existing `Change-Id` footer."
+        )
+    if has_stacked_parents:
+        return (
+            "Rebase the full prerequisite commit stack onto the latest `origin/main` "
+            "so Gerrit CQ and downstream stacked tasks apply cleanly: (1) if the "
+            "working tree has uncommitted or untracked task files (such as new "
+            "`BUILD.bazel` files), stash them with `git stash push -u -m planter-wip` "
+            "(plain `git stash` skips untracked files); (2) run `git fetch origin "
+            "main && git rebase origin/main` (never rebase onto the old merge-base or "
+            "drop stacked prerequisite commits with `git rebase --onto origin/main "
+            "HEAD~1`); (3) for each conflicted ancestor commit in the stack (even in "
+            "packages outside `PLANTER_TARGET_DIR`), drop duplicate prerequisite "
+            "`BUILD.bazel` definitions already on `origin/main`, keep both upstream "
+            "and stack entries in sorted order without duplicates, stage with "
+            "`git add <file>`, and run `git -c core.editor=true rebase --continue` "
+            "(preserving `Change-Id`); (4) restore stashed task edits with "
+            "`git stash pop`."
+        )
+    return (
+        "Rebase the change onto the latest `origin/main` so Gerrit CQ can patch it "
+        "cleanly: (1) if the working tree has uncommitted or untracked files (such "
+        "as a new `BUILD.bazel`), stash them first with `git stash push -u -m "
+        "planter-wip`; (2) run `git fetch origin main && git rebase origin/main`, "
+        "resolve each conflicted file keeping both `origin/main`'s entries and this "
+        "change's additions in sorted order without duplicate entries, stage the "
+        "resolved file(s) with `git add <file>`, and finish with "
+        "`git -c core.editor=true rebase --continue` (preserving `Change-Id`); "
+        "(3) if edits were stashed, restore them with `git stash pop`."
+    )
+
+
+# Snapshot the current working tree (or HEAD tree when clean) as a git tree SHA.
+def compute_worktree_tree_sha():
+    dirty_tracked = git_lines(
+        ["diff", "--name-only", "--ignore-submodules=all", "HEAD"]
+    )
+    untracked_build = [
+        f
+        for f in list_untracked_worktree_files()
+        if os.path.basename(f) in ("BUILD.bazel", "BUILD.gn", "BUILD")
+        or f.endswith((".bzl", ".gni", ".cml"))
+    ]
+    for td in target_dirs:
+        if os.path.isdir(os.path.join(workdir, td)):
+            for f in list_untracked_worktree_files(["--", td]):
+                if f not in untracked_build:
+                    untracked_build.append(f)
+    if not dirty_tracked and not untracked_build:
+        return git_out(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
+    git_dir = git_out(["rev-parse", "--absolute-git-dir"])
+    if not (git_dir and os.path.isdir(git_dir)):
+        return ""
+    # Allocate temporary index in system temp dir so worktrees with read-only
+    # parent .git directories still run merge-tree cleanly.
+    fd, tmp_idx = tempfile.mkstemp(prefix=".planter-cq-merge-index.")
+    os.close(fd)
+    try:
+        real_idx = os.path.join(git_dir, "index")
+        if os.path.isfile(real_idx):
+            shutil.copyfile(real_idx, tmp_idx)
+        else:
+            os.unlink(tmp_idx)
+        env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
+        to_stage = list(dict.fromkeys(dirty_tracked + untracked_build))
+        if to_stage:
+            subprocess.run(
+                ["git", "-C", workdir, "add", "-A", "--"] + to_stage,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        wt_proc = subprocess.run(
+            ["git", "-C", workdir, "write-tree"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        return wt_proc.stdout.strip() if wt_proc.returncode == 0 else ""
+    finally:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+
+
+# Verify HEAD is rebased onto its composite dependency stack ref without conflicts.
+def check_composite_stack_alignment(composite_ref, comp_sha, wt_tree):
+    if not composite_ref or not comp_sha or not head_sha or not head_is_task_commit:
+        return
+    if is_ancestor(comp_sha, head_sha):
+        return
+    comp_base = git_out(["merge-base", comp_sha, head_sha])
+    target_tree = wt_tree or git_out(
+        ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]
+    )
+    conflicted_files = []
+    conflict_msgs = []
+    if target_tree:
+        mt_cmd = [
+            "git",
+            "-C",
+            workdir,
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+        ]
+        if comp_base:
+            mt_cmd.append(f"--merge-base={comp_base}")
+        mt_cmd.extend([comp_sha, target_tree])
+        mt_res = subprocess.run(
+            mt_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if mt_res.returncode != 0:
+            conflicted_files, conflict_msgs = parse_merge_tree_conflicts(
+                mt_res.stdout
+            )
+    first_file = conflicted_files[0] if conflicted_files else "/COMMIT_MSG"
+    conflict_detail = ""
+    if conflicted_files:
+        files_str = ", ".join(f"'{f}'" for f in conflicted_files)
+        notes_str = f" ({'; '.join(conflict_msgs)})" if conflict_msgs else ""
+        conflict_detail = (
+            f" with merge/cherry-pick conflict(s) in {files_str}{notes_str}"
+        )
+    msg_text = (
+        f"HEAD ({head_sha[:11]}) is not rebased onto its composite dependency stack "
+        f"`{composite_ref}` ({comp_sha[:11]}){conflict_detail}, causing downstream "
+        "stacked tasks and Gerrit cherry-picks to fail."
+    )
+    rem_text = (
+        f"Rebase onto `{composite_ref}` (`git rebase {composite_ref}` after "
+        "committing or stashing any uncommitted edits; never drop prerequisite "
+        "commits with `git rebase --onto origin/main HEAD~1`). For any `add/add` "
+        "conflict in a prerequisite package's `BUILD.bazel`, drop the duplicate "
+        "target definitions now provided by the dependency commit and keep only "
+        "minimal caller additions (such as `visibility` or `exports_files(...)`) "
+        "required by this task. For shared `BUILD.bazel`/`BUILD.gn` conflicts, keep "
+        "both upstream/dependency and task entries in sorted order without "
+        "duplicates, stage resolved files with `git add`, and complete "
+        "`git -c core.editor=true rebase --continue` preserving `Change-Id`."
+    )
+    findings.append({
+        "source": "cq_reachability",
+        "category": "unrebased_composite_stack",
+        "severity": "error",
+        "file": first_file,
+        "line": 1,
+        "message": msg_text,
+        "remediation": rem_text,
+    })
+
+
+early_head_msg = git_out(["log", "-1", "--format=%B", head_sha]) if head_sha else ""
+composite_ref_name, composite_sha = resolve_task_composite_ref(early_head_msg)
+
+
+# Rebase target with the same precedence as build_rebase_command_hint and prompts/coder.md:
+# the task's `refs/planter/composite/<task>` ref when it exists (and HEAD is not already on
+# it), else the latest `origin/main`. Returns (description, command).
+def rebase_target():
+    if composite_ref_name and not (
+        composite_sha and head_sha and is_ancestor(composite_sha, head_sha)
+    ):
+        return f"`{composite_ref_name}`", f"git rebase {composite_ref_name}"
+    return "the latest `origin/main`", "git fetch origin main && git rebase origin/main"
+has_stacked_ancestors = bool(
+    origin_main
+    and parent_sha
+    and merge_base_with_origin
+    and parent_sha != merge_base_with_origin
+    and not is_ancestor(parent_sha, origin_main)
+)
+drop_obsolete_ancestors = bool(
+    has_stacked_ancestors
+    and not composite_ref_name
+    and not re.search(r"(?im)^Depends[- ]on:", early_head_msg)
+    and all_target_bazel_deps_exist_on_origin_main()
+)
+shared_worktree_tree = ""
+if head_sha and (
+    (composite_ref_name and composite_sha and not is_ancestor(composite_sha, head_sha))
+    or (
+        origin_main
+        and head_sha != origin_main
+        and merge_base_with_origin
+        and merge_base_with_origin != origin_main
+    )
+):
+    shared_worktree_tree = compute_worktree_tree_sha()
+
+check_composite_stack_alignment(composite_ref_name, composite_sha, shared_worktree_tree)
+
+
+# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn/constants.go` into `{rule: gn_tmpl}`.
+def _parse_bazel2gn_rule_map(go_src):
+    if not go_src:
+        return {}
+    m = re.search(
+        r"\bvar\s+bazelRuleToGNTemplate\s*=\s*map\[string\]string\s*\{([^}]*)\}",
+        go_src,
+        re.S,
+    )
+    body = m.group(1) if m else go_src
+    out = {}
+    for rm in re.finditer(
+        r'"([A-Za-z0-9_]+)"\s*:\s*("([A-Za-z0-9_]+)"|noGNEquivalent|[A-Za-z0-9_]+)',
+        body,
+    ):
+        out[rm.group(1)] = rm.group(3) or rm.group(2)
+    return out
+
+
+# Check whether a 1-based line in BUILD.bazel is preceded by a `# @bazel2gn:skip` comment.
+def has_skip_above(lines, line_1based):
+    idx = line_1based - 2
+    while idx >= 0:
+        s = lines[idx].strip() if idx < len(lines) else ""
+        if not s:
+            idx -= 1
+            continue
+        if s.startswith("#"):
+            if "@bazel2gn:skip" in s:
+                return True
+            idx -= 1
+            continue
+        break
+    return False
+
+
+# Extract top-level rule calls `(rule_name, target_name, lineno, is_skipped)` from BUILD.bazel.
+def _extract_bazel_rule_calls(bazel_text, filename_hint="<BUILD.bazel>"):
+    if not (bazel_text or "").strip():
+        return []
+    try:
+        tree_b = ast.parse(bazel_text, filename=filename_hint)
+    except Exception:
+        return []
+    lines = bazel_text.splitlines()
+    non_rule_calls = {
+        "load",
+        "package",
+        "licenses",
+        "exports_files",
+        "rustc_check_cfg_build_flags",
+    }
+    calls = []
+    for stmt in getattr(tree_b, "body", []):
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        if not isinstance(call.func, ast.Name):
+            continue
+        r_name = call.func.id
+        if r_name in non_rule_calls:
+            continue
+        t_name = ""
+        for kw in call.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                t_name = kw.value.value
+                break
+        ln = getattr(stmt, "lineno", 1)
+        calls.append((r_name, t_name, ln, has_skip_above(lines, ln)))
+    return calls
+
+
+# Load the active worktree's `bazelRuleToGNTemplate` map from `build/tools/bazel2gn`
+# so unskipped rule calls in sentinel-synced BUILD.bazel files can be validated.
+def _load_worktree_bazel2gn_rule_map():
+    for rel_go in (
+        "build/tools/bazel2gn/constants.go",
+        "build/tools/bazel2gn/known_rules.go",
+    ):
+        go_path = os.path.join(workdir, rel_go)
+        if os.path.isfile(go_path):
+            try:
+                with open(go_path, "r", encoding="utf-8") as gf:
+                    parsed = _parse_bazel2gn_rule_map(gf.read())
+                if parsed:
+                    return parsed
+            except OSError:
+                pass
+    return {}
+
+
+worktree_b2gn_rule_map = _load_worktree_bazel2gn_rule_map()
+reported_b2gn_rule_lines = set()
+
 # 3. Check whether the change merges cleanly onto `origin/main` (`git merge-tree --write-tree`).
 if origin_main and head_sha and head_sha != origin_main:
-    merge_base = git_out(["merge-base", origin_main, head_sha])
+    merge_base = merge_base_with_origin or git_out(["merge-base", origin_main, head_sha])
     if merge_base and merge_base != origin_main:
-        dirty_tracked = git_lines(
-            ["diff", "--name-only", "--ignore-submodules=all", "HEAD"]
-        )
-        untracked_build = [
-            f
-            for f in git_lines(["ls-files", "--others", "--exclude-standard"])
-            if os.path.basename(f) in ("BUILD.bazel", "BUILD.gn", "BUILD")
-            or f.endswith((".bzl", ".gni", ".cml"))
-        ]
-        for td in target_dirs:
-            if os.path.isdir(os.path.join(workdir, td)):
-                for f in git_lines(
-                    ["ls-files", "--others", "--exclude-standard", "--", td]
-                ):
-                    if f not in untracked_build:
-                        untracked_build.append(f)
-        worktree_tree = ""
-        if not dirty_tracked and not untracked_build:
-            worktree_tree = git_out(
-                ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]
-            )
-        else:
-            git_dir = git_out(["rev-parse", "--absolute-git-dir"])
-            if git_dir and os.path.isdir(git_dir):
-                # Allocate temporary index in system temp dir so worktrees with read-only
-                # parent .git directories still run merge-tree cleanly.
-                fd, tmp_idx = tempfile.mkstemp(prefix=".planter-cq-merge-index.")
-                os.close(fd)
-                try:
-                    real_idx = os.path.join(git_dir, "index")
-                    if os.path.isfile(real_idx):
-                        shutil.copyfile(real_idx, tmp_idx)
-                    else:
-                        os.unlink(tmp_idx)
-                    env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
-                    to_stage = list(dict.fromkeys(dirty_tracked + untracked_build))
-                    if to_stage:
-                        subprocess.run(
-                            ["git", "-C", workdir, "add", "-A", "--"] + to_stage,
-                            env=env,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                    wt_proc = subprocess.run(
-                        ["git", "-C", workdir, "write-tree"],
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        check=False,
-                    )
-                    if wt_proc.returncode == 0:
-                        worktree_tree = wt_proc.stdout.strip()
-                finally:
-                    try:
-                        os.unlink(tmp_idx)
-                    except OSError:
-                        pass
-        # Check whether upstream origin/main has newer bazel2gn rule conversion support
-        # than merge_base for a Bazel rule that a target package skips or duplicates in GN.
+        worktree_tree = shared_worktree_tree or compute_worktree_tree_sha()
+        # Check whether upstream origin/main updated `build/tools/bazel2gn` rule mappings
+        # relative to merge_base (adding support for skipped rules, or removing/renaming
+        # or changing the GN template of an unskipped rule used in BUILD.bazel).
         b2gn_upstream_diff = git_lines(
             ["diff", "--name-only", merge_base, origin_main, "--", "build/tools/bazel2gn"]
         )
         if b2gn_upstream_diff:
-            base_known = git_out(["show", f"{merge_base}:build/tools/bazel2gn/known_rules.go"])
-            main_known = git_out(["show", f"{origin_main}:build/tools/bazel2gn/known_rules.go"])
-            base_rule_strs = set(re.findall(r'"([a-zA-Z0-9_]+)"', base_known))
-            main_rule_strs = set(re.findall(r'"([a-zA-Z0-9_]+)"', main_known))
-            newly_supported_rules = main_rule_strs - base_rule_strs
+            base_known = git_out(
+                ["show", f"{merge_base}:build/tools/bazel2gn/constants.go"]
+            ) or git_out(["show", f"{merge_base}:build/tools/bazel2gn/known_rules.go"])
+            main_known = git_out(
+                ["show", f"{origin_main}:build/tools/bazel2gn/constants.go"]
+            ) or git_out(["show", f"{origin_main}:build/tools/bazel2gn/known_rules.go"])
+            base_rule_map = _parse_bazel2gn_rule_map(base_known)
+            main_rule_map = _parse_bazel2gn_rule_map(main_known)
+            newly_supported_rules = {
+                r
+                for r, tmpl in main_rule_map.items()
+                if tmpl != "noGNEquivalent"
+                and base_rule_map.get(r, "noGNEquivalent") == "noGNEquivalent"
+            }
+            removed_or_changed_rules = {
+                r
+                for r, tmpl in base_rule_map.items()
+                if r not in main_rule_map or main_rule_map[r] != tmpl
+            }
             first_td_gn = ""
             matched_new_rules = []
-            if newly_supported_rules:
-                for td in target_dirs:
-                    cand_gn = os.path.join(td, "BUILD.gn")
-                    cand_bz = os.path.join(td, "BUILD.bazel")
-                    if not (
-                        os.path.isfile(os.path.join(workdir, cand_gn))
-                        and os.path.isfile(os.path.join(workdir, cand_bz))
-                    ):
-                        continue
-                    try:
-                        with open(os.path.join(workdir, cand_bz), "r", encoding="utf-8") as bf:
-                            bz_txt = bf.read()
-                        with open(os.path.join(workdir, cand_gn), "r", encoding="utf-8") as gf:
-                            gn_txt = gf.read()
-                    except OSError:
-                        continue
+            removed_hit = None
+            for td in target_dirs:
+                cand_gn = os.path.join(td, "BUILD.gn")
+                cand_bz = os.path.join(td, "BUILD.bazel")
+                if not (
+                    os.path.isfile(os.path.join(workdir, cand_gn))
+                    and os.path.isfile(os.path.join(workdir, cand_bz))
+                ):
+                    continue
+                try:
+                    with open(os.path.join(workdir, cand_bz), "r", encoding="utf-8") as bf:
+                        bz_txt = bf.read()
+                    with open(os.path.join(workdir, cand_gn), "r", encoding="utf-8") as gf:
+                        gn_txt = gf.read()
+                except OSError:
+                    continue
+                if newly_supported_rules and not first_td_gn:
                     used_new = sorted(
-                        r for r in newly_supported_rules if re.search(r"\b" + re.escape(r) + r"\s*\(", bz_txt)
+                        r
+                        for r in newly_supported_rules
+                        if re.search(r"\b" + re.escape(r) + r"\s*\(", bz_txt)
                     )
                     if used_new and ("@bazel2gn:skip" in bz_txt or not SENTINEL_RE.search(gn_txt)):
                         first_td_gn = cand_gn
                         matched_new_rules = used_new
-                        break
+                if main_rule_map and SENTINEL_RE.search(gn_txt) and removed_hit is None:
+                    for r_name, _, r_ln, is_sk in _extract_bazel_rule_calls(bz_txt, cand_bz):
+                        if not is_sk and (
+                            r_name in removed_or_changed_rules or r_name not in main_rule_map
+                        ):
+                            removed_hit = (cand_bz, r_ln, r_name, td)
+                            break
             if first_td_gn and matched_new_rules:
                 rules_desc = ", ".join(f"`{r}`" for r in matched_new_rules)
                 findings.append({
@@ -1306,12 +2057,34 @@ if origin_main and head_sha and head_sha != origin_main:
                         "definitions in `BUILD.gn`."
                     ),
                     "remediation": (
-                        "Rebase the checkout onto the latest `origin/main` before running "
+                        f"Rebase the checkout onto {rebase_target()[0]} before running "
                         "`fx bazel2gn`: commit or stash any worktree edits, run "
-                        "`git fetch origin main && git rebase origin/main`, resolve any "
+                        f"`{rebase_target()[1]}`, resolve any "
                         "conflicts keeping both upstream and migration changes, remove "
                         "obsolete `# @bazel2gn:skip` annotations and parallel `BUILD.gn` "
                         "definitions above `## BAZEL2GN SENTINEL`, and re-run `fx bazel2gn`."
+                    ),
+                })
+            if removed_hit is not None:
+                hit_bz, hit_ln, hit_rule, hit_td = removed_hit
+                reported_b2gn_rule_lines.add((hit_bz, hit_ln))
+                findings.append({
+                    "source": "cq_reachability",
+                    "category": "upstream_rebase_conflict",
+                    "severity": "error",
+                    "file": hit_bz,
+                    "line": hit_ln,
+                    "message": (
+                        f"Checkout base {merge_base[:11]} is behind upstream `origin/main` "
+                        f"({origin_main[:11]}), where `build/tools/bazel2gn/constants.go` "
+                        f"removed, renamed, or changed the GN conversion of `{hit_rule}` "
+                        f"used in '{hit_bz}', causing `verify_bazel2gn` in CQ to fail."
+                    ),
+                    "remediation": (
+                        f"Rebase the checkout onto {rebase_target()[0]} (`{rebase_target()[1]}`), "
+                        f"update '{hit_bz}' to load and call "
+                        "the current rule in `build/tools/bazel2gn/constants.go`, and re-run "
+                        f"`fx bazel2gn -d {hit_td}`."
                     ),
                 })
         if worktree_tree:
@@ -1333,25 +2106,9 @@ if origin_main and head_sha and head_sha != origin_main:
                 check=False,
             )
             if mt_proc.returncode != 0:
-                mt_lines = [
-                    l.strip() for l in (mt_proc.stdout or "").splitlines()
-                ]
-                conflicted_files = []
-                conflict_msgs = []
-                in_files = True
-                for idx, line in enumerate(mt_lines):
-                    if idx == 0 and re.fullmatch(r"[0-9a-f]{40}", line):
-                        continue
-                    if not line:
-                        in_files = False
-                        continue
-                    if in_files and not line.startswith(
-                        ("Auto-merging ", "CONFLICT ")
-                    ):
-                        if line not in conflicted_files:
-                            conflicted_files.append(line)
-                    elif line.startswith("CONFLICT "):
-                        conflict_msgs.append(line)
+                conflicted_files, conflict_msgs = parse_merge_tree_conflicts(
+                    mt_proc.stdout
+                )
                 first_file = conflicted_files[0] if conflicted_files else ""
                 files_desc = (
                     ", ".join(f"'{f}'" for f in conflicted_files)
@@ -1361,30 +2118,39 @@ if origin_main and head_sha and head_sha != origin_main:
                 detail_desc = (
                     f" ({'; '.join(conflict_msgs)})" if conflict_msgs else ""
                 )
+                # Identify when merge conflicts come from stacked parent commits in merge_base..HEAD.
+                stack_note = ""
+                if has_stacked_ancestors and conflicted_files:
+                    anc_files = set(
+                        git_lines(["diff", "--name-only", f"{merge_base}..HEAD"])
+                    )
+                    anc_conf = [f for f in conflicted_files if f in anc_files]
+                    if anc_conf:
+                        anc_desc = ", ".join(f"'{f}'" for f in anc_conf)
+                        stack_note = (
+                            f" (originating in stacked prerequisite commit(s) "
+                            f"`{merge_base[:11]}..HEAD` in {anc_desc})"
+                        )
+                msg_text = (
+                    f"Change based on {merge_base[:11]} has a merge conflict "
+                    f"with upstream `origin/main` ({origin_main[:11]}) in "
+                    f"{files_desc}{stack_note}{detail_desc}, which causes Gerrit CQ "
+                    "(`checkout|jiri patch`) to fail across all builders "
+                    "with `Failed to rebase`."
+                )
+                rem_text = build_rebase_command_hint(
+                    composite_ref_name,
+                    has_stacked_ancestors,
+                    drop_obsolete_ancestors,
+                )
                 findings.append({
                     "source": "cq_reachability",
                     "category": "upstream_rebase_conflict",
                     "severity": "error",
                     "file": first_file,
                     "line": 1,
-                    "message": (
-                        f"Change based on {merge_base[:11]} has a merge conflict "
-                        f"with upstream `origin/main` ({origin_main[:11]}) in "
-                        f"{files_desc}{detail_desc}, which causes Gerrit CQ "
-                        "(`checkout|jiri patch`) to fail across all builders "
-                        "with `Failed to rebase`."
-                    ),
-                    "remediation": (
-                        "Rebase the change onto the latest `origin/main` so Gerrit "
-                        "CQ can patch it cleanly: run `git fetch origin main && "
-                        "git rebase origin/main` (commit or `git stash` any "
-                        "uncommitted edits first), resolve each conflicted file "
-                        "keeping both `origin/main`'s entries and this change's "
-                        "additions in sorted order without duplicate entries, "
-                        "stage the resolved file(s) with `git add <file>`, and "
-                        "finish with `git -c core.editor=true rebase --continue` "
-                        "(preserving the existing `Change-Id` footer)."
-                    ),
+                    "message": msg_text,
+                    "remediation": rem_text,
                 })
             else:
                 mt_lines = [l.strip() for l in (mt_proc.stdout or "").splitlines() if l.strip()]
@@ -1424,8 +2190,8 @@ if origin_main and head_sha and head_sha != origin_main:
                                         "with `Replacing nonempty list`."
                                     ),
                                     "remediation": (
-                                        "Rebase onto the latest `origin/main` (`git fetch origin "
-                                        "main && git rebase origin/main`) and deduplicate the "
+                                        f"Rebase onto {rebase_target()[0]} (`{rebase_target()[1]}`) "
+                                        "and deduplicate the "
                                         f"`{var_name} = [...]` assignment in '{rel_p}' so "
                                         f"`{var_name}` is assigned only once."
                                     ),
@@ -1447,8 +2213,8 @@ if origin_main and head_sha and head_sha != origin_main:
                                         f"(lines {prev_ln} and {cur_ln})."
                                     ),
                                     "remediation": (
-                                        "Rebase onto the latest `origin/main` (`git fetch origin "
-                                        "main && git rebase origin/main`) and merge the duplicate "
+                                        f"Rebase onto {rebase_target()[0]} (`{rebase_target()[1]}`) "
+                                        "and merge the duplicate "
                                         f"`{rule_name}(name = \"{t_name}\")` blocks in '{rel_p}' "
                                         "into a single target definition."
                                     ),
@@ -1484,12 +2250,71 @@ if origin_main and head_sha and head_sha != origin_main:
                                 "Rust crate dependencies) or `verify_bazel2gn` drift in CQ."
                             ),
                             "remediation": (
-                                "Rebase onto the latest `origin/main` (`git fetch origin "
-                                "main && git rebase origin/main`), update "
+                                f"Rebase onto {rebase_target()[0]} (`{rebase_target()[1]}`), "
+                                "update "
                                 f"'{td_bz}' to match upstream's changes in `//{td}`, and "
                                 f"re-run `fx bazel2gn -d {td}`."
                             ),
                         })
+
+# Check whether all Bazel-Migration-Target entries and modified BUILD.bazel targets of a
+# local ancestor commit have actually landed on origin/main since merge_base (and not just
+# pre-existing exports_files / expect_includes stub files).
+def _ancestor_targets_landed_on_main(anc, anc_msg, merge_base, origin_main, up_files):
+    if composite_sha and is_ancestor(anc, composite_sha):
+        return False
+    mig_pairs = [
+        (
+            m.group(1).strip("/"),
+            (m.group(2) or os.path.basename(m.group(1).strip("/"))).strip(),
+        )
+        for m in re.finditer(
+            r"^Bazel-Migration-Target:\s*//([^:\s]+)(?::([^\s]+))?",
+            anc_msg,
+            re.M,
+        )
+        if m.group(1).strip("/")
+    ]
+    anc_bz_files = [
+        f
+        for f in git_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", anc])
+        if os.path.basename(f) in ("BUILD.bazel", "BUILD")
+    ]
+    if not mig_pairs and not anc_bz_files:
+        return False
+    added_any_target = False
+    for rel_bz in anc_bz_files:
+        if rel_bz not in up_files:
+            return False
+        anc_bz = git_out(["show", f"{anc}:{rel_bz}"])
+        parent_anc_bz = git_out(["show", f"{anc}~1:{rel_bz}"])
+        main_bz = git_out(["show", f"{origin_main}:{rel_bz}"])
+        anc_tgts = extract_bazel_target_names(anc_bz, rel_bz)
+        parent_anc_tgts = extract_bazel_target_names(parent_anc_bz, rel_bz)
+        main_tgts = extract_bazel_target_names(main_bz, rel_bz)
+        if not anc_tgts or not (anc_tgts <= main_tgts):
+            return False
+        if anc_tgts - parent_anc_tgts:
+            added_any_target = True
+    for pkg, tgt in mig_pairs:
+        if f"{pkg}/BUILD.bazel" not in up_files and f"{pkg}/BUILD" not in up_files:
+            return False
+        if not _bazel_dep_target_exists_on_ref(origin_main, pkg, tgt):
+            return False
+        if not _bazel_dep_target_exists_on_ref(merge_base, pkg, tgt):
+            added_any_target = True
+        anc_bz = git_out(["show", f"{anc}:{pkg}/BUILD.bazel"]) or git_out(
+            ["show", f"{anc}:{pkg}/BUILD"]
+        )
+        main_bz = git_out(["show", f"{origin_main}:{pkg}/BUILD.bazel"]) or git_out(
+            ["show", f"{origin_main}:{pkg}/BUILD"]
+        )
+        anc_tgts = extract_bazel_target_names(anc_bz, f"{pkg}/BUILD.bazel")
+        main_tgts = extract_bazel_target_names(main_bz, f"{pkg}/BUILD.bazel")
+        if anc_tgts and not (anc_tgts <= main_tgts):
+            return False
+    return added_any_target
+
 
 # Check whether HEAD is stacked on a local ancestor commit that has already landed on
 # origin/main, or still carries a 'Depends on:' reference to a CL now in origin/main.
@@ -1514,6 +2339,7 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
         upstream_cids = set(
             re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", upstream_log, re.M)
         )
+        upstream_files = set(git_lines(["diff", "--name-only", merge_base, origin_main]))
         cherry_lines = git_lines(["cherry", origin_main, parent_sha, merge_base])
         cherry_landed = {
             line[2:].strip() for line in cherry_lines if line.startswith("- ")
@@ -1523,7 +2349,10 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
             anc_cids = set(
                 re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", anc_msg, re.M)
             )
-            if anc in cherry_landed or (anc_cids & upstream_cids):
+            anc_pkgs_on_main = _ancestor_targets_landed_on_main(
+                anc, anc_msg, merge_base, origin_main, upstream_files
+            )
+            if anc in cherry_landed or (anc_cids & upstream_cids) or anc_pkgs_on_main:
                 anc_subj = (
                     anc_msg.splitlines()[0] if anc_msg.splitlines() else anc[:11]
                 )
@@ -1642,8 +2471,8 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
             "remediation": (
                 f"Restack `HEAD` on top of the prerequisite commit (`git rebase --onto "
                 f"{first_sha} HEAD~1 HEAD`) so its `BUILD.bazel` is in `origin/main..HEAD`, "
-                "or if the prerequisite CL has since landed, run "
-                "`git fetch origin main && git rebase origin/main` and remove `Depends on:`."
+                "or if the prerequisite CL has since landed, rebase onto "
+                f"{rebase_target()[0]} (`{rebase_target()[1]}`) and remove `Depends on:`."
             ),
         })
 
@@ -1664,10 +2493,21 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
             )
         rem_parts = []
         if landed_ancestors:
-            rem_parts.append(
-                "Run `git fetch origin main && git rebase origin/main` so git drops the "
-                "already-landed prerequisite commit(s) and rebases onto `origin/main`."
-            )
+            if drop_obsolete_ancestors:
+                rem_parts.append(
+                    "All in-tree Bazel dependencies of this package already exist on "
+                    "`origin/main`: run `git fetch origin main && git rebase --onto "
+                    "origin/main HEAD~1` (preserving the existing `Change-Id`) to "
+                    "detach `HEAD` from the landed/superseded ancestor stack onto "
+                    "`origin/main`, and revert any redundant edit to shared `.bzl` "
+                    "rules under `build/bazel/rules/` (`git checkout origin/main -- "
+                    "<file>`)."
+                )
+            else:
+                rem_parts.append(
+                    "Run `git fetch origin main && git rebase origin/main` so git drops the "
+                    "already-landed prerequisite commit(s) and rebases onto `origin/main`."
+                )
         if stale_depends_on:
             if unlanded_depends_on:
                 keep_desc = ", ".join(unlanded_depends_on)
@@ -1738,13 +2578,44 @@ def collect_non_dep_ast_node_ids(tree):
     return node_ids
 
 
+_REAL_WORKDIR = os.path.realpath(workdir)
+_NESTED_REPO_PKG_CACHE = {}
+
+
+# Check whether a package directory resides in a nested jiri git repository or submodule
+# outside the root checkout repository (so root-repo `git cat-file -e origin/main:<pkg>/...`
+# does not resolve files inside that sub-repository).
+def is_nested_git_repo_pkg(pkg):
+    clean_pkg = (pkg or "").strip("/")
+    if not clean_pkg:
+        return False
+    if clean_pkg in _NESTED_REPO_PKG_CACHE:
+        return _NESTED_REPO_PKG_CACHE[clean_pkg]
+    abs_dir = os.path.join(workdir, clean_pkg)
+    if not os.path.isdir(abs_dir):
+        _NESTED_REPO_PKG_CACHE[clean_pkg] = False
+        return False
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", abs_dir, "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        is_nested = bool(top and os.path.realpath(top) != _REAL_WORKDIR)
+    except Exception:
+        is_nested = False
+    _NESTED_REPO_PKG_CACHE[clean_pkg] = is_nested
+    return is_nested
+
+
 def check_unlanded_bazel_dependencies(origin_main, parent_sha):
     if not origin_main or not head_is_task_commit:
         return
     is_standalone_on_origin = parent_sha == origin_main or is_ancestor(
         parent_sha, origin_main
     )
-    checked_packages = set()
+    missing_packages = set()
+    checked_targets = set()
     for td in target_dirs:
         bazel_rel = os.path.join(td, "BUILD.bazel")
         bazel_full = os.path.join(workdir, bazel_rel)
@@ -1770,16 +2641,17 @@ def check_unlanded_bazel_dependencies(origin_main, parent_sha):
             parts = split_label(val, td)
             if not parts:
                 continue
-            dep_pkg, _ = parts
+            dep_pkg, dep_tgt_name = parts[0], (parts[1] if len(parts) > 1 else "")
             if (
                 not dep_pkg
                 or dep_pkg in ("conditions", "visibility", "command_line_option")
                 or dep_pkg == td
                 or dep_pkg in target_dirs
-                or dep_pkg in checked_packages
+                or dep_pkg in missing_packages
+                or (dep_pkg, dep_tgt_name) in checked_targets
             ):
                 continue
-            checked_packages.add(dep_pkg)
+            checked_targets.add((dep_pkg, dep_tgt_name))
 
             # Check if this in-tree package exists on disk
             dep_bazel_rel = os.path.join(dep_pkg, "BUILD.bazel")
@@ -1788,6 +2660,7 @@ def check_unlanded_bazel_dependencies(origin_main, parent_sha):
                 os.path.join(workdir, dep_bazel_rel)
             ) or os.path.isfile(os.path.join(workdir, dep_build_rel))
             if not on_disk:
+                missing_packages.add(dep_pkg)
                 findings.append({
                     "source": "cq_reachability",
                     "category": "missing_bazel_dependency_package",
@@ -1827,22 +2700,15 @@ def check_unlanded_bazel_dependencies(origin_main, parent_sha):
             if dep_in_head:
                 continue
 
-            dep_abs_dir = os.path.join(workdir, dep_pkg)
-            try:
-                dep_top = subprocess.check_output(
-                    ["git", "-C", dep_abs_dir, "rev-parse", "--show-toplevel"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                ).strip()
-            except Exception:
-                dep_top = ""
-            if dep_top and os.path.realpath(dep_top) != os.path.realpath(workdir):
+            # Skip dependency packages residing in a nested jiri git repository /
+            # submodule outside the root repository.
+            if is_nested_git_repo_pkg(dep_pkg):
                 continue
 
-            # Check if this in-tree package exists on origin/main
-            dep_on_origin = git_success(
-                ["cat-file", "-e", f"{origin_main}:{dep_bazel_rel}"]
-            ) or git_success(["cat-file", "-e", f"{origin_main}:{dep_build_rel}"])
+            # Check if this in-tree package and target exist on origin/main
+            dep_on_origin = _bazel_dep_target_exists_on_ref(
+                origin_main, dep_pkg, dep_tgt_name
+            )
             if dep_on_origin:
                 continue
 
@@ -1897,7 +2763,14 @@ task_parent_ref = (
         and head_touches_target
         and not (wt_touches_target and not head_touches_target)
     )
-    else effective_diff_base
+    else (
+        "HEAD"
+        if (wt_touches_target and not head_touches_target and head_sha)
+        else effective_diff_base
+    )
+)
+has_stacked_ancestors_for_task = bool(
+    origin_main and task_parent_ref and not is_ancestor(task_parent_ref, origin_main)
 )
 task_changed_files = (
     (set(head_commit_files) | set(wt_changed_files))
@@ -1906,10 +2779,64 @@ task_changed_files = (
 )
 stacked_parent_files = (
     set(git_lines(["diff", "--name-only", f"{origin_main}...{task_parent_ref}"]))
-    if origin_main and task_parent_ref and origin_main != task_parent_ref
+    if has_stacked_ancestors_for_task
     else set()
 )
 head_commit_msg = git_out(["log", "-1", "--format=%B", "HEAD"]) if head_sha else ""
+
+
+# Flag prerequisite BUILD.bazel files outside target_dirs whose targets were dropped during rebase.
+def check_prerequisite_bazel_target_loss(parent_ref):
+    if not parent_ref or not stacked_parent_files:
+        return
+    target_set = set(target_dirs)
+    for rel_p in sorted(task_changed_files & stacked_parent_files):
+        if os.path.basename(rel_p) not in ("BUILD.bazel", "BUILD"):
+            continue
+        pkg_dir = os.path.dirname(rel_p).strip("/")
+        if pkg_dir in target_set:
+            continue
+        parent_txt = git_out(["show", f"{parent_ref}:{rel_p}"])
+        if not parent_txt:
+            continue
+        abs_p = os.path.join(workdir, rel_p)
+        if not os.path.isfile(abs_p):
+            continue
+        try:
+            with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
+                cur_txt = fh.read()
+        except OSError:
+            continue
+        parent_targets = extract_bazel_target_names(parent_txt, rel_p)
+        cur_targets = extract_bazel_target_names(cur_txt, rel_p)
+        dropped = sorted(parent_targets - cur_targets)
+        if not dropped:
+            continue
+        dropped_desc = ", ".join(f"`:{t}`" for t in dropped[:5])
+        msg_text = (
+            f"Prerequisite package '{rel_p}' (provided by a stacked parent commit) "
+            f"lost rule target(s) {dropped_desc} when resolving an `add/add` or "
+            "rebase conflict."
+        )
+        rem_text = (
+            f"Restore the prerequisite commit's version of '{rel_p}' with "
+            f"`git checkout {parent_ref} -- {rel_p}`, drop duplicate target "
+            "definitions from this commit, and re-apply only the minimal caller "
+            "additions (such as `visibility` or `exports_files(...)`) needed by "
+            "this task."
+        )
+        findings.append({
+            "source": "cq_reachability",
+            "category": "prerequisite_bazel_targets_overwritten",
+            "severity": "error",
+            "file": rel_p,
+            "line": 1,
+            "message": msg_text,
+            "remediation": rem_text,
+        })
+
+
+check_prerequisite_bazel_target_loss(task_parent_ref)
 
 # Dependency-bearing Starlark attributes whose cross-package main-repo labels (`//<pkg>:...`)
 # must resolve to an existing `<pkg>/BUILD.bazel` or `<pkg>/BUILD` file in the checkout.
@@ -1956,19 +2883,22 @@ def has_bazel_pkg_in_worktree(pkg):
     return False
 
 
+_PKG_AT_REF_CACHE = {}
+
+
 def has_bazel_pkg_at_ref(pkg, ref):
     if not pkg or not ref:
         return True
+    key = (pkg, ref)
+    if key in _PKG_AT_REF_CACHE:
+        return _PKG_AT_REF_CACHE[key]
+    res = False
     for bfile in ("BUILD.bazel", "BUILD"):
-        rc = subprocess.run(
-            ["git", "-C", workdir, "cat-file", "-e", f"{ref}:{pkg}/{bfile}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        if rc == 0:
-            return True
-    return False
+        if git_success(["cat-file", "-e", f"{ref}:{pkg}/{bfile}"]):
+            res = True
+            break
+    _PKG_AT_REF_CACHE[key] = res
+    return res
 
 
 def iter_dep_label_strings(val_node, var_defs=None, seen_vars=None):
@@ -2044,8 +2974,145 @@ def is_preexisting_non_target_dep(pkg_d, dep_pkg):
     )
 
 
+# Check whether a missing .bzl load label in a non-target package was already present
+# in a stacked prerequisite commit above origin/main at change_base or task_parent_ref.
+def is_preexisting_stacked_parent_bzl_load(cur_rel, raw_label):
+    cur_pkg = os.path.dirname(cur_rel).strip("/")
+    if not cur_pkg or cur_pkg in target_dirs or is_nested_git_repo_pkg(cur_pkg):
+        return False
+    in_parent = cur_rel in stacked_parent_files or (
+        has_stacked_ancestors_for_task
+        and not git_success(["cat-file", "-e", f"{origin_main}:{cur_rel}"])
+    )
+    if not in_parent:
+        return False
+    base_src = base_bazel_src_of(cur_pkg)
+    if base_src and raw_label in base_src:
+        return True
+    parent_src = (
+        git_out(["show", f"{task_parent_ref}:{cur_rel}"]) if task_parent_ref else ""
+    )
+    return bool(parent_src and raw_label in parent_src)
+
+
+# Verify that a loaded .bzl file exists in the checkout and note when it comes
+# from a stacked parent commit above origin/main.
+def check_bzl_load_target(
+    cur_rel, report_file, report_ln, raw_label, dep_pkg, dep_name, reported_bzl
+):
+    if not dep_name.endswith(".bzl"):
+        return
+    bzl_rel = f"{dep_pkg}/{dep_name}" if dep_pkg else dep_name
+    if bzl_rel in reported_bzl:
+        return
+    if not os.path.isfile(os.path.join(workdir, bzl_rel)):
+        reported_bzl.add(bzl_rel)
+        if is_preexisting_stacked_parent_bzl_load(cur_rel, raw_label):
+            findings.append({
+                "source": "cq_reachability",
+                "category": "stacked_bazel_dependency_package",
+                "severity": "INFO",
+                "file": report_file,
+                "line": report_ln,
+                "message": (
+                    f"Load statement `{raw_label}` in '{cur_rel}' comes from an "
+                    "unlanded stacked parent commit above `origin/main` whose "
+                    f"Starlark file '{bzl_rel}' does not exist in the current "
+                    "checkout."
+                ),
+                "remediation": (
+                    f"Do not rewrite unrelated rules in '{cur_rel}' inside this leaf "
+                    "CL (update the prerequisite CL separately so downstream "
+                    "cherry-picks apply cleanly), keep any collateral edits in "
+                    f"'{cur_rel}' minimal, and set `disputed_findings` to `[]`."
+                ),
+            })
+            return
+        findings.append({
+            "source": "cq_reachability",
+            "category": "missing_bazel_bzl_load_file",
+            "severity": "error",
+            "file": report_file,
+            "line": report_ln,
+            "message": (
+                f"Load statement `{raw_label}` in '{cur_rel}' references Starlark "
+                f"file '{bzl_rel}', which does not exist in the checkout, causing "
+                "Bazel package loading in CQ to fail with "
+                f"`cannot load '{raw_label}': no such file`."
+            ),
+            "remediation": (
+                f"Load an existing Starlark `.bzl` file under `//{dep_pkg}` or "
+                f"restore the stacked prerequisite commit that provides '{bzl_rel}' "
+                "(and any corresponding `build/tools/bazel2gn` rule conversion) in "
+                "the git parent ancestry before `HEAD`."
+            ),
+        })
+        return
+    if is_nested_git_repo_pkg(dep_pkg):
+        return
+    # Flag loaded Starlark `.bzl` files from a stale merge-base that were deleted or
+    # renamed on upstream `origin/main`.
+    if (
+        origin_main
+        and merge_base_with_origin
+        and merge_base_with_origin != origin_main
+        and bzl_rel not in task_changed_files
+        and bzl_rel not in stacked_parent_files
+        and git_success(["cat-file", "-e", f"{merge_base_with_origin}:{bzl_rel}"])
+        and not git_success(["cat-file", "-e", f"{origin_main}:{bzl_rel}"])
+    ):
+        reported_bzl.add(bzl_rel)
+        findings.append({
+            "source": "cq_reachability",
+            "category": "upstream_rebase_conflict",
+            "severity": "error",
+            "file": report_file,
+            "line": report_ln,
+            "message": (
+                f"Load statement `{raw_label}` in '{cur_rel}' references Starlark "
+                f"file '{bzl_rel}' from stale base {merge_base_with_origin[:11]}, "
+                f"which was deleted or renamed on upstream `origin/main` "
+                f"({origin_main[:11]})."
+            ),
+            "remediation": (
+                f"Rebase onto {rebase_target()[0]} (`{rebase_target()[1]}`), "
+                f"update `load(\"{raw_label}\", ...)` and "
+                f"its rule calls in '{cur_rel}' to use the current `.bzl` rule under "
+                f"`//{dep_pkg}`, and re-run `fx bazel2gn`."
+            ),
+        })
+        return
+    in_stacked_bzl = bzl_rel in stacked_parent_files or (
+        has_stacked_ancestors_for_task
+        and not git_success(["cat-file", "-e", f"{origin_main}:{bzl_rel}"])
+    )
+    if origin_main and bzl_rel not in task_changed_files and in_stacked_bzl:
+        reported_bzl.add(bzl_rel)
+        findings.append({
+            "source": "cq_reachability",
+            "category": "stacked_bazel_dependency_package",
+            "severity": "INFO",
+            "file": report_file,
+            "line": report_ln,
+            "message": (
+                f"Load statement `{raw_label}` in '{cur_rel}' references Starlark "
+                f"file '{bzl_rel}', which is provided by a stacked parent commit "
+                "above `origin/main` rather than `origin/main` itself."
+            ),
+            "remediation": (
+                f"Keep the stacked parent commit that provides '{bzl_rel}' (and "
+                "any accompanying `build/tools/bazel2gn` rule support) in the git "
+                "ancestry between `origin/main` and `HEAD` when rebasing (never "
+                "drop parent commits with `git rebase --onto origin/main HEAD~1` "
+                "or fold shared rule/bazel2gn changes into the package migration "
+                "commit)."
+            ),
+        })
+
+
 def check_missing_bazel_dep_packages(bazel_rel, td, tree):
     reported_pkgs = set()
+    reported_bzl = set()
     visited_pkgs = {td}
     queue = [(bazel_rel, td, tree, None)]
     while queue:
@@ -2054,10 +3121,13 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
             parsed = split_label(raw_label, cur_pkg)
             if not parsed:
                 continue
-            dep_pkg, _ = parsed
+            dep_pkg, dep_name = parsed
             if not dep_pkg or dep_pkg == cur_pkg:
                 continue
             report_ln = root_line if root_line is not None else ln
+            check_bzl_load_target(
+                cur_rel, bazel_rel, report_ln, raw_label, dep_pkg, dep_name, reported_bzl
+            )
             if not has_bazel_pkg_in_worktree(dep_pkg):
                 if is_preexisting_non_target_dep(cur_pkg, dep_pkg):
                     continue
@@ -2109,10 +3179,21 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                             "rebase onto `origin/main` if its CL landed, co-migrate "
                             f"`//{dep_pkg}` in the integration/main pass if it is a small "
                             "same-area helper within CL scoping limits (`<= 5` dirs, "
-                            "`<= ~500` lines), or revert the blocked `BUILD.bazel` / "
-                            "`BUILD.gn` edits and report the blocker with "
-                            "`disputed_findings: []` (never dispute "
-                            "`missing_bazel_dependency_package`)."
+                            "`<= ~500` lines), otherwise create a minimal header-only / "
+                            f"file-export bridge stub '{dep_pkg}/BUILD.bazel' (no compiled "
+                            f"`srcs`; leaving '{dep_pkg}/BUILD.gn' "
+                            "completely untouched) whose rule target(s) each carry an "
+                            "explanatory comment above `# @bazel2gn:skip` (e.g. `# Bridge "
+                            "stub for Bazel callers; bazel2gn skips it and BUILD.gn is "
+                            "unchanged.`, not \"kept/remains in GN\" wording, which "
+                            "stale_gn_retention_comment_in_bazel rejects), export any "
+                            "required public `hdrs`/`includes` (and `exports_files(...)` "
+                            "if headers in subdirs are read across packages), and grant "
+                            "`visibility` to the caller package; if no bridge stub is "
+                            "viable, revert the blocked `BUILD.bazel` / `BUILD.gn` edits "
+                            "and report the blocker with `disputed_findings: []` (never "
+                            "dispute `missing_bazel_dependency_package`). Never leave a "
+                            "dangling label to a directory without `BUILD.bazel`."
                         )
                     findings.append({
                         "source": "cq_reachability",
@@ -2126,16 +3207,7 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                 continue
             # Skip nested git repositories (e.g. jiri subprojects under third_party/)
             # that are tracked outside the main repository's HEAD commit tree.
-            dep_abs_dir = os.path.join(workdir, dep_pkg)
-            try:
-                dep_top = subprocess.check_output(
-                    ["git", "-C", dep_abs_dir, "rev-parse", "--show-toplevel"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                ).strip()
-            except Exception:
-                dep_top = ""
-            if dep_top and os.path.realpath(dep_top) != os.path.realpath(workdir):
+            if is_nested_git_repo_pkg(dep_pkg):
                 continue
             # Verify that committed task changes do not rely on untracked/uncommitted
             # dependency BUILD.bazel files (direct or transitive) missing from HEAD's tree.
@@ -2174,7 +3246,7 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                 f"{dep_pkg}/BUILD.bazel" in stacked_parent_files
                 or f"{dep_pkg}/BUILD" in stacked_parent_files
                 or (
-                    origin_main
+                    has_stacked_ancestors_for_task
                     and (not head_sha or has_bazel_pkg_at_ref(dep_pkg, head_sha))
                     and not has_bazel_pkg_at_ref(dep_pkg, origin_main)
                 )
@@ -2201,10 +3273,11 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                     f"with `no such package '{dep_pkg}'` on a pre-rebase or unstacked "
                     f"patchset before the parent commit was re-cherry-picked into "
                     "`origin/main..HEAD`, do not duplicate or fold "
-                    f"'{dep_pkg}/BUILD.bazel' into `HEAD` or add entries to "
-                    "`disputed_findings`—instead, fix any remaining check findings on "
-                    "`HEAD`, run `run_checks.sh`, and report with `disputed_findings: []` "
-                    "so the properly stacked patchset is uploaded)."
+                    f"'{dep_pkg}/BUILD.bazel' into `HEAD` or dispute `cq_reachability` "
+                    "in `disputed_findings`—instead, fix any remaining check findings on "
+                    "`HEAD`, run `run_checks.sh`, and report (with `disputed_findings: []` "
+                    "unless `run_checks.sh` identifies an active verified `review_diff` "
+                    "false positive) so the properly stacked patchset is uploaded)."
                 )
                 findings.append({
                     "source": "cq_reachability",
@@ -2230,6 +3303,20 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                         head_commit_msg.replace("_", "-"),
                     )
                     or re.search(
+                        r"(?<![A-Za-z0-9_])"
+                        + re.escape(
+                            re.sub(
+                                r"^(?:src|sdk|build|tools|zircon|third_party)/",
+                                "",
+                                dep_pkg,
+                            )
+                            .replace("/", "-")
+                            .replace("_", "-")
+                        )
+                        + r"(?![A-Za-z0-9_/-])",
+                        head_commit_msg.replace("_", "-"),
+                    )
+                    or re.search(
                         r"//" + re.escape(dep_pkg) + r"(?![A-Za-z0-9_/-])",
                         head_commit_msg,
                     )
@@ -2244,9 +3331,12 @@ def check_missing_bazel_dep_packages(bazel_rel, td, tree):
                 rem = (
                     f"'{dep_pkg}/BUILD.bazel' is now present in `HEAD~1` after rebasing onto "
                     "`origin/main` (resolving any earlier CQ `no such package` failure from "
-                    "a pre-rebase patchset); remove any obsolete landed `Depends on:` entry "
-                    "with `git commit --amend`, run `run_checks.sh` once, and report with "
-                    "`disputed_findings: []` so the rebased patchset is uploaded."
+                    "a pre-rebase patchset); remove any obsolete manually written landed "
+                    "`Depends on:` entry with `git commit --amend` (Planter-managed "
+                    "`- task <slug>` bullets are regenerated on upload and may remain), "
+                    "run `run_checks.sh` once, and report (with `disputed_findings: []` "
+                    "unless `run_checks.sh` identifies an active verified `review_diff` "
+                    "false positive) so the rebased patchset is uploaded."
                 )
                 findings.append({
                     "source": "cq_reachability",
@@ -2295,15 +3385,19 @@ def check_modified_ancestor_bazel_dep_packages():
         except Exception:
             continue
         seen_missing = set()
+        seen_bzl = set()
         for raw_label, ln in iter_pkg_dep_labels(anc_tree):
             parsed = split_label(raw_label, pkg_d)
             if not parsed:
                 continue
-            dep_pkg, _ = parsed
+            dep_pkg, dep_name = parsed
+            if not dep_pkg or dep_pkg == pkg_d:
+                continue
+            check_bzl_load_target(
+                rel_f, rel_f, ln, raw_label, dep_pkg, dep_name, seen_bzl
+            )
             if (
-                not dep_pkg
-                or dep_pkg == pkg_d
-                or dep_pkg in seen_missing
+                dep_pkg in seen_missing
                 or has_bazel_pkg_in_worktree(dep_pkg)
                 or is_preexisting_non_target_dep(pkg_d, dep_pkg)
             ):
@@ -2704,6 +3798,22 @@ def _check_umbrella_tests_migrated_section(
             })
 
 
+# Return the external repositories that keep a package's Bazel tests out of Bazel test
+# suites: third_party_target_map.json modules whose upstream third_party/<repo>/src
+# BUILD.bazel omits `includes` for angled `#include <prefix/...>` headers used by the
+# package's C/C++ sources, and (for device tests) Bzlmod modules that cannot build for
+# Fuchsia (exporting such a test into a test_suite fails `fx build` inside the upstream repo
+# while the bazel2gn-generated GN test runs in CQ). Shared with migration_sanity.
+def _external_repo_test_blockers(pkg_dir, bz_src, bz_tree, device=True):
+    return pcl.external_repo_test_blockers(
+        workdir,
+        pkg_dir,
+        bz_src,
+        [raw_lbl for raw_lbl, _ in iter_pkg_dep_labels(bz_tree)],
+        device=device,
+    )
+
+
 active_args_gn_code = read_active_args_gn_code()
 unwired_reported = set()  # (gn_rel, suite) already reported as unwired
 umbrella_plugin_findings_seen = set()
@@ -2732,6 +3842,52 @@ for td in target_dirs:
                 gn_src = f.read()
         except Exception:
             gn_src = ""
+
+    # Dual-built packages blocked by an upstream external repository keep running their
+    # tests via the generated GN copy: skip fx_test packaging/preservation requirements and
+    # handle Bazel test_suite export specially below. A blocked package that is not
+    # dual-built is reported by migration_sanity unbuildable_external_dep_device_test.
+    ext_blockers_by_kind = {
+        "target": _external_repo_test_blockers(td, bazel_src, tree, device=True),
+        "host": _external_repo_test_blockers(td, bazel_src, tree, device=False),
+    }
+    ext_suite_blocked = bool(SENTINEL_RE.search(gn_src) and ext_blockers_by_kind["target"])
+
+    # Verify that every unskipped top-level rule call in a sentinel-synced BUILD.bazel
+    # is known to `build/tools/bazel2gn/constants.go` (`bazelRuleToGNTemplate`).
+    if SENTINEL_RE.search(gn_src) and worktree_b2gn_rule_map:
+        for r_name, r_tgt, r_ln, is_sk in _extract_bazel_rule_calls(bazel_src, bazel_rel):
+            if (
+                not is_sk
+                and r_name not in worktree_b2gn_rule_map
+                and (bazel_rel, r_ln) not in reported_b2gn_rule_lines
+            ):
+                tgt_desc = (
+                    f"`{r_name}(name = \"{r_tgt}\")`" if r_tgt else f"`{r_name}(...)`"
+                )
+                msg_unk = (
+                    f"{tgt_desc} in '{bazel_rel}' is not preceded by `# @bazel2gn:skip`, "
+                    f"and `{r_name}` is not a known Bazel rule in "
+                    "`build/tools/bazel2gn/constants.go` (`bazelRuleToGNTemplate`), so "
+                    f"`verify_bazel2gn` fails with `{r_name} is not a known Bazel rule "
+                    "to convert to GN`."
+                )
+                rem_unk = (
+                    f"Replace `{r_name}` in '{bazel_rel}' with the supported Bazel rule "
+                    "mapped in `build/tools/bazel2gn/constants.go` (for example, "
+                    "`fx_cc_test_binary` from `//build/bazel/rules/cc:fx_cc_test_binary.bzl` "
+                    f"for `cc_test_executable`) and re-run `fx bazel2gn -d {td}`, or add a "
+                    "justified `# @bazel2gn:skip` annotation if the target is Bazel-only."
+                )
+                findings.append({
+                    "source": "cq_reachability",
+                    "category": "unknown_bazel2gn_rule",
+                    "severity": "error",
+                    "file": bazel_rel,
+                    "line": r_ln,
+                    "message": msg_unk,
+                    "remediation": rem_unk,
+                })
 
     has_explicit_rustc_test = any(
         isinstance(n, ast.Call)
@@ -2911,21 +4067,6 @@ for td in target_dirs:
                     names |= expand(f_name, set())
                 if t_name in names:
                     return True
-        return False
-
-    def has_skip_above(lines, line_1based):
-        idx = line_1based - 2
-        while idx >= 0:
-            s = lines[idx].strip() if idx < len(lines) else ""
-            if not s:
-                idx -= 1
-                continue
-            if s.startswith("#"):
-                if "@bazel2gn:skip" in s:
-                    return True
-                idx -= 1
-                continue
-            break
         return False
 
     bazel_lines = bazel_src.splitlines()
@@ -3115,7 +4256,7 @@ for td in target_dirs:
 
     # Verify that unit tests and group("tests") present in base BUILD.gn are not dropped.
     def check_base_gn_test_preservation():
-        if not base_gn_clean or not FX_TEST_AVAILABLE:
+        if not base_gn_clean or not FX_TEST_AVAILABLE or ext_suite_blocked:
             return
         had_base_tests_group = bool(re.search(r'\bgroup\(\s*"tests"\s*\)\s*\{', base_gn_clean))
         has_now_tests_group = bool(
@@ -3136,10 +4277,15 @@ for td in target_dirs:
         has_todo_omitted_test = bool(re.search(r"#\s*TODO\b", bazel_src))
         if (
             had_base_tests_group
-            and gn_src
+            and (gn_src or gn_tests_group_is_referenced(td))
             and not has_now_tests_group
-            and not all_tests_wired_in_anc_gn
-            and not all_tests_wired_via_bazel_suite
+            and (
+                gn_tests_group_is_referenced(td)
+                or (
+                    not all_tests_wired_in_anc_gn
+                    and not all_tests_wired_via_bazel_suite
+                )
+            )
             and (gn_tests_group_is_referenced(td) or test_targets or not has_todo_omitted_test)
         ):
             anc_info = (
@@ -3520,7 +4666,12 @@ for td in target_dirs:
                 if not anc:
                     break
                 anc = os.path.dirname(anc)
-            if not (ref_in_gn_pre or ref_in_gn_post_pkg or ref_in_ancestor_gn):
+            if not (
+                ref_in_gn_pre
+                or ref_in_gn_post_pkg
+                or ref_in_ancestor_gn
+                or _is_referenced_by_cross_pkg_gn(td, t_name)
+            ):
                 findings.append({
                     "source": "cq_reachability",
                     "category": "orphaned_test_target",
@@ -3552,7 +4703,12 @@ for td in target_dirs:
             f'"{os.path.basename(td)}:tests"' in parent_gn_src
         )
         referenced_in_bazel = bazel_src.count(f'":{t_name}"') >= 1 or bazel_src.count(f'"{t_name}"') >= 2
-        if not (referenced_in_gn or referenced_in_parent or referenced_in_bazel):
+        if not (
+            referenced_in_gn
+            or referenced_in_parent
+            or referenced_in_bazel
+            or _is_referenced_by_cross_pkg_gn(td, t_name)
+        ):
             findings.append({
                 "source": "cq_reachability",
                 "category": "orphaned_test_target",
@@ -3698,7 +4854,7 @@ for td in target_dirs:
             packaged_in_gn_pkg = is_packaged_by_kept_gn_test_package(
                 gn_src, td, device_bin
             )
-            if FX_TEST_AVAILABLE and not (
+            if FX_TEST_AVAILABLE and not ext_suite_blocked and not (
                 packaged_in_bin
                 or packaged_in_unit_tests
                 or packaged_in_gn_pkg
@@ -3715,10 +4871,11 @@ for td in target_dirs:
                         "`fx_packaged_binary` or `fx_unittest_package`, so no `fx_test` runs it and it is missing from tests.json."
                     ),
                     "remediation": (
-                        f"Add `fx_unittest_package(name = ..., unit_tests = [\":{device_bin}\"])` or "
+                        f"Add `fx_unittest_package(name = ..., unit_tests = [\":{device_bin}\"])`. Only when "
+                        "the test needs a custom `.cml` beyond the standard Rust test runner/syslog shards "
+                        "(otherwise migration_sanity reports `unrolled_unittest_package`), unroll it into "
                         f"`fx_packaged_binary(testonly = True, binary = \":{device_bin}\", binary_name = ...)` "
-                        "(GN's output name, e.g. `<crate>_lib_test`), a `meta/<component>.cml` including "
-                        "`//src/sys/test_runners/rust/default.shard.cml` and `syslog/client.shard.cml` with "
+                        "(GN's output name, e.g. `<crate>_lib_test`), a custom `meta/<component>.cml` with "
                         "`program.binary` = `bin/<binary_name>`, `fx_component_manifest`, `fx_test_component`, "
                         "`fx_package(test_components = ...)` and `fx_test`, exported by a GN `bazel_test_suite` "
                         "(see \"Migrating Tests\" in the coder instructions). If the tests only ran on host in GN, "
@@ -3785,6 +4942,78 @@ for td in target_dirs:
         param = "target_tests" if kind == "target" else "host_tests"
         entries = listed_in.get(t_name, [])
         anc_suite_info = nearest_ancestor_test_suite(td, param)
+        kind_ext_blockers = ext_blockers_by_kind.get(kind, [])
+        fuchsia_incompat_blockers = [b for b in kind_ext_blockers if b.startswith("@")]
+        if fuchsia_incompat_blockers and not SENTINEL_RE.search(gn_src) and not entries:
+            # Not dual-built: migration_sanity unbuildable_external_dep_device_test asks to keep
+            # the package dual-built with this test unexported, so do not demand an export.
+            findings.append({
+                "source": "cq_reachability",
+                "category": "external_repo_blocked_bazel_test_export",
+                "severity": "INFO",
+                "file": bazel_rel,
+                "line": lineno,
+                "message": (
+                    f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not required to be "
+                    "exported via `bazel_test_suite` / ancestor `test_suite` because the package "
+                    "depends on "
+                    + ", ".join(f"`{b}`" for b in fuchsia_incompat_blockers)
+                    + ", which cannot build for `@platforms//os:fuchsia`. "
+                    + pcl.external_repo_blocked_test_remediation(
+                        td, f"`:{t_name}`", fuchsia_incompat_blockers
+                    )
+                ),
+            })
+            continue
+        if kind_ext_blockers and SENTINEL_RE.search(gn_src):
+            if entries and anc_suite_info is not None:
+                anc_pkg, anc_suite = anc_suite_info
+                in_anc = t_name in foreign_suite_tests(
+                    f"//{anc_pkg}:{anc_suite}", anc_pkg, td, set()
+                )
+                if in_anc:
+                    anc_bz_rel = f"{anc_pkg}/BUILD.bazel"
+                    msg_text = (
+                        f"Dual-built Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' "
+                        f"is wired into ancestor `test_suite` `//{anc_pkg}:{anc_suite}` in "
+                        f"'{anc_bz_rel}', which causes `fx build` on CQ to fail in an "
+                        "upstream external repository under `third_party/` whose `BUILD.bazel` "
+                        "lacks `includes` / Fuchsia SDK dependencies, while the generated GN "
+                        f"test copy below `## BAZEL2GN SENTINEL` in '{gn_rel}' already runs in CQ."
+                    )
+                    rem_text = (
+                        f"Remove `\"//{td}:{t_name}\"` from `test_suite(name = \"{anc_suite}\")` "
+                        f"in '{anc_bz_rel}'. "
+                        + pcl.external_repo_blocked_test_remediation(
+                            td, f"`:{t_name}`", kind_ext_blockers
+                        )
+                    )
+                    findings.append({
+                        "source": "cq_reachability",
+                        "category": "external_repo_incompatible_bazel_test_export",
+                        "severity": "error",
+                        "file": anc_bz_rel,
+                        "line": 1,
+                        "message": msg_text,
+                        "remediation": rem_text,
+                    })
+                    continue
+            elif not entries:
+                findings.append({
+                    "source": "cq_reachability",
+                    "category": "external_repo_blocked_bazel_test_export",
+                    "severity": "INFO",
+                    "file": bazel_rel,
+                    "line": lineno,
+                    "message": (
+                        f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is intentionally "
+                        "not exported via `bazel_test_suite` / ancestor `test_suite` because an "
+                        "upstream external repository dependency under `third_party/` lacks "
+                        "Fuchsia `BUILD.bazel` support; the generated GN test below "
+                        f"`## BAZEL2GN SENTINEL` in '{gn_rel}' continues to run in CQ."
+                    ),
+                })
+                continue
         missing_anc_area = (
             preferred_ancestor_area_suite(td, param)
             if anc_suite_info is None and not had_base_local_suite
@@ -3828,7 +5057,7 @@ for td in target_dirs:
                 gn_host
                 or (
                     twin == t_name
-                    and (re.search(r'":' + re.escape(twin) + r'"', gn_pre) or f"//{td}:{twin}\"" in parent_gn_src)
+                    and is_dual_build_gn_test_wired(gn_pre, parent_gn_src, td, twin)
                 )
                 or (
                     twin == t_name
@@ -3843,6 +5072,13 @@ for td in target_dirs:
         gn_test_callers = direct_gn_test_callers(td, t_name)
         local_gn_tests_referenced = gn_tests_group_is_referenced(td)
         if not entries:
+            if (
+                not gn_test_callers
+                and was_unwired_gn_test_package_at_base(
+                    base_gn_src, parent_gn_src, t_name
+                )
+            ):
+                continue
             wrap_hint = ""
             if rule_name in ("rustc_test", "rust_test"):
                 stem = t_name[:-5] if t_name.endswith("_test") else t_name
@@ -3951,9 +5187,23 @@ for td in target_dirs:
                     "(and unused `//build/bazel/bazel_test_suite.gni` import)"
                 )
             )
-            in_anc_suite = t_name in foreign_suite_tests(
-                f"//{anc_pkg}:{anc_suite}", anc_pkg, td, set()
+            matched_anc = next(
+                (
+                    (ap, as_name)
+                    for ap, as_name in reversed(wired_ancestor_test_suites(td, param))
+                    if t_name in foreign_suite_tests(
+                        f"//{ap}:{as_name}", ap, td, set()
+                    )
+                ),
+                None,
             )
+            if matched_anc is not None:
+                anc_pkg, anc_suite = matched_anc
+                in_anc_suite = True
+            else:
+                in_anc_suite = t_name in foreign_suite_tests(
+                    f"//{anc_pkg}:{anc_suite}", anc_pkg, td, set()
+                )
             local_entries = [e for e in entries if e[0] == gn_rel]
             if not in_anc_suite:
                 handled_local_ancestor_suite = True

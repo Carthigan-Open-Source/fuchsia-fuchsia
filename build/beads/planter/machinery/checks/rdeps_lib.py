@@ -167,7 +167,8 @@ GN_TARGET_PARAM_VARS = {
     "visibility",
 }
 
-FETCH_TTL_SECS = 60
+# Keep origin/main fetch cache short so end-of-turn run_checks sees recent upstream commits.
+FETCH_TTL_SECS = 15
 
 _NON_DEP_LIST_RE = re.compile(
     r"\b(?:visibility|packages)\s*\+?=\s*\[[^\]]*\]", re.DOTALL
@@ -860,6 +861,56 @@ def get_upstream_only_file_filter(repo, change_base=None):
     return fn
 
 
+# Collect descendant build files under `pkg_clean` (bounded by `max_depth`) that may
+# reference targets in `pkg_clean` via local or parent-relative (`..`) labels.
+def _collect_descendant_build_files(workdir, pkg_clean, max_depth=4):
+    """Collects build files under `workdir/pkg_clean` that may reference `//pkg_clean`."""
+    descendants = set()
+    p_clean = (pkg_clean or "").strip("/")
+    if not p_clean:
+        return descendants
+    pkg_dir = os.path.join(workdir, p_clean)
+    if not os.path.isdir(pkg_dir):
+        return descendants
+    skip_dirs = {".git", ".hg", ".jiri_root", "out", "__pycache__"}
+    norm_pkg_dir = os.path.normpath(pkg_dir)
+    base_depth = p_clean.count("/")
+    for dirpath, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+        rel_dir = (
+            os.path.relpath(dirpath, workdir).replace("\\", "/").strip("/")
+        )
+        cur_depth = rel_dir.count("/") - base_depth
+        if cur_depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in skip_dirs and not d.startswith(".")
+            ]
+        is_pkg_root = os.path.normpath(dirpath) == norm_pkg_dir
+        for fname in filenames:
+            if fname not in (
+                "BUILD.gn",
+                "BUILD.bazel",
+                "BUILD",
+            ) and not fname.endswith((".gni", ".bzl")):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            if not os.path.isfile(fpath):
+                continue
+            if is_pkg_root:
+                descendants.add(fpath)
+                continue
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    if ".." in f.read():
+                        descendants.add(fpath)
+            except OSError:
+                continue
+    return descendants
+
+
 def discover_referencing_build_files(
     workdir,
     pkg_list,
@@ -887,10 +938,15 @@ def discover_referencing_build_files(
         p_clean = p.strip("/")
         if not p_clean:
             continue
-        search_terms.add(f"//{p_clean}")
+        search_terms.add(f"//{p_clean}:")
+        search_terms.add(f'//{p_clean}"')
+        search_terms.add(f"//{p_clean}(")
         p_parts = [seg for seg in p_clean.split("/") if seg]
         for i in range(1, len(p_parts)):
-            search_terms.add("../" + "/".join(p_parts[i:]))
+            rel_p = "../" + "/".join(p_parts[i:])
+            search_terms.add(f"{rel_p}:")
+            search_terms.add(f'{rel_p}"')
+            search_terms.add(f"{rel_p}(")
     if not search_terms:
         return found
     pattern_args = [
@@ -1052,11 +1108,13 @@ def discover_referencing_build_files(
                 pass
 
     for p in pkg_list:
-        parts = [seg for seg in p.strip("/").split("/") if seg]
+        p_clean = p.strip("/")
+        parts = [seg for seg in p_clean.split("/") if seg]
         for i in range(1, len(parts)):
             anc_gn = os.path.join(workdir, "/".join(parts[:i]), "BUILD.gn")
             if os.path.isfile(anc_gn):
                 found.add(anc_gn)
+        found.update(_collect_descendant_build_files(workdir, p_clean))
     return found
 
 
@@ -1497,6 +1555,11 @@ def owning_bazel_target(
     """Maps a referenced label name to the Bazel target that defines or generates it."""
     if sub in bazel_targets:
         return sub
+    # Match component manifest shard labels when either side omits or includes '.cml'.
+    if sub.endswith(".cml") and sub[: -len(".cml")] in bazel_targets:
+        return sub[: -len(".cml")]
+    if f"{sub}.cml" in bazel_targets:
+        return f"{sub}.cml"
     norm_sub = sub.replace("-", "_")
     for t in bazel_targets:
         if t.replace("-", "_") == norm_sub:
@@ -1833,7 +1896,10 @@ def compute_package_rdeps(
 
     def collect_gni_template_matches(label_re):
         out = {}
+        pkg_prefix = f"//{pkg_norm}"
         for fp, (_, strp) in list(file_cache.items()):
+            if pkg_prefix not in strp:
+                continue
             g_rel = os.path.relpath(fp, workdir).strip("/")
             if (
                 not g_rel.endswith(".gni")
@@ -1977,6 +2043,13 @@ def compute_package_rdeps(
             cand_rel = os.path.relpath(pkg_norm, caller_pkg)
             if cand_rel and cand_rel != ".":
                 rel_sub = cand_rel
+        if (
+            f"//{pkg_norm}" not in no_comments
+            and (not rel_sub or rel_sub not in no_comments)
+            and not any(g_lbl in no_comments for g_lbl in gni_template_map)
+        ):
+            continue
+
         rel_label_re = (
             re.compile(
                 r'"(?:\./)?'
@@ -1986,13 +2059,6 @@ def compute_package_rdeps(
             if rel_sub
             else None
         )
-
-        if (
-            f"//{pkg_norm}" not in no_comments
-            and (not rel_sub or rel_sub not in no_comments)
-            and not any(g_lbl in no_comments for g_lbl in gni_template_map)
-        ):
-            continue
 
         if os.path.basename(rel) == "visibility.gni":
             if abs_label_re.search(no_comments):

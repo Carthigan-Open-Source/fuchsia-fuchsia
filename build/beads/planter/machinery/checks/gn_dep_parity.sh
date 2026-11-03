@@ -65,6 +65,7 @@ GN_DEP_ATTRS = (
     "link_deps",
     "data_deps",
     "non_test_deps",
+    "source_deps",
 )
 LINK_ATTRS = ("public_configs", "all_dependent_configs", "ldflags", "libs", "rustflags", "complete_static_lib")
 FORWARDING_ONLY_ATTRS = {"public_deps", "deps", "visibility", "testonly"}
@@ -301,7 +302,18 @@ def resolve(label, now=False):
             m = re.search(r"(?<![\w.])%s\s*\+?=\s*(\[[^\]]*\]|true)" % attr, body)
             if m:
                 link.append(f"{attr} = {compact(m.group(1))}")
-        lists = gn_lists(body, ("public_deps", "deps", "public_configs", "all_dependent_configs"))
+        # Include source_deps so renamed_binary targets generated from fx_packaged_binary
+        # forward reachability to their underlying executable/test binary in reach().
+        lists = gn_lists(
+            body,
+            (
+                "public_deps",
+                "deps",
+                "source_deps",
+                "public_configs",
+                "all_dependent_configs",
+            ),
+        )
 
         def labels(attr):
             return {l for l in (normalize(s, path) for s in lists.get(attr, [])) if l}
@@ -316,6 +328,7 @@ def resolve(label, now=False):
             "all_dependent_configs": labels("all_dependent_configs"),
             "public_deps": labels("public_deps"),
             "deps": labels("deps"),
+            "source_deps": labels("source_deps"),
             "forwarding_group": t["tmpl"] == "group" and attrs <= FORWARDING_ONLY_ATTRS and not link,
             "package_name": pkg_name_m.group(1) if pkg_name_m else name,
         }
@@ -380,7 +393,10 @@ def non_test_substitutes(added_labels, dep_pkg, removed_info=None):
             continue
         cand_info, _ = resolve(cand, now=True)
         cand_tmpl = cand_info["tmpl"] if cand_info else ""
-        if cand_tmpl in GN_TEST_TEMPLATES or cand_tmpl == "bazel_test_suite":
+        if cand_tmpl in GN_TEST_TEMPLATES or cand_tmpl in (
+            "bazel_test_suite",
+            "renamed_binary",
+        ):
             continue
         # Runtime `host_test_data` targets stage files and never substitute for
         # compiled library targets (or vice versa).
@@ -451,8 +467,9 @@ def is_migrated_test_group_dep(group_tmpl, label, info, old_all, subs, new_all):
 
 
 def reach(labels):
-    """Labels reached from `labels` through GN groups as currently defined: ({label: [(first hop,
-    whether public configs are forwarded along the way)]}, all_dependent_configs of those groups)."""
+    """Labels reached from `labels` through GN groups and `renamed_binary` wrappers as currently
+    defined: ({label: [(first hop, whether public configs are forwarded along the way)]},
+    all_dependent_configs of those groups)."""
     reached, adc, seen = {}, set(), set()
     todo = [(l, l, True) for l in labels]
     while todo:
@@ -461,11 +478,15 @@ def reach(labels):
             continue
         seen.add((label, forwards))
         info, _ = resolve(label, now=True)
-        if not info or info["tmpl"] != "group":
+        if not info or info["tmpl"] not in ("group", "renamed_binary"):
             continue
-        adc |= info["all_dependent_configs"]
-        for kind in ("public_deps", "deps"):
-            for dep in sorted(info[kind]):
+        if info["tmpl"] == "group":
+            adc |= info["all_dependent_configs"]
+            edge_kinds = ("public_deps", "deps")
+        else:
+            edge_kinds = ("source_deps", "deps")
+        for kind in edge_kinds:
+            for dep in sorted(info.get(kind, ())):
                 fwd = forwards and kind == "public_deps"
                 reached.setdefault(dep, []).append((hop, fwd))
                 todo.append((dep, hop, fwd))

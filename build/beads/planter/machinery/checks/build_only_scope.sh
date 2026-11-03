@@ -38,6 +38,14 @@ set -euo pipefail
 #     `test_*.*` files) in a migrated package with `host_test_data_files` / `host_test_data_map`
 #     when modified solely to adapt GN working-directory (`../../<pkg>/...`) or
 #     executable-relative (`current_exe()`) test data paths to Bazel's `<test>.runtime_dir`.
+#   - bazel2gn conversion tool sources/tests (`build/tools/bazel2gn/`, `build/bazel2gn/`).
+#   - when the change adds or modifies a `.bzl`/`.gni` rule: shared Bazel scripts and
+#     Starlark cqueries (`build/bazel/scripts/`, `build/bazel/starlark/`), rule verification
+#     tests/fixtures under a `tests`/`test` package whose BUILD file also changed, files tied
+#     by `LINT.IfChange`/`LINT.ThenChange` to another changed file, and `*_test.*`/`test_*.*`
+#     unit tests next to a changed sibling file.
+#   - an existing scrutiny golden (`.txt`/`.json5`) in a `goldens/` package with a scrutiny
+#     BUILD rule, when a changed build file defines an assembly/bootfs package cutover.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -146,7 +154,22 @@ for d in raw_tdirs:
         if nd.startswith("build/secondary/"):
             check_dirs.append(nd[len("build/secondary/"):])
 head_subj = (git_lines(["log", "-1", "--format=%s", "HEAD"]) or [""])[0]
-if head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")):
+# Like planter_check_lib.resolve_change_base, never step back from a HEAD that is already
+# merged on origin/main (an upstream [bazel_migration] commit at the checkout base while
+# the task's edits are uncommitted): its edits are pre-existing, not the task's.
+_bos_head = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) or [""])[0]
+_bos_origin = (
+    git_lines(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]) or [""]
+)[0]
+_bos_head_on_origin = bool(
+    _bos_head
+    and _bos_origin
+    and (
+        _bos_head == _bos_origin
+        or (git_lines(["merge-base", _bos_origin, _bos_head]) or [""])[0] == _bos_head
+    )
+)
+if head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")) and not _bos_head_on_origin:
     head_sha = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) or [""])[0]
     parent_sha = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]) or [""])[0]
     base_sha = (
@@ -743,6 +766,162 @@ for path in untracked_agent_reports:
         ),
     })
 
+# Check whether the change adds or modifies Starlark (.bzl) or GN (.gni) build rule files.
+HAS_BUILD_RULE_FILE_CHANGE = any(p.endswith((".bzl", ".gni")) for p in changed)
+IFTTT_THENCHANGE_RE = re.compile(r"LINT\.ThenChange\(\s*(?://)?([^:)\s]+)")
+
+
+# Extract repository-relative partner file paths from LINT.ThenChange annotations.
+def extract_ifttt_partner_paths(text: str):
+    partners = set()
+    for m in IFTTT_THENCHANGE_RE.finditer(text or ""):
+        raw_p = m.group(1).strip().strip("/")
+        if raw_p:
+            partners.add(raw_p)
+    return partners
+
+
+# Collect all LINT.ThenChange target paths referenced across modified files in this change.
+def collect_incoming_ifttt_partners():
+    referenced = set()
+    for ch_path in sorted(changed):
+        full_ch = os.path.join(workdir, ch_path.strip("/"))
+        if not os.path.isfile(full_ch):
+            continue
+        try:
+            with open(full_ch, encoding="utf-8", errors="replace") as cf:
+                referenced.update(extract_ifttt_partner_paths(cf.read()))
+        except OSError:
+            continue
+    return referenced
+
+
+INCOMING_IFTTT_PARTNERS = collect_incoming_ifttt_partners()
+
+
+# Check whether a file is part of bazel2gn build-conversion infrastructure, a rule/template
+# verification test or fixture paired with a .bzl/.gni rule change, or participates
+# in a LINT.IfChange/LINT.ThenChange contract with another file modified in the same change.
+def check_allowed_build_rule_infra_file(path: str):
+    norm = path.strip("/")
+    # Allow updates to bazel2gn build-conversion tool sources and tests.
+    if norm.startswith(("build/tools/bazel2gn/", "build/bazel2gn/")):
+        return (
+            f"Allowed bazel2gn build-translation infrastructure update in '{path}'."
+        )
+    if not HAS_BUILD_RULE_FILE_CHANGE:
+        return None
+    # Allow shared Bazel build-system scripts and Starlark cqueries paired with rule updates.
+    if norm.startswith(("build/bazel/scripts/", "build/bazel/starlark/")):
+        return (
+            f"Allowed shared Bazel build infrastructure update in '{path}' "
+            "paired with modified .bzl/.gni build rule definitions."
+        )
+    parts = [seg for seg in norm.split("/") if seg]
+    pkg_dir = os.path.dirname(norm)
+    # 1. Verification test sources, scripts, and fixtures inside a `tests`/`test` package
+    #    whose owning BUILD.bazel or BUILD.gn is modified alongside a new .bzl/.gni rule.
+    if any(seg in ("tests", "test") for seg in parts[:-1]):
+        cur = pkg_dir
+        while cur:
+            if f"{cur}/BUILD.bazel" in changed or f"{cur}/BUILD.gn" in changed:
+                return (
+                    f"Allowed build-rule verification test file '{path}' in package "
+                    f"'//{cur}' paired with newly added .bzl/.gni rule definitions."
+                )
+            cur = os.path.dirname(cur)
+    # 2. Files linked via LINT.IfChange / LINT.ThenChange (outgoing or incoming) to another
+    #    modified file in the same change (e.g., synchronized build-graph helper scripts).
+    full_p = os.path.join(workdir, norm)
+    cur_text = ""
+    if os.path.isfile(full_p):
+        try:
+            with open(full_p, encoding="utf-8", errors="replace") as f:
+                cur_text = f.read()
+        except OSError:
+            cur_text = ""
+    direct_partners = extract_ifttt_partner_paths(cur_text)
+    if (direct_partners & changed) or norm in INCOMING_IFTTT_PARTNERS:
+        return (
+            f"Allowed LINT.IfChange/LINT.ThenChange synchronized build infrastructure "
+            f"update in '{path}' paired with modified partner file(s)."
+        )
+    # 3. Unit test files (`*_test.*` / `test_*.*`) testing a modified script in the same
+    #    directory that participates in the build-rule infrastructure update.
+    base = os.path.basename(norm)
+    if re.search(r"(?:^test_|_test\.[A-Za-z0-9]+$)", base) and pkg_dir:
+        sibling_changed = [
+            c for c in changed if os.path.dirname(c.strip("/")) == pkg_dir and c != norm
+        ]
+        if sibling_changed:
+            return (
+                f"Allowed unit test update '{path}' paired with modified sibling build "
+                f"infrastructure file(s) in '{pkg_dir}'."
+            )
+    return None
+
+
+# Regex matching assembly and bootfs rule or template invocations in modified build files.
+ASSEMBLY_CUTOVER_RULE_RE = re.compile(
+    r"\b(?:fx_bootfs_files_package|bootfs_files_for_assembly"
+    r"|fuchsia_assembly_input_bundle|assembly_input_bundle)\s*\("
+)
+
+
+# Check whether any modified build file defines or updates an assembly or bootfs target.
+def has_modified_assembly_cutover_build_file() -> bool:
+    for ch_path in sorted(changed):
+        if not ch_path.endswith(("BUILD.bazel", "BUILD.gn", ".bzl", ".gni")):
+            continue
+        ch_full = os.path.join(workdir, ch_path)
+        if not os.path.isfile(ch_full):
+            continue
+        try:
+            with open(ch_full, encoding="utf-8", errors="replace") as bf:
+                ch_txt = bf.read()
+        except OSError:
+            continue
+        if ASSEMBLY_CUTOVER_RULE_RE.search(ch_txt):
+            return True
+    return False
+
+
+# Check whether a modified scrutiny golden file under a golden build package
+# is paired with an assembly or bootfs package cutover in the same change.
+def check_allowed_assembly_scrutiny_golden_edit(path: str):
+    if path in added or path in deleted or not path.endswith((".txt", ".json5")):
+        return None
+    norm = path.strip("/")
+    pkg_dir = os.path.dirname(norm).strip("/")
+    if os.path.basename(pkg_dir) != "goldens":
+        return None
+    full_path = os.path.join(workdir, norm)
+    if not os.path.isfile(full_path):
+        return None
+    goldens_bzl_text = ""
+    for build_name in ("BUILD.bazel", "BUILD.gn"):
+        cand_build = os.path.join(workdir, pkg_dir, build_name)
+        if os.path.isfile(cand_build):
+            try:
+                with open(cand_build, encoding="utf-8", errors="replace") as f:
+                    goldens_bzl_text += "\n" + f.read()
+            except OSError:
+                continue
+    if not goldens_bzl_text.strip():
+        return None
+    base = os.path.basename(norm)
+    has_scrutiny_rule = "scrutiny" in goldens_bzl_text
+    has_file_ref = f'"{base}"' in goldens_bzl_text or "glob(" in goldens_bzl_text
+    if not (has_scrutiny_rule and has_file_ref):
+        return None
+    if not has_modified_assembly_cutover_build_file():
+        return None
+    return (
+        f"Allowed assembly scrutiny golden update in '{path}' paired with "
+        "assembly/bootfs package cutover in BUILD.bazel."
+    )
+
+
 # Emit findings for changed non-build files and relocated manifests.
 for path in sorted(changed):
     if (
@@ -750,6 +929,28 @@ for path in sorted(changed):
         or is_new_test_manifest(path)
         or is_package_readme_label_update(path)
     ):
+        continue
+    scrutiny_golden_note = check_allowed_assembly_scrutiny_golden_edit(path)
+    if scrutiny_golden_note is not None:
+        findings.append({
+            "source": "build_only_scope",
+            "category": "allowed_assembly_scrutiny_golden_update",
+            "severity": "INFO",
+            "file": path,
+            "line": 0,
+            "message": scrutiny_golden_note,
+        })
+        continue
+    rule_infra_note = check_allowed_build_rule_infra_file(path)
+    if rule_infra_note is not None:
+        findings.append({
+            "source": "build_only_scope",
+            "category": "allowed_build_rule_infra_file",
+            "severity": "INFO",
+            "file": path,
+            "line": 0,
+            "message": rule_infra_note,
+        })
         continue
     ifttt_or_clippy_note = check_allowed_ifttt_or_clippy_warn_all_test_edit(path)
     if ifttt_or_clippy_note is not None:
@@ -828,7 +1029,9 @@ for path in sorted(changed):
         "'fx format-code --changed-lines --files=<file>'; for a host test using "
         "host_test_data_files/host_test_data_map whose #[cfg(test)]/test code hardcodes "
         "'../../<pkg>/...' or current_exe(), keep the edit strictly inside "
-        "#[cfg(test)]/test files to check '<dest_dir>/...' with fallback to the GN path). "
+        "#[cfg(test)]/test files to use a single consistent '<dest_dir>/...' path (never "
+        "runtime '.exists()' fallback probing) and mark the Bazel host test "
+        "'# @bazel2gn:skip'). "
         "If a target was not being built in GN and has pre-existing source bitrot (or may "
         "be dead code), do not fix source files in the migration CL: either omit an "
         "unreferenced unit test target with a `# TODO` comment in BUILD.bazel and note it "

@@ -144,6 +144,23 @@ def normalize_target_dir(raw_dir, workdir=None):
     return "" if d == "." else d
 
 
+# Parse whitespace- or comma-delimited target directory arguments into normalized
+# checkout-relative paths while preserving order.
+def parse_target_dirs(raw_dirs, workdir=None):
+    """Splits whitespace- or comma-separated target dirs (or an iterable of dirs) into normalized unique paths."""
+    raw_items = (
+        re.split(r"[\s,]+", raw_dirs or "")
+        if raw_dirs is None or isinstance(raw_dirs, str)
+        else list(raw_dirs)
+    )
+    out = []
+    for item in raw_items:
+        norm = normalize_target_dir(item, workdir=workdir)
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
 def _git_out(workdir, args):
     try:
         return subprocess.check_output(
@@ -182,43 +199,33 @@ def _is_ancestor(workdir, anc, desc):
 
 def _resolve_active_target_dirs(workdir, target_dirs=None):
     """Normalizes explicit `target_dirs` or `$PLANTER_TARGET_DIRS` / `$PLANTER_TARGET_DIR`."""
-    if target_dirs is not None:
-        raw_items = (
-            re.split(r"[\s,]+", target_dirs)
-            if isinstance(target_dirs, str)
-            else list(target_dirs)
-        )
-    else:
-        raw_env = (
+    if target_dirs is None:
+        target_dirs = (
             os.environ.get("PLANTER_TARGET_DIRS", "").strip()
             or os.environ.get("PLANTER_TARGET_DIR", "").strip()
         )
-        raw_items = re.split(r"[\s,]+", raw_env) if raw_env else []
-    out = []
-    for item in raw_items:
-        norm = normalize_target_dir(item, workdir)
-        if norm and norm not in out:
-            out.append(norm)
-    return out
+    return parse_target_dirs(target_dirs, workdir)
 
 
 def resolve_change_base(workdir, change_base=None, target_dirs=None):
     """Deterministically resolves the git change base for the current check run."""
     env_resolved = os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    if env_resolved and change_base is None:
-        return env_resolved
-
     raw = (
         change_base
         if change_base is not None
-        else os.environ.get("PLANTER_CHANGE_BASE", "")
+        else (env_resolved or os.environ.get("PLANTER_CHANGE_BASE", ""))
     )
     base = (raw or "").strip() or "HEAD"
-    if env_resolved and base in (
-        "HEAD",
-        os.environ.get("PLANTER_CHANGE_BASE", "").strip(),
+    if (
+        env_resolved
+        and change_base is not None
+        and base
+        in (
+            "HEAD",
+            os.environ.get("PLANTER_CHANGE_BASE", "").strip(),
+        )
     ):
-        return env_resolved
+        base = env_resolved
 
     m_jj = re.fullmatch(r"@(-*)", base)
     if m_jj:
@@ -274,44 +281,121 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
     )
     if parent_sha and not head_on_origin:
         subj = _git_out(workdir, ["log", "-1", "--format=%s", "HEAD"])
-        is_mig_subj = subj.startswith(
-            ("[bazel_migration]", "[bazel2gn]", "[bazel]")
+        head_msg = _git_out(workdir, ["log", "-1", "--format=%B", "HEAD"])
+        has_task_footer = bool(
+            re.search(
+                r"^(?:TAG\s*[:=]\s*.*\bplanter\b|Bazel-Migration-Target\s*:)",
+                head_msg,
+                re.M | re.I,
+            )
         )
-        if is_mig_subj and (base == "HEAD" or base_sha == head_sha):
-            tdirs = _resolve_active_target_dirs(workdir, target_dirs)
-            head_files = [
-                line.strip()
-                for line in _git_out(
-                    workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
-                ).splitlines()
-                if line.strip()
-            ]
+        is_mig_subj = (
+            subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]"))
+            or has_task_footer
+        )
+        tdirs = _resolve_active_target_dirs(workdir, target_dirs)
+        head_files = [
+            line.strip()
+            for line in _git_out(
+                workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
+            ).splitlines()
+            if line.strip()
+        ]
+        head_touches_tdirs = any(
+            f == td or f.startswith(td + "/")
+            for td in tdirs
+            for f in head_files
+        )
+        # HEAD is not on origin/main here, so a HEAD commit touching target_dirs
+        # is a local task commit even without a migration subject or footer.
+        is_local_task_head = is_mig_subj or (
+            head_touches_tdirs and bool(origin_main)
+        )
+        if is_local_task_head and (base == "HEAD" or base_sha == head_sha):
             active_tdirs = [
                 td
                 for td in tdirs
                 if os.path.exists(os.path.join(workdir, td))
                 or any(f == td or f.startswith(td + "/") for f in head_files)
             ]
-            if active_tdirs and not any(
-                f == td or f.startswith(td + "/")
-                for td in active_tdirs
-                for f in head_files
+            if not active_tdirs or head_touches_tdirs:
+                return "HEAD~1"
+            return base
+        if (
+            is_local_task_head
+            and head_touches_tdirs
+            and base_sha
+            and base_sha != parent_sha
+            and _is_ancestor(workdir, base_sha, parent_sha)
+        ):
+            head_cids = re.findall(r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", head_msg)
+            parent_msg = _git_out(
+                workdir, ["log", "-1", "--format=%B", "HEAD~1"]
+            )
+            parent_cids = re.findall(
+                r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", parent_msg
+            )
+            if head_cids and parent_cids and head_cids[-1] != parent_cids[-1]:
+                return "HEAD~1"
+            stack_out = _git_out(
+                workdir, ["diff", "--name-only", base_sha, "HEAD~1"]
+            )
+            stack_files = [
+                ln.strip() for ln in stack_out.splitlines() if ln.strip()
+            ]
+            if not any(
+                any(p == td or p.startswith(td + "/") for td in tdirs)
+                for p in stack_files
             ):
-                return base
-            return "HEAD~1"
+                return "HEAD~1"
 
     return base
 
 
 def changed_files(workdir, change_base=None, target_dirs=None):
     """Returns the list of changed and untracked files relative to `change_base`."""
-    if "PLANTER_CHANGED_FILES" in os.environ and (
-        change_base is None
-        or change_base
-        in (
-            "HEAD",
-            os.environ.get("PLANTER_CHANGE_BASE", "").strip(),
-            os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip(),
+    eff_base = (
+        resolve_change_base(workdir, change_base, target_dirs=target_dirs)
+        if (workdir and os.path.isdir(workdir))
+        else (change_base or "HEAD")
+    )
+    pinned_base = (
+        os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+        or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+    )
+    pinned_matches_eff = bool(
+        not pinned_base
+        or eff_base == pinned_base
+        or (
+            workdir
+            and os.path.isdir(workdir)
+            and _git_out(
+                workdir,
+                ["rev-parse", "--verify", "--quiet", f"{eff_base}^{{commit}}"],
+            )
+            == _git_out(
+                workdir,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    f"{pinned_base}^{{commit}}",
+                ],
+            )
+        )
+    )
+    if (
+        "PLANTER_CHANGED_FILES" in os.environ
+        and pinned_matches_eff
+        and (
+            change_base is None
+            or change_base
+            in (
+                "HEAD",
+                os.environ.get("PLANTER_CHANGE_BASE", "").strip(),
+                os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip(),
+                eff_base,
+            )
         )
     ):
         return [
@@ -323,9 +407,6 @@ def changed_files(workdir, change_base=None, target_dirs=None):
     if not workdir or not os.path.isdir(workdir):
         return []
 
-    eff_base = resolve_change_base(
-        workdir, change_base, target_dirs=target_dirs
-    )
     seen = set()
     result = []
 
@@ -473,6 +554,244 @@ def split_sentinel(gn_text):
     if not m:
         return gn_text, ""
     return gn_text[: m.start()], gn_text[m.end() :]
+
+
+# Fuchsia-incompatible external Bazel repositories. migration_sanity, cq_reachability and
+# build_verification share these helpers so they give one verdict and one remediation: a
+# migrated test that reaches such a repository stays dual-built (synced below
+# `## BAZEL2GN SENTINEL`, so its generated GN copy runs in CQ) and is not exported to any
+# Bazel `test_suite` / GN `bazel_test_suite`.
+_third_party_target_map_cache = {}
+_fuchsia_incompat_ext_repos_cache = {}
+
+
+def load_third_party_target_map(workdir):
+    """Returns `build/tools/bazel2gn/third_party_target_map.json` (Bazel label -> GN label)."""
+    wdir = os.path.abspath(workdir)
+    if wdir not in _third_party_target_map_cache:
+        tp_path = os.path.join(
+            wdir, "build", "tools", "bazel2gn", "third_party_target_map.json"
+        )
+        try:
+            with open(tp_path, encoding="utf-8") as tf:
+                loaded = json.load(tf)
+        except (OSError, ValueError):
+            loaded = {}
+        _third_party_target_map_cache[wdir] = (
+            loaded if isinstance(loaded, dict) else {}
+        )
+    return _third_party_target_map_cache[wdir]
+
+
+def fuchsia_incompatible_ext_repos(workdir):
+    """Maps third-party Bzlmod modules (and their repo_name aliases) that cannot build for Fuchsia
+    to the root-cause module.
+
+    A module in `build/bazel/toplevel.MODULE.bazel` with a `local_path_override` under
+    `third_party/` is incompatible when its upstream BUILD.bazel compiles `__Fuchsia__` sources
+    that include `<fuchsia/...>` headers without Fuchsia SDK/FIDL deps, or when it depends on such a
+    module.
+    """
+    wdir = os.path.abspath(workdir)
+    if wdir in _fuchsia_incompat_ext_repos_cache:
+        return _fuchsia_incompat_ext_repos_cache[wdir]
+    incompat = {}
+    mod_path = os.path.join(wdir, "build/bazel/toplevel.MODULE.bazel")
+    try:
+        mod_txt = open(mod_path, encoding="utf-8").read()
+    except OSError:
+        mod_txt = None
+    if mod_txt is not None:
+        repo_aliases = {}
+        for m in re.finditer(
+            r'bazel_dep\([^)]*\bname\s*=\s*"([^"]+)"[^)]*\brepo_name\s*=\s*"([^"]+)"',
+            mod_txt,
+            re.S,
+        ):
+            repo_aliases[m.group(1)] = m.group(2)
+        mod_dirs = {}
+        for m in re.finditer(
+            r'local_path_override\(\s*module_name\s*=\s*"([^"]+)"\s*,\s*path\s*=\s*"([^"]+)"',
+            mod_txt,
+            re.S,
+        ):
+            mname, mpath = m.group(1), m.group(2)
+            if mpath.startswith("third_party/"):
+                mod_dirs[mname] = os.path.join(wdir, mpath)
+        mod_deps = {m: set() for m in mod_dirs}
+        for mname, mroot in mod_dirs.items():
+            mfile = os.path.join(mroot, "MODULE.bazel")
+            try:
+                mtxt = open(mfile, encoding="utf-8").read()
+                for dm in re.finditer(
+                    r'bazel_dep\(\s*name\s*=\s*"([^"]+)"', mtxt
+                ):
+                    mod_deps[mname].add(dm.group(1))
+            except OSError:
+                pass
+            for cur_root, _, files in os.walk(mroot):
+                if "BUILD.bazel" not in files:
+                    continue
+                try:
+                    btxt = open(
+                        os.path.join(cur_root, "BUILD.bazel"), encoding="utf-8"
+                    ).read()
+                except OSError:
+                    continue
+                if "@fuchsia_sdk" in btxt or "//sdk/fidl/" in btxt:
+                    continue
+                for srel in re.findall(r'"([^"]+\.(?:cc|cpp|c|h))"', btxt):
+                    sp = os.path.join(cur_root, srel)
+                    if not os.path.isfile(sp):
+                        continue
+                    try:
+                        stxt = open(
+                            sp, encoding="utf-8", errors="ignore"
+                        ).read()
+                    except OSError:
+                        continue
+                    if "__Fuchsia__" in stxt and re.search(
+                        r"#\s*include\s*<fuchsia/[^>]+>", stxt
+                    ):
+                        incompat[mname] = mname
+                        break
+                if mname in incompat:
+                    break
+        changed_prop = True
+        while changed_prop:
+            changed_prop = False
+            for mname, dset in mod_deps.items():
+                if mname in incompat:
+                    continue
+                for dep_m in sorted(dset):
+                    if dep_m in incompat:
+                        incompat[mname] = incompat[dep_m]
+                        changed_prop = True
+                        break
+        for mname, root_cause_m in list(incompat.items()):
+            alias = repo_aliases.get(mname)
+            if alias:
+                incompat[alias] = root_cause_m
+    _fuchsia_incompat_ext_repos_cache[wdir] = incompat
+    return incompat
+
+
+def _ext_repo_dep_labels(bazel_text, dep_labels):
+    labels = set(re.findall(r'"(@[^"\s]+)"', bazel_text or ""))
+    labels.update(l.strip() for l in (dep_labels or ()) if isinstance(l, str))
+    return sorted(
+        l
+        for l in labels
+        if l.startswith("@") and not l.startswith(("@//", "@@//"))
+    )
+
+
+def ext_repos_missing_angled_includes(
+    workdir, pkg_dir, bazel_text, dep_labels=()
+):
+    """Returns `//third_party/<prefix>` repos whose upstream BUILD.bazel lacks `includes`.
+
+    Covers external modules mapped in `third_party_target_map.json` that `bazel_text` /
+    `dep_labels` reference, whose `third_party/<prefix>/src/BUILD.bazel` sets no `includes`,
+    and whose angled `#include <prefix/...>` headers the package's C/C++ sources use (so a
+    Fuchsia Bazel build of the package's test fails inside the upstream repo).
+    """
+    tp_map = load_third_party_target_map(workdir)
+    if not tp_map:
+        return []
+    gn_labels = [
+        gn_lbl
+        for bz_lbl, gn_lbl in tp_map.items()
+        if f'"{bz_lbl}"' in (bazel_text or "")
+    ]
+    for s in _ext_repo_dep_labels(bazel_text, dep_labels):
+        repo_key = s.split("//", 1)[0].split(":", 1)[0]
+        gn_labels.append(tp_map.get(s) or tp_map.get(repo_key) or "")
+    prefixes = set()
+    for gn_lbl in gn_labels:
+        if not isinstance(gn_lbl, str) or not gn_lbl.startswith(
+            "//third_party/"
+        ):
+            continue
+        sub = gn_lbl[len("//third_party/") :].split(":", 1)[0].strip("/")
+        if sub:
+            prefixes.add(sub)
+            prefixes.add(sub.split("/", 1)[0])
+    needed_prefixes = []
+    for pref in sorted(prefixes):
+        up_bz = os.path.join(workdir, "third_party", pref, "src", "BUILD.bazel")
+        try:
+            with open(up_bz, encoding="utf-8") as uf:
+                up_txt = uf.read()
+        except OSError:
+            continue
+        if not re.search(r"\bincludes\s*=", up_txt):
+            needed_prefixes.append(pref)
+    if not needed_prefixes:
+        return []
+    matched = []
+    pkg_abs = os.path.join(workdir, pkg_dir.strip("/"))
+    try:
+        for fn in sorted(os.listdir(pkg_abs)):
+            if not fn.endswith((".cc", ".cpp", ".c", ".h", ".hpp")):
+                continue
+            with open(
+                os.path.join(pkg_abs, fn), encoding="utf-8", errors="ignore"
+            ) as sf:
+                stxt = sf.read()
+            for pref in needed_prefixes:
+                lbl = f"//third_party/{pref}"
+                if lbl not in matched and re.search(
+                    r"#\s*include\s*<\s*" + re.escape(pref) + r"/", stxt
+                ):
+                    matched.append(lbl)
+    except OSError:
+        return matched
+    return matched
+
+
+def external_repo_test_blockers(
+    workdir, pkg_dir, bazel_text, dep_labels=(), device=True
+):
+    """Returns the external repositories that keep a package's Bazel tests out of Bazel test suites.
+
+    Combines `ext_repos_missing_angled_includes` (any test) with `@<repo>` deps on
+    `fuchsia_incompatible_ext_repos` (device tests only, `device=True`).
+    """
+    blockers = list(
+        ext_repos_missing_angled_includes(
+            workdir, pkg_dir, bazel_text, dep_labels
+        )
+    )
+    if device:
+        incompat = fuchsia_incompatible_ext_repos(workdir)
+        if incompat:
+            for s in _ext_repo_dep_labels(bazel_text, dep_labels):
+                repo_n = s.lstrip("@").split("//", 1)[0].split(":", 1)[0]
+                if repo_n in incompat and f"@{repo_n}" not in blockers:
+                    blockers.append(f"@{repo_n}")
+    return sorted(blockers)
+
+
+def external_repo_blocked_test_remediation(
+    pkg_dir, test_desc="the Bazel test", blockers=()
+):
+    """Returns the shared remediation for a test blocked by a Fuchsia-incompatible external repo."""
+    pkg = pkg_dir.strip("/")
+    repo_txt = (
+        ", ".join(f"`{b}`" for b in blockers)
+        if blockers
+        else "the external repository"
+    )
+    return (
+        f"Keep {test_desc} and the other migrated targets in '{pkg}/BUILD.bazel', keep '{pkg}/BUILD.gn' "
+        f"dual-built with them synced below `## BAZEL2GN SENTINEL` (re-run `fx bazel2gn -d {pkg}`) so "
+        "the generated GN test copy runs in CQ, and do not list the Bazel test in any ancestor "
+        "`BUILD.bazel` `test_suite` or GN `bazel_test_suite` (omit its ancestor-suite `visibility`) "
+        f"while {repo_txt} cannot build for `@platforms//os:fuchsia`. Name the blocking repository "
+        "in the summary and list only exit-0 commands in `Test:` footers and "
+        "`CoderReport.test_footers`."
+    )
 
 
 def find_closing_delim(code, open_idx, open_ch="{", close_ch="}"):
