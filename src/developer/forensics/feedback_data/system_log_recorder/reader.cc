@@ -42,7 +42,7 @@ bool MatchesRepeat(std::string_view str) {
   }
 
   str.remove_prefix(kPrefix.size());
-  return !str.empty() && std::isdigit(str.front());
+  return !str.empty() && std::isdigit(static_cast<unsigned char>(str.front()));
 }
 
 // Splits message into 3 parts.
@@ -82,7 +82,7 @@ std::tuple<std::string_view, size_t, std::string_view> SplitRepeatedCount(
 
     std::string_view new_tail = tail;
     new_tail.remove_prefix(kPrefix.size());
-    if (new_tail.empty() || !std::isdigit(new_tail.front())) {
+    if (new_tail.empty() || !std::isdigit(static_cast<unsigned char>(new_tail.front()))) {
       break;
     }
 

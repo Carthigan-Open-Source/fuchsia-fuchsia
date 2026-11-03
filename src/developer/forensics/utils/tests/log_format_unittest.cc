@@ -191,6 +191,12 @@ INSTANTIATE_TEST_SUITE_P(WithVariousInputs, MatchesLogMessageTest,
                                  .expected = false,
                              },
                              {
+                                 // Non-ASCII bytes are negative when char is signed.
+                                 .test_name = "NonAsciiSeconds",
+                                 .input = "[\xd9\xa1.000][07559][07687]",
+                                 .expected = false,
+                             },
+                             {
                                  .test_name = "EndsInSeconds",
                                  .input = "[15604",
                                  .expected = false,

@@ -82,7 +82,7 @@ bool MatchesLogMessage(std::string_view str) {
 
   auto MatchDigitsPlus = [&str](const char c) {
     std::string_view new_str(str);
-    while (!new_str.empty() && std::isdigit(new_str.front())) {
+    while (!new_str.empty() && std::isdigit(static_cast<unsigned char>(new_str.front()))) {
       new_str.remove_prefix(1);
     }
 
