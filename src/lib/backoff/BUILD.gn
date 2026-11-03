@@ -35,6 +35,7 @@ source_set("backoff") {
   ]
   visibility = [
     ":*",
+    "//src/camera/bin/device_watcher:*",
     "//src/camera/lib/cobalt_logger:*",
     "//src/cobalt/bin/app:*",
     "//src/connectivity/weave/adaptation:*",

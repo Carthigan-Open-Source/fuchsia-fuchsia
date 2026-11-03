@@ -16,6 +16,7 @@ cc_library(
         "exponential_backoff.h",
     ],
     visibility = [
+        "//src/camera/bin/device_watcher:__pkg__",
         "//src/camera/lib/cobalt_logger:__pkg__",
         "//src/cobalt/bin/app:__pkg__",
         "//src/connectivity/weave/adaptation:__pkg__",
