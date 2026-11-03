@@ -11,3 +11,17 @@ exports_files(
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
 )
+
+test_suite(
+    name = "target_tests",
+    tests = [
+        "//src/ui/lib/focus_chain_provider:tests",
+    ],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [
+        "//src/ui/lib/yuv:host_tests",
+    ],
+)
