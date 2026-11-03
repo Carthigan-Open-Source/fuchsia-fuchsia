@@ -15,6 +15,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -77,6 +78,23 @@ class KeyFetcher {
 
     // Clock used to measure key rotation deadlines across system suspend.
     BootClock boot_clock;
+
+    // Remaining active key lifetime in UTC Unix seconds (measured on
+    // |system_clock|, >= 1 second) below which polling accelerates from
+    // |steady_state_interval| to |urgent_poll_interval|.
+    zx::duration urgent_expiry_threshold;
+
+    // Base interval on |boot_clock| (ZX_CLOCK_BOOT, > 0,
+    // <= |steady_state_interval|) between key fetches when an active dynamic
+    // key has less than |urgent_expiry_threshold| of remaining lifetime.
+    zx::duration urgent_poll_interval;
+
+    // Maximum uniform random jitter [-urgent_poll_jitter, +urgent_poll_jitter]
+    // (>= 0, < |urgent_poll_interval|) added to |urgent_poll_interval| after
+    // each successful key fetch, so devices whose fetches happen to align
+    // (for example, after reconnecting from a shared network outage) do not
+    // stay synchronized while polling urgently.
+    zx::duration urgent_poll_jitter;
   };
 
   // |dispatcher|, |http_client|, |shuffler_maker|, |analyzer_maker|, and
@@ -132,6 +150,7 @@ class KeyFetcher {
   static constexpr zx::duration kMaxRetryDelay = zx::hour(1);
 
   [[nodiscard]] bool IsOlderThanActiveKeys(const util::ParsedKeyset& keyset) const;
+  [[nodiscard]] bool IsActiveKeyExpiringSoon() const;
   [[nodiscard]] KeyFetchStatus FetchAndCachePublicKeys();
   void ApplyKeyset(util::ParsedKeyset keyset);
   void RunScheduledFetch();
@@ -139,6 +158,7 @@ class KeyFetcher {
   void CheckBootDeadlineAndFetch();
   [[nodiscard]] zx::duration ComputeInitialJitter() const;
   [[nodiscard]] zx::duration ComputeSteadyStateIntervalWithJitter() const;
+  [[nodiscard]] zx::duration ComputeUrgentIntervalWithJitter() const;
 
   async_dispatcher_t* const dispatcher_;
   const std::unique_ptr<lib::HTTPClient> http_client_;
@@ -157,6 +177,10 @@ class KeyFetcher {
   KeyFetchStatus last_fetch_status_ = KeyFetchStatus::kUninitialized;
   int64_t last_fetch_attempt_time_secs_ = 0;
   StatusObserver status_observer_;
+  std::optional<zx::time_boot> last_fetch_boot_time_;
+  // Jittered urgent polling delay drawn after the last successful fetch, so
+  // every poll wakeup clamps against the same deadline.
+  zx::duration urgent_poll_delay_;
   zx::time_boot target_boot_deadline_{0};
   async::TaskClosureMethod<KeyFetcher, &KeyFetcher::CheckBootDeadlineAndFetch> scheduled_task_{
       this};

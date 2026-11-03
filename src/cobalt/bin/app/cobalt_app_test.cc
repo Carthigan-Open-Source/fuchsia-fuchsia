@@ -641,6 +641,9 @@ class CobaltAppTest : public gtest::TestLoopFixture {
                                         .steady_state_jitter = zx::hour(2),
                                         .poll_interval = zx::hour(1),
                                         .boot_clock = zx::clock::get_boot,
+                                        .urgent_expiry_threshold = zx::hour(int64_t{24} * 7),
+                                        .urgent_poll_interval = zx::hour(1),
+                                        .urgent_poll_jitter = zx::min(10),
                                     })),
         cobalt_app_(
             context_provider_.TakeContext(), dispatcher(), lifecycle_.NewRequest(dispatcher()),
