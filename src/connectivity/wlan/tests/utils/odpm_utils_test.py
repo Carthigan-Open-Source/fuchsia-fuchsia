@@ -90,12 +90,12 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_os_exists: mock.MagicMock,
     ) -> None:
         mock_processor = mock_processor_class.return_value
-        # Mock processor returning Power_wlan with time-series samples [2.0, 3.0] (mean = 2.5W)
+        # Mock processor returning PowerAverage_wlan with duration-weighted mean 2.5W
         mock_processor.process_metrics.return_value = [
             metrics.TestCaseResult(
-                label="Power_wlan",
+                label="PowerAverage_wlan",
                 unit=metrics.Unit.watts,
-                values=[2.0, 3.0],
+                values=[2.5],
             )
         ]
 
@@ -129,9 +129,9 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
 
         results = odpm_utils.get_odpm_measurements("/tmp/odpm_trace.fxt")
 
-        # We should have the original Power_wlan and the calculated TotalEnergy_Joules_wlan
+        # We should have the original PowerAverage_wlan and the calculated TotalEnergy_Joules_wlan
         self.assertEqual(len(results), 2)
-        self.assertEqual(results[0].label, "Power_wlan")
+        self.assertEqual(results[0].label, "PowerAverage_wlan")
         self.assertEqual(results[1].label, "TotalEnergy_Joules_wlan")
 
         # Duration is 2 seconds, mean power is 2.5W -> TotalEnergy is 5.0 Joules
@@ -148,11 +148,16 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Verifies get_odpm_measurements using the real OdpmPowerMetricsProcessor (unmocked).
 
-        The metric label "Power_wlan" is expected because the processor is initialized
+        The metric label "PowerAverage_wlan" is expected because the processor is initialized
         with sum_rails={"wlan": [rail]}, where "wlan" specifies the group metric name.
         This unmocked test verifies that OdpmPowerMetricsProcessor indeed generates
-        "Power_wlan" as expected and ensures any future processing or label updates are caught.
+        "PowerAverage_wlan" as expected and ensures any future processing or label updates are caught.
         """
+        # Non-uniform intervals:
+        #   t=1s: 1000mW (1.0W)
+        #   t=2s (dt=1s): 2000mW (2.0W) -> 2.0 J
+        #   t=5s (dt=3s): 4000mW (4.0W) -> 12.0 J
+        # Duration-weighted mean power = (2.0 + 12.0) / 4.0 = 3.5W, TotalEnergy = 14.0 J
         event1 = trace_model.CounterEvent(
             id=None,
             base=trace_model.Event(
@@ -161,7 +166,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
                 start=trace_time.TimePoint(1000000000),
                 pid=0,
                 tid=0,
-                args={"mW": 2000},
+                args={"mW": 1000},
             ),
         )
         event2 = trace_model.CounterEvent(
@@ -169,10 +174,21 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
             base=trace_model.Event(
                 category="power",
                 name="wlan_bt_odpm_rail",
-                start=trace_time.TimePoint(3000000000),
+                start=trace_time.TimePoint(2000000000),
                 pid=0,
                 tid=0,
-                args={"mW": 3000},
+                args={"mW": 2000},
+            ),
+        )
+        event3 = trace_model.CounterEvent(
+            id=None,
+            base=trace_model.Event(
+                category="power",
+                name="wlan_bt_odpm_rail",
+                start=trace_time.TimePoint(5000000000),
+                pid=0,
+                tid=0,
+                args={"mW": 4000},
             ),
         )
 
@@ -181,7 +197,9 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
                 trace_model.Process(
                     pid=0,
                     threads=[
-                        trace_model.Thread(tid=0, events=[event1, event2])
+                        trace_model.Thread(
+                            tid=0, events=[event1, event2, event3]
+                        )
                     ],
                 )
             ],
@@ -191,12 +209,12 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
 
         results = odpm_utils.get_odpm_measurements("/tmp/odpm_trace.fxt")
 
-        # Verify real OdpmPowerMetricsProcessor produced Power_wlan and get_odpm_measurements produced TotalEnergy
+        # Verify real OdpmPowerMetricsProcessor produced PowerAverage_wlan and get_odpm_measurements produced TotalEnergy
         self.assertEqual(len(results), 2)
-        self.assertEqual(results[0].label, "Power_wlan")
-        self.assertEqual(results[0].values, (2.0, 3.0))
+        self.assertEqual(results[0].label, "PowerAverage_wlan")
+        self.assertEqual(results[0].values, (3.5,))
         self.assertEqual(results[1].label, "TotalEnergy_Joules_wlan")
-        self.assertEqual(results[1].values, (5.0,))
+        self.assertEqual(results[1].values, (14.0,))
 
     @mock.patch("os.path.exists", return_value=True)
     @mock.patch("os.remove")
@@ -214,7 +232,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_stop_trace.return_value = "/tmp/test_dir/odpm_trace.fxt"
         expected_metrics = [
             metrics.TestCaseResult(
-                label="Power_wlan",
+                label="PowerAverage_wlan",
                 unit=metrics.Unit.watts,
                 values=[2.5],
             )
@@ -275,7 +293,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_stop_trace.return_value = "/tmp/test_dir/odpm_trace.fxt"
         expected_metrics = [
             metrics.TestCaseResult(
-                label="Power_wlan",
+                label="PowerAverage_wlan",
                 unit=metrics.Unit.watts,
                 values=[2.5],
             )

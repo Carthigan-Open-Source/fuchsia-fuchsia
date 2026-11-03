@@ -104,11 +104,12 @@ class OdpmPowerMetricsProcessor(trace_metrics.MetricsProcessor):
     "<rail>_odpm_rail" with power readings in "mW" args), computes per-rail
     power usage metrics in Watts for the selected rails.
 
-    When `aggregates_only` is False, metrics for individual rails are labeled
-    `Power_rail_<rail>` and metrics for `sum_rails` groups are labeled
-    `Power_<group_name>`, containing raw sample series. When `aggregates_only`
-    is True, single-value duration-weighted average metrics are emitted as
-    `PowerAverage_rail_<rail>` and `PowerAverage_<group_name>`.
+    When `aggregates_only` is True (the default), single-value duration-weighted
+    average metrics are emitted as `PowerAverage_rail_<rail>` and
+    `PowerAverage_<group_name>`. When `aggregates_only` is False, metrics for
+    individual rails are labeled `Power_rail_<rail>` and metrics for
+    `sum_rails` groups are labeled `Power_<group_name>`, containing raw sample
+    series.
     """
 
     FREEFORM_METRICS_FILENAME: str = "odpm_power"
@@ -120,7 +121,7 @@ class OdpmPowerMetricsProcessor(trace_metrics.MetricsProcessor):
             Mapping[str, Iterable[str] | Callable[[str], bool]] | None
         ) = None,
         all_rails: bool = False,
-        aggregates_only: bool = False,
+        aggregates_only: bool = True,
     ) -> None:
         """Constructor.
 
@@ -140,9 +141,10 @@ class OdpmPowerMetricsProcessor(trace_metrics.MetricsProcessor):
                 Reports metrics with suffix `<group_name>`.
             all_rails: When True, reports metrics for all ODPM rails present in
                 the trace in sorted order. Mutually exclusive with `rails`.
-            aggregates_only: When True, emits a single duration-weighted
-                `PowerAverage_<suffix>` metric per rail or `sum_rails` group
-                instead of multi-sample `Power_<suffix>` series.
+            aggregates_only: When True (default), emits a single
+                duration-weighted `PowerAverage_<suffix>` metric per rail or
+                `sum_rails` group instead of multi-sample `Power_<suffix>`
+                series.
 
         Raises:
             ValueError: If none of `rails`, `all_rails`, or `sum_rails` are

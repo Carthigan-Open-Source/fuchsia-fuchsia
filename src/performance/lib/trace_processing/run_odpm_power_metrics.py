@@ -68,11 +68,11 @@ def main() -> None:
         help="Test suite name to embed in fuchsiaperf.json (default: Manual).",
     )
     parser.add_argument(
-        "--aggregates-only",
+        "--raw-samples",
         action="store_true",
         help=(
-            "Emit single duration-weighted PowerAverage_<suffix> metrics "
-            "instead of raw sample series."
+            "Emit raw sample series (Power_<suffix>) instead of "
+            "duration-weighted PowerAverage_<suffix> metrics."
         ),
     )
     args = parser.parse_args()
@@ -114,7 +114,7 @@ def main() -> None:
         rails=args.rails or (),
         sum_rails=sum_rails,
         all_rails=args.all_rails or args.list_rails,
-        aggregates_only=args.aggregates_only,
+        aggregates_only=not args.raw_samples,
     )
 
     if args.path_to_trace.endswith(".json"):

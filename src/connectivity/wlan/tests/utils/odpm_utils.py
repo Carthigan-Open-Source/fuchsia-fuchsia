@@ -126,20 +126,20 @@ def get_odpm_measurements(
 ) -> list[metrics.TestCaseResult]:
     """Parses an ODPM trace file from a single test run and returns its power and energy metrics.
 
-    Both returned `TestCaseResult` objects (`Power_wlan` and
+    Both returned `TestCaseResult` objects (`PowerAverage_wlan` and
     `TotalEnergy_Joules_wlan`) are generated together for a single test run.
-    In `Power_wlan`, `values` contains the time-series power samples (in Watts)
-    collected over that single test run, while `TotalEnergy_Joules_wlan`
+    In `PowerAverage_wlan`, `values` contains the single duration-weighted mean
+    power (in Watts) over that single test run, while `TotalEnergy_Joules_wlan`
     contains a single value for the total energy (in Joules) consumed during
     that same test run.
 
     Example returned results for a single test:
         [
             metrics.TestCaseResult(
-                label="Power_wlan",
+                label="PowerAverage_wlan",
                 unit=metrics.Unit.watts,
-                values=[1.25, 2.40, 1.85, 2.10],
-                doc="ODPM power usage samples for rails wlan_bt",
+                values=[1.90],
+                doc="ODPM average power usage for rails wlan_bt",
             ),
             metrics.TestCaseResult(
                 label="TotalEnergy_Joules_wlan",
@@ -157,7 +157,9 @@ def get_odpm_measurements(
     model = trace_importing.create_model_from_trace_file_path(
         trace_path, without_json_conversion=True
     )
-    processor = odpm_power.OdpmPowerMetricsProcessor(sum_rails={"wlan": [rail]})
+    processor = odpm_power.OdpmPowerMetricsProcessor(
+        sum_rails={"wlan": [rail]},
+    )
     results = list(processor.process_metrics(model))
 
     # Calculate trace duration using the first and last ODPM events
@@ -174,14 +176,14 @@ def get_odpm_measurements(
         duration_sec = (max(timestamps) - min(timestamps)) / 1e9
 
         power_result = next(
-            (r for r in results if r.label == "Power_wlan"),
+            (r for r in results if r.label == "PowerAverage_wlan"),
             None,
         )
         if power_result and power_result.values:
-            mean_power_val = sum(power_result.values) / len(power_result.values)
+            mean_power_val = power_result.values[0]
             if mean_power_val > 0.0:
                 # Append the calculated total energy (in Joules) to `results`
-                # alongside the `Power_wlan` (Watts) metric returned by
+                # alongside the `PowerAverage_wlan` (Watts) metric returned by
                 # `processor.process_metrics(model)` above.
                 results.append(
                     metrics.TestCaseResult(

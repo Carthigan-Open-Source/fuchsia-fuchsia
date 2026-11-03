@@ -120,7 +120,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     ) -> None:
         """Helper to extract mean power from ODPM results and assert against budget."""
         for r in metrics_results:
-            if getattr(r, "label", None) == "Power_wlan":
+            if getattr(r, "label", None) == "PowerAverage_wlan":
                 power_result = r
                 break
         else:
@@ -128,9 +128,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         if not power_result or not power_result.values:
             raise signals.TestFailure("No power data collected from ODPM.")
 
-        samples = power_result.values
-
-        avg_power = sum(samples) / len(samples)
+        avg_power = power_result.values[0]
         _LOGGER.info(f"Calculated Mean Power: {avg_power:.3f} W")
         assert_less(
             avg_power,

@@ -165,7 +165,8 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         """Verifies metrics calculation only for selected rails in order."""
         model = self.construct_trace_model()
         processor = odpm_power.OdpmPowerMetricsProcessor(
-            rails=["gpu", "cpu_big"]
+            rails=["gpu", "cpu_big"],
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
 
@@ -188,7 +189,10 @@ class OdpmPowerMetricsTest(unittest.TestCase):
     def test_process_metrics_all_rails(self) -> None:
         """Verifies all_rails=True reports metrics for all available rails in sorted order."""
         model = self.construct_trace_model()
-        processor = odpm_power.OdpmPowerMetricsProcessor(all_rails=True)
+        processor = odpm_power.OdpmPowerMetricsProcessor(
+            all_rails=True,
+            aggregates_only=False,
+        )
         results = processor.process_metrics(model)
 
         expected = [
@@ -241,7 +245,8 @@ class OdpmPowerMetricsTest(unittest.TestCase):
             )
 
         processor = odpm_power.OdpmPowerMetricsProcessor(
-            sum_rails={"compute": ["cpu_big", "gpu"]}
+            sum_rails={"compute": ["cpu_big", "gpu"]},
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
         self.assertEqual(
@@ -276,7 +281,8 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         """Verifies sample-by-sample sum across specific lists of rails in sum_rails."""
         model = self.construct_trace_model()
         processor = odpm_power.OdpmPowerMetricsProcessor(
-            sum_rails={"compute": ["cpu_big", "gpu"]}
+            sum_rails={"compute": ["cpu_big", "gpu"]},
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
 
@@ -312,6 +318,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         processor = odpm_power.OdpmPowerMetricsProcessor(
             all_rails=True,
             sum_rails={"all_rails_except_battery": lambda r: r != "battery"},
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
 
@@ -389,7 +396,8 @@ class OdpmPowerMetricsTest(unittest.TestCase):
             key=lambda event: event.name, reverse=True
         )
         processor = odpm_power.OdpmPowerMetricsProcessor(
-            rails=lambda r: r != "gpu"
+            rails=lambda r: r != "gpu",
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
 
@@ -433,6 +441,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=non_battery_rails,
             sum_rails={"all_rails_except_battery": non_battery_rails},
+            aggregates_only=False,
         )
         results = processor.process_metrics(model)
 
@@ -589,7 +598,6 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
             sum_rails={"all_rails_except_battery": lambda r: r != "battery"},
-            aggregates_only=True,
         )
         results = processor.process_metrics(model)
         filename, freeform = processor.process_freeform_metrics(model)
@@ -667,7 +675,6 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         )
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
-            aggregates_only=True,
         )
         results = processor.process_metrics(single_model)
         _, freeform = processor.process_freeform_metrics(single_model)
@@ -715,7 +722,6 @@ class OdpmPowerMetricsTest(unittest.TestCase):
         )
         processor = odpm_power.OdpmPowerMetricsProcessor(
             rails=["battery"],
-            aggregates_only=True,
         )
         results = processor.process_metrics(model)
         _, freeform = processor.process_freeform_metrics(model)
@@ -729,10 +735,7 @@ class OdpmPowerMetricsTest(unittest.TestCase):
 
     def test_aggregates_only_empty_model(self) -> None:
         """Verifies missing rail handling on an empty trace model."""
-        processor = odpm_power.OdpmPowerMetricsProcessor(
-            rails=["battery"],
-            aggregates_only=True,
-        )
+        processor = odpm_power.OdpmPowerMetricsProcessor(rails=["battery"])
         empty_model = trace_model.Model([], {})
 
         self.assertEqual(processor.process_metrics(empty_model), [])
@@ -769,7 +772,6 @@ class OdpmPowerMetricsTest(unittest.TestCase):
                 "explicit_group": ["battery", "cpu_big"],
                 "predicate_group": lambda r: r != "battery",
             },
-            aggregates_only=True,
         )
 
         self.assertEqual(
