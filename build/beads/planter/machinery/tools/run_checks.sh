@@ -175,8 +175,12 @@ MACRO_ATTR_EQUIVALENTS = {
     "args": ("test_args",),
     "args_source_root": ("args_crate_root",),
     "args_sources": ("args_srcs",),
+    "extra_args": ("test_args", "args"),
     "features": ("crate_features",),
     "inputs": ("compile_data",),
+    "libraries": ("deps",),
+    "library_deps": ("deps",),
+    "main_source": ("main", "srcs"),
     "output_name": ("output_name", "binary_name", "idk_name", "crate_name"),
     "public": ("hdrs",),
     "rustenv": ("rustc_env",),
@@ -191,13 +195,15 @@ MACRO_ATTR_EQUIVALENTS = {
 
 # Host-only Starlark macros/rules that apply host constraints internally and do not
 # take explicit `target_compatible_with = HOST_OS_CONSTRAINTS` in BUILD.bazel.
+# Note: `host_py_test` (`legacy_host_py_test`) forwards `**kwargs` to its inner
+# `py_binary` without setting `target_compatible_with` or `tags = ["manual"]`, so it
+# requires `target_compatible_with = HOST_OS_CONSTRAINTS`.
 IMPLICIT_HOST_ONLY_MACROS = {
     "cc_binary_host_tool",
     "ffx_plugin",
     "ffx_tool",
     "go_binary_host_tool",
     "host_go_test",
-    "host_py_test",
     "host_rustc_test",
     "host_shac_test",
     "host_test",
@@ -1066,8 +1072,9 @@ def _is_cross_lang_rust_dep_on_non_rust_target(wdir, rel_bz, tname, gn_canon, ba
 
 
 # Check whether dep_alignment WARNING is a verified label-normalization, pure GN
-# forwarding-group expansion, conditional select(), @bazel2gn:path_overwrite, or
-# @bazel2gn:raw_attribute false positive.
+# Check whether dep_alignment WARNING is a verified label-normalization, pure GN
+# forwarding-group expansion, conditional select(), Python library_deps/libraries rename,
+# @bazel2gn:path_overwrite, or @bazel2gn:raw_attribute false positive.
 def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
     """Returns (target_name, kind) when unmatched GN/Bazel dep lists are equivalent."""
     if finding.get("category") != "dep_alignment":
@@ -1093,6 +1100,20 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
             return (tname, "conditional_select")
         if _is_sentinel_synced_go_target_in_wdir(wdir, rel_bz, pkg_rel, tname):
             return (tname, "go_strict_deps")
+        if bz_canon and None not in bz_canon and wdir:
+            base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+            py_gn_items = []
+            for gt in pcl.extract_gn_targets(base_gn):
+                if gt["name"] != tname:
+                    continue
+                for dm in re.finditer(
+                    r"(?<![\w.])(?:library_deps|libraries|deps|public_deps)\s*\+?=\s*\[([^\]]*)\]",
+                    gt["clean_body"],
+                ):
+                    py_gn_items.extend(re.findall(r'"([^"]+)"', dm.group(1)))
+            py_gn_canon = [_canon_dep_label(s, pkg_rel) for s in py_gn_items]
+            if py_gn_canon and None not in py_gn_canon and set(py_gn_canon) == set(bz_canon):
+                return (tname, "slash_or_shorthand")
         return None
     m = DEP_ALIGN_UNMATCHED_RE.match(finding.get("message", ""))
     if not m:

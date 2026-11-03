@@ -2867,15 +2867,15 @@ for rel_path, full_path in bazel_files:
                 ).read()
             except OSError:
                 pass
-        # Legacy wrapper macros that forward **kwargs (such as host_go_test -> go_test)
-        # accept target_compatible_with for bazel2gn `if (is_host)` parity; symbolic
-        # macros that drop/omit target_compatible_with are caught dynamically below.
+        # Legacy wrapper macros that forward **kwargs (such as host_go_test -> go_test and
+        # legacy_host_py_test -> py_binary) accept/require target_compatible_with for host
+        # constraint parity; symbolic macros that drop/omit target_compatible_with are caught
+        # dynamically below.
         forbid_tcw_macros = {
             "ffx_plugin",
             "idk_ffx_tool",
             "host_rustc_test",
             "wrap_host_rust_test",
-            "host_py_test",
             "host_cc_test",
             "host_shac_test",
         } | resolve_workspace_forbid_tcw_macros(tree_node)
@@ -3119,7 +3119,11 @@ for rel_path, full_path in bazel_files:
             "go_library",
             "go_binary",
             "go_binary_host_tool",
+            "py_library",
+            "py_binary",
         }
+        if "host_py_test" not in forbid_tcw_macros:
+            host_lib_bin_rules.add("host_py_test")
         if is_dual_build_pkg:
             host_lib_bin_rules.add("idk_go_binary_host_tool")
         for stmt_node in tree_node.body:
