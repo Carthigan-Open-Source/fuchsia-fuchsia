@@ -2068,7 +2068,7 @@ async fn test_governor_votes_attributed_by_name() -> Result<()> {
         governors: {
             var FAKE_GOVERNOR_NAME: {
                 url: FAKE_GOVERNOR_URL,
-                running: true,
+                state: "running",
                 restarts: 0u64,
             },
         },
