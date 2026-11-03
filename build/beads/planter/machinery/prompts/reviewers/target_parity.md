@@ -26,21 +26,24 @@ emit findings to re-litigate rules owned by passing checks:
   `host_test_data` `runtime_dir` path fallbacks).
 
 ## 1. Target Completeness & Dual-Build Sentinel Sync
-1. **Complete Migration of Convertible Targets**:
-   - Reject (`passed=false`) any `bazel2gn`-convertible target (`fx_cc_library`, `cc_library`,
-     `fx_cc_library_headers`, `fx_cc_binary`, `fx_cc_test_binary`, `cc_binary`, `rustc_library`,
-     `rustc_binary`, `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_binary`,
-     `fidl_library`, `zither_fidl_library`, `fuchsia_structured_config_rust_lib`,
-     `fx_component_manifest`, `fx_compiled_manifest`, `fx_component`, `ffx_plugin`, `idk_cc_*`) left hand-written
-     above `## BAZEL2GN SENTINEL` in `BUILD.gn` or annotated with `# @bazel2gn:skip` in
-     `BUILD.bazel` when its dependencies are available in Bazel.
+1. **Complete Migration of Convertible Targets (No Partial Directory Migrations)**:
+   - All non-dead targets and tests in `BUILD.gn` must be migrated together. Reject (`passed=false`)
+     any `bazel2gn`-convertible target (`fx_cc_library`, `cc_library`, `fx_cc_library_headers`,
+     `fx_cc_binary`, `fx_cc_test_binary`, `cc_binary`, `rustc_library`, `rustc_binary`,
+     `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_binary`, `fidl_library`,
+     `zither_fidl_library`, `fuchsia_structured_config_rust_lib`, `fx_component_manifest`,
+     `fx_compiled_manifest`, `fx_component`, `ffx_plugin`, `idk_cc_*`), test binary, or test package
+     left hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` or annotated with `# @bazel2gn:skip`
+     in `BUILD.bazel` (including partial migrations that leave targets or tests above the sentinel
+     due to unmigrated external dependencies; when out-of-scope upstream deps block any target or
+     test, the entire directory must remain unmigrated).
    - Valid `# @bazel2gn:skip` exceptions on non-test targets:
      * A non-test binary or component consumed only by a Bazel-only `fx_package` (which
        `bazel2gn` does not translate).
      * A host binary wrapped by a pre-sentinel `bazel_host_tool()` target in `BUILD.gn`.
      * A package-private `testonly` helper consumed only by Bazel-only tests in the same package.
-     * A target genuinely blocked by unmigrated external GN-only deps or a GN-only construct that
-       no `@bazel2gn` annotation can express (explained in a comment and the coder summary).
+     * A target using a local GN-only construct that no `@bazel2gn` annotation can express
+       (explained in a comment and the coder summary/`disputed_findings`).
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
    - **Case 1**: When all non-test targets have no remaining GN consumers and all tests wire into
      an ancestor `BUILD.bazel` `test_suite`, `BUILD.gn` is deleted (`git rm`) and callers updated.
@@ -51,7 +54,7 @@ emit findings to re-litigate rules owned by passing checks:
    - **Package-Only `BUILD.bazel` Exception**: `bazel2gn` does not translate non-test `fx_package`,
      `fx_unittest_component` outside a test `fx_package`, or `resource`. If `BUILD.bazel` defines
      only Bazel-only `fx_package`/test targets with no GN consumers while `BUILD.gn` retains only
-     GN-only targets (`bazel_test_suite`, `group("tests")`, or a GN-blocked test/library),
+     GN-only targets (`bazel_test_suite` or `group("tests")`),
      `BUILD.gn` must NOT have `## BAZEL2GN SENTINEL`.
 
 ## 2. Source, Attribute, Flag & Condition Equivalence
@@ -118,8 +121,9 @@ emit findings to re-litigate rules owned by passing checks:
      `host_rustc_test`, which is `# @bazel2gn:skip` in dual builds since bazel2gn cannot
      translate `test_data`; flag such targets in `data`), accepting
      minimal `#[cfg(test)]`/test-file `<dest_dir>/...` path fallbacks when tests hardcoded GN
-     `../../<pkg>/...` or `current_exe()` paths; keep a standalone GN test above the sentinel only
-     when blocked by unmigratable GN-only targets/features.
+     `../../<pkg>/...` or `current_exe()` paths. Reject (`passed=false`) partial migrations that
+     leave standalone GN tests or test packages above the sentinel due to unmigrated external
+     dependencies.
    - **Valid `# @bazel2gn:skip` conditions on tests in Case 2**: Reject (`passed=false`)
      `# @bazel2gn:skip` on a test rule or attribute (`with_unit_tests`, `with_host_unit_tests`,
      `test_deps`) UNLESS one of these 5 conditions holds:

@@ -18,23 +18,24 @@ set -euo pipefail
 #    above `## BAZEL2GN SENTINEL` when a target of the same name is defined in BUILD.bazel or
 #    should be generated below the sentinel by `fx bazel2gn` (except `inputs`-only GN
 #    `source_set` wrappers for non-code files and pre-existing pre-sentinel targets in
-#    ancillary packages outside `PLANTER_TARGET_DIRS`). bazel2gn generates the GN copy of
-#    a Bazel test, so a hand-written GN test (`rustc_test`, `go_test`) above the sentinel is
-#    duplicate_test_above_sentinel (error) when BUILD.bazel defines the same test (name, output
-#    name or `rustc_*` `<name>_test`), gn_test_not_migrated (error) when the standalone/host
-#    `rustc_test` or `go_test` uses no GN-only features and all of its dependencies have Bazel
-#    targets (in the working tree or on `origin/main`), otherwise gn_test_kept_above_sentinel
-#    (info: allowed while Bazel cannot build or run it yet).
+#    ancillary packages outside `PLANTER_TARGET_DIRS`). Partial directory migrations that leave
+#    targets above the sentinel due to unmigrated external dependencies are rejected. bazel2gn
+#    generates the GN copy of a Bazel test, so a hand-written GN test (`rustc_test`, `go_test`,
+#    `test`, `cc_test_executable`) above the sentinel is duplicate_test_above_sentinel (error)
+#    when BUILD.bazel defines the same test (name, output name or `rustc_*` `<name>_test`), or
+#    gn_test_not_migrated (error) whenever a test binary target remains above the sentinel
+#    without being migrated to BUILD.bazel.
 # 3. gn_test_package_not_migrated / duplicate_gn_test_package (error): when the checkout has
 #    `//build/bazel/rules/testing:fx_test.bzl`, flags a GN `fuchsia_unittest_package` /
-#    `fuchsia_test_package` that only packages C/C++ tests Bazel can build (a BUILD.bazel
-#    cc/fx_cc binary, or a GN test executable with only C/C++ sources whose deps all have a
-#    Bazel build) and uses nothing Bazel device tests cannot express yet (other test_specs than
-#    log_settings.max_severity, test_type, subpackages, data_deps, ...), or that duplicates a
-#    Bazel `fx_package`. Rust device tests migrate the same way (explicit `.cml` with the Rust
-#    test runner shard, `fx_packaged_binary` of the `rustc_*` `:<name>_test` or a `rustc_test`).
-#    Tests whose language is unknown never trigger it. A GN package named `<bazel package>-gn`
-#    is the hand-written GN copy of a Bazel test package and is not flagged.
+#    `fuchsia_test_package` that packages C/C++ or Rust tests and uses nothing Bazel device
+#    tests cannot express yet (other test_specs than log_settings.max_severity, test_type,
+#    subpackages, data_deps, ...), or that duplicates a Bazel `fx_package`. Rust device tests
+#    migrate the same way (explicit `.cml` with the Rust test runner shard,
+#    `fx_packaged_binary` of the `rustc_*` `:<name>_test` or a `rustc_test`). Tests whose
+#    language is unknown never trigger it, and test packages are not skipped when kept in GN
+#    due to unmigrated external dependencies (unavoidable local exceptions must be reported via
+#    `disputed_findings`). A GN package named `<bazel package>-gn` is the hand-written GN copy
+#    of a Bazel test package and is not flagged.
 # 4. defs_bzl_reexport_load (error): flags any BUILD.bazel `load()` from a `*:defs.bzl` file
 #    (such as `//build/bazel/rules/rust:defs.bzl` or `@rules_cc//cc:defs.bzl`) of a symbol that
 #    `defs.bzl` only re-exports from another `.bzl` file in the same directory. Symbols defined
@@ -94,8 +95,10 @@ set -euo pipefail
 # 14. gcc_compiler_select (warning): a new `@rules_cc//cc/compiler:gcc` select() branch, which
 #     never matches because Fuchsia has no GCC toolchain in Bazel.
 # 15. missing_target_bazel_file (error) / target_blocked_by_unmigrated_deps (info): requires an
-#     assigned target directory with BUILD.gn to define BUILD.bazel unless every convertible or
-#     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope.
+#     assigned target directory with BUILD.gn to define BUILD.bazel unless any convertible or
+#     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope or
+#     GN-blocked constructs (complete-directory unblocking is required before migrating a
+#     directory).
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -226,9 +229,9 @@ FX_MANIFEST_RULE_TO_GN = {
 }
 
 # A hand-written GN test above the sentinel either duplicates the GN copy bazel2gn generates
-# from the Bazel test or is a GN-only test, never an unmigrated convertible library
-# (duplicate_test_above_sentinel / gn_test_kept_above_sentinel).
-GN_TEST_TEMPLATES = {"rustc_test", "go_test"}
+# from the Bazel test or is an unmigrated GN test binary target
+# (duplicate_test_above_sentinel / gn_test_not_migrated).
+GN_TEST_TEMPLATES = {"rustc_test", "go_test", "test", "cc_test_executable"}
 
 BAZEL_TEST_RULES = {
     "rustc_test",
@@ -837,19 +840,11 @@ def gn_hand_written_text(text):
     return text[: m.start()] if m else text
 
 
-# Check whether a pre-sentinel GN target is a testonly binary or helper library
-# consumed by a GN test or test package/component kept above the sentinel.
+# Check whether a pre-sentinel GN component or manifest target is consumed only by a
+# testonly fuchsia_package kept above the sentinel.
 def is_packaged_testonly_gn_binary(gname, gtmpl, gbody, pre_targets, bazel_names):
     if gname in bazel_names:
         return False
-    pkg_tmpls = (
-        "fuchsia_unittest_package",
-        "fuchsia_test_package",
-        "fuchsia_test_component",
-        "fuchsia_unittest_component",
-        "fuchsia_component",
-        "bootfs_test",
-    )
     only_test_pkg_tmpls = (
         "fuchsia_unittest_package",
         "fuchsia_test_package",
@@ -857,14 +852,6 @@ def is_packaged_testonly_gn_binary(gname, gtmpl, gbody, pre_targets, bazel_names
         "fuchsia_unittest_component",
         "bootfs_test",
     )
-    non_test_consumer_tmpls = (
-        "fuchsia_package",
-        "fuchsia_package_with_single_component",
-        "fuchsia_structured_config_rust_lib",
-    )
-    test_consumer_tmpls = pkg_tmpls + ("rustc_test", "go_test", "test", "executable")
-    ref_re = re.compile(r'"(?::|//' + re.escape(target_dir) + r':)' + re.escape(gname) + r'(?:"|\()') if target_dir else re.compile(r'":' + re.escape(gname) + r'(?:"|\()')
-    short_ref_re = re.compile(r'":' + re.escape(gname) + r'(?:"|\()')
     if gtmpl in (
         "fuchsia_component",
         "fuchsia_component_manifest",
@@ -910,21 +897,6 @@ def is_packaged_testonly_gn_binary(gname, gtmpl, gbody, pre_targets, bazel_names
                     queue_c.append(pname)
         if saw_test_or_blocked_consumer and not saw_non_test_consumer:
             return True
-    if not re.search(r"\btestonly\s*=\s*true\b", gbody):
-        return False
-    if gtmpl in ("executable", "rustc_binary", "go_binary", "python_binary", "fuchsia_component", "fuchsia_component_manifest"):
-        return any(
-            ptmpl in pkg_tmpls and (short_ref_re.search(pbody) or ref_re.search(pbody))
-            for ptmpl, _, pbody in pre_targets.values()
-        )
-    if gtmpl in ("rustc_library", "source_set", "static_library", "go_library", "python_library"):
-        return any(
-            pname != gname
-            and pname not in bazel_names
-            and ptmpl in test_consumer_tmpls
-            and (short_ref_re.search(pbody) or ref_re.search(pbody))
-            for pname, (ptmpl, _, pbody) in pre_targets.items()
-        )
     return False
 
 
@@ -1158,6 +1130,70 @@ def is_gn_component_target_blocked(
     return False
 
 
+# Check whether a dependency's BUILD.bazel defines the target directly
+# or via a macro that generates <base>_<suffix> sub-targets (such as
+# fidl_library language bindings), rather than unrelated exports_files.
+# Packages where both BUILD.gn and a partial or exports_files-only BUILD.bazel
+# exist (such as //src/devices/bin/driver_runtime:driver_runtime when BUILD.bazel
+# only has exports_files) still count as unmigrated when the referenced target is
+# defined pre-sentinel in BUILD.gn. Legacy OOT BUILD.bazel files that depend on
+# @fuchsia_sdk// while their BUILD.gn has no BAZEL2GN SENTINEL or bazel_* bridge
+# are not usable under --config=fuchsia_platform and count as unmigrated.
+def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path):
+    if "@fuchsia_sdk//" in dep_bz_txt and os.path.isfile(dep_gn_path):
+        try:
+            gn_raw = open(dep_gn_path, encoding="utf-8").read()
+            if not any(
+                tok in gn_raw
+                for tok in (
+                    "BAZEL2GN SENTINEL",
+                    "bazel_test_suite",
+                    "bazel_fuchsia_package",
+                    "bazel_host_tool",
+                    "bazel_ffx_tool",
+                )
+            ):
+                return False
+        except Exception:
+            pass
+    norm_target = dep_target.replace("-", "_")
+    bz_names = [
+        m.group(1)
+        for m in re.finditer(r'\bname\s*=\s*"([^"]+)"', dep_bz_txt)
+    ]
+    gn_defined = set()
+    if os.path.isfile(dep_gn_path):
+        try:
+            gn_pre = open(dep_gn_path, encoding="utf-8").read().split(
+                "BAZEL2GN SENTINEL"
+            )[0]
+            gn_defined = {
+                m.group(1)
+                for m in re.finditer(
+                    r'\b(?!bazel_)[a-zA-Z_][a-zA-Z0-9_]*\s*\(\s*"([^"]+)"\s*\)',
+                    gn_pre,
+                )
+            }
+        except Exception:
+            pass
+    if any(
+        n == dep_target or n.replace("-", "_") == norm_target
+        for n in bz_names
+    ):
+        return True
+    if (
+        dep_target.endswith("_rust_next")
+        or dep_target.endswith("_rust_fdomain_next")
+        or dep_target in gn_defined
+    ):
+        return False
+    return any(
+        dep_target.startswith(n + "_")
+        or norm_target.startswith(n.replace("-", "_") + "_")
+        for n in bz_names
+    )
+
+
 # Inspect a pre-sentinel GN target's local and external dependencies for unmigrated
 # packages, declare_args() packages, and GN-only constructs that block Bazel conversion.
 def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
@@ -1195,69 +1231,14 @@ def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
                 or (
                     ltmpl not in CONVERTIBLE_GN_TEMPLATES
                     and ltmpl not in GN_TEST_TEMPLATES
-                    and ltmpl != "group"
+                    and ltmpl not in GN_CC_TEST_TEMPLATES
+                    and ltmpl not in GN_TEST_PACKAGE_TEMPLATES
+                    and ltmpl not in ("group", "fuchsia_test_component", "fuchsia_unittest_component")
                 )
             ):
                 gn_blocked_dep = True
             else:
                 body_queue.append(lbody)
-        # Check whether a dependency's BUILD.bazel defines the target directly
-        # or via a macro that generates <base>_<suffix> sub-targets (such as
-        # fidl_library language bindings), rather than unrelated exports_files.
-        # Legacy OOT BUILD.bazel files that depend on @fuchsia_sdk// while their
-        # BUILD.gn has no BAZEL2GN SENTINEL or bazel_* bridge are not usable
-        # under --config=fuchsia_platform and count as unmigrated.
-        def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path):
-            if "@fuchsia_sdk//" in dep_bz_txt and os.path.isfile(dep_gn_path):
-                try:
-                    gn_raw = open(dep_gn_path, encoding="utf-8").read()
-                    if not any(
-                        tok in gn_raw
-                        for tok in (
-                            "BAZEL2GN SENTINEL",
-                            "bazel_test_suite",
-                            "bazel_fuchsia_package",
-                            "bazel_host_tool",
-                            "bazel_ffx_tool",
-                        )
-                    ):
-                        return False
-                except Exception:
-                    pass
-            norm_target = dep_target.replace("-", "_")
-            bz_names = [
-                m.group(1)
-                for m in re.finditer(r'\bname\s*=\s*"([^"]+)"', dep_bz_txt)
-            ]
-            if any(
-                n == dep_target or n.replace("-", "_") == norm_target
-                for n in bz_names
-            ):
-                return True
-            if dep_target.endswith("_rust_next"):
-                return False
-            gn_defined = set()
-            if os.path.isfile(dep_gn_path):
-                try:
-                    gn_pre = open(dep_gn_path, encoding="utf-8").read().split(
-                        "BAZEL2GN SENTINEL"
-                    )[0]
-                    gn_defined = {
-                        m.group(1)
-                        for m in re.finditer(
-                            r'\b[a-zA-Z_][a-zA-Z0-9_]*\s*\(\s*"([^"]+)"\s*\)',
-                            gn_pre,
-                        )
-                    }
-                except Exception:
-                    pass
-            if dep_target in gn_defined:
-                return False
-            return any(
-                dep_target.startswith(n + "_")
-                or norm_target.startswith(n.replace("-", "_") + "_")
-                for n in bz_names
-            )
 
         for dm in re.finditer(r'"//([^":(\s]+)(?::([^"(\s]+))?"', cur_body):
             dep_pkg = dm.group(1).strip("/")
@@ -1293,12 +1274,23 @@ def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
                         gn_blocked_dep = True
                     else:
                         for sub_dm in re.finditer(
-                            r'"//([^":(\s]+)(?::[^"(\s]+)?"', dep_gn_txt
+                            r'"//([^":(\s]+)(?::([^"(\s]+))?"', dep_gn_txt
                         ):
                             sub_pkg = sub_dm.group(1).strip("/")
+                            sub_target = sub_dm.group(2) or os.path.basename(sub_pkg)
                             sub_gn = os.path.join(workdir, sub_pkg, "BUILD.gn")
                             sub_bazel = os.path.join(workdir, sub_pkg, "BUILD.bazel")
-                            if os.path.isfile(sub_gn) and not os.path.isfile(sub_bazel):
+                            sub_has_bazel = False
+                            if os.path.isfile(sub_bazel):
+                                try:
+                                    sub_has_bazel = _bazel_pkg_has_target(
+                                        open(sub_bazel, encoding="utf-8").read(),
+                                        sub_target,
+                                        sub_gn,
+                                    )
+                                except Exception:
+                                    sub_has_bazel = True
+                            if os.path.isfile(sub_gn) and not sub_has_bazel:
                                 sub_txt = open(sub_gn, encoding="utf-8").read()
                                 if GN_ONLY_ATTR_RE.search(
                                     sub_txt
@@ -1448,8 +1440,10 @@ def _iter_pre_gn_target_blocks(pre_text):
     return blocks
 
 
-# Determine whether every convertible or test target in an unmigrated BUILD.gn is
-# blocked from compiling in Bazel by unmigrated external packages outside scope.
+# Determine whether any convertible or test target in an unmigrated BUILD.gn is
+# blocked from compiling in Bazel by unmigrated external packages outside scope
+# or GN-blocked constructs (complete-directory unblocking is required before
+# migrating a directory).
 def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     gn_info = parse_gn_file(gn_abs)
     if not gn_info or gn_info["has_sentinel"]:
@@ -1457,7 +1451,13 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     pre_text = gn_info["pre_text"]
     pre_targets = gn_info["pre_targets"]
     all_blocks = _iter_pre_gn_target_blocks(pre_text)
-    migratable_gn_kinds = CONVERTIBLE_GN_TEMPLATES | GN_TEST_TEMPLATES
+    migratable_gn_kinds = (
+        CONVERTIBLE_GN_TEMPLATES
+        | GN_TEST_TEMPLATES
+        | GN_CC_TEST_TEMPLATES
+        | set(GN_TEST_PACKAGE_TEMPLATES)
+        | {"python_host_test", "host_test"}
+    )
     tmpl_rule_pat = re.compile(
         r"\b(" + "|".join(sorted(migratable_gn_kinds)) + r")\s*\("
     )
@@ -1475,27 +1475,17 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
 
     expanded_pre = dict(pre_targets)
     migratable_entries = []
-    test_deps_strip_re = re.compile(
-        r"\btest_deps\s*\+?=\s*(?:\[[^\]]*\]|[A-Za-z_]\w*)"
-    )
     for gname, gtmpl, gline, gbody in all_blocks:
         if gtmpl == "template":
             continue
         if gtmpl in local_templates:
             eff_tmpl, tmpl_body = local_templates[gtmpl]
             eff_body = tmpl_body + "\n" + gbody
-            if eff_tmpl in CONVERTIBLE_GN_TEMPLATES:
-                eff_body = test_deps_strip_re.sub("", eff_body)
             eff_body = _expand_gn_list_vars(pre_text, eff_body)
             expanded_pre[gname] = (eff_tmpl, gline, eff_body)
             migratable_entries.append((gname, eff_tmpl, eff_body))
         elif gtmpl in migratable_gn_kinds:
-            eff_body = (
-                test_deps_strip_re.sub("", gbody)
-                if gtmpl in CONVERTIBLE_GN_TEMPLATES
-                else gbody
-            )
-            eff_body = _expand_gn_list_vars(pre_text, eff_body)
+            eff_body = _expand_gn_list_vars(pre_text, gbody)
             expanded_pre[gname] = (gtmpl, gline, eff_body)
             migratable_entries.append((gname, gtmpl, eff_body))
 
@@ -1509,32 +1499,51 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     )
     vis_strip_re = re.compile(r"\bvisibility\s*\+?=\s*\[[^\]]*\]")
     all_ext_blockers = []
+    any_blocked = False
 
     for _, _, eff_body in migratable_entries:
         unmig_deps, _, gn_blocked = inspect_gn_target_deps(
             eff_body, pkg_dir, expanded_pre, set()
         )
+        if (
+            GN_ONLY_ATTR_RE.search(eff_body)
+            or GN_BLOCKED_CONSTRUCT_RE.search(eff_body)
+            or (FIDL_RUST_NEXT_UNIMPLEMENTED and FIDL_RUST_NEXT_DEP_RE.search(eff_body))
+        ):
+            gn_blocked = True
         sub_queue = [(pkg_dir, eff_body)]
         seen_sub = set()
         while sub_queue and len(seen_sub) < 16:
             cur_dir, raw_b = sub_queue.pop(0)
             clean_b = vis_strip_re.sub("", re.sub(r"#[^\n]*", "", raw_b))
-            tp_pat = r'"//(third_party/[^":(\s]+)(?::[^"(\s]+)?"'
+            tp_pat = r'"//(third_party/[^":(\s]+)(?::([^"(\s]+))?"'
             for dm in re.finditer(tp_pat, clean_b):
                 tp_pkg = dm.group(1).strip("/")
+                tp_target = dm.group(2) or os.path.basename(tp_pkg)
                 if any(tp_pkg == m or tp_pkg.startswith(m + "/") for m in tp_mapped):
                     continue
                 tp_gn = os.path.join(workdir, tp_pkg, "BUILD.gn")
                 tp_bzl = os.path.join(workdir, tp_pkg, "BUILD.bazel")
                 tp_bld = os.path.join(workdir, tp_pkg, "BUILD")
-                if os.path.isfile(tp_gn) and not (
-                    os.path.isfile(tp_bzl) or os.path.isfile(tp_bld)
-                ):
+                tp_has_bazel = False
+                for cand_bzl in (tp_bzl, tp_bld):
+                    if os.path.isfile(cand_bzl):
+                        try:
+                            tp_has_bazel = _bazel_pkg_has_target(
+                                open(cand_bzl, encoding="utf-8").read(),
+                                tp_target,
+                                tp_gn,
+                            )
+                        except Exception:
+                            tp_has_bazel = True
+                        if tp_has_bazel:
+                            break
+                if os.path.isfile(tp_gn) and not tp_has_bazel:
                     lbl = f"//{tp_pkg}"
                     if lbl not in unmig_deps:
                         unmig_deps.append(lbl)
             cand_children = set()
-            deps_pat = r"\b(?:public_)?deps\s*\+?=\s*\[([^\]]*)\]"
+            deps_pat = r"\b(?:public_|test_)?deps\s*\+?=\s*\[([^\]]*)\]"
             for deps_m in re.finditer(deps_pat, clean_b):
                 for rm in rel_subpkg_re.finditer(deps_m.group(1)):
                     rel_p = rm.group(1).strip("/")
@@ -1550,11 +1559,22 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
                     continue
                 child_gn = os.path.join(workdir, child_p, "BUILD.gn")
                 child_bzl = os.path.join(workdir, child_p, "BUILD.bazel")
-                if os.path.isfile(child_gn) and not os.path.isfile(child_bzl):
+                child_has_bzl = False
+                if os.path.isfile(child_bzl):
+                    try:
+                        child_has_bzl = bool(
+                            re.search(
+                                r'\bname\s*=\s*"',
+                                open(child_bzl, encoding="utf-8").read(),
+                            )
+                        )
+                    except Exception:
+                        child_has_bzl = True
+                if os.path.isfile(child_gn) and not child_has_bzl:
                     seen_sub.add(child_p)
                     child_info = parse_gn_file(child_gn)
                     if child_info:
-                        c_body = test_deps_strip_re.sub("", child_info["pre_text"])
+                        c_body = child_info["pre_text"]
                         c_unmig, _, c_blocked = inspect_gn_target_deps(
                             c_body, child_p, child_info["pre_targets"], set()
                         )
@@ -1572,13 +1592,13 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             )
             and not _has_gn_cycle_with_pkg(d[2:], pkg_dir)
         ]
-        if not ext_unmig and not gn_blocked:
-            return False, []
+        if ext_unmig or gn_blocked:
+            any_blocked = True
         for d in ext_unmig:
             if d not in all_ext_blockers:
                 all_ext_blockers.append(d)
 
-    return bool(all_ext_blockers), all_ext_blockers
+    return any_blocked, all_ext_blockers
 
 
 findings = []
@@ -1596,19 +1616,25 @@ for pkg_dir in sorted(candidate_dirs):
             and os.path.isfile(gn_abs)
             and not os.path.isfile(os.path.join(workdir, pkg_dir, "BUILD"))
         ):
-            # Allow an assigned target directory to remain unmigrated (INFO) when every
+            # Allow an assigned target directory to remain unmigrated (INFO) when any
             # convertible or test target in its BUILD.gn depends on unmigrated external
-            # packages outside the assigned CL scope.
-            all_blocked, ext_blockers = _inspect_unmigrated_pkg_external_blockers(
+            # packages outside the assigned CL scope or GN-blocked constructs (complete-
+            # directory unblocking is required before migrating a directory).
+            any_blocked, ext_blockers = _inspect_unmigrated_pkg_external_blockers(
                 pkg_dir, gn_abs
             )
-            if all_blocked:
-                blocker_list = ", ".join(f"`{d}`" for d in ext_blockers[:6])
+            if any_blocked:
+                blocker_list = (
+                    ", ".join(f"`{d}`" for d in ext_blockers[:6])
+                    if ext_blockers
+                    else "GN-blocked constructs or dependencies"
+                )
                 msg = (
                     f"Assigned migration target directory '{pkg_dir}' has no "
-                    f"'{bazel_rel}' because every convertible target in '{gn_rel}' "
-                    "depends on unmigrated external package(s) outside the assigned "
-                    f"scope ({blocker_list})."
+                    f"'{bazel_rel}' because one or more convertible or test targets in "
+                    f"'{gn_rel}' depend on unmigrated external package(s) outside the "
+                    f"assigned scope or GN-blocked constructs ({blocker_list}). Complete-"
+                    "directory unblocking is required before migrating a directory."
                 )
                 rem = (
                     "First check with `git fetch origin main` whether "
@@ -1616,14 +1642,14 @@ for pkg_dir in sorted(candidate_dirs):
                     "dependency only when its entire directory is a small same-area "
                     "library helper within CL scoping limits (`<= 5` dirs, `<= ~500` "
                     "lines; never cross-area, `third_party/`, or `ffx_tool`/host-tool "
-                    "packages alongside libraries). Otherwise do not create an empty "
-                    f"or `# @bazel2gn:skip`-only '{bazel_rel}': migrate only unblocked "
-                    f"in-scope child packages under `{pkg_dir}/` (if any), or leave "
-                    f"'{pkg_dir}' unmigrated (`modified_files: []`, "
-                    "`disputed_findings: []`, and `test_footers: [\"fx host-tool shac "
-                    "check\"]` so `test_verifier` does not query a missing "
-                    "`BUILD.bazel`) and list the blocking packages in "
-                    "`CoderReport.summary`."
+                    "packages alongside libraries). Otherwise do not partially migrate "
+                    f"'{pkg_dir}' or create an empty/`# @bazel2gn:skip`-only '{bazel_rel}': "
+                    f"migrate only completely unblocked in-scope child packages under "
+                    f"`{pkg_dir}/` (if any), or leave '{pkg_dir}' unmigrated "
+                    "(`modified_files: []`, `disputed_findings: []`, and "
+                    "`test_footers: [\"fx host-tool shac check\"]` so `test_verifier` "
+                    "does not query a missing `BUILD.bazel`) and list the blocking "
+                    "packages in `CoderReport.summary`."
                 )
                 _emit(
                     findings,
@@ -2590,12 +2616,14 @@ for pkg_dir in sorted(candidate_dirs):
                         return False, []
                     continue
                 dep_bazel_abs = os.path.join(workdir, dep_pkg, "BUILD.bazel")
-                t_re = re.compile(r'\bname\s*=\s*"' + re.escape(dep_tname) + r'"')
+                dep_gn_abs = os.path.join(workdir, dep_pkg, "BUILD.gn")
                 has_local_bazel = False
                 if os.path.isfile(dep_bazel_abs):
                     try:
-                        has_local_bazel = bool(
-                            t_re.search(open(dep_bazel_abs, encoding="utf-8").read())
+                        has_local_bazel = _bazel_pkg_has_target(
+                            open(dep_bazel_abs, encoding="utf-8").read(),
+                            dep_tname,
+                            dep_gn_abs,
                         )
                     except Exception:
                         has_local_bazel = False
@@ -2607,7 +2635,9 @@ for pkg_dir in sorted(candidate_dirs):
                         stderr=subprocess.DEVNULL,
                         text=True,
                     )
-                    has_origin_bazel = bool(t_re.search(origin_bazel_txt))
+                    has_origin_bazel = _bazel_pkg_has_target(
+                        origin_bazel_txt, dep_tname, dep_gn_abs
+                    )
                 except Exception:
                     has_origin_bazel = False
                 if has_origin_bazel:
@@ -2699,74 +2729,67 @@ for pkg_dir in sorted(candidate_dirs):
                             + f" of '{bazel_rel}', and bazel2gn generates the GN copy of that test below the sentinel."
                         ), (
                             f"Delete `{gtmpl}(\"{gname}\")` from '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}`, list the generated GN "
-                            "test in `group(\"tests\")` and export the Bazel test through a hand-written `bazel_test_suite` (see "
-                            "\"Testing libraries in both build systems\" in docs/development/build/bazel_concepts/tests.md). If the "
-                            "Bazel test cannot pass without a source change, remove the Bazel test (and its `with_unit_tests`/"
-                            "`test_deps`) and keep this GN test."
+                            "test in `group(\"tests\")` and export the Bazel test through the nearest ancestor `test_suite` or a "
+                            "hand-written `bazel_test_suite` (see \"Testing libraries in both build systems\" in "
+                            "docs/development/build/bazel_concepts/tests.md). If the test is blocked by an out-of-scope external "
+                            f"dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) to leave "
+                            f"'{pkg_dir}' unmigrated (`modified_files: []`), or report unavoidable local exceptions via "
+                            "`disputed_findings` in `CoderReport`."
                         ))
                 else:
-                    migratable_test, rebase_deps = inspect_migratable_gn_test_above_sentinel(
+                    _, rebase_deps = inspect_migratable_gn_test_above_sentinel(
                         gname, gbody, candidate_names
                     )
-                    if migratable_test:
-                        rebase_note = (
-                            " Dependencies newly migrated on `origin/main`: "
-                            + ", ".join(rebase_deps)
-                            + "."
-                            if rebase_deps
-                            else ""
-                        )
-                        rebase_step = (
-                            "First fetch and rebase onto the latest `origin/main` "
-                            "(`git fetch origin main && git rebase origin/main`) to pick up the "
-                            "Bazel targets for "
-                            + ", ".join(rebase_deps)
-                            + ". Then m"
-                            if rebase_deps
-                            else "M"
-                        )
+                    rebase_note = (
+                        " Dependencies newly migrated on `origin/main`: "
+                        + ", ".join(rebase_deps)
+                        + "."
+                        if rebase_deps
+                        else ""
+                    )
+                    rebase_step = (
+                        "First fetch and rebase onto the latest `origin/main` "
+                        "(`git fetch origin main && git rebase origin/main`) to pick up the "
+                        "Bazel targets for "
+                        + ", ".join(rebase_deps)
+                        + ". Then m"
+                        if rebase_deps
+                        else "M"
+                    )
+                    if gtmpl == "rustc_test":
                         target_rule_hint = (
                             "`host_rustc_test` (from `//build/bazel/rules/host_tests:host_rustc_test.bzl`) "
-                            "or `rustc_test`"
-                            if gtmpl == "rustc_test"
-                            else "`host_go_test` (from `//build/bazel/rules/host_tests:host_go_test.bzl`) "
-                            "or `go_test`"
+                            "or `rustc_test` (from `//build/bazel/rules/rust:rustc_test.bzl`)"
                         )
-                        _emit(findings, "gn_test_not_migrated", "error", gn_rel, gline, (
-                                f"GN test `{gtmpl}(\"{gname}\")` remains hand-written above "
-                                f"`## BAZEL2GN SENTINEL` in '{gn_rel}' even though all of its "
-                                "dependencies have Bazel targets and it uses no GN-only features."
-                                + rebase_note
-                            ), (
-                                f"{rebase_step}igrate `{gtmpl}(\"{gname}\")` to '{bazel_rel}' "
-                                f"using {target_rule_hint} without `# @bazel2gn:skip`, delete the "
-                                f"hand-written `{gtmpl}(\"{gname}\")` above `## BAZEL2GN SENTINEL` "
-                                f"in '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}` so `bazel2gn` "
-                                f"generates the GN copy below the sentinel, keep `:{gname}` in "
-                                "`group(\"tests\")`, and export the Bazel test via "
-                                f"`bazel_test_suite(\"bazel_tests\")` "
-                                f"(`host_tests = [ \"//{pkg_dir}:{gname}\" ]` for host tests) "
-                                "wired into `group(\"tests\")`."
-                            ))
+                    elif gtmpl == "go_test":
+                        target_rule_hint = (
+                            "`host_go_test` (from `//build/bazel/rules/host_tests:host_go_test.bzl`) "
+                            "or `go_test` (from `@io_bazel_rules_go//go:def.bzl`)"
+                        )
                     else:
-                        test_kept_rem = (
-                            "If Bazel can run it unchanged, move it to Bazel "
-                            "(a standalone `rustc_test`/`host_rustc_test` or `go_test`/`host_go_test` "
-                            "without `# @bazel2gn:skip`), delete it "
-                            f"here, re-run `fx bazel2gn -d {pkg_dir}` so the GN copy is "
-                            "generated, list that GN copy in `group(\"tests\")` and export the "
-                            "Bazel test with a `bazel_test_suite`. Otherwise keep it with its "
-                            "GN deps and output name (listing host tests in `group(\"tests\")` as "
-                            f"`\":{gname}($host_toolchain)\"`), and name the blocker in the "
-                            "summary and commit message."
+                        target_rule_hint = (
+                            "`fx_cc_test_binary` (from `//build/bazel/rules/cc:fx_cc_test_binary.bzl`)"
                         )
-                        _emit(findings, "gn_test_kept_above_sentinel", "INFO", gn_rel, gline, (
-                                f"GN test `{gtmpl}(\"{gname}\")` stays hand-written above `## BAZEL2GN SENTINEL` in '{gn_rel}'. "
-                                "This is allowed while "
-                                "Bazel cannot express or pass the test without a source change (e.g. GN-only test_specs, or test code "
-                                "reading files at a path relative to the GN build directory, which a Bazel host test's runtime "
-                                "directory cannot reproduce)."
-                            ), test_kept_rem)
+                    _emit(findings, "gn_test_not_migrated", "error", gn_rel, gline, (
+                            f"GN test `{gtmpl}(\"{gname}\")` remains hand-written above "
+                            f"`## BAZEL2GN SENTINEL` in '{gn_rel}'. All test binary targets must be "
+                            f"migrated to '{bazel_rel}' rather than kept above the sentinel."
+                            + rebase_note
+                        ), (
+                            f"{rebase_step}igrate `{gtmpl}(\"{gname}\")` to '{bazel_rel}' "
+                            f"using {target_rule_hint} without `# @bazel2gn:skip`, delete the "
+                            f"hand-written `{gtmpl}(\"{gname}\")` above `## BAZEL2GN SENTINEL` "
+                            f"in '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}` so `bazel2gn` "
+                            f"generates the GN copy below the sentinel, keep `:{gname}` in "
+                            "`group(\"tests\")`, and export the Bazel test via the nearest ancestor "
+                            "`test_suite` or `bazel_test_suite(\"bazel_tests\")` "
+                            f"(`host_tests = [ \"//{pkg_dir}:{gname}\" ]` for host tests) "
+                            "wired into `group(\"tests\")`. Do not partially migrate "
+                            f"'{pkg_dir}': if `{gname}` is blocked by an out-of-scope external "
+                            f"dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "
+                            f"to leave '{pkg_dir}' completely unmigrated (`modified_files: []`), "
+                            "or report unavoidable local exceptions via `disputed_findings` in `CoderReport`."
+                        ))
                 continue
             gn_only_matches = (
                 sorted({m.group(0).strip() for m in GN_ONLY_ATTR_RE.finditer(re.sub(r"#[^\n]*", "", gbody))})
@@ -2805,18 +2828,6 @@ for pkg_dir in sorted(candidate_dirs):
                 unmigrated_deps, declare_args_deps, gn_blocked_dep = inspect_gn_target_deps(
                     gbody, pkg_dir, gn_info["pre_targets"], bazel_names
                 )
-                has_external_unmigrated_dep = any(
-                    not d[2:].startswith(pkg_dir + "/") for d in unmigrated_deps
-                )
-                if (
-                    gname not in bazel_names
-                    and (gn_blocked_dep or has_external_unmigrated_dep)
-                    and any(
-                        t["rule"] in CONVERTIBLE_BAZEL_RULES and t["skip_line"] is None
-                        for t in bazel_targets
-                    )
-                ):
-                    continue
 
                 attr_hints = []
                 if gtmpl == "cm":
@@ -2872,18 +2883,28 @@ for pkg_dir in sorted(candidate_dirs):
                     )
 
                 dep_msg = (
-                    f" Unmigrated first-party dependencies referenced by `{gname}` that also need a BUILD.bazel in this change: "
+                    f" Unmigrated first-party dependencies referenced by `{gname}`: "
                     + ", ".join(unmigrated_deps)
                     + "."
                     if unmigrated_deps
                     else ""
                 )
                 dep_rem = ""
-                if unmigrated_deps:
+                if unmigrated_deps or gn_blocked_dep:
                     dep_rem = (
-                        " First migrate unmigrated dependency package(s) "
-                        + ", ".join(unmigrated_deps)
-                        + " (create their BUILD.bazel and sync with `fx bazel2gn -d <dep_dir>`)."
+                        f" Do not partially migrate '{pkg_dir}' when out-of-scope external "
+                        f"dependencies or GN-blocked constructs block any target in '{gn_rel}': "
+                        + (
+                            "co-migrate small in-scope dependency package(s) "
+                            + ", ".join(unmigrated_deps)
+                            + " (create their BUILD.bazel and sync with `fx bazel2gn -d <dep_dir>`) "
+                            "if within CL scoping limits, or "
+                            if unmigrated_deps
+                            else ""
+                        )
+                        + f"revert the partial migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "
+                        f"to leave '{pkg_dir}' completely unmigrated (`modified_files: []`), or "
+                        "report unavoidable exceptions via `disputed_findings` in `CoderReport`."
                     )
                     if declare_args_deps:
                         dep_rem += (
@@ -2894,6 +2915,13 @@ for pkg_dir in sorted(candidate_dirs):
                             "`# LINT.IfChange` / `# LINT.ThenChange(...)` on both sides, `load(\"@fuchsia_build_info//:args.bzl\", \"<arg>\")` "
                             "in its BUILD.bazel, and translate `if (<arg>) { features = [ ... ] }` as `crate_features = [\"...\"] if <arg> else []`."
                         )
+                else:
+                    dep_rem = (
+                        f" Do not partially migrate '{pkg_dir}' when out-of-scope external "
+                        f"dependencies block any target in '{gn_rel}' (revert to leave "
+                        f"'{pkg_dir}' unmigrated with `modified_files: []`, or report "
+                        "unavoidable exceptions via `disputed_findings` in `CoderReport`)."
+                    )
                 hint_rem = (" In '" + bazel_rel + "', " + "; ".join(attr_hints) + ".") if attr_hints else ""
 
                 _emit(findings, "duplicate_target_above_sentinel", "error", gn_rel, gline, (
@@ -2969,23 +2997,9 @@ for pkg_dir in sorted(candidate_dirs):
             except OSError:
                 return False
             dep_gn_path = os.path.join(workdir, path, "BUILD.gn")
-            if "@fuchsia_sdk//" in text and os.path.isfile(dep_gn_path):
-                try:
-                    gn_raw = open(dep_gn_path, encoding="utf-8").read()
-                    if not any(
-                        tok in gn_raw
-                        for tok in (
-                            "BAZEL2GN SENTINEL",
-                            "bazel_test_suite",
-                            "bazel_fuchsia_package",
-                            "bazel_host_tool",
-                            "bazel_ffx_tool",
-                        )
-                    ):
-                        return False
-                except OSError:
-                    pass
-            return re.search(r'\bname\s*=\s*"' + re.escape(name or os.path.basename(path)) + '"', text) is not None
+            return _bazel_pkg_has_target(
+                text, name or os.path.basename(path), dep_gn_path
+            )
 
         def has_gn_only_test_inputs(raw_body):
             """Whether a GN test target body uses Ninja-generated inputs, GN variables/conditionals,
@@ -3016,16 +3030,23 @@ for pkg_dir in sorted(candidate_dirs):
             return False
 
         def test_language(label):
-            """Returns "rust", "cc" (a C/C++ test Bazel can build), or None if unknown/unbuildable."""
-            if not label.startswith(":") or "(" in label:
+            """Returns "rust", "cc" (a C/C++ test), or None if unknown/unbuildable."""
+            if not label.startswith(":") and not label.startswith(f"//{pkg_dir}:"):
                 return None
-            name = label[1:]
+            if "(" in label:
+                return None
+            name = label[1:] if label.startswith(":") else label.split(":", 1)[1]
             if name in rust_unit_tests:
                 return "rust"
             if name.endswith("_test"):
                 base_n = name[: -len("_test")]
                 if bazel_rules.get(base_n, "") in RUST_UNIT_TEST_OWNERS:
                     return None if base_n in bazel_host_only else "rust"
+                if (
+                    base_n in gn_info["pre_targets"]
+                    and gn_info["pre_targets"][base_n][0].startswith("rustc_")
+                ):
+                    return "rust"
             rule = bazel_rules.get(name)
             if rule:
                 if name in bazel_host_only:
@@ -3037,6 +3058,14 @@ for pkg_dir in sorted(candidate_dirs):
                 return None
             ttmpl, _, tbody = gn_info["pre_targets"][name]
             tbody = re.sub(r"#[^\n]*", "", tbody)
+            if ttmpl in ("fuchsia_test_component", "fuchsia_unittest_component", "fuchsia_component"):
+                comp_deps = []
+                for cm in re.finditer(r"\bdeps\s*\+?=\s*\[([^\]]*)\]", tbody):
+                    comp_deps += re.findall(r'"([^"]+)"', cm.group(1))
+                comp_langs = {test_language(cd) for cd in comp_deps} - {None}
+                if len(comp_langs) == 1:
+                    return next(iter(comp_langs))
+                return None
             if has_gn_only_test_inputs(tbody):
                 return None
             if ttmpl.startswith("rustc_"):
@@ -3050,10 +3079,7 @@ for pkg_dir in sorted(candidate_dirs):
                 return "rust"
             if not srcs or not all(f.endswith(CC_SOURCE_SUFFIXES) for f in srcs):
                 return None
-            deps = []
-            for dm in re.finditer(r"\b(?:public_deps|deps)\s*\+?=\s*\[([^\]]*)\]", tbody):
-                deps += re.findall(r'"([^"]+)"', dm.group(1))
-            return "cc" if all(bazel_buildable(d) for d in deps) else None
+            return "cc"
 
         for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
             if gtmpl not in GN_TEST_PACKAGE_TEMPLATES:
@@ -3109,14 +3135,6 @@ for pkg_dir in sorted(candidate_dirs):
                 labels += re.findall(r'"([^"]+)"', lm.group(1))
             pkg_test_deps = set()
             seed_texts = [gbody, open(bazel_abs, encoding="utf-8").read()]
-            _, _, pkg_blocked = inspect_gn_target_deps(
-                gbody,
-                pkg_dir,
-                gn_info["pre_targets"],
-                {t["name"] for t in bazel_targets},
-            )
-            if pkg_blocked:
-                blockers.append("GN-blocked dependency")
             for l in labels:
                 local = ""
                 if "(" not in l:
@@ -3145,14 +3163,6 @@ for pkg_dir in sorted(candidate_dirs):
                     seed_texts.append(owner[2])
                     if GN_ONLY_ATTR_RE.search(owner[2]):
                         blockers.append("GN-only attributes (see gn_attr_parity)")
-                    _, _, owner_blocked = inspect_gn_target_deps(
-                        owner[2],
-                        pkg_dir,
-                        gn_info["pre_targets"],
-                        {t["name"] for t in bazel_targets},
-                    )
-                    if owner_blocked:
-                        blockers.append("GN-blocked dependency")
                     if has_gn_only_test_inputs(owner[2]):
                         blockers.append("Ninja-generated inputs or GN-only generator deps")
             # Unknown or unbuildable tests never trigger it.
@@ -3162,9 +3172,9 @@ for pkg_dir in sorted(candidate_dirs):
                 continue
             is_rust = "rust" in langs
             _emit(findings, "gn_test_package_not_migrated", "error", gn_rel, gline, (
-                    f"GN `{gtmpl}(\"{gname}\")` in '{gn_rel}' only packages tests Bazel can build "
-                    f"({', '.join(labels)}) and uses nothing Bazel device tests cannot express, but it stays "
-                    "in GN although this checkout has `//build/bazel/rules/testing:fx_test.bzl`."
+                    f"GN `{gtmpl}(\"{gname}\")` in '{gn_rel}' packages C/C++ or Rust tests "
+                    f"({', '.join(labels)}) and uses nothing Bazel device tests cannot express, "
+                    "but it stays in GN although this checkout has `//build/bazel/rules/testing:fx_test.bzl`."
                 ), (
                     f"Migrate it as in \"Migrating Tests\" of the coder instructions: in '{bazel_rel}' declare "
                     + (
@@ -3182,10 +3192,12 @@ for pkg_dir in sorted(candidate_dirs):
                     "with a `meta/<component>.cml` when the test requires a custom `.cml` manifest or non-default capability shards, in "
                     f"which case keep this GN package above the sentinel as the GN copy with `package_name = \"{gn_pkg_name}-gn\"` and its "
                     "executable replaced by the generated test binary while the library has GN users). "
-                    "Export the Bazel test with a hand-written "
+                    "Export the Bazel test with the nearest ancestor `test_suite` or a hand-written "
                     f"`bazel_test_suite(\"bazel_tests\") {{ target_tests = [ \"//{pkg_dir}:{gname}\" ] }}` and list it and "
-                    "the GN copy in `group(\"tests\")`. If a real blocker keeps it in GN only, name it in the summary and "
-                    "dispute this finding."
+                    f"the GN copy in `group(\"tests\")`. Do not partially migrate '{pkg_dir}': if a test dependency is "
+                    f"blocked by an out-of-scope external package, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "
+                    f"to leave '{pkg_dir}' completely unmigrated (`modified_files: []`), or if an unavoidable local exception "
+                    "keeps it in GN only, report it via `disputed_findings` in `CoderReport`."
                 ))
 
     gn_kept_pkg_test_deps_by_dir[pkg_dir] = set(gn_kept_pkg_test_deps)
@@ -4016,7 +4028,7 @@ def get_defs_bzl_reexports(mod_label):
 
 
 # 4. rust_unit_test_layout & unrolled_unittest_package: a Rust unit test that isn't
-#    host-only (and isn't packaged into an fx_component test fixture or kept GN test package)
+#    host-only (and isn't packaged into an fx_component test fixture)
 #    must be packaged for the device (fx_unittest_package, or
 #    fx_unittest_component + fx_package + fx_test when packaging extra resources;
 #    unrolled fx_packaged_binary + fx_component_manifest + fx_test_component is only
@@ -4134,19 +4146,6 @@ for pkg_dir in sorted(candidate_dirs):
     bazel_rel = os.path.join(pkg_dir, "BUILD.bazel")
     gn_abs = os.path.join(workdir, pkg_dir, "BUILD.gn")
     gn_rel = os.path.join(pkg_dir, "BUILD.gn")
-    if FIDL_RUST_NEXT_UNIMPLEMENTED and os.path.isfile(gn_abs):
-        try:
-            if FIDL_RUST_NEXT_DEP_RE.search(open(gn_abs, encoding="utf-8").read()):
-                findings[:] = [
-                    f
-                    for f in findings
-                    if not (
-                        f.get("file") == gn_rel
-                        and f.get("category") in ("gn_test_package_not_migrated", "duplicate_target_above_sentinel")
-                    )
-                ]
-        except Exception:
-            pass
     if not os.path.isfile(bazel_abs):
         continue
     try:
@@ -4194,12 +4193,11 @@ for pkg_dir in sorted(candidate_dirs):
                     "`//build/bazel/rules/fidl/fidl_library.bzl` leaves `enable_rust_next` as an unimplemented "
                     "stub and does not generate `*_rust_next` or `*_rust_fdomain_next` Bazel targets yet."
                 ), (
-                    f"Do not leave an unbuildable target in '{bazel_rel}': if the entire package is blocked on "
-                    f"`*_rust_next` / `*_rust_fdomain_next` bindings, delete '{bazel_rel}' and restore '{gn_rel}' "
-                    f"(`rm -f {bazel_rel} && git checkout -- {gn_rel}`), run `run_checks.sh` on the clean tree so it "
-                    "exits 0, and report the blocker in `summary` with `modified_files: []` and `disputed_findings: []`. "
-                    f"If '{bazel_rel}' also migrates unblocked targets, remove only the blocked target from '{bazel_rel}' "
-                    f"and keep it in '{gn_rel}'."
+                    f"Do not leave an unbuildable target or partially migrate '{pkg_dir}': when any target in "
+                    f"'{gn_rel}' is blocked on `*_rust_next` / `*_rust_fdomain_next` bindings, delete '{bazel_rel}' "
+                    f"and restore '{gn_rel}' (`rm -f {bazel_rel} && git checkout -- {gn_rel}`), run `run_checks.sh` "
+                    "on the clean tree so it exits 0, and report the blocker in `summary` with `modified_files: []` "
+                    "and `disputed_findings: []`."
                 ))
     rules_used = set()
     rust_tests = []
@@ -4273,99 +4271,6 @@ for pkg_dir in sorted(candidate_dirs):
                 )
             )
 
-    def _is_packaged_by_ancestor_gn_test_pkg(cur_pkg_dir, bin_name):
-        clean_dir = cur_pkg_dir.strip("/")
-        anc = os.path.dirname(clean_dir)
-        while anc:
-            anc_gn = os.path.join(workdir, anc, "BUILD.gn")
-            if os.path.isfile(anc_gn):
-                anc_info = parse_gn_file(anc_gn)
-                if anc_info:
-                    pre_t = anc_info.get("pre_targets", {})
-                    has_test_pkg = any(
-                        tmpl in ("fuchsia_test_package", "fuchsia_unittest_package")
-                        for tmpl, _, _ in pre_t.values()
-                    )
-                    if has_test_pkg:
-                        rel_sub = os.path.relpath(clean_dir, anc)
-                        cands = [
-                            f'"{rel_sub}:{bin_name}"',
-                            f'"./{rel_sub}:{bin_name}"',
-                            f'"//{clean_dir}:{bin_name}"',
-                        ]
-                        if os.path.basename(clean_dir) == bin_name:
-                            cands.extend([f'"{rel_sub}"', f'"//{clean_dir}"'])
-                        if any(
-                            c in tbody
-                            for tmpl, _, tbody in pre_t.values()
-                            if tmpl
-                            in (
-                                "fuchsia_component",
-                                "fuchsia_test_component",
-                                "fuchsia_test_package",
-                                "fuchsia_unittest_component",
-                                "fuchsia_unittest_package",
-                            )
-                            for c in cands
-                        ):
-                            return True
-            next_anc = os.path.dirname(anc)
-            if next_anc == anc:
-                break
-            anc = next_anc
-        return False
-
-    # Check that non-host-only rustc_test targets are packaged or kept in a blocked GN test pkg.
-    def check_rust_unit_test_layout(cur_pkg_dir, brel, r_tests, r_used):
-        if {"fx_test", "fx_unittest_package"} & r_used:
-            return
-        gn_kept_deps = set(gn_kept_pkg_test_deps_by_dir.get(cur_pkg_dir, set()))
-        for tname, _, is_host in r_tests:
-            if not is_host and tname not in gn_kept_deps:
-                if _is_packaged_by_ancestor_gn_test_pkg(cur_pkg_dir, tname):
-                    gn_kept_deps.add(tname)
-        grel = os.path.join(cur_pkg_dir, "BUILD.gn")
-        device_tests = [
-            t for t in r_tests if not t[2] and t[0] not in gn_kept_deps
-        ]
-        gn_packaged_tests = [
-            t for t in r_tests if not t[2] and t[0] in gn_kept_deps
-        ]
-        for tname, tline, _ in gn_packaged_tests:
-            msg = (
-                f"`rustc_test(name = \"{tname}\")` in '{brel}' is dual-built "
-                f"into '{grel}' below `## BAZEL2GN SENTINEL` and packaged by a "
-                "hand-written GN test package above the sentinel that has GN-only "
-                "blockers (such as unmigrated component dependencies, `test_type`, "
-                "or conditional `test_specs`), so omitting `fx_unittest_package` "
-                f"or `fx_test` in '{brel}' is expected."
-            )
-            rem = (
-                "Keep the test package above `## BAZEL2GN SENTINEL` in BUILD.gn "
-                "wired into `group(\"tests\")` while its blockers remain, and "
-                "mention the blocker in the commit message and summary."
-            )
-            _emit(findings, "gn_test_kept_above_sentinel", "INFO", brel, tline, msg, rem)
-        if device_tests:
-            tname, tline, _ = device_tests[0]
-            msg = (
-                f"`rustc_test(name = \"{tname}\")` in '{brel}' is not "
-                "host-only but the package declares no `fx_unittest_package` or "
-                "`fx_test`, so the Fuchsia (target-side) test is missing."
-            )
-            rem = (
-                f"Add `fx_unittest_package(name = \"<test-pkg>\", unit_tests = "
-                f"[\":{tname}\"])` (use `fx_unittest_component` + `fx_package` + "
-                "`fx_test` if packaging extra resources, or unroll into "
-                "`fx_packaged_binary` + `fx_component_manifest` + "
-                "`fx_test_component` only if a custom `.cml` is needed), or "
-                "restrict the test with `target_compatible_with = "
-                "HOST_OS_CONSTRAINTS` if GN only built it for the host."
-            )
-            _emit(findings, "rust_unit_test_layout", "error", brel, tline, msg, rem)
-
-    check_rust_unit_test_layout(pkg_dir, bazel_rel, rust_tests, rules_used)
-
     # Test target hygiene: package-private plumbing, no "manual" tag (unless a
     # Fuchsia test package wraps the rustc_test), crate deps
     # reused, <crate>_host_test naming, and no unrolled unit-test manifests when
@@ -4398,12 +4303,9 @@ for pkg_dir in sorted(candidate_dirs):
 
     # Check whether a device rustc_test binary is packaged into a standalone fx_component
     # (e.g. a test fixture component synced to fuchsia_component via bazel2gn and packaged by
-    # another directory's test package) or a kept GN test package above the sentinel.
-    def is_component_or_gn_packaged_rust_test(test_bin_name):
-        gn_kept = gn_kept_pkg_test_deps_by_dir.get(pkg_dir, set())
+    # another directory's test package).
+    def is_component_packaged_rust_test(test_bin_name):
         bin_labels = {test_bin_name, f":{test_bin_name}", f"//{pkg_dir}:{test_bin_name}"}
-        if set(bin_labels) & gn_kept:
-            return True
         pkg_bin_labels = set(bin_labels)
         for cname, (crule, ckws, _) in calls.items():
             if (
@@ -4416,27 +4318,37 @@ for pkg_dir in sorted(candidate_dirs):
                 return True
         return False
 
-    device_tests = [
-        t
-        for t in rust_tests
-        if not t[2] and not is_component_or_gn_packaged_rust_test(t[0])
-    ]
-    if device_tests and not ({"fx_test", "fx_unittest_package"} & rules_used):
-        tname, tline, _ = device_tests[0]
-        msg = (
-            f'`rustc_test(name = "{tname}")` in \'{bazel_rel}\' is not host-only '
-            "but the package declares no `fx_unittest_package` or `fx_test`, "
-            "so the Fuchsia (target-side) test is missing."
-        )
-        rem = (
-            f'Add `fx_unittest_package(name = "<test-pkg>", unit_tests = [":{tname}"])` '
-            "(use `fx_unittest_component` + `fx_package` + `fx_test` if packaging extra "
-            "resources, or unroll into `fx_packaged_binary` + `fx_component_manifest` + "
-            "`fx_test_component` only if a custom `.cml` is needed), or restrict the test "
-            "with `target_compatible_with = HOST_OS_CONSTRAINTS` if GN only built it for "
-            "the host."
-        )
-        _emit(findings, "rust_unit_test_layout", "error", bazel_rel, tline, msg, rem)
+    # Check that non-host-only rustc_test targets are packaged for the device in BUILD.bazel.
+    def check_rust_unit_test_layout(cur_pkg_dir, brel, r_tests, r_used):
+        if {"fx_test", "fx_unittest_package"} & r_used:
+            return
+        grel = os.path.join(cur_pkg_dir, "BUILD.gn")
+        device_tests = [
+            t for t in r_tests if not t[2] and not is_component_packaged_rust_test(t[0])
+        ]
+        if device_tests:
+            tname, tline, _ = device_tests[0]
+            msg = (
+                f"`rustc_test(name = \"{tname}\")` in '{brel}' is not "
+                "host-only but the package declares no `fx_unittest_package` or "
+                "`fx_test`, so the Fuchsia (target-side) test is missing."
+            )
+            rem = (
+                f"Add `fx_unittest_package(name = \"<test-pkg>\", unit_tests = "
+                f"[\":{tname}\"])` (use `fx_unittest_component` + `fx_package` + "
+                "`fx_test` if packaging extra resources, or unroll into "
+                "`fx_packaged_binary` + `fx_component_manifest` + "
+                "`fx_test_component` only if a custom `.cml` is needed), or "
+                "restrict the test with `target_compatible_with = "
+                "HOST_OS_CONSTRAINTS` if GN only built it for the host. Do not "
+                "keep the test package in GN due to an out-of-scope external "
+                f"dependency (revert `{brel}` and `{grel}` to leave '{cur_pkg_dir}' "
+                "unmigrated with `modified_files: []`), or report unavoidable local "
+                "exceptions via `disputed_findings` in `CoderReport`."
+            )
+            _emit(findings, "rust_unit_test_layout", "error", brel, tline, msg, rem)
+
+    check_rust_unit_test_layout(pkg_dir, bazel_rel, rust_tests, rules_used)
 
     if HAS_FX_UNITTEST_PACKAGE:
         for tname, (rule, kws, line) in calls.items():

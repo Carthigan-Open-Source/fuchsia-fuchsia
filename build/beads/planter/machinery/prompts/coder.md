@@ -4,19 +4,24 @@ You are migrating a Fuchsia package from `BUILD.gn` to `BUILD.bazel`. `run_check
 mechanical invariants; this prompt covers workflow, GN-to-Bazel semantics, and report output.
 
 ## Migration Modes
-1. **Case 1 (Full `BUILD.gn` Removal)**: Convert all GN targets to `BUILD.bazel`, wire callers
-   (`//bundles/assembly/BUILD.bazel`, ancestor `test_suite`, or verification `.gni` lists), and
-   delete `BUILD.gn` (`git rm <dir>/BUILD.gn`) once no GN target references it.
-2. **Case 2 (Dual-Build with `bazel2gn`)**: `BUILD.bazel` is the source of truth. Author all
-   `bazel2gn`-convertible targets (libraries, binaries, FIDL, structured configs, components, and
-   tests) in `BUILD.bazel` without `# @bazel2gn:skip`, delete their manual definitions above
+1. **Case 1 (Full `BUILD.gn` Removal)**: Convert all non-dead GN targets to `BUILD.bazel`, wire
+   callers (`//bundles/assembly/BUILD.bazel`, ancestor `test_suite`, or verification `.gni` lists),
+   and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`) once no GN target references it.
+2. **Case 2 (Dual-Build with `bazel2gn`)**: `BUILD.bazel` is the source of truth. Migrate all
+   non-dead targets in `BUILD.gn` together: author all `bazel2gn`-convertible targets (libraries,
+   binaries, FIDL, structured configs, components, and tests) in `BUILD.bazel` without
+   `# @bazel2gn:skip`, delete their manual definitions above
    `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` in `BUILD.gn`, and run
    `fx bazel2gn -d <dir>`. Keep only GN-only constructs above the sentinel (`.gni` imports, `config()`,
-   `bazel_test_suite`, `group("tests")`, Rust `public_deps` forwarding groups, or GN-blocked tests).
+   `bazel_test_suite`, `group("tests")`, or Rust `public_deps` forwarding groups; report any
+   unavoidable local exception in `disputed_findings` in `CoderReport`).
 
 ## Workflow & Build-Only Scope
-1. Check `BUILD.gn` direct `//...` deps for `BUILD.bazel` on disk (`run_checks.sh --only migration_sanity`
-   if missing; pass `($host_toolchain)` to `fx gn desc` for `if (is_host)` targets).
+1. Check `BUILD.gn` direct `//...` deps across all non-dead targets and tests for `BUILD.bazel` on
+   disk (`run_checks.sh --only migration_sanity` if missing; pass `($host_toolchain)` to `fx gn desc`
+   for `if (is_host)` targets). A directory must NOT be migrated unless all non-dead targets in
+   `BUILD.gn` are unblocked: if out-of-scope upstream deps block ANY non-dead target or test, stop
+   early, revert any partial changes, and leave `<dir>` completely unmigrated with `modified_files: []`.
 2. Author `BUILD.bazel` and run `fx bazel2gn -d <dir>` for dual-build directories.
 3. Set each target's `visibility` from `find_rdeps` (`per_target_recommended_visibility`).
    - A label in a `.gni` template is checked in the invoking `BUILD.gn` package; grant visibility
@@ -191,9 +196,11 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
 - Keep CLs `<= 5` dirs and `<= ~500` new lines. Co-migrate only direct child helper/test dirs,
   small same-area library helpers (complete dir; never cross-area, `third_party/`, `ffx_tool`/host
   tools with libraries, or multi-hop closures), a GN cycle, or a sole same-area consumer deleting
-  `BUILD.gn`. Update `visibility` + `fx bazel2gn` on migrated deps. If out-of-scope upstream deps
-  block all targets (`target_blocked_by_unmigrated_deps`), stop early, leave `<dir>` unmigrated
-  (`modified_files: []`), and list blockers in `summary`.
+  `BUILD.gn`. Update `visibility` + `fx bazel2gn` on migrated deps. Do NOT partially migrate a
+  directory: if out-of-scope upstream deps block ANY non-dead target or test in `BUILD.gn`
+  (`target_blocked_by_unmigrated_deps`), stop early, revert any partial changes, leave `<dir>`
+  completely unmigrated (`modified_files: []`), and list blockers in `summary` (report any
+  unavoidable local exception in `disputed_findings` in `CoderReport`).
 - For `//third_party/rust_crates` Bazel failures, add `crate.annotation(...)` in
   `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl` (plus any
   `compat/<crate>-<ver>/BUILD.bazel`), run `fx update-rustc-third-party`, and note
