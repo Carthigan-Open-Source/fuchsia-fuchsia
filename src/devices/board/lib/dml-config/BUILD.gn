@@ -54,6 +54,7 @@ group("tests") {
   deps = [
     ":dml-config-host-tests",
     ":dml-config-unittests",
+    ":dml-config_host_test($host_toolchain)",
   ]
 }
 
@@ -122,5 +123,34 @@ rustc_library("dml-config") {
       "//third_party/rust_crates:log",
       "//third_party/rust_crates:phf",
     ]
+  }
+}
+if (is_host) {
+  rustc_test("dml-config_host_test") {
+    sources = [
+      "src/lib.rs",
+      "src/parser.rs",
+    ]
+    edition = "2024"
+    deps = []
+    deps += [
+      ":fuchsia.board.dml.config_rust_common",
+      "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
+      "//third_party/rust_crates:anyhow",
+    ]
+    if (is_fuchsia) {
+      deps += [
+        ":board_structured_config",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust_next",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_rust_next",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//third_party/rust_crates:futures",
+        "//third_party/rust_crates:log",
+        "//third_party/rust_crates:phf",
+      ]
+    }
   }
 }

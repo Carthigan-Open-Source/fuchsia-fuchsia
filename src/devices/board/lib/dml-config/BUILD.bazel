@@ -65,7 +65,6 @@ rustc_library(
 # @bazel2gn:skip
 filegroup(name = "board_structured_config")
 
-# @bazel2gn:skip
 host_rustc_test(
     name = "dml-config_host_test",
     crate = ":dml-config",
