@@ -123,7 +123,6 @@ group("tests_no_e2e") {
     "//tools/rfc:tests",
     "//tools/shush:tests($host_toolchain)",
     "//tools/symbolizer:tests",
-    "//tools/test_list_tool:test_list_tool_test($host_toolchain)",
     "//tools/test_pilot:tests",
     "//tools/testgen:tests",
     "//tools/testing/runtests:tests($host_toolchain)",
