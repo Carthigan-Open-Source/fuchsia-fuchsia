@@ -47,11 +47,12 @@ class FakeBusDriver : public FakeBusDriverType {
  private:
   FakeBusDriver(zx_device_t* parent, uint8_t bus_start, uint8_t bus_end, bool is_extended)
       : FakeBusDriverType(parent),
-        upstream_(UpstreamNode::Type::ROOT, 0),
-        bus_(bus_start, bus_end, is_extended) {}
+        bus_(bus_start, bus_end, is_extended),
+        upstream_(UpstreamNode::Type::ROOT, 0) {}
 
-  FakeUpstreamNode upstream_;
+  // Devices downstream of upstream_ are linked into bus_, so bus_ must outlive upstream_.
   FakeBus bus_;
+  FakeUpstreamNode upstream_;
   const fuchsia_hardware_pci::wire::Bdf test_bdf_ = {
       .bus_id = PCI_TEST_BUS_ID,
       .device_id = PCI_TEST_DEV_ID,

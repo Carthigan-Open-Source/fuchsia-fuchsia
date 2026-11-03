@@ -104,9 +104,10 @@ class FakeBus : public BusDeviceInterface {
   bool is_extended() const { return ecam_.is_extended(); }
 
  private:
+  // Devices access config space through ecam_, so ecam_ must outlive devices_.
+  FakeEcam ecam_;
   fbl::Mutex devices_lock_;
   pci::DeviceTree devices_;
-  FakeEcam ecam_;
   uint16_t segment_group_;
   bool use_non_kernel_msi_allocation_ __TA_GUARDED(devices_lock_) = false;
   uint64_t non_kernel_msi_target_addr_ __TA_GUARDED(devices_lock_) = kDefaultNonKernelMsiTargetAddr;
