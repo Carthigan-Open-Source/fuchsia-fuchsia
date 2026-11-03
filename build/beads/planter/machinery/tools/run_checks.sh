@@ -220,6 +220,11 @@ IDK_NAME_RENAME_MSG_RE = re.compile(
 ATTR_ALIGN_ESCAPED_QUOTE_RE = re.compile(
     r'^Target "([^"]+)" \(Target Attributes\): (rustflags|cflags\w*|defines)\s*\(\[.*\\.*\]\)\s*!=\s*(rustc_flags|copts|defines)\s*\(\['
 )
+RUST_CRATE_HYPHEN_MSG_RE = re.compile(
+    r'^Target "([^"]+)" \(Target Attributes\): '
+    r"(output_name|name|crate_name) \(\[([^\]]+)\]\) != "
+    r"(crate_name|output_name|name) \(\[([^\]]+)\]\)$"
+)
 ATTR_ALIGN_UNUSUAL_RULE_RE = re.compile(
     r'^Target "([^"]+)" \(Rule & Directives\): '
     r"Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)$"
@@ -622,6 +627,12 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
     m_esc = ATTR_ALIGN_ESCAPED_QUOTE_RE.match(msg)
     if m_esc:
         return (m_esc.group(1), m_esc.group(2), "escaped_quote_flag")
+    m_rust_hyphen = RUST_CRATE_HYPHEN_MSG_RE.match(msg)
+    if m_rust_hyphen:
+        tname, _, gn_val, bz_attr, bz_val = m_rust_hyphen.groups()
+        if gn_val.strip().replace("-", "_") == bz_val.strip().replace("-", "_"):
+            return (tname, bz_attr, "rust_crate_hyphen")
+        return None
     matched_rule = _match_verified_unusual_rule_mapping(msg, wdir, rel_bz)
     if matched_rule:
         return matched_rule
@@ -2263,6 +2274,18 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "WARNING is a parser false positive that check scripts cannot "
                     "waive. Once all deterministic check scripts pass, dispute it in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
+                )
+            elif attr_kind == "rust_crate_hyphen":
+                f["remediation"] = (
+                    f'In `{f_path}`, GN `rustc_*` templates normalize hyphens to '
+                    "underscores in crate and `rustc_test` binary names while Bazel "
+                    f'`{gn_attr}` requires a valid Rust identifier without hyphens '
+                    f'(which `bazel2gn` syncs back to GN `output_name`/`crate_name` '
+                    f'on "{tname}"), so this `review_diff/attribute_alignment` WARNING '
+                    "is a hyphen-normalization false positive that check scripts "
+                    "cannot waive. Once all deterministic check scripts pass, dispute "
+                    'it in `CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
                 )
             else:

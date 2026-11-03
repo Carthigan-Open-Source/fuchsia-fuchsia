@@ -5331,9 +5331,9 @@ for pkg_dir in sorted(candidate_dirs):
             return
         grel = os.path.join(cur_pkg_dir, "BUILD.gn")
         # With fx_test available, cq_reachability unpackaged_rust_device_test reports the
-        # unpackaged device Rust test binaries of the target dirs that no pre-sentinel GN test
-        # package references, so only report the GN-packaged ones here (a hand-written GN test
-        # package above the sentinel does not count as packaging).
+        # unpackaged device Rust test binaries of the target dirs, while gn_kept records
+        # test binaries packaged by kept pre-sentinel GN test packages (where
+        # premature_gn_test_package_component forbids unreferenced fx_component wrappers).
         defer_to_cq = cur_pkg_dir in target_dirs and os.path.isfile(
             os.path.join(workdir, "build/bazel/rules/testing/fx_test.bzl")
         )
@@ -5354,7 +5354,9 @@ for pkg_dir in sorted(candidate_dirs):
             t
             for t in r_tests
             if not t[2]
-            and not (defer_to_cq and t[0] not in gn_kept)
+            and not defer_to_cq
+            and t[0] not in gn_kept
+            and base_rules.get(t[0]) != "rustc_test"
             and not is_component_packaged_rust_test(t[0], cur_pkg_dir)
             and not _is_packaged_by_other_bazel_pkg(cur_pkg_dir, t[0])
         ]
