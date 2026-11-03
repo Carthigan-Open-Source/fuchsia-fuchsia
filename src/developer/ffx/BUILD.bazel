@@ -80,6 +80,8 @@ test_suite(
         "//src/developer/ffx/plugins/product/get_repository:lib_test",
         "//src/developer/ffx/plugins/product/get_version:lib_test",
         "//src/developer/ffx/plugins/product/show:lib_test",
+        "//src/developer/ffx/plugins/profile/memory/components:ffx_profile_memory_components_test",
+        "//src/developer/ffx/plugins/profile/memory/signal:ffx_profile_memory_signal_args_test",
         "//src/developer/ffx/plugins/repository/create:ffx_repository_create_test",
         "//src/developer/ffx/plugins/repository/default:ffx_repository_default_test",
         "//src/developer/ffx/plugins/repository/publish:ffx_repository_publish_test",
