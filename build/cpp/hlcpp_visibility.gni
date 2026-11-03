@@ -187,7 +187,6 @@ hlcpp_visibility = [
   "//src/media/audio/audio_core/mixer:*",
   "//src/media/audio/audio_core/test/api:*",
   "//src/media/audio/audio_core/test/hardware:*",
-  "//src/media/audio/audio_core/test/stress:*",
   "//src/media/audio/audio_core/testing:*",
   "//src/media/audio/audio_core/testing/integration:*",
   "//src/media/audio/audio_core/tools/output_pipeline_benchmark:*",
