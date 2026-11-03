@@ -18,7 +18,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use url::Url;
 
 // path_help is a wrapper to allow mocking path checks
@@ -228,7 +228,7 @@ impl DocCheck for LinkChecker {
                                         link_url, link_title
                                     ),
                                 ));
-                                link_url
+                                continue;
                             }
                             LinkType::Shortcut => link_url,
                             LinkType::ShortcutUnknown => {
@@ -247,16 +247,19 @@ impl DocCheck for LinkChecker {
                                 }
                             }
                             LinkType::Autolink => link_url,
-                            LinkType::Email => return Ok(None),
+                            LinkType::Email => continue,
                             LinkType::WikiLink { .. } => link_url,
                         };
                         if link.starts_with("mailto:") {
                             // do nothing.
-                            return Ok(None);
+                            continue;
                         }
                         link
                     }
                     Element::Image(link_type, link_url, link_title, elements, _) => {
+                        // Unknown reference labels are reported here; the alt text is still
+                        // checked, but there is no target to look up on disk.
+                        let mut is_unknown_ref = false;
                         let link = match link_type {
                             LinkType::Inline => link_url,
                             LinkType::Reference => link_url,
@@ -269,10 +272,22 @@ impl DocCheck for LinkChecker {
                                         link_url, link_title
                                     ),
                                 ));
+                                is_unknown_ref = true;
                                 link_url
                             }
                             LinkType::Collapsed => link_url,
-                            LinkType::CollapsedUnknown => todo!(),
+                            LinkType::CollapsedUnknown => {
+                                errors.push(DocCheckError::new_error(
+                                    ele.doc_line().line_num,
+                                    ele.doc_line().file_name.clone(),
+                                    &format!(
+                                        "Unknown collapsed image link to {} ({})",
+                                        link_url, link_title
+                                    ),
+                                ));
+                                is_unknown_ref = true;
+                                link_url
+                            }
                             LinkType::Shortcut => link_url,
                             LinkType::ShortcutUnknown => {
                                 // Check if this is a case where the text is in [].
@@ -304,16 +319,17 @@ impl DocCheck for LinkChecker {
                                             link_url, link_title
                                         ),
                                     ));
+                                    is_unknown_ref = true;
                                 }
                                 link_url
                             }
                             LinkType::Autolink => link_url,
-                            LinkType::Email => return Ok(None),
+                            LinkType::Email => continue,
                             LinkType::WikiLink { .. } => link_url,
                         };
                         if link.starts_with("mailto:") {
                             // do nothing.
-                            return Ok(None);
+                            continue;
                         }
                         // Check for alt text
                         let alt = ele.get_contents().trim().to_string();
@@ -326,6 +342,9 @@ impl DocCheck for LinkChecker {
                                     alt, DISALLOWED_ALT_IMAGE_TEXT
                                 ),
                             ))
+                        }
+                        if is_unknown_ref {
+                            continue;
                         }
                         link
                     }
@@ -466,7 +485,8 @@ pub(crate) fn do_in_tree_check(
     link_to_check: &str,
     in_tree_path: &Path,
 ) -> Result<PathBuf, DocCheckError> {
-    let filepath = root_dir.join(in_tree_path.strip_prefix("/").unwrap_or(in_tree_path));
+    let rel_path = in_tree_path.strip_prefix("/").unwrap_or(in_tree_path);
+    let filepath = root_dir.join(rel_path);
     if !path_helper::exists(&filepath) {
         // Look for missing the file extension.
         if filepath.extension().is_none() {
@@ -498,26 +518,22 @@ pub(crate) fn do_in_tree_check(
         ));
     }
 
-    let is_dir = path_helper::is_dir(&filepath);
-    let target_file = if is_dir {
-        if in_tree_path
-            .components()
-            .position(|c| c == path::Component::Normal(OsStr::new(&docs_folder)))
-            == Some(1)
-        {
-            let readme_path = filepath.join("README.md");
-            if !path_helper::exists(&readme_path) {
-                return Err(DocCheckError::new_error(
-                    doc_line.line_num,
-                    doc_line.file_name.clone(),
-                    &format!(
-                        "in-tree link to {} could not be found at {:?} or  {:?}",
-                        link_to_check, filepath, readme_path
-                    ),
-                ));
-            }
+    // Directories under the docs folder publish their README.md; any other directory is the
+    // target itself. docs_folder may be spelled with or without a leading slash.
+    let docs_rel = docs_folder.strip_prefix("/").unwrap_or(docs_folder);
+    let target_file = if path_helper::is_dir(&filepath) && rel_path.starts_with(docs_rel) {
+        let readme_path = filepath.join("README.md");
+        if !path_helper::exists(&readme_path) {
+            return Err(DocCheckError::new_error(
+                doc_line.line_num,
+                doc_line.file_name.clone(),
+                &format!(
+                    "in-tree link to {} could not be found at {:?} or  {:?}",
+                    link_to_check, filepath, readme_path
+                ),
+            ));
         }
-        filepath.join("README.md")
+        readme_path
     } else {
         filepath.clone()
     };
@@ -1343,6 +1359,73 @@ mod tests {
             );
             assert_eq!(result.err(), expected_error);
         }
+
+        // A directory under the docs folder resolves to its README.md; any other directory is
+        // the target itself. The docs folder may be spelled with a leading slash.
+        for docs_folder in [Path::new("docs"), Path::new("/docs")] {
+            assert_eq!(
+                do_in_tree_check(
+                    &doc_line,
+                    &root_dir,
+                    docs_folder,
+                    "/docs/exists",
+                    Path::new("/docs/exists")
+                )
+                .ok(),
+                Some(PathBuf::from("/path/to/fuchsia/docs/exists/README.md")),
+                "docs_folder = {docs_folder:?}"
+            );
+            assert_eq!(
+                do_in_tree_check(
+                    &doc_line,
+                    &root_dir,
+                    docs_folder,
+                    "/src/lib",
+                    Path::new("/src/lib")
+                )
+                .ok(),
+                Some(PathBuf::from("/path/to/fuchsia/src/lib")),
+                "docs_folder = {docs_folder:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_email_and_collapsed_unknown_do_not_swallow_or_panic() -> Result<()> {
+        let opt = DocCheckerArgs {
+            root: PathBuf::from("/path/to/fuchsia"),
+            project: "fuchsia".to_string(),
+            docs_folder: PathBuf::from("docs"),
+            check_external_links: false,
+            json: false,
+            allow_fuchsia_src_links: false,
+            reference_docs_root: None,
+            skip_link_check: false,
+            allow_unreferenced_hidden: false,
+        };
+        let mut checks = register_markdown_checks(&opt, Default::default())?;
+        let file = PathBuf::from("/docs/README.md");
+        // An e-mail autolink or mailto: link used to return early and drop every error already
+        // collected for the paragraph; collapsed unknown references used to panic.
+        let input = "Broken [l](/docs/../../escape.md) and <user@example.com> and [m](mailto:a@b.c) \
+                     and [also](/docs/missing.md) and ![ci][] and [cl][].";
+        let callback = &mut |broken_link: pulldown_cmark::BrokenLink<'_>| {
+            DocContext::handle_broken_link(broken_link, input)
+        };
+        let mut messages = vec![];
+        for ele in DocContext::new(file, input, Some(callback)) {
+            if let Some(errors) = checks[0].check(&ele)? {
+                messages.extend(errors.into_iter().map(|e| e.message));
+            }
+        }
+        let has = |needle: &str| messages.iter().any(|m| m.contains(needle));
+        assert!(has("Cannot normalize /docs/../../escape.md"), "{messages:?}");
+        assert!(has("/docs/missing.md could not be found"), "{messages:?}");
+        assert!(has("Unknown collapsed image link to ci"), "{messages:?}");
+        assert!(has("Unknown collapsed link to cl"), "{messages:?}");
+        // Unknown references are reported once, not followed by a second not-found error.
+        assert!(!has("ci could not be found") && !has("cl could not be found"), "{messages:?}");
         Ok(())
     }
 
