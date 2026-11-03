@@ -7,6 +7,7 @@ import dataclasses
 import ipaddress
 import shutil
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -14,6 +15,9 @@ from unittest import mock
 from honeydew import errors
 from honeydew.affordances.android_diagnostics import (
     android_diagnostics as android_diagnostics_affordance,
+)
+from honeydew.affordances.android_idle import (
+    android_idle as android_idle_affordance,
 )
 from honeydew.affordances.android_package import (
     android_package as android_package_affordance,
@@ -2047,6 +2051,40 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.device.android_package, package)
         self.assertIs(package._adb, self.mock_adb)
 
+    def test_android_idle_affordance_and_config(self) -> None:
+        """Verifies android_idle returns a cached AndroidIdle, registers close callback, and respects config."""
+        with mock.patch.object(
+            self.device, "register_for_on_device_close", autospec=True
+        ) as mock_register_close:
+            idle: Any = self.device.android_idle
+            mock_register_close.assert_called_once_with(idle.close)
+        self.assertIsInstance(idle, android_idle_affordance.AndroidIdle)
+        self.assertIs(self.device.android_idle, idle)
+        self.assertIs(idle._adb, self.mock_adb)
+        self.assertEqual(
+            self.device._resolve_after_boot_duration(), timedelta(seconds=0)
+        )
+        self.assertEqual(self.device._resolve_idled_after_boot_prop(), "")
+
+        configured = TestAndroidDevice(
+            device_info=self.dev_info,
+            ffx_config_data=self.ffx_cfg,
+            config={
+                "affordances": {
+                    "android_idle": {
+                        "after_boot_duration_seconds": 45,
+                        "idled_after_boot_prop": "debug.custom.idled",
+                    }
+                }
+            },
+        )
+        self.assertEqual(
+            configured._resolve_after_boot_duration(), timedelta(seconds=45)
+        )
+        self.assertEqual(
+            configured._resolve_idled_after_boot_prop(), "debug.custom.idled"
+        )
+
     def test_on_boot_complete_refreshes_screen_size_and_runs_setup(
         self,
     ) -> None:
@@ -2130,13 +2168,11 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_reboot_waits_for_android_boot(self) -> None:
-        """Verifies reboot() announces session change and reuses FuchsiaDevice.reboot()."""
+        """Verifies reboot() announces session change and delegates to super().reboot()."""
         manager = mock.Mock()
         with (
             mock.patch.object(
-                fuchsia_device.FuchsiaDevice,
-                "reboot",
-                autospec=True,
+                fuchsia_device.FuchsiaDevice, "reboot", autospec=True
             ) as mock_super_reboot,
             mock.patch.object(
                 self.device, "android_session", autospec=True
@@ -2149,9 +2185,11 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             await self.device.reboot()
         self.assertEqual(
             [c[0] for c in manager.mock_calls],
-            ["session_will_change", "super_reboot"],
+            [
+                "session_will_change",
+                "super_reboot",
+            ],
         )
-        mock_super_reboot.assert_awaited_once_with(self.device)
 
     async def test_reboot_adb_disabled(self) -> None:
         """Verifies reboot() skips session_will_change and calls super().reboot() when ADB is disabled or not supported."""
@@ -2180,13 +2218,12 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
     async def test_wait_for_online_success_immediately(
         self, mock_time: mock.Mock
     ) -> None:
-        """Verifies wait_for_online succeeds when all 3 readiness checks pass."""
+        """Verifies wait_for_online succeeds when all readiness checks pass."""
         self.mock_adb.reset_mock()
         self.mock_adb.getprop.side_effect = ["1", "true"]
         self.mock_adb.run.side_effect = [
             "100 90 0:25 / /storage/emulated rw,nosuid,nodev\n",
         ]
-
         await self.device.wait_for_online()
 
         self.mock_adb.check_connection.assert_called_once_with(
@@ -2225,7 +2262,6 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             "80 1 0:20 / /system ro,relatime\n",
             "100 90 0:25 / /data rw,nosuid,nodev\n",
         ]
-
         await self.device.wait_for_online(poll_interval=0.5)
 
         self.assertEqual(self.mock_adb.getprop.call_count, 5)

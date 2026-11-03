@@ -17,12 +17,16 @@ import re
 import shutil
 import time
 import types
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from honeydew import errors
 from honeydew.affordances.android_diagnostics import (
     android_diagnostics as android_diagnostics_affordance,
+)
+from honeydew.affordances.android_idle import (
+    android_idle as android_idle_affordance,
 )
 from honeydew.affordances.android_package import (
     android_package as android_package_affordance,
@@ -129,8 +133,11 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     apps_list_resource_id: str = ""
     apps_list_activity: str | None = None
     standardize_screenshots: bool = False
+    idled_after_boot_prop: str = ""
+    after_boot_duration: timedelta | None = None
 
     _default_screen_size: ui_types.Size | None = None
+    _default_after_boot: timedelta = timedelta(seconds=0)
 
     def __init__(
         self,
@@ -160,6 +167,15 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             (config or {}).get("screen_size")
         )
         self._screen_size_cache: ui_types.Size | None = None
+        idle_config = (
+            (config or {}).get("affordances", {}).get("android_idle", {})
+        )
+        after_boot_secs = idle_config.get("after_boot_duration_seconds")
+        if after_boot_secs is not None:
+            self.after_boot_duration = timedelta(seconds=float(after_boot_secs))
+        idled_prop = idle_config.get("idled_after_boot_prop")
+        if idled_prop is not None:
+            self.idled_after_boot_prop = str(idled_prop)
         super().__init__(
             device_info=device_info,
             ffx_config_data=ffx_config_data,
@@ -1003,6 +1019,16 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
         raise errors.ConfigError("Screen size not configured for this device")
 
+    def _resolve_after_boot_duration(self) -> timedelta:
+        """Returns the configured or default post-boot idle duration."""
+        if self.after_boot_duration is not None:
+            return self.after_boot_duration
+        return self._default_after_boot
+
+    def _resolve_idled_after_boot_prop(self) -> str:
+        """Returns the configured or default post-boot idle sysprop."""
+        return self.idled_after_boot_prop
+
     # --- Affordances ---
 
     @properties.Affordance
@@ -1037,3 +1063,24 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         return android_package_affordance.AndroidPackage(
             device_name=self.device_name, adb=self.adb
         )
+
+    @properties.Affordance
+    def android_idle(self) -> android_idle_affordance.AndroidIdle:
+        """Returns an Android idle affordance object.
+
+        Returns:
+            android_idle.AndroidIdle object
+
+        Raises:
+            errors.NotSupportedError: If AndroidIdle affordance is not supported
+                on the device.
+        """
+        idle_obj = android_idle_affordance.AndroidIdle(
+            device_name=self.device_name,
+            adb=self.adb,
+            session=self.android_session,
+            idled_after_boot_prop=self._resolve_idled_after_boot_prop,
+            after_boot_duration=self._resolve_after_boot_duration,
+        )
+        self.register_for_on_device_close(idle_obj.close)
+        return idle_obj
