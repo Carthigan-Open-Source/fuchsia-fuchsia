@@ -34,16 +34,7 @@
             key: "enable_suspend",
             type: "bool",
         },
-        {
-            service: "fuchsia.hardware.bluetooth.Service",
-            availability: "optional",
-        },
-        {
-            directory: "dev-bt-hci-instance",
-            rights: [ "r*" ],
-            path: "/dev/class/bt-hci/default",
-            availability: "optional",
-        },
+        { service: "fuchsia.hardware.bluetooth.Service" },
         {
             protocol: [ "fuchsia.bluetooth.host.Receiver" ],
         },
