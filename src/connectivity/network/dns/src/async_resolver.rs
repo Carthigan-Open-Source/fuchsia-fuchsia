@@ -7,13 +7,14 @@ use crate::tcp::DnsTcpStream;
 use crate::udp::DnsUdpSocket;
 use fuchsia_async as fasync;
 use futures::{Future, FutureExt};
+use hickory_net::runtime::Spawn as HickorySpawn;
 use trust_dns_proto::error::ProtoError;
 use trust_dns_resolver::AsyncResolver;
 use trust_dns_resolver::name_server::{
     GenericConnection as Connection, GenericConnectionProvider, RuntimeProvider, Spawn,
 };
 
-/// Implement the `trust_dns_resolver::name_server::Spawn` trait in-terms-of fasync::Task.
+/// Implement the `Spawn` trait in terms of `fasync::Task`.
 #[derive(Clone)]
 pub struct Spawner;
 
@@ -26,9 +27,14 @@ impl Spawn for Spawner {
     }
 }
 
+impl HickorySpawn for Spawner {
+    fn spawn_bg(&mut self, future: impl Future<Output = ()> + Send + 'static) {
+        fasync::Task::spawn(future).detach()
+    }
+}
+
 /// A Fuchsia Runtime type which uses `Handle`, `DnsTcpStream`, `FuchsiaTime`, and `DnsUdpSocket`
 /// defined in this crate.
-// NOTE: This is an abstracted type used to run trus_dns_resolver::* APIs.
 #[derive(Clone)]
 pub struct FuchsiaRuntime;
 

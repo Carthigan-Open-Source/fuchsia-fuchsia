@@ -28,6 +28,7 @@ rustc_library(
         "//src/lib/fuchsia-sync",
         "//src/lib/network/fidl_fuchsia_net_ext",
         "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:hickory-net",
         "//third_party/rust_crates/vendor:trust-dns-proto",
         "//third_party/rust_crates/vendor:trust-dns-resolver",
     ],
