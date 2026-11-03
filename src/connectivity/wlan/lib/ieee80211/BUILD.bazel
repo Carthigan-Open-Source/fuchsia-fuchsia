@@ -23,9 +23,9 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_rust",
+        "//src/diagnostics/lib/redactor",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:arbitrary",
-        "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
@@ -37,8 +37,24 @@ rustc_test(
     visibility = ["//visibility:private"],
 )
 
+# Exercises the process-global redactor, so it must be its own binary.
+rustc_test(
+    name = "ieee80211-redaction_test",
+    srcs = ["tests/redaction.rs"],
+    crate_root = "tests/redaction.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":ieee80211",
+        "//src/diagnostics/lib/redactor",
+    ],
+)
+
 fx_unittest_package(
     name = "ieee80211-tests",
-    unit_tests = [":ieee80211_test"],
+    unit_tests = [
+        ":ieee80211_test",
+        ":ieee80211-redaction_test",
+    ],
     visibility = ["//src/connectivity/wlan:__pkg__"],
 )
