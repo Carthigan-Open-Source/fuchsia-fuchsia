@@ -3236,6 +3236,16 @@ multiconst!(zx_system_powerctl_cmd_t, [
 ]);
 
 // source: zircon/system/public/zircon/syscalls/smc.h
+multiconst!(u32, [
+    ARM_SMC_SERVICE_CALL_NUM_SIP_SERVICE_BASE = 0x02;
+    ARM_SMC_SERVICE_CALL_NUM_SIP_SERVICE_LENGTH = 0x01;
+    ARM_SMC_SERVICE_CALL_NUM_TRUSTED_OS_BASE = 0x32;
+    ARM_SMC_SERVICE_CALL_NUM_TRUSTED_OS_LENGTH = 0xE;
+    ARM_SMC_SERVICE_CALL_NUM_MAX = 0x3F;
+    ARM_SMC_SERVICE_CALL_NUM_MASK = 0x3F;
+    ARM_SMC_SERVICE_CALL_NUM_SHIFT = 24;
+]);
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "zerocopy", derive(FromBytes, IntoBytes, Immutable, KnownLayout))]
