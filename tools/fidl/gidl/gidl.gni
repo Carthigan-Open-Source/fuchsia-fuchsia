@@ -208,6 +208,9 @@ template("gidl_driver_cpp_benchmarks") {
   _gidl_cc_source_set(target_name) {
     type = "benchmark"
     language = "driver_cpp"
+
+    # In GN, the `_cpp` target includes driver headers, whereas Bazel uses
+    # `_cpp_driver_headers`.
     bindings_suffix = "_cpp"
     forward_variables_from(invoker, "*")
   }
@@ -217,6 +220,9 @@ template("gidl_driver_llcpp_benchmarks") {
   _gidl_cc_source_set(target_name) {
     type = "benchmark"
     language = "driver_llcpp"
+
+    # In GN, the `_cpp` target includes driver headers, whereas Bazel uses
+    # `_cpp_driver_headers`.
     bindings_suffix = "_cpp"
     forward_variables_from(invoker, "*")
 

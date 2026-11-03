@@ -352,7 +352,9 @@ def gidl_driver_cpp_benchmarks(*, name, fidl, **kwargs):
         name = name,
         type = "benchmark",
         language = "driver_cpp",
-        bindings_suffix = "_cpp",
+        # GIDL driver_cpp benchmarks always include `<fidl/.../cpp/driver/fidl.h>`,
+        # even for FIDL libraries without `contains_drivers = True`.
+        bindings_suffix = "_cpp_driver_headers",
         fidl = fidl,
         **kwargs
     )
@@ -363,7 +365,9 @@ def gidl_driver_llcpp_benchmarks(*, name, fidl, **kwargs):
         name = name,
         type = "benchmark",
         language = "driver_llcpp",
-        bindings_suffix = "_cpp",
+        # GIDL driver_llcpp benchmarks always include `<fidl/.../cpp/driver/wire.h>`,
+        # even for FIDL libraries without `contains_drivers = True`.
+        bindings_suffix = "_cpp_driver_headers",
         fidl = fidl,
         # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
         # rather than builders.
