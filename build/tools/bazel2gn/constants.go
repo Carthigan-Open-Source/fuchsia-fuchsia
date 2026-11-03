@@ -405,6 +405,10 @@ var idkAttrMap = map[string]string{
 	// `sdk_headers_for_internal_use`, and `attrAssignmentToGN()` adds the files
 	// to `public`.
 	"hdrs_for_internal_use": "sdk_headers_for_internal_use",
+
+	// Dependencies that are not reflected in the IDK, such as verification targets.
+	// Supported by `idk_cc_source_library()`.
+	"non_idk_implementation_deps": "non_sdk_deps",
 }
 
 // Lists of attribute names that are specific to Fuchsia and non-Fuchsia builds.

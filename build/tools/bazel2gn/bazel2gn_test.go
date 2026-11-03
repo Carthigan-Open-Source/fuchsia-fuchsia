@@ -1613,6 +1613,23 @@ idk_cc_source_library_zx(
 }`,
 		},
 		{
+			name: "non_idk_implementation_deps",
+			bazel: `idk_cc_source_library(
+	name = "foo",
+	public_deps = ["//sdk/lib/stdcompat"],
+	non_idk_implementation_deps = ["//sdk/fidl/zbi:zbi.c.checked-in"],
+)
+`,
+			wantGN: `sdk_source_set("foo") {
+	public_deps = [
+		"//sdk/lib/stdcompat",
+	]
+	non_sdk_deps = [
+		"//sdk/fidl/zbi:zbi.c.checked-in",
+	]
+}`,
+		},
+		{
 			name: "Fuchsia and non-Fuchsia source files",
 			bazel: `load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 

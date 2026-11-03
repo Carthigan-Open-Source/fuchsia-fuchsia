@@ -44,6 +44,13 @@ bazel_build_action("tests") {
     },
   ]
   bazel_config = "fuchsia_platform"
+  deps = [
+    # Needed by `//sdk/fidl/zbi:zbi.c.checked-in` via
+    # `//build/bazel/bazel_idk/tests:test-source-library_idk` and
+    # `//sdk/lib/zbi-format:zbi-format_idk`.
+    # TODO(https://fxbug.dev/427976639): Remove once `zither_golden_files` is migrated to Bazel.
+    "//sdk/fidl/zbi:zbi.c.checked-in.bazel_input",
+  ]
 }
 
 bazel_build_action("quick_tests") {
@@ -56,4 +63,11 @@ bazel_build_action("quick_tests") {
     },
   ]
   bazel_config = "fuchsia_platform"
+  deps = [
+    # Needed by `//sdk/fidl/zbi:zbi.c.checked-in` via
+    # `//build/bazel/bazel_idk/tests:test-source-library_idk` and
+    # `//sdk/lib/zbi-format:zbi-format_idk`.
+    # TODO(https://fxbug.dev/427976639): Remove once `zither_golden_files` is migrated to Bazel.
+    "//sdk/fidl/zbi:zbi.c.checked-in.bazel_input",
+  ]
 }

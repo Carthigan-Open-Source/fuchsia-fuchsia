@@ -51,6 +51,8 @@ import("//build/sdk/sdk_atom.gni")
 #   non_sdk_deps (optional)
 #     List of dependencies that should not be reflected in SDKs.
 #     Mostly useful for code generation.
+#     Bazel equivalent: `non_idk_implementation_deps` (added to the IDK atom's
+#     build dependencies in Bazel and emitted by bazel2gn as `non_sdk_deps`).
 #
 #   non_sdk_public_deps (optional)
 #     List of dependencies that will go into `public_deps` field of `source_set`

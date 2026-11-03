@@ -172,6 +172,7 @@ idk_cc_source_library(
         # Necessary for the host configuration to access <zircon/availability.h>.
         "//src/zircon/lib/zircon",
     ],
+    non_idk_implementation_deps = ["//sdk/fidl/zbi:zbi.c.checked-in"],
     stable = True,
     deps = [
         ":test_noop_atom",
@@ -202,6 +203,7 @@ create_test_atom_info(
     atom_build_deps = [
         "//build/bazel/bazel_idk/tests:test-source-library.verify_no_duplicate_files",
         "//build/bazel/bazel_idk/tests:test-source-library.verify_pragma_once",
+        "//sdk/fidl/zbi:zbi.c.checked-in",
         "//build/bazel/bazel_idk/tests:test-source-library_idk_verify_api",
     ],
     atom_files_map_generated_files = {},
