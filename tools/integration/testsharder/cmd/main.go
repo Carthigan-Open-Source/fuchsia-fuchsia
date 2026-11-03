@@ -364,19 +364,23 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		shards = append(shards, nonhermeticShards...)
 	}
 
+	maxShardsPerEnv := int(params.MaxShardsPerEnv)
+	if flags.preserveTestOrder {
+		// With preserveTestOrder, all tests for a given environment should run in the same shard.
+		maxShardsPerEnv = 1
+	}
+	var newTargetDuration time.Duration
+	shards, newTargetDuration = testsharder.WithTargetDuration(shards, targetDuration, int(params.TargetTestCount), int(params.MaxShardSize), maxShardsPerEnv, testDurations)
+
+	// Add the multiplied shards back into the list of shards to run.
+	if newTargetDuration > targetDuration {
+		targetDuration = newTargetDuration
+	}
 	if flags.preserveTestOrder {
 		// Set the target duration and target test count to 0 to force
 		// SplitOutMultipliers() to keep all multiplied tests in one shard.
 		targetDuration = 0
 		params.TargetTestCount = 0
-	} else {
-		var newTargetDuration time.Duration
-		shards, newTargetDuration = testsharder.WithTargetDuration(shards, targetDuration, int(params.TargetTestCount), int(params.MaxShardSize), int(params.MaxShardsPerEnv), testDurations)
-
-		// Add the multiplied shards back into the list of shards to run.
-		if newTargetDuration > targetDuration {
-			targetDuration = newTargetDuration
-		}
 	}
 	multipliedShards = testsharder.SplitOutMultipliers(ctx, multipliedShards, testDurations, targetDuration, int(params.TargetTestCount), testsharder.MaxMultipliedRunsPerShard, testsharder.MultipliedShardPrefix, flags.ignoreMultiplyIsolatedLimit)
 	multipliedAffectedShards = testsharder.SplitOutMultipliers(ctx, multipliedAffectedShards, testDurations, targetDuration, int(params.TargetTestCount), testsharder.MaxMultipliedRunsPerShard, testsharder.AffectedShardPrefix, flags.ignoreMultiplyIsolatedLimit)

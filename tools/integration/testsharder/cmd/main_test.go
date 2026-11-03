@@ -601,6 +601,39 @@ func TestExecute(t *testing.T) {
 				fuchsiaTestSpec("test4"),
 			},
 		},
+		{
+			// Regression test for https://fxbug.dev/579930542
+			// to check that we don't get a shard timeout of
+			// zero when using "-preserve-order".
+			name: "preserve test order",
+			flags: testsharderFlags{
+				preserveTestOrder: true,
+				affectedOnly:      true,
+				skipUnaffected:    true,
+			},
+			params: &proto.Params{
+				TargetDuration: durationpb.New(30 * time.Minute),
+			},
+			testSpecs: []build.TestSpec{
+				fuchsiaTestSpec("test1"),
+				fuchsiaTestSpec("test2"),
+				fuchsiaTestSpec("test3"),
+			},
+			modifiers: []testsharder.TestModifier{
+				{
+					Name:        packageURL("test2"),
+					TotalRuns:   -1,
+					MaxAttempts: 1,
+					Affected:    true,
+				},
+				{
+					Name:        packageURL("test1"),
+					TotalRuns:   -1,
+					MaxAttempts: 1,
+					Affected:    true,
+				},
+			},
+		},
 	}
 
 	for _, tc := range testCases {
