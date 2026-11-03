@@ -50,10 +50,11 @@ struct Node {
     // Synchronizes with: nothing.
     //
     // Data ordering: no other data is published through this field. Records and `data_size`
-    // reach the reader through `active_writers` (see `finalize()`). The plain loads below must
-    // still see other threads' writes to this field. Each gets a happens-before edge from another
-    // atomic, which is enough: a load cannot return a value older than one written or read by an
-    // access that happens before it (coherence).
+    // reach the reader through `active_writers` (see `finalize()`). The plain loads in
+    // `release_writer()` and `try_reserve_on_page()` must still see other threads' writes to this
+    // field. Each gets a happens-before edge from another atomic, which is enough: a load cannot
+    // return a value older than one written or read by an access that happens before it. The
+    // load in the reset loop of `advance_to_next_page()` has no such edge; see the TODO there.
     //
     // The load in `release_writer()` must see the claims of the writers that released the page
     // before it. For example, Writer A is the last to release a page that Writer B filled:
@@ -71,22 +72,27 @@ struct Node {
     // Relaxed is enough for the claims and the load. The seal in `finalize()` is a
     // read-modify-write, so it needs no such edge.
     //
-    // A writer on a new tail page must see the page's reset. If its load in
+    // A writer on a recycled page must see the page's reset. If its load in
     // `try_reserve_on_page()` returned the offset from the page's last use, the writer could
     // treat the page as full and finalize it:
     //
-    //   1. Thread T, in `advance_to_next_page()`, resets `write_offset` to `PAGE_HEADER_SIZE`,
-    //      or sees that another thread already reset it.
-    //   2. Thread T moves the tail: `tail_page.compare_exchange(.., AcqRel)`.
-    //   3. Writer W, in `reserve()`: `tail_page.load(Acquire)` returns the new tail.
+    //   1. Thread T, in `advance_to_next_page()` or `swap_reader_page()`, resets `write_offset`
+    //      to `PAGE_HEADER_SIZE`.
+    //   2. Thread T: `active_writers.store(PAGE_ACTIVE_BIT, Release)`.
+    //   3. Writer W, in `reserve()`: its Acquire increment of `active_writers` reads the value
+    //      stored in step 2, or a later value in the release sequence that step 2 heads.
     //   4. Writer W, in `try_reserve_on_page()`: `write_offset.load(Relaxed)`.
     //
-    // Step 3 reads the value that step 2 wrote, so step 2 synchronizes with step 3. Then step 1
-    // happens before step 4, so by coherence step 4 returns the reset value or a later one.
-    // Therefore Relaxed is enough for the resets and the load. `enable()` uses `ref_count` in
-    // place of `tail_page`: it resets every page before its Release store of `ref_count`, and
-    // `reserve()` increments `ref_count` with Acquire, so a writer that enters after `enable()`
-    // synchronizes with that store.
+    // Step 3 reads from the release sequence of step 2, so step 2 synchronizes with step 3. Then
+    // step 1 happens before step 4, so by coherence step 4 returns the reset value or a later
+    // one. Therefore Relaxed is enough for the resets and the load.
+    //
+    // Step 3 cannot read a value from before step 2. That would mean W joined the page's
+    // previous use and step 2 then overwrote W's count, which the invariant at the join in
+    // `reserve()` rules out.
+    // `enable()` uses `ref_count` in place of `active_writers`: it resets every page before its
+    // Release store of `ref_count`, and `reserve()` increments `ref_count` with Acquire, so a
+    // writer that enters after `enable()` synchronizes with that store.
     write_offset: AtomicUsize,
     // Number of active writers currently reserving or writing to this page.
     active_writers: AtomicUsize,
@@ -170,20 +176,20 @@ impl Node {
         // `page_data`, so a losing finalizer has no side effects. A page reset clears
         // `PAGE_FINALIZED_BIT`. See the TODO in `advance_to_next_page()`.
         //
-        // - Acquire: pairs with the Release store of `PAGE_ACTIVE_BIT` in `advance_to_next_page()`
-        //   that recycled this page. It is meant to order this thread's `data_size` write below
-        //   after the recycle's clear of `data_size`, so that the clear cannot overwrite it.
-        //   TODO(https://fxbug.dev/570251032): The recycle clears `data_size` after that store,
-        //   so this pairing does not order the clear yet. A recycler preempted between the two
-        //   can zero a finalized page's `data_size`, and `swap_reader_page()` then returns `None`
-        //   for that page forever.
+        // - Acquire: needed only by `advance_to_next_page()`, which calls this without joining
+        //   the page. It pairs with the Release store of `PAGE_ACTIVE_BIT` in
+        //   `advance_to_next_page()` or `swap_reader_page()` that recycled this page, so that
+        //   this thread's `data_size` write below comes after the recycle's clear of
+        //   `data_size`. A writer that joined the page has that edge from its join already,
+        //   including in `release_writer()` after its `fetch_sub`.
         //   This thread needs no edge from the writers' Release `fetch_sub`: the seal below is a
         //   read-modify-write (see `Node::write_offset`), and the reader acquires
         //   `active_writers` itself before it reads the records.
         // - Release: orders nothing. Nothing this thread wrote before the `fetch_or` is read
         //   through it, and as a read-modify-write it continues the writers' release sequences
         //   whatever its ordering. The `fetch_and` below publishes `data_size`.
-        //   TODO(https://fxbug.dev/570251032): Relax to Acquire.
+        //   TODO(https://fxbug.dev/570251032): Use Relaxed once every caller has joined
+        //   (fxr/1885689).
         let old_val = self.active_writers.fetch_or(PAGE_FINALIZED_BIT, Ordering::AcqRel);
         if old_val & PAGE_FINALIZED_BIT != 0 {
             return;
@@ -239,6 +245,10 @@ impl Node {
             // See `Node::write_offset`. The load can also return the seal of a `finalize()` that
             // claimed the page after our `fetch_sub`. Then the call below loses the claim and does
             // nothing.
+            // TODO(https://fxbug.dev/570251032): Our `fetch_sub` has left the page, so an
+            // overwriting writer can drop it and another thread reset it before the call below.
+            // The reset clears `PAGE_FINALIZED_BIT`, so the call then wins the claim and seals a
+            // later use of the page. fxr/1885689 calls `finalize()` only before a writer leaves.
             let write_offset = Node::unsealed(self.write_offset.load(Ordering::Relaxed));
             if write_offset >= (*PAGE_SIZE) as usize {
                 // Since this thread holds a valid `Reservation`, `ref_count` remains > 0, which blocks
@@ -250,6 +260,47 @@ impl Node {
             }
         }
     }
+
+    /// Increments `active_writers` if this page is open for joins.
+    fn try_join(&self) -> Option<ActiveWriter<'_>> {
+        // Relaxed: nothing is read through this value. If the page is closed and this writer
+        // then moves the tail, its Release CAS of `tail_page` orders this read before any later
+        // take or drop.
+        let mut old_writers = self.active_writers.load(Ordering::Relaxed);
+        loop {
+            // The writer also refuses a page that `finalize()` has claimed but not closed. The
+            // overwriter decides on the writer count alone, and the value it reads can come
+            // before a join made after the claim. Remove this when fxr/1903103 makes the
+            // overwriter also require `PAGE_ACTIVE_BIT` clear.
+            if old_writers & FLAGS_MASK != PAGE_ACTIVE_BIT {
+                return None;
+            }
+            // Acquire on success: synchronizes with the Release store of `PAGE_ACTIVE_BIT` that
+            // reset the page (in `swap_reader_page()` and `advance_to_next_page()`), so this
+            // writer sees the resets of `write_offset` (see `Node::write_offset`) and `data_size`.
+            // No Release: nothing is published yet, and Release would not order the `tail_page`
+            // load in `reserve()`. Relaxed on failure: as for the load above.
+            match self.active_writers.compare_exchange_weak(
+                old_writers,
+                old_writers + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(ActiveWriter(self)),
+                Err(actual) => old_writers = actual,
+            }
+        }
+    }
+}
+
+/// Guard for an active writer that has joined a `Node` in `reserve()`.
+/// Leaves the page on drop unless transferred into a `Reservation`.
+struct ActiveWriter<'a>(&'a Node);
+
+impl Drop for ActiveWriter<'_> {
+    fn drop(&mut self) {
+        self.0.release_writer();
+    }
 }
 
 /// Test-only hooks that run code at chosen points inside the ring buffer, so a test can force
@@ -259,14 +310,21 @@ mod test_hooks {
     use super::LocklessRingBuffer;
     use std::cell::RefCell;
 
-    /// Points in `try_reserve_on_page()` where a test can run code, to force an interleaving that
-    /// another thread would otherwise have to hit by chance.
+    /// Points in `reserve()`, `try_reserve_on_page()` and `advance_to_next_page()` where a test can
+    /// run code, to force an interleaving that another thread would otherwise have to hit by
+    /// chance.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum TestHook {
-        /// After the claim is sized and before its CAS.
+        /// In `try_reserve_on_page()`, after the claim is sized and before its CAS.
         BeforeClaim,
-        /// After the claim CAS succeeds and before the record is stamped.
+        /// In `try_reserve_on_page()`, after the claim CAS succeeds and before the record is
+        /// stamped.
         AfterClaim,
+        /// In `reserve()`, after the join increment succeeds and before the `tail_page` re-check.
+        AfterJoin,
+        /// In the overwrite path of `advance_to_next_page()`, after the check of the head page's
+        /// writers and before the lock CAS on `tail_node.next`.
+        BeforeOverwriteLock,
     }
 
     thread_local! {
@@ -732,6 +790,9 @@ impl LocklessRingBuffer {
         // yet, the page is sealed while empty, and the reset below reopens it when the tail
         // arrives. Below, the same thread can also find `FLAG_HEADER` on `tail_node.next` and
         // drop the head page, or fail with `ENOSPC`, while the ring still has free pages.
+        //
+        // TODO(https://fxbug.dev/570251032): A disabled ring skips `finalize()`, so the tail can
+        // leave a page without reading its writer count. fxr/1885689 fixes this.
         if self.is_enabled() {
             tail_node.finalize();
         }
@@ -750,8 +811,10 @@ impl LocklessRingBuffer {
             return AdvanceResult::Yielded;
         } else if next_flags == FLAG_HEADER {
             if self.overwrite {
-                // Check if any active writer is on the page we want to overwrite.
-                if (self.nodes[next_idx].active_writers.load(Ordering::Acquire)
+                // Check if any active writer is on the page we want to overwrite. This is an early
+                // exit only: the check under the lock below decides.
+                // Relaxed: nothing is read through this load.
+                if (self.nodes[next_idx].active_writers.load(Ordering::Relaxed)
                     & ACTIVE_WRITERS_MASK)
                     > 0
                 {
@@ -768,13 +831,19 @@ impl LocklessRingBuffer {
                 // Try to lock the head page
                 let expected_next = Node::make_val(next_idx, FLAG_HEADER);
                 let locked_next = Node::make_val(next_idx, FLAG_UPDATE);
+                #[cfg(test)]
+                test_hooks::run_test_hook(test_hooks::TestHook::BeforeOverwriteLock, self);
                 // AcqRel on success:
-                // - Acquire: Ensures we see the up-to-date links of the head page we are about to move.
-                // - Release: Ensures our transition to FLAG_UPDATE (locking) is visible to others.
-                // Relaxed on failure: We fail to acquire the lock and just retry.
+                // - Acquire: reads the Release store of the `FLAG_HEADER` link, so this thread sees
+                //   what the thread that stored it saw, including the `tail_page` value that the
+                //   check below relies on.
+                // - Release: orders nothing. The unlock stores below publish this thread's writes.
+                // Relaxed on failure: nothing is read; the caller retries after the yield.
+                // Strong CAS: a failure returns `Yielded` rather than retrying in a loop, so a
+                // spurious failure would cost a yield.
                 if tail_node
                     .next
-                    .compare_exchange_weak(
+                    .compare_exchange(
                         expected_next,
                         locked_next,
                         Ordering::AcqRel,
@@ -782,8 +851,40 @@ impl LocklessRingBuffer {
                     )
                     .is_ok()
                 {
-                    // Move the head page.
+                    // The lock CAS compares only the link value, which repeats when the ring
+                    // wraps. `tail_page` changes generation on every move, so if it still equals
+                    // `tail_val`, the ring has not wrapped. While `FLAG_UPDATE` is set, neither
+                    // the tail nor the reader can pass this link.
+                    // Relaxed: the lock CAS acquired the Release store of this `FLAG_HEADER`
+                    // link, so by coherence this load sees at least the `tail_page` value that
+                    // the storer saw.
+                    // TODO(https://fxbug.dev/570251032): `swap_reader_page()` stores
+                    // `FLAG_HEADER` with Relaxed until fxr/1881169.
+                    if self.tail_page.load(Ordering::Relaxed) != tail_val {
+                        // Release: the next thread that locks this link sees what this thread
+                        // saw.
+                        tail_node.next.store(expected_next, Ordering::Release);
+                        return AdvanceResult::Advanced;
+                    }
+                    // The overwriter decides under the lock, as design.md "Moving the head"
+                    // describes, but it yields and retries instead of dropping its record. It
+                    // checks only the writer count, so it can still drop an open page that a
+                    // preempted reset winner left behind the tail. fxr/1903103 adds the
+                    // `PAGE_ACTIVE_BIT` check.
+                    // Acquire: synchronizes with each writer's Release `fetch_sub` in
+                    // `release_writer()`, so their record writes happen before the page is reset
+                    // for reuse.
                     let head_node = &self.nodes[next_idx];
+                    if (head_node.active_writers.load(Ordering::Acquire) & ACTIVE_WRITERS_MASK) > 0
+                    {
+                        // Release: as above.
+                        tail_node.next.store(expected_next, Ordering::Release);
+                        yield_tracker.node_match += 1;
+                        yield_tracker.yield_or_sleep();
+                        return AdvanceResult::Yielded;
+                    }
+
+                    // Move the head page.
                     let head_next_val = head_node.next.load(Ordering::Acquire);
                     let head_next_idx = Node::get_index(head_next_val);
 
@@ -805,7 +906,7 @@ impl LocklessRingBuffer {
                     );
                     return AdvanceResult::Advanced;
                 } else {
-                    // Failed to lock head_page. Retry.
+                    // Failed to lock the head link (`tail_node.next`). Retry.
                     yield_tracker.head_lock += 1;
                     yield_tracker.yield_or_sleep();
                     return AdvanceResult::Yielded;
@@ -823,6 +924,13 @@ impl LocklessRingBuffer {
         // of the page. Any thread that still sees `tail_val` in `tail_page` then helps move the
         // tail. A page sealed while empty holds `PAGE_HEADER_SIZE | WRITE_OFFSET_SEALED_BIT`,
         // not `PAGE_HEADER_SIZE`, so it is reset here too, which reopens it.
+        //
+        // TODO(https://fxbug.dev/570251032): `tail_page` is checked separately from the CAS below
+        // (fxr/1903103). On a dropped or sealed-empty page, a thread preempted between them can
+        // resume after `next_node` was reused and sealed at the same `write_offset` (ABA) and
+        // reset a live page: clobbering `active_writers` on the tail (losing records and
+        // underflowing on leave so swap and overwrite stall until `disable()`), reopening a
+        // finalized page empty, or racing with `read()` on the reader page.
         let (should_advance, won_reset) = {
             // Relaxed: see `Node::write_offset`.
             let mut current = next_node.write_offset.load(Ordering::Relaxed);
@@ -853,35 +961,35 @@ impl LocklessRingBuffer {
 
         if should_advance {
             if won_reset {
-                // Reset `active_writers` to PAGE_ACTIVE_BIT (1) since the page is active.
-                next_node.active_writers.store(PAGE_ACTIVE_BIT, Ordering::Release);
-                // Clear the size field in the page header to avoid reader seeing stale size.
+                // Clear `data_size` before the Release store below publishes the reset, so that a
+                // writer that joins the page also sees the clear, and its own `data_size` write in
+                // `finalize()` comes after it.
                 next_node
                     .page_data
                     .write_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &0u64.to_le_bytes());
+                // Release: publishes the resets of `write_offset` and `data_size` to a writer whose
+                // join increment in `reserve()` reads this store.
+                next_node.active_writers.store(PAGE_ACTIVE_BIT, Ordering::Release);
             }
 
             // Move the tail to `next_idx` in the next generation. If the CAS fails, another
             // thread has already moved it.
-            // - Release: a writer whose `tail_page.load(Acquire)` in `reserve()` reads this value
-            //   synchronizes with this CAS. It therefore sees the reset of `write_offset` (see
-            //   `Node::write_offset`) and, if this thread won the reset, the `active_writers`
-            //   store and the header write above.
+            // - Release: a thread whose Acquire read returns this value, or a link stored after
+            //   it, sees everything this thread did before the CAS. That includes the
+            //   `active_writers` read that let the tail leave `tail_node`, which the proof at
+            //   the join in `reserve()` relies on, and the resets above if this thread won the
+            //   reset. A writer that joins `next_node` sees the resets through the
+            //   `active_writers` store instead.
             // - Acquire: orders nothing. This function reads nothing after the CAS, and
             //   `reserve()` loads `tail_page` again with Acquire before it uses the new tail.
             //   TODO(https://fxbug.dev/570251032): Relax to Release.
             //
-            // TODO(https://fxbug.dev/570251032): A thread that did not win the reset publishes
-            // neither the `active_writers` store nor the header write, because it never read
-            // them. If the winner was preempted after its `write_offset` CAS, it has not even
-            // made them yet. A writer that reads the page's old `active_writers` value, with
-            // `PAGE_ACTIVE_BIT` clear, skips the page and moves the tail past it. When the
-            // winner's store lands, the page is active again behind the tail, and nothing
-            // finalizes it. If the writer instead finalizes the page after that store, it closes
-            // the page with `data_size == 0`. Either way, once the page is the head,
-            // `swap_reader_page()` returns `None` forever: without overwrite the reader stalls and
-            // writers fail with `ENOSPC`; with overwrite the head drop eventually discards the
-            // page.
+            // TODO(https://fxbug.dev/570251032): Helpers (`!won_reset`) advance `tail_page`
+            // without waiting for the reset winner's `data_size` clear and `PAGE_ACTIVE_BIT` store
+            // (fxr/1903103). If the winner is preempted on a dropped or sealed-empty page, writers
+            // skip `next_node` (`PAGE_ACTIVE_BIT` still clear), leaving stale dropped records
+            // readable, stalling the head with `data_size` 0, or landing the delayed clear/store
+            // on a later reuse of the page (underflowing `active_writers`).
             if let Err(err) = self.tail_page.compare_exchange(
                 tail_val,
                 tail_val.next(next_idx),
@@ -929,12 +1037,6 @@ impl LocklessRingBuffer {
             // - Acquire: Synchronizes with the Release store in `enable()`. This guarantees that if the writer
             //   observes that the ring is enabled, it will also observe all prior state initialization and memory
             //   setups made by `enable()` before starting any writes.
-            // - Release: Synchronizes with `disable()`'s Acquire load on `ref_count`, ensuring that if `disable()`
-            //   observes a zero active writer count, it is guaranteed that this writer has either not yet entered
-            //   or has fully completed its operations.
-            // Note: Only the decrement in `release()` needs to be Release to ensure that the data payload writes
-            // are fully visible. Since the writer has not yet written any payload data to the page, there are no
-            // memory writes that need to be published to other threads via Release ordering at this point.
             match self.ref_count.compare_exchange_weak(
                 val,
                 val + 1,
@@ -962,40 +1064,61 @@ impl LocklessRingBuffer {
             let tail_idx = tail_val.index() as usize;
             let tail_node = &self.nodes[tail_idx];
 
-            // Increment the writer count before trying to reserve space, if it fails decrement it.
-            // We use compare_exchange_weak in a loop to ensure we only increment if the PAGE_ACTIVE_BIT is still set.
-            // Note: The success and failure orderings are Relaxed because the writer has not yet written any payload
-            // data to the page. Therefore, there are no memory writes that need to be published to other threads
-            // via Release ordering.
-            let mut active_incremented = false;
-            let mut old_writers = tail_node.active_writers.load(Ordering::Acquire);
-            loop {
-                if old_writers & PAGE_ACTIVE_BIT == 0 {
-                    break;
-                }
-                match tail_node.active_writers.compare_exchange_weak(
-                    old_writers,
-                    old_writers + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        active_incremented = true;
-                        break;
-                    }
-                    Err(actual) => old_writers = actual,
-                }
-            }
+            // Join `tail_node`, re-check `tail_page`, and leave and retry if the tail moved, as
+            // design.md "Stale threads (ABA)" describes. Every tail move changes `tail_page`'s
+            // generation, so a re-check that sees `tail_val` means W joined the use of the page
+            // that `tail_val` names, not a later use. A use runs from one reset of the page to
+            // the next.
+            //
+            // Invariant: while W is joined, no thread takes, drops, or resets W's use of the
+            // page.
+            //
+            // 1. In the modification order of `active_writers`, W's join follows the reset that
+            //    opened the use and precedes every `finalize()` on it. The join read
+            //    `PAGE_ACTIVE_BIT` set and `PAGE_FINALIZED_BIT` clear. Only a reset sets the
+            //    first or clears the second, and `finalize()` sets `PAGE_FINALIZED_BIT` first.
+            // 2. Every `active_writers` value from W's join to W's `fetch_sub` counts W. Only a
+            //    reset overwrites the count. Every other update is a read-modify-write.
+            // 3. The reader takes a page only if its Acquire load of `active_writers` shows the
+            //    page closed with no writers. An overwriter drops a page only if its Acquire load
+            //    shows no writers. Each of these deciding loads returns a value from this use:
+            //    a. Reader, page last reset by `swap_reader_page()`: each read releases
+            //       `reader_active` on exit and the next read acquires it, so the reset happens
+            //       before the next read.
+            //    b. Page last reset by `enable()`: `enable()` stores `ref_count` with Release
+            //       after the reset, and every reader and writer acquires it on entry.
+            //    c. Otherwise, the tail has left the page since the reset. The thread that moved
+            //       the tail read `active_writers` in a `finalize()` claim on this use, or after
+            //       one, before its Release CAS of `tail_page`. The deciding thread acquires that
+            //       CAS, directly or through a later link store, so by coherence it reads that
+            //       value or a later one. An overwriter drops the head only while its own tail
+            //       is on the page before it, so the tail has wrapped since the reset.
+            // 4. Apart from the gaps, a page is reset only after a take or a drop, or by
+            //    `enable()` with no writers.
+            //
+            // Proof: by 4, the first event after W's join that ends the use is a take or a drop.
+            // A take reads `PAGE_ACTIVE_BIT` clear, so its value follows `finalize()`. A drop
+            // reads the value from 3c or a later one, which follows the claim in `finalize()`.
+            // By 1, both values follow W's join. By 2, both values count W. So neither the take
+            // nor the drop happens.
+            //
+            // Gaps: TODO(https://fxbug.dev/570251032) comments mark them.
+            // fxr/1885689, fxr/1885690, fxr/1881169 and fxr/1903103 close them.
+            if let Some(writer) = tail_node.try_join() {
+                #[cfg(test)]
+                test_hooks::run_test_hook(test_hooks::TestHook::AfterJoin, self);
 
-            let reservation_result = if active_incremented {
-                self.try_reserve_on_page(tail_node, size, &current_boot_time)
-            } else {
-                Err(())
-            };
+                // Relaxed: coherence only. Read-read coherence with `tail_val` above rules out an
+                // older value; if the join read from a reset made after the tail moved past
+                // `tail_val`, the Acquire join synchronizes with the resetter, which saw the newer
+                // `tail_page` before resetting.
+                if self.tail_page.load(Ordering::Relaxed) != tail_val {
+                    continue;
+                }
 
-            // Try to claim space on the current page.
-            match reservation_result {
-                Ok(page) => {
+                if let Ok(page) = self.try_reserve_on_page(tail_node, size, &current_boot_time) {
+                    // Transfer the active-writer count to `Reservation::release()`.
+                    std::mem::forget(writer);
                     break Ok((
                         Reservation {
                             offset: tail_idx * (*PAGE_SIZE) as usize + page.offset,
@@ -1009,22 +1132,16 @@ impl LocklessRingBuffer {
                         page.delta,
                     ));
                 }
-                Err(()) => {
-                    // Handle the race where the last successful writer decrements active_writers but
-                    // sees prev_writers > 1 because another concurrent writer (this thread) has already
-                    // incremented it. This thread fails reservation because the page is full, decrements
-                    // active_writers to 0, and gets prev_writers == 1. We must check and finalize here to
-                    // guarantee that full pages are always finalized even if the finalizer thread failed its reserve.
-                    if active_incremented {
-                        self.nodes[tail_idx].release_writer();
-                    }
-                    // Page is full. Advance to the next page.
-                    match self.advance_to_next_page(tail_node, tail_val, &mut yield_tracker) {
-                        AdvanceResult::Advanced | AdvanceResult::Yielded => {}
-                        AdvanceResult::Error(e) => {
-                            break Err(e);
-                        }
-                    }
+                // Reservation failed because the page is full or sealed; dropping `writer` leaves
+                // `tail_node` (and finalizes it if this was the last writer on a full page).
+                drop(writer);
+            }
+            // The page is full or being finalized. Advance to the next page; if `tail_val` is
+            // stale, `advance_to_next_page()` returns at once and the loop reloads `tail_page`.
+            match self.advance_to_next_page(tail_node, tail_val, &mut yield_tracker) {
+                AdvanceResult::Advanced | AdvanceResult::Yielded => {}
+                AdvanceResult::Error(e) => {
+                    break Err(e);
                 }
             }
             // Debug logging for high yield counts.
@@ -1074,6 +1191,11 @@ impl LocklessRingBuffer {
             // Perform a single Acquire load on `active_writers` to establish happens-before with the finalizing writer.
             // We check concurrently that the page is finalized (PAGE_ACTIVE_BIT is cleared to 0) and that there are no active writers (count is 0).
             let active_writers = head_node.active_writers.load(Ordering::Acquire);
+            // TODO(https://fxbug.dev/570251032): This check and the `tail_page` check above run
+            // before the head link is locked, and the lock CAS below compares only the link
+            // value. With overwrite, a reader preempted here can find the same link value after
+            // the ring has wrapped, and take `head_node` while the tail or an active writer is on
+            // it.
             // We can swap the page if it is no longer active and has no active writers.
             // We ignore the PAGE_FINALIZED_BIT when determining if the page is ready.
             if (active_writers & (PAGE_ACTIVE_BIT | ACTIVE_WRITERS_MASK)) != 0 {
@@ -1111,24 +1233,29 @@ impl LocklessRingBuffer {
                 // Locked! Now perform the swap.
                 let reader_idx = self.reader_page.load(Ordering::Acquire);
                 let next_node = &self.nodes[next_idx];
+
+                // Reset the old reader page before linking it into the ring.
+                self.nodes[reader_idx]
+                    .page_data
+                    .write_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &0u64.to_le_bytes());
+                // Relaxed: see `Node::write_offset`.
+                self.nodes[reader_idx]
+                    .write_offset
+                    .store(LocklessRingBuffer::PAGE_HEADER_SIZE, Ordering::Relaxed);
+                // Release: publishes the resets of `write_offset` and `data_size` to a writer
+                // whose join increment in `reserve()` reads this store.
+                self.nodes[reader_idx].active_writers.store(PAGE_ACTIVE_BIT, Ordering::Release);
                 // Update pointers to insert reader node.
                 self.nodes[reader_idx]
                     .prev
                     .store(Node::make_val(prev_idx, FLAG_NORMAL), Ordering::Relaxed);
+                // TODO(https://fxbug.dev/570251032): This store needs Release so that an
+                // overwriter that locks the link sees the reader's `tail_page`. fxr/1881169
+                // fixes this.
                 self.nodes[reader_idx]
                     .next
                     .store(Node::make_val(next_idx, FLAG_HEADER), Ordering::Relaxed);
                 next_node.prev.store(Node::make_val(reader_idx, FLAG_NORMAL), Ordering::Relaxed);
-                // Reset write offset of the new head page (old reader page)
-                self.nodes[reader_idx]
-                    .write_offset
-                    .store(LocklessRingBuffer::PAGE_HEADER_SIZE, Ordering::Relaxed);
-                // Reset `active_writers` to PAGE_ACTIVE_BIT before recycling.
-                self.nodes[reader_idx].active_writers.store(PAGE_ACTIVE_BIT, Ordering::Relaxed);
-                // Clear the size field in the page header to avoid reader seeing stale size.
-                self.nodes[reader_idx]
-                    .page_data
-                    .write_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &0u64.to_le_bytes());
                 // Unlock prev_node and set its next to reader_idx as NORMAL
                 let unlocked_val = Node::make_val(reader_idx, FLAG_NORMAL);
                 prev_node.next.store(unlocked_val, Ordering::Release);
@@ -1662,6 +1789,216 @@ mod tests {
         // And head_page should now have advanced to index 1.
         assert_eq!(buffer.head_page.load(Ordering::Relaxed), 1);
     }
+    #[test]
+    fn test_reserve_rechecks_tail_after_join() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let tail_val = buffer.tail_page.load(Ordering::Relaxed);
+        assert_eq!(tail_val.index(), 0);
+        // The writer joins Node 0, and before it re-checks `tail_page`, the tail moves on to
+        // Node 1. Node 0 is left open and empty, like a page that `swap_reader_page()` has just
+        // put back into the ring. The writer must leave Node 0 and reserve on the new tail.
+        let _hook = set_test_hook(TestHook::AfterJoin, move |buffer| {
+            buffer.tail_page.store(tail_val.next(1), Ordering::Relaxed);
+        });
+
+        let (res, _, _) = reserve_without_gap(&buffer, 32).unwrap();
+        let reserved_node = res.node_idx;
+        buffer.commit(res);
+
+        assert!(!test_hook_is_armed());
+        assert_eq!(reserved_node, 1);
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+        assert_eq!(
+            buffer.nodes[0].write_offset.load(Ordering::Relaxed),
+            LocklessRingBuffer::PAGE_HEADER_SIZE
+        );
+    }
+
+    #[test]
+    fn test_active_writer_drop_releases_writer_count() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+
+        let writer = buffer.nodes[0].try_join().expect("active tail page should accept a writer");
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT + 1);
+
+        drop(writer);
+        assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Relaxed), PAGE_ACTIVE_BIT);
+    }
+
+    /// Fills a 4-page overwrite ring until the tail is on node 2, whose `next` is the
+    /// `FLAG_HEADER` link to the head, node 0. Returns the tail.
+    fn fill_until_tail_meets_head(buffer: &LocklessRingBuffer) -> TailVal {
+        let record_size = (*PAGE_SIZE) as usize - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        for _ in 0..3 {
+            let (res, _, _) = buffer.reserve(record_size).unwrap();
+            buffer.commit(res);
+        }
+        let tail_val = buffer.tail_page.load(Ordering::Relaxed);
+        assert_eq!(tail_val.index(), 2);
+        assert_eq!(buffer.nodes[2].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        tail_val
+    }
+
+    #[test]
+    fn test_overwrite_rechecks_head_writers_under_lock() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let tail_val = fill_until_tail_meets_head(&buffer);
+
+        // The head page is open behind the tail, as the reset race in `advance_to_next_page()`
+        // can leave it. Between the overwriter's early check and its lock, a stale writer joins
+        // it, which the tail check under the lock does not catch. The overwriter must not drop
+        // the page.
+        buffer.nodes[0].active_writers.store(PAGE_ACTIVE_BIT, Ordering::Relaxed);
+        let _hook = set_test_hook(TestHook::BeforeOverwriteLock, |buffer| {
+            buffer.nodes[0].active_writers.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let mut yield_tracker = YieldTracker::default();
+        let result = buffer.advance_to_next_page(&buffer.nodes[2], tail_val, &mut yield_tracker);
+
+        assert!(!test_hook_is_armed());
+        assert_eq!(result, AdvanceResult::Yielded);
+        // The check under the lock rejected the page, not a failed lock CAS.
+        assert_eq!(yield_tracker.node_match, 1);
+        assert_eq!(yield_tracker.head_lock, 0);
+        assert_eq!(buffer.dropped_pages(), 0);
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed), tail_val);
+        assert_eq!(buffer.nodes[2].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+    }
+
+    #[test]
+    fn test_overwrite_rechecks_tail_under_lock() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let tail_val = fill_until_tail_meets_head(&buffer);
+
+        // Between the overwriter's checks and its lock, the ring wraps and the tail comes back to
+        // node 2 in a later generation. The stale overwriter must not drop the head page.
+        let wrapped = tail_val.next(tail_val.index() as usize);
+        let _hook = set_test_hook(TestHook::BeforeOverwriteLock, move |buffer| {
+            buffer.tail_page.store(wrapped, Ordering::Relaxed);
+        });
+
+        let result =
+            buffer.advance_to_next_page(&buffer.nodes[2], tail_val, &mut YieldTracker::default());
+
+        assert!(!test_hook_is_armed());
+        assert_eq!(result, AdvanceResult::Advanced);
+        assert_eq!(buffer.dropped_pages(), 0);
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+        assert_eq!(buffer.tail_page.load(Ordering::Relaxed), wrapped);
+        assert_eq!(buffer.nodes[2].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+    }
+
+    #[test]
+    fn test_overwrite_drops_open_head_with_no_writers() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let tail_val = fill_until_tail_meets_head(&buffer);
+        // The head page is open with no writers, like a page that the reset race in
+        // `advance_to_next_page()` leaves open behind the tail. The overwriter checks only the
+        // writer count, so it still drops the page; otherwise writers would wait on it forever.
+        buffer.nodes[0].active_writers.store(PAGE_ACTIVE_BIT, Ordering::Relaxed);
+
+        let result =
+            buffer.advance_to_next_page(&buffer.nodes[2], tail_val, &mut YieldTracker::default());
+
+        assert_eq!(result, AdvanceResult::Advanced);
+        assert_eq!(buffer.dropped_pages(), 1);
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 1);
+        assert_eq!(buffer.nodes[2].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_NORMAL));
+    }
+
+    #[test]
+    fn test_reserve_does_not_join_page_being_finalized() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        // A `finalize()` has claimed `PAGE_FINALIZED_BIT` on Node 0 but not sealed it. The writer
+        // must not join Node 0; it moves the tail and reserves on Node 1.
+        buffer.nodes[0].active_writers.fetch_or(PAGE_FINALIZED_BIT, Ordering::Relaxed);
+
+        let (res, _, _) = reserve_without_gap(&buffer, 32).unwrap();
+        let reserved_node = res.node_idx;
+        buffer.commit(res);
+
+        assert_eq!(reserved_node, 1);
+        assert_eq!(
+            buffer.nodes[0].active_writers.load(Ordering::Relaxed),
+            PAGE_ACTIVE_BIT | PAGE_FINALIZED_BIT
+        );
+        assert_eq!(
+            buffer.nodes[0].write_offset.load(Ordering::Relaxed),
+            LocklessRingBuffer::PAGE_HEADER_SIZE
+        );
+    }
+
+    #[test]
+    fn test_reserve_on_page_recycled_by_swap() {
+        let buffer =
+            LocklessRingBuffer::new(5 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let full = (*PAGE_SIZE) as usize - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let write = |size: usize, byte: u8| {
+            let (res, _, _) = reserve_without_gap(&buffer, size).unwrap();
+            let node_idx = res.node_idx;
+            res.write_at(0, &vec![byte; size]);
+            buffer.commit(res);
+            node_idx
+        };
+        let read = || {
+            let mut dest = VecOutputBuffer::new((*PAGE_SIZE) as usize);
+            assert_eq!(buffer.read(&mut dest).unwrap(), (*PAGE_SIZE) as usize);
+            dest.data().to_vec()
+        };
+        // Ring nodes 0 to 3, reader page 4. Fill Nodes 0 and 1 and start Node 2.
+        assert_eq!(write(full, 0xaa), 0);
+        assert_eq!(write(full, 0xaa), 1);
+        assert_eq!(write(32, 0xaa), 2);
+        // The first read takes Node 0 and links in the reader page, Node 4, which was never
+        // used. The second takes Node 1 and links Node 0 back in, after Node 4.
+        read();
+        read();
+        // Finalize Node 2 and fill Nodes 3 and 4, so that the tail reaches the recycled Node 0.
+        assert_eq!(write(full, 0xbb), 3);
+        assert_eq!(write(full, 0xbb), 4);
+
+        // Node 0 was finalized and full in its last use. Its reset must let a writer claim it from
+        // the start of the record area. The reset loop in `advance_to_next_page()` also resets
+        // Node 0, so this passes even without the reset in `swap_reader_page()`.
+        let (res, _, _) = reserve_without_gap(&buffer, 32).unwrap();
+        let recycled_node = res.node_idx;
+        let recycled_offset = res.offset - recycled_node * (*PAGE_SIZE) as usize;
+        res.write_at(0, &[0x55; 32]);
+        buffer.commit(res);
+        // Finalize Node 0. The ring is full without overwrite, so the reservation fails after
+        // the page is finalized.
+        assert_eq!(reserve_without_gap(&buffer, full).unwrap_err(), starnix_uapi::errno!(ENOSPC));
+        // Read Node 2, which frees Node 1 for the tail, so Node 0 is no longer the tail. Then
+        // read Nodes 3, 4 and 0.
+        read();
+        assert_eq!(write(32, 0xcc), 1);
+        read();
+        read();
+        let page = read();
+
+        assert_eq!(recycled_node, 0);
+        assert_eq!(recycled_offset, LocklessRingBuffer::PAGE_HEADER_SIZE);
+        assert_eq!(read_data_size(&page), 32);
+        let records =
+            LocklessRingBuffer::PAGE_HEADER_SIZE..LocklessRingBuffer::PAGE_HEADER_SIZE + 32;
+        assert_eq!(&page[records], &[0x55; 32]);
+    }
+
     #[test]
     fn test_concurrent_reserve() {
         use std::sync::Arc;
@@ -3144,9 +3481,8 @@ mod tests {
         let t0 = injected_start(&buffer);
         write_record_at(&buffer, t0, b"first");
         // After an idle gap, writer W claims space for a record and a `TIME_STAMP` record. Before
-        // W stamps them, another writer finalizes Node 0 and moves the tail to Node 1. W's pin
-        // keeps Node 0 from being read or reset in the meantime. The hook's `finalize()` call
-        // borrows W's pin, which `finalize()` requires.
+        // W stamps them, another writer finalizes Node 0 and moves the tail to Node 1. W is an
+        // active writer on Node 0, which keeps Node 0 from being dropped or reset in the meantime.
         let _hook = set_test_hook(TestHook::AfterClaim, |buffer| {
             buffer.nodes[0].finalize();
             let tail_val = buffer.tail_page.load(Ordering::Relaxed);
