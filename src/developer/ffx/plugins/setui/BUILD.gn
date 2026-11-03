@@ -66,5 +66,8 @@ group("tests") {
     "do_not_disturb:tests",
     "factory_reset:tests",
     "input:tests",
+    "night_mode:tests",
+    "privacy:tests",
+    "setup:tests",
   ]
 }
