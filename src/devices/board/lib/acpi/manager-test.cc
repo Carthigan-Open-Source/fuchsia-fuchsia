@@ -553,10 +553,7 @@ TEST_F(AcpiManagerTest, TestInterruptsMakeFragments) {
                       .Shareable = 0,
                       .WakeCapable = 0,
                       .InterruptCount = 1,
-                      .u =
-                          {
-                              .Interrupt = 2,
-                          },
+                      .Interrupt = 2,
                   },
           },
   };

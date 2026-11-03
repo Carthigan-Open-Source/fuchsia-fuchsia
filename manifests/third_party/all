@@ -24,7 +24,7 @@
              path="third_party/acpica/src"
              remote="https://fuchsia.googlesource.com/third_party/acpica"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="f781ad1fd402a9a018e851f4100dae0d27901d44"/>
+             revision="55eeacd4e0d697172b558e77ef469e7f8cb0e559"/>
     <project name="third_party/alacritty"
              path="third_party/alacritty-migrating/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/alacritty/alacritty"
