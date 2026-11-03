@@ -215,7 +215,6 @@ pub(crate) struct YamlChecker {
     check_external_links: bool,
     allow_fuchsia_src_links: bool,
     reference_docs_root: Option<PathBuf>,
-    reference_prefix: PathBuf,
     external_links: Vec<LinkReference>,
     problems: Vec<(PathBuf, ProblemEntry)>,
     tools: HashSet<String>,
@@ -398,7 +397,6 @@ impl YamlChecker {
                                 &self.project,
                                 &dest_url,
                                 self.allow_fuchsia_src_links,
-                                &self.reference_prefix,
                             ) {
                                 errors.push(err);
                             }
@@ -509,7 +507,6 @@ impl DocYamlCheck for YamlChecker {
                     filename,
                     yaml_value,
                     self.allow_fuchsia_src_links,
-                    &self.reference_prefix,
                 ),
                 Some("_drivers_areas.yaml") => check_drivers_areas(filename, yaml_value),
                 Some("_drivers_epitaphs.yaml") => check_drivers_epitaphs(filename, yaml_value),
@@ -547,7 +544,6 @@ impl DocYamlCheck for YamlChecker {
                     filename,
                     yaml_value,
                     self.allow_fuchsia_src_links,
-                    &self.reference_prefix,
                 ),
                 Some("_rfcs.yaml") => check_rfcs(filename, yaml_value),
                 Some("_roadmap.yaml") => check_roadmap(
@@ -575,7 +571,6 @@ impl DocYamlCheck for YamlChecker {
                     filename,
                     yaml_value,
                     self.allow_fuchsia_src_links,
-                    &self.reference_prefix,
                 ),
                 Some("_tools.yaml") => {
                     let (entries, errors) =
@@ -838,7 +833,6 @@ fn check_path(
     project: &str,
     path: &str,
     allow_fuchsia_src_links: bool,
-    reference_prefix: &Path,
 ) -> Option<DocCheckError> {
     if let Err(doc_error) = do_check_link(doc_line, path, project, allow_fuchsia_src_links) {
         return Some(doc_error);
@@ -864,17 +858,16 @@ fn check_path(
             // Since this is a table of contents, all the entries need
             // to be to the docs_folder, except /reference, which is a special case.
             if !in_tree_path.starts_with(PathBuf::from("/").join(docs_folder)) {
-                if in_tree_path.starts_with(reference_prefix) {
+                if in_tree_path.starts_with("/reference") {
                     None
                 } else {
                     Some(DocCheckError::new_error(
                         doc_line.line_num,
                         doc_line.file_name.clone(),
                         &format!(
-                            "in-tree link to {} must be in '{}' or '{}' directory",
+                            "in-tree link to {} must be in '{}' or '/reference' directory",
                             path,
                             PathBuf::from("/").join(docs_folder).display(),
-                            reference_prefix.display()
                         ),
                     ))
                 }
@@ -957,7 +950,6 @@ fn validate_deprecation_entry(
     filename: &Path,
     allow_fuchsia_src_links: bool,
     docs_prefix: &Path,
-    reference_prefix: &Path,
 ) -> Vec<DocCheckError> {
     let mut errors = vec![];
     let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
@@ -981,14 +973,13 @@ fn validate_deprecation_entry(
         ));
     } else {
         let path_buf = PathBuf::from(&entry.from);
-        if !path_buf.starts_with(docs_prefix) && !path_buf.starts_with(reference_prefix) {
+        if !path_buf.starts_with(docs_prefix) && !path_buf.starts_with("/reference") {
             errors.push(DocCheckError::new_error(
                 doc_line.line_num,
                 doc_line.file_name.clone(),
                 &format!(
-                    "Deprecation 'from' path must start with '{}' or '{}': {}",
-                    PathBuf::from("/").join(docs_folder).display(),
-                    reference_prefix.display(),
+                    "Deprecation 'from' path must start with '{}' or '/reference': {}",
+                    docs_prefix.display(),
                     entry.from
                 ),
             ));
@@ -1005,15 +996,9 @@ fn validate_deprecation_entry(
     }
 
     // Validate that the target 'to' document exists (using the general check_path helper).
-    if let Some(err) = check_path(
-        &doc_line,
-        root_dir,
-        docs_folder,
-        project,
-        &entry.to,
-        allow_fuchsia_src_links,
-        reference_prefix,
-    ) {
+    if let Some(err) =
+        check_path(&doc_line, root_dir, docs_folder, project, &entry.to, allow_fuchsia_src_links)
+    {
         errors.push(err);
     }
 
@@ -1029,7 +1014,6 @@ fn check_deprecated_docs(
     filename: &Path,
     yaml_value: &Value,
     allow_fuchsia_src_links: bool,
-    reference_prefix: &Path,
 ) -> Option<Vec<DocCheckError>> {
     let result = serde_yaml::from_value::<Deprecations>(yaml_value.clone());
     match result {
@@ -1049,7 +1033,6 @@ fn check_deprecated_docs(
                         filename,
                         allow_fuchsia_src_links,
                         &docs_prefix,
-                        reference_prefix,
                     )
                 })
                 .collect();
@@ -1183,7 +1166,6 @@ fn validate_redirect_to(
     project: &str,
     allow_fuchsia_src_links: bool,
     docs_prefix: &Path,
-    reference_prefix: &Path,
     doc_line: &DocLine,
 ) -> Option<DocCheckError> {
     let err = |msg: String| {
@@ -1233,17 +1215,16 @@ fn validate_redirect_to(
         return match is_intree_link(project, root_dir, docs_folder, link_to_check) {
             Ok(Some(in_tree_path))
                 if link_to_check.starts_with("/reference")
-                    && in_tree_path.starts_with(reference_prefix) =>
+                    && in_tree_path.starts_with("/reference") =>
             {
                 None
             }
             Ok(Some(in_tree_path)) => {
                 if !in_tree_path.starts_with(docs_prefix) {
                     return err(format!(
-                        "in-tree link to {} must be in '{}' or '{}' directory",
+                        "in-tree link to {} must be in '{}' or '/reference' directory",
                         entry.to,
                         docs_prefix.display(),
-                        reference_prefix.display(),
                     ));
                 }
                 let abs_path =
@@ -1260,15 +1241,7 @@ fn validate_redirect_to(
         };
     }
 
-    check_path(
-        doc_line,
-        root_dir,
-        docs_folder,
-        project,
-        &rewritten_to,
-        allow_fuchsia_src_links,
-        reference_prefix,
-    )
+    check_path(doc_line, root_dir, docs_folder, project, &rewritten_to, allow_fuchsia_src_links)
 }
 
 /// Validates a single `from`/`to` entry in `_redirects.yaml`.
@@ -1280,7 +1253,6 @@ fn validate_redirect_entry(
     filename: &Path,
     allow_fuchsia_src_links: bool,
     docs_prefix: &Path,
-    reference_prefix: &Path,
     expected_from_dir: &Path,
 ) -> Vec<DocCheckError> {
     let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
@@ -1305,7 +1277,6 @@ fn validate_redirect_entry(
         project,
         allow_fuchsia_src_links,
         docs_prefix,
-        reference_prefix,
         &doc_line,
     ) {
         errors.push(err);
@@ -1321,7 +1292,6 @@ fn check_redirects(
     filename: &Path,
     yaml_value: &Value,
     allow_fuchsia_src_links: bool,
-    reference_prefix: &Path,
 ) -> Option<Vec<DocCheckError>> {
     let result = serde_yaml::from_value::<Redirects>(yaml_value.clone());
     match result {
@@ -1349,7 +1319,6 @@ fn check_redirects(
                     filename,
                     allow_fuchsia_src_links,
                     &docs_prefix,
-                    reference_prefix,
                     &expected_from_dir,
                 ));
             }
@@ -2315,7 +2284,6 @@ pub fn register_yaml_checks(
     reachability_graph: ReachabilityGraph,
     exemption_set: ExemptionSet,
 ) -> Result<Vec<Box<dyn DocYamlCheck>>> {
-    let reference_prefix = PathBuf::from("/reference");
     let checker = YamlChecker {
         root_dir: opt.root.clone(),
         docs_folder: opt.docs_folder.clone(),
@@ -2323,7 +2291,6 @@ pub fn register_yaml_checks(
         check_external_links: opt.check_external_links,
         allow_fuchsia_src_links: opt.allow_fuchsia_src_links,
         reference_docs_root: opt.reference_docs_root.clone(),
-        reference_prefix,
         external_links: vec![],
         problems: vec![],
         tools: HashSet::new(),
@@ -2431,7 +2398,6 @@ mod test {
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -2473,7 +2439,6 @@ mod test {
                 &checker.project,
                 test_path,
                 checker.allow_fuchsia_src_links,
-                &checker.reference_prefix,
             );
             assert_eq!(actual_result, expected_result);
         }
@@ -2615,7 +2580,6 @@ redirects:
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         );
 
         assert!(result.is_some());
@@ -2639,7 +2603,6 @@ redirects:
         let docs_folder = PathBuf::from("docs");
         let project = "fuchsia";
         let filename = PathBuf::from("docs/sub/_redirects.yaml");
-        let reference_prefix = PathBuf::from("/reference");
 
         // 1. Valid subdirectory redirects (removed .md, extensionless, index.md in no_readme, and wildcard)
         let valid_yaml: Value = serde_yaml::from_str(
@@ -2658,15 +2621,7 @@ redirects:
             "#,
         )?;
         assert_eq!(
-            check_redirects(
-                &root_dir,
-                &docs_folder,
-                project,
-                &filename,
-                &valid_yaml,
-                false,
-                &reference_prefix,
-            ),
+            check_redirects(&root_dir, &docs_folder, project, &filename, &valid_yaml, false,),
             None
         );
 
@@ -2719,16 +2674,9 @@ redirects:
             "#,
         )?;
 
-        let errors = check_redirects(
-            &root_dir,
-            &docs_folder,
-            project,
-            &filename,
-            &invalid_yaml,
-            false,
-            &reference_prefix,
-        )
-        .expect("Expected redirect validation errors");
+        let errors =
+            check_redirects(&root_dir, &docs_folder, project, &filename, &invalid_yaml, false)
+                .expect("Expected redirect validation errors");
         let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
 
         assert_eq!(
@@ -2769,7 +2717,6 @@ redirects:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -2800,7 +2747,6 @@ included:
             &filename,
             &yaml_value,
             checker.allow_fuchsia_src_links,
-            &checker.reference_prefix,
         );
         assert!(result.is_none());
 
@@ -2824,7 +2770,6 @@ included:
             &filename,
             &invalid_yaml,
             checker.allow_fuchsia_src_links,
-            &checker.reference_prefix,
         );
         assert!(result.is_some());
         let errors = result.unwrap();
@@ -2858,7 +2803,6 @@ included:
             &filename,
             &wildcard_yaml,
             checker.allow_fuchsia_src_links,
-            &checker.reference_prefix,
         );
         assert!(result.is_some());
         let errors = result.unwrap();
@@ -3334,7 +3278,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3379,7 +3322,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3449,7 +3391,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3501,7 +3442,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3538,7 +3478,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3623,7 +3562,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),
@@ -3758,7 +3696,6 @@ guides:
             check_external_links: false,
             allow_fuchsia_src_links: false,
             reference_docs_root: None,
-            reference_prefix: PathBuf::from("/reference"),
             external_links: vec![],
             problems: vec![],
             tools: HashSet::new(),

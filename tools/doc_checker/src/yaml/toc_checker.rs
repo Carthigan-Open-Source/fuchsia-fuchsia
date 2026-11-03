@@ -107,7 +107,6 @@ pub(crate) fn check_toc(
     filename: &Path,
     yaml_value: &Value,
     allow_fuchsia_src_links: bool,
-    reference_prefix: &Path,
 ) -> Option<Vec<DocCheckError>> {
     let doc_line = &DocLine { line_num: 1, file_name: filename.to_path_buf() };
     let result = serde_yaml::from_value::<Toc>(yaml_value.clone());
@@ -136,7 +135,6 @@ pub(crate) fn check_toc(
                         project,
                         &path_to_check,
                         allow_fuchsia_src_links,
-                        reference_prefix,
                     ) {
                         errors.push(e);
                     }
@@ -234,7 +232,6 @@ mod test {
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         ) {
             assert_eq!(result.len(), 1);
             if let Some(err) = result.get(0) {
@@ -283,7 +280,6 @@ mod test {
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         ) {
             if let Some(err) = result.get(0) {
                 panic!("Unexpected error: {:?}", err)
@@ -327,7 +323,6 @@ mod test {
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         ) {
             assert_eq!(result.len(), 1);
             if let Some(err) = result.get(0) {
@@ -397,7 +392,6 @@ mod test {
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         ) {
             panic!("Expected no errors, but got {:?}", result);
         }
@@ -584,7 +578,6 @@ mod test {
             &filename,
             &yaml_value,
             allow_fuchsia_src_links,
-            &PathBuf::from("/reference"),
         ) {
             let expected_result = [
                 DocCheckError::new_error(
