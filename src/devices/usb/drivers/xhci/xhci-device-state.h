@@ -73,6 +73,10 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
     return *rings_[idx];
   }
 
+  Endpoint* TryGetEndpoint(uint8_t idx) __TA_REQUIRES(transaction_lock_) {
+    return rings_[idx] ? &*rings_[idx] : nullptr;
+  }
+
   std::unique_ptr<dma_buffer::PagedBuffer>& GetInputContext() __TA_REQUIRES(transaction_lock_) {
     return input_context_;
   }
@@ -102,6 +106,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
         ring->transfer_ring().DeinitIfActive();
       }
     }
+    hub_.reset();
   }
 
   void CreateInspectNode(inspect::Node node, uint16_t vendor_id, uint16_t product_id);

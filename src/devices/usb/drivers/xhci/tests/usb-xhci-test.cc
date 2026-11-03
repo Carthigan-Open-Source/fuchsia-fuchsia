@@ -2040,6 +2040,83 @@ TEST_F(XhciMmioHarness, DestructorCompletesPendingCommandWithIoNotPresent) {
   EXPECT_EQ(followup_cmd_error, ZX_ERR_IO_NOT_PRESENT);
 }
 
+TEST_F(XhciMmioHarness, DestructorDoesNotInstantiateUnusedEndpointsOrLeakConfiguredHub) {
+  ConnectDevice(1, USB_SPEED_HIGH);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  auto cr = crcr_next();
+  ASSERT_NE(cr, nullptr);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  UsbXhci* xhci = driver_test().driver();
+  auto root_hub_state = xhci->GetDeviceState()[0];
+  ASSERT_TRUE(root_hub_state);
+
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      ASSERT_NE(cr, nullptr);
+      EXPECT_OK(CompleteCommand(cr, &success_event));
+    }
+  });
+
+  usb_hub_descriptor_t hub_desc = {};
+  hub_desc.b_nbr_ports = 4;
+  ASSERT_OK(xhci->UsbHciConfigureHub(0, USB_SPEED_HIGH, &hub_desc, true));
+
+  // Set up a nested hub on slot 2 parented to root_hub_state.
+  const uint8_t child_slot = AllocateSlot();
+  ASSERT_EQ(child_slot, 2u);
+  HubInfo parent_hub_info(root_hub_state, 0, USB_SPEED_HIGH, true);
+  parent_hub_info.speed = USB_SPEED_HIGH;
+  parent_hub_info.rh_port = 1;
+  parent_hub_info.parent_port_number = 1;
+  parent_hub_info.route_string = 1;
+  xhci->SetDeviceInformation(child_slot, 1, parent_hub_info);
+  (void)xhci->AddressDeviceCommand(child_slot, 1, parent_hub_info, true);
+
+  auto child_hub_state = xhci->GetDeviceState()[1];
+  ASSERT_TRUE(child_hub_state);
+  ASSERT_OK(xhci->UsbHciConfigureHub(1, USB_SPEED_HIGH, &hub_desc, false));
+
+  {
+    fbl::AutoLock _(&root_hub_state->transaction_lock());
+    ASSERT_TRUE(root_hub_state->GetHubLocked().has_value());
+    EXPECT_EQ(root_hub_state->GetHubLocked()->hub_state.get(), nullptr);
+    for (uint8_t i = 0; i < kMaxEndpoints; i++) {
+      EXPECT_EQ(root_hub_state->TryGetEndpoint(i), nullptr);
+    }
+  }
+  {
+    fbl::AutoLock _(&child_hub_state->transaction_lock());
+    ASSERT_TRUE(child_hub_state->GetHubLocked().has_value());
+    EXPECT_EQ(child_hub_state->GetHubLocked()->hub_state.get(), root_hub_state.get());
+    EXPECT_EQ(child_hub_state->GetHubLocked()->hub_depth, 1u);
+    for (uint8_t i = 0; i < kMaxEndpoints; i++) {
+      EXPECT_EQ(child_hub_state->TryGetEndpoint(i), nullptr);
+    }
+  }
+
+  stopped_ = true;
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  driver_test().ShutdownAndDestroyDriver();
+
+  {
+    fbl::AutoLock _(&root_hub_state->transaction_lock());
+    EXPECT_FALSE(root_hub_state->GetHubLocked().has_value());
+    for (uint8_t i = 0; i < kMaxEndpoints; i++) {
+      EXPECT_EQ(root_hub_state->TryGetEndpoint(i), nullptr);
+    }
+  }
+  {
+    fbl::AutoLock _(&child_hub_state->transaction_lock());
+    EXPECT_FALSE(child_hub_state->GetHubLocked().has_value());
+    for (uint8_t i = 0; i < kMaxEndpoints; i++) {
+      EXPECT_EQ(child_hub_state->TryGetEndpoint(i), nullptr);
+    }
+  }
+}
+
 }  // namespace
 
 }  // namespace usb_xhci

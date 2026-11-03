@@ -146,7 +146,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(DeviceState& st
     }
     state.Disconnect();
     port = state.GetPort();
-    connected_to_hub = static_cast<bool>(state.GetHubLocked());
+    connected_to_hub = state.GetHubLocked() && state.GetHubLocked()->hub_state != nullptr;
   }
   DisableSlot cmd;
   cmd.set_slot(state.GetSlot());
@@ -302,7 +302,7 @@ zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t spee
     if (state->IsDisconnecting()) {
       return ZX_ERR_IO_NOT_PRESENT;
     }
-    if (state->GetHubLocked()) {
+    if (state->GetHubLocked() && state->GetHubLocked()->hub_state) {
       transaction_lock.release();
       PostCallback([=, this](const ddk::UsbBusInterfaceProtocolClient& bus) {
         uint32_t hub_id;
@@ -316,7 +316,7 @@ zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t spee
           if (state->IsDisconnecting()) {
             return ZX_ERR_IO_NOT_PRESENT;
           }
-          if (!state->GetHubLocked()) {
+          if (!state->GetHubLocked() || !state->GetHubLocked()->hub_state) {
             // Race condition -- device was unplugged before we got a chance to notify the bus
             // driver.
             return ZX_OK;
@@ -369,7 +369,10 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
       Endpoint* ep = nullptr;
       {
         fbl::AutoLock _(&state->transaction_lock());
-        ep = &state->GetEndpoint(i);
+        ep = state->TryGetEndpoint(i);
+        if (!ep) {
+          continue;
+        }
         trbs = ep->transfer_ring().TakePendingTRBs();
       }
       for (auto& trb : trbs) {
@@ -481,12 +484,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
     if (state->IsDisconnecting()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
-    hub.hub_state = state;
     hub.speed = speed;
     hub.hub_speed = speed;
     hub.multi_tt = multi_tt;
     hub.rh_port = state->GetPort();
     if (state->GetHubLocked()) {
+      hub.hub_state = state->GetHubLocked()->hub_state;
       hub.parent_port_number = state->GetHubLocked()->parent_port_number;
       hub.route_string = state->GetHubLocked()->route_string;
       hub.hub_depth = static_cast<uint8_t>(state->GetHubLocked()->hub_depth + 1);
@@ -690,7 +693,10 @@ UsbXhci::~UsbXhci() {
         Endpoint* ep = nullptr;
         {
           fbl::AutoLock _(&state->transaction_lock());
-          ep = &state->GetEndpoint(c);
+          ep = state->TryGetEndpoint(c);
+          if (!ep) {
+            continue;
+          }
           trbs = ep->transfer_ring().TakePendingTRBs();
         }
         for (auto& trb : trbs) {
@@ -1051,21 +1057,7 @@ zx_status_t UsbXhci::UsbHciConfigureHub(uint32_t device_id, usb_speed_t speed,
   if (!running_) {
     return ZX_ERR_IO_NOT_PRESENT;
   }
-  sync_completion_t completion;
-  zx_status_t hub_status = ZX_OK;
-  ScheduleTask(kPrimaryInterrupter, ConfigureHubAsync(device_id, speed, desc, multi_tt)
-                                        .then([&](fpromise::result<void, zx_status_t>& result) {
-                                          if (result.is_ok()) {
-                                            hub_status = ZX_OK;
-                                          } else {
-                                            hub_status = result.error();
-                                          }
-                                          sync_completion_signal(&completion);
-                                          return result;
-                                        })
-                                        .box());
-  sync_completion_wait(&completion, ZX_TIME_INFINITE);
-  return hub_status;
+  return RunSynchronously(kPrimaryInterrupter, ConfigureHubAsync(device_id, speed, desc, multi_tt));
 }
 zx_status_t UsbXhci::UsbHciHubDeviceAdded(uint32_t device_id, uint32_t port, usb_speed_t speed) {
   if (!running_) {
@@ -1126,7 +1118,10 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
     Endpoint* ep = nullptr;
     {
       fbl::AutoLock _(&device_state->transaction_lock());
-      ep = &device_state->GetEndpoint(i);
+      ep = device_state->TryGetEndpoint(i);
+      if (!ep) {
+        continue;
+      }
       trbs = ep->transfer_ring().TakePendingTRBs();
     }
     for (auto& trb : trbs) {
@@ -1286,9 +1281,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
     Endpoint* ep = nullptr;
     {
       fbl::AutoLock _(&state->transaction_lock());
-      ep = ep_address ? &state->GetEndpoint(XhciEndpointIndex(ep_address) - 1)
+      ep = ep_address ? state->TryGetEndpoint(XhciEndpointIndex(ep_address) - 1)
                       : &state->GetEndpoint();
-      if (ep->transfer_ring().active()) {
+      if (ep && ep->transfer_ring().active()) {
         trbs = ep->transfer_ring().TakePendingTRBs();
       }
     }
