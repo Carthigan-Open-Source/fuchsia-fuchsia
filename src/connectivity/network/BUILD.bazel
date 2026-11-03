@@ -73,6 +73,8 @@ test_suite(
     tests = [
         "//src/connectivity/network/dhcpv6/core:core_host_test",
         "//src/connectivity/network/netstack3/core:netstack3-core-host-test",
+        "//src/connectivity/network/testing/conformance/expect:expect_test",
+        "//src/connectivity/network/testing/conformance/expectation:expectation_test",
     ],
     visibility = ["//src/connectivity:__pkg__"],
 )

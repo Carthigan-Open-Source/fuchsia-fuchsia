@@ -8,13 +8,6 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    tests = [":expect_test"],
-    visibility = ["//src/connectivity/network/testing/conformance:__pkg__"],
-)
-
 go_library(
     name = "expect",
     srcs = ["expect.go"],
@@ -27,4 +20,5 @@ host_go_test(
     srcs = ["expect_test.go"],
     embed = [":expect"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
