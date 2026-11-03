@@ -840,17 +840,9 @@ fn check_path(
     allow_fuchsia_src_links: bool,
     reference_prefix: &Path,
 ) -> Option<DocCheckError> {
-    match do_check_link(doc_line, path, project, allow_fuchsia_src_links) {
-        Ok(Some(doc_error)) => return Some(doc_error),
-        Err(e) => {
-            return Some(DocCheckError::new_error(
-                doc_line.line_num,
-                doc_line.file_name.clone(),
-                &e.to_string(),
-            ));
-        }
-        Ok(None) => {}
-    };
+    if let Err(doc_error) = do_check_link(doc_line, path, project, allow_fuchsia_src_links) {
+        return Some(doc_error);
+    }
 
     // These files are in the root of the project, not in the docs directory, so they need special
     // treatment.
@@ -929,13 +921,8 @@ fn check_yaml_link(
     external_links: &mut Vec<LinkReference>,
 ) -> Option<DocCheckError> {
     match do_check_link(doc_line, link, project, allow_fuchsia_src_links) {
-        Ok(Some(err)) => Some(err),
-        Err(e) => Some(DocCheckError::new_error(
-            doc_line.line_num,
-            doc_line.file_name.clone(),
-            &format!("Error parsing link {}: {}", link, e),
-        )),
-        Ok(None) => match is_intree_link(project, root_dir, docs_folder, link) {
+        Err(err) => Some(err),
+        Ok(()) => match is_intree_link(project, root_dir, docs_folder, link) {
             Ok(Some(in_tree_path)) => {
                 do_in_tree_check(doc_line, root_dir, docs_folder, link, &in_tree_path).err()
             }
@@ -1240,10 +1227,8 @@ fn validate_redirect_to(
                 entry.from, entry.to
             ));
         }
-        match do_check_link(doc_line, link_to_check, project, allow_fuchsia_src_links) {
-            Ok(Some(e)) => return Some(e),
-            Err(e) => return err(e.to_string()),
-            Ok(None) => {}
+        if let Err(e) = do_check_link(doc_line, link_to_check, project, allow_fuchsia_src_links) {
+            return Some(e);
         }
         return match is_intree_link(project, root_dir, docs_folder, link_to_check) {
             Ok(Some(in_tree_path))
@@ -2076,15 +2061,14 @@ fn check_roadmap(
                 ));
             }
 
-            for cap in HREF_REGEX.captures_iter(&entry.workstream) {
-                let link = &cap[1];
+            for link in HREF_REGEX.captures_iter(&entry.workstream).filter_map(|c| c.get(1)) {
                 let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
                 if let Some(err) = check_yaml_link(
                     &doc_line,
                     root_dir,
                     docs_folder,
                     project,
-                    link,
+                    link.as_str(),
                     allow_fuchsia_src_links,
                     external_links,
                 ) {

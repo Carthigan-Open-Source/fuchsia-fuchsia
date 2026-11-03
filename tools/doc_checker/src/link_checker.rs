@@ -355,9 +355,9 @@ impl DocCheck for LinkChecker {
                     &link_to_check,
                     &self.project,
                     self.allow_fuchsia_src_links,
-                )?
-                .map(|err| errors.push(err))
-                .is_some();
+                )
+                .map_err(|err| errors.push(err))
+                .is_err();
 
                 match is_intree_link(
                     &self.project,
@@ -552,21 +552,17 @@ pub(crate) fn do_check_link(
     link: &str,
     project_being_checked: &str,
     allow_fuchsia_src_links: bool,
-) -> Result<Option<DocCheckError>> {
+) -> Result<(), DocCheckError> {
     match link.parse::<Uri>() {
         Ok(uri) => {
             match uri.scheme() {
                 Some(scheme) => match scheme.as_str() {
                     "http" | "https" => {}
-                    _ => return Ok(None),
+                    _ => return Ok(()),
                 },
-                None => return Ok(None),
+                None => return Ok(()),
             }
-            if let Some(errors) =
-                check_link_authority(doc_line, &uri, project_being_checked, allow_fuchsia_src_links)
-            {
-                return Ok(Some(errors));
-            }
+            check_link_authority(doc_line, &uri, project_being_checked, allow_fuchsia_src_links)?;
 
             // Check for host language parameter on google owned urls.
             if uri
@@ -576,20 +572,20 @@ pub(crate) fn do_check_link(
                 .unwrap_or(false)
                 && uri.query().map(|query| query.contains("hl=")).unwrap_or(false)
             {
-                return Ok(Some(DocCheckError::new_error(
+                return Err(DocCheckError::new_error(
                     doc_line.line_num,
                     doc_line.file_name.clone(),
                     &format!("Do not add host language parameter `hl` {}", link),
-                )));
+                ));
             }
 
-            Ok(None)
+            Ok(())
         }
-        Err(e) => Ok(Some(DocCheckError::new_error(
+        Err(e) => Err(DocCheckError::new_error(
             doc_line.line_num,
             doc_line.file_name.clone(),
             &format!("Invalid link {} : {}", link, e),
-        ))),
+        )),
     }
 }
 
@@ -635,13 +631,7 @@ pub(crate) fn is_intree_link(
             return Ok(Some(PathBuf::from(parts.join("/"))));
         }
     } else if link_to_check.starts_with('/') {
-        let (mut filepath, _) = link_to_check.split_once('#').unwrap_or((link_to_check, ""));
-        (filepath, _) = filepath.split_once('?').unwrap_or((filepath, ""));
-
-        return match normalize_path(Path::new(filepath)) {
-            Ok(normalized) => Ok(Some(normalized)),
-            Err(e) => Err(e),
-        };
+        return normalize_path(Path::new(filepath)).map(Some);
     }
     Ok(None)
 }
@@ -652,7 +642,7 @@ fn check_link_authority(
     uri: &Uri,
     project_being_checked: &str,
     allow_fuchsia_src_links: bool,
-) -> Option<DocCheckError> {
+) -> Result<(), DocCheckError> {
     let link_to_fuchsia_gerrit_host = match uri.authority() {
         Some(a) => *a == GERRIT_HOST,
         None => false,
@@ -671,7 +661,7 @@ fn check_link_authority(
      */
     if link_to_fuchsia_gerrit_host {
         if !VALID_PROJECTS.contains(&project) {
-            return Some(DocCheckError::new_error(
+            return Err(DocCheckError::new_error(
                 doc_line.line_num,
                 doc_line.file_name.clone(),
                 &format!("Obsolete or invalid project {}: {}", project, uri),
@@ -690,7 +680,7 @@ fn check_link_authority(
 
             // Allow files that are not markdown, such as OWNERS to be links.
             if parts.contains(&"docs") && uri.path().ends_with(".md") {
-                return Some(DocCheckError::new_error_helpful(
+                return Err(DocCheckError::new_error_helpful(
                     doc_line.line_num,
                     doc_line.file_name.clone(),
                     &format!("Invalid link to non-main branch: {}", uri),
@@ -720,7 +710,7 @@ fn check_link_authority(
             // If the link is to the published docs directory (fuchsia-src), then
             // a path should be used instead.
             if parts.contains(&"fuchsia-src") && !allow_fuchsia_src_links {
-                return Some(DocCheckError::new_error(
+                return Err(DocCheckError::new_error(
                     doc_line.line_num,
                     doc_line.file_name.clone(),
                     &format!(
@@ -732,7 +722,7 @@ fn check_link_authority(
             }
         }
     }
-    None
+    Ok(())
 }
 
 fn handle_shortcut_unknown(
@@ -1097,11 +1087,24 @@ mod tests {
             ),
             // Exclude releases
             ("https://fuchsia.googlesource.com/fuchsia/+/refs/heads/releases/f16", None),
+            // Absolute paths under root_dir are re-rooted at "/", with anchors stripped.
+            ("/some/root/dir/docs/README.md#heading", Some(PathBuf::from("/docs/README.md"))),
+            // A sibling directory sharing a string prefix with root_dir is not under root_dir.
+            (
+                "/some/root/dir_sibling/docs/README.md",
+                Some(PathBuf::from("/some/root/dir_sibling/docs/README.md")),
+            ),
         ];
         for (link_to_check, expected) in test_cases {
             let result = is_intree_link(project, root_dir, &docs_folder, link_to_check)?;
-            assert_eq!(result, expected);
+            assert_eq!(result, expected, "link: {link_to_check}");
         }
+        // An empty root_dir never matches as a prefix.
+        assert_eq!(
+            is_intree_link(project, "", &docs_folder, "https://google.com/x")?,
+            None,
+            "empty root_dir must not strip-prefix a URL"
+        );
         Ok(())
     }
 
