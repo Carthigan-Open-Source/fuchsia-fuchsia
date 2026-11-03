@@ -11,8 +11,12 @@ use fidl_fuchsia_io as fio;
 use fuchsia_sync::Mutex;
 use smallvec::SmallVec;
 use std::ops::{ControlFlow, Range};
-use syncio::{AllocateMode, zxio_fsverity_descriptor_t, zxio_node_attributes_t};
+use syncio::zxio_node_attributes_t;
 use zerocopy::FromBytes;
+
+// Re-exported because they appear in the public `SyncIo` trait signatures, so that implementors
+// outside of Starnix don't need to depend on `syncio` directly.
+pub use syncio::{AllocateMode, XattrSetMode, zxio_fsverity_descriptor_t};
 
 /// Converts FIDL attributes to `zxio_node_attributes_t`.
 ///
@@ -311,12 +315,7 @@ pub trait SyncIo: Send + Sync + Sized + 'static {
     fn xattr_get(&self, name: &[u8]) -> Result<Vec<u8>, zx::Status>;
 
     /// Sets an extended attribute.
-    fn xattr_set(
-        &self,
-        name: &[u8],
-        value: &[u8],
-        mode: syncio::XattrSetMode,
-    ) -> Result<(), zx::Status>;
+    fn xattr_set(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> Result<(), zx::Status>;
 
     /// Removes an extended attribute.
     fn xattr_remove(&self, name: &[u8]) -> Result<(), zx::Status>;
@@ -757,17 +756,12 @@ impl SyncIo for RemoteIo {
     }
 
     /// Wraps fuchsia.io/Node's SetExtendedAttribute.
-    fn xattr_set(
-        &self,
-        name: &[u8],
-        value: &[u8],
-        mode: syncio::XattrSetMode,
-    ) -> Result<(), zx::Status> {
+    fn xattr_set(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> Result<(), zx::Status> {
         let val = fio::ExtendedAttributeValue::Bytes(value.to_vec());
         let fidl_mode = match mode {
-            syncio::XattrSetMode::Set => fio::SetExtendedAttributeMode::Set,
-            syncio::XattrSetMode::Create => fio::SetExtendedAttributeMode::Create,
-            syncio::XattrSetMode::Replace => fio::SetExtendedAttributeMode::Replace,
+            XattrSetMode::Set => fio::SetExtendedAttributeMode::Set,
+            XattrSetMode::Create => fio::SetExtendedAttributeMode::Create,
+            XattrSetMode::Replace => fio::SetExtendedAttributeMode::Replace,
         };
         self.proxy
             .set_extended_attribute(name, val, fidl_mode, zx::MonotonicInstant::INFINITE)
