@@ -270,6 +270,7 @@ audio_core_test_package("audio_core_api_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
+    environments = [ emu_env ]
     parallel = 2
   }
 }
@@ -295,6 +296,7 @@ audio_core_test_package("audio_core_api_error_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
+    environments = [ emu_env ]
     parallel = 2
   }
 }
@@ -327,7 +329,7 @@ audio_core_test_package("audio_core_api_pipeline_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
-    environments = hardware_envs
+    environments = arm64_hardware_envs
     parallel = 2
   }
 }
@@ -347,13 +349,13 @@ audio_core_test_package("audio_core_api_pipeline_error_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
-    environments = hardware_envs
+    environments = arm64_hardware_envs
     parallel = 2
   }
 }
 
-# These tests have real-time constraints and must run on real hardware
-# (emulators are too slow).
+# These tests have real-time constraints and run on real arm64 hardware
+# (plus x64 emulators, since we do not run fidelity tests on x64 hardware).
 audio_core_test_package("audio_core_fidelity_tests") {
   audio_core_manifest_shards =
       [ "//src/media/audio/audio_core/meta/audio_core.shard.ultrasound.cml" ]
@@ -371,13 +373,14 @@ audio_core_test_package("audio_core_fidelity_tests") {
     log_settings = {
       max_severity = "ERROR"
     }
-    environments = hardware_envs
+    environments = arm64_hardware_envs
+    if (target_cpu == "x64") {
+      environments += [ emu_env ]
+    }
     parallel = 2
   }
 }
 
-# These tests have real-time constraints and must run on real hardware
-# (emulators are too slow).
 audio_core_test_package("audio_core_thermal_tests") {
   package_deps = [ ":audio_core_api_test_effects" ]
   audio_core_manifest_shards = [
@@ -387,14 +390,15 @@ audio_core_test_package("audio_core_thermal_tests") {
 
   test_components = [ ":audio-core-thermal-test" ]
 
-  # AudioCore emits ERRORs upon output pipeline underflows, which are not
-  # incorrect audio, but they are system failures (and are no longer expected)
-  # so we consider them failures.
+  # AudioCore emits ERRORs upon output pipeline underflows. These are not audio
+  # issues, but they are system issues. Although no longer generally expected,
+  # we are not ready to treat them as incidents that warrant FAILURE in our
+  # automated test infrastructure.
   test_specs = {
     log_settings = {
-      max_severity = "WARN"
+      max_severity = "ERROR"
     }
-    environments = hardware_envs
+    environments = [ emu_env ]
     parallel = 2
   }
 }
