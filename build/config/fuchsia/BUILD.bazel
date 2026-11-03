@@ -15,7 +15,7 @@ build_flags(
     rustflags = ["-Cprefer-dynamic"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:dynamic_rust_standard_library)
+# LINT.ThenChange(BUILD.gn:dynamic_rust_standard_library)
 
 # LINT.IfChange(large_rust_stack)
 # Configure a larger (2MB) stack size for Rust binaries.
@@ -29,7 +29,7 @@ build_flags(
     rustflags = ["-Clink-args=-Wl,-zstack-size=0x200000"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:large_rust_stack)
+# LINT.ThenChange(BUILD.gn:large_rust_stack)
 
 # NOTE: In Bazel, -fPIC vs -fPIE is controlled by the C++ toolchain's `pic`
 # feature rather than response files so that a single fx_cc_library() target
@@ -52,7 +52,7 @@ extra_linker_flags(
     }),
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:fdio_config)
+# LINT.ThenChange(BUILD.gn:fdio_config)
 
 # NOTE: See comment on shared_library_config above and
 # //build/bazel/BAZEL_PIE_VS_PIC.md.
@@ -75,7 +75,7 @@ build_flags(
     subflags = [":enable_zircon_asserts"] if not is_release else [],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:zircon_asserts)
+# LINT.ThenChange(BUILD.gn:zircon_asserts)
 
 # LINT.IfChange(no_cpp_standard_library)
 build_flags(
@@ -83,7 +83,7 @@ build_flags(
     ldflags = ["-nostdlib++"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:no_cpp_standard_library)
+# LINT.ThenChange(BUILD.gn:no_cpp_standard_library)
 
 # LINT.IfChange(static-pie-config)
 # This config is also used by Linux binaries, such as
@@ -103,4 +103,4 @@ compiler_build_flags(
     linker_flags = ["-no-dynamic-linker"],
     visibility = ["//:__subpackages__"],
 )
-# LINT.ThenChange(//build/config/fuchsia/BUILD.gn:static-pie-config)
+# LINT.ThenChange(BUILD.gn:static-pie-config)

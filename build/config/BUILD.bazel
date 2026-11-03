@@ -76,7 +76,7 @@ build_flags(
     name = "debug",
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:debug)
+# LINT.ThenChange(BUILD.gn:debug)
 
 # LINT.IfChange(symbol_visibility_hidden)
 # NOTE: This assumes zircon_toolchain == false in Bazel.
@@ -155,7 +155,7 @@ build_flags(
     name = "default_libs",
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:default_libs)
+# LINT.ThenChange(BUILD.gn:default_libs)
 
 # LINT.IfChange(language)
 build_flags(
@@ -164,7 +164,7 @@ build_flags(
     cflags_cc = ["-std=c++{}".format(fuchsia_cxx_version)],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:language)
+# LINT.ThenChange(BUILD.gn:language)
 
 # LINT.IfChange(cxx_versions)
 # These configs can be used to override the C++ version for a particular
@@ -227,7 +227,7 @@ build_flags(
     defines = ["_LIBCPP_REMOVE_TRANSITIVE_INCLUDES"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:libcpp_remove_transitive_includes)
+# LINT.ThenChange(BUILD.gn:libcpp_remove_transitive_includes)
 
 # LINT.IfChange(no-template-backtrace-limit)
 build_flags(
@@ -235,7 +235,7 @@ build_flags(
     cflags_cc = ["-ftemplate-backtrace-limit=0"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:no-template-backtrace-limit)
+# LINT.ThenChange(BUILD.gn:no-template-backtrace-limit)
 
 # LINT.IfChange(no_exceptions)
 build_flags(
@@ -244,7 +244,7 @@ build_flags(
     ldflags = ["-fno-exceptions"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/BUILD.gn:no_exceptions)
+# LINT.ThenChange(BUILD.gn:no_exceptions)
 
 # LINT.IfChange(rtti)
 build_flags(

@@ -171,4 +171,4 @@ wrap_host_rust_test(
     visibility = ["//src/lib/fidl_codec:__subpackages__"],
 )
 
-# LINT.ThenChange(//src/lib/fidl_codec/rust/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

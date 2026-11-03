@@ -48,4 +48,4 @@ fx_unittest_package(
     visibility = ["//tools/fidl/gidl:__pkg__"],
 )
 
-# LINT.ThenChange(//tools/fidl/gidl/empty_test/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

@@ -79,4 +79,4 @@ verify_golden_files(
     ],
     visibility = ["//tools/fidl:__subpackages__"],
 )
-# LINT.ThenChange(//tools/fidl/gidl/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

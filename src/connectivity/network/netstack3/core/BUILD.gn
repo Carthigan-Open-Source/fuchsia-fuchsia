@@ -15,14 +15,14 @@ config("loom") {
   configs = [ "//build/config:optimize_moderate" ]
 }
 
-# LINT.ThenChange(//src/connectivity/network/netstack3/core/BUILD.bazel:loom)
+# LINT.ThenChange(BUILD.bazel:loom)
 
 # LINT.IfChange(benchmark)
 config("benchmark") {
   rustflags = [ "--cfg=benchmark" ]
 }
 
-# LINT.ThenChange(//src/connectivity/network/netstack3/core/BUILD.bazel:benchmark)
+# LINT.ThenChange(BUILD.bazel:benchmark)
 
 # LINT.IfChange(no_lock_order)
 # Disable lock ordering to speed-up compilation.
@@ -31,7 +31,7 @@ config("no_lock_order") {
   visibility = [ ":*" ]
 }
 
-# LINT.ThenChange(//src/connectivity/network/netstack3/core/BUILD.bazel:no_lock_order)
+# LINT.ThenChange(BUILD.bazel:no_lock_order)
 
 # LINT.IfChange(no_lock_order_except_debug_device)
 # Only re-enabled lock order checks for debug non-host configurations.
@@ -45,7 +45,7 @@ config("no_lock_order_except_debug_device") {
   visibility = [ ":*" ]
 }
 
-# LINT.ThenChange(//src/connectivity/network/netstack3/core/BUILD.bazel:no_lock_order_except_debug_device)
+# LINT.ThenChange(BUILD.bazel:no_lock_order_except_debug_device)
 
 rustc_fuzzer("fuzz-single-device") {
   edition = "2024"

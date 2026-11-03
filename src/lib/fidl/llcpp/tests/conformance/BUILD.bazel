@@ -79,7 +79,7 @@ host_cc_test(
         "@com_google_googletest//:gtest",
     ] + _GIDL_DEPS,
 )
-# LINT.ThenChange(//src/lib/fidl/llcpp/tests/conformance/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)
 
 fidl_library(
     name = "manual.conformance.large",

@@ -120,4 +120,4 @@ host_cc_test(
     deps = ["//zircon/system/ulib/zxtest"] + _GIDL_DEPS,
 )
 
-# LINT.ThenChange(//sdk/ctf/tests/pkg/fidl/cpp/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

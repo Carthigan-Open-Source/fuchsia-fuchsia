@@ -56,7 +56,7 @@ fuchsia_unittest_package("fidl_cpp_conformance_tests") {
   deps = [ ":fidl_cpp_conformance_tests_bin" ]
 }
 
-# LINT.ThenChange(//sdk/lib/fidl/cpp/tests/conformance/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #

@@ -364,4 +364,4 @@ fx_unittest_package(
     visibility = ["//tools/fidl/measure-tape:__pkg__"],
 )
 
-# LINT.ThenChange(//tools/fidl/measure-tape/rust-tests/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

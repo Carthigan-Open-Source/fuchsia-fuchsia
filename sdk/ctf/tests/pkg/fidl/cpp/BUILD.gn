@@ -204,7 +204,7 @@ if (is_host) {
   }
 }
 
-# LINT.ThenChange(//sdk/ctf/tests/pkg/fidl/cpp/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 bazel_test_suite("bazel_tests") {
   target_tests =

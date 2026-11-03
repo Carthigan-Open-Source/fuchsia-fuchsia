@@ -246,7 +246,7 @@ config("netstack3_configs") {
   }
 }
 
-# LINT.ThenChange(//src/connectivity/network/netstack3/BUILD.bazel:netstack3_configs)
+# LINT.ThenChange(BUILD.bazel:netstack3_configs)
 
 config("netstack3_debug_configs") {
   if (is_debug) {

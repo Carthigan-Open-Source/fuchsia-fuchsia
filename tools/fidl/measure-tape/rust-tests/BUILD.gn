@@ -355,7 +355,7 @@ fuchsia_unittest_package("fidl_rust_measure_tape_tests") {
   deps = [ ":fidl_rust_measure_tape_tests_bin" ]
 }
 
-# LINT.ThenChange(//tools/fidl/measure-tape/rust-tests/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 bazel_test_suite("bazel_tests") {
   target_tests =

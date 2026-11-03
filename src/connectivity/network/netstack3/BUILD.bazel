@@ -16,4 +16,4 @@ build_flags(
     }) if is_release else [],
     visibility = ["//src/connectivity/network:__subpackages__"],
 )
-# LINT.ThenChange(//src/connectivity/network/netstack3/BUILD.gn:netstack3_configs)
+# LINT.ThenChange(BUILD.gn:netstack3_configs)

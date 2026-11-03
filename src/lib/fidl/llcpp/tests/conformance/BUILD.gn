@@ -67,7 +67,7 @@ fuchsia_unittest_package("fidl_llcpp_conformance_tests") {
   deprecated_legacy_test_execution = true
 }
 
-# LINT.ThenChange(//src/lib/fidl/llcpp/tests/conformance/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #

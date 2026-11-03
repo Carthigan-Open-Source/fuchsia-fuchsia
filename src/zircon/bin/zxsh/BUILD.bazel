@@ -27,7 +27,7 @@ build_flags(
     # "opt-level=z" saves ~34 KiB on the zxsh binary in release builds.
     rustflags = ["-Copt-level=z"],
 )
-# LINT.ThenChange(//src/zircon/bin/zxsh/BUILD.gn:optimize-for-size)
+# LINT.ThenChange(BUILD.gn:optimize-for-size)
 
 rustc_binary(
     name = "bin",

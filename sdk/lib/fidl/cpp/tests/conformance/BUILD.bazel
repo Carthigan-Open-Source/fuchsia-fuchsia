@@ -86,4 +86,4 @@ host_cc_test(
     deps = ["//src/tests/fidl/conformance_suite:conformance_fidl_cpp"] + _GIDL_DEPS,
 )
 
-# LINT.ThenChange(//sdk/lib/fidl/cpp/tests/conformance/BUILD.gn)
+# LINT.ThenChange(BUILD.gn)

@@ -47,7 +47,7 @@ config("language") {
   cflags_objcc = cflags_cc
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:language)
+# LINT.ThenChange(BUILD.bazel:language)
 
 # LINT.IfChange(cxx_versions)
 # These configs can be used to override the C++ version for a particular
@@ -371,7 +371,7 @@ compiler_config("relative_paths") {
 config("debug") {
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:debug)
+# LINT.ThenChange(BUILD.bazel:debug)
 
 config("release") {
   defines = [ "NDEBUG=1" ]
@@ -390,7 +390,7 @@ config("no_exceptions") {
   ldflags = cflags_cc
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:no_exceptions)
+# LINT.ThenChange(BUILD.bazel:no_exceptions)
 
 # LINT.IfChange(rtti)
 config("rtti") {
@@ -1347,7 +1347,7 @@ config("default_libs") {
   configs = []
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:default_libs)
+# LINT.ThenChange(BUILD.bazel:default_libs)
 
 compiler_config("werror") {
   if (!use_ccache) {
@@ -1387,7 +1387,7 @@ config("no-template-backtrace-limit") {
   cflags_cc = [ "-ftemplate-backtrace-limit=0" ]
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:no-template-backtrace-limit)
+# LINT.ThenChange(BUILD.bazel:no-template-backtrace-limit)
 
 # LINT.IfChange(no-stack-protector)
 compiler_config("no-stack-protector") {
@@ -1512,7 +1512,7 @@ config("libcpp_remove_transitive_includes") {
   defines = [ "_LIBCPP_REMOVE_TRANSITIVE_INCLUDES" ]
 }
 
-# LINT.ThenChange(//build/config/BUILD.bazel:libcpp_remove_transitive_includes)
+# LINT.ThenChange(BUILD.bazel:libcpp_remove_transitive_includes)
 
 # Infinite loops are undefined behavior in C++ and thus can be optimized away
 # by the compiler. This config inhibits that optimization.

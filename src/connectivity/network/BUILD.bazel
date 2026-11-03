@@ -45,7 +45,7 @@ build_flags(
         "//src/lib/network/packet:__pkg__",
     ],
 )
-# LINT.ThenChange(//src/connectivity/network/BUILD.gn:performance_critical_rust_crate)
+# LINT.ThenChange(BUILD.gn:performance_critical_rust_crate)
 
 # Network target-side tests defined in Bazel. These are exported to `fx test`
 # and infra builders through `:bazel_tests` in BUILD.gn and

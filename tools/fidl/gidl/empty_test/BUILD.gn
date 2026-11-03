@@ -45,7 +45,7 @@ fuchsia_unittest_package("rust_empty_gidl_tests") {
   deps = [ ":rust_empty_gidl_test_bin" ]
 }
 
-# LINT.ThenChange(//tools/fidl/gidl/empty_test/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//tools/fidl/gidl/empty_test:rust_empty_gidl_tests" ]

@@ -188,7 +188,7 @@ config("fdio_config") {
   # fx_cc_binary() applies it via build_flags.
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:fdio_config)
+# LINT.ThenChange(BUILD.bazel:fdio_config)
 
 # LINT.IfChange(executable_config)
 config("executable_config") {
@@ -215,14 +215,14 @@ config("zircon_asserts") {
   }
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:zircon_asserts)
+# LINT.ThenChange(BUILD.bazel:zircon_asserts)
 
 # LINT.IfChange(no_cpp_standard_library)
 config("no_cpp_standard_library") {
   ldflags = [ "-nostdlib++" ]
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:no_cpp_standard_library)
+# LINT.ThenChange(BUILD.bazel:no_cpp_standard_library)
 
 config("static_cpp_standard_library") {
   ldflags = [
@@ -257,7 +257,7 @@ config("dynamic_rust_standard_library") {
   rustflags = [ "-Cprefer-dynamic" ]
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:dynamic_rust_standard_library)
+# LINT.ThenChange(BUILD.bazel:dynamic_rust_standard_library)
 
 config("static_rust_standard_library") {
   rustflags = [ "-Cprefer-dynamic=no" ]
@@ -274,7 +274,7 @@ config("large_rust_stack") {
   rustflags = [ "-Clink-args=-zstack-size=0x200000" ]
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:large_rust_stack)
+# LINT.ThenChange(BUILD.bazel:large_rust_stack)
 
 # Enable additional integer-math sanitizers
 config("integer-paranoia") {
@@ -314,7 +314,7 @@ compiler_config("static-pie-config") {
   linker_flags = [ "-no-dynamic-linker" ]
 }
 
-# LINT.ThenChange(//build/config/fuchsia/BUILD.bazel:static-pie-config)
+# LINT.ThenChange(BUILD.bazel:static-pie-config)
 
 group("maybe_scudo_default_options") {
   if (scudo_default_options != "" && scudo_default_options != []) {

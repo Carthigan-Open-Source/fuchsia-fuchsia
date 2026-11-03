@@ -25,7 +25,7 @@ build_flags(
     rustflags = ["-Copt-level=s"],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/rust/BUILD.gn:bootfs)
+# LINT.ThenChange(BUILD.gn:bootfs)
 
 # LINT.IfChange(rust_build_flags)
 build_flags(
@@ -232,4 +232,4 @@ build_flags(
     rustflags = ["-Csymbol-mangling-version=v0"] if rust_v0_symbol_mangling else [],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(//build/config/rust/BUILD.gn:rust_build_flags)
+# LINT.ThenChange(BUILD.gn:rust_build_flags)

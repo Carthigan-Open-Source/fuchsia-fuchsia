@@ -31,7 +31,7 @@ config("vdso_config") {
   ]
 }
 
-# LINT.ThenChange(//src/starnix/kernel/vdso/BUILD.bazel:vdso_config)
+# LINT.ThenChange(BUILD.bazel:vdso_config)
 
 loadable_module("vdso_lib") {
   sources = [

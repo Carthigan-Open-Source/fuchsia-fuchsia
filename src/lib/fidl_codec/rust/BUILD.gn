@@ -56,7 +56,7 @@ fuchsia_unittest_package("fidl_codec_rust_conformance_tests") {
   deps = [ ":fidl_codec_rust_conformance_tests_bin" ]
 }
 
-# LINT.ThenChange(//src/lib/fidl_codec/rust/BUILD.bazel)
+# LINT.ThenChange(BUILD.bazel)
 
 bazel_test_suite("bazel_tests") {
   target_tests =

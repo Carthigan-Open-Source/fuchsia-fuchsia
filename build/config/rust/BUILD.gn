@@ -46,7 +46,7 @@ config("bootfs") {
   }
 }
 
-# LINT.ThenChange(//build/config/rust/BUILD.bazel:bootfs)
+# LINT.ThenChange(BUILD.bazel:bootfs)
 
 # LINT.IfChange(rust_build_flags)
 
@@ -85,7 +85,6 @@ config("edition_2015") {
   rustflags = [ "--edition=2015" ]
 }
 
-# LINT.IfChange(rust_build_flags)
 config("no_features") {
   rustflags = [ "-Zallow-features=" ]
 }

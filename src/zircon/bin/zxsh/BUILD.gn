@@ -12,7 +12,7 @@ config("optimize-for-size") {
   rustflags = [ "-Copt-level=z" ]
 }
 
-# LINT.ThenChange(//src/zircon/bin/zxsh/BUILD.bazel:optimize-for-size)
+# LINT.ThenChange(BUILD.bazel:optimize-for-size)
 
 fuchsia_package("zxsh") {
   deps = [ ":bin" ]

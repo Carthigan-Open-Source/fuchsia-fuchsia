@@ -22,7 +22,7 @@ config("performance_critical_rust_crate") {
   }
 }
 
-# LINT.ThenChange(//src/connectivity/network/BUILD.bazel:performance_critical_rust_crate)
+# LINT.ThenChange(BUILD.bazel:performance_critical_rust_crate)
 
 group("drivers") {
   deps = [ "drivers/network-device" ]
