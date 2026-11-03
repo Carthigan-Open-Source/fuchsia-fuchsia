@@ -29,13 +29,7 @@ cml_shard(
     shard = "offer.shard.cml",
     visibility = [
         "//sdk/lib/fdio/tests/getaddrinfo:__pkg__",
-        "//src/lib/fuchsia-hyper:__pkg__",
-        "//src/sys/component_manager/tests/attributed_logging/components:__pkg__",
-        "//src/sys/lib/elf_runner/tests/lifecycle:__pkg__",
-        "//src/sys/test_manager/tests/test_data:__pkg__",
-        "//src/sys/test_runners/rust/test_data/concurrency-test:__pkg__",
-        "//src/sys/test_runners/rust/test_data/echo-integration-test:__pkg__",
-        "//src/sys/test_runners/stress_test/tests/test_data/echo:__pkg__",
+        "//src:__subpackages__",
     ],
 )
 

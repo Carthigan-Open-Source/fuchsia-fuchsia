@@ -44,5 +44,9 @@ fuchsia_component_manifest("component-manifest") {
 fuchsia_component("component") {
   testonly = true
   cm_label = ":component-manifest"
+  visibility = [
+    ":*",
+    "//src/lib/fuchsia/tests/log_return_value:*",
+  ]
   deps = [ ":exit-with-error-bin" ]
 }
