@@ -35,10 +35,13 @@ group("tests") {
     "drop-power-lease:ffx_session_drop_power_lease_tests",
     "launch:ffx_session_launch_tests",
     "remove:ffx_session_remove_tests",
-    "restart:ffx_session_restart_tests",
     "show:ffx_session_show_tests",
     "start:ffx_session_start_tests",
     "stop:ffx_session_stop_tests",
+
+    # Plugins migrated to Bazel define standalone unit test targets that are
+    # not aggregated by `:ffx_session_tests`.
+    "restart:tests",
   ]
 }
 
