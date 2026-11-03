@@ -599,16 +599,20 @@ impl DocYamlCheck for YamlChecker {
         yaml_files: &[PathBuf],
     ) -> Result<Option<Vec<DocCheckError>>> {
         let mut yaml_file_set: HashSet<&PathBuf> = HashSet::from_iter(yaml_files.iter());
-        let mut visited: HashMap<PathBuf, IncludedYaml> = HashMap::new();
-        let mut markdown_file_set: HashSet<&PathBuf> = HashSet::from_iter(markdown_files.iter());
-        let mut errors = vec![];
         let mut external_links = self.external_links.clone();
 
-        // Some special paths that are not in the //docs dir that need to be added
+        // Some special paths that are not in the //docs dir that need to be added. They are
+        // declared before the traversal so the file set can borrow them.
         let code_of_conduct_md = self.root_dir.join("CODE_OF_CONDUCT.md");
-        markdown_file_set.insert(&code_of_conduct_md);
         let contrib_md = self.root_dir.join("CONTRIBUTING.md");
-        markdown_file_set.insert(&contrib_md);
+        let mut traversal = TocTraversal {
+            checker: self,
+            visited: HashMap::new(),
+            markdown_file_set: HashSet::from_iter(markdown_files.iter()),
+            errors: vec![],
+        };
+        traversal.markdown_file_set.insert(&code_of_conduct_md);
+        traversal.markdown_file_set.insert(&contrib_md);
 
         // Start with //docs/_toc.yaml
         let mut toc_stack: Vec<IncludedYaml> = vec![IncludedYaml {
@@ -617,8 +621,23 @@ impl DocYamlCheck for YamlChecker {
         }];
         while let Some(current_yaml) = toc_stack.pop() {
             if let Some(yaml_doc) = yaml_file_set.take(&current_yaml.included_file) {
-                visited.insert(yaml_doc.clone(), current_yaml.clone());
-                let toc = Toc::from(yaml_doc)?;
+                traversal.visited.insert(yaml_doc.clone(), current_yaml.clone());
+                // A _toc.yaml that fails to parse is reported against the file that included
+                // it; the rest of the tree is still checked.
+                let toc = match Toc::from(yaml_doc) {
+                    Ok(toc) => toc,
+                    Err(e) => {
+                        traversal.errors.push(DocCheckError::new_error(
+                            0,
+                            current_yaml.container.clone(),
+                            &format!(
+                                "Error parsing {:?} included in {:?}: {}",
+                                yaml_doc, &current_yaml.container, e
+                            ),
+                        ));
+                        continue;
+                    }
+                };
                 // remove paths to markdown
                 if let Some(path_list) = toc.get_paths() {
                     for p in path_list {
@@ -627,34 +646,12 @@ impl DocYamlCheck for YamlChecker {
                                 if p.starts_with("/reference") {
                                     let rel_path =
                                         p.strip_prefix("/reference/").unwrap_or(p.as_str());
-                                    let mut file_path = reference_root.join(rel_path);
-                                    if path_helper::is_dir(&file_path) {
-                                        file_path.push("README.md");
-                                    }
-                                    let file_path = normalize_path(&file_path).unwrap_or(file_path);
-
-                                    if file_path.is_hidden_doc(
-                                        &self.root_dir,
-                                        self.reference_docs_root.as_deref(),
-                                    ) {
-                                        errors.push(DocCheckError::new_error(
-                                            0,
-                                            yaml_doc.clone(),
-                                            &format!("Cannot reference hidden file {} in _toc.yaml. Hidden files are not published by Devsite.", p),
-                                        ));
-                                    }
-
-                                    if markdown_file_set.take(&file_path).is_none()
-                                        && !visited.contains_key(&file_path)
-                                    {
-                                        errors.push(DocCheckError::new_error(
-                                            0,
-                                            yaml_doc.clone(),
-                                            &format!("Reference to missing file: {}", p),
-                                        ));
-                                    } else {
-                                        visited.insert(file_path, current_yaml.clone());
-                                    }
+                                    traversal.check_markdown_target(
+                                        reference_root,
+                                        rel_path,
+                                        &p,
+                                        &current_yaml,
+                                    );
                                 }
                             }
                             if self.check_external_links {
@@ -687,33 +684,12 @@ impl DocYamlCheck for YamlChecker {
                             continue;
                         } else {
                             let rel_path = p.strip_prefix('/').unwrap_or(p.as_str());
-                            let mut file_path = self.root_dir.join(rel_path);
-                            if path_helper::is_dir(&file_path) {
-                                file_path.push("README.md");
-                            }
-                            let file_path = normalize_path(&file_path).unwrap_or(file_path);
-
-                            if file_path
-                                .is_hidden_doc(&self.root_dir, self.reference_docs_root.as_deref())
-                            {
-                                errors.push(DocCheckError::new_error(
-                                    0,
-                                    yaml_doc.clone(),
-                                    &format!("Cannot reference hidden file {} in _toc.yaml. Hidden files are not published by Devsite.", p),
-                                ));
-                            }
-
-                            if markdown_file_set.take(&file_path).is_none()
-                                && !visited.contains_key(&file_path)
-                            {
-                                errors.push(DocCheckError::new_error(
-                                    0,
-                                    yaml_doc.clone(),
-                                    &format!("Reference to missing file: {}", p),
-                                ));
-                            } else {
-                                visited.insert(file_path, current_yaml.clone());
-                            }
+                            traversal.check_markdown_target(
+                                &self.root_dir,
+                                rel_path,
+                                &p,
+                                &current_yaml,
+                            );
                         }
                     }
                 }
@@ -727,7 +703,7 @@ impl DocYamlCheck for YamlChecker {
                         .map(|p| self.root_dir.join(p.strip_prefix('/').unwrap_or(p.as_str())))
                         .filter(|p| {
                             if p == &current_yaml.included_file {
-                                errors.push(DocCheckError::new_error(
+                                traversal.errors.push(DocCheckError::new_error(
                                     0,
                                     p.clone(),
                                     &format!("YAML files cannot include themselves {p:?}"),
@@ -755,7 +731,7 @@ impl DocYamlCheck for YamlChecker {
                             })
                             .filter(|p| {
                                 if p == &current_yaml.included_file {
-                                    errors.push(DocCheckError::new_error(
+                                    traversal.errors.push(DocCheckError::new_error(
                                         0,
                                         p.clone(),
                                         &format!("YAML files cannot include themselves {p:?}"),
@@ -772,8 +748,8 @@ impl DocYamlCheck for YamlChecker {
                         }));
                     }
                 }
-            } else if !visited.contains_key(&current_yaml.included_file) {
-                errors.push(DocCheckError::new_error(
+            } else if !traversal.visited.contains_key(&current_yaml.included_file) {
+                traversal.errors.push(DocCheckError::new_error(
                     0,
                     current_yaml.container.clone(),
                     &format!(
@@ -784,6 +760,7 @@ impl DocYamlCheck for YamlChecker {
             }
         }
 
+        let TocTraversal { visited, mut errors, .. } = traversal;
         let mut reachable = self.collect_reachability_roots(&visited, markdown_files);
         self.traverse_reachability_graph(&mut reachable);
         self.check_file_reachability(markdown_files, &reachable, &mut errors);
@@ -805,13 +782,66 @@ impl DocYamlCheck for YamlChecker {
 
         if self.check_external_links {
             if let Some(link_errors) = check_external_links(&external_links).await {
-                for e in link_errors {
-                    errors.push(e);
-                }
+                errors.extend(link_errors);
             }
         }
 
         if errors.is_empty() { Ok(None) } else { Ok(Some(errors)) }
+    }
+}
+
+/// Mutable state of the `_toc.yaml` include traversal in [`YamlChecker::post_check`].
+struct TocTraversal<'a> {
+    checker: &'a YamlChecker,
+    /// Every yaml and markdown file reached from the root `_toc.yaml`, with the include that
+    /// reached it.
+    visited: HashMap<PathBuf, IncludedYaml>,
+    /// Markdown files not yet reached by any `_toc.yaml` entry.
+    markdown_file_set: HashSet<&'a PathBuf>,
+    errors: Vec<DocCheckError>,
+}
+
+impl TocTraversal<'_> {
+    /// Resolves the `_toc.yaml` path entry `p` of `current_yaml.included_file` to
+    /// `base_dir/rel_path` (or its README.md for a directory), reports hidden or missing
+    /// targets against that file, and marks the target as visited.
+    fn check_markdown_target(
+        &mut self,
+        base_dir: &Path,
+        rel_path: &str,
+        p: &str,
+        current_yaml: &IncludedYaml,
+    ) {
+        let mut file_path = base_dir.join(rel_path);
+        if path_helper::is_dir(&file_path) {
+            file_path.push("README.md");
+        }
+        let file_path = normalize_path(&file_path).unwrap_or(file_path);
+
+        if file_path
+            .is_hidden_doc(&self.checker.root_dir, self.checker.reference_docs_root.as_deref())
+        {
+            self.errors.push(DocCheckError::new_error(
+                0,
+                current_yaml.included_file.clone(),
+                &format!(
+                    "Cannot reference hidden file {} in _toc.yaml. Hidden files are not published by Devsite.",
+                    p
+                ),
+            ));
+        }
+
+        if self.markdown_file_set.take(&file_path).is_none()
+            && !self.visited.contains_key(&file_path)
+        {
+            self.errors.push(DocCheckError::new_error(
+                0,
+                current_yaml.included_file.clone(),
+                &format!("Reference to missing file: {}", p),
+            ));
+        } else {
+            self.visited.insert(file_path, current_yaml.clone());
+        }
     }
 }
 
@@ -3444,6 +3474,52 @@ guides:
         // 3. nonexistent_ref is not a valid tool or problem:
         assert!(error_messages.contains(&"Unknown reference link: [nonexistent_ref]".to_string()));
 
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_post_check_reports_unparsable_include() -> Result<()> {
+        // Toc::from reads from disk, so stage a root _toc.yaml that includes an unparsable one.
+        let root_dir = std::env::temp_dir()
+            .join(format!("doc_checker_unparsable_include_{}", std::process::id()));
+        let docs_dir = root_dir.join("docs");
+        std::fs::create_dir_all(docs_dir.join("broken"))?;
+        let root_toc = docs_dir.join("_toc.yaml");
+        let broken_toc = docs_dir.join("broken").join("_toc.yaml");
+        std::fs::write(&root_toc, "toc:\n- include: /docs/broken/_toc.yaml\n")?;
+        std::fs::write(&broken_toc, "toc:\n- title: \"x\"\n  path: [not, a, string]\n")?;
+
+        let checker = YamlChecker {
+            root_dir: root_dir.clone(),
+            docs_folder: PathBuf::from("docs"),
+            project: "fuchsia".to_string(),
+            check_external_links: false,
+            allow_fuchsia_src_links: false,
+            reference_docs_root: None,
+            external_links: vec![],
+            problems: vec![],
+            tools: HashSet::new(),
+            tools_entries: vec![],
+            reachability_graph: Default::default(),
+            exemption_set: Default::default(),
+            allow_unreferenced_hidden: false,
+        };
+        let result = checker.post_check(&[], &[root_toc.clone(), broken_toc.clone()]).await;
+        std::fs::remove_dir_all(&root_dir)?;
+
+        // The run completes and reports the parse failure against the including file instead
+        // of aborting with Err.
+        let errors = result?.expect("the unparsable include must be reported");
+        let parse_errors: Vec<&DocCheckError> =
+            errors.iter().filter(|e| e.message.starts_with("Error parsing")).collect();
+        assert_eq!(parse_errors.len(), 1, "{errors:?}");
+        assert_eq!(parse_errors[0].doc_line.file_name, root_toc);
+        assert!(
+            parse_errors[0].message.contains("included in")
+                && parse_errors[0].message.contains("expected a string"),
+            "{}",
+            parse_errors[0].message
+        );
         Ok(())
     }
 
