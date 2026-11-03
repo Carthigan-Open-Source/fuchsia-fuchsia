@@ -1368,8 +1368,7 @@ verify_names_in_fx_package(
     package = ":example_default_name_package",
 )
 
-# Tests that `fx_test_component()` uses `compiled_manifest`'s `component_name`
-# when `component_name` is omitted.
+# Tests that `fx_test_component()` uses `compiled_manifest`'s `component_name`.
 fx_test_component(
     name = "example_default_name_test_component",
     compiled_manifest = ":example_test_manifest",
