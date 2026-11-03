@@ -4,6 +4,7 @@
 
 use super::retained::{RetainedBlobs, RetainedIndex};
 use super::writing::{CleanupGuard, WritingIndex};
+use crate::required_blobs::{RequiredBlobs, find_required_blobs_best_effort};
 use fidl_fuchsia_pkg as fpkg;
 use fuchsia_hash::Hash;
 use fuchsia_inspect as finspect;
@@ -71,6 +72,13 @@ impl PackageIndex {
                 .add_blobs(&package_hash, &additional_blobs)
                 .map_err(AddBlobsError::Writing),
         }
+    }
+
+    /// Records the complete set of required blobs (content blobs and transitive subpackage
+    /// meta.fars and content blobs) for a package that has finished being fetched, marking its
+    /// retained index entry [`RequiredBlobs::Complete`] if the package is retained.
+    pub fn complete_retained_blobs(&mut self, package_hash: Hash, blobs: HashSet<Hash>) {
+        let _: bool = self.retained.merge_blobs(&package_hash, RequiredBlobs::Complete(blobs));
     }
 
     /// Notifies the appropriate indices that the package corresponding to `guard` that was
@@ -176,24 +184,32 @@ pub async fn retain_package(
     blobfs: &blobfs::Client,
     meta_hash: Hash,
 ) {
-    index.write().await.add_retained_package(meta_hash);
-    if let Ok(blobs) = crate::required_blobs::find_required_blobs_recursive(
+    {
+        let mut index = index.write().await;
+        index.add_retained_package(meta_hash);
+        if index.retained.has_complete_blobs(&meta_hash) {
+            return;
+        }
+    }
+    let blobs = find_required_blobs_best_effort(
         blobfs,
         &meta_hash,
         &async_lock::RwLock::new(HashMap::new()),
-        crate::required_blobs::ErrorStrategy::BestEffort,
     )
-    .await
-    {
-        let _: bool = index.write().await.retained.add_blobs(&meta_hash, &blobs);
-    }
+    .await;
+    let _: bool = index.write().await.retained.merge_blobs(&meta_hash, blobs);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::add_meta_far_to_blobfs;
     use assert_matches::assert_matches;
+    use fuchsia_async as fasync;
+    use futures::StreamExt as _;
     use maplit::hashmap;
+    use std::pin::pin;
+    use std::task::Poll;
 
     fn hash(n: u8) -> Hash {
         Hash::from([n; 32])
@@ -212,13 +228,13 @@ mod tests {
             .unwrap();
 
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(0) => Some(HashSet::from_iter([hash(1)])),
+            hash(0) => RequiredBlobs::Partial(HashSet::from_iter([hash(1)])),
         }));
 
         assert_eq!(
             index.retained.packages(),
             hashmap! {
-                hash(0) => Some(HashSet::from_iter([hash(1), hash(2)])),
+                hash(0) => RequiredBlobs::Partial(HashSet::from_iter([hash(1), hash(2)])),
             }
         );
 
@@ -230,8 +246,8 @@ mod tests {
         let mut index = PackageIndex::new();
 
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(0) => Some(HashSet::from_iter([hash(10)])),
-            hash(1) => None,
+            hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
+            hash(1) => RequiredBlobs::Partial(HashSet::new()),
         }));
 
         // install a package not tracked by the retained index
@@ -243,8 +259,8 @@ mod tests {
         assert_eq!(
             index.retained.packages(),
             hashmap! {
-                hash(0) => Some(HashSet::from_iter([hash(10)])),
-                hash(1) => None,
+                hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
+                hash(1) => RequiredBlobs::Partial(HashSet::new()),
             }
         );
         assert_eq!(
@@ -267,12 +283,12 @@ mod tests {
             .unwrap();
 
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(0) => Some(HashSet::from_iter([hash(11)])),
-            hash(1) => None,
-            hash(2) => None,
-            hash(3) => None,
-            hash(4) => None,
-            hash(5) => None,
+            hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
+            hash(1) => RequiredBlobs::Partial(HashSet::new()),
+            hash(2) => RequiredBlobs::Partial(HashSet::new()),
+            hash(3) => RequiredBlobs::Partial(HashSet::new()),
+            hash(4) => RequiredBlobs::Partial(HashSet::new()),
+            hash(5) => RequiredBlobs::Partial(HashSet::new()),
         }));
 
         index
@@ -297,7 +313,7 @@ mod tests {
             .add_blobs(hash(2), HashSet::from([hash(10)]), fpkg::GcProtection::OpenPackageTracking)
             .unwrap();
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(2) => Some(HashSet::from_iter([hash(10)])),
+            hash(2) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
         }));
 
         index
@@ -307,7 +323,7 @@ mod tests {
         assert_eq!(
             index.retained.packages(),
             hashmap! {
-                hash(2) => Some(HashSet::from([hash(10), hash(11)]))
+                hash(2) => RequiredBlobs::Partial(HashSet::from([hash(10), hash(11)]))
             }
         );
         assert_eq!(
@@ -325,7 +341,7 @@ mod tests {
 
         let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(2) => None
+            hash(2) => RequiredBlobs::Partial(HashSet::new())
         }));
 
         index.add_blobs(hash(2), HashSet::from([hash(11)]), fpkg::GcProtection::Retained).unwrap();
@@ -333,7 +349,7 @@ mod tests {
         assert_eq!(
             index.retained.packages(),
             hashmap! {
-                hash(2) => Some(HashSet::from([hash(11)]))
+                hash(2) => RequiredBlobs::Partial(HashSet::from([hash(11)]))
             }
         );
         assert_eq!(
@@ -361,6 +377,35 @@ mod tests {
         );
     }
 
+    #[fuchsia::test]
+    fn complete_retained_blobs_marks_retained_package_complete_and_ignores_unretained() {
+        let mut index = PackageIndex::new();
+        let guard = index.start_writing(hash(2), fpkg::GcProtection::OpenPackageTracking);
+        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+            hash(0) => RequiredBlobs::Partial(HashSet::from([hash(10)])),
+            hash(1) => RequiredBlobs::Complete(HashSet::from([hash(20)])),
+        }));
+
+        index.complete_retained_blobs(hash(0), HashSet::from([hash(11), hash(12)]));
+        index.complete_retained_blobs(hash(1), HashSet::from([hash(20), hash(21)]));
+        index.complete_retained_blobs(hash(2), HashSet::from([hash(30)]));
+
+        assert_eq!(
+            index.retained.packages(),
+            hashmap! {
+                hash(0) => RequiredBlobs::Complete(HashSet::from([hash(10), hash(11), hash(12)])),
+                hash(1) => RequiredBlobs::Complete(HashSet::from([hash(20), hash(21)])),
+            }
+        );
+        assert_eq!(
+            index.writing.packages(),
+            hashmap! {
+                hash(2) => HashSet::new(),
+            }
+        );
+        let () = index.stop_writing(guard).unwrap();
+    }
+
     #[test]
     fn all_blobs_produces_union_of_retained_and_writing_all_blobs() {
         let mut index = PackageIndex::new();
@@ -368,9 +413,9 @@ mod tests {
         let guard0 = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking);
 
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(0) => None,
-            hash(5) => None,
-            hash(6) => Some(HashSet::from_iter([hash(60), hash(61)])),
+            hash(0) => RequiredBlobs::Partial(HashSet::new()),
+            hash(5) => RequiredBlobs::Partial(HashSet::new()),
+            hash(6) => RequiredBlobs::Complete(HashSet::from_iter([hash(60), hash(61)])),
         }));
 
         let guard1 = index.start_writing(hash(1), fpkg::GcProtection::OpenPackageTracking);
@@ -416,7 +461,7 @@ mod tests {
     fn add_retained_package_preserves_other_retained_packages_and_merges_writing_blobs() {
         let mut index = PackageIndex::new();
         index.set_retained_index(RetainedIndex::from_packages(hashmap! {
-            hash(0) => Some(HashSet::from_iter([hash(10)])),
+            hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
         }));
         let guard = index.start_writing(hash(1), fpkg::GcProtection::OpenPackageTracking);
         index
@@ -433,9 +478,9 @@ mod tests {
         assert_eq!(
             index.retained.packages(),
             hashmap! {
-                hash(0) => Some(HashSet::from_iter([hash(10)])),
-                hash(1) => Some(HashSet::from_iter([hash(11), hash(12)])),
-                hash(2) => None,
+                hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(10)])),
+                hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(11), hash(12)])),
+                hash(2) => RequiredBlobs::Partial(HashSet::new()),
             }
         );
 
@@ -445,14 +490,8 @@ mod tests {
     #[fuchsia::test]
     async fn retain_package_populates_blobs_from_blobfs_and_keeps_existing() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        crate::test_utils::add_meta_far_to_blobfs(
-            &blobfs_fake,
-            hash(1),
-            "pkg-1",
-            [hash(11)],
-            [hash(2)],
-        );
-        crate::test_utils::add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
 
         let index = Arc::new(async_lock::RwLock::new(PackageIndex::new()));
         set_retained_index(&index, &blobfs, HashSet::from([hash(0)])).await;
@@ -463,9 +502,83 @@ mod tests {
         assert_eq!(
             index.read().await.retained.packages(),
             hashmap! {
-                hash(0) => None,
-                hash(1) => Some(HashSet::from_iter([hash(11), hash(2), hash(21)])),
-                hash(3) => None,
+                hash(0) => RequiredBlobs::Partial(HashSet::new()),
+                hash(1) => RequiredBlobs::Complete(HashSet::from_iter([
+                    hash(11),
+                    hash(2),
+                    hash(21),
+                ])),
+                hash(3) => RequiredBlobs::Partial(HashSet::new()),
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn retain_package_upgrades_partial_to_complete_and_preserves_existing_blobs() {
+        let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let mut index = PackageIndex::new();
+        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+            hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
+        }));
+        let index = Arc::new(async_lock::RwLock::new(index));
+        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
+        add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
+
+        retain_package(&index, &blobfs, hash(1)).await;
+
+        assert_eq!(
+            index.read().await.retained.packages(),
+            hashmap! {
+                hash(1) => RequiredBlobs::Complete(HashSet::from_iter([
+                    hash(10),
+                    hash(11),
+                    hash(2),
+                    hash(21),
+                ])),
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn retain_package_records_partial_blobs_when_subpackage_missing() {
+        let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
+        let index = Arc::new(async_lock::RwLock::new(PackageIndex::new()));
+
+        retain_package(&index, &blobfs, hash(1)).await;
+
+        assert_eq!(
+            index.read().await.retained.packages(),
+            hashmap! {
+                hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(11), hash(2)])),
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn retain_package_skips_blobfs_for_complete_package() {
+        let mut executor = fasync::TestExecutor::new();
+        let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
+        let mut index = PackageIndex::new();
+        index.set_retained_index(RetainedIndex::from_packages(hashmap! {
+            hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
+        }));
+        let index = Arc::new(async_lock::RwLock::new(index));
+
+        assert_matches!(
+            executor.run_until_stalled(&mut pin!(retain_package(&index, &blobfs, hash(1)))),
+            Poll::Ready(())
+        );
+
+        assert_matches!(
+            executor.run_until_stalled(&mut blob_reader_stream.next()),
+            Poll::Pending,
+            "retain_package must not read blobfs for a Complete package"
+        );
+        assert_eq!(
+            index.try_read().unwrap().retained.packages(),
+            hashmap! {
+                hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
             }
         );
     }

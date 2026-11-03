@@ -204,6 +204,7 @@ async fn fetch_impl(
     let inspect_outstanding = inspect.create_uint("known_outstanding_blobs", 1);
     let mut queue = std::collections::VecDeque::from([pkg_id]);
     let mut queued = HashSet::from([pkg_id]);
+    let mut all_blobs = HashSet::new();
     let context = crate::blob_fetcher::QueueContext::new(
         blob_source,
         crate::blob_fetcher::ConflictBehavior::AskBlobfs,
@@ -240,11 +241,12 @@ async fn fetch_impl(
             .await
             .map_err(|source| Error::ReadingSubpackages { source, pkg: blob_id })?
             .into_hashes_undeduplicated()
-            .collect::<Vec<_>>();
+            .collect::<HashSet<_>>();
+        all_blobs.extend(&subpackages);
         let () = package_index
             .write()
             .await
-            .add_blobs(pkg_id, HashSet::from_iter(subpackages.iter().copied()), gc_protection)
+            .add_blobs(pkg_id, subpackages.clone(), gc_protection)
             .map_err(Error::ProtectBlobs)?;
         for sub in subpackages {
             if queued.insert(sub) {
@@ -262,7 +264,9 @@ async fn fetch_impl(
         {
             let _guard = ftrace::async_enter!(trace_id, c"app", c"check content blob presence");
             for content_id in content.into_iter() {
-                if !blobfs_client.blob_present_and_up_to_date(&content_id).await {
+                if all_blobs.insert(content_id)
+                    && !blobfs_client.blob_present_and_up_to_date(&content_id).await
+                {
                     missing_content.push(content_id);
                 }
             }
@@ -280,6 +284,7 @@ async fn fetch_impl(
         }
         ret.get_or_insert(root_dir);
     }
+    let () = package_index.write().await.complete_retained_blobs(pkg_id, all_blobs);
     let root_dir = ret.expect("queue starts with an entry");
     Ok(match gc_protection {
         fpkg::GcProtection::Retained => MaybeCachedRootDir::Uncached(Arc::new(root_dir)),

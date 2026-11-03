@@ -79,7 +79,6 @@ impl UpgradablePackages {
                 blobfs,
                 &package_hash,
                 &memoized_packages,
-                crate::required_blobs::ErrorStrategy::PropagateFailure,
             )
             .await
             {
