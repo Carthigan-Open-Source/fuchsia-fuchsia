@@ -225,7 +225,12 @@ pub(crate) struct YamlChecker {
 }
 
 impl YamlChecker {
-    fn validate_problems(&self, problem_keys: &HashSet<String>, errors: &mut Vec<DocCheckError>) {
+    fn validate_problems(
+        &self,
+        problem_keys: &HashSet<String>,
+        external_links: &mut Vec<LinkReference>,
+        errors: &mut Vec<DocCheckError>,
+    ) {
         let mut seen_problems = HashSet::new();
 
         // Check for duplicates
@@ -286,17 +291,19 @@ impl YamlChecker {
         errors.extend(related_errors);
 
         // Check markdown links in use_case and description
-        let markdown_errors = self.problems.iter().flat_map(|(file_name, problem)| {
-            let use_case_errors =
-                self.check_markdown_links(file_name, &problem.use_case, problem_keys);
-            let desc_errors =
-                self.check_markdown_links(file_name, &problem.description, problem_keys);
-            use_case_errors.into_iter().chain(desc_errors)
-        });
-        errors.extend(markdown_errors);
+        for (file_name, problem) in &self.problems {
+            for text in [&problem.use_case, &problem.description] {
+                self.check_markdown_links(file_name, text, problem_keys, external_links, errors);
+            }
+        }
     }
 
-    fn validate_tools(&self, problem_keys: &HashSet<String>, errors: &mut Vec<DocCheckError>) {
+    fn validate_tools(
+        &self,
+        problem_keys: &HashSet<String>,
+        external_links: &mut Vec<LinkReference>,
+        errors: &mut Vec<DocCheckError>,
+    ) {
         let mut seen_tools = HashSet::new();
         let duplicate_tool_errors = self
             .tools_entries
@@ -330,25 +337,29 @@ impl YamlChecker {
         });
         errors.extend(tool_related_errors);
 
-        let tool_markdown_errors = self.tools_entries.iter().flat_map(|(file_name, tool_entry)| {
-            self.check_markdown_links(file_name, &tool_entry.description, problem_keys)
-        });
-        errors.extend(tool_markdown_errors);
+        for (file_name, tool_entry) in &self.tools_entries {
+            self.check_markdown_links(
+                file_name,
+                &tool_entry.description,
+                problem_keys,
+                external_links,
+                errors,
+            );
+        }
     }
 
-    // Helper to parse and check markdown links inside YAML text fields.
-    // It uses pulldown_cmark to find links (inline, reference, collapsed, shortcut, anchor).
-    // Reference links are validated against the known set of tools and problems.
-    //
-    // TODO(https://fxbug.dev/562935840): Incorporate these markdown links into the LinkChecker flow
-    // to validate external links and anchors comprehensively.
+    /// Parses the markdown in a YAML text field and checks its links. `[label]` reference
+    /// links and `#anchor` links are validated against the known tools and problems; every
+    /// other link goes through the shared pipeline as content, so external links are queued
+    /// for batch validation.
     fn check_markdown_links(
         &self,
         filename: &Path,
         text: &str,
         problem_keys: &HashSet<String>,
-    ) -> Vec<DocCheckError> {
-        let mut errors = vec![];
+        external_links: &mut Vec<LinkReference>,
+        errors: &mut Vec<DocCheckError>,
+    ) {
         let mut callback_errors = vec![];
         let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
 
@@ -397,7 +408,7 @@ impl YamlChecker {
                                 &self.project,
                                 &dest_url,
                                 self.allow_fuchsia_src_links,
-                                LinkContext::Navigation,
+                                LinkContext::Content(external_links),
                             ) {
                                 errors.push(err);
                             }
@@ -410,7 +421,6 @@ impl YamlChecker {
         }
 
         errors.extend(callback_errors);
-        errors
     }
 
     fn collect_reachability_roots(
@@ -785,8 +795,8 @@ impl DocYamlCheck for YamlChecker {
         let problem_keys: HashSet<String> =
             self.problems.iter().map(|(_, p)| p.key.clone()).collect();
 
-        self.validate_problems(&problem_keys, &mut errors);
-        self.validate_tools(&problem_keys, &mut errors);
+        self.validate_problems(&problem_keys, &mut external_links, &mut errors);
+        self.validate_tools(&problem_keys, &mut external_links, &mut errors);
 
         if self.check_external_links {
             if let Some(link_errors) = check_external_links(&external_links).await {
@@ -867,8 +877,9 @@ pub(crate) enum LinkContext<'a> {
     /// targets must be under the docs folder, under `/reference`, or one of the root files
     /// published alongside the docs; external links are accepted without being queued.
     Navigation,
-    /// Content fields (`_glossary.yaml`, `_metadata.yaml`, `_roadmap.yaml`): any existing
-    /// in-tree target is accepted and external links are queued for batch validation.
+    /// Content fields (`_glossary.yaml`, `_metadata.yaml`, `_roadmap.yaml`, and the markdown
+    /// text fields of `_problems.yaml` and `_tools.yaml`): any existing in-tree target is
+    /// accepted and external links are queued for batch validation.
     Content(&'a mut Vec<LinkReference>),
 }
 
@@ -3571,6 +3582,48 @@ guides:
         // 3. nonexistent_ref is not a valid tool or problem:
         assert!(error_messages.contains(&"Unknown reference link: [nonexistent_ref]".to_string()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_markdown_fields_queue_external_links() -> Result<()> {
+        let checker = YamlChecker {
+            root_dir: PathBuf::from("/some/root"),
+            docs_folder: PathBuf::from("docs"),
+            project: "fuchsia".to_string(),
+            check_external_links: false,
+            allow_fuchsia_src_links: false,
+            reference_docs_root: None,
+            external_links: vec![],
+            problems: vec![],
+            tools: HashSet::from(["ToolA".to_string()]),
+            tools_entries: vec![],
+            reachability_graph: Default::default(),
+            exemption_set: Default::default(),
+            allow_unreferenced_hidden: false,
+        };
+        let problem_keys = HashSet::from(["Problem1".to_string()]);
+        let mut external_links = vec![];
+        let mut errors = vec![];
+        checker.check_markdown_links(
+            Path::new("docs/reference/troubleshooting/_tools.yaml"),
+            "See [ToolA], [the problem](#Problem1), <https://example.com/docs> and [bad](#nope).",
+            &problem_keys,
+            &mut external_links,
+            &mut errors,
+        );
+        // Prose fields are content: the external link is queued for batch validation ...
+        assert_eq!(
+            external_links.iter().map(|l| l.link.as_str()).collect::<Vec<_>>(),
+            ["https://example.com/docs"]
+        );
+        // ... while reference labels and #anchors are still checked against tools and problems.
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            ["Invalid anchor link: #nope (does not match any tool or problem)"],
+            "{messages:?}"
+        );
         Ok(())
     }
 
