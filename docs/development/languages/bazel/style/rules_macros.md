@@ -221,10 +221,21 @@ the argument to all macros and rules that support it since these will not be in
 
 In [symbolic macros][bazel-symbolic-macros]{:.external}, attributes are
 [configurable][bazel-macros-configurability]{:.external} by default, meaning
-callers can pass `select()` expressions. Bazel automatically wraps every
-non-`None` value of a configurable attribute (including default values such as
-`False`, `""`, or `[]`) into a `select()` (`SelectorList`) before passing it to
-the macro's `implementation` function.
+callers can pass `select()` expressions. On optional attributes, omitted or
+`None` arguments resolve to the attribute's default (passing `None` to a
+`mandatory = True` attribute is treated as omitted and fails). For configurable
+attributes, Bazel automatically wraps every non-`None` resolved value (including
+non-`None` defaults such as `False`, `""`, or `[]`) into a `select()`
+(`SelectorList`) before passing it to the macro's `implementation` function
+(whereas non-configurable attributes such as `configurable = False`,
+`attr.output()`, and `attr.output_list()` receive concrete values). Only
+configurable attributes whose default is `None` - `attr.label()` (with no
+default or `default = None`) and non-mandatory attributes inherited via
+`inherit_attrs` (whose default value is
+[overridden to `None`][bazel-macros-attribute-inheritance]{:.external} unless
+overridden with a non-`None` default in `attrs`) - arrive as `None` when omitted
+or passed `None` (whereas passing `select({"//conditions:default": None})`
+passes a `SelectorList`).
 
 Because a `select()` value is always truthy in Starlark, compares unequal to
 concrete values (for example, `attr == []` is always `False`), and cannot be
@@ -234,11 +245,12 @@ configurable attributes or `select()` values
 _\[<span style="color:red">SHAC error</span>\]_:
 
 * **Boolean evaluation**: Do not use `if attr:`, `not attr`, `attr or default`,
-  or `bool(attr)`. Use `attr == None` or `attr != None` to check whether an
-  optional attribute was omitted (or whether an inherited attribute, whose
-  default value is
-  [overridden to `None`][bazel-macros-attribute-inheritance]{:.external}, was
-  set).
+  or `bool(attr)`. Use `attr == None` or `attr != None` to check whether a
+  `None`-defaulted configurable attribute (`attr.label()` without a non-`None`
+  default or a non-mandatory inherited attribute) was omitted or passed `None`.
+  For configurable attributes with non-`None` defaults (such as `attr.bool()`,
+  `attr.string()`, or `attr.string_list()`), Bazel wraps the default in a
+  `select()`, so `attr == None` is always `False`.
 
 * **Container literals and iteration**: Do not place a configurable attribute
   inside a list, tuple, or dictionary literal (for example, `[attr]` or
