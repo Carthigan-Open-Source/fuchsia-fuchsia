@@ -618,6 +618,89 @@ rustc_library(
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(json.loads(proc.stdout), [])
 
+    def test_migration_sanity_rust_next_detection_follows_split_bzl(self):
+        """fidl_library() now builds rust_next via fidl_rust_next_library.bzl."""
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "migration_sanity.sh"
+        )
+        stub = "def fidl_library(name, enable_rust_next = False, **kwargs):\n    pass\n"
+        split = (
+            'load(":fidl_rust_next_library.bzl", "fidl_rust_next_library")\n'
+            "def fidl_library(name, enable_rust_next = False, **kwargs):\n"
+            "    if enable_rust_next:\n"
+            "        fidl_rust_next_library(name = name)\n"
+        )
+        next_bzl = 'def _suffix(flavor):\n    return "rust_fdomain_next"\n'
+
+        def run(files):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                for rel, text in files.items():
+                    os.makedirs(
+                        os.path.dirname(os.path.join(tmpdir, rel)),
+                        exist_ok=True,
+                    )
+                    with open(os.path.join(tmpdir, rel), "w") as f:
+                        f.write(text)
+                subprocess.run(["git", "init", "-q", tmpdir], check=True)
+                subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        tmpdir,
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@x",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "init",
+                    ],
+                    check=True,
+                )
+                env = dict(os.environ)
+                env.update(
+                    PLANTER_WORKDIR=tmpdir,
+                    PLANTER_TARGET_DIRS="src/foo",
+                    PLANTER_TARGET_DIR="src/foo",
+                    PLANTER_SKIP_FETCH="1",
+                )
+                proc = subprocess.run(
+                    ["bash", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    f.get("category") for f in json.loads(proc.stdout or "[]")
+                }
+
+        pkg = {
+            "src/foo/BUILD.gn": "",
+            "src/foo/BUILD.bazel": textwrap.dedent(
+                """\
+                rustc_library(
+                    name = "foo",
+                    deps = ["//src/fidl:foo_rust_next"],
+                )
+                """
+            ),
+        }
+        stub_cats = run(
+            {"build/bazel/rules/fidl/fidl_library.bzl": stub, **pkg}
+        )
+        self.assertIn("unimplemented_fidl_rust_next_dep", stub_cats)
+        split_cats = run(
+            {
+                "build/bazel/rules/fidl/fidl_library.bzl": split,
+                "build/bazel/rules/fidl/fidl_rust_next_library.bzl": next_bzl,
+                **pkg,
+            }
+        )
+        self.assertNotIn("unimplemented_fidl_rust_next_dep", split_cats)
+
 
 if __name__ == "__main__":
     unittest.main()

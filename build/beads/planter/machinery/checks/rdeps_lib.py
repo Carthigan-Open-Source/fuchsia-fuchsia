@@ -1818,8 +1818,11 @@ def compute_package_rdeps(
     if grep_cache is None:
         grep_cache = {}
 
+    # Bazel target names may contain `/` and `+` (e.g. cml_shard(name = "meta/foo.shard")).
     abs_label_re = re.compile(
-        r'"//' + re.escape(pkg_norm) + r'(?::([A-Za-z0-9_.-]+))?(?:\([^)]*\))?"'
+        r'"//'
+        + re.escape(pkg_norm)
+        + r'(?::([A-Za-z0-9_.+/-]+))?(?:\([^)]*\))?"'
     )
     true_rdep_packages = set()
     visibility_only_packages = set()
@@ -1978,7 +1981,7 @@ def compute_package_rdeps(
             re.compile(
                 r'"(?:\./)?'
                 + re.escape(rel_sub)
-                + r'(?::([A-Za-z0-9_.-]+))?(?:\([^)]*\))?"'
+                + r'(?::([A-Za-z0-9_.+/-]+))?(?:\([^)]*\))?"'
             )
             if rel_sub
             else None
@@ -2047,7 +2050,7 @@ def compute_package_rdeps(
 
         interp_gn_subs = (
             re.findall(
-                r'"\$\{?[A-Za-z_]\w*\}?:([A-Za-z0-9_.-]+)(?:\([^)]*\))?"',
+                r'"\$\{?[A-Za-z_]\w*\}?:([A-Za-z0-9_.+/-]+)(?:\([^)]*\))?"',
                 stripped,
             )
             if rel.endswith((".gn", ".gni"))

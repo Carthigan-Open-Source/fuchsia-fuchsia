@@ -280,10 +280,23 @@ RUST_UNIT_TEST_OWNERS = {"rustc_library", "rustc_binary", "rustc_proc_macro", "r
 UNIT_TEST_ATTRS = ("with_unit_tests", "with_host_unit_tests", "test_deps", "test_compile_data", "test_rustc_flags")
 
 _fidl_bzl_path = os.path.join(workdir, "build/bazel/rules/fidl/fidl_library.bzl")
-FIDL_RUST_NEXT_UNIMPLEMENTED = (
-    os.path.isfile(_fidl_bzl_path)
-    and "_rust_fdomain_next" not in open(_fidl_bzl_path, encoding="utf-8").read()
-)
+# fidl_library() generates rust_next bindings through fidl_rust_next_library.bzl, so look in
+# both files. Only a fidl_library.bzl with neither mentioning rust_fdomain_next is the stub.
+_fidl_rust_next_bzl_path = os.path.join(workdir, "build/bazel/rules/fidl/fidl_rust_next_library.bzl")
+
+
+def _fidl_rust_next_unimplemented():
+    if not os.path.isfile(_fidl_bzl_path):
+        return False
+    texts = []
+    for p in (_fidl_bzl_path, _fidl_rust_next_bzl_path):
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as fh:
+                texts.append(fh.read())
+    return not any("rust_fdomain_next" in t for t in texts)
+
+
+FIDL_RUST_NEXT_UNIMPLEMENTED = _fidl_rust_next_unimplemented()
 FIDL_RUST_NEXT_DEP_RE = re.compile(r":([A-Za-z0-9_.-]+_rust_(?:fdomain_)?next)\b")
 
 
@@ -4353,7 +4366,8 @@ for pkg_dir in sorted(candidate_dirs):
 
     check_rust_unit_test_layout(pkg_dir, bazel_rel, rust_tests, rules_used)
 
-    # Test target hygiene: package-private plumbing, no "manual" tag, crate deps
+    # Test target hygiene: package-private plumbing, no "manual" tag (unless a
+    # Fuchsia test package wraps the rustc_test), crate deps
     # reused, <crate>_host_test naming, and no unrolled unit-test manifests when
     # fx_unittest_package / fx_unittest_component suffices.
     calls = {}
@@ -4553,6 +4567,28 @@ for pkg_dir in sorted(candidate_dirs):
     except Exception:
         pass
 
+    # rustc_test targets that a package wrapper in this file builds into a Fuchsia test
+    # (fx_unittest_package unit_tests, fx_unittest_component or fx_packaged_binary binary).
+    # These carry `tags = ["manual"]` on purpose so `tests = []` / `:all` runs the packaged
+    # test and not the bare host-incompatible binary.
+    def local_target_name(lbl):
+        lbl = (lbl or "").strip()
+        if lbl.startswith(":"):
+            return lbl[1:]
+        if lbl.startswith(f"//{pkg_dir}:"):
+            return lbl.split(":", 1)[1]
+        return None
+
+    packaged_rust_tests = set()
+    for _cname, (crule, ckws, _cline) in calls.items():
+        if crule == "fx_unittest_package":
+            for lbl in str_list(ckws.get("unit_tests")):
+                if local_target_name(lbl):
+                    packaged_rust_tests.add(local_target_name(lbl))
+        elif crule in ("fx_unittest_component", "fx_packaged_binary"):
+            if local_target_name(str_val(ckws.get("binary"))):
+                packaged_rust_tests.add(local_target_name(str_val(ckws.get("binary"))))
+
     crate_of_test = {}
     for tname, (rule, kws, line) in calls.items():
         if rule != "rustc_test":
@@ -4560,6 +4596,7 @@ for pkg_dir in sorted(candidate_dirs):
         crate = kws.get("crate")
         crate_name = crate.value.lstrip(":") if isinstance(crate, ast.Constant) and isinstance(crate.value, str) else None
         crate_of_test[tname] = crate_name
+
         if crate_name and crate_name in calls:
             lib_deps = set(str_list(calls[crate_name][1].get("deps")))
             dup = sorted(lib_deps & set(str_list(kws.get("deps"))))
@@ -4656,7 +4693,7 @@ for pkg_dir in sorted(candidate_dirs):
         return False
 
     for tname, (rule, kws, line) in calls.items():
-        if "manual" in str_list(kws.get("tags")) and tname not in base_manual_targets:
+        if "manual" in str_list(kws.get("tags")) and tname not in base_manual_targets and tname not in packaged_rust_tests:
             tags_line = getattr(kws.get("tags"), "lineno", line)
             _emit(
                 findings,

@@ -1568,7 +1568,7 @@ if head and base_rev and head != base_rev:
         "fx_packaged_binary",
         "fx_unittest_component",
     }
-    synth_component_rules = {"fx_component_manifest", "fx_test_component"}
+    synth_component_rules = {"fx_component_manifest", "fx_test_component", "cml_shard"}
     # Bazel-only test-data helpers synthesized for migrated tests are not migrated GN
     # targets, so they need no `Bazel-Migration-Target:` footer.
     test_data_rules = {
@@ -1636,6 +1636,18 @@ if head and base_rev and head != base_rev:
             and re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody)
         }
         base_gn_names = set()
+        # Names GN defined before this commit. Unlike base_gn_names, this leaves out the
+        # bazel2gn output below the sentinel, which also holds helper targets that exist
+        # only because of the migration (e.g. `<stem>_manifest` or `.shard`).
+        orig_gn_names = set()
+        for grule, gname, gbody in iter_gn_targets(base_gtxt):
+            if grule not in gn_meta_constructs:
+                orig_gn_names.add(gname)
+                if (
+                    grule in base_ut_tmpls
+                    or re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody)
+                ):
+                    orig_gn_names.add(f"{gname}_test")
         for grule, gname, gbody in iter_gn_targets(base_gtxt + "\n" + post_gtxt):
             if grule not in gn_meta_constructs:
                 base_gn_names.add(gname)
@@ -1679,6 +1691,7 @@ if head and base_rev and head != base_rev:
                         if b not in base_gn_names:
                             wrapped_bins.add(b)
         all_dir_targets, new_dir_targets, dir_required_bmt = [], [], []
+        new_dir_rules = {}
         for m in blocks:
             rule, blk = m.group(1), m.group(0)
             n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
@@ -1701,7 +1714,7 @@ if head and base_rev and head != base_rev:
                     f'in `{d}/BUILD.gn` (only copied/skipped in `BUILD.bazel`, not migrated from GN)'
                 )
                 continue
-            is_synth_comp = rule in synth_component_rules and tname not in base_gn_names
+            is_synth_comp = rule in synth_component_rules and tname not in orig_gn_names
             if (
                 rule in helper_rules
                 or is_synth_comp
@@ -1720,6 +1733,7 @@ if head and base_rev and head != base_rev:
             )
             if tname not in base_bazel_names and not is_synth_test_data:
                 new_dir_targets.append(lbl)
+                new_dir_rules[lbl] = rule
                 if (
                     tname in base_gn_names
                     and tname not in wrapped_test_bins
@@ -1745,8 +1759,12 @@ if head and base_rev and head != base_rev:
             migrated_targets.extend(new_dir_targets)
             if dir_required_bmt:
                 required_bmt_targets.extend(dir_required_bmt)
-            elif not base_gn_names and len(new_dir_targets) == 1:
-                required_bmt_targets.extend(new_dir_targets)
+            elif not base_gn_names:
+                # A new package with one migrated target needs its footer, but an ancestor
+                # `test_suite` (e.g. a new `target_tests` aggregator) is not a migrated target.
+                non_suite = [l for l in new_dir_targets if new_dir_rules.get(l) != "test_suite"]
+                if len(non_suite) == 1:
+                    required_bmt_targets.extend(non_suite)
         elif d in dirs and is_dir_migrated_in_commit(d):
             fallback_dir_targets.extend(all_dir_targets)
         else:
