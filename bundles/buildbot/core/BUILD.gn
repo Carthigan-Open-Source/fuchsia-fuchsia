@@ -4,6 +4,7 @@
 
 import("//build/board.gni")
 import("//bundles/buildbot/target_tests.gni")
+import("//src/storage/fshost/generated_fshost_config.gni")
 
 assert(is_fuchsia, "These can only be defined in the default toolchain")
 
@@ -76,4 +77,7 @@ group("no_e2e_dep") {
   testonly = true
   assert_no_deps = e2e_test_libs
   deps = core_no_e2e_dep_target_tests
+  if (data_filesystem_format != "minfs") {
+    deps += fxfs_required_target_tests
+  }
 }

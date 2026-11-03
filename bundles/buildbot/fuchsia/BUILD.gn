@@ -59,6 +59,11 @@ group("fuchsia") {
     if (is_balanced) {
       deps += [ ":workbench_eng.x64-lacewing" ]
     }
+
+    # Only run tests on minfs in release
+    if (is_release) {
+      deps += [ ":core_with_minfs.x64" ]
+    }
   }
   if (target_cpu == "riscv64") {
     deps += [ ":minimal.riscv64" ]
@@ -161,12 +166,14 @@ if (target_cpu == "riscv64") {
 if (target_cpu == "arm64") {
   product_bundle_test_group("core.arm64") {
     product_bundle_name = "core.arm64"
+
     if (is_postsubmit || is_release) {
       allowed_environments = [ c4a_env ]
     } else {
       build_only = true
     }
-    target_tests = core_target_tests
+
+    target_tests = core_target_tests + fxfs_required_target_tests
 
     # Don't re-run tests on core that are already run on minimal in the same
     # environment.
@@ -202,7 +209,7 @@ if (target_cpu == "x64") {
       build_only = true
     }
 
-    target_tests = core_target_tests
+    target_tests = core_target_tests + fxfs_required_target_tests
 
     # Don't re-run tests on core that are already run on minimal in the same
     # environment.
@@ -210,6 +217,28 @@ if (target_cpu == "x64") {
       ":minimal.x64",
       ":minimal.x64-ui_tests",
     ]
+  }
+
+  # Only run tests on minfs in release
+  if (is_release) {
+    product_bundle_test_group("core_with_minfs.x64") {
+      product_bundle_name = "core_with_minfs.x64"
+
+      # presubmit only allows running on aemu.
+      allowed_environments = [ aemu_env ]
+
+      # The default is always just aemu, even if we add nuc11 to allowed for
+      # postsubmit.
+      default_environments = [ aemu_env ]
+
+      if (is_postsubmit) {
+        # Add nuc11 to the set of hardware environments allowed by tests
+        # in post-submit.
+        allowed_environments += [ nuc11_env ]
+      }
+
+      target_tests = core_target_tests
+    }
   }
 }
 

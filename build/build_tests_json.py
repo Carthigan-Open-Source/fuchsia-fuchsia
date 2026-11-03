@@ -257,6 +257,71 @@ def matches_target_platform(
     )
 
 
+NON_HARDWARE_DEVICE_TYPES: frozenset[str] = frozenset(
+    {
+        "AEMU",
+        "GCE",
+        "QEMU",
+        "crosvm",
+    }
+)
+
+
+def is_hardware_environment(env: dict[str, Any]) -> bool:
+    """Return True if a resolved environment dict targets physical hardware."""
+    if "emulator" in env:
+        return False
+    device_type = env.get("dimensions", {}).get("device_type")
+    return (
+        device_type is not None and device_type not in NON_HARDWARE_DEVICE_TYPES
+    )
+
+
+def find_duplicated_hardware_tests(
+    test_entries_by_key: dict[TestEntryKey, TestEntries],
+) -> list[dict[str, Any]]:
+    """Find tests that run on the same hardware device_type across multiple product bundles."""
+    duplicated_tests: list[dict[str, Any]] = []
+
+    for key, test_entries in test_entries_by_key.items():
+        if len(test_entries.runnable_entries) <= 1:
+            continue
+
+        pbs_by_device_type: dict[str, list[str]] = {}
+        for entry in test_entries.runnable_entries:
+            pb = entry.get("product_bundle", "<default>")
+            for env in entry.get("environments", []):
+                if is_hardware_environment(env):
+                    device_type = env["dimensions"]["device_type"]
+                    pbs = pbs_by_device_type.setdefault(device_type, [])
+                    if pb not in pbs:
+                        pbs.append(pb)
+
+        if not pbs_by_device_type:
+            continue
+
+        sample_test_info = test_entries.runnable_entries[0].get("test", {})
+        for device_type, product_bundles in sorted(pbs_by_device_type.items()):
+            if len(product_bundles) > 1:
+                dup_entry: dict[str, Any] = {
+                    "name": key.name,
+                    "cpu": key.cpu,
+                    "device_type": device_type,
+                    "product_bundles": product_bundles,
+                }
+                for field in (
+                    "label",
+                    "source_label",
+                    "component_label",
+                    "package_url",
+                ):
+                    if field in sample_test_info:
+                        dup_entry[field] = sample_test_info[field]
+                duplicated_tests.append(dup_entry)
+
+    return duplicated_tests
+
+
 def is_pure_host_test(test: dict[str, Any]) -> bool:
     """Return True if the test spec describes a pure Linux host test (no target device)."""
     test_info = test.get("test", {})
@@ -864,6 +929,26 @@ def build_tests_json(
             contents_changed = False
     if contents_changed:
         tests_json_path.write_text(json.dumps(all_tests, indent=2))
+
+    # Write the list of tests running on the same hardware across multiple
+    # product bundles to duplicated_hardware_tests.json if changed.
+    duplicated_hardware_tests_path = (
+        build_dir / "duplicated_hardware_tests.json"
+    )
+    duplicated_hardware_tests = find_duplicated_hardware_tests(
+        test_entries_by_key
+    )
+    dup_contents_changed = True
+    if duplicated_hardware_tests_path.exists():
+        previous_dup_tests = json.loads(
+            duplicated_hardware_tests_path.read_text()
+        )
+        if previous_dup_tests == duplicated_hardware_tests:
+            dup_contents_changed = False
+    if dup_contents_changed:
+        duplicated_hardware_tests_path.write_text(
+            json.dumps(duplicated_hardware_tests, indent=2)
+        )
 
     return {
         tests_from_metadata_path,

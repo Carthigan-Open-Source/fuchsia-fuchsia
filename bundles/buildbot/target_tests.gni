@@ -2,6 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+# Tests that require Fxfs (e.g. Starnix tests that require POSIX attributes not
+# supported by Minfs, and io_stress tests).  Tests that cannot run on minfs need
+# to be added here, so that they can be added to the fxfs-using products.
+#
+# This can be both e2e and non-e2e tests.
+#
+fxfs_required_target_tests = [
+  "//src/connectivity/network/tests/benchmarks/socket-loopback:starnix_tests",
+  "//src/starnix:tests",
+  "//src/storage/io_stress:tests",
+  "//src/tests/microbenchmarks:starnix_tests",
+  "//src/ui/tests/integration_input_tests/starnix-input:tests",
+]
+
 # Hermetic tests for minimal.
 minimal_hermetic_target_tests = [
   "//examples:hermetic_tests",
@@ -11,7 +25,7 @@ minimal_hermetic_target_tests = [
 
 # Tests to build or run on minimal.
 minimal_target_tests =
-    minimal_hermetic_target_tests + [
+    minimal_hermetic_target_tests + fxfs_required_target_tests + [
       "//examples:tests",
       "//sdk:tests",
       "//src/connectivity/network:tests",
@@ -26,7 +40,6 @@ minimal_target_tests =
       "//src/media/audio/drivers/tests:basic",
       "//src/performance:tests",
       "//src/power:tests",
-      "//src/starnix:tests",
       "//src/storage:tests",
       "//src/sys:tests",
       "//src/zircon:tests",
