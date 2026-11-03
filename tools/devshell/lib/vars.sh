@@ -12,7 +12,7 @@ readonly lib_vars_sh_sourced=true
 if [[ -n "${ZSH_VERSION:-}" ]]; then
   # shellcheck disable=SC2296,SC2298
   devshell_lib_dir=${${(%):-%x}:a:h}
-  FUCHSIA_DIR="$(dirname "$(dirname "$(dirname "${devshell_lib_dir}")")")"
+  FUCHSIA_DIR=${devshell_lib_dir:h:h:h}
 else
   # NOTE: Replace use of dirname with BASH substitutions to save 20ms of
   # startup time for all fx commands.
