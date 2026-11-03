@@ -11,7 +11,9 @@
 #include "src/connectivity/wlan/drivers/testing/lib/sim-fake-ap/sim-fake-ap.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/cfg80211.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/defs.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fweh.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fwil.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/locks.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/sim.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim/test/sim_test.h"
 #include "src/devices/lib/broadcom/commands.h"
@@ -318,12 +320,51 @@ TEST_F(DynamicIfTest, EventHandlingOnSoftAPDel) {
                                               fuchsia_wlan_common::WlanMacRole::kAp, std::nullopt,
                                               softap_ifc_.TakeMlme(), &wdev));
 
-    // Override callback function to validate that it does not get invoked for del event.
+    ASSERT_NE(wdev, nullptr);
+    struct net_device* ndev = wdev->netdev;
+    ASSERT_NE(ndev, nullptr);
+    struct brcmf_if* ifp = ndev_to_if(ndev);
+    ASSERT_NE(ifp, nullptr);
+
+    const uint8_t free_idx = 3;
+    brcmf_event_msg emsg = {.event_code = BRCMF_E_IF};
+    brcmf_if_event add_free = {
+        .ifidx = free_idx, .action = BRCMF_E_IF_ADD, .bsscfgidx = free_idx};
+
+    // Unexpected IF_ADD while DEL is armed is rejected in both fweh and notify_vif_event.
+    brcmf_cfg80211_arm_vif_event(sim->drvr->config, ifp->vif, BRCMF_E_IF_DEL);
+    {
+      ScopedSharedWriteLock lock(sim->drvr->if_mutex);
+      brcmf_fweh_handle_if_event(sim->drvr, &emsg, &add_free);
+    }
+    ASSERT_NE(sim->drvr->fweh.evt_handler[BRCMF_E_IF], nullptr);
+    EXPECT_EQ(ZX_ERR_SHOULD_WAIT, sim->drvr->fweh.evt_handler[BRCMF_E_IF](ifp, &emsg, &add_free));
+    EXPECT_EQ(sim->drvr->iflist[free_idx], nullptr);
+    EXPECT_EQ(ifp->vif->ifp, ifp);
+
+    // Occupied bsscfgidx/ifidx are ignored while ADD is armed, and handler failure rolls back ifp.
+    brcmf_cfg80211_vif pending_vif = {};
+    brcmf_cfg80211_arm_vif_event(sim->drvr->config, &pending_vif, BRCMF_E_IF_ADD);
     brcmf_fweh_unregister(sim->drvr, BRCMF_E_IF);
+    {
+      brcmf_if_event add_occupied_bss = {.ifidx = free_idx,
+                                         .action = BRCMF_E_IF_ADD,
+                                         .bsscfgidx = static_cast<uint8_t>(ifp->bsscfgidx)};
+      brcmf_if_event add_occupied_ifidx = {
+          .ifidx = 0, .action = BRCMF_E_IF_ADD, .bsscfgidx = free_idx};
+      ScopedSharedWriteLock lock(sim->drvr->if_mutex);
+      brcmf_fweh_handle_if_event(sim->drvr, &emsg, &add_occupied_bss);
+      brcmf_fweh_handle_if_event(sim->drvr, &emsg, &add_occupied_ifidx);
+      brcmf_fweh_handle_if_event(sim->drvr, &emsg, &add_free);
+    }
+    brcmf_cfg80211_disarm_vif_event(sim->drvr->config);
+    EXPECT_EQ(sim->drvr->iflist[ifp->bsscfgidx], ifp);
+    EXPECT_EQ(sim->drvr->iflist[free_idx], nullptr);
+    EXPECT_EQ(sim->drvr->if2bss[free_idx], BRCMF_BSSIDX_INVALID);
+
+    // Override callback function to validate that it does not get invoked for del event.
     EXPECT_EQ(ZX_OK, brcmf_fweh_register(sim->drvr, BRCMF_E_IF, validate_not_invoked_on_del));
 
-    struct net_device* ndev = wdev->netdev;
-    struct brcmf_if* ifp = ndev_to_if(ndev);
     EXPECT_EQ(wdev->iftype, fuchsia_wlan_common::WlanMacRole::kAp);
     EXPECT_EQ(ZX_OK, brcmf_fil_bsscfg_data_set(ifp, "interface_remove", nullptr, 0));
   });

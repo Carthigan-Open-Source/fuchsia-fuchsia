@@ -7891,8 +7891,9 @@ static zx_status_t brcmf_notify_vif_event(struct brcmf_if* ifp, const struct brc
 
   switch (ifevent->action) {
     case BRCMF_E_IF_ADD:
-      /* waiting process may have timed out */
-      if (!cfg->vif_event.vif) {
+      // Only accept the ADD the host is waiting for. The wait may have timed out, the host may be
+      // waiting for a different action, or the vif may already have an interface.
+      if (!vif || cfg->vif_event_pending_action != BRCMF_E_IF_ADD || vif->ifp != nullptr) {
         mtx_unlock(&event->vif_event_lock);
         return ZX_ERR_SHOULD_WAIT;
       }
@@ -7902,10 +7903,8 @@ static zx_status_t brcmf_notify_vif_event(struct brcmf_if* ifp, const struct brc
       if (ifp->ndev) {
         vif->wdev.netdev = ifp->ndev;
       }
+      sync_completion_signal(&event->vif_event_wait);
       mtx_unlock(&event->vif_event_lock);
-      if (event->action == cfg->vif_event_pending_action) {
-        sync_completion_signal(&event->vif_event_wait);
-      }
       return ZX_OK;
 
     case BRCMF_E_IF_DEL:
@@ -8462,6 +8461,21 @@ bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info* cfg) {
   mtx_unlock(&event->vif_event_lock);
 
   return armed;
+}
+
+bool brcmf_cfg80211_vif_event_pending_add(struct brcmf_cfg80211_info* cfg) {
+  if (cfg == nullptr) {
+    return false;
+  }
+  struct brcmf_cfg80211_vif_event* event = &cfg->vif_event;
+  bool pending_add;
+
+  mtx_lock(&event->vif_event_lock);
+  pending_add = event->vif != nullptr && cfg->vif_event_pending_action == BRCMF_E_IF_ADD &&
+                event->vif->ifp == nullptr;
+  mtx_unlock(&event->vif_event_lock);
+
+  return pending_add;
 }
 
 zx_status_t brcmf_cfg80211_wait_vif_event(struct brcmf_cfg80211_info* cfg, zx_duration_t timeout) {
