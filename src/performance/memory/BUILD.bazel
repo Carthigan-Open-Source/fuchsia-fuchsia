@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
@@ -9,5 +11,14 @@ test_suite(
     tests = [
         "//src/performance/memory/attribution/processing:tests",
         "//src/performance/memory/heapdump/lib/heapdump_vmo:tests",
+        "//src/performance/memory/stacktrack/lib/stacktrack_snapshot:stacktrack-snapshot-tests",
+    ],
+)
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//src/performance/memory/stacktrack/lib/stacktrack_snapshot:stacktrack_snapshot_fdomain_test",
     ],
 )

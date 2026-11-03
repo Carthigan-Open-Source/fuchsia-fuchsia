@@ -5,6 +5,7 @@
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
+  host_tests = [ "//src/performance/memory:host_tests" ]
   target_tests = [ "//src/performance/memory:target_tests" ]
 }
 
