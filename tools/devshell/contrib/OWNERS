@@ -7,7 +7,6 @@ per-file bindc = file: /src/devices/OWNERS
 per-file check-goldens=joshuaseaton@google.com,ianloic@google.com
 per-file check-licenses=jcecil@google.com
 per-file clang-tidy=haowei@google.com,phosek@google.com
-per-file compdb=fmil@google.com
 per-file core-tests = file: /zircon/system/utest/core/OWNERS
 per-file coverage=jayzhuang@google.com
 per-file cpu-stats=crjohns@google.com
