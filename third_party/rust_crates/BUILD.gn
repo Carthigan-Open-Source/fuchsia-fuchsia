@@ -1195,6 +1195,14 @@ group("memoffset-0.9.1") {
   public_deps = [ ":memoffset-v0_9_1" ]
 }
 
+group("metrics") {
+  public_deps = [ ":metrics-v0_24_6" ]
+}
+
+group("metrics-0.24.6") {
+  public_deps = [ ":metrics-v0_24_6" ]
+}
+
 if (!(current_os == "fuchsia")) {
   group("mio") {
     public_deps = [ ":mio-v1_2_4" ]
@@ -11033,7 +11041,6 @@ rustc_library("hickory-net-v0_26_3") {
 
   deps = []
   deps += [ ":async-trait-v0_1_92($host_toolchain)" ]
-  deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":data-encoding-v2_11_1" ]
   deps += [ ":futures-channel-v0_3_34" ]
@@ -11042,13 +11049,8 @@ rustc_library("hickory-net-v0_26_3") {
   deps += [ ":hickory-proto-v0_26_3" ]
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":ipnet-v2_12_2" ]
-  deps += [ ":lru-cache-v0_1_2" ]
-  deps += [ ":parking_lot-v0_12_5" ]
   deps += [ ":rand-v0_10_3" ]
-  deps += [ ":ring-v0_17_14" ]
-  deps += [ ":rustls-pki-types-v1_15_1" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":time-v0_3_55" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
   deps += [ ":url-v2_5_8" ]
@@ -11062,8 +11064,6 @@ rustc_library("hickory-net-v0_26_3") {
     "--cap-lints=allow",
     "-Cmetadata=cd35f94d5a8cbfbb",
     "-Cextra-filename=-cd35f94d5a8cbfbb",
-    "--cfg=feature=\"__dnssec\"",
-    "--cfg=feature=\"dnssec-ring\"",
   ]
 
   visibility = [ ":*" ]
@@ -11090,17 +11090,13 @@ rustc_library("hickory-proto-v0_26_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":data-encoding-v2_11_1" ]
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":ipnet-v2_12_2" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":prefix-trie-v0_8_4" ]
   deps += [ ":rand-v0_10_3" ]
-  deps += [ ":ring-v0_17_14" ]
-  deps += [ ":rustls-pki-types-v1_15_1" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":time-v0_3_55" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
   deps += [ ":url-v2_5_8" ]
@@ -11114,9 +11110,7 @@ rustc_library("hickory-proto-v0_26_3") {
     "--cap-lints=allow",
     "-Cmetadata=d6d2b031d4840b65",
     "-Cextra-filename=-d6d2b031d4840b65",
-    "--cfg=feature=\"__dnssec\"",
     "--cfg=feature=\"access-control\"",
-    "--cfg=feature=\"dnssec-ring\"",
     "--cfg=feature=\"std\"",
   ]
 
@@ -11164,8 +11158,6 @@ rustc_library("hickory-resolver-v0_26_3") {
     "--cap-lints=allow",
     "-Cmetadata=ddb51f63b4553fac",
     "-Cextra-filename=-ddb51f63b4553fac",
-    "--cfg=feature=\"__dnssec\"",
-    "--cfg=feature=\"dnssec-ring\"",
     "--cfg=feature=\"metrics\"",
   ]
 

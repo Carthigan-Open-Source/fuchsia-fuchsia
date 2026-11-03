@@ -53,8 +53,6 @@ rust_library(
         ],
     ),
     crate_features = [
-        "__dnssec",
-        "dnssec-ring",
         "metrics",
     ],
     crate_root = "src/lib.rs",

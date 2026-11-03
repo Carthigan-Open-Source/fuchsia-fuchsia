@@ -429,6 +429,7 @@ _NORMAL_DEPENDENCIES = {
             "md-5": Label("//third_party/rust_crates/vendor/md-5-0.11.0:md5"),
             "memchr": Label("//third_party/rust_crates/vendor/memchr-2.8.3:memchr"),
             "memoffset": Label("//third_party/rust_crates/vendor/memoffset-0.9.1:memoffset"),
+            "metrics": Label("//third_party/rust_crates/vendor/metrics-0.24.6:metrics"),
             "mockall": Label("//third_party/rust_crates/vendor/mockall-0.15.0:mockall"),
             "munge": Label("//third_party/rust_crates/vendor/munge-0.4.7:munge"),
             "nix": Label("//third_party/rust_crates/vendor/nix-0.31.3:nix"),

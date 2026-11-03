@@ -1656,6 +1656,18 @@ alias(
 )
 
 alias(
+    name = "metrics-0.24.6",
+    actual = "//third_party/rust_crates/vendor/metrics-0.24.6:metrics",
+    tags = ["manual"],
+)
+
+alias(
+    name = "metrics",
+    actual = "//third_party/rust_crates/vendor/metrics-0.24.6:metrics",
+    tags = ["manual"],
+)
+
+alias(
     name = "mio-1.2.4",
     actual = "//third_party/rust_crates/vendor/mio-1.2.4:mio",
     tags = ["manual"],
