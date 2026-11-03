@@ -3,10 +3,6 @@
 # found in the LICENSE file.
 
 load(
-    "@rules_fuchsia//fuchsia:defs.bzl",
-    "fuchsia_structured_config_values",
-)
-load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
@@ -81,17 +77,10 @@ fuchsia_structured_config_rust_lib(
     cm_label = ":manifest",
 )
 
-fuchsia_structured_config_values(
-    name = "default_config_values",
-    cm_label = ":manifest",
-    values_source = "config/default.json5",
-)
-
 fx_package(
     name = "bt-le-battery-service",
     package_name = "bt-le-battery-service",
     components = [":component"],
-    resources = [":default_config_values"],
 )
 
 rustc_test(
