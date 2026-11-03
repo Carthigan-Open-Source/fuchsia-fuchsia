@@ -1318,5 +1318,67 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
         self.assertFalse(external_marker.exists())
 
 
+class RecordAbseilCppRepositoryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_record_abseil_cpp_repository(self) -> None:
+        abseil_src = self._root / "third_party/abseil-cpp/src"
+        cctz_dir = abseil_src / "absl/time/internal/cctz"
+        cctz_dir.mkdir(parents=True)
+        (abseil_src / "MODULE.bazel").write_text(
+            "module(name = 'abseil-cpp')\n"
+        )
+        (abseil_src / "absl/base").mkdir(parents=True)
+        (cctz_dir / "src").mkdir()
+        (cctz_dir / "BUILD.bazel").write_text(
+            dedent(
+                """\
+                cc_library(
+                    name = "time_zone",
+                    deps = [
+                        ":civil_time",
+                        "//absl/base:config",
+                    ] + select(
+                        {
+                            "//conditions:default": [],
+                        },
+                    ),
+                )
+                """
+            )
+        )
+
+        generated = workspace_utils.GeneratedWorkspaceFiles()
+        workspace_utils._record_abseil_cpp_repository(generated, self._root)
+        generated_json = json.loads(generated.to_json())
+
+        prefix = "workspace/fuchsia_build_generated/abseil-cpp"
+        self.assertEqual(
+            generated_json[f"{prefix}/MODULE.bazel"]["type"],
+            "symlink",
+        )
+        self.assertEqual(
+            generated_json[f"{prefix}/absl/base"]["type"],
+            "symlink",
+        )
+        self.assertEqual(
+            generated_json[f"{prefix}/absl/time/internal/cctz/src"]["type"],
+            "symlink",
+        )
+        cctz_content = generated_json[
+            f"{prefix}/absl/time/internal/cctz/BUILD.bazel"
+        ]["content"]
+        self.assertIn(
+            '"@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp"', cctz_content
+        )
+        self.assertIn('"@@//sdk/lib/async-loop:async-loop-cpp"', cctz_content)
+        self.assertIn('"@@//sdk/lib/fdio"', cctz_content)
+
+
 if __name__ == "__main__":
     unittest.main()

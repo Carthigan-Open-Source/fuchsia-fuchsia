@@ -113,9 +113,10 @@ idk_cc_shared_library_zx(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version_script = ":fdio.ld",
-    # Used in-tree and by @googletest_fuchsia_sdk//pkg/fdio.
+    # Used in-tree and by @googletest_fuchsia_sdk//pkg/fdio and @abseil-cpp.
     visibility = [
         "//:__subpackages__",
+        "@abseil-cpp//absl/time/internal/cctz:__pkg__",  # @bazel2gn:skip
         "@googletest_fuchsia_sdk//pkg/fdio:__pkg__",  # @bazel2gn:skip
     ],
 )

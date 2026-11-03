@@ -606,6 +606,79 @@ def record_fuchsia_workspace(
         # LINT.ThenChange(//build/regenerator.py)
     )
 
+    _record_abseil_cpp_repository(generated, fuchsia_dir)
+
+
+def _record_abseil_cpp_repository(
+    generated: GeneratedWorkspaceFiles,
+    fuchsia_dir: Path,
+) -> None:
+    """Record the @abseil-cpp repository in workspace/fuchsia_build_generated/abseil-cpp.
+
+    Upstream abseil-cpp's absl/time/internal/cctz/BUILD.bazel omits the Fuchsia
+    dependencies required by time_zone_lookup.cc when __Fuchsia__ is defined.
+    Overlay that single BUILD.bazel file while symlinking all other files and
+    directories directly to //third_party/abseil-cpp/src.
+    """
+    abseil_src = fuchsia_dir / "third_party" / "abseil-cpp" / "src"
+    cctz_build_rel = "absl/time/internal/cctz/BUILD.bazel"
+    cctz_build_src = abseil_src / cctz_build_rel
+    if not cctz_build_src.exists():
+        return
+
+    # LINT.IfChange
+    dst_root = "workspace/fuchsia_build_generated/abseil-cpp"
+    # LINT.ThenChange(//build/bazel/toplevel.MODULE.bazel)
+    expand_dirs = {
+        "",
+        "absl",
+        "absl/time",
+        "absl/time/internal",
+        "absl/time/internal/cctz",
+    }
+    for rel_dir in sorted(expand_dirs):
+        src_dir = abseil_src / rel_dir if rel_dir else abseil_src
+        for name in sorted(os.listdir(src_dir)):
+            rel_path = f"{rel_dir}/{name}" if rel_dir else name
+            if rel_path in expand_dirs:
+                continue
+            dst_path = f"{dst_root}/{rel_path}"
+            if rel_path == cctz_build_rel:
+                content = generated.read_text_file(cctz_build_src)
+                old_select = """\
+    deps = [
+        ":civil_time",
+        "//absl/base:config",
+    ] + select(
+        {
+            "//conditions:default": [],
+        },
+    ),"""
+                new_select = """\
+    deps = [
+        ":civil_time",
+        "//absl/base:config",
+    ] + select(
+        {
+            "@platforms//os:fuchsia": [
+                "@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
+                "@@//sdk/lib/async-loop:async-loop-cpp",
+                "@@//sdk/lib/fdio",
+            ],
+            "//conditions:default": [],
+        },
+    ),"""
+                assert old_select in content, (
+                    f"Expected select() block not found in {cctz_build_src}. "
+                    "If a new abseil-cpp was rolled into the Fuchsia tree, "
+                    f"please update `_record_abseil_cpp_repository` in {__file__}"
+                )
+                generated.record_file_content(
+                    dst_path, content.replace(old_select, new_select, 1)
+                )
+            else:
+                generated.record_symlink(dst_path, src_dir / name)
+
 
 def generate_fuchsia_workspace(
     fuchsia_dir: Path,
