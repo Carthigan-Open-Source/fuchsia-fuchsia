@@ -13,6 +13,7 @@ test_suite(
         "//sdk/lib/driver/debug/rust:driver_debug_tests",
         "//sdk/lib/driver/fake-object/cpp:fake_object_test_package",
         "//sdk/lib/driver/mmio/rust:unittests",
+        "//sdk/lib/driver/mmio/testing/rust:tests",
         "//sdk/lib/driver/mock-mmio/rust:unittests",
         "//sdk/lib/fdio/tests/getaddrinfo:getaddrinfo_tests",
         "//sdk/lib/fidl/cpp/tests/coding:fidl_cpp_natural_coding_tests",
