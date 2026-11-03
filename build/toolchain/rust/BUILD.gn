@@ -81,15 +81,19 @@ rustc_library_dir = "$rustc_prefix/lib/rustlib/src/rust/library"
 custom_target = get_label_info(current_toolchain, "name")
 custom_target_relpath = "lib/rustlib/$custom_target"
 
-# These are configs that might be in the toolchain / variant's default list but
-# must be disabled for building the empty pseudo-crates.
-rust_instrumentation_configs = [
+# Coverage configs that might be in the toolchain / variant's default list,
+# disabled when building the upstream `core` crate and the empty pseudo-crates.
+rust_coverage_configs = [
   "//build/config/profile:coverage",
 
   # TODO(https://fxbug.dev/414673148): Remove when coverage-rust is removed.
   "//build/config/profile:coverage-rust",
-  "//build/config/profile:profile-rust",
 ]
+
+# These are configs that might be in the toolchain / variant's default list but
+# must be disabled for building the empty pseudo-crates.
+rust_instrumentation_configs =
+    rust_coverage_configs + [ "//build/config/profile:profile-rust" ]
 
 stages = [
   {
@@ -150,7 +154,13 @@ stages = [
       },
     ]
 
-    remove_configs = [ "//build/config/rust:no_features" ]
+    # Do not instrument prebuilt libcore with coverage counters (while keeping
+    # PGO `profile-rust` instrumentation enabled): rustc -Cinstrument-coverage
+    # emits atomic RMWs on global counters, which would otherwise be inlined
+    # from `core::sync::atomic` into kernel spinlocks and low-level paths
+    # across all CPUs.
+    remove_configs =
+        rust_coverage_configs + [ "//build/config/rust:no_features" ]
   },
   {
     name = "target"
