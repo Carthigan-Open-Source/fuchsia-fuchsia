@@ -390,13 +390,14 @@ impl YamlChecker {
                                         ),
                                     ));
                                 }
-                            } else if let Some(err) = check_path(
+                            } else if let Err(err) = check_yaml_link(
                                 &doc_line,
                                 &self.root_dir,
                                 &self.docs_folder,
                                 &self.project,
                                 &dest_url,
                                 self.allow_fuchsia_src_links,
+                                LinkContext::Navigation,
                             ) {
                                 errors.push(err);
                             }
@@ -822,121 +823,91 @@ fn is_external_path(p: &str) -> bool {
         || p.starts_with("//")
 }
 
-/// Checks the path property from a yaml file.
-/// Returns `Some(DocCheckError)` if validation fails, or `None` if the path is valid.
-// TODO(https://fxbug.dev/562935840): Convert check_path to return Result<(), DocCheckError> and
-// fold it into check_yaml_link, so table of contents entries share the same link pipeline.
-fn check_path(
-    doc_line: &DocLine,
-    root_path: &Path,
-    docs_folder: &Path,
-    project: &str,
-    path: &str,
-    allow_fuchsia_src_links: bool,
-) -> Option<DocCheckError> {
-    if let Err(doc_error) = do_check_link(doc_line, path, project, allow_fuchsia_src_links) {
-        return Some(doc_error);
-    }
-
-    // These files are in the root of the project, not in the docs directory, so they need special
-    // treatment.
-    if ["/CONTRIBUTING.md", "/CODE_OF_CONDUCT.md"].contains(&path) {
-        let filepath = root_path.join(path.strip_prefix('/').unwrap_or(path));
-        if !path_helper::exists(&filepath) {
-            return Some(DocCheckError::new_error(
-                doc_line.line_num,
-                doc_line.file_name.clone(),
-                &format!("File: {:?} not found.", filepath),
-            ));
-        }
-        return None;
-    }
-
-    match is_intree_link(project, root_path, docs_folder, path) {
-        Ok(Some(in_tree_path)) => {
-            // Handle in-tree paths that are not in the docs_folder.
-            // Since this is a table of contents, all the entries need
-            // to be to the docs_folder, except /reference, which is a special case.
-            if !in_tree_path.starts_with(PathBuf::from("/").join(docs_folder)) {
-                if in_tree_path.starts_with("/reference") {
-                    None
-                } else {
-                    Some(DocCheckError::new_error(
-                        doc_line.line_num,
-                        doc_line.file_name.clone(),
-                        &format!(
-                            "in-tree link to {} must be in '{}' or '/reference' directory",
-                            path,
-                            PathBuf::from("/").join(docs_folder).display(),
-                        ),
-                    ))
-                }
-            } else {
-                do_in_tree_check(doc_line, root_path, docs_folder, path, &in_tree_path).err()
-            }
-        }
-        // Accept external links.
-        Ok(None) if is_external_path(path) => None,
-        Ok(None) => Some(DocCheckError::new_error(
-            doc_line.line_num,
-            doc_line.file_name.clone(),
-            &format!("invalid path {}", path),
-        )),
-        Err(e) => Some(DocCheckError::new_error(
-            doc_line.line_num,
-            doc_line.file_name.clone(),
-            &format!("Error checking path {}: {}", path, e),
-        )),
-    }
+/// Where a YAML link appears, which decides how in-tree and external targets are treated.
+pub(crate) enum LinkContext<'a> {
+    /// Navigation entries (`_toc.yaml`, `_redirects.yaml`, `_deprecated-docs.yaml`): in-tree
+    /// targets must be under the docs folder, under `/reference`, or one of the root files
+    /// published alongside the docs; external links are accepted without being queued.
+    Navigation,
+    /// Content fields (`_glossary.yaml`, `_metadata.yaml`, `_roadmap.yaml`): any existing
+    /// in-tree target is accepted and external links are queued for batch validation.
+    Content(&'a mut Vec<LinkReference>),
 }
+
+/// Files in the root of the project that navigation entries may link to.
+const ROOT_DOC_FILES: [&str; 2] = ["/CONTRIBUTING.md", "/CODE_OF_CONDUCT.md"];
 
 /// Validates a single link extracted from a YAML file.
 ///
 /// Runs the shared link pipeline: URL policy checks (`do_check_link`), in-tree
 /// resolution (`is_intree_link`), and on-disk verification (`do_in_tree_check`).
-/// External links are queued in `external_links` for batch validation instead of
-/// being resolved here.
-///
-/// Returns `Some(DocCheckError)` if validation fails, or `None` if the link is
-/// valid or was deferred to the external link queue.
-///
-/// `check_path` deliberately does not use this helper: table of contents entries
-/// are additionally restricted to the docs folder and accept external links
-/// without queueing them. See the TODO on `check_markdown_links` for the plan to
-/// unify the remaining paths.
-fn check_yaml_link(
+/// `/reference` targets are published from generated docs, so they are never
+/// checked on disk; see [`LinkContext`] for how each context treats them and
+/// external links.
+pub(crate) fn check_yaml_link(
     doc_line: &DocLine,
     root_dir: &Path,
     docs_folder: &Path,
     project: &str,
     link: &str,
     allow_fuchsia_src_links: bool,
-    external_links: &mut Vec<LinkReference>,
-) -> Option<DocCheckError> {
-    match do_check_link(doc_line, link, project, allow_fuchsia_src_links) {
-        Err(err) => Some(err),
-        Ok(()) => match is_intree_link(project, root_dir, docs_folder, link) {
-            Ok(Some(in_tree_path)) => {
-                do_in_tree_check(doc_line, root_dir, docs_folder, link, &in_tree_path).err()
+    context: LinkContext<'_>,
+) -> Result<(), DocCheckError> {
+    do_check_link(doc_line, link, project, allow_fuchsia_src_links)?;
+
+    match is_intree_link(project, root_dir, docs_folder, link) {
+        Ok(Some(in_tree_path)) if in_tree_path.starts_with("/reference") => {
+            if let LinkContext::Content(external_links) = context {
+                // Queue the published location: the normalized path (is_intree_link strips
+                // the anchor and query) plus the link's own anchor or query, if any.
+                let suffix = &link[link.find(['#', '?']).unwrap_or(link.len())..];
+                external_links.push(LinkReference {
+                    link: format!(
+                        "https://{PUBLISHED_DOCS_HOST}{}{suffix}",
+                        in_tree_path.display()
+                    ),
+                    location: doc_line.clone(),
+                });
             }
-            Ok(None) if is_external_path(link) => {
+            Ok(())
+        }
+        Ok(Some(in_tree_path)) => {
+            let docs_prefix = Path::new("/").join(docs_folder);
+            if matches!(context, LinkContext::Navigation)
+                && !in_tree_path.starts_with(&docs_prefix)
+                && !ROOT_DOC_FILES.iter().any(|root_file| in_tree_path == Path::new(root_file))
+            {
+                return Err(DocCheckError::new_error(
+                    doc_line.line_num,
+                    doc_line.file_name.clone(),
+                    &format!(
+                        "in-tree link to {} must be in '{}' or '/reference' directory",
+                        link,
+                        docs_prefix.display(),
+                    ),
+                ));
+            }
+            do_in_tree_check(doc_line, root_dir, docs_folder, link, &in_tree_path).map(|_| ())
+        }
+        Ok(None) if is_external_path(link) => {
+            if let LinkContext::Content(external_links) = context {
                 external_links.push(LinkReference {
                     link: normalize_external_link(link),
                     location: doc_line.clone(),
                 });
-                None
             }
-            Ok(None) => Some(DocCheckError::new_error(
-                doc_line.line_num,
-                doc_line.file_name.clone(),
-                &format!("invalid path {}", link),
-            )),
-            Err(e) => Some(DocCheckError::new_error(
-                doc_line.line_num,
-                doc_line.file_name.clone(),
-                &format!("Error checking in-tree link {}: {}", link, e),
-            )),
-        },
+            Ok(())
+        }
+        Ok(None) => Err(DocCheckError::new_error(
+            doc_line.line_num,
+            doc_line.file_name.clone(),
+            &format!("invalid path {}", link),
+        )),
+        Err(e) => Err(DocCheckError::new_error(
+            doc_line.line_num,
+            doc_line.file_name.clone(),
+            &format!("Error checking path {}: {}", link, e),
+        )),
     }
 }
 
@@ -995,10 +966,16 @@ fn validate_deprecation_entry(
         ));
     }
 
-    // Validate that the target 'to' document exists (using the general check_path helper).
-    if let Some(err) =
-        check_path(&doc_line, root_dir, docs_folder, project, &entry.to, allow_fuchsia_src_links)
-    {
+    // Validate that the target 'to' document exists.
+    if let Err(err) = check_yaml_link(
+        &doc_line,
+        root_dir,
+        docs_folder,
+        project,
+        &entry.to,
+        allow_fuchsia_src_links,
+        LinkContext::Navigation,
+    ) {
         errors.push(err);
     }
 
@@ -1241,7 +1218,16 @@ fn validate_redirect_to(
         };
     }
 
-    check_path(doc_line, root_dir, docs_folder, project, &rewritten_to, allow_fuchsia_src_links)
+    check_yaml_link(
+        doc_line,
+        root_dir,
+        docs_folder,
+        project,
+        &rewritten_to,
+        allow_fuchsia_src_links,
+        LinkContext::Navigation,
+    )
+    .err()
 }
 
 /// Validates a single `from`/`to` entry in `_redirects.yaml`.
@@ -1703,14 +1689,14 @@ fn validate_glossary_links(
                             ),
                         ));
                     }
-                } else if let Some(err) = check_yaml_link(
+                } else if let Err(err) = check_yaml_link(
                     &doc_line,
                     root_dir,
                     docs_folder,
                     project,
                     link,
                     allow_fuchsia_src_links,
-                    external_links,
+                    LinkContext::Content(external_links),
                 ) {
                     errors.push(err);
                 }
@@ -1823,14 +1809,14 @@ fn check_metadata(
                 }
 
                 // Link validation
-                if let Some(err) = check_yaml_link(
+                if let Err(err) = check_yaml_link(
                     &doc_line,
                     root_dir,
                     docs_folder,
                     project,
                     &guide.url,
                     allow_fuchsia_src_links,
-                    external_links,
+                    LinkContext::Content(external_links),
                 ) {
                     errors.push(err);
                 }
@@ -2032,14 +2018,14 @@ fn check_roadmap(
 
             for link in HREF_REGEX.captures_iter(&entry.workstream).filter_map(|c| c.get(1)) {
                 let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
-                if let Some(err) = check_yaml_link(
+                if let Err(err) = check_yaml_link(
                     &doc_line,
                     root_dir,
                     docs_folder,
                     project,
                     link.as_str(),
                     allow_fuchsia_src_links,
-                    external_links,
+                    LinkContext::Content(external_links),
                 ) {
                     errs.push(err);
                 }
@@ -2389,8 +2375,8 @@ mod test {
     }
 
     #[test]
-    fn test_check_path() -> Result<()> {
-        let doc_line = &DocLine { line_num: 1, file_name: PathBuf::from("test-check-path") };
+    fn test_check_yaml_link_contexts() -> Result<()> {
+        let doc_line = &DocLine { line_num: 1, file_name: PathBuf::from("test-check-yaml-link") };
         let checker = YamlChecker {
             root_dir: PathBuf::from("/some/root"),
             docs_folder: PathBuf::from("docs"),
@@ -2414,7 +2400,7 @@ mod test {
                 "/README.md",
                 Some(DocCheckError::new_error(
                     1,
-                    PathBuf::from("test-check-path"),
+                    PathBuf::from("test-check-yaml-link"),
                     "in-tree link to /README.md must be in '/docs' or '/reference' directory",
                 )),
             ),
@@ -2425,23 +2411,92 @@ mod test {
                 "/src/main.cc",
                 Some(DocCheckError::new_error(
                     1,
-                    PathBuf::from("test-check-path"),
+                    PathBuf::from("test-check-yaml-link"),
                     "in-tree link to /src/main.cc must be in '/docs' or '/reference' directory",
                 )),
             ),
         ];
 
         for (test_path, expected_result) in test_data {
-            let actual_result = check_path(
+            let actual_result = check_yaml_link(
                 doc_line,
                 &checker.root_dir,
                 &checker.docs_folder,
                 &checker.project,
                 test_path,
                 checker.allow_fuchsia_src_links,
+                LinkContext::Navigation,
             );
-            assert_eq!(actual_result, expected_result);
+            assert_eq!(actual_result.err(), expected_result, "link: {test_path}");
         }
+
+        // /reference targets are published from generated docs: never checked on disk, accepted
+        // in navigation entries, and queued for external checking in content fields.
+        let reference_links = ["/reference/tools/sdk/ffx.md", "/docs/../reference/x.md#s"];
+        for link in reference_links {
+            assert_eq!(
+                check_yaml_link(
+                    doc_line,
+                    &checker.root_dir,
+                    &checker.docs_folder,
+                    &checker.project,
+                    link,
+                    checker.allow_fuchsia_src_links,
+                    LinkContext::Navigation,
+                )
+                .err(),
+                None,
+                "navigation: {link}"
+            );
+        }
+        let mut external_links = vec![];
+        for link in reference_links {
+            assert_eq!(
+                check_yaml_link(
+                    doc_line,
+                    &checker.root_dir,
+                    &checker.docs_folder,
+                    &checker.project,
+                    link,
+                    checker.allow_fuchsia_src_links,
+                    LinkContext::Content(&mut external_links),
+                )
+                .err(),
+                None,
+                "content: {link}"
+            );
+        }
+        assert_eq!(
+            external_links.iter().map(|l| l.link.as_str()).collect::<Vec<_>>(),
+            [
+                "https://fuchsia.dev/reference/tools/sdk/ffx.md",
+                "https://fuchsia.dev/reference/x.md#s"
+            ]
+        );
+
+        // Content fields accept any existing in-tree target that navigation entries reject,
+        // and queue external links instead of merely accepting them.
+        let mut external_links = vec![];
+        for link in ["/src/OWNERS", "https://somewhere.com/is-ok"] {
+            assert_eq!(
+                check_yaml_link(
+                    doc_line,
+                    &checker.root_dir,
+                    &checker.docs_folder,
+                    &checker.project,
+                    link,
+                    checker.allow_fuchsia_src_links,
+                    LinkContext::Content(&mut external_links),
+                )
+                .err(),
+                None,
+                "content: {link}"
+            );
+        }
+        assert_eq!(
+            external_links.iter().map(|l| l.link.as_str()).collect::<Vec<_>>(),
+            ["https://somewhere.com/is-ok"]
+        );
 
         Ok(())
     }
@@ -2570,6 +2625,10 @@ redirects:
   to: /docs/...
 - from: /docs/old4/...
   to: /docs/nonexistent-no-extension/...
+- from: /docs/old5/...
+  to: https://example.com/rust/...
+- from: /docs/old6/...
+  to: https://fuchsia.dev/fuchsia-src/concepts/...
           "#,
         )?;
 
@@ -2584,7 +2643,7 @@ redirects:
 
         assert!(result.is_some());
         let errors = result.unwrap();
-        assert_eq!(errors.len(), 2);
+        assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(
             errors[0].message,
             "in-tree link to /src/main.cc must be in '/docs' or '/reference' directory"
@@ -2592,6 +2651,13 @@ redirects:
         assert_eq!(
             errors[1].message,
             "Directory: \"./docs/nonexistent-no-extension\" not found for wildcard redirect."
+        );
+        // An external wildcard target is subject to the same URL policy as any other link;
+        // https://example.com/rust/... passes and the fuchsia-src one is rejected.
+        assert!(
+            errors[2].message.starts_with("Should not link to https://fuchsia.dev/fuchsia-src"),
+            "{}",
+            errors[2].message
         );
 
         Ok(())

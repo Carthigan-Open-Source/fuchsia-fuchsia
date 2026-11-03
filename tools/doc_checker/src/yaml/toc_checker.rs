@@ -5,7 +5,7 @@
 //! toc_checker checks the _toc.yaml files that part of the //docs publishing process
 //! for correctness.
 
-use super::check_path;
+use super::{LinkContext, check_yaml_link};
 use crate::checker::{DocCheckError, DocLine};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -128,13 +128,14 @@ pub(crate) fn check_toc(
                     } else {
                         path.to_string()
                     };
-                    if let Some(e) = check_path(
+                    if let Err(e) = check_yaml_link(
                         doc_line,
                         root_dir,
                         docs_folder,
                         project,
                         &path_to_check,
                         allow_fuchsia_src_links,
+                        LinkContext::Navigation,
                     ) {
                         errors.push(e);
                     }
