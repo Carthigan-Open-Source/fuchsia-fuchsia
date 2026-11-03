@@ -472,12 +472,17 @@ impl Type {
         if width == DataWidth::U64 { u64::MAX } else { (1 << width.bits()) - 1 }
     }
 
+    /// Return the underlying `ScalarValueData` if `self` is a scalar with all bytes initialized.
+    fn written_scalar(&self) -> Option<ScalarValueData> {
+        match self {
+            Self::ScalarValue(data) if data.is_fully_initialized() => Some(*data),
+            _ => None,
+        }
+    }
+
     /// Return true if `self` is a scalar with all bytes initialized.
     fn is_written_scalar(&self) -> bool {
-        match self {
-            Self::ScalarValue(data) if data.is_fully_initialized() => true,
-            _ => false,
-        }
+        self.written_scalar().is_some()
     }
 
     /// Return true if `self` has all bytes initialized.
@@ -2435,33 +2440,6 @@ impl ComputationContext {
         );
     }
 
-    fn raw_atomic_operation(
-        &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
-        width: DataWidth,
-        fetch: bool,
-        dst: Register,
-        offset: i16,
-        src: Register,
-        op: impl FnOnce(&ComputationContext, Type, Type) -> Result<Type, VerifierErrorKind>,
-    ) -> Result<(), VerifierErrorKind> {
-        self.log_atomic_operation(op_name, verification_context, fetch, dst, offset, src);
-        let addr = self.reg(dst)?;
-        let value = self.reg(src)?;
-        let field = Field::new(offset, width);
-        self.check_atomic_access(&addr, field)?;
-        let loaded_type = self.load_memory(verification_context, &addr, field)?;
-        let result = op(self, loaded_type.clone(), value)?;
-        let mut next = self.next()?;
-        next.store_memory(verification_context, self.pc, &addr, field, result)?;
-        if fetch {
-            next.set_reg(src, loaded_type)?;
-        }
-        verification_context.states.push(next);
-        Ok(())
-    }
-
     fn atomic_operation(
         &self,
         op_name: &str,
@@ -2471,21 +2449,25 @@ impl ComputationContext {
         dst: Register,
         offset: i16,
         src: Register,
-        alu_type: AluType,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> ScalarValueData,
+        op: impl FnOnce(ScalarValueData, ScalarValueData) -> ScalarValueData,
     ) -> Result<(), VerifierErrorKind> {
-        self.raw_atomic_operation(
-            op_name,
-            verification_context,
-            width,
-            fetch,
-            dst,
-            offset,
-            src,
-            |context: &ComputationContext, v1: Type, v2: Type| {
-                Self::apply_computation(context, v1, v2, alu_type, op)
-            },
-        )
+        self.log_atomic_operation(op_name, verification_context, fetch, dst, offset, src);
+        let addr = self.reg(dst)?;
+        let value = self.reg(src)?;
+        let field = Field::new(offset, width);
+        self.check_atomic_access(&addr, field)?;
+        let loaded_type = self.load_memory(verification_context, &addr, field)?;
+        let loaded_data =
+            loaded_type.written_scalar().ok_or(VerifierErrorKind::NonScalarStackRead)?;
+        let value_data = value.written_scalar().ok_or(VerifierErrorKind::InvalidStoredValue)?;
+        let result = Type::from(op(loaded_data, value_data));
+        let mut next = self.next()?;
+        next.store_memory(verification_context, self.pc, &addr, field, result)?;
+        if fetch {
+            next.set_reg(src, loaded_type)?;
+        }
+        verification_context.states.push(next);
+        Ok(())
     }
 
     fn raw_atomic_cmpxchg(
@@ -2509,6 +2491,15 @@ impl ComputationContext {
         let dst = self.load_memory(verification_context, &addr, field)?;
         let value = self.reg(src)?;
         let r0 = self.reg(0)?;
+        if !dst.is_written_scalar() {
+            return Err(VerifierErrorKind::NonScalarStackRead);
+        }
+        if !value.is_written_scalar() {
+            return Err(VerifierErrorKind::InvalidStoredValue);
+        }
+        if !r0.is_written_scalar() {
+            return Err(VerifierErrorKind::InvalidComparison);
+        }
         let branch = self.compute_branch(JumpType::Eq, jump_width, &dst, &r0, op)?;
         // r0 = dst
         if branch.unwrap_or(true) {
@@ -4676,17 +4667,9 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "add32",
-            context,
-            DataWidth::U32,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Add,
-            |x, y| alu32(x, y, |x, y| x + y),
-        )
+        self.atomic_operation("add32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
+            alu32(x, y, |x, y| x + y)
+        })
     }
 
     fn atomic_add64<'a>(
@@ -4697,17 +4680,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "add",
-            context,
-            DataWidth::U64,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Add,
-            |x, y| x + y,
-        )
+        self.atomic_operation("add", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x + y)
     }
 
     fn atomic_and<'a>(
@@ -4718,17 +4691,9 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "and32",
-            context,
-            DataWidth::U32,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| alu32(x, y, |x, y| x & y),
-        )
+        self.atomic_operation("and32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
+            alu32(x, y, |x, y| x & y)
+        })
     }
 
     fn atomic_and64<'a>(
@@ -4739,17 +4704,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "and",
-            context,
-            DataWidth::U64,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| x & y,
-        )
+        self.atomic_operation("and", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x & y)
     }
 
     fn atomic_or<'a>(
@@ -4760,17 +4715,9 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "or32",
-            context,
-            DataWidth::U32,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| alu32(x, y, |x, y| x | y),
-        )
+        self.atomic_operation("or32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
+            alu32(x, y, |x, y| x | y)
+        })
     }
 
     fn atomic_or64<'a>(
@@ -4781,17 +4728,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "or",
-            context,
-            DataWidth::U64,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| x | y,
-        )
+        self.atomic_operation("or", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x | y)
     }
 
     fn atomic_xor<'a>(
@@ -4802,17 +4739,9 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "xor32",
-            context,
-            DataWidth::U32,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| alu32(x, y, |x, y| x ^ y),
-        )
+        self.atomic_operation("xor32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
+            alu32(x, y, |x, y| x ^ y)
+        })
     }
 
     fn atomic_xor64<'a>(
@@ -4823,17 +4752,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "xor",
-            context,
-            DataWidth::U64,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |x, y| x ^ y,
-        )
+        self.atomic_operation("xor", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x ^ y)
     }
 
     fn atomic_xchg<'a>(
@@ -4844,17 +4763,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation(
-            "xchg32",
-            context,
-            DataWidth::U32,
-            fetch,
-            dst,
-            offset,
-            src,
-            AluType::Plain,
-            |_, x| x,
-        )
+        self.atomic_operation("xchg32", context, DataWidth::U32, fetch, dst, offset, src, |_, x| x)
     }
 
     fn atomic_xchg64<'a>(
@@ -4865,16 +4774,7 @@ impl BpfVisitor for &ComputationContext {
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.raw_atomic_operation(
-            "xchg",
-            context,
-            DataWidth::U64,
-            fetch,
-            dst,
-            offset,
-            src,
-            |_, _, x| Ok(x),
-        )
+        self.atomic_operation("xchg", context, DataWidth::U64, fetch, dst, offset, src, |_, x| x)
     }
 
     fn atomic_cmpxchg<'a>(
