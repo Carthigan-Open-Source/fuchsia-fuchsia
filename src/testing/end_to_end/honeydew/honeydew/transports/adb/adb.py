@@ -29,13 +29,8 @@ from honeydew.utils import common, host_shell
 
 _ADB_PATH_ENV_VAR = "HONEYDEW_ADB_OVERRIDE"
 
-# Default timeout for check_connection(). Set to 300 seconds because check_connection()
-# waits until the device is booted completely (wait_for_boot_complete), which can take
-# multiple minutes.
+# Default timeout for check_connection().
 _DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS: float = 300.0
-_DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS: float = 300.0
-
-_BOOT_COMPLETED_GETPROP_TIMEOUT_SECS: float = 10.0
 
 _DEFAULT_TCP_CONNECT_TIMEOUT_SECS: float = 10.0
 _TCP_CONNECT_POLL_INTERVAL_SECS: float = 1.0
@@ -818,8 +813,7 @@ class Adb:
         # that the TCP host can be resolved locally, and skips the USB sysfs
         # check. Full TCP reachability and authentication are verified
         # immediately afterwards by `self.check_connection()` (which runs
-        # `self._connect_tcp()`, `wait-for-device`, and
-        # `wait_for_boot_complete()`).
+        # `self._connect_tcp()` and `wait-for-device`).
         if is_tcp_serial(self._serial_number):
             try:
                 self._verify_adb_tcp_support()
@@ -871,15 +865,14 @@ class Adb:
         """Checks the ADB connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum amount of time in seconds to wait for connection
-                and boot complete. Defaults to 300.0 seconds.
+            timeout: Maximum amount of time in seconds to wait for connection.
+                Defaults to 300.0 seconds.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
 
         Raises:
             AdbUnauthorizedError: If the device is unauthorized for ADB connections.
-            AdbConnectionError: If ADB fails to connect to the device or wait for
-                boot complete.
+            AdbConnectionError: If ADB fails to connect to the device.
         """
         attempts = self._attempts if attempts is None else attempts
         try:
@@ -904,14 +897,6 @@ class Adb:
                 timeout=remaining_timeout,
                 attempts=attempts,
             )
-
-            remaining_timeout = self._get_remaining_timeout(
-                start_time=start_time,
-                timeout=timeout,
-                operation="wait-for-device",
-            )
-
-            self.wait_for_boot_complete(timeout=remaining_timeout)
             _LOGGER.info(
                 "ADB completed the connection check from host to %s.",
                 self._device_name,
@@ -1327,54 +1312,6 @@ class Adb:
             self._device_name,
         )
         return value
-
-    def wait_for_boot_complete(
-        self,
-        timeout: float | None = _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
-        poll_interval: float = 1.0,
-    ) -> None:
-        """Waits until `sys.boot_completed` returns '1'.
-
-        Args:
-            timeout: Maximum amount of time in seconds to wait for boot to complete.
-                Defaults to 300.0 seconds.
-            poll_interval: Interval in seconds to wait between polling attempts.
-                Defaults to 1.0 second.
-
-        Raises:
-            AdbTimeoutError: If boot does not complete within the timeout period.
-        """
-
-        def _is_boot_completed() -> bool:
-            try:
-                return (
-                    self.getprop(
-                        "sys.boot_completed",
-                        timeout=_BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-                        attempts=1,
-                    )
-                    == "1"
-                )
-            except adb_errors.AdbError as err:
-                _LOGGER.debug(
-                    "Error querying sys.boot_completed on %s during boot: %s",
-                    self._device_name,
-                    err,
-                )
-                return False
-
-        try:
-            common.wait_for_state_sync(
-                state_fn=_is_boot_completed,
-                expected_state=True,
-                timeout=timeout,
-                wait_time=poll_interval,
-            )
-        except errors.HoneydewTimeoutError as err:
-            raise adb_errors.AdbTimeoutError(
-                f"Timed out after {timeout} seconds waiting for {self._device_name} "
-                "to complete boot (sys.boot_completed != '1')."
-            ) from err
 
     def close(self) -> None:
         """Cleans up the ADB transport.

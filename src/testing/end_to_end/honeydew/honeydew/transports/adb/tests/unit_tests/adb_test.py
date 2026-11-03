@@ -523,16 +523,12 @@ class AdbTests(unittest.TestCase):
         self.assertFalse(self.adb_obj._rooted_by_context)
         self.assertEqual(self.adb_obj._root_ref_count, 0)
 
-    @mock.patch("time.time", side_effect=[100.0, 103.0], autospec=True)
-    @mock.patch.object(adb.Adb, "wait_for_boot_complete", autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_check_connection_success(
         self,
         mock_run: mock.Mock,
-        mock_wait_for_boot: mock.Mock,
-        mock_time: mock.Mock,
     ) -> None:
-        """Test check_connection deducts elapsed time before calling wait_for_boot_complete."""
+        """Test check_connection runs wait-for-device with the specified timeout."""
         self._check_connection_patcher.stop()
         try:
             self.adb_obj.check_connection(timeout=10.0)
@@ -542,20 +538,13 @@ class AdbTests(unittest.TestCase):
                 timeout=10.0,
                 attempts=adb._DEFAULT_RUN_ATTEMPTS,
             )
-            mock_wait_for_boot.assert_called_once_with(
-                self.adb_obj, timeout=7.0
-            )
         finally:
             self._check_connection_patcher.start()
 
-    @mock.patch("time.time", side_effect=[100.0, 100.0], autospec=True)
-    @mock.patch.object(adb.Adb, "wait_for_boot_complete", autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_check_connection_default_timeout(
         self,
         mock_run: mock.Mock,
-        mock_wait_for_boot: mock.Mock,
-        mock_time: mock.Mock,
     ) -> None:
         """Test check_connection uses default timeout of 300.0s when not specified."""
         self._check_connection_patcher.stop()
@@ -567,29 +556,6 @@ class AdbTests(unittest.TestCase):
                 timeout=300.0,
                 attempts=adb._DEFAULT_RUN_ATTEMPTS,
             )
-            mock_wait_for_boot.assert_called_once_with(
-                self.adb_obj, timeout=300.0
-            )
-        finally:
-            self._check_connection_patcher.start()
-
-    @mock.patch("time.time", side_effect=[100.0, 110.0], autospec=True)
-    @mock.patch.object(adb.Adb, "wait_for_boot_complete", autospec=True)
-    @mock.patch.object(adb.Adb, "run", autospec=True)
-    def test_check_connection_timeout_expired(
-        self,
-        mock_run: mock.Mock,
-        mock_wait_for_boot: mock.Mock,
-        mock_time: mock.Mock,
-    ) -> None:
-        """Test check_connection raises AdbConnectionError if timeout expires during wait-for-device."""
-        self._check_connection_patcher.stop()
-        try:
-            with self.assertRaisesRegex(
-                adb_errors.AdbConnectionError, "wait-for-device"
-            ):
-                self.adb_obj.check_connection(timeout=10.0)
-            mock_wait_for_boot.assert_not_called()
         finally:
             self._check_connection_patcher.start()
 
@@ -608,31 +574,13 @@ class AdbTests(unittest.TestCase):
         finally:
             self._check_connection_patcher.start()
 
-    @mock.patch.object(adb.Adb, "wait_for_boot_complete", autospec=True)
-    @mock.patch.object(adb.Adb, "run", autospec=True)
-    def test_check_connection_failure_wait_for_boot_complete(
-        self, mock_run: mock.Mock, mock_wait_for_boot: mock.Mock
-    ) -> None:
-        """Test check_connection raises AdbConnectionError when wait_for_boot_complete fails."""
-        self._check_connection_patcher.stop()
-        try:
-            mock_wait_for_boot.side_effect = adb_errors.AdbTimeoutError(
-                "boot timeout"
-            )
-            with self.assertRaises(adb_errors.AdbConnectionError):
-                self.adb_obj.check_connection()
-        finally:
-            self._check_connection_patcher.start()
-
-    @mock.patch("time.time", side_effect=[100.0, 102.0, 105.0], autospec=True)
-    @mock.patch.object(adb.Adb, "wait_for_boot_complete", autospec=True)
+    @mock.patch("time.time", side_effect=[100.0, 102.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
     @mock.patch.object(adb.Adb, "_connect_tcp", autospec=True)
     def test_check_connection_tcp_serial(
         self,
         mock_connect_tcp: mock.Mock,
         mock_run: mock.Mock,
-        mock_wait_for_boot: mock.Mock,
         mock_time: mock.Mock,
     ) -> None:
         """Test check_connection connects over TCP before wait-for-device."""
@@ -646,9 +594,6 @@ class AdbTests(unittest.TestCase):
                 ["wait-for-device"],
                 timeout=8.0,
                 attempts=adb._DEFAULT_RUN_ATTEMPTS,
-            )
-            mock_wait_for_boot.assert_called_once_with(
-                self.adb_obj, timeout=5.0
             )
         finally:
             self._check_connection_patcher.start()
@@ -1787,102 +1732,6 @@ class AdbTests(unittest.TestCase):
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
 
-    @mock.patch.object(adb.Adb, "getprop", autospec=True)
-    def test_wait_for_boot_complete_success_immediately(
-        self, mock_getprop: mock.Mock
-    ) -> None:
-        """Test wait_for_boot_complete succeeds immediately when sys.boot_completed is 1."""
-        mock_getprop.return_value = "1"
-
-        self.adb_obj.wait_for_boot_complete()
-
-        mock_getprop.assert_called_once_with(
-            self.adb_obj,
-            "sys.boot_completed",
-            timeout=adb._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-            attempts=1,
-        )
-
-    @mock.patch("time.sleep", autospec=True)
-    @mock.patch.object(adb.Adb, "getprop", autospec=True)
-    def test_wait_for_boot_complete_success_after_polling(
-        self, mock_getprop: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test wait_for_boot_complete polls until sys.boot_completed is 1."""
-        mock_getprop.side_effect = ["0", "", "1"]
-
-        self.adb_obj.wait_for_boot_complete(poll_interval=0.5)
-
-        self.assertEqual(mock_getprop.call_count, 3)
-        mock_sleep.assert_has_calls([mock.call(0.5), mock.call(0.5)])
-
-    @mock.patch("time.sleep", autospec=True)
-    @mock.patch.object(adb.Adb, "getprop", autospec=True)
-    def test_wait_for_boot_complete_success_after_adb_errors(
-        self, mock_getprop: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test wait_for_boot_complete ignores AdbErrors during polling and succeeds."""
-        mock_getprop.side_effect = [
-            adb_errors.AdbCommandError("device offline"),
-            "0",
-            "1",
-        ]
-
-        self.adb_obj.wait_for_boot_complete(poll_interval=0.5)
-
-        self.assertEqual(mock_getprop.call_count, 3)
-        mock_sleep.assert_has_calls([mock.call(0.5), mock.call(0.5)])
-
-    @mock.patch("time.sleep", autospec=True)
-    @mock.patch.object(adb.Adb, "getprop", autospec=True)
-    def test_wait_for_boot_complete_retries_after_getprop_timeout(
-        self, mock_getprop: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test a timed-out getprop poll is treated as not booted and polling continues."""
-        mock_getprop.side_effect = [
-            adb_errors.AdbTimeoutError("getprop timed out"),
-            "1",
-        ]
-
-        self.adb_obj.wait_for_boot_complete(poll_interval=0.5)
-
-        mock_getprop.assert_has_calls(
-            [
-                mock.call(
-                    self.adb_obj,
-                    "sys.boot_completed",
-                    timeout=adb._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-                    attempts=1,
-                )
-            ]
-            * 2
-        )
-        mock_sleep.assert_called_once_with(0.5)
-
-    @mock.patch("time.sleep", autospec=True)
-    @mock.patch("time.time", autospec=True)
-    @mock.patch.object(adb.Adb, "getprop", autospec=True)
-    def test_wait_for_boot_complete_timeout(
-        self,
-        mock_getprop: mock.Mock,
-        mock_time: mock.Mock,
-        mock_sleep: mock.Mock,
-    ) -> None:
-        """Test wait_for_boot_complete raises AdbTimeoutError when timeout expires."""
-        mock_time.side_effect = [0.0, 1.0, 10.0]
-        mock_getprop.return_value = "0"
-
-        with self.assertRaises(adb_errors.AdbTimeoutError):
-            self.adb_obj.wait_for_boot_complete(timeout=5.0)
-
-        mock_getprop.assert_called_once_with(
-            self.adb_obj,
-            "sys.boot_completed",
-            timeout=adb._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-            attempts=1,
-        )
-        mock_sleep.assert_called_once_with(1.0)
-
     @mock.patch.object(
         host_shell,
         "run",
@@ -2011,6 +1860,7 @@ class ResolveVendorKeysPathTests(unittest.TestCase):
             mock_resource.joinpath.return_value = Path(tar_path)
 
             with (
+                mock.patch.dict(sys.modules, {"honeydew.data": mock.Mock()}),
                 mock.patch.dict(os.environ, {}, clear=True),
                 mock.patch.object(
                     resources, "files", return_value=mock_resource

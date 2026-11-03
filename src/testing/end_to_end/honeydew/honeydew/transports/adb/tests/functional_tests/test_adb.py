@@ -30,11 +30,10 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         for attr in ("root", "unroot", "use_adb_root"):
             self.adb.__dict__.pop(attr, None)
 
-    async def test_verify_supported_and_check_connection(self) -> None:
-        """Test case for ADB.verify_supported(), check_connection(), and wait_for_boot_complete()."""
+    def test_verify_supported_and_check_connection(self) -> None:
+        """Test case for ADB.verify_supported() and check_connection()."""
         self.adb.verify_supported()
         self.adb.check_connection()
-        self.adb.wait_for_boot_complete()
 
     async def test_adb_server_log_collected(self) -> None:
         """Verifies adb_server_N_log.txt is created in artifacts dir."""

@@ -21,6 +21,9 @@ from honeydew.affordances.android_package import (
 from honeydew.affordances.android_session import (
     android_session as android_session_affordance,
 )
+from honeydew.affordances.ui.screenshot import (
+    screenshot as screenshot_affordance,
+)
 from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
@@ -33,7 +36,7 @@ from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
 from honeydew.typing import custom_types
-from honeydew.utils import host_shell
+from honeydew.utils import common, host_shell
 from mobly import signals
 
 # pylint: disable=protected-access
@@ -767,31 +770,32 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_check_connection: mock.Mock,
     ) -> None:
         """Verifies AndroidDevice.adb routes root methods to su_root."""
-        mock_su_root = mock.Mock()
-        mock_su_unroot = mock.Mock()
-        mock_use_su_root = mock.MagicMock()
-
         with (
-            mock.patch.object(adb_transport.Adb, "su_root", mock_su_root),
-            mock.patch.object(adb_transport.Adb, "su_unroot", mock_su_unroot),
             mock.patch.object(
-                adb_transport.Adb, "use_su_root", mock_use_su_root
-            ),
+                adb_transport.Adb, "su_root", autospec=True
+            ) as mock_su_root,
+            mock.patch.object(
+                adb_transport.Adb, "su_unroot", autospec=True
+            ) as mock_su_unroot,
+            mock.patch.object(
+                adb_transport.Adb, "use_su_root", autospec=True
+            ) as mock_use_su_root,
         ):
-            self.ad_obj.adb.root(timeout=5.0)
-            mock_su_root.assert_called_once_with(timeout=5.0)
+            adb_inst = self.ad_obj.adb
+            adb_inst.root(timeout=5.0)
+            mock_su_root.assert_called_once_with(adb_inst, timeout=5.0)
 
-            self.ad_obj.adb.unroot(timeout=5.0)
-            mock_su_unroot.assert_called_once_with(timeout=5.0)
+            adb_inst.unroot(timeout=5.0)
+            mock_su_unroot.assert_called_once_with(adb_inst, timeout=5.0)
 
-            with self.ad_obj.adb.use_adb_root(timeout=5.0):
-                mock_use_su_root.assert_called_once_with(timeout=5.0)
+            with adb_inst.use_adb_root(timeout=5.0):
+                mock_use_su_root.assert_called_once_with(adb_inst, timeout=5.0)
             mock_use_su_root.return_value.__enter__.assert_called_once()
             mock_use_su_root.return_value.__exit__.assert_called_once()
 
             mock_use_su_root.reset_mock()
-            async with self.ad_obj.adb.use_adb_root(timeout=5.0):
-                mock_use_su_root.assert_called_once_with(timeout=5.0)
+            async with adb_inst.use_adb_root(timeout=5.0):
+                mock_use_su_root.assert_called_once_with(adb_inst, timeout=5.0)
             mock_use_su_root.return_value.__enter__.assert_called_once()
             mock_use_su_root.return_value.__exit__.assert_called_once()
 
@@ -1298,6 +1302,257 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
 
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
+        "wait_for_offline",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "run",
+        return_value="",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    def test_wait_for_offline_adb_enabled(
+        self,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_adb_run: mock.Mock,
+        mock_super_wait_for_offline: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_offline() when ADB is enabled."""
+        _ = self.ad_obj.adb
+        self.ad_obj.wait_for_offline()
+        mock_adb_run.assert_called_once_with(
+            self.ad_obj.adb,
+            ["wait-for-disconnect"],
+            timeout=android_device._WAIT_FOR_DISCONNECT_TIMEOUT_SECS,
+            attempts=1,
+        )
+        mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_offline",
+        autospec=True,
+    )
+    def test_wait_for_offline_adb_disabled(
+        self,
+        mock_super_wait_for_offline: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_offline() when ADB is disabled or not supported."""
+        for exc in (
+            errors.NotEnabledError("ADB disabled"),
+            errors.NotSupportedError("ADB not supported"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(
+                    android_device.AndroidDevice,
+                    "adb",
+                    new_callable=mock.PropertyMock,
+                    side_effect=exc,
+                ) as mock_adb,
+            ):
+                mock_super_wait_for_offline.reset_mock()
+                self.ad_obj.wait_for_offline()
+                mock_adb.assert_called_once_with()
+                mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_offline",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "run",
+        side_effect=adb_errors.AdbTimeoutError("ADB disconnect timed out"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    def test_wait_for_offline_adb_error(
+        self,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_adb_run: mock.Mock,
+        mock_super_wait_for_offline: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_offline() logging warning on AdbError and calling super()."""
+        _ = self.ad_obj.adb
+        with self.assertLogs(android_device._LOGGER, level="WARNING"):
+            self.ad_obj.wait_for_offline()
+        mock_adb_run.assert_called_once_with(
+            self.ad_obj.adb,
+            ["wait-for-disconnect"],
+            timeout=android_device._WAIT_FOR_DISCONNECT_TIMEOUT_SECS,
+            attempts=1,
+        )
+        mock_super_wait_for_offline.assert_called_once_with(self.ad_obj)
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch("time.time", return_value=0.0, autospec=True)
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_is_storage_mounted",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_is_user_unlocked",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_is_boot_completed",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_online",
+        autospec=True,
+    )
+    async def test_wait_for_online(
+        self,
+        mock_super_wait_for_online: mock.Mock,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_is_boot_completed: mock.Mock,
+        mock_is_user_unlocked: mock.Mock,
+        mock_is_storage_mounted: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_online()."""
+        _ = self.ad_obj.adb
+        mock_adb_check_connection.reset_mock()
+        await self.ad_obj.wait_for_online()
+        mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+        mock_adb_check_connection.assert_called_once_with(
+            self.ad_obj.adb,
+            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS,
+        )
+        mock_is_boot_completed.assert_called_once_with(self.ad_obj)
+        mock_is_user_unlocked.assert_called_once_with(self.ad_obj)
+        mock_is_storage_mounted.assert_called_once_with(self.ad_obj)
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_online",
+        autospec=True,
+    )
+    async def test_wait_for_online_adb_disabled(
+        self,
+        mock_super_wait_for_online: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_online() when ADB is disabled or not supported."""
+        for exc in (
+            errors.NotEnabledError("ADB disabled"),
+            errors.NotSupportedError("ADB not supported"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(
+                    android_device.AndroidDevice,
+                    "adb",
+                    new_callable=mock.PropertyMock,
+                    side_effect=exc,
+                ) as mock_adb,
+            ):
+                mock_super_wait_for_online.reset_mock()
+                await self.ad_obj.wait_for_online()
+                mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+                mock_adb.assert_called_once_with()
+
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
+        "wait_for_online",
+        autospec=True,
+    )
+    async def test_wait_for_online_adb_error(
+        self,
+        mock_super_wait_for_online: mock.Mock,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+    ) -> None:
+        """Testcase for AndroidDevice.wait_for_online() wrapping AdbError in FuchsiaDeviceError."""
+        _ = self.ad_obj.adb
+        mock_adb_check_connection.reset_mock()
+        mock_adb_check_connection.side_effect = adb_errors.AdbTimeoutError(
+            "ADB timed out"
+        )
+        with self.assertRaises(errors.FuchsiaDeviceError) as ctx:
+            await self.ad_obj.wait_for_online()
+        self.assertIsInstance(
+            ctx.exception.__cause__, adb_errors.AdbTimeoutError
+        )
+        mock_super_wait_for_online.assert_called_once_with(self.ad_obj)
+        mock_adb_check_connection.assert_called_once()
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_refresh_screen_size",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_session_affordance.AndroidSession,
+        "record_session",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_enable_stay_on_while_plugged_in",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_disable_background_dexopt",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_device.FuchsiaDevice,
         "on_device_boot",
         autospec=True,
     )
@@ -1322,14 +1577,82 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_adb_check_connection: mock.Mock,
         mock_adb_on_device_boot: mock.Mock,
         mock_super_on_device_boot: mock.Mock,
+        mock_disable_dexopt: mock.Mock,
+        mock_enable_stay_on: mock.Mock,
+        mock_record_session: mock.Mock,
+        mock_refresh_screen_size: mock.Mock,
     ) -> None:
         """Testcase for AndroidDevice.on_device_boot()."""
         _ = self.ad_obj.adb
         await self.ad_obj.on_device_boot()
         mock_adb_on_device_boot.assert_called_once_with(self.ad_obj.adb)
         mock_super_on_device_boot.assert_called_once_with(self.ad_obj)
+        mock_disable_dexopt.assert_called_once_with(self.ad_obj)
+        mock_enable_stay_on.assert_called_once_with(self.ad_obj)
+        mock_record_session.assert_called_once_with(self.ad_obj.android_session)
+        mock_refresh_screen_size.assert_called_once_with(self.ad_obj)
+        self.ad_obj.__dict__.pop("android_session", None)
         self.ad_obj.__dict__.pop("adb", None)
 
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_on_boot_complete",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "create_context",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx.FFX,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "on_device_boot",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(
+        adb_transport.Adb,
+        "verify_supported",
+        autospec=True,
+    )
+    async def test_on_device_boot_runs_adb_health_check(
+        self,
+        mock_adb_verify_supported: mock.Mock,
+        mock_adb_check_connection: mock.Mock,
+        mock_adb_on_device_boot: mock.Mock,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_create_context: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        mock_on_boot_complete: mock.Mock,
+    ) -> None:
+        """Test on_device_boot runs adb.check_connection in health_check."""
+        _ = self.ad_obj.adb
+        mock_adb_check_connection.reset_mock()
+        await self.ad_obj.on_device_boot()
+        mock_adb_on_device_boot.assert_called_once_with(self.ad_obj.adb)
+        mock_adb_check_connection.assert_called_once_with(self.ad_obj.adb)
+        mock_on_boot_complete.assert_called_once_with(self.ad_obj)
+        self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_on_boot_complete",
+        autospec=True,
+    )
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "on_device_boot",
@@ -1345,14 +1668,20 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         self,
         mock_adb_verify_supported: mock.Mock,
         mock_super_on_device_boot: mock.Mock,
+        mock_on_boot_complete: mock.Mock,
     ) -> None:
-        """Testcase for AndroidDevice.on_device_boot() raising NotSupportedError when ADB is not supported."""
-        with self.assertRaises(errors.NotSupportedError):
-            await self.ad_obj.on_device_boot()
+        """Testcase for AndroidDevice.on_device_boot() skipping ADB when ADB is not supported."""
+        await self.ad_obj.on_device_boot()
         mock_adb_verify_supported.assert_called_once()
-        mock_super_on_device_boot.assert_not_called()
+        mock_super_on_device_boot.assert_called_once_with(self.ad_obj)
+        mock_on_boot_complete.assert_not_called()
         self.ad_obj.__dict__.pop("adb", None)
 
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_on_boot_complete",
+        autospec=True,
+    )
     @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "on_device_boot",
@@ -1386,6 +1715,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_adb_check_connection: mock.Mock,
         mock_adb_on_device_boot: mock.Mock,
         mock_super_on_device_boot: mock.Mock,
+        mock_on_boot_complete: mock.Mock,
     ) -> None:
         """Testcase for AndroidDevice.on_device_boot() when target is connected via Pontis."""
         orig_device_info = self.ad_obj._device_info
@@ -1406,6 +1736,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             mock_adb_check_connection.assert_called_once()
             mock_adb_on_device_boot.assert_called_once_with(self.ad_obj.adb)
             mock_super_on_device_boot.assert_called_once_with(self.ad_obj)
+            mock_on_boot_complete.assert_called_once_with(self.ad_obj)
             self.assertEqual(
                 self.ad_obj.adb.serial_number,
                 "[fe80::bcd3:bbce:3ee9:4d87%pontis]:5555",
@@ -1415,6 +1746,26 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
+        android_device.AndroidDevice,
+        "_on_boot_complete",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_session_affordance.AndroidSession,
+        "record_session",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_enable_stay_on_while_plugged_in",
+        autospec=True,
+    )
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_disable_background_dexopt",
+        autospec=True,
+    )
+    @mock.patch.object(
         fuchsia_device.FuchsiaDevice,
         "on_device_boot",
         autospec=True,
@@ -1422,6 +1773,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_on_device_boot_adb_disabled(
         self,
         mock_super_on_device_boot: mock.Mock,
+        mock_disable_dexopt: mock.Mock,
+        mock_enable_stay_on: mock.Mock,
+        mock_record_session: mock.Mock,
+        mock_on_boot_complete: mock.Mock,
     ) -> None:
         """Testcase for AndroidDevice.on_device_boot() when ADB is disabled in config."""
         orig_config = self.ad_obj._config
@@ -1436,6 +1791,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         try:
             await self.ad_obj.on_device_boot()
             mock_super_on_device_boot.assert_called_once_with(self.ad_obj)
+            mock_disable_dexopt.assert_not_called()
+            mock_enable_stay_on.assert_not_called()
+            mock_record_session.assert_not_called()
+            mock_on_boot_complete.assert_not_called()
         finally:
             self.ad_obj._config = orig_config
             self.ad_obj.__dict__.pop("adb", None)
@@ -1452,15 +1811,26 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             address=None,
             serial_socket=None,
         )
-        self.ffx_cfg = mock.MagicMock()
-        self.mock_ffx = mock.Mock()
-        self.mock_screenshot = mock.Mock()
-        self.mock_adb: Any = mock.MagicMock()
+        self.ffx_cfg = mock.create_autospec(
+            ffx_config.FfxConfigData, instance=True
+        )
+        self.mock_ffx = mock.create_autospec(ffx.FFX, instance=True)
+        self.mock_screenshot = mock.create_autospec(
+            screenshot_affordance.Screenshot, instance=True
+        )
+        self.mock_adb: Any = mock.create_autospec(
+            adb_transport.Adb, instance=True
+        )
         self.mock_adb.run.return_value = ""
 
         for patcher in (
             mock.patch.object(
                 fuchsia_device.FuchsiaDevice, "health_check", autospec=True
+            ),
+            mock.patch.object(
+                fuchsia_device.FuchsiaDevice,
+                "wait_for_online",
+                autospec=True,
             ),
             mock.patch.object(
                 fuchsia_device.FuchsiaDevice,
@@ -1544,23 +1914,53 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             mock_prod_setup.assert_not_called()
 
     def test_initialize_skips_when_adb_disabled(self) -> None:
-        """Verifies initialize() skips ADB calls when ADB is disabled."""
+        """Verifies initialize() skips ADB calls when ADB is disabled or not supported."""
+        for exc in (
+            errors.NotEnabledError("adb disabled"),
+            errors.NotSupportedError("adb not supported"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(
+                    TestAndroidDevice,
+                    "screen_size",
+                    side_effect=exc,
+                    autospec=True,
+                ),
+                mock.patch.object(
+                    TestAndroidDevice, "_product_setup", autospec=True
+                ) as mock_prod_setup,
+            ):
+                dev = TestAndroidDevice(
+                    device_info=self.dev_info,
+                    ffx_config_data=self.ffx_cfg,
+                )
+                dev.initialize()
+                mock_prod_setup.assert_not_called()
+
+    def test_initialize_propagates_not_enabled_error_from_product_setup(
+        self,
+    ) -> None:
+        """Verifies NotEnabledError raised inside _product_setup is not swallowed."""
         with (
             mock.patch.object(
                 TestAndroidDevice,
                 "screen_size",
-                side_effect=errors.NotEnabledError("adb disabled"),
+                return_value=ui_types.Size(600, 800),
+                autospec=True,
             ),
             mock.patch.object(
-                TestAndroidDevice, "_product_setup", autospec=True
-            ) as mock_prod_setup,
+                TestAndroidDevice,
+                "_product_setup",
+                side_effect=errors.NotEnabledError("affordance disabled"),
+                autospec=True,
+            ),
         ):
-            dev = TestAndroidDevice(
-                device_info=self.dev_info,
-                ffx_config_data=self.ffx_cfg,
-            )
-            dev.initialize()
-            mock_prod_setup.assert_not_called()
+            with self.assertRaises(errors.NotEnabledError):
+                TestAndroidDevice(
+                    device_info=self.dev_info,
+                    ffx_config_data=self.ffx_cfg,
+                )
 
     def test_screen_size_default_and_config(self) -> None:
         """Verifies screen_size() default and config parsing/validation."""
@@ -1578,6 +1978,13 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                 ffx_config_data=self.ffx_cfg,
                 config={"screen_size": "invalid_geometry"},
             )
+
+        bare_device = android_device.AndroidDevice(
+            device_info=self.dev_info,
+            ffx_config_data=self.ffx_cfg,
+        )
+        with self.assertRaises(errors.ConfigError):
+            bare_device.screen_size()
 
     def test_screen_size_query_and_precedence(self) -> None:
         """Verifies wm size Physical/Override query and fallback."""
@@ -1598,6 +2005,19 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             size = self.device.screen_size()
         self.assertEqual(size, ui_types.Size(600, 800))
         self.assertIn("Failed to query screen size via wm size", log.output[0])
+
+    def test_screen_size_propagates_not_enabled_error(self) -> None:
+        """Verifies screen_size propagates NotEnabledError when ADB is disabled."""
+        with (
+            mock.patch.object(
+                android_device.AndroidDevice,
+                "adb",
+                new_callable=mock.PropertyMock,
+                side_effect=errors.NotEnabledError("ADB disabled"),
+            ),
+            self.assertRaises(errors.NotEnabledError),
+        ):
+            self.device.screen_size()
 
     def test_android_session_affordance(self) -> None:
         """Verifies android_session returns a cached AndroidSession."""
@@ -1626,6 +2046,489 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(self.device.android_package, package)
         self.assertIs(package._adb, self.mock_adb)
+
+    def test_on_boot_complete_refreshes_screen_size_and_runs_setup(
+        self,
+    ) -> None:
+        """Verifies _on_boot_complete runs post-boot setup, records session, and refreshes screen size."""
+        with (
+            mock.patch.object(
+                self.device, "_disable_background_dexopt", autospec=True
+            ) as mock_disable_dexopt,
+            mock.patch.object(
+                self.device, "_enable_stay_on_while_plugged_in", autospec=True
+            ) as mock_enable_stay_on,
+            mock.patch.object(
+                self.device, "android_session", autospec=True
+            ) as mock_session,
+            mock.patch.object(
+                self.device, "screen_size", autospec=True
+            ) as mock_screen_size,
+        ):
+            self.device._on_boot_complete()
+        mock_disable_dexopt.assert_called_once_with()
+        mock_enable_stay_on.assert_called_once_with()
+        mock_session.record_session.assert_called_once_with()
+        mock_screen_size.assert_called_once_with()
+
+        # Verify configure_on_boot=False skips _disable_background_dexopt and _enable_stay_on_while_plugged_in
+        orig_config = self.device._config
+        self.device._config = {"configure_on_boot": False}
+        try:
+            with (
+                mock.patch.object(
+                    self.device, "_disable_background_dexopt", autospec=True
+                ) as mock_disable_dexopt,
+                mock.patch.object(
+                    self.device,
+                    "_enable_stay_on_while_plugged_in",
+                    autospec=True,
+                ) as mock_enable_stay_on,
+                mock.patch.object(
+                    self.device, "android_session", autospec=True
+                ) as mock_session,
+                mock.patch.object(
+                    self.device, "screen_size", autospec=True
+                ) as mock_screen_size,
+            ):
+                self.device._on_boot_complete()
+            mock_disable_dexopt.assert_not_called()
+            mock_enable_stay_on.assert_not_called()
+            mock_session.record_session.assert_called_once_with()
+            mock_screen_size.assert_called_once_with()
+        finally:
+            self.device._config = orig_config
+
+        for exc in (
+            errors.ConfigError("no screen size"),
+            errors.NotEnabledError("adb disabled"),
+            errors.NotSupportedError("adb not supported"),
+        ):
+            with (
+                mock.patch.object(
+                    self.device, "_disable_background_dexopt", autospec=True
+                ),
+                mock.patch.object(
+                    self.device,
+                    "_enable_stay_on_while_plugged_in",
+                    autospec=True,
+                ),
+                mock.patch.object(
+                    self.device, "android_session", autospec=True
+                ),
+                mock.patch.object(
+                    self.device,
+                    "screen_size",
+                    side_effect=exc,
+                    autospec=True,
+                ),
+                self.assertLogs(level="DEBUG") as log,
+            ):
+                self.device._on_boot_complete()
+            self.assertTrue(
+                any("Skipping screen size refresh" in m for m in log.output)
+            )
+
+    async def test_reboot_waits_for_android_boot(self) -> None:
+        """Verifies reboot() announces session change and reuses FuchsiaDevice.reboot()."""
+        manager = mock.Mock()
+        with (
+            mock.patch.object(
+                fuchsia_device.FuchsiaDevice,
+                "reboot",
+                autospec=True,
+            ) as mock_super_reboot,
+            mock.patch.object(
+                self.device, "android_session", autospec=True
+            ) as mock_session,
+        ):
+            manager.attach_mock(
+                mock_session.session_will_change, "session_will_change"
+            )
+            manager.attach_mock(mock_super_reboot, "super_reboot")
+            await self.device.reboot()
+        self.assertEqual(
+            [c[0] for c in manager.mock_calls],
+            ["session_will_change", "super_reboot"],
+        )
+        mock_super_reboot.assert_awaited_once_with(self.device)
+
+    async def test_reboot_adb_disabled(self) -> None:
+        """Verifies reboot() skips session_will_change and calls super().reboot() when ADB is disabled or not supported."""
+        for exc in (
+            errors.NotEnabledError("ADB disabled"),
+            errors.NotSupportedError("ADB not supported"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(
+                    fuchsia_device.FuchsiaDevice,
+                    "reboot",
+                    autospec=True,
+                ) as mock_super_reboot,
+                mock.patch.object(
+                    android_device.AndroidDevice,
+                    "android_session",
+                    new_callable=mock.PropertyMock,
+                    side_effect=exc,
+                ),
+            ):
+                await self.device.reboot()
+            mock_super_reboot.assert_awaited_once_with(self.device)
+
+    @mock.patch("time.time", return_value=0.0, autospec=True)
+    async def test_wait_for_online_success_immediately(
+        self, mock_time: mock.Mock
+    ) -> None:
+        """Verifies wait_for_online succeeds when all 3 readiness checks pass."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.side_effect = ["1", "true"]
+        self.mock_adb.run.side_effect = [
+            "100 90 0:25 / /storage/emulated rw,nosuid,nodev\n",
+        ]
+
+        await self.device.wait_for_online()
+
+        self.mock_adb.check_connection.assert_called_once_with(
+            timeout=android_device._DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+        )
+        self.mock_adb.getprop.assert_has_calls(
+            [
+                mock.call(
+                    "sys.boot_completed",
+                    timeout=android_device._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+                mock.call(
+                    "sys.user.0.ce_available",
+                    timeout=android_device._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+            ]
+        )
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "cat", "/proc/self/mountinfo"],
+            timeout=android_device._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+    @mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
+    async def test_wait_for_online_success_after_polling(
+        self, mock_sleep: mock.AsyncMock
+    ) -> None:
+        """Verifies wait_for_online polls across all readiness steps until each succeeds."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.side_effect = ["0", "", "1", "false", "false"]
+        self.mock_adb.run.side_effect = [
+            "State: RUNNING_LOCKED\n",
+            "mUserUnlocked=true\n",
+            "80 1 0:20 / /system ro,relatime\n",
+            "100 90 0:25 / /data rw,nosuid,nodev\n",
+        ]
+
+        await self.device.wait_for_online(poll_interval=0.5)
+
+        self.assertEqual(self.mock_adb.getprop.call_count, 5)
+        self.assertEqual(mock_sleep.await_count, 4)
+        mock_sleep.assert_awaited_with(0.5)
+
+    def test_is_boot_completed(self) -> None:
+        """Verifies _is_boot_completed returns True only when sys.boot_completed == '1'."""
+        self.mock_adb.getprop.return_value = "1"
+        self.assertTrue(self.device._is_boot_completed())
+
+        self.mock_adb.getprop.return_value = "0"
+        self.assertFalse(self.device._is_boot_completed())
+
+        self.mock_adb.getprop.side_effect = adb_errors.AdbCommandError(
+            "getprop failed"
+        )
+        self.assertFalse(self.device._is_boot_completed())
+
+    def test_is_user_unlocked(self) -> None:
+        """Verifies _is_user_unlocked checks sys.user.0.ce_available first, then dumpsys user."""
+        # 1. Fast path: sys.user.0.ce_available == 'true'
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.return_value = "true"
+        self.assertTrue(self.device._is_user_unlocked())
+        self.mock_adb.run.assert_not_called()
+
+        # 2. Fallback: mUserUnlocked=true in dumpsys user
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.return_value = "false"
+        self.mock_adb.run.return_value = "UserInfo{0} mUserUnlocked=true\n"
+        self.assertTrue(self.device._is_user_unlocked())
+
+        # 3. Fallback: State: RUNNING_UNLOCKED in dumpsys user
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.return_value = ""
+        self.mock_adb.run.return_value = "State: RUNNING_UNLOCKED\n"
+        self.assertTrue(self.device._is_user_unlocked())
+
+        # 4. Locked user returns False
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.return_value = "false"
+        self.mock_adb.run.return_value = "State: RUNNING_LOCKED\n"
+        self.assertFalse(self.device._is_user_unlocked())
+
+        # 5. AdbError returns False
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.side_effect = adb_errors.AdbCommandError(
+            "adb error"
+        )
+        self.assertFalse(self.device._is_user_unlocked())
+
+    def test_is_storage_mounted(self) -> None:
+        """Verifies _is_storage_mounted checks /proc/self/mountinfo for /storage/emulated or /data."""
+        for out in (
+            "",
+            "80 1 0:20 / /system ro,relatime\n",
+            "81 1 0:21 / /vendor ro,relatime\n",
+        ):
+            with self.subTest(out=out):
+                self.mock_adb.run.return_value = out
+                self.assertFalse(self.device._is_storage_mounted())
+
+        for out in (
+            "100 90 0:25 / /storage/emulated rw,nosuid,nodev\n",
+            "101 90 0:25 / /data rw,nosuid,nodev\n",
+            "102 90 0:25 /media/0 /data/media/0 rw,nosuid,nodev\n",
+        ):
+            with self.subTest(out=out):
+                self.mock_adb.run.return_value = out
+                self.assertTrue(self.device._is_storage_mounted())
+
+        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
+            "cat /proc/self/mountinfo failed"
+        )
+        self.assertFalse(self.device._is_storage_mounted())
+
+    @mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
+    async def test_wait_for_online_success_after_adb_errors(
+        self, mock_sleep: mock.AsyncMock
+    ) -> None:
+        """Verifies wait_for_online ignores AdbErrors during polling and succeeds."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.getprop.side_effect = [
+            adb_errors.AdbCommandError("device offline"),
+            "0",
+            "1",
+            "false",
+            "false",
+        ]
+        self.mock_adb.run.side_effect = [
+            adb_errors.AdbCommandError("dumpsys user failed"),
+            "mUserUnlocked=true\n",
+            adb_errors.AdbCommandError("cat /proc/self/mountinfo failed"),
+            "100 90 0:25 / /data rw,nosuid,nodev\n",
+        ]
+
+        await self.device.wait_for_online(poll_interval=0.5)
+
+        self.assertEqual(self.mock_adb.getprop.call_count, 5)
+        self.assertEqual(mock_sleep.await_count, 4)
+
+    @mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
+    @mock.patch("time.time", autospec=True)
+    async def test_wait_for_online_timeout(
+        self,
+        mock_time: mock.Mock,
+        mock_sleep: mock.AsyncMock,
+    ) -> None:
+        """Verifies wait_for_online raises FuchsiaDeviceError when timeout expires."""
+        self.mock_adb.reset_mock()
+        mock_time.side_effect = [0.0, 0.0, 0.0, 0.0, 1.0, 10.0]
+        self.mock_adb.getprop.return_value = "0"
+
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await self.device.wait_for_online(timeout=5.0)
+
+        self.mock_adb.getprop.assert_called_once_with(
+            "sys.boot_completed",
+            timeout=5.0,
+            attempts=1,
+        )
+        mock_sleep.assert_awaited_once_with(1.0)
+
+    @mock.patch("time.time", autospec=True)
+    async def test_wait_for_online_remaining_timeout_exhausted(
+        self,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verifies wait_for_online raises FuchsiaDeviceError immediately if remaining_timeout <= 0."""
+        # Case 1: timeout exhausted during super().wait_for_online() before adb.check_connection()
+        self.mock_adb.reset_mock()
+        mock_time.side_effect = [0.0, 5.0]
+
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await self.device.wait_for_online(timeout=5.0)
+
+        self.mock_adb.check_connection.assert_not_called()
+        self.mock_adb.getprop.assert_not_called()
+
+        # Case 2: timeout exhausted during adb.check_connection() before readiness step loop
+        self.mock_adb.reset_mock()
+        mock_time.side_effect = [0.0, 1.0, 5.0]
+
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await self.device.wait_for_online(timeout=5.0)
+
+        self.mock_adb.check_connection.assert_called_once_with(timeout=4.0)
+        self.mock_adb.getprop.assert_not_called()
+
+    def test_disable_background_dexopt_success(self) -> None:
+        """Verifies _disable_background_dexopt sets sysprop under root and disables bg-dexopt-job."""
+        self.mock_adb.reset_mock()
+        self.device._disable_background_dexopt()
+        self.mock_adb.use_adb_root.assert_called_once_with(
+            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS
+        )
+        self.mock_adb.setprop.assert_called_once_with(
+            "pm.dexopt.disable_bg_dexopt",
+            "true",
+            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+            attempts=1,
+        )
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "pm", "bg-dexopt-job", "--disable"],
+            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+    def test_disable_background_dexopt_continues_on_setprop_error(
+        self,
+    ) -> None:
+        """Verifies _disable_background_dexopt still attempts pm bg-dexopt-job if setprop raises AdbError."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.setprop.side_effect = adb_errors.AdbCommandError(
+            "setprop failed"
+        )
+        self.device._disable_background_dexopt()
+        self.mock_adb.setprop.assert_called_once()
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "pm", "bg-dexopt-job", "--disable"],
+            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+    def test_disable_background_dexopt_ignores_bg_dexopt_job_error(
+        self,
+    ) -> None:
+        """Verifies _disable_background_dexopt ignores AdbError from pm bg-dexopt-job."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
+            "bg-dexopt failed"
+        )
+        self.device._disable_background_dexopt()
+        self.mock_adb.setprop.assert_called_once()
+        self.mock_adb.run.assert_called_once()
+
+    def test_enable_stay_on_while_plugged_in(self) -> None:
+        """Verifies _enable_stay_on_while_plugged_in sets global stay_on_while_plugged_in to 7."""
+        self.mock_adb.reset_mock()
+        self.device._enable_stay_on_while_plugged_in()
+        self.mock_adb.run.assert_called_once_with(
+            [
+                "shell",
+                "settings",
+                "put",
+                "global",
+                "stay_on_while_plugged_in",
+                "7",
+            ],
+            timeout=android_device._BOOT_SETUP_CMD_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+    def test_enable_stay_on_while_plugged_in_ignores_adb_error(self) -> None:
+        """Verifies _enable_stay_on_while_plugged_in logs a warning and continues on AdbError."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
+            "settings put failed"
+        )
+        with self.assertLogs(android_device._LOGGER, level="WARNING"):
+            self.device._enable_stay_on_while_plugged_in()
+
+    def test_is_sysui_running(self) -> None:
+        """Verifies _is_sysui_running checks pidof <sysui_package>."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.run.return_value = "4321\n"
+        self.assertTrue(self.device._is_sysui_running())
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "pidof", "com.test.sysui"],
+            timeout=android_device._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+        self.mock_adb.run.return_value = "   \n"
+        self.assertFalse(self.device._is_sysui_running())
+
+        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
+            "pidof failed"
+        )
+        self.assertFalse(self.device._is_sysui_running())
+
+    async def test_restart_sysui(self) -> None:
+        """Verifies restart_sysui stops SystemUI, waits for SystemUI process, and refreshes screen size."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.run.side_effect = ["", "4321\n"]
+        with (
+            mock.patch.object(
+                self.device, "android_session", autospec=True
+            ) as mock_session,
+            mock.patch.object(
+                self.device,
+                "_refresh_screen_size",
+                autospec=True,
+            ) as mock_refresh_screen_size,
+        ):
+            await self.device.restart_sysui()
+        mock_session.session_will_change.assert_not_called()
+        mock_session.record_session.assert_not_called()
+        self.mock_adb.run.assert_has_calls(
+            [
+                mock.call(["shell", "am", "force-stop", "com.test.sysui"]),
+                mock.call(
+                    ["shell", "pidof", "com.test.sysui"],
+                    timeout=android_device._BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+            ]
+        )
+        mock_refresh_screen_size.assert_called_once_with()
+
+    async def test_restart_sysui_adb_error(self) -> None:
+        """Verifies restart_sysui propagates AdbError when stopping SystemUI fails."""
+        self.mock_adb.reset_mock()
+        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
+            "force-stop failed"
+        )
+        with self.assertRaises(adb_errors.AdbCommandError):
+            await self.device.restart_sysui()
+
+    @mock.patch.object(
+        common,
+        "wait_for_state",
+        side_effect=errors.HoneydewTimeoutError("timed out"),
+        autospec=True,
+    )
+    async def test_restart_sysui_timeout(
+        self, mock_wait_for_state: mock.Mock
+    ) -> None:
+        """Verifies restart_sysui raises FuchsiaDeviceError if SystemUI fails to restart within timeout."""
+        self.mock_adb.reset_mock()
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await self.device.restart_sysui()
+        mock_wait_for_state.assert_called_once()
+
+    async def test_restart_sysui_raises_without_sysui_package(self) -> None:
+        """Verifies restart_sysui raises FuchsiaDeviceError when sysui_package is empty."""
+        bare_device = android_device.AndroidDevice(
+            device_info=self.dev_info,
+            ffx_config_data=self.ffx_cfg,
+        )
+        with self.assertRaises(errors.FuchsiaDeviceError):
+            await bare_device.restart_sysui()
 
 
 if __name__ == "__main__":

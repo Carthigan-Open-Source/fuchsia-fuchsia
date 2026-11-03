@@ -9,11 +9,13 @@ capabilities (including self.adb) directly via inheritance.
 """
 
 import contextlib
+import functools
 import ipaddress
 import json
 import logging
 import re
 import shutil
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -31,9 +33,10 @@ from honeydew.affordances.android_session import (
 from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
+from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.ffx.config import FfxConfigData
 from honeydew.typing import custom_types
-from honeydew.utils import host_shell, properties
+from honeydew.utils import common, host_shell, properties
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -43,6 +46,17 @@ _DEFAULT_TCP_ADB_SERIAL: str = (
     f"{_DEFAULT_TCP_ADB_HOST}:{_DEFAULT_TCP_ADB_PORT}"
 )
 _PONTIS_STATUS_TIMEOUT_SECS: float = 5.0
+
+_WAIT_FOR_DISCONNECT_TIMEOUT_SECS: float = 10.0
+_BOOT_SETUP_CMD_TIMEOUT_SECS: float = 10.0
+_BOOT_COMPLETED_GETPROP_TIMEOUT_SECS: float = 10.0
+_DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS: float = 300.0
+_DEFAULT_RESTART_SYSUI_TIMEOUT_SECS: float = 60.0
+_DEFAULT_BOOT_POLL_INTERVAL_SECS: float = 1.0
+
+# Bitmask for Settings.Global.STAY_ON_WHILE_PLUGGED_IN:
+# BATTERY_PLUGGED_AC (1) | BATTERY_PLUGGED_USB (2) | BATTERY_PLUGGED_WIRELESS (4).
+_STAY_ON_WHILE_PLUGGED_IN_ALL: str = "7"
 
 
 # TODO(b/564946370): Remove temporary wrapper once 'adb root' operations are
@@ -134,6 +148,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             config: Honeydew configuration dictionary, if any. Expected keys:
                 {
                     "screen_size": str,  # e.g., "480x800"
+                    "configure_on_boot": bool,  # Default True; applies post-boot settings
                     "transports": {
                         "adb": {
                             "use_adb_usb": bool,  # Prefer USB serial over IP
@@ -477,21 +492,422 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 self.device_name,
             )
 
+    def wait_for_offline(self) -> None:
+        """Wait for Android ADB and Fuchsia device to go offline.
+
+        Raises:
+            errors.FuchsiaDeviceError: If Fuchsia device is not offline.
+        """
+        try:
+            adb = self.adb
+            _LOGGER.info(
+                "Waiting for ADB to disconnect on %s...", self.device_name
+            )
+            adb.run(
+                ["wait-for-disconnect"],
+                timeout=_WAIT_FOR_DISCONNECT_TIMEOUT_SECS,
+                attempts=1,
+            )
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            _LOGGER.info(
+                "ADB is not enabled or supported on %s, so skipping ADB wait_for_offline.",
+                self.device_name,
+            )
+        except adb_errors.AdbError as err:
+            # ADB may have already disconnected before wait-for-disconnect
+            # started, or timed out during soft reboot teardown; log a warning
+            # and proceed to Fuchsia wait_for_offline().
+            _LOGGER.warning(
+                "Ignoring error while waiting for ADB disconnect on %s: %s",
+                self.device_name,
+                err,
+            )
+        super().wait_for_offline()
+
+    async def wait_for_online(
+        self,
+        timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> None:
+        """Wait for Fuchsia and Android to go online and complete boot.
+
+        Waits for:
+        1. Fuchsia device online (`super().wait_for_online()`)
+        2. ADB device connection (`adb wait-for-device`)
+        3. `sys.boot_completed` == '1'
+        4. User 0 unlocked (`sys.user.0.ce_available` or `dumpsys user`)
+        5. `/data` or `/storage/emulated` mounted (`/proc/self/mountinfo`)
+
+        Args:
+            timeout: Maximum time in seconds to wait for Fuchsia and Android
+                boot to complete. Defaults to 300.0 seconds.
+            poll_interval: Interval in seconds between polling attempts.
+                Defaults to 1.0 second.
+
+        Raises:
+            errors.FuchsiaDeviceError: If Fuchsia or Android fails to go online
+                and complete boot within timeout (matching the
+                `RebootCapableDevice.wait_for_online` exception contract).
+        """
+        resolved_timeout: float = (
+            _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
+            if timeout is None
+            else timeout
+        )
+        resolved_poll_interval: float = (
+            _DEFAULT_BOOT_POLL_INTERVAL_SECS
+            if poll_interval is None
+            else poll_interval
+        )
+        start_time: float = time.time()
+        await super().wait_for_online()
+        try:
+            adb = self.adb
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            _LOGGER.info(
+                "ADB is not enabled or supported on %s, so skipping Android wait_for_online.",
+                self.device_name,
+            )
+            return
+
+        _LOGGER.info(
+            "Waiting for Android boot complete on %s...", self.device_name
+        )
+        remaining_timeout: float = resolved_timeout - (time.time() - start_time)
+        if remaining_timeout <= 0:
+            raise errors.FuchsiaDeviceError(
+                f"Timed out after {resolved_timeout} seconds waiting for "
+                f"{self.device_name} to complete boot (ADB connection)."
+            )
+        try:
+            adb.check_connection(timeout=remaining_timeout)
+        except adb_errors.AdbError as err:
+            raise errors.FuchsiaDeviceError(
+                f"Failed waiting for ADB connection on {self.device_name} "
+                f"during wait_for_online: {err}"
+            ) from err
+        steps = (
+            ("sys.boot_completed != '1'", self._is_boot_completed),
+            ("user not unlocked", self._is_user_unlocked),
+            ("/data storage not mounted", self._is_storage_mounted),
+        )
+        for step_desc, state_fn in steps:
+            elapsed: float = time.time() - start_time
+            remaining_timeout = resolved_timeout - elapsed
+            if remaining_timeout <= 0:
+                raise errors.FuchsiaDeviceError(
+                    f"Timed out after {resolved_timeout} seconds waiting for "
+                    f"{self.device_name} to complete boot ({step_desc})."
+                )
+            cmd_timeout: float = min(
+                remaining_timeout, _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS
+            )
+            step_state_fn = (
+                functools.update_wrapper(
+                    functools.partial(state_fn, timeout=cmd_timeout),
+                    state_fn,
+                )
+                if cmd_timeout < _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS
+                else state_fn
+            )
+            try:
+                await common.wait_for_state(
+                    state_fn=step_state_fn,
+                    expected_state=True,
+                    timeout=remaining_timeout,
+                    wait_time=resolved_poll_interval,
+                )
+            except errors.HoneydewTimeoutError as err:
+                raise errors.FuchsiaDeviceError(
+                    f"Timed out after {resolved_timeout} seconds waiting for "
+                    f"{self.device_name} to complete boot ({step_desc})."
+                ) from err
+        _LOGGER.info("Reached Android boot complete on %s.", self.device_name)
+
     async def on_device_boot(self) -> None:
         """Take actions after the device is rebooted.
 
         Raises:
-            FuchsiaControllerError: On communications failure.
+            adb_errors.AdbError: If ADB fails to reconnect or post-boot setup
+                fails.
+            errors.HealthCheckError: If post-boot transport health check fails.
+            errors.HoneydewError: On Fuchsia Controller communications failure
+                or if recording the post-boot Android session fails.
         """
+        adb_enabled: bool = True
         try:
             self.adb.on_device_boot()
-        except errors.NotEnabledError:
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            adb_enabled = False
             _LOGGER.info(
-                "ADB is not enabled on %s, so skipping ADB on_device_boot.",
+                "ADB is not enabled or supported on %s, so skipping ADB on_device_boot.",
                 self.device_name,
             )
 
         await super().on_device_boot()
+
+        if adb_enabled:
+            self._on_boot_complete()
+
+    async def reboot(self) -> None:
+        """Reboots the device and waits for Android boot completion.
+
+        Raises:
+            errors.FuchsiaDeviceError: On failure to reboot Fuchsia device or
+                wait for Android boot completion.
+            errors.HoneydewError: If ADB or Android post-boot setup fails.
+        """
+        # TODO(b/565917205): Update to trigger reboot via 'adb reboot'.
+        _LOGGER.info("Rebooting %s...", self.device_name)
+        try:
+            self.android_session.session_will_change()
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            _LOGGER.debug(
+                "ADB is not enabled or supported on %s, so skipping session_will_change.",
+                self.device_name,
+            )
+        await super().reboot()
+
+    def _disable_background_dexopt(self) -> None:
+        """Disables background dexopt jobs (`pm bg-dexopt-job --disable`).
+
+        Best-effort optimization helper: `AdbError` is intentionally
+        suppressed when `adb root` or `pm bg-dexopt-job` is unavailable on
+        unrooted builds.
+        """
+        try:
+            with self.adb.use_adb_root(timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS):
+                self.adb.setprop(
+                    "pm.dexopt.disable_bg_dexopt",
+                    "true",
+                    timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
+                    attempts=1,
+                )
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Failed to set pm.dexopt.disable_bg_dexopt on %s: %s",
+                self.device_name,
+                err,
+            )
+        try:
+            self.adb.run(
+                ["shell", "pm", "bg-dexopt-job", "--disable"],
+                timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
+                attempts=1,
+            )
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Failed to disable background dexopt job on %s: %s",
+                self.device_name,
+                err,
+            )
+
+    def _enable_stay_on_while_plugged_in(self) -> None:
+        """Keeps the screen on while the device is plugged in.
+
+        Best-effort helper: logs a warning and continues if the setting could
+        not be applied via ADB.
+        """
+        try:
+            self.adb.run(
+                [
+                    "shell",
+                    "settings",
+                    "put",
+                    "global",
+                    "stay_on_while_plugged_in",
+                    _STAY_ON_WHILE_PLUGGED_IN_ALL,
+                ],
+                timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
+                attempts=1,
+            )
+        except adb_errors.AdbError as err:
+            _LOGGER.warning(
+                "Failed to set stay_on_while_plugged_in on %s: %s",
+                self.device_name,
+                err,
+            )
+
+    def _is_boot_completed(
+        self,
+        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+    ) -> bool:
+        """Checks whether `sys.boot_completed` is '1'.
+
+        Args:
+            timeout: Maximum time in seconds for the ADB command.
+
+        Returns:
+            True if `sys.boot_completed` is '1', or False otherwise.
+        """
+        try:
+            return (
+                self.adb.getprop(
+                    "sys.boot_completed",
+                    timeout=timeout,
+                    attempts=1,
+                )
+                == "1"
+            )
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Error querying sys.boot_completed on %s during boot: %s",
+                self.device_name,
+                err,
+            )
+            return False
+
+    def _is_user_unlocked(
+        self,
+        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+    ) -> bool:
+        """Checks whether user 0 is unlocked (`sys.user.0.ce_available` or `dumpsys user`).
+
+        Args:
+            timeout: Maximum time in seconds for each ADB command.
+
+        Returns:
+            True if user 0 is unlocked, or False otherwise.
+        """
+        try:
+            if (
+                self.adb.getprop(
+                    "sys.user.0.ce_available",
+                    timeout=timeout,
+                    attempts=1,
+                )
+                == "true"
+            ):
+                return True
+            out: str = self.adb.run(
+                ["shell", "dumpsys", "user"],
+                timeout=timeout,
+                attempts=1,
+            )
+            return (
+                "mUserUnlocked=true" in out
+                or "State: RUNNING_UNLOCKED" in out
+                or "RUNNING_UNLOCKED" in out
+            )
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Error checking user unlock state on %s during boot: %s",
+                self.device_name,
+                err,
+            )
+            return False
+
+    def _is_storage_mounted(
+        self,
+        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+    ) -> bool:
+        """Checks whether `/data` or `/storage/emulated` is mounted (`/proc/self/mountinfo`).
+
+        Args:
+            timeout: Maximum time in seconds for the ADB command.
+
+        Returns:
+            True if `/data` or `/storage/emulated` storage is mounted, or False
+            otherwise.
+        """
+        try:
+            out: str = self.adb.run(
+                ["shell", "cat", "/proc/self/mountinfo"],
+                timeout=timeout,
+                attempts=1,
+            )
+            return any(
+                "/storage/emulated" in line or "/data" in line
+                for line in out.splitlines()
+            )
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Error checking storage mount state on %s during boot: %s",
+                self.device_name,
+                err,
+            )
+            return False
+
+    def _is_sysui_running(
+        self,
+        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
+    ) -> bool:
+        """Checks whether the configured SystemUI package process is running.
+
+        Args:
+            timeout: Maximum time in seconds for the ADB command.
+
+        Returns:
+            True if `pidof <sysui_package>` returns a non-empty PID, or False
+            otherwise.
+        """
+        try:
+            out: str = self.adb.run(
+                ["shell", "pidof", self.sysui_package],
+                timeout=timeout,
+                attempts=1,
+            )
+            return bool(out.strip())
+        except adb_errors.AdbError as err:
+            _LOGGER.debug(
+                "Error checking if SystemUI (%s) is running on %s: %s",
+                self.sysui_package,
+                self.device_name,
+                err,
+            )
+            return False
+
+    async def _wait_for_sysui_ready(
+        self,
+        timeout: float = _DEFAULT_RESTART_SYSUI_TIMEOUT_SECS,
+        poll_interval: float = _DEFAULT_BOOT_POLL_INTERVAL_SECS,
+    ) -> None:
+        """Waits for the SystemUI process to be running.
+
+        Args:
+            timeout: Maximum time in seconds to wait for SystemUI.
+            poll_interval: Interval in seconds between polling attempts.
+
+        Raises:
+            errors.FuchsiaDeviceError: If SystemUI does not start within
+                timeout.
+        """
+        try:
+            await common.wait_for_state(
+                state_fn=self._is_sysui_running,
+                expected_state=True,
+                timeout=timeout,
+                wait_time=poll_interval,
+            )
+        except errors.HoneydewTimeoutError as err:
+            raise errors.FuchsiaDeviceError(
+                f"Timed out after {timeout} seconds waiting for SystemUI "
+                f"({self.sysui_package}) to restart on {self.device_name}."
+            ) from err
+
+    async def restart_sysui(
+        self,
+        timeout: float = _DEFAULT_RESTART_SYSUI_TIMEOUT_SECS,
+    ) -> None:
+        """Restarts SystemUI and waits for the SystemUI process to be ready.
+
+        Args:
+            timeout: Maximum time in seconds to wait for SystemUI to restart.
+                Defaults to 60.0 seconds.
+
+        Raises:
+            errors.FuchsiaDeviceError: If no SystemUI package is configured or
+                waiting for SystemUI to restart times out.
+            adb_errors.AdbError: If stopping SystemUI fails.
+        """
+        if not self.sysui_package:
+            raise errors.FuchsiaDeviceError(
+                f"No SystemUI package is configured for {self.device_name}."
+            )
+        _LOGGER.info("Restarting SystemUI on %s...", self.device_name)
+        self.adb.run(["shell", "am", "force-stop", self.sysui_package])
+        await self._wait_for_sysui_ready(timeout=timeout)
+        self._refresh_screen_size()
 
     def initialize(self) -> None:
         """Initializes the Android device connection and product state."""
@@ -499,12 +915,13 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             return
         try:
             self.screen_size()
-            self._product_setup()
-        except errors.NotEnabledError:
+        except (errors.NotSupportedError, errors.NotEnabledError):
             _LOGGER.info(
-                "ADB is not enabled on %s, so skipping Android initialization.",
+                "ADB is not enabled or supported on %s, so skipping Android initialization.",
                 self.device_name,
             )
+            return
+        self._product_setup()
 
     def _product_setup(self) -> None:
         """Product-specific setup hook, no-op by default."""
@@ -512,11 +929,53 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     def _on_screen_size_changed(self) -> None:
         """Hook called when cached screen size changes."""
 
+    def _refresh_screen_size(self) -> None:
+        """Populates the cached screen size if it is not already known."""
+        try:
+            self.screen_size()
+        except (
+            errors.NotSupportedError,
+            errors.NotEnabledError,
+            errors.ConfigError,
+        ) as err:
+            _LOGGER.debug(
+                "Skipping screen size refresh on %s: %s",
+                self.device_name,
+                err,
+            )
+
+    def _on_boot_complete(self) -> None:
+        """Hook invoked on device boot once Android has booted.
+
+        Applies post-boot Android settings (unless `configure_on_boot` is set
+        to False in Honeydew config), records the new Android session, and
+        populates the cached screen size if it is not already known.
+        """
+        configure_on_boot: bool = (
+            self._config.get("configure_on_boot", True)
+            if self._config
+            else True
+        )
+        if configure_on_boot:
+            self._disable_background_dexopt()
+            self._enable_stay_on_while_plugged_in()
+        self.android_session.record_session()
+        self._refresh_screen_size()
+
     def screen_size(self) -> ui_types.Size:
         """Returns the screen size for this device.
 
         If 'screen_size' was provided in config, it must be a string in the
         form "widthxheight" (e.g., "480x800") and takes precedence.
+
+        Returns:
+            Resolved screen size.
+
+        Raises:
+            errors.NotEnabledError: If ADB transport is disabled.
+            errors.NotSupportedError: If ADB transport is not supported.
+            errors.ConfigError: If screen size is not configured and cannot be
+                queried from the device.
         """
         if self._screen_size_override is not None:
             return self._screen_size_override
@@ -536,13 +995,13 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 self._screen_size_cache = new_size
                 self._on_screen_size_changed()
                 return new_size
-        except errors.HoneydewError as e:
+        except adb_errors.AdbError as e:
             _LOGGER.warning(f"Failed to query screen size via wm size: {e}")
 
         if self._default_screen_size is not None:
             return self._default_screen_size
 
-        raise ValueError("Screen size not configured for this device")
+        raise errors.ConfigError("Screen size not configured for this device")
 
     # --- Affordances ---
 

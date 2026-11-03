@@ -43,7 +43,11 @@ class RebootCapableDevice(abc.ABC):
 
     @abc.abstractmethod
     async def wait_for_online(self) -> None:
-        """Wait for Fuchsia device to go online."""
+        """Wait for Fuchsia device to go online.
+
+        Raises:
+            errors.FuchsiaDeviceError: If device fails to go online.
+        """
 
 
 class SuspendResumeCapableDevice(abc.ABC):
