@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 21,
+    "version": 22,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -487,6 +487,62 @@
                     }
                 },
                 "title": "DetachRequest",
+                "type": "object"
+            },
+            "DiagnoseHangRequest": {
+                "description": "Capture a hang/concurrency diagnostic snapshot of a process.",
+                "properties": {
+                    "command": {
+                        "const": "diagnose-hang",
+                        "default": "diagnose-hang",
+                        "title": "Command",
+                        "type": "string"
+                    },
+                    "last_seen_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Last Seen Seq"
+                    },
+                    "ack_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Ack Seq"
+                    },
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "description": "Target process KOID (defaults to attached process).",
+                        "title": "Pid"
+                    },
+                    "auto_resume": {
+                        "default": true,
+                        "description": "Automatically resume threads paused during snapshot (guaranteed via finally).",
+                        "title": "Auto Resume",
+                        "type": "boolean"
+                    }
+                },
+                "title": "DiagnoseHangRequest",
                 "type": "object"
             },
             "DriverListRequest": {
@@ -1827,6 +1883,7 @@
                 "console": "#/$defs/ConsoleRequest",
                 "continue": "#/$defs/ContinueRequest",
                 "detach": "#/$defs/DetachRequest",
+                "diagnose-hang": "#/$defs/DiagnoseHangRequest",
                 "driver-list": "#/$defs/DriverListRequest",
                 "evaluate": "#/$defs/EvaluateRequest",
                 "finish": "#/$defs/FinishRequest",
@@ -1870,6 +1927,9 @@
             },
             {
                 "$ref": "#/$defs/DetachRequest"
+            },
+            {
+                "$ref": "#/$defs/DiagnoseHangRequest"
             },
             {
                 "$ref": "#/$defs/DriverListRequest"
@@ -2166,6 +2226,70 @@
                 "title": "AsyncTaskNode",
                 "type": "object"
             },
+            "ClassifiedThread": {
+                "additionalProperties": false,
+                "description": "Stack and concurrency classification for a target thread.",
+                "properties": {
+                    "thread_id": {
+                        "description": "Thread KOID.",
+                        "title": "Thread Id",
+                        "type": "integer"
+                    },
+                    "name": {
+                        "description": "Thread name.",
+                        "title": "Name",
+                        "type": "string"
+                    },
+                    "classification": {
+                        "description": "Concurrency state classification: blocked_lock, blocked_ipc, port_wait, interrupt_wait, sleeping, active, or unknown.",
+                        "enum": [
+                            "blocked_lock",
+                            "blocked_ipc",
+                            "port_wait",
+                            "interrupt_wait",
+                            "sleeping",
+                            "active",
+                            "unknown"
+                        ],
+                        "title": "Classification",
+                        "type": "string"
+                    },
+                    "blocking_symbol": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "description": "Top blocking syscall or synchronization primitive symbol, if applicable.",
+                        "title": "Blocking Symbol"
+                    },
+                    "summary": {
+                        "description": "Concise human/agent-readable explanation of what this thread is doing.",
+                        "title": "Summary",
+                        "type": "string"
+                    },
+                    "top_frames": {
+                        "description": "Formatted top stack frames for this thread.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "title": "Top Frames",
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "thread_id",
+                    "name",
+                    "classification",
+                    "summary"
+                ],
+                "title": "ClassifiedThread",
+                "type": "object"
+            },
             "ConsoleResponse": {
                 "additionalProperties": false,
                 "description": "Response containing the console command output.",
@@ -2179,6 +2303,87 @@
                     "output"
                 ],
                 "title": "ConsoleResponse",
+                "type": "object"
+            },
+            "DiagnoseHangResponse": {
+                "additionalProperties": false,
+                "description": "Single-shot concurrency and hang snapshot of a process.",
+                "properties": {
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "description": "Target process KOID.",
+                        "title": "Pid"
+                    },
+                    "dwell_ms": {
+                        "default": 0.0,
+                        "description": "Total time (ms) the process was paused during the snapshot.",
+                        "title": "Dwell Ms",
+                        "type": "number"
+                    },
+                    "auto_resumed": {
+                        "default": true,
+                        "description": "Whether threads paused for the snapshot were automatically resumed.",
+                        "title": "Auto Resumed",
+                        "type": "boolean"
+                    },
+                    "summary": {
+                        "description": "High-level diagnostic findings (blocked locks, sync IPCs, async tasks, unserviced interrupts).",
+                        "items": {
+                            "type": "string"
+                        },
+                        "title": "Summary",
+                        "type": "array"
+                    },
+                    "threads": {
+                        "description": "All threads in the process classified by their current wait/execution state.",
+                        "items": {
+                            "$ref": "#/$defs/ClassifiedThread"
+                        },
+                        "title": "Threads",
+                        "type": "array"
+                    },
+                    "async_tasks": {
+                        "description": "Active async task trees in the process (from zxdb async-backtrace).",
+                        "items": {
+                            "$ref": "#/$defs/AsyncTaskNode"
+                        },
+                        "title": "Async Tasks",
+                        "type": "array"
+                    },
+                    "interrupt_handles": {
+                        "description": "Open ZX_OBJ_TYPE_INTERRUPT handles in the process.",
+                        "items": {
+                            "$ref": "#/$defs/HandleEntry"
+                        },
+                        "title": "Interrupt Handles",
+                        "type": "array"
+                    },
+                    "channel_handles": {
+                        "description": "Open ZX_OBJ_TYPE_CHANNEL handles in the process.",
+                        "items": {
+                            "$ref": "#/$defs/HandleEntry"
+                        },
+                        "title": "Channel Handles",
+                        "type": "array"
+                    },
+                    "port_handles": {
+                        "description": "Open ZX_OBJ_TYPE_PORT handles in the process.",
+                        "items": {
+                            "$ref": "#/$defs/HandleEntry"
+                        },
+                        "title": "Port Handles",
+                        "type": "array"
+                    }
+                },
+                "title": "DiagnoseHangResponse",
                 "type": "object"
             },
             "DriverHostEntry": {
@@ -3207,6 +3412,9 @@
                     },
                     {
                         "$ref": "#/$defs/TracepointResponse"
+                    },
+                    {
+                        "$ref": "#/$defs/DiagnoseHangResponse"
                     },
                     {
                         "additionalProperties": true,

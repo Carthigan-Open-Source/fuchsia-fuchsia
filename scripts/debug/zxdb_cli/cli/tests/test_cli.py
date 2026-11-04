@@ -25,6 +25,7 @@ from shared.protocol.attach import AttachRequest
 from shared.protocol.break_request import BreakRequest
 from shared.protocol.console import ConsoleRequest
 from shared.protocol.continue_request import ContinueRequest
+from shared.protocol.diagnose_hang import DiagnoseHangRequest
 from shared.protocol.driver_list import DriverListRequest
 from shared.protocol.evaluate import EvaluateRequest
 from shared.protocol.finish import FinishRequest
@@ -1371,6 +1372,15 @@ class TestCLI(unittest.IsolatedAsyncioTestCase):
             exit_code = await main(["attach", "xhci", "--driver", "xhci.cm"])
             self.assertEqual(exit_code, 1)
             mock_send.assert_not_called()
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            ["diagnose-hang", "-p", "48291", "--no-auto-resume"]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            DiagnoseHangRequest(pid=48291, auto_resume=False)
+        )
 
 
 class TestSendCommand(unittest.IsolatedAsyncioTestCase):

@@ -33,6 +33,12 @@ from shared.protocol.break_request import BreakRequest
 from shared.protocol.console import ConsoleRequest, ConsoleResponse
 from shared.protocol.continue_request import ContinueRequest
 from shared.protocol.detach import DetachRequest
+from shared.protocol.diagnose_hang import (
+    ClassifiedThread,
+    DiagnoseHangRequest,
+    DiagnoseHangResponse,
+    ThreadHangClassification,
+)
 from shared.protocol.driver_list import (
     DriverHostEntry,
     DriverListRequest,
@@ -91,6 +97,7 @@ RequestType = Annotated[
     | ConsoleRequest
     | ContinueRequest
     | DetachRequest
+    | DiagnoseHangRequest
     | DriverListRequest
     | EvaluateRequest
     | FinishRequest
@@ -126,6 +133,7 @@ ResponseType = (
     | MemReadResponse
     | DriverListResponse
     | TracepointResponse
+    | DiagnoseHangResponse
     | dict[str, Any]
     | None
 )
@@ -158,6 +166,10 @@ __all__ = [
     "DriverListResponse",
     "TracepointInfo",
     "TracepointResponse",
+    "ClassifiedThread",
+    "DiagnoseHangRequest",
+    "DiagnoseHangResponse",
+    "ThreadHangClassification",
     "PROTOCOL_VERSION",
     "serialize",
     "make_request",

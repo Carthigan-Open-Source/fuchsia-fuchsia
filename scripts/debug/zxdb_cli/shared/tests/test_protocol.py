@@ -21,6 +21,10 @@ from shared.protocol.break_request import BreakRequest
 from shared.protocol.console import ConsoleRequest, ConsoleResponse
 from shared.protocol.continue_request import ContinueRequest
 from shared.protocol.detach import DetachRequest
+from shared.protocol.diagnose_hang import (
+    DiagnoseHangRequest,
+    DiagnoseHangResponse,
+)
 from shared.protocol.driver_list import (
     DriverHostEntry,
     DriverListRequest,
@@ -231,6 +235,17 @@ class TestAttachRequestSchema(unittest.TestCase):
             ]
         )
         self.assertEqual(resp.driver_hosts[0].host_koid, 48291)
+
+    def test_diagnose_hang_schema(self) -> None:
+        hang_req = make_request(
+            {"command": "diagnose-hang", "pid": 48291, "auto_resume": False}
+        )
+        self.assertIsInstance(hang_req, DiagnoseHangRequest)
+        self.assertEqual(hang_req.pid, 48291)
+        self.assertFalse(hang_req.auto_resume)
+        self.assertEqual(
+            DiagnoseHangRequest.response_type, DiagnoseHangResponse
+        )
 
     def test_process_inspection_schemas(self) -> None:
         mod_req = ModulesRequest(pid=48291, filter="xhci", force_reload=True)

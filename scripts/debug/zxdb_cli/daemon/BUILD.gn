@@ -32,6 +32,7 @@ if (is_host) {
       "handlers/console.py",
       "handlers/continue_req.py",
       "handlers/detach.py",
+      "handlers/diagnose_hang.py",
       "handlers/driver_list.py",
       "handlers/evaluate.py",
       "handlers/finish.py",
