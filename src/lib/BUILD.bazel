@@ -43,6 +43,7 @@ test_suite(
         "//src/lib/cstringify:cstringify-test",
         "//src/lib/debug/test:backtrace-request-integration-test-pkg",
         "//src/lib/debug/test:backtrace-request-test-pkg",
+        "//src/lib/driver_symbols:driver-restricted-symbols-tests_test",
         "//src/lib/error/clonable_error:clonable_error_tests",
         "//src/lib/fable:fable-lib-unit-tests",
         "//src/lib/fake-clock/named-timer:tests",
