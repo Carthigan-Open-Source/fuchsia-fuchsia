@@ -7,9 +7,11 @@
 import asyncio
 import logging
 import re
+from datetime import timedelta
 
 import dhcp_testing
 import fuchsia_wlan_base_test
+from honeydew.utils.deadline import Deadline
 from legacy_access_point.ap_lib import dhcp_config
 from mobly import asserts, test_runner
 from openwrt_access_point.lib.dhcp_config import DhcpConfig, Lan
@@ -94,15 +96,34 @@ class Dhcpv4InteropBasicTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Validates that a client renews their DHCP lease."""
         ap_params = self.dhcp.setup_ap()
         LEASE_TIME = 30
+        RENEWAL_TIME_SECS = 3
+        OPT_NUM_RENEWAL_TIME = 58
         if self.openwrt_ap:
-            # The min lease time is 2m for OpenWRT AP
+            # OpenWrt dnsmasq enforces a 2m minimum lease time and a >2s
+            # minimum renewal time; force an early 3s renewal time by sending
+            # the DHCP renewal time option (58) directly.
             LEASE_TIME = 120
             self.openwrt_ap.dhcp.start_dhcp(
-                config=DhcpConfig(lan=Lan(lease_time=f"{LEASE_TIME}s"))
+                config=DhcpConfig(
+                    lan=Lan(
+                        lease_time=f"{LEASE_TIME}s",
+                        dhcp_options_force=[
+                            f"{OPT_NUM_RENEWAL_TIME},{RENEWAL_TIME_SECS}"
+                        ],
+                    )
+                )
             )
         elif self.access_point:
+            # Keep default requested options (1, 3, 6) when forcing Option 58.
             subnet_conf = dhcp_config.Subnet(
-                subnet=ap_params.network, router=ap_params.ip
+                subnet=ap_params.network,
+                router=ap_params.ip,
+                additional_options={
+                    "dhcp-renewal-time": RENEWAL_TIME_SECS,
+                    "dhcp-parameter-request-list": (
+                        f"1, 3, 6, {OPT_NUM_RENEWAL_TIME}"
+                    ),
+                },
             )
             dhcp_conf = dhcp_config.DhcpConfig(
                 subnets=[subnet_conf],
@@ -118,22 +139,42 @@ class Dhcpv4InteropBasicTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self.dut.wlan_policy.connect(ap_params.ssid, security)
         ip = await self.dhcp.get_device_ipv4_addr()
 
-        SLEEP_TIME = LEASE_TIME + 3
-        _LOGGER.info("Sleeping %ss to await DHCP renewal", SLEEP_TIME)
-        await asyncio.sleep(SLEEP_TIME)
+        def count_requests_and_acks(logs: str) -> tuple[int, int]:
+            # Example log lines:
+            # DHCPREQUEST for 192.168.9.2 from 01:23:45:67:89:ab via wlan1
+            # DHCPACK on 192.168.9.2 to 01:23:45:67:89:ab via wlan1
+            escaped_ip = re.escape(str(ip))
+            requests = len(re.findall(rf"DHCPREQUEST.*{escaped_ip}", logs))
+            acks = len(re.findall(rf"DHCPACK.*{escaped_ip}", logs))
+            return requests, acks
 
-        dhcp_logs = self.dhcp.get_dhcp_logs()
-
-        # Fuchsia renews at LEASE_TIME / 2, so there should be at least 2 DHCPREQUESTs in logs.
-        # The log lines look like:
-        # INFO dhcpd[17385]: DHCPREQUEST for 192.168.9.2 from 01:23:45:67:89:ab via wlan1
-        # INFO dhcpd[17385]: DHCPACK on 192.168.9.2 to 01:23:45:67:89:ab via wlan1
-        request_matches = len(
-            re.findall(rf"DHCPREQUEST.*{re.escape(str(ip))}", dhcp_logs)
+        # Snapshot post-bind counts to ignore initial REQUESTING retransmits.
+        baseline_logs = self.dhcp.get_dhcp_logs()
+        baseline_requests, baseline_acks = count_requests_and_acks(
+            baseline_logs
         )
-        asserts.assert_true(
-            request_matches >= 2,
-            f"Not enough DHCP renewals in logs: {dhcp_logs}\n",
+
+        # Poll until a post-bind renewal DHCPREQUEST + DHCPACK arrives (~2s).
+        deadline = Deadline.from_timeout(timedelta(seconds=LEASE_TIME + 3))
+        while True:
+            dhcp_logs = self.dhcp.get_dhcp_logs()
+            request_matches, ack_matches = count_requests_and_acks(dhcp_logs)
+            if (
+                request_matches > baseline_requests
+                and ack_matches > baseline_acks
+            ) or deadline.is_due():
+                break
+            await asyncio.sleep(1)
+
+        asserts.assert_greater(
+            request_matches,
+            baseline_requests,
+            f"Expected DHCP renewal DHCPREQUEST after binding ({baseline_requests=}): {dhcp_logs}\n",
+        )
+        asserts.assert_greater(
+            ack_matches,
+            baseline_acks,
+            f"Expected DHCP renewal DHCPACK after binding ({baseline_acks=}): {dhcp_logs}\n",
         )
 
     async def test_no_dhcp_server_started(self) -> None:
