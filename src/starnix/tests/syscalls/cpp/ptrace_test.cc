@@ -604,6 +604,7 @@ TEST_F(PtracePokePreservesRestartTest, PokeAtSyscallExit) {
 TEST(PtraceTest, PokePreservedAcrossBackToBackStop) {
   test_helper::ForkHelper helper;
   helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
 
   int notify_pipe[2];
   SAFE_SYSCALL(pipe(notify_pipe));
@@ -612,7 +613,7 @@ TEST(PtraceTest, PokePreservedAcrossBackToBackStop) {
 
   pid_t child_pid =
       helper.RunInForkedProcess([read_fd = std::move(read_fd), write_pipe_fd = write_fd.get()] {
-        close(write_pipe_fd);
+        SAFE_SYSCALL(close(write_pipe_fd));
         char c = 0;
         ASSERT_THAT(read(read_fd.get(), &c, 1), SyscallSucceedsWithValue(1));
         ASSERT_EQ('x', c);
@@ -623,6 +624,10 @@ TEST(PtraceTest, PokePreservedAcrossBackToBackStop) {
   // PTRACE_SEIZE attaches without delivering a SIGSTOP, allowing us to use PTRACE_INTERRUPT
   // to cleanly stop the tracee while it is blocked in a syscall.
   ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+
+  // Wait for the child to block in read() before interrupting it so that we do not stop it in
+  // user space where the scratch register may hold a live caller-saved value.
+  ASSERT_TRUE(test_helper::WaitUntilBlocked(child_pid, true));
 
   // Interrupt and stop the tracee while it is blocked in read().
   ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
