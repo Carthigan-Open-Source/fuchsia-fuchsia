@@ -121,7 +121,9 @@ def _rustc_dylib_impl(
     if public_deps:
         kwargs["link_deps"] = (kwargs.get("link_deps") or []) + public_deps
     if lint_config == None:
-        lint_config = "//build/config/rust/lints:clippy_warn_production"
+        lint_config = (
+            "//build/config/rust/lints:clippy_warn_default" if kwargs.get("testonly") else "//build/config/rust/lints:clippy_warn_production"
+        )
         test_lint_config = "//build/config/rust/lints:clippy_warn_default"
     else:
         test_lint_config = lint_config
@@ -209,7 +211,8 @@ prevents static archives bundled into the dylib from being relinked into
 dependents.
 
 The default lint_config value is //build/config/rust/lints:clippy_warn_production
-for the target, and //build/config/rust/lints:clippy_warn_default for the test target.
+for non-testonly targets, and //build/config/rust/lints:clippy_warn_default when
+testonly = True is set on the target or for the generated test target.
 If specified by the caller, lint_config is applied to both main and test targets.
 
 Also used to allow easier syncing between Bazel and GN targets, where this

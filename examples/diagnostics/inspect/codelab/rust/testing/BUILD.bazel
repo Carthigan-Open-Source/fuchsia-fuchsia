@@ -11,12 +11,6 @@ rustc_library(
     testonly = True,
     srcs = ["src/lib.rs"],
     edition = "2024",
-    # TODO(https://fxbug.dev/543568916): rustc_library.bzl defaults lint_config
-    # to clippy_warn_production even when testonly = True, whereas GN
-    # rustc_artifact.gni skips clippy_warn_production on testonly = true
-    # targets.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     visibility = ["//examples/diagnostics/inspect/codelab/rust:__subpackages__"],
     deps = [
         "//examples/diagnostics/inspect/codelab/fidl:fuchsia.examples.inspect_rust",

@@ -22,12 +22,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
-    # TODO(https://fxbug.dev/570694755): rustc_binary.bzl defaults lint_config
-    # to clippy_warn_production even when testonly = True, whereas GN
-    # rustc_artifact.gni skips clippy_warn_production on testonly = true
-    # targets.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.net.policy.properties:fuchsia.net.policy.properties_rust",

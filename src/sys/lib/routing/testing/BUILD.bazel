@@ -22,8 +22,6 @@ rustc_library(
         "src/storage_admin.rs",
     ],
     edition = "2024",
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:async-trait",
     ],

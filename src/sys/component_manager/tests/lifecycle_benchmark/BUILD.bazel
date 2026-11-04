@@ -17,8 +17,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     crate_name = "component_lifecycle_benchmark",
     edition = "2024",
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",

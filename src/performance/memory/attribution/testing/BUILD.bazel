@@ -12,8 +12,6 @@ rustc_library(
     srcs = ["src/lib.rs"],
     crate_name = "attribution_testing",
     edition = "2024",
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     visibility = [
         "//examples/components/runner/colocated/integration_tests:__pkg__",
         "//src/starnix/tests/memory_attribution:__pkg__",

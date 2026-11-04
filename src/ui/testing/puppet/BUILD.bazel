@@ -26,9 +26,6 @@ rustc_library(
     ],
     crate_name = "ui_puppet_lib",
     edition = "2024",
-    # TODO(https://fxbug.dev/543568916): bazel2gn does not support lint_config on testonly targets.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     deps = [
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
         "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
@@ -55,9 +52,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     crate_name = "ui_puppet_bin",
     edition = "2024",
-    # TODO(https://fxbug.dev/543568916): bazel2gn does not support lint_config on testonly targets.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     tags = ["manual"],
     deps = [
         ":lib",

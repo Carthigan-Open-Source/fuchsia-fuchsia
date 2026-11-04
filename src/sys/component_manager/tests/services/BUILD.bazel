@@ -96,8 +96,6 @@ rustc_binary(
     srcs = ["src/multi_instance_echo_service.rs"],
     crate_root = "src/multi_instance_echo_service.rs",
     edition = "2024",
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     deps = [
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",

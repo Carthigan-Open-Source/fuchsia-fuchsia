@@ -32,8 +32,6 @@ rustc_binary(
     crate_name = "nested_reporter",
     crate_root = "nested/reporter.rs",
     edition = "2024",
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     visibility = ["//src/sys/component_manager/tests/events:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",

@@ -22,11 +22,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     crate_name = "mock",
     edition = "2024",
-    # TODO(https://fxbug.dev/570694755): GN `rustc_binary` uses
-    # `clippy_warn_default` when `testonly = true`, while Bazel defaults to
-    # `clippy_warn_production`.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
