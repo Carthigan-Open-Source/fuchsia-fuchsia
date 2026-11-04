@@ -21,6 +21,7 @@
 #include "src/lib/files/directory.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
+#include "src/lib/fxl/strings/string_number_conversions.h"
 
 namespace forensics {
 namespace feedback_data {
@@ -204,19 +205,21 @@ fit::result<ReaderError, std::string> Concatenate(const std::string& logs_dir,
     return fit::error(ReaderError::kIoError);
   }
 
-  std::vector<std::string> file_names;
-  files::ReadDirContents(logs_dir, &file_names);
+  std::vector<std::string> dir_contents;
+  files::ReadDirContents(logs_dir, &dir_contents);
 
-  // Remove the current directory from the files.
-  file_names.erase(std::remove(file_names.begin(), file_names.end(), "."), file_names.end());
+  // Only read the files the writer created, which are named after their number.
+  std::vector<size_t> file_nums;
+  for (const std::string& fname : dir_contents) {
+    size_t file_num = 0;
+    if (fxl::StringToNumberWithError(fname, &file_num)) {
+      file_nums.push_back(file_num);
+    }
+  }
 
   // Sort the files based on the number the previous writer assigned them. The lower the number,
   // the older the file.
-  std::sort(file_names.begin(), file_names.end(),
-            [](const std::string& lhs, const std::string& rhs) {
-              return std::strtoull(lhs.c_str(), nullptr, /*base=*/10) <
-                     std::strtoull(rhs.c_str(), nullptr, /*base=*/10);
-            });
+  std::sort(file_nums.begin(), file_nums.end());
 
   std::string uncompressed_log;
   uncompressed_log.reserve(max_decompressed_size.ToBytes());
@@ -225,8 +228,8 @@ fit::result<ReaderError, std::string> Concatenate(const std::string& logs_dir,
   buffer.reserve(max_decompressed_size.ToBytes());
 
   uint64_t total_compressed_log_size{0};
-  for (const std::string& fname : file_names) {
-    const std::string path = files::JoinPath(logs_dir, fname);
+  for (const size_t file_num : file_nums) {
+    const std::string path = files::JoinPath(logs_dir, std::to_string(file_num));
     if (!files::ReadFileToString(path, &buffer)) {
       continue;
     }

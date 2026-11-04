@@ -307,6 +307,23 @@ TEST(ReaderTest, PreservesSingleLineLog) {
   EXPECT_EQ(*result, message);
 }
 
+TEST(ReaderTest, IgnoresNonNumericFiles) {
+  files::ScopedTempDir temp_dir;
+
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 1u),
+                               "[15604.000][07559][07687][] INFO: line 0\n"));
+  EXPECT_TRUE(files::WriteFile(files::JoinPath(temp_dir.path(), "invalid_file.log"),
+                               "[99999.000][07559][07687][] INFO: invalid\n"));
+
+  float compression_ratio;
+  IdentityDecoder decoder;
+
+  const fit::result<ReaderError, std::string> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, "[15604.000][07559][07687][] INFO: line 0\n");
+}
+
 }  // namespace
 }  // namespace system_log_recorder
 }  // namespace feedback_data
