@@ -61,6 +61,7 @@ if (is_host) {
       # unmigrated plugins in `plugin_deps` above.
       ":ffx_target_tests",
       "list/target_formatter:target_formatter_test",
+      "package:tests",
 
       # Plugins migrated to Bazel define standalone unit test targets that are
       # not aggregated by `:ffx_target_tests`.
@@ -69,10 +70,10 @@ if (is_host) {
       "get-time:tests",
       "log-message:tests",
       "off:tests",
-      "package:tests",
       "remove:tests",
       "screenshot:tests",
       "show:tests",
+      "snapshot:tests",
       "ssh:tests",
       "wipe:tests",
     ]

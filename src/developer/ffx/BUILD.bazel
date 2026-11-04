@@ -120,6 +120,7 @@ test_suite(
         "//src/developer/ffx/plugins/target/repository/rule/replace:ffx_target_repository_rule_replace_test",
         "//src/developer/ffx/plugins/target/screenshot:ffx_target_screenshot_test",
         "//src/developer/ffx/plugins/target/show:ffx_target_show_test",
+        "//src/developer/ffx/plugins/target/snapshot:ffx_snapshot_test",
         "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_args_test",
         "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_test",
         "//src/developer/ffx/plugins/target/wipe:ffx_wipe_test",
