@@ -13,9 +13,13 @@ use selinux_policy_derive::{Parse, Serialize, Validate};
 use zerocopy::{ByteEq, ByteHash, Immutable, IntoBytes};
 
 use super::error::{ParseError, SerializeError, ValidateError};
-use super::parser::{Array, PolicyCursor, PolicyWriter};
+use super::indexed::IdAndNameIndexed;
+use super::parser::{Array, PolicyCursor, PolicyWriter, SymbolArray};
 use super::traits::{Parse, PolicyId, Serialize, Validate};
-use super::{AccessVector, ClassId, ConditionalBooleanId, Policy, TypeId, U24Index};
+use super::{
+    AccessVector, ClassId, ConditionalBoolean, ConditionalBooleanId, Policy, TypeId, TypeSet,
+    U24Index,
+};
 
 /// Flag bit for standard `allow` rules.
 const AV_ALLOW_RULE_FLAG: u16 = 0x1;
@@ -361,8 +365,22 @@ pub struct RuleKey {
 
 impl RuleKey {
     /// Constructs a [`RuleKey`] for the specified source domain, target domain, and security class.
-    fn new(source_type: TypeId, target_type: TypeId, class: ClassId) -> Self {
+    pub(super) fn new(source_type: TypeId, target_type: TypeId, class: ClassId) -> Self {
         Self { source_type, target_type, class }
+    }
+
+    /// Returns `true` if this key matches `class` and any type or attribute in `source_types` and
+    /// `target_types`.
+    #[inline]
+    pub(super) fn matches(
+        &self,
+        source_types: &TypeSet,
+        target_types: &TypeSet,
+        class: ClassId,
+    ) -> bool {
+        self.class == class
+            && source_types.contains(self.source_type)
+            && target_types.contains(self.target_type)
     }
 
     /// Hashes this [`RuleKey`].
@@ -464,20 +482,15 @@ impl AccessDecision {
     }
 }
 
-/// Lookup table for SELinux rules, optimized for fast queries. It maps a [`RuleKey`]
-/// (source, target, class) to matching rules.
+/// Sequence of SELinux access vector rules grouped by payload type while preserving on-wire rule
+/// order for serialization.
 ///
 /// Rules are grouped into three contiguous arrays based on their payload struct:
 /// 1. [`AccessRule`] (`av_rules`): allow, auditallow, dontaudit.
 /// 2. [`TypeRule`] (`type_rules`): transitions.
 /// 3. [`XpermRule`] (`xperm_rules`): allowxperm, auditallowxperm, dontauditxperm.
-///
-/// Three corresponding [`HashTable`]s map [`RuleKey`]s to the index of the **first** matching rule.
-/// Lookups return an iterator that starts at that index and yields rules until the
-/// key changes. This works because binary policies guarantee rules for the same key
-/// are contiguous.
 #[derive(Debug, Clone)]
-struct AccessVectorRules {
+pub(super) struct AccessVectorRules {
     av_rules: Box<[AccessRule]>,
     type_rules: Box<[TypeRule]>,
     xperm_rules: Box<[XpermRule]>,
@@ -485,10 +498,43 @@ struct AccessVectorRules {
 }
 
 impl AccessVectorRules {
-    /// Returns the standard access vector rules.
-    #[cfg(test)]
-    fn av_rules(&self) -> &[AccessRule] {
+    /// Returns the standard [`AccessRule`] slice.
+    pub(super) fn av_rules(&self) -> &[AccessRule] {
         &self.av_rules
+    }
+
+    /// Returns the [`TypeRule`] slice (type transition, change, and member rules).
+    pub(super) fn type_rules(&self) -> &[TypeRule] {
+        &self.type_rules
+    }
+
+    /// Returns the [`XpermRule`] slice (extended permission rules).
+    fn xperm_rules(&self) -> &[XpermRule] {
+        &self.xperm_rules
+    }
+
+    /// Returns `true` if all rules in this rule set have `enabled == expected`.
+    fn all_enabled(&self, expected: bool) -> bool {
+        self.av_rules.iter().all(|rule| rule.enabled == expected)
+            && self.type_rules.iter().all(|rule| rule.enabled == expected)
+            && self.xperm_rules.iter().all(|rule| rule.enabled == expected)
+    }
+
+    /// Sets the `enabled` flag on all rules in this rule set.
+    ///
+    /// Although permission queries select the active conditional branch via
+    /// [`ConditionalNode::active_rules`], updating the per-rule `enabled` flag ensures that
+    /// re-serializing the binary policy emits the expected `AV_ENABLED_RULE_FLAG` header bit.
+    fn set_enabled(&mut self, enabled: bool) {
+        for rule in self.av_rules.iter_mut() {
+            rule.enabled = enabled;
+        }
+        for rule in self.type_rules.iter_mut() {
+            rule.enabled = enabled;
+        }
+        for rule in self.xperm_rules.iter_mut() {
+            rule.enabled = enabled;
+        }
     }
 }
 
@@ -605,7 +651,7 @@ impl Validate for AccessVectorRules {
 /// Binary policies guarantee that rules for the same key in the global table are contiguous.
 /// Three corresponding [`HashTable`]s map [`RuleKey`]s to the index of the **first** matching rule.
 /// Lookups return an iterator that starts at that index and yields rules until the key changes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IndexedAccessVectorRules {
     rules: AccessVectorRules,
     av_table: HashTable<U24Index>,
@@ -731,33 +777,37 @@ fn build_index<R: HasRuleKey>(rules: &[R]) -> Result<HashTable<U24Index>, ParseE
     Ok(table)
 }
 
-/// Expression element kind bit for boolean variable operands.
+/// Expression element kind for boolean variable operands.
 const COND_EXPR_BOOL: u32 = 1;
-/// Expression element kind bit for unary NOT operator.
+/// Expression element kind for unary NOT (`!`) operator.
 const COND_EXPR_NOT: u32 = 2;
-/// Expression element kind bit for binary OR operator.
+/// Expression element kind for binary OR (`||`) operator.
 const COND_EXPR_OR: u32 = 3;
-/// Expression element kind bit for binary AND operator.
+/// Expression element kind for binary AND (`&&`) operator.
 const COND_EXPR_AND: u32 = 4;
-/// Expression element kind bit for binary EQUALS operator.
-const COND_EXPR_EQ: u32 = 5;
-/// Expression element kind bit for binary NOT-EQUALS operator.
-const COND_EXPR_NEQ: u32 = 6;
+/// Expression element kind for binary XOR (`^`) operator.
+const COND_EXPR_XOR: u32 = 5;
+/// Expression element kind for binary EQUALS (`==`) operator.
+const COND_EXPR_EQ: u32 = 6;
+/// Expression element kind for binary NOT-EQUALS (`!=`) operator.
+const COND_EXPR_NEQ: u32 = 7;
 
 /// Individual element in a conditional boolean expression sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum ConditionalExpressionElement {
     /// Conditional boolean variable operand.
     Boolean(ConditionalBooleanId),
-    /// Unary boolean NOT operator.
+    /// Unary boolean NOT (`!`) operator.
     Not,
-    /// Binary boolean OR operator.
+    /// Binary boolean OR (`||`) operator.
     Or,
-    /// Binary boolean AND operator.
+    /// Binary boolean AND (`&&`) operator.
     And,
-    /// Binary boolean EQUALS operator.
+    /// Binary boolean XOR (`^`) operator.
+    Xor,
+    /// Binary boolean EQUALS (`==`) operator.
     Equals,
-    /// Binary boolean NOT-EQUALS operator.
+    /// Binary boolean NOT-EQUALS (`!=`) operator.
     NotEquals,
 }
 
@@ -774,6 +824,7 @@ impl Parse for ConditionalExpressionElement {
             COND_EXPR_NOT => Ok(Self::Not),
             COND_EXPR_OR => Ok(Self::Or),
             COND_EXPR_AND => Ok(Self::And),
+            COND_EXPR_XOR => Ok(Self::Xor),
             COND_EXPR_EQ => Ok(Self::Equals),
             COND_EXPR_NEQ => Ok(Self::NotEquals),
             invalid => Err(ParseError::InvalidEnumValue {
@@ -791,6 +842,7 @@ impl Serialize for ConditionalExpressionElement {
             Self::Not => (COND_EXPR_NOT, 0),
             Self::Or => (COND_EXPR_OR, 0),
             Self::And => (COND_EXPR_AND, 0),
+            Self::Xor => (COND_EXPR_XOR, 0),
             Self::Equals => (COND_EXPR_EQ, 0),
             Self::NotEquals => (COND_EXPR_NEQ, 0),
         };
@@ -810,12 +862,106 @@ impl Validate for ConditionalExpressionElement {
 }
 
 /// Parsed SELinux conditional node containing expression AST and true/false branch rule sets.
-#[derive(Clone, Debug, Parse, Serialize, Validate)]
-pub struct ConditionalNode {
+#[derive(Clone, Debug, Parse, Serialize)]
+pub(super) struct ConditionalNode {
     state: u32,
     expression_elements: Array<ConditionalExpressionElement>,
     true_rules: AccessVectorRules,
     false_rules: AccessVectorRules,
+}
+
+impl ConditionalNode {
+    /// Returns the active branch's [`AccessVectorRules`] according to the current evaluated state.
+    #[inline]
+    pub fn active_rules(&self) -> &AccessVectorRules {
+        if self.state != 0 { &self.true_rules } else { &self.false_rules }
+    }
+
+    /// Evaluates this conditional node's postfix boolean expression against `booleans`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.expression_elements` has not been validated against a policy containing
+    /// `booleans`.
+    fn evaluate(
+        &self,
+        booleans: &IdAndNameIndexed<SymbolArray<ConditionalBoolean>>,
+    ) -> Result<bool, ValidateError> {
+        let mut stack = Vec::with_capacity(self.expression_elements.len());
+        for element in self.expression_elements.iter() {
+            match element {
+                ConditionalExpressionElement::Boolean(id) => {
+                    let boolean = booleans
+                        .get_by_id(*id)
+                        .expect("validated conditional boolean ID must exist");
+                    stack.push(boolean.active());
+                }
+                ConditionalExpressionElement::Not => {
+                    let operand =
+                        stack.last_mut().ok_or(ValidateError::InvalidConditionalExpression)?;
+                    *operand = !*operand;
+                }
+                ConditionalExpressionElement::Or
+                | ConditionalExpressionElement::And
+                | ConditionalExpressionElement::Xor
+                | ConditionalExpressionElement::Equals
+                | ConditionalExpressionElement::NotEquals => {
+                    let right = stack.pop().ok_or(ValidateError::InvalidConditionalExpression)?;
+                    let left =
+                        stack.last_mut().ok_or(ValidateError::InvalidConditionalExpression)?;
+                    *left = match element {
+                        ConditionalExpressionElement::Or => *left || right,
+                        ConditionalExpressionElement::And => *left && right,
+                        ConditionalExpressionElement::Xor => *left ^ right,
+                        ConditionalExpressionElement::Equals => *left == right,
+                        ConditionalExpressionElement::NotEquals => *left != right,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        if stack.len() != 1 {
+            return Err(ValidateError::InvalidConditionalExpression);
+        }
+        Ok(stack[0])
+    }
+
+    /// Re-evaluates this conditional node against `booleans`, updating its state and rule
+    /// enabled flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` has not been validated against a policy containing `booleans`.
+    pub fn update(&mut self, booleans: &IdAndNameIndexed<SymbolArray<ConditionalBoolean>>) {
+        let active = self.evaluate(booleans).expect("validated conditional expression");
+        self.state = u32::from(active);
+        self.true_rules.set_enabled(active);
+        self.false_rules.set_enabled(!active);
+    }
+}
+
+impl Validate for ConditionalNode {
+    fn validate(&self, policy: &Policy) -> Result<(), ValidateError> {
+        self.expression_elements.validate(policy)?;
+        self.true_rules.validate(policy)?;
+        self.false_rules.validate(policy)?;
+
+        // Extended permission rules in conditional blocks were only introduced in policy
+        // version 34.
+        if !self.true_rules.xperm_rules().is_empty() || !self.false_rules.xperm_rules().is_empty() {
+            return Err(ValidateError::UnexpectedConditionalXpermRule);
+        }
+
+        let active = self.evaluate(policy.conditional_booleans())?;
+        if self.state != u32::from(active)
+            || !self.true_rules.all_enabled(active)
+            || !self.false_rules.all_enabled(!active)
+        {
+            return Err(ValidateError::InvalidConditionalNodeState);
+        }
+
+        Ok(())
+    }
 }
 
 /// On-wire header identifying the source, target, class, and rule flags of an access vector rule.
@@ -1007,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn test_conditional_nodes() {
+    fn test_conditional_node_validation() {
         let policy_bytes =
             include_bytes!("../../testdata/composite_policies/compiled/conditional_policy");
         let policy = Policy::parse_and_validate(policy_bytes);
@@ -1022,6 +1168,75 @@ mod tests {
         assert_eq!(nodes[2].false_rules.av_rules().len(), 0);
         assert_eq!(nodes[3].true_rules.av_rules().len(), 1);
         assert_eq!(nodes[3].false_rules.av_rules().len(), 0);
+
+        let first = ConditionalExpressionElement::Boolean(
+            policy.conditional_booleans().get_by_name(b"test_cond_first").unwrap().id(),
+        );
+        let second = ConditionalExpressionElement::Boolean(
+            policy.conditional_booleans().get_by_name(b"test_cond_second").unwrap().id(),
+        );
+        let third = ConditionalExpressionElement::Boolean(
+            policy.conditional_booleans().get_by_name(b"test_cond_third").unwrap().id(),
+        );
+
+        let mut node = policy.conditional_nodes[1].clone();
+
+        // Empty expression is invalid.
+        node.expression_elements = Vec::new().into();
+        assert_eq!(node.validate(&policy), Err(ValidateError::InvalidConditionalExpression));
+
+        // Unary NOT on an empty stack is invalid.
+        node.expression_elements = vec![ConditionalExpressionElement::Not].into();
+        assert_eq!(node.validate(&policy), Err(ValidateError::InvalidConditionalExpression));
+
+        // Binary operators with fewer than two operands on the stack are invalid.
+        for binary_op in [
+            ConditionalExpressionElement::Or,
+            ConditionalExpressionElement::And,
+            ConditionalExpressionElement::Xor,
+            ConditionalExpressionElement::Equals,
+            ConditionalExpressionElement::NotEquals,
+        ] {
+            node.expression_elements = vec![first, binary_op].into();
+            assert_eq!(node.validate(&policy), Err(ValidateError::InvalidConditionalExpression));
+        }
+
+        // Expression leaving more than one value on the stack is invalid.
+        node.expression_elements = vec![first, second].into();
+        assert_eq!(node.validate(&policy), Err(ValidateError::InvalidConditionalExpression));
+
+        // Unknown boolean ID is rejected.
+        let invalid_bool = ConditionalExpressionElement::Boolean(
+            ConditionalBooleanId::from_u32(999).expect("nonzero boolean id"),
+        );
+        node.expression_elements = vec![invalid_bool].into();
+        assert_eq!(
+            node.validate(&policy),
+            Err(ValidateError::UnknownId { kind: "conditional boolean", id: 999 })
+        );
+
+        // Node state or rule enabled flags not matching the evaluated expression is rejected.
+        node.expression_elements =
+            vec![first, third, ConditionalExpressionElement::NotEquals].into();
+        assert_eq!(node.validate(&policy), Err(ValidateError::InvalidConditionalNodeState));
+        node.update(policy.conditional_booleans());
+        assert_eq!(node.validate(&policy), Ok(()));
+
+        // Extended permission rules inside conditional nodes are rejected.
+        let type_id = policy.types().get_by_name(b"test_cond_source_t").unwrap().id();
+        let class_id = policy.classes().get_by_name(b"file").unwrap().id();
+        node.true_rules.xperm_rules = vec![XpermRule {
+            key: RuleKey::new(type_id, type_id, class_id),
+            kind: RuleKind::AllowXperm,
+            extended_permissions: ExtendedPermissions {
+                xperms_type: XPERMS_TYPE_IOCTL_PREFIX_AND_POSTFIXES,
+                xperms_optional_prefix: 0x12,
+                xperms_bitmap: XpermsBitmap::NONE,
+            },
+            enabled: false,
+        }]
+        .into_boxed_slice();
+        assert_eq!(node.validate(&policy), Err(ValidateError::UnexpectedConditionalXpermRule));
     }
 
     #[test]

@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 use super::rules::{
-    ExtendedPermissions, HasRuleKey, RuleKind, XPERMS_TYPE_IOCTL_PREFIX_AND_POSTFIXES,
-    XPERMS_TYPE_IOCTL_PREFIXES, XPERMS_TYPE_NLMSG, XpermsBitmap,
+    AccessRule, ExtendedPermissions, HasRuleKey, RuleKey, RuleKind,
+    XPERMS_TYPE_IOCTL_PREFIX_AND_POSTFIXES, XPERMS_TYPE_IOCTL_PREFIXES, XPERMS_TYPE_NLMSG,
+    XpermsBitmap,
 };
 use super::traits::{HasName, HasPolicyId};
 use super::{
@@ -343,10 +344,17 @@ impl Policy {
         };
 
         let type_ = override_type.unwrap_or_else(|| {
+            let key = RuleKey::new(source.type_(), target.type_(), class.id());
             let transition = self
                 .access_vector_rules
                 .find_type_rules(source.type_(), target.type_(), class.id())
                 .find(|rule| rule.kind() == RuleKind::TypeTransition)
+                .or_else(|| {
+                    self.conditional_nodes
+                        .iter()
+                        .flat_map(|node| node.active_rules().type_rules())
+                        .find(|rule| rule.kind() == RuleKind::TypeTransition && rule.key() == key)
+                })
                 .map(|rule| rule.new_type());
             match transition {
                 Some(new_type) => new_type,
@@ -429,15 +437,27 @@ impl Policy {
         let source_attributes = &self.type_attribute_maps[source];
         let target_attributes = &self.type_attribute_maps[target];
 
+        let mut apply_rule = |rule: &AccessRule| match rule.kind() {
+            RuleKind::Allow => computed_access_vector |= rule.access_vector(),
+            RuleKind::AuditAllow => computed_audit_allow |= rule.access_vector(),
+            RuleKind::DontAudit => computed_audit_deny &= rule.access_vector(),
+            _ => {}
+        };
+
         for source in source_attributes.iter() {
             for target in target_attributes.iter() {
                 for rule in self.access_vector_rules.find_av_rules(source, target, class.id()) {
-                    match rule.kind() {
-                        RuleKind::Allow => computed_access_vector |= rule.access_vector(),
-                        RuleKind::AuditAllow => computed_audit_allow |= rule.access_vector(),
-                        RuleKind::DontAudit => computed_audit_deny &= rule.access_vector(),
-                        _ => {}
-                    }
+                    apply_rule(rule);
+                }
+            }
+        }
+        // Conditional branches typically contain only a small number of rules and binary policies
+        // do not guarantee that rules sharing a key in a conditional list are contiguous, so scan
+        // active conditional rules linearly rather than indexing them.
+        for node in self.conditional_nodes.as_ref() {
+            for rule in node.active_rules().av_rules() {
+                if rule.key().matches(source_attributes, target_attributes, class.id()) {
+                    apply_rule(rule);
                 }
             }
         }

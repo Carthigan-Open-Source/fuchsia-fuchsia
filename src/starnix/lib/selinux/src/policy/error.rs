@@ -66,6 +66,10 @@ pub enum ParseError {
 /// Errors that may be encountered validating a binary policy.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ValidateError {
+    #[error("invalid sequence of elements in conditional expression")]
+    InvalidConditionalExpression,
+    #[error("conditional node state or rule enabled flags do not match evaluated expression")]
+    InvalidConditionalNodeState,
     #[error("invalid sequence of terms in constraint expression")]
     InvalidConstraintTermSequence,
     #[error("invalid extended permissions type: {value}")]
@@ -102,6 +106,8 @@ pub enum ValidateError {
     OutOfOrderExtensibleBitmapItems { found_start_bit: u32, min_start: u32 },
     #[error("referenced common symbol {name:?} is not defined")]
     UndefinedCommonSymbol { name: BString },
+    #[error("unexpected extended permission rule in conditional node")]
+    UnexpectedConditionalXpermRule,
     #[error("undefined {kind} Id value {id}")]
     UnknownId { kind: &'static str, id: u32 },
 }

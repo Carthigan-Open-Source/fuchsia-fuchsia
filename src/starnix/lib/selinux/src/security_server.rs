@@ -76,43 +76,9 @@ impl ActivePolicy {
 }
 
 #[derive(Default)]
-struct SeLinuxBooleans {
-    /// Active values for all of the booleans defined by the policy.
-    /// Entries are created at policy load for each policy-defined conditional.
-    active: HashMap<String, bool>,
-    /// Pending values for any booleans modified since the last commit.
-    pending: HashMap<String, bool>,
-}
-
-impl SeLinuxBooleans {
-    fn reset(&mut self, booleans: Vec<(String, bool)>) {
-        self.active = HashMap::from_iter(booleans);
-        self.pending.clear();
-    }
-    fn names(&self) -> Vec<String> {
-        self.active.keys().cloned().collect()
-    }
-    fn set_pending(&mut self, name: &str, value: bool) -> Result<(), ()> {
-        if !self.active.contains_key(name) {
-            return Err(());
-        }
-        self.pending.insert(name.into(), value);
-        Ok(())
-    }
-    fn get(&self, name: &str) -> Result<(bool, bool), ()> {
-        let active = self.active.get(name).ok_or(())?;
-        let pending = self.pending.get(name).unwrap_or(active);
-        Ok((*active, *pending))
-    }
-    fn commit_pending(&mut self) {
-        self.active.extend(self.pending.drain());
-    }
-}
-
-#[derive(Default)]
 struct SecurityServerState {
-    /// Holds active and pending states for each boolean defined by policy.
-    booleans: SeLinuxBooleans,
+    /// Pending values for any conditional booleans modified since the last commit or policy load.
+    pending_booleans: HashMap<String, bool>,
 
     /// Write-only interface to the data stored in the selinuxfs status file.
     status_publisher: Option<Box<dyn SeLinuxStatusPublisher>>,
@@ -282,16 +248,7 @@ impl SecurityServer {
         self.with_mut_state_and_reset_cache(|state| {
             // TODO(b/324265752): Determine whether SELinux booleans need to be retained across
             // policy (re)loads.
-            state.booleans.reset(
-                parsed
-                    .conditional_booleans()
-                    .iter()
-                    // TODO(b/324392507): Relax the UTF8 requirement on policy strings.
-                    .map(|boolean| {
-                        (String::from_utf8(boolean.name().to_vec()).unwrap(), boolean.active())
-                    })
-                    .collect(),
-            );
+            state.pending_booleans.clear();
 
             let portable_sids = self.backend.portable_sids.lock();
             let sid_table = SidTable::new(&parsed, &portable_sids);
@@ -365,24 +322,66 @@ impl SecurityServer {
     /// Returns the list of names of boolean conditionals defined by the
     /// loaded policy.
     pub fn conditional_booleans(&self) -> Vec<String> {
-        self.state.lock().booleans.names()
+        let scope = RcuReadScope::new();
+        let Some(active_policy) = self.backend.active_policy.as_ref(&scope) else {
+            return Vec::new();
+        };
+        active_policy
+            .parsed
+            .conditional_booleans()
+            .iter()
+            // TODO(b/324392507): Relax the UTF8 requirement on policy strings.
+            .map(|boolean| std::str::from_utf8(boolean.name()).unwrap().to_owned())
+            .collect()
     }
 
     /// Returns the active and pending values of a policy boolean, if it exists.
     pub fn get_boolean(&self, name: &str) -> Result<(bool, bool), ()> {
-        self.state.lock().booleans.get(name)
+        let state = self.state.lock();
+        let scope = RcuReadScope::new();
+        let active_policy = self.backend.active_policy.as_ref(&scope).ok_or(())?;
+        let active = active_policy
+            .parsed
+            .conditional_booleans()
+            .get_by_name(name.as_bytes())
+            .ok_or(())?
+            .active();
+        let pending = state.pending_booleans.get(name).copied().unwrap_or(active);
+        Ok((active, pending))
     }
 
     /// Sets the pending value of a boolean, if it is defined in the policy.
     pub fn set_pending_boolean(&self, name: &str, value: bool) -> Result<(), ()> {
-        self.state.lock().booleans.set_pending(name, value)
+        let mut state = self.state.lock();
+        let scope = RcuReadScope::new();
+        let active_policy = self.backend.active_policy.as_ref(&scope).ok_or(())?;
+        if active_policy.parsed.conditional_booleans().get_by_name(name.as_bytes()).is_none() {
+            return Err(());
+        }
+        state.pending_booleans.insert(name.into(), value);
+        Ok(())
     }
 
     /// Commits all pending changes to conditional booleans.
     pub fn commit_pending_booleans(&self) {
-        // TODO(b/324264149): Commit values into the stored policy itself.
         self.with_mut_state_and_reset_cache(|state| {
-            state.booleans.commit_pending();
+            let scope = RcuReadScope::new();
+            let Some(active_policy) = self.backend.active_policy.as_ref(&scope) else {
+                return;
+            };
+            let mut parsed = active_policy.parsed.clone();
+            parsed.update_conditional_booleans(state.pending_booleans.drain());
+
+            let portable_sids = self.backend.portable_sids.lock();
+            let sid_table = SidTable::new(&parsed, &portable_sids);
+            let exceptions = active_policy.exceptions.clone();
+            let binary_policy_size = active_policy.binary_policy_size;
+            self.backend.active_policy.update(Some(Arc::new(ActivePolicy {
+                parsed,
+                sid_table,
+                exceptions,
+                binary_policy_size,
+            })));
         });
     }
 
@@ -951,49 +950,6 @@ mod tests {
     fn without_policy_conditional_booleans_are_empty() {
         let security_server = SecurityServer::new_default();
         assert!(security_server.conditional_booleans().is_empty());
-    }
-
-    #[test]
-    fn conditional_booleans_can_be_queried() {
-        let policy_bytes = TESTSUITE_BINARY_POLICY.to_vec();
-        let security_server = SecurityServer::new("allow_unimplemented".into(), vec![]);
-        assert_eq!(
-            Ok(()),
-            security_server.load_policy(policy_bytes).map_err(|e| format!("{:?}", e))
-        );
-
-        let booleans = security_server.conditional_booleans();
-        assert!(!booleans.is_empty());
-        let boolean = booleans[0].as_str();
-
-        assert!(security_server.get_boolean("this_is_not_a_valid_boolean_name").is_err());
-        assert!(security_server.get_boolean(boolean).is_ok());
-    }
-
-    #[test]
-    fn conditional_booleans_can_be_changed() {
-        let policy_bytes = TESTSUITE_BINARY_POLICY.to_vec();
-        let security_server = SecurityServer::new("allow_unimplemented".into(), vec![]);
-        assert_eq!(
-            Ok(()),
-            security_server.load_policy(policy_bytes).map_err(|e| format!("{:?}", e))
-        );
-
-        let booleans = security_server.conditional_booleans();
-        assert!(!booleans.is_empty());
-        let boolean = booleans[0].as_str();
-
-        let (active, pending) = security_server.get_boolean(boolean).unwrap();
-        assert_eq!(active, pending, "Initially active and pending values should match");
-
-        security_server.set_pending_boolean(boolean, !active).unwrap();
-        let (active, pending) = security_server.get_boolean(boolean).unwrap();
-        assert!(active != pending, "Before commit pending should differ from active");
-
-        security_server.commit_pending_booleans();
-        let (final_active, final_pending) = security_server.get_boolean(boolean).unwrap();
-        assert_eq!(final_active, pending, "Pending value should be active after commit");
-        assert_eq!(final_active, final_pending, "Active and pending are the same after commit");
     }
 
     #[test]

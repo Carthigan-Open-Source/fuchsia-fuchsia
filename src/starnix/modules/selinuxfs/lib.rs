@@ -859,7 +859,7 @@ impl FsNodeOps for BooleansDirectory {
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
         let utf8_name = String::from_utf8(name.to_vec()).map_err(|_| errno!(ENOENT))?;
-        if self.security_server.conditional_booleans().contains(&utf8_name) {
+        if self.security_server.get_boolean(&utf8_name).is_ok() {
             Ok(entry.node.fs().create_node_and_allocate_node_id(
                 BooleanFile::new_node(self.security_server.clone(), utf8_name),
                 FsNodeInfo::new(mode!(IFREG, 0o644), current_task.current_fscred()),

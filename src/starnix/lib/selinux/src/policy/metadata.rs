@@ -42,7 +42,7 @@ pub enum HandleUnknown {
 }
 
 /// Magic number at the start of a SELinux policy binary.
-#[derive(Debug, Parse, Serialize)]
+#[derive(Clone, Copy, Debug, Parse, Serialize)]
 pub struct Magic {
     value: u32,
 }
@@ -57,7 +57,7 @@ impl Validate for Magic {
 }
 
 /// Signature string that identifies the policy database.
-#[derive(Debug, Parse, Serialize)]
+#[derive(Clone, Debug, Parse, Serialize)]
 pub struct Signature {
     value: ByteArray,
 }
@@ -113,7 +113,7 @@ impl Validate for PolicyVersion {
 }
 
 /// Configuration flags of the SELinux policy.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Config {
     handle_unknown: HandleUnknown,
     raw_flags: u32,
@@ -171,7 +171,7 @@ impl Validate for Config {
 }
 
 /// Element counts for registries and tables in the binary policy.
-#[derive(Debug, Parse, Serialize, Validate)]
+#[derive(Clone, Copy, Debug, Parse, Serialize, Validate)]
 pub struct Counts {
     /// Number of symbols in the symbol table.
     symbols_count: u32,

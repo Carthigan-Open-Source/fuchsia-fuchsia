@@ -325,7 +325,7 @@ impl Validate for MlsRange {
 }
 
 /// MLS sensitivity level definition in an SELinux policy.
-#[derive(Debug, Validate, HasName, HasPolicyId)]
+#[derive(Clone, Debug, Validate, HasName, HasPolicyId)]
 pub struct Sensitivity {
     id: SensitivityId,
     name: Box<[u8]>,
@@ -386,7 +386,7 @@ impl Validate for SensitivityId {
 }
 
 /// MLS category definition in an SELinux policy.
-#[derive(Debug, Validate, HasName, HasPolicyId)]
+#[derive(Clone, Debug, Validate, HasName, HasPolicyId)]
 pub struct Category {
     id: CategoryId,
     name: Box<[u8]>,

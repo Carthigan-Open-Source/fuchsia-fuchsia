@@ -83,7 +83,7 @@ const OBJECT_R_ROLE_NAME: &[u8] = b"object_r";
 const OBJECT_R_ROLE_ID: RoleId = RoleId::new(NonZeroU16::MIN);
 
 /// Top-level parsed SELinux binary policy.
-#[derive(Debug, Parse, Serialize, Validate)]
+#[derive(Clone, Debug, Parse, Serialize, Validate)]
 pub(crate) struct Policy {
     magic: Magic,
     signature: Signature,
@@ -195,6 +195,23 @@ impl Policy {
     /// Returns the conditional booleans table.
     pub fn conditional_booleans(&self) -> &IdAndNameIndexed<SymbolArray<ConditionalBoolean>> {
         &self.conditional_booleans
+    }
+
+    /// Updates the active values of the specified conditional booleans and re-evaluates which
+    /// conditional rules are active in the policy. Any boolean names not defined in the policy are
+    /// ignored.
+    pub fn update_conditional_booleans(
+        &mut self,
+        booleans: impl IntoIterator<Item = (impl AsRef<[u8]>, bool)>,
+    ) {
+        for (name, active) in booleans {
+            if let Some(boolean) = self.conditional_booleans.get_mut_by_name(name.as_ref()) {
+                boolean.set_active(active);
+            }
+        }
+        for node in self.conditional_nodes.as_mut() {
+            node.update(&self.conditional_booleans);
+        }
     }
 
     /// Returns the sensitivities table.

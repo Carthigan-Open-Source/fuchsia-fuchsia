@@ -56,6 +56,7 @@ impl<T> AsSlice for SymbolArray<T> {
 /// The order of elements in the original collection is currently retained, to
 /// allow [`IdAndNameIndexed`] to serialize the collection into exactly the same
 /// byte sequence as it was parsed from.
+#[derive(Clone)]
 pub struct IdAndNameIndexed<C> {
     container: C,
     id_to_index: Box<[Option<U24Index>]>,
@@ -143,6 +144,23 @@ where
         let hash = hash_name(&self.hasher, name);
         let idx = self.name_to_index.find(hash, |&idx| items[idx].name() == name)?;
         Some(&items[*idx])
+    }
+}
+
+impl<C> IdAndNameIndexed<C>
+where
+    C: AsSlice + AsMut<[C::Item]>,
+    C::Item: HasPolicyId + HasName,
+{
+    /// Returns a mutable reference to the item with the specified `name`, if it exists.
+    ///
+    /// Callers must not mutate the returned item's ID or name, as doing so would invalidate the
+    /// index lookup tables.
+    pub(super) fn get_mut_by_name(&mut self, name: &[u8]) -> Option<&mut C::Item> {
+        let hash = hash_name(&self.hasher, name);
+        let container = self.container.as_mut();
+        let idx = *self.name_to_index.find(hash, |&idx| container[idx].name() == name)?;
+        Some(&mut container[usize::from(idx)])
     }
 }
 

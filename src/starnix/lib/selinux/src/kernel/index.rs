@@ -24,7 +24,7 @@ type KernelPermissionIdsArray = [Option<PermissionId>; 32];
 
 /// Cached `process` class identifier and permission bitmask for `transition` and `dyntransition`
 /// checks across different roles.
-#[derive(Debug, RcuDroppable)]
+#[derive(Clone, Debug, RcuDroppable)]
 struct ProcessTransitionPermissions {
     class: ClassId,
     permissions: AccessVector,
@@ -37,7 +37,7 @@ struct ProcessTransitionPermissions {
 /// of classes that are identified by string names included in each collection entry. However,
 /// `policy_index.class(KernelClass::Process.into()).unwrap()` yields the [`Class`] entry in the
 /// policy's collection of classes without scanning by name.
-#[derive(Debug, RcuDroppable)]
+#[derive(Clone, Debug, RcuDroppable)]
 pub(crate) struct PolicyIndex {
     /// Index mapping [`KernelClass`]es to their corresponding [`ClassId`]s in the associated
     /// policy's classes collection.
@@ -235,6 +235,16 @@ impl PolicyIndex {
 
         let class_id = class.and_then(|class| self.class(class.into())).map(|class| class.id());
         self.policy.genfscon_label_for_fs_and_path(fs_type, node_path, class_id)
+    }
+
+    /// Updates the active values of the specified conditional booleans and re-evaluates which
+    /// conditional rules are active in the policy. Any boolean names not defined in the policy are
+    /// ignored.
+    pub fn update_conditional_booleans(
+        &mut self,
+        booleans: impl IntoIterator<Item = (impl AsRef<[u8]>, bool)>,
+    ) {
+        self.policy.update_conditional_booleans(booleans);
     }
 
     /// Translates the given [`AccessDecision`] to a [`KernelAccessDecision`].

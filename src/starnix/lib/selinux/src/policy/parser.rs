@@ -362,6 +362,12 @@ impl<T> AsRef<[T]> for Array<T> {
     }
 }
 
+impl<T> AsMut<[T]> for Array<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.elements
+    }
+}
+
 impl<T: Parse> Parse for Array<T> {
     fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
         let count = u32::parse(cursor)? as usize;
@@ -383,7 +389,7 @@ impl<T: Serialize> Serialize for Array<T> {
 /// In the SELinux binary policy database, each symbol table is prefixed by a header
 /// containing a `primary_names_count` field, followed by the array of items (which itself
 /// is prefixed by an `items_count` field).
-#[derive(Debug, Parse, Serialize)]
+#[derive(Clone, Debug, Parse, Serialize)]
 pub struct SymbolArray<T> {
     /// Number of primary names in this array (excluding aliases).
     /// Included in the policy to allow allocation of index structures to be optimized.
@@ -401,6 +407,12 @@ impl<T> AsRef<[T]> for SymbolArray<T> {
 impl<T> SymbolArray<T> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.items
+    }
+}
+
+impl<T> AsMut<[T]> for SymbolArray<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.items.as_mut()
     }
 }
 

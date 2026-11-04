@@ -20,7 +20,7 @@ pub struct ConditionalBooleanTag;
 pub type ConditionalBooleanId = IdType<NonZeroU32, ConditionalBooleanTag>;
 
 /// Parsed SELinux conditional boolean definition.
-#[derive(Debug, HasName, HasPolicyId)]
+#[derive(Clone, Debug, HasName, HasPolicyId)]
 pub struct ConditionalBoolean {
     id: ConditionalBooleanId,
     active: bool,
@@ -31,6 +31,11 @@ impl ConditionalBoolean {
     /// Returns whether this conditional boolean is active (true).
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    /// Sets whether this conditional boolean is active (true).
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
     }
 }
 

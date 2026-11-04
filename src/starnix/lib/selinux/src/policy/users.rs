@@ -20,7 +20,7 @@ pub struct UserTag;
 pub type UserId = IdType<NonZeroU16, UserTag>;
 
 /// Parsed SELinux user definition.
-#[derive(Debug, Validate, HasName, HasPolicyId)]
+#[derive(Clone, Debug, Validate, HasName, HasPolicyId)]
 pub struct User {
     id: UserId,
     name: Box<[u8]>,

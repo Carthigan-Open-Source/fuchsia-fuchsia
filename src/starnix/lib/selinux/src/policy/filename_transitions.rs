@@ -16,14 +16,14 @@ use super::traits::{Parse, Serialize, Validate};
 use super::{ClassId, Policy, TypeId, U24Index};
 
 /// Output type mapping for a set of source types in a filename transition (policy version >= 33).
-#[derive(Debug, PartialEq, Eq, Parse, Serialize, Validate)]
+#[derive(Clone, Debug, PartialEq, Eq, Parse, Serialize, Validate)]
 struct FilenameTransitionItem {
     source_types: IdSet<TypeId>,
     out_type: TypeId,
 }
 
 /// Filename transition rule grouping items by target type, target class, and filename (policy version >= 33).
-#[derive(Debug, PartialEq, Eq, Parse, Serialize, Validate)]
+#[derive(Clone, Debug, PartialEq, Eq, Parse, Serialize, Validate)]
 struct FilenameTransition {
     filename: ByteArray,
     transition_type: TypeId,
@@ -66,7 +66,7 @@ fn matches_key(
 }
 
 /// Table of filename transitions parsed from policy, indexed by (target_type, target_class, filename).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FilenameTransitions {
     transitions: Array<FilenameTransition>,
     index: HashTable<U24Index>,

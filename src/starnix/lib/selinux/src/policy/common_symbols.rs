@@ -22,7 +22,7 @@ pub struct CommonSymbolTag;
 pub type CommonSymbolId = IdType<NonZeroU16, CommonSymbolTag>;
 
 /// Parsed SELinux common symbol table entry (e.g. `common file { ... }`).
-#[derive(Debug, HasName, HasPolicyId)]
+#[derive(Clone, Debug, HasName, HasPolicyId)]
 pub struct CommonSymbol {
     id: CommonSymbolId,
     name: Box<[u8]>,

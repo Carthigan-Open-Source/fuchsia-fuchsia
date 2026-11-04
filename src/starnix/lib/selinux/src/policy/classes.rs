@@ -60,7 +60,7 @@ pub enum ClassDefaultRange {
 }
 
 /// Set of rules for computing default security context fields for a class.
-#[derive(Debug, Parse, Serialize, Validate)]
+#[derive(Clone, Copy, Debug, Parse, Serialize, Validate)]
 pub struct ClassDefaults {
     default_user: ClassDefault,
     default_role: ClassDefault,
@@ -87,7 +87,7 @@ impl ClassDefaults {
 }
 
 /// Parsed SELinux object class definition, including permissions and constraints.
-#[derive(Debug, HasName, HasPolicyId)]
+#[derive(Clone, Debug, HasName, HasPolicyId)]
 pub struct Class {
     id: ClassId,
     name: Box<[u8]>,

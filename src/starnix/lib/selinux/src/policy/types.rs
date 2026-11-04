@@ -51,7 +51,7 @@ enum TypeKind {
 }
 
 /// Parsed SELinux type, containing an ID, a name, properties, and optional bounds.
-#[derive(Debug, Validate, HasPolicyId)]
+#[derive(Clone, Debug, Validate, HasPolicyId)]
 pub struct Type {
     id: TypeId,
     name: Box<[u8]>,
@@ -103,7 +103,7 @@ impl Serialize for Type {
 }
 
 /// Container for all types in the policy, providing indices for fast lookup by ID and Name.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Types {
     primary_names_count: u32,
     /// In-order list of all types, attributes, and aliases.

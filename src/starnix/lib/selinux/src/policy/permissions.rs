@@ -21,7 +21,7 @@ pub struct PermissionTag;
 pub type PermissionId = IdType<NonZeroU8, PermissionTag>;
 
 /// Parsed SELinux permission, containing a type-safe ID and a name.
-#[derive(Debug, Validate, HasName, HasPolicyId)]
+#[derive(Clone, Debug, Validate, HasName, HasPolicyId)]
 pub struct Permission {
     id: PermissionId,
     name: Box<[u8]>,
