@@ -31,7 +31,6 @@ _COMMON_DEPS = [
     "//sdk/rust/zx",
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
-    "//src/lib/shared-buffer",
     "//src/lib/trace/rust:trace",
     "//third_party/rust_crates/vendor:bstr",
     "//third_party/rust_crates/vendor:futures",

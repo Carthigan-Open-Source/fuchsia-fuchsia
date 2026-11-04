@@ -30,7 +30,6 @@ pub trait OutputBuffer {
     fn write_each(&mut self, callback: &mut OutputBufferCallback<'_>) -> Result<usize, Errno>;
 }
 
-#[derive(RcuDroppable)]
 struct Node {
     // page_data is the memory view for this page.
     page_data: SharedBuffer,
@@ -82,6 +81,14 @@ struct Node {
     // Number of active writers currently reserving or writing to this page.
     active_writers: AtomicUsize,
 }
+
+// SAFETY: Dropping a `Node` drops only atomics and `page_data`. Dropping a `SharedBuffer` issues a
+// release fence, which only orders this thread's earlier writes before its later atomic stores, so
+// running it from an RCU callback could in general weaken synchronization. Nothing relies on this
+// fence here: the pages live in a VMO private to this process, every cross-thread publication of
+// page contents goes through explicit atomics (see `active_writers` and `write_offset`), and the
+// nodes are only dropped with their `LocklessRingBuffer`, once nothing can access the pages.
+unsafe impl RcuDroppable for Node {}
 
 const FLAG_MASK: usize = 0b11 << 62;
 // Normal link between pages in the circular list.
@@ -341,12 +348,44 @@ static_assertions::const_assert!(std::mem::size_of::<usize>() == 8);
 // which is disabled, an easy value to reason about. And the ref count is the lower 63 bits.
 const RING_ENABLED_BIT: usize = 1 << 63;
 
+/// Owns the root VMAR mapping backing a [`LocklessRingBuffer`] and unmaps it on drop.
+struct VmarMapping(SharedBuffer);
+
+// SAFETY: `VmarMapping::drop` only unmaps the buffer from the process root VMAR via a
+// non-blocking syscall with no thread-local affinity. Dropping the inner `SharedBuffer` then
+// issues a release fence. Nothing relies on that fence (see the `RcuDroppable` impl for `Node`),
+// and it runs after the memory is unmapped, so it cannot order any access to the buffer.
+unsafe impl RcuDroppable for VmarMapping {}
+
+impl std::ops::Deref for VmarMapping {
+    type Target = SharedBuffer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for VmarMapping {
+    fn drop(&mut self) {
+        let (ptr, len) = self.0.as_ptr_len();
+        // SAFETY: The mapping was created in `LocklessRingBuffer::new` and is valid for this
+        // lifetime. We are freeing it now because the object is being destroyed. The nodes'
+        // `SharedBuffer`s that point into the mapping have already been dropped, since
+        // `LocklessRingBuffer` declares `nodes` before `mapping`.
+        unsafe {
+            let _ = vmar_root_self().unmap(ptr as usize, len);
+        }
+    }
+}
+
 #[derive(RcuDroppable)]
 pub struct LocklessRingBuffer {
     vmo: zx::Vmo,
-    mapping: SharedBuffer,
     // linked list of pages that represent the ring, backed by the mapping (and the vmo).
+    // Declared before `mapping` so that the nodes' `SharedBuffer`s, which point into the mapping,
+    // are dropped before it is unmapped.
     nodes: Vec<Node>,
+    mapping: VmarMapping,
     // The page where to read the data from the ring.
     head_page: AtomicUsize,
     // The page where writes add to the ring, tagged with a generation. See `TailVal`.
@@ -433,7 +472,7 @@ impl LocklessRingBuffer {
             .map(0, &vmo, 0, capacity, zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE)
             .map_err(|e| from_status_like_fdio!(e))?;
         // SAFETY: The address returned by `vmar.map` is valid for `capacity` bytes.
-        let mapping = unsafe { SharedBuffer::new(addr as *mut u8, capacity) };
+        let mapping = VmarMapping(unsafe { SharedBuffer::new(addr as *mut u8, capacity) });
 
         // Create nodes
         let mut nodes = Vec::with_capacity(total_nodes);
@@ -1436,16 +1475,6 @@ impl LocklessRingBuffer {
         // Set enabled bit LAST to ensure state is fully reset before writes start.
         self.ref_count.store(RING_ENABLED_BIT, Ordering::Release);
         Ok(now)
-    }
-}
-impl Drop for LocklessRingBuffer {
-    fn drop(&mut self) {
-        let (ptr, len) = self.mapping.as_ptr_len();
-        // SAFETY: The mapping was created in `new` and is valid for this lifetime.
-        // We are freeing it now because the object is being destroyed.
-        unsafe {
-            let _ = vmar_root_self().unmap(ptr as usize, len);
-        }
     }
 }
 

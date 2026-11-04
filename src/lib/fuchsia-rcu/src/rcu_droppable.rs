@@ -43,7 +43,6 @@ impl_rcu_droppable!(
     bstr::BStr,
     fuchsia_runtime::UtcTimeline,
     fuchsia_trace::Id,
-    shared_buffer::SharedBuffer,
     std::collections::hash_map::RandomState,
     std::num::NonZeroU8,
     std::num::NonZeroU16,
