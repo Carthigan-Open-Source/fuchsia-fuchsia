@@ -1047,6 +1047,31 @@ func TestExoneratedTestCase(t *testing.T) {
 	if !strings.Contains(exoneration.ExplanationHtml, "bar_exonerated") {
 		t.Errorf("ExplanationHtml does not name the testcase: got %q", exoneration.ExplanationHtml)
 	}
+
+	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
+	detail.Cases[0].ExonerationExplanation = "Exonerated by LUCI Analysis <flake_rate & failure_rate>."
+	_, customExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	if len(customExonerations) != 1 {
+		t.Fatalf("Got %d custom exonerations, want 1", len(customExonerations))
+	}
+	wantHTML := "Exonerated by LUCI Analysis &lt;flake_rate &amp; failure_rate&gt;."
+	if customExonerations[0].ExplanationHtml != wantHTML {
+		t.Errorf("custom ExplanationHtml = %q, want %q", customExonerations[0].ExplanationHtml, wantHTML)
+	}
+
+	// Oversized ExonerationExplanation is truncated to MaxExplanationHTMLLength without splitting HTML entities.
+	detail.Cases[0].ExonerationExplanation = strings.Repeat("a", MaxExplanationHTMLLength-5) + "<<<<"
+	_, truncatedExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	if len(truncatedExonerations) != 1 {
+		t.Fatalf("Got %d truncated exonerations, want 1", len(truncatedExonerations))
+	}
+	gotTruncated := truncatedExonerations[0].ExplanationHtml
+	if len(gotTruncated) > MaxExplanationHTMLLength {
+		t.Errorf("truncated ExplanationHtml length = %d, want <= %d", len(gotTruncated), MaxExplanationHTMLLength)
+	}
+	if !strings.HasSuffix(gotTruncated, "a...") {
+		t.Errorf("truncated ExplanationHtml = %q, want suffix %q (no split &lt; entity)", gotTruncated[len(gotTruncated)-10:], "a...")
+	}
 }
 
 func TestExoneratedTestDetail(t *testing.T) {
@@ -1089,6 +1114,17 @@ func TestExoneratedTestDetail(t *testing.T) {
 	}
 	if !strings.Contains(exoneration.ExplanationHtml, "foo_exonerated_target") {
 		t.Errorf("ExplanationHtml does not name the test target: got %q", exoneration.ExplanationHtml)
+	}
+
+	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
+	detail.ExonerationExplanation = "Exonerated by LUCI Analysis (met failure_rate <threshold>)."
+	_, customExoneration, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	if err != nil {
+		t.Fatalf("Unexpected error mapping details with custom explanation: %v", err)
+	}
+	wantTargetHTML := "Exonerated by LUCI Analysis (met failure_rate &lt;threshold&gt;)."
+	if customExoneration.ExplanationHtml != wantTargetHTML {
+		t.Errorf("custom target ExplanationHtml = %q, want %q", customExoneration.ExplanationHtml, wantTargetHTML)
 	}
 }
 
