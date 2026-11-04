@@ -2544,14 +2544,14 @@ alias(
 )
 
 alias(
-    name = "rustyline-18.0.1",
-    actual = "//third_party/rust_crates/vendor/rustyline-18.0.1:rustyline",
+    name = "rustyline-19.0.0",
+    actual = "//third_party/rust_crates/vendor/rustyline-19.0.0:rustyline",
     tags = ["manual"],
 )
 
 alias(
     name = "rustyline",
-    actual = "//third_party/rust_crates/vendor/rustyline-18.0.1:rustyline",
+    actual = "//third_party/rust_crates/vendor/rustyline-19.0.0:rustyline",
     tags = ["manual"],
 )
 

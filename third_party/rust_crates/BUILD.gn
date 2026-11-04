@@ -1936,11 +1936,11 @@ group("rustls-webpki-0.103.16") {
 }
 
 group("rustyline") {
-  public_deps = [ ":rustyline-v18_0_1" ]
+  public_deps = [ ":rustyline-v19_0_0" ]
 }
 
-group("rustyline-18.0.1") {
-  public_deps = [ ":rustyline-v18_0_1" ]
+group("rustyline-19.0.0") {
+  public_deps = [ ":rustyline-v19_0_0" ]
 }
 
 group("rutabaga_gfx") {
@@ -19562,17 +19562,17 @@ rustc_library("rusty-fork-v0_3_1") {
   applicable_licenses = [ ":rusty-fork-v0_3_1.license" ]
 }
 
-license("rustyline-v18_0_1.license") {
+license("rustyline-v19_0_0.license") {
   public_package_name = "rustyline"
   license_files =
-      [ "//third_party/rust_crates/vendor/rustyline-18.0.1/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/rustyline-19.0.0/LICENSE" ]
 }
 
-rustc_library("rustyline-v18_0_1") {
+rustc_library("rustyline-v19_0_0") {
   crate_name = "rustyline"
-  source_root = "//third_party/rust_crates/vendor/rustyline-18.0.1/src/lib.rs"
-  output_name = "rustyline-b187bf87741ee5f1"
-  edition = "2021"
+  source_root = "//third_party/rust_crates/vendor/rustyline-19.0.0/src/lib.rs"
+  output_name = "rustyline-c052fe19501581a2"
+  edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
@@ -19581,7 +19581,6 @@ rustc_library("rustyline-v18_0_1") {
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":libc-v0_2_190" ]
   deps += [ ":bitflags-v2_13_2" ]
-  deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":home-v0_5_12" ]
   deps += [ ":log-v0_4_34" ]
   deps += [ ":radix_trie-v0_3_0" ]
@@ -19600,8 +19599,8 @@ rustc_library("rustyline-v18_0_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=b187bf87741ee5f1",
-    "-Cextra-filename=-b187bf87741ee5f1",
+    "-Cmetadata=c052fe19501581a2",
+    "-Cextra-filename=-c052fe19501581a2",
     "--cfg=feature=\"custom-bindings\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"home\"",
@@ -19612,7 +19611,7 @@ rustc_library("rustyline-v18_0_1") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":rustyline-v18_0_1.license" ]
+  applicable_licenses = [ ":rustyline-v19_0_0.license" ]
 }
 
 license("rutabaga_gfx-v0_1_75.license") {
