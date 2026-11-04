@@ -91,6 +91,8 @@ bringup_platform_aib_names = [
 
     # The embeddable feature-set-level
     "embeddable_userdebug",
+    "component_tool",
+    "psutils",
 
     # The bootstrap feature-set-level
     "bootstrap_userdebug",
@@ -135,6 +137,7 @@ bringup_platform_aib_names = [
 
     # The bootstrap feature-set-level
     "bootstrap_eng",
+    "package_tool",
 
     # Kernel args
     "kernel_oom_reboot_timeout_low",

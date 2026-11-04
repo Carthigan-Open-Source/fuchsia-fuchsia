@@ -28,6 +28,7 @@ load(
     "fx_component_manifest",
     "fx_test_component",
 )
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_dylib", "rustc_library", "rustc_test")
@@ -47,6 +48,7 @@ load(
 )
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 load("//build/testing/environments:device_types.bzl", "device_types")
+load(":fx_bootfs_files_package_test.bzl", "verify_bootfs_files_package")
 load(":fx_test_validation_tests.bzl", "fx_test_validation_tests")
 load(":gn_visibility_test.bzl", "gn_visibility_test")
 load(":rules.bzl", "verify_names_in_fx_package")
@@ -428,6 +430,7 @@ filegroup(
     name = "quick_build_only_tests",
     testonly = True,
     srcs = [
+        ":example_bootfs_files_package_test_component_failure_test",
         ":example_cc_test",
         ":example_cc_test_unittest_package",
         ":example_check_includes_disabled_package",
@@ -464,6 +467,8 @@ filegroup(
         ":example_unsupported_restricted_feature_failure_test",
         ":example_zxtest_unittest_package",
         ":gn_visibility_pattern_matches_test",
+        ":verify_example_bootfs_files_package_full",
+        ":verify_example_bootfs_files_package_resources_only",
         ":verify_example_cc_test_unittest_package_unstripped_binaries",
         ":verify_example_cc_test_unstripped_binaries",
         ":verify_example_compiled_manifest_paths",
@@ -1421,4 +1426,122 @@ verify_names_in_fx_package(
     expected_far_name = "custom_archive_name.far",
     expected_package_name = "custom_package_name",
     package = ":example_custom_names_package",
+)
+
+# Tests `fx_bootfs_files_package()` with resources only (including rebasing
+# `meta/...` resources to `bootfs/meta/...` and not injecting runtime shared
+# libraries when no binaries are packaged).
+resource(
+    name = "example_bootfs_config_resource",
+    src = "example_test.cc",
+    dest = "config/profiles/example.profiles",
+)
+
+resource(
+    name = "example_bootfs_meta_resource",
+    src = "example_test.cc",
+    dest = "meta/example_meta.cfg",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_resources_only",
+    resources = [
+        ":example_bootfs_config_resource",
+        ":example_bootfs_meta_resource",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_resources_only",
+    testonly = True,
+    expected_blob_paths = [
+        "bootfs/meta/example_meta.cfg",
+        "config/profiles/example.profiles",
+    ],
+    expected_dests = [
+        "bootfs/meta/example_meta.cfg",
+        "config/profiles/example.profiles",
+    ],
+    expected_package_name = "example_bootfs_files_package_resources_only",
+    forbidden_dests = [
+        "lib/ld.so.1",
+        "lib/libfdio.so",
+        "meta/example_meta.cfg",
+    ],
+    package = ":example_bootfs_files_package_resources_only",
+)
+
+# Tests `fx_bootfs_files_package()` with `fx_component()` in `components` and
+# C++, renamed Rust `fx_packaged_binary()`, and `resource()` targets in `resources`,
+# verifying standalone `package_manifest.json` blobs, Rust `libstd`, transitive
+# shared libraries (including shared libraries reached through an rlib's `link_deps`),
+# and `DebugSymbolManifestInfo` destination paths.
+fx_packaged_binary(
+    name = "example_bootfs_rust_packaged_bin",
+    testonly = True,
+    binary = ":example_rust_shared_lib_dep_test_bin",
+    binary_name = "renamed_rust_tool",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_full",
+    package_name = "fx-bootfs-files-package-full",
+    testonly = True,
+    components = [
+        ":example_helper_component",
+    ],
+    resources = [
+        ":example_bootfs_config_resource",
+        ":example_bootfs_rust_packaged_bin",
+        ":example_test_packaged_bin",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_full",
+    testonly = True,
+    expected_blob_paths = [
+        "bin/example_test",
+        "bin/renamed_rust_tool",
+        "bootfs/meta/example_helper.cm",
+        "config/profiles/example.profiles",
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+    ],
+    expected_debug_dest_paths = {
+        "example_rust_shared_lib_dep_test_bin": "bin/renamed_rust_tool",
+        "example_test_bin": "bin/example_test",
+    },
+    expected_dest_prefixes = [
+        "lib/libstd-",
+    ],
+    expected_dests = [
+        "bin/example_test",
+        "bin/renamed_rust_tool",
+        "bootfs/meta/example_helper.cm",
+        "config/profiles/example.profiles",
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+    ],
+    expected_package_name = "fx-bootfs-files-package-full",
+    forbidden_dests = [
+        "meta/example_helper.cm",
+    ],
+    package = ":example_bootfs_files_package_full",
+)
+
+# Tests that `fx_bootfs_files_package()` rejects `fx_test_component()` in `components`.
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_test_component",
+    testonly = True,
+    components = [":example_test_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_bootfs_files_package_test_component_failure_test",
+    expected_message = "Please use `test_components` for test components.",
+    target_under_test = ":example_bootfs_files_package_test_component",
 )

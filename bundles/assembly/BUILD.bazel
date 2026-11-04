@@ -617,6 +617,32 @@ assembly_input_bundle(
     ],
 )
 
+# BootFS `component` debugging CLI tool included in all userdebug and eng
+# systems.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "component_tool",
+    auto_include_in = [
+        "userdebug",
+        "eng",
+    ],
+    bootfs_files_package = "//bundles/assembly/bazel_inputs:component_tool.bootfs_files_package",
+)
+
+# BootFS process/task inspection utilities (`ps`, `top`, `kill`, etc.) included
+# in all userdebug and eng systems.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "psutils",
+    auto_include_in = [
+        "userdebug",
+        "eng",
+    ],
+    bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
+)
+
 # The most minimal AIB that is included in userdebug and eng assembled systems
 # that are meant to be standalone.
 #
@@ -932,6 +958,19 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/devices/power/bin/vreg-ctl:vreg_ctl_pkg",
         "//bundles/assembly/bazel_inputs/src/power/thermal-sensor-manager-cli:thermal-sensor-manager-cli",
     ],
+)
+
+# BootFS `package` debugging CLI tool included in standalone eng systems.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "package_tool",
+    auto_include_in = [
+        "bootstrap::eng",
+        "utility::eng",
+        "standard::eng",
+    ],
+    bootfs_files_package = "//bundles/assembly/bazel_inputs:package_tool.bootfs_files_package",
 )
 
 # hrtimer-ctl shell utility. Used in products that use hrtimer and have shell commands enabled.
@@ -2254,7 +2293,7 @@ assembly_input_bundle(
         "standard",
     ],
     memory_buckets = ["//src/developer/memory/buckets:buckets.json5"],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:common_standard.bootfs_files_package",
+    bootfs_files_package = "//src/sys/core:bootfs",
     base_packages = [
         # The SWD stack artifacts that enable OTAs
         "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-updater",

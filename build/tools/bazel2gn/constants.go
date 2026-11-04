@@ -155,13 +155,14 @@ var bazelRuleToGNTemplate = map[string]string{
 	// Bazel-only Fuchsia component, package, and test rules. Any GN wrapper
 	// targets (such as `bazel_fuchsia_package()` or `bazel_test_suite()`) are
 	// maintained by hand above the bazel2gn sentinel in BUILD.gn.
-	"cml_shard":             noGNEquivalent,
-	"fx_package":            noGNEquivalent,
-	"fx_packaged_binary":    noGNEquivalent,
-	"fx_runner_shard":       noGNEquivalent,
-	"fx_test":               noGNEquivalent,
-	"fx_test_component":     noGNEquivalent,
-	"fx_unittest_component": noGNEquivalent,
+	"cml_shard":               noGNEquivalent,
+	"fx_bootfs_files_package": noGNEquivalent,
+	"fx_package":              noGNEquivalent,
+	"fx_packaged_binary":      noGNEquivalent,
+	"fx_runner_shard":         noGNEquivalent,
+	"fx_test":                 noGNEquivalent,
+	"fx_test_component":       noGNEquivalent,
+	"fx_unittest_component":   noGNEquivalent,
 
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See

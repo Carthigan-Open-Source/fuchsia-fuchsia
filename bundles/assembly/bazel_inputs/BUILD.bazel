@@ -40,6 +40,16 @@ prebuilt_package(
 )
 
 prebuilt_package(
+    name = "component_tool.bootfs_files_package",
+    archive = "@gn_targets//bundles/assembly/bazel_inputs:component_tool.bootfs_files_package",
+)
+
+prebuilt_package(
+    name = "psutils.bootfs_files_package",
+    archive = "@gn_targets//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
+)
+
+prebuilt_package(
     name = "bootstrap_userdebug.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:bootstrap_userdebug.bootfs_files_package",
 )
@@ -47,6 +57,11 @@ prebuilt_package(
 prebuilt_package(
     name = "bootstrap_eng.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:bootstrap_eng.bootfs_files_package",
+)
+
+prebuilt_package(
+    name = "package_tool.bootfs_files_package",
+    archive = "@gn_targets//bundles/assembly/bazel_inputs:package_tool.bootfs_files_package",
 )
 
 prebuilt_package(
@@ -82,11 +97,6 @@ prebuilt_package(
 prebuilt_package(
     name = "intel_hda.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:intel_hda.bootfs_files_package",
-)
-
-prebuilt_package(
-    name = "common_standard.bootfs_files_package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs:common_standard.bootfs_files_package",
 )
 
 prebuilt_package(

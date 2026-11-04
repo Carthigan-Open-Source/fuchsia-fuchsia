@@ -291,8 +291,6 @@ fuchsia_package("embeddable_userdebug.bootfs_files_package") {
     "//src/bringup/bin/dlog:bootfs",
     "//src/bringup/bin/waitfor:bootfs",
     "//src/developer/forensics/crasher/cpp:bootfs",
-    "//src/sys/bin/psutils:bootfs",
-    "//src/sys/tools/component:bootfs",
     "//src/zircon/bin/kcounter:bootfs",
   ]
   deps += [ "//src/zircon/bin/zxsh:bootfs" ]
@@ -301,6 +299,31 @@ fuchsia_package("embeddable_userdebug.bootfs_files_package") {
 export_fuchsia_package_to_bazel(
     "embeddable_userdebug.bootfs_files_package.bazel_input") {
   package = ":embeddable_userdebug.bootfs_files_package"
+}
+
+group("component_tool") {
+  deps = [ ":component_tool.bootfs_files_package.bazel_input" ]
+}
+
+fuchsia_package("component_tool.bootfs_files_package") {
+  deps = [ "//src/sys/tools/component:bootfs" ]
+}
+
+export_fuchsia_package_to_bazel(
+    "component_tool.bootfs_files_package.bazel_input") {
+  package = ":component_tool.bootfs_files_package"
+}
+
+group("psutils") {
+  deps = [ ":psutils.bootfs_files_package.bazel_input" ]
+}
+
+fuchsia_package("psutils.bootfs_files_package") {
+  deps = [ "//src/sys/bin/psutils:bootfs" ]
+}
+
+export_fuchsia_package_to_bazel("psutils.bootfs_files_package.bazel_input") {
+  package = ":psutils.bootfs_files_package"
 }
 
 group("bootstrap_userdebug") {
@@ -445,7 +468,6 @@ fuchsia_package("bootstrap_eng.bootfs_files_package") {
     "//src/devices/usb/bin/lsusb:bootfs",
     "//src/devices/usb/bin/usb-cli:bootfs",
     "//src/security/bin/syscall-check:bootfs",
-    "//src/sys/tools/package:bootfs",
     "//src/ui/backlight/bin/backlight:bootfs",
     "//src/ui/input/bin/hid:bootfs",
     "//src/ui/tools/print-input-report:bootfs",
@@ -457,6 +479,19 @@ export_fuchsia_package_to_bazel(
     "bootstrap_eng.bootfs_files_package.bazel_input") {
   testonly = true
   package = ":bootstrap_eng.bootfs_files_package"
+}
+
+group("package_tool") {
+  deps = [ ":package_tool.bootfs_files_package.bazel_input" ]
+}
+
+fuchsia_package("package_tool.bootfs_files_package") {
+  deps = [ "//src/sys/tools/package:bootfs" ]
+}
+
+export_fuchsia_package_to_bazel(
+    "package_tool.bootfs_files_package.bazel_input") {
+  package = ":package_tool.bootfs_files_package"
 }
 
 group("lspci") {
@@ -815,7 +850,6 @@ group("factory_reset_trigger") {
 
 group("common_standard") {
   deps = [
-    ":common_standard.bootfs_files_package.bazel_input",
     ":global_metrics_registry_pb",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
@@ -831,15 +865,6 @@ bazel_input_file("global_metrics_registry_pb") {
   generator = "//src/cobalt/bin/app:global_metrics_registry"
   outputs = [ "$root_gen_dir/src/cobalt/bin/app/global_metrics_registry.pb" ]
   gn_targets_name = "global_metrics_registry_pb"
-}
-
-fuchsia_package("common_standard.bootfs_files_package") {
-  deps = [ "//src/sys/core:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "common_standard.bootfs_files_package.bazel_input") {
-  package = ":common_standard.bootfs_files_package"
 }
 
 group("standard_userdebug") {
