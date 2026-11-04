@@ -371,6 +371,20 @@ pub(in crate::security) fn bprm_creds_for_exec(
             (&executable_audit_context).into(),
         )?;
 
+        // If the process shares filesystem context with other processes (via `CLONE_FS`) then check
+        // for the share permission to the new domain.
+        if current_task.has_shared_fs() {
+            check_permission(
+                &permission_check,
+                current_task,
+                current_sid,
+                new_sid,
+                ProcessPermission::Share,
+                task_audit_context,
+            )
+            .map_err(|_| errno!(EPERM))?;
+        }
+
         // Check that ptrace permission is allowed if the process is traced.
         if let Some(ptracer) = current_task.ptracer_task() {
             let tracer_sid = ptracer.real_creds().security_state.current_sid;
@@ -383,19 +397,6 @@ pub(in crate::security) fn bprm_creds_for_exec(
                 task_audit_context,
             )
             .map_err(|_| errno!(EPERM))?;
-        }
-
-        // If the process shares filesystem context with other processes (via `CLONE_FS`) then check
-        // for the share permission to the new domain.
-        if current_task.has_shared_fs() {
-            check_permission(
-                &permission_check,
-                current_task,
-                current_sid,
-                new_sid,
-                ProcessPermission::Share,
-                task_audit_context,
-            )?;
         }
     }
 
