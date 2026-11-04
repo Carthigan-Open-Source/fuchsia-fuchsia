@@ -4034,19 +4034,6 @@ void SyscallDecoderDispatcher::Populate() {
   }
 
   {
-    Syscall* zx_task_suspend_token = Add("zx_task_suspend_token", SyscallReturnType::kStatus);
-    // Arguments
-    auto handle = zx_task_suspend_token->Argument<zx_handle_t>(SyscallType::kHandle);
-    auto token = zx_task_suspend_token->PointerArgument<zx_handle_t>(SyscallType::kHandle);
-    // Inputs
-    zx_task_suspend_token->Input<zx_handle_t>(
-        "handle", std::make_unique<ArgumentAccess<zx_handle_t>>(handle));
-    // Outputs
-    zx_task_suspend_token->Output<zx_handle_t>(
-        ZX_OK, "token", std::make_unique<ArgumentAccess<zx_handle_t>>(token));
-  }
-
-  {
     Syscall* zx_task_create_exception_channel =
         Add("zx_task_create_exception_channel", SyscallReturnType::kStatus);
     // Arguments
