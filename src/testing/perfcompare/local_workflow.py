@@ -16,6 +16,11 @@ _DEFAULT_STATE_FILE = (
 )
 
 
+def _normalize_build_id(build_id: str) -> str:
+    """Normalizes a Buildbucket build ID by stripping any leading 'b' or 'B' prefix."""
+    return build_id.strip().removeprefix("b").removeprefix("B")
+
+
 def download_metrics(args, out_fh: TextIO) -> None:
     """Downloads metrics artifacts from CAS."""
     bb_tool = _find_bb_tool()
@@ -55,7 +60,7 @@ def register_subparsers(
     )
     subparser.add_argument(
         "build_id",
-        help="The Buildbucket build ID for which to download metrics.",
+        help="The Buildbucket build ID for which to download metrics (with or without 'b' prefix).",
     )
     subparser.add_argument(
         "out_dir",
@@ -113,6 +118,7 @@ def register_subparsers(
 def _download_metrics(
     bb_tool: str, build_id: str, out_dir: str, out_fh: TextIO
 ) -> None:
+    build_id = _normalize_build_id(build_id)
     os.makedirs(out_dir, exist_ok=True)
 
     cas_tool = _find_cas_tool()
@@ -288,6 +294,7 @@ def _download_from_cas(
 
 def _get_build_status(bb_tool: pathlib.Path, build_id: str) -> str:
     """Uses the `bb` tool to get the status of a build."""
+    build_id = _normalize_build_id(build_id)
     cmd = [bb_tool, "get", "-json", build_id]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
