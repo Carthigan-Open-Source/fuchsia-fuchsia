@@ -2655,13 +2655,13 @@ group("unicase-2.10.0") {
 
 if (current_os == "fuchsia") {
   group("unicode-normalization") {
-    public_deps = [ ":unicode-normalization-v0_1_25" ]
+    public_deps = [ ":unicode-normalization-v0_1_26" ]
   }
 }
 
 if (current_os == "fuchsia") {
-  group("unicode-normalization-0.1.25") {
-    public_deps = [ ":unicode-normalization-v0_1_25" ]
+  group("unicode-normalization-0.1.26") {
+    public_deps = [ ":unicode-normalization-v0_1_26" ]
   }
 }
 
@@ -24778,16 +24778,16 @@ rustc_library("unicode-ident-v1_0_27") {
   applicable_licenses = [ ":unicode-ident-v1_0_27.license" ]
 }
 
-license("unicode-normalization-v0_1_25.license") {
+license("unicode-normalization-v0_1_26.license") {
   public_package_name = "unicode_normalization"
-  license_files = [ "//third_party/rust_crates/vendor/unicode-normalization-0.1.25/LICENSE-APACHE" ]
+  license_files = [ "//third_party/rust_crates/vendor/unicode-normalization-0.1.26/LICENSE-APACHE" ]
 }
 
-rustc_library("unicode-normalization-v0_1_25") {
+rustc_library("unicode-normalization-v0_1_26") {
   crate_name = "unicode_normalization"
   source_root =
-      "//third_party/rust_crates/vendor/unicode-normalization-0.1.25/src/lib.rs"
-  output_name = "unicode_normalization-c55d279753f65e32"
+      "//third_party/rust_crates/vendor/unicode-normalization-0.1.26/src/lib.rs"
+  output_name = "unicode_normalization-f04c43109e2f24fa"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -24800,15 +24800,15 @@ rustc_library("unicode-normalization-v0_1_25") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c55d279753f65e32",
-    "-Cextra-filename=-c55d279753f65e32",
+    "-Cmetadata=f04c43109e2f24fa",
+    "-Cextra-filename=-f04c43109e2f24fa",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":unicode-normalization-v0_1_25.license" ]
+  applicable_licenses = [ ":unicode-normalization-v0_1_26.license" ]
 }
 
 license("unicode-segmentation-v1_13_3.license") {
