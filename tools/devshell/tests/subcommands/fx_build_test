@@ -21,6 +21,7 @@ BT_FILE_DEPS=(
     "build/scripts/managed_process.py"
     # TODO(b/567721959): Migrate devshell build tests to Python to avoid manual file dependency tracking.
     "build/scripts/service_profile.py"
+    "build/tui/build_tui_wrap.py"
     "build/rbe/profiles/default.json"
     "build/resultstore/profiles/default.json"
 
@@ -65,6 +66,9 @@ MOCK_PYTHON3="${MOCK_PYTHON3_DIR}/bin/python3"
 MOCK_NINJA="prebuilt/third_party/ninja/test/ninja"
 MOCK_GN="prebuilt/third_party/gn/test/gn"
 MOCK_BAZEL="prebuilt/third_party/bazel/test/bazel"
+MOCK_HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed -e 's/x86_64/x64/' -e 's/aarch64/arm64/')"
+mock_prebuilts="prebuilt"
+MOCK_BUILDMINDER_WRAP="${mock_prebuilts}/rsclient/${MOCK_HOST_TAG}/bin/buildminder-wrap.sh"
 BT_MOCKED_TOOLS=(
   "build/api/client"
   "build/regenerator"
@@ -77,6 +81,7 @@ BT_MOCKED_TOOLS=(
   "build/profile/profile_wrap.sh"
   "build/resultstore/fuchsia-rsproxy-wrap.sh"
   "build/tui/build-tui-wrap.sh"
+  "${MOCK_BUILDMINDER_WRAP}"
   "${MOCK_PYTHON3}"
 )
 
@@ -162,6 +167,7 @@ EOF
   btf::make_pass_through_mock "build/profile/profile_wrap.sh"
   btf::make_pass_through_mock "build/resultstore/fuchsia-rsproxy-wrap.sh"
   btf::make_pass_through_mock "build/tui/build-tui-wrap.sh"
+  btf::make_pass_through_mock "${MOCK_BUILDMINDER_WRAP}"
 
   # Ensure RBE appears enabled to test that orchestration works.
   cat > "${TEST_BUILD_DIR}/rbe_settings.json" <<EOF

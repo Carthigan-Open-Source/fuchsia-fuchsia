@@ -51,6 +51,7 @@ group("tests") {
     "sdk:tests",
     "tools:tests",
     "tracer:tests",
+    "tui:tests",
   ]
 }
 

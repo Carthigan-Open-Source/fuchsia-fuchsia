@@ -71,7 +71,10 @@ if (is_host) {
 
   python_library("top_build_wrap_lib") {
     sources = [ "top_build_wrap.py" ]
-    library_deps = [ ":python_subprocess_lib" ]
+    library_deps = [
+      ":python_subprocess_lib",
+      "//build/tui:build_tui_wrap",
+    ]
   }
 
   python_library("ninjatrace2json_lib") {

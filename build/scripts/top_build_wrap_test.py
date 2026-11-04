@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from unittest import mock
 
 from build.scripts import python_subprocess, top_build_wrap
+from build.tui import build_tui_wrap
 
 
 class TopBuildWrapTest(unittest.TestCase):
@@ -29,7 +30,6 @@ class TopBuildWrapTest(unittest.TestCase):
         self.log_dir = self.tmp_path / "logs"
         self.log_dir.mkdir(parents=True)
 
-        self.tui_wrapper = str(self.tmp_path / top_build_wrap._TUI_WRAPPER)
         self.profile_wrapper = str(
             self.tmp_path / top_build_wrap._PROFILE_WRAPPER
         )
@@ -42,6 +42,22 @@ class TopBuildWrapTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
+
+    def tui_prefix(
+        self,
+        log_dir: pathlib.Path,
+        options: Sequence[str] = (),
+        verbose: bool = False,
+    ) -> list[str]:
+        """Helper to generate expected TUI prefix via build_tui_wrap."""
+        return list(
+            build_tui_wrap.generate_buildminder_prefix(
+                fuchsia_dir=self.tmp_path,
+                log_dir=log_dir,
+                buildminder_options=options,
+                verbose=verbose,
+            )
+        )
 
     def make_context(
         self, environ: Mapping[str, str] | None = None, **kwargs: Any
@@ -145,12 +161,8 @@ class TopBuildWrapTest(unittest.TestCase):
         assert context.resultstore is not None
         self.assertEqual(
             context.command_prefix(),
-            [
-                self.tui_wrapper,
-                "--log-dir",
-                str(context.tui.log_dir),
-                "--print_failed_actions",
-                "--",
+            self.tui_prefix(context.tui.log_dir, ["--print_failed_actions"])
+            + [
                 self.rsproxy_wrapper,
                 "--auth-type",
                 "none",
@@ -169,15 +181,24 @@ class TopBuildWrapTest(unittest.TestCase):
         assert context.tui is not None
         self.assertEqual(
             context.tui.prefix,
-            [
-                self.tui_wrapper,
-                "--log-dir",
-                str(context.tui.log_dir),
-                "--print_failed_actions",
-                "--verbose",
-                "--",
-            ],
+            self.tui_prefix(
+                context.tui.log_dir,
+                ["--print_failed_actions"],
+                verbose=True,
+            ),
         )
+
+    def test_tui_execution_env(self) -> None:
+        context = self.make_context(
+            tui=True, environ={"FOO": "bar", "PATH": "/bin"}
+        )
+        env = context.execution_env()
+        self.assertEqual(env["FOO"], "bar")
+        self.assertEqual(
+            env[build_tui_wrap.ENV_FX_INTERNAL_BAZEL_BESPROXY], "1"
+        )
+        self.assertIn(str(self.tmp_path), env["PYTHONPATH"])
+        self.assertIn(str(pathlib.Path(sys.executable).parent), env["PATH"])
 
     def test_summarize_failures_headless(self) -> None:
         context = self.make_context(summarize_failures=True)
@@ -191,17 +212,18 @@ class TopBuildWrapTest(unittest.TestCase):
         )
         self.assertEqual(
             context.command_prefix(),
-            [
-                self.tui_wrapper,
-                "--log-dir",
-                str(context.tui.log_dir),
-                "--print_failed_actions",
-                "--headless",
-                "--unsuccessful_actions_report",
-                str(expected_report),
-                "--write_failed_actions",
-                str(expected_summary),
-                "--",
+            self.tui_prefix(
+                context.tui.log_dir,
+                [
+                    "--print_failed_actions",
+                    "--headless",
+                    "--unsuccessful_actions_report",
+                    str(expected_report),
+                    "--write_failed_actions",
+                    str(expected_summary),
+                ],
+            )
+            + [
                 self.rsproxy_wrapper,
                 "--auth-type",
                 "none",
@@ -229,7 +251,7 @@ class TopBuildWrapTest(unittest.TestCase):
             context.log_dir / top_build_wrap.FAILURE_SUMMARY_RELPATH
         )
         prefix = context.command_prefix()
-        self.assertIn(self.tui_wrapper, prefix)
+        self.assertEqual(prefix[: len(context.tui.prefix)], context.tui.prefix)
         self.assertIn("--print_failed_actions", prefix)
         self.assertIn("--unsuccessful_actions_report", prefix)
         self.assertIn(str(expected_report), prefix)
@@ -410,9 +432,10 @@ class TopBuildWrapTest(unittest.TestCase):
             collect_system_profile=True,
             needs_reproxy_rbe=True,
         )
+        assert context.tui is not None
         prefix = context.command_prefix()
 
-        tui_idx = prefix.index(self.tui_wrapper)
+        tui_idx = prefix.index(context.tui.prefix[0])
         rsproxy_idx = prefix.index(self.rsproxy_wrapper)
         profile_idx = prefix.index(self.profile_wrapper)
         reproxy_idx = prefix.index(self.reproxy_wrapper)

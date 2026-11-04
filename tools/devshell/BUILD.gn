@@ -193,6 +193,7 @@ host_script_test_data("fx_bash_tests") {
         # manual file dependency tracking.
         "//build/scripts/service_profile.py",
         "//build/tui/build-tui-wrap.sh",
+        "//build/tui/build_tui_wrap.py",
 
         # Python modules directly imported by main_build.py
         # LINT.IfChange(main_build_python_imports)

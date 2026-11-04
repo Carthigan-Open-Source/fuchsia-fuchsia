@@ -23,6 +23,7 @@ import time
 from typing import Mapping, Sequence, TextIO
 
 from build.scripts import python_subprocess
+from build.tui import build_tui_wrap
 
 _SCRIPT: pathlib.Path = pathlib.Path(__file__)
 _SOURCE_DIR: pathlib.Path = _SCRIPT.resolve().parent.parent.parent
@@ -37,7 +38,6 @@ _REPROXY_WRAPPER: pathlib.Path = pathlib.Path(
 _RSPROXY_WRAPPER: pathlib.Path = pathlib.Path(
     "build/resultstore/fuchsia-rsproxy-wrap.sh"
 )
-_TUI_WRAPPER: pathlib.Path = pathlib.Path("build/tui/build-tui-wrap.sh")
 
 _BUILD_LOGS_DIR: str = "_build_logs"
 _TUI_LOGS_DIR: str = "tui_logs"
@@ -226,23 +226,18 @@ class WrapContext:
             return None
 
         tui_log_dir = self.log_dir / _TUI_LOGS_DIR
-        cmd = [
-            str(self.source_dir / _TUI_WRAPPER),
-            "--log-dir",
-            str(tui_log_dir),
-            "--print_failed_actions",
-        ]
+        bm_options = ["--print_failed_actions"]
         # When failure summarization is requested without the interactive TUI,
         # run buildminder headlessly so it monitors JobStatus events in the background
         # without rendering a terminal curses UI.
         if not self.config.tui:
-            cmd.append("--headless")
+            bm_options.append("--headless")
 
         artifacts: dict[str, pathlib.Path] = {"log_dir": tui_log_dir}
         if self.config.summarize_failures:
             report_path = self.log_dir / UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
             summary_path = self.log_dir / FAILURE_SUMMARY_RELPATH
-            cmd.extend(
+            bm_options.extend(
                 [
                     "--unsuccessful_actions_report",
                     str(report_path),
@@ -253,13 +248,24 @@ class WrapContext:
             artifacts["unsuccessful_actions"] = report_path
             artifacts["failure_summary"] = summary_path
 
-        if self.config.verbose:
-            cmd.append("--verbose")
-        cmd.append("--")
+        prefix = list(
+            build_tui_wrap.generate_buildminder_prefix(
+                fuchsia_dir=self.source_dir,
+                log_dir=tui_log_dir,
+                buildminder_options=bm_options,
+                verbose=self.config.verbose,
+            )
+        )
+        tui_env = build_tui_wrap.buildminder_env(
+            base_env=self.environ,
+            fuchsia_dir=self.source_dir,
+            python_dir=pathlib.Path(sys.executable).parent,
+        )
         return FeatureLayer(
             name="tui",
-            prefix=cmd,
+            prefix=prefix,
             log_dir=tui_log_dir,
+            env=tui_env,
             artifacts=artifacts,
         )
 
