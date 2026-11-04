@@ -619,10 +619,21 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     // Process children
     for child in &board_dml.children {
         let idx = get_or_create_device_idx(&mut devices, &child.name, child.url.clone());
-        devices[idx].compatible = child.compatible.clone();
-        devices[idx].id = child.id;
-        devices[idx].disabled = child.disabled;
-        devices[idx].driver_host = child.driver_host.clone();
+        if child.compatible.is_some() {
+            devices[idx].compatible = child.compatible.clone();
+        }
+        if child.id.is_some() {
+            devices[idx].id = child.id;
+        }
+        if child.disabled.is_some() {
+            devices[idx].disabled = child.disabled;
+        }
+        if child.driver_host.is_some() {
+            devices[idx].driver_host = child.driver_host.clone();
+        }
+        if child.publish_priority.is_some() {
+            devices[idx].publish_priority = child.publish_priority;
+        }
         // Map the child device name to its driver's config ID in `driver_config_map`.
         if let Some(url) = &child.url {
             // Extract driver name from component URL (e.g. "fuchsia-pkg://.../buttons#meta/buttons.cm" -> "buttons").
@@ -2677,7 +2688,14 @@ mod tests {
                     },
                     {
                         "name": "node_enabled",
-                        "compatible": "fuchsia,enabled"
+                        "compatible": "fuchsia,enabled",
+                        "publish_priority": 5
+                    },
+                    {
+                        "name": "node_enabled",
+                        "metadata": [
+                            { "id": "test.meta", "data": [1, 2] }
+                        ]
                     }
                 ],
                 "offers": [
@@ -2725,7 +2743,10 @@ mod tests {
         assert_eq!(explicit_false.disabled, Some(false));
 
         let normal = devices.iter().find(|d| d.name.as_deref() == Some("node_enabled")).unwrap();
+        assert_eq!(normal.compatible.as_deref(), Some("fuchsia,enabled"));
         assert_eq!(normal.disabled, None);
+        assert_eq!(normal.publish_priority, Some(5));
+        assert_eq!(disabled.publish_priority, None);
 
         let offer_only =
             devices.iter().find(|d| d.name.as_deref() == Some("node_offer_only")).unwrap();

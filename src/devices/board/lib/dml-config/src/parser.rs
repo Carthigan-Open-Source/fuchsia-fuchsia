@@ -462,34 +462,50 @@ pub fn generate_parent_spec_generic(
     Ok(Some((parent, key)))
 }
 
-/// Returns the ID of the provider of `agg` by looking it up in `devices`.
+/// A device ready to publish: its name, its composite node spec, and its platform bus node.
+type PreparedDevice = (String, Option<fdf_framework::CompositeNodeSpec>, Option<fpbus::Node>);
+
+/// Returns the indices of `devices` in the order they should be published.
 ///
-/// Returns [`None`] if the provider is not found in `devices` or does not have an ID.
-pub fn get_provider_id(agg: &AggregateEntry, devices: &[Device]) -> Option<u32> {
-    let device = devices.iter().find(|d| d.name.as_deref() == agg.provider.as_deref());
-    let id = device.and_then(|d| d.id);
-    log::debug!(
-        "get_provider_id: provider={:?}, device_found={}, device_id={:?}",
-        agg.provider,
-        device.is_some(),
-        id,
-    );
-    id
+/// Devices are visited by descending `publish_priority`, with ties kept in config order. Each
+/// device's providers (`providers_by_device[idx]`) are emitted before the device itself, so a
+/// high-priority device pulls everything it binds against ahead of the rest of the board.
+fn publish_order(devices: &[Device], providers_by_device: &[Vec<usize>]) -> Vec<usize> {
+    fn visit(
+        idx: usize,
+        providers_by_device: &[Vec<usize>],
+        visited: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        // Marking before recursing makes dependency cycles terminate. Devices in a cycle are
+        // emitted after their providers outside the cycle.
+        if std::mem::replace(&mut visited[idx], true) {
+            return;
+        }
+        for &provider in &providers_by_device[idx] {
+            visit(provider, providers_by_device, visited, order);
+        }
+        order.push(idx);
+    }
+
+    let mut roots: Vec<usize> = (0..devices.len()).collect();
+    roots.sort_by_key(|&idx| std::cmp::Reverse(devices[idx].publish_priority.unwrap_or(0)));
+
+    let mut visited = vec![false; devices.len()];
+    let mut order = Vec::with_capacity(devices.len());
+    for idx in roots {
+        visit(idx, providers_by_device, &mut visited, &mut order);
+    }
+    order
 }
 
-pub async fn publish_dml_devices(
-    pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
-    composite_manager: &fidl_next::Client<fdf_framework::CompositeNodeManager, zx::Channel>,
+fn prepare_dml_devices(
     config: &BoardConfig,
     parser_config: &DmlParserConfig,
     driver_metadata: Option<&DriverSpecificMetadata>,
     driver_power_configs: Option<&DriverSpecificPowerConfigs>,
     enabled_nodes: &[String],
-) -> anyhow::Result<()> {
-    let mut provider_metadata = HashMap::<String, Vec<fpbus::Metadata>>::new();
-
-    register_iommus(pbus, config.iommus.as_deref()).await.context("Failed to register IOMMUs")?;
-
+) -> anyhow::Result<Vec<PreparedDevice>> {
     let devices = config
         .devices
         .as_ref()
@@ -501,26 +517,38 @@ pub async fn publish_dml_devices(
         .filter_map(|d| d.name.as_deref())
         .collect();
 
-    // 1. Generate driver specific metadata for devices in config
-    if let Some(drv_meta) = driver_metadata {
-        for dev in devices {
-            let name = dev.name.as_deref().unwrap_or("");
-            if disabled_devices.contains(name) {
-                continue;
+    let index_by_name: HashMap<&str, usize> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, d)| d.name.as_deref().map(|name| (name, idx)))
+        .collect();
+    let index_by_irq_controller: HashMap<u32, usize> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, d)| d.interrupt_controller_id.map(|id| (id, idx)))
+        .collect();
+
+    let mut pdev_constraints_by_node = HashMap::<&str, &fdr::Dictionary>::new();
+    let mut aggregates_by_node = HashMap::<&str, Vec<(&AggregateEntry, &ResourceEntry)>>::new();
+    for agg in config.aggregates.as_deref().unwrap_or_default() {
+        let is_pdev_service = matches!(agg.provider.as_deref(), Some("parent" | "pdev"))
+            && agg.service.as_deref() == Some("fuchsia.hardware.platform.device.Service");
+        // Skip aggregates from disabled providers upfront (unless it's a virtual pdev service).
+        if !is_pdev_service && agg.provider.as_deref().is_some_and(|p| disabled_devices.contains(p))
+        {
+            continue;
+        }
+        for res in agg.resources.as_deref().unwrap_or_default() {
+            let Some(node_name) = res.node.as_deref() else { continue };
+            if is_pdev_service && let Some(constraint) = res.constraint.as_ref() {
+                pdev_constraints_by_node.entry(node_name).or_insert(constraint);
             }
-            if let Some(generators) = drv_meta.get(name) {
-                for (metadata_id, gen_fn) in *generators {
-                    let data = gen_fn()
-                        .with_context(|| format!("Failed to generate metadata for {}", name))?;
-                    provider_metadata.entry(name.to_string()).or_default().push(fpbus::Metadata {
-                        id: Some(metadata_id.to_string()),
-                        data: Some(data),
-                        ..Default::default()
-                    });
-                }
-            }
+            aggregates_by_node.entry(node_name).or_default().push((agg, res));
         }
     }
+
+    let mut prepared_devices: Vec<Option<PreparedDevice>> = devices.iter().map(|_| None).collect();
+    let mut providers_by_device = vec![Vec::new(); devices.len()];
 
     for (idx, dev) in devices.iter().enumerate() {
         let dev_name = dev.name.as_deref().unwrap_or("");
@@ -558,8 +586,7 @@ pub async fn publish_dml_devices(
         let mut smc_list = Vec::new();
         let mut boot_metadata_list = Vec::new();
 
-        if let Some(pdev_dict) = crate::pdev_constraints(config, dev.name.as_deref().unwrap_or(""))
-        {
+        if let Some(&pdev_dict) = pdev_constraints_by_node.get(dev_name) {
             for mmio in crate::mmio_list(pdev_dict) {
                 mmio_list.push(fpbus::Mmio {
                     base: Some(mmio.base),
@@ -646,8 +673,16 @@ pub async fn publish_dml_devices(
             }
         }
 
-        if let Some(meta) = provider_metadata.get(dev_name) {
-            metadata_list.extend(meta.clone());
+        if let Some(generators) = driver_metadata.and_then(|drv_meta| drv_meta.get(dev_name)) {
+            for (metadata_id, gen_fn) in *generators {
+                let data = gen_fn()
+                    .with_context(|| format!("Failed to generate metadata for {}", dev_name))?;
+                metadata_list.push(fpbus::Metadata {
+                    id: Some(metadata_id.to_string()),
+                    data: Some(data),
+                    ..Default::default()
+                });
+            }
         }
 
         if !metadata_list.is_empty() {
@@ -664,10 +699,10 @@ pub async fn publish_dml_devices(
 
         let mut resource_parents = Vec::new();
         let mut generated_keys = HashSet::new();
-        for agg in config.aggregates.iter().flatten() {
-            if agg.provider.as_deref().is_some_and(|p| disabled_devices.contains(p)) {
-                continue;
-            }
+        let mut providers = Vec::new();
+        for &(agg, res) in aggregates_by_node.get(dev_name).into_iter().flatten() {
+            let provider_idx = agg.provider.as_deref().and_then(|p| index_by_name.get(p).copied());
+            providers.extend(provider_idx);
             if dev.compatible.is_some()
                 && matches!(
                     agg.service.as_deref(),
@@ -677,26 +712,22 @@ pub async fn publish_dml_devices(
             {
                 continue;
             }
-            let provider_id = get_provider_id(agg, devices);
-            for res in agg
-                .resources
-                .iter()
-                .flatten()
-                .filter(|res| res.node.as_deref() == dev.name.as_deref())
+            let provider_id = provider_idx.and_then(|idx| devices[idx].id);
+            if let Some((parent, key)) =
+                generate_parent_spec_generic(agg, res, provider_id, parser_config)?
             {
-                if let Some((parent, key)) =
-                    generate_parent_spec_generic(agg, res, provider_id, parser_config)?
-                {
-                    if generated_keys.insert(key) {
-                        if matches!(agg.provider.as_deref(), Some("parent") | Some("pdev")) {
-                            resource_parents.insert(0, parent);
-                        } else {
-                            resource_parents.push(parent);
-                        }
+                if generated_keys.insert(key) {
+                    if matches!(agg.provider.as_deref(), Some("parent") | Some("pdev")) {
+                        resource_parents.insert(0, parent);
+                    } else {
+                        resource_parents.push(parent);
                     }
                 }
             }
         }
+
+        providers.extend(irq_controllers.iter().filter_map(|id| index_by_irq_controller.get(id)));
+        providers_by_device[idx] = providers;
 
         for (parent, key) in generate_interrupt_controller_parents(&irq_controllers) {
             if generated_keys.insert(key) {
@@ -772,29 +803,76 @@ pub async fn publish_dml_devices(
 
         parents2.extend(resource_parents);
 
-        if !parents2.is_empty() {
+        let spec_opt = if !parents2.is_empty() {
             spec.parents2 = Some(parents2);
+            Some(spec)
+        } else {
+            None
+        };
 
-            log::debug!(
-                "DML-CONFIG: Adding composite spec: name={:?}, parents2={:?}",
-                spec.name,
-                spec.parents2
-            );
-            composite_manager
-                .add_spec_with(spec)
-                .await
-                .context("AddSpec request failed")?
-                .map_err(|e| anyhow!("AddSpec failed: {e:?}"))?;
+        let node_opt = if dev.compatible.is_some() { Some(node) } else { None };
+
+        prepared_devices[idx] = Some((dev_name.to_string(), spec_opt, node_opt));
+    }
+
+    let order = publish_order(devices, &providers_by_device);
+    Ok(order.into_iter().filter_map(|idx| prepared_devices[idx].take()).collect())
+}
+
+pub async fn publish_dml_devices(
+    pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
+    composite_manager: &fidl_next::Client<fdf_framework::CompositeNodeManager, zx::Channel>,
+    config: &BoardConfig,
+    parser_config: &DmlParserConfig,
+    driver_metadata: Option<&DriverSpecificMetadata>,
+    driver_power_configs: Option<&DriverSpecificPowerConfigs>,
+    enabled_nodes: &[String],
+) -> anyhow::Result<()> {
+    register_iommus(pbus, config.iommus.as_deref()).await.context("Failed to register IOMMUs")?;
+
+    let prepared_devices = prepare_dml_devices(
+        config,
+        parser_config,
+        driver_metadata,
+        driver_power_configs,
+        enabled_nodes,
+    )?;
+
+    let mut spec_futures = Vec::with_capacity(prepared_devices.len());
+    let mut node_futures = Vec::with_capacity(prepared_devices.len());
+
+    for (dev_name, spec_opt, node_opt) in prepared_devices {
+        if let Some(spec) = spec_opt {
+            let dev_name = dev_name.clone();
+            spec_futures.push(async move {
+                log::debug!(
+                    "DML-CONFIG: Adding composite spec: name={:?}, parents2={:?}",
+                    spec.name,
+                    spec.parents2
+                );
+                composite_manager
+                    .add_spec_with(spec)
+                    .await
+                    .with_context(|| format!("AddSpec request failed for {dev_name}"))?
+                    .map_err(|e| anyhow!("AddSpec failed for {dev_name}: {e:?}"))?;
+                Ok::<(), anyhow::Error>(())
+            });
         }
 
-        if dev.compatible.is_some() {
-            log::debug!("DML-CONFIG: Adding node: {}", dev_name);
-            pbus.node_add(node)
-                .await
-                .context("NodeAdd request failed")?
-                .context("NodeAdd failed")?;
+        if let Some(node) = node_opt {
+            node_futures.push(async move {
+                log::debug!("DML-CONFIG: Adding node: {}", dev_name);
+                pbus.node_add(node)
+                    .await
+                    .with_context(|| format!("NodeAdd request failed for {dev_name}"))?
+                    .with_context(|| format!("NodeAdd failed for {dev_name}"))?;
+                Ok::<(), anyhow::Error>(())
+            });
         }
     }
+
+    try_join_all(spec_futures).await?;
+    try_join_all(node_futures).await?;
 
     Ok(())
 }
@@ -994,5 +1072,290 @@ mod tests {
             parent1.properties,
             vec![make_property2("fuchsia.NAME", property_string("interrupt-controller-1"))]
         );
+    }
+
+    #[test]
+    fn test_prepare_dml_devices() {
+        let parser_config = DmlParserConfig {
+            service_configs: phf::phf_map! {
+                "fuchsia.hardware.gpio.Service" => ServiceBindConfig {
+                    rules: &[PropertyRule {
+                        bind_key: "fuchsia.gpio.CONTROLLER_ID",
+                        sources: &[ValueSource::ProviderId],
+                        value_type: RuleValueType::Integer,
+                        destination: Destination::Both,
+                    }],
+                    ..DEFAULT_ID_SERVICE_BIND_CONFIG
+                },
+            },
+        };
+
+        let config = BoardConfig {
+            devices: Some(vec![
+                crate::Device {
+                    name: Some("gpio-controller".to_string()),
+                    compatible: Some("acme,gpio".to_string()),
+                    id: Some(42),
+                    interrupt_controller_id: Some(290),
+                    ..Default::default()
+                },
+                crate::Device {
+                    name: Some("disabled-dev".to_string()),
+                    compatible: Some("acme,disabled".to_string()),
+                    disabled: Some(true),
+                    ..Default::default()
+                },
+                crate::Device {
+                    name: Some("consumer-dev".to_string()),
+                    compatible: Some("acme,consumer".to_string()),
+                    ..Default::default()
+                },
+            ]),
+            aggregates: Some(vec![
+                AggregateEntry {
+                    provider: Some("pdev".to_string()),
+                    service: Some("fuchsia.hardware.platform.device.Service".to_string()),
+                    resources: Some(vec![
+                        ResourceEntry {
+                            name: Some("pdev".to_string()),
+                            node: Some("gpio-controller".to_string()),
+                            constraint: Some(fdr::Dictionary {
+                                entries: Some(vec![
+                                    fdr::DictionaryEntry {
+                                        key: "mmio.0.base".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0x1000),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "mmio.0.length".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0x100),
+                                    },
+                                ]),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        ResourceEntry {
+                            name: Some("pdev".to_string()),
+                            node: Some("consumer-dev".to_string()),
+                            constraint: Some(fdr::Dictionary {
+                                entries: Some(vec![
+                                    fdr::DictionaryEntry {
+                                        key: "mmio.0.base".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0x2000),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "mmio.0.length".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0x200),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "interrupts.0.number".to_string(),
+                                        value: fdr::DictionaryValue::Int64(17),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "interrupts.0.controller".to_string(),
+                                        value: fdr::DictionaryValue::Int64(290),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "interrupts.0.mode".to_string(),
+                                        value: fdr::DictionaryValue::Str("EdgeHigh".to_string()),
+                                    },
+                                ]),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                },
+                AggregateEntry {
+                    provider: Some("disabled-dev".to_string()),
+                    service: Some("fuchsia.hardware.gpio.Service".to_string()),
+                    resources: Some(vec![ResourceEntry {
+                        name: Some("gpio-from-disabled".to_string()),
+                        node: Some("consumer-dev".to_string()),
+                        constraint: Some(fdr::Dictionary {
+                            entries: Some(vec![fdr::DictionaryEntry {
+                                key: "id".to_string(),
+                                value: fdr::DictionaryValue::Int64(99),
+                            }]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                AggregateEntry {
+                    provider: Some("gpio-controller".to_string()),
+                    service: Some("fuchsia.hardware.gpio.Service".to_string()),
+                    resources: Some(vec![ResourceEntry {
+                        name: Some("gpio-reset".to_string()),
+                        node: Some("consumer-dev".to_string()),
+                        constraint: Some(fdr::Dictionary {
+                            entries: Some(vec![fdr::DictionaryEntry {
+                                key: "id".to_string(),
+                                value: fdr::DictionaryValue::Int64(7),
+                            }]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let prepared =
+            prepare_dml_devices(&config, &parser_config, None, None, &[]).expect("should succeed");
+
+        assert_eq!(prepared.len(), 2);
+
+        // First device: gpio-controller (idx 0 -> instance_id 1)
+        let (name0, spec0_opt, node0_opt) = &prepared[0];
+        assert_eq!(name0, "gpio-controller");
+        let node0 = node0_opt.as_ref().expect("should have node");
+        assert_eq!(node0.instance_id, Some(1));
+        assert_eq!(node0.interrupt_controller_id, Some(290));
+        let mmios0 = node0.mmio.as_ref().expect("should have mmio");
+        assert_eq!(mmios0.len(), 1);
+        assert_eq!(mmios0[0].base, Some(0x1000));
+        assert_eq!(mmios0[0].length, Some(0x100));
+        let spec0 = spec0_opt.as_ref().expect("should have spec");
+        assert_eq!(spec0.parents2.as_ref().expect("should have parents").len(), 1);
+
+        // Second device: consumer-dev (idx 2 -> instance_id 3, since idx 1 was disabled)
+        let (name1, spec1_opt, node1_opt) = &prepared[1];
+        assert_eq!(name1, "consumer-dev");
+        let node1 = node1_opt.as_ref().expect("should have node");
+        assert_eq!(node1.instance_id, Some(3));
+        let mmios1 = node1.mmio.as_ref().expect("should have mmio");
+        assert_eq!(mmios1.len(), 1);
+        assert_eq!(mmios1[0].base, Some(0x2000));
+        assert_eq!(mmios1[0].length, Some(0x200));
+        let irqs1 = node1.irq.as_ref().expect("should have irq");
+        assert_eq!(irqs1.len(), 1);
+        assert_eq!(
+            irqs1[0].irq,
+            Some(fpbus::IrqSpec::UserspaceIrq(fpbus::UserspaceIrq { irq: 17, controller_id: 290 }))
+        );
+        assert_eq!(irqs1[0].mode, Some(fpbus::ZirconInterruptMode::EdgeHigh));
+
+        let spec1 = spec1_opt.as_ref().expect("should have spec");
+        let parents1 = spec1.parents2.as_ref().expect("should have parents");
+        // Expected parents:
+        // 0: primary pdev parent (instance_id = 3)
+        // 1: gpio-reset aggregate parent (with CONTROLLER_ID = 42 and ID = 7; disabled-dev offer skipped)
+        // 2: interrupt-controller-0 parent (ID = 290)
+        assert_eq!(parents1.len(), 3);
+        assert!(parents1[0].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
+                && r.values == vec![fdf_framework::NodePropertyValue::IntValue(3)]
+        }));
+        assert!(parents1[1].properties.iter().any(|p| {
+            p.key == "fuchsia.NAME"
+                && p.value
+                    == fdf_framework::NodePropertyValue::StringValue("gpio-reset".to_string())
+        }));
+        assert!(parents1[1].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.gpio.CONTROLLER_ID"
+                && r.values == vec![fdf_framework::NodePropertyValue::IntValue(42)]
+        }));
+        assert!(parents1[1].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.ID" && r.values == vec![fdf_framework::NodePropertyValue::IntValue(7)]
+        }));
+        assert!(parents1[2].properties.iter().any(|p| {
+            p.key == "fuchsia.NAME"
+                && p.value
+                    == fdf_framework::NodePropertyValue::StringValue(
+                        "interrupt-controller-0".to_string(),
+                    )
+        }));
+        assert!(parents1[2].bind_rules.iter().any(|r| {
+            r.key == "fuchsia.ID"
+                && r.values == vec![fdf_framework::NodePropertyValue::IntValue(290)]
+        }));
+    }
+
+    #[test]
+    fn test_prepare_dml_devices_publish_order() {
+        let device = |name: &str| crate::Device {
+            name: Some(name.to_string()),
+            compatible: Some(format!("acme,{name}")),
+            ..Default::default()
+        };
+        let offer = |provider: &str, node: &str| AggregateEntry {
+            provider: Some(provider.to_string()),
+            service: Some("fuchsia.hardware.gpio.Service".to_string()),
+            resources: Some(vec![ResourceEntry {
+                name: Some(format!("{provider}-gpio")),
+                node: Some(node.to_string()),
+                constraint: Some(fdr::Dictionary::default()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let pdev_irq = |node: &str, controller: i64| AggregateEntry {
+            provider: Some("pdev".to_string()),
+            service: Some("fuchsia.hardware.platform.device.Service".to_string()),
+            resources: Some(vec![ResourceEntry {
+                name: Some("pdev".to_string()),
+                node: Some(node.to_string()),
+                constraint: Some(fdr::Dictionary {
+                    entries: Some(vec![
+                        fdr::DictionaryEntry {
+                            key: "interrupts.0.number".to_string(),
+                            value: fdr::DictionaryValue::Int64(5),
+                        },
+                        fdr::DictionaryEntry {
+                            key: "interrupts.0.controller".to_string(),
+                            value: fdr::DictionaryValue::Int64(controller),
+                        },
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let config = BoardConfig {
+            devices: Some(vec![
+                device("low"),
+                // `storage` is published first because it has the highest priority, but only
+                // after its gpio provider and its interrupt controller.
+                crate::Device { publish_priority: Some(10), ..device("storage") },
+                device("gpio"),
+                crate::Device { interrupt_controller_id: Some(1), ..device("irq-ctrl") },
+                // `gpio` and `cycle` provide to each other; the cycle must not hang.
+                device("cycle"),
+                crate::Device { publish_priority: Some(5), ..device("usb") },
+                crate::Device { disabled: Some(true), ..device("disabled") },
+            ]),
+            aggregates: Some(vec![
+                offer("gpio", "storage"),
+                offer("cycle", "gpio"),
+                offer("gpio", "cycle"),
+                offer("disabled", "usb"),
+                pdev_irq("storage", 1),
+            ]),
+            ..Default::default()
+        };
+
+        let prepared = prepare_dml_devices(&config, &DEFAULT_DML_PARSER_CONFIG, None, None, &[])
+            .expect("should succeed");
+        let names: Vec<&str> = prepared.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["cycle", "gpio", "irq-ctrl", "storage", "usb", "low"]);
+
+        // Reordering must not change the instance IDs, which are based on config order.
+        let instance_id = |name: &str| {
+            prepared
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .and_then(|(_, _, node)| node.as_ref())
+                .and_then(|node| node.instance_id)
+        };
+        assert_eq!(instance_id("low"), Some(1));
+        assert_eq!(instance_id("storage"), Some(2));
+        assert_eq!(instance_id("usb"), Some(6));
     }
 }
