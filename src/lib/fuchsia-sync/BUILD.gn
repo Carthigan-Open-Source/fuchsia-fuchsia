@@ -63,7 +63,10 @@ FUCHSIA_SYNC_SRCS = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "FUCHSIA_SYNC_SRCS" ])
 
-FUCHSIA_SYNC_DEPS_COMMON = [ "//third_party/rust_crates:lock_api" ]
+FUCHSIA_SYNC_DEPS_COMMON = [
+  "//src/lib/fuchsia-rcu:fuchsia-rcu-traits",
+  "//third_party/rust_crates:lock_api",
+]
 
 # To avoid "Assignment had no effect" from GN.
 # It's possible this variable is only used in if conditions (e.g. is_host).
