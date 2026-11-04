@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include "src/developer/debug/zxdb/client/execution_scope.h"
+#include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/client/system.h"
 #include "src/developer/debug/zxdb/client/tracepoint.h"
@@ -110,10 +112,12 @@ TEST_F(RequestTracepointTest, ReconciliationAndIdPreservation) {
   EXPECT_EQ(context().dap_tracepoints().find(10), context().dap_tracepoints().end());
 }
 
-TEST_F(RequestTracepointTest, WatchpointResolution) {
+TEST_F(RequestTracepointTest, WatchpointResolutionAndTargetScoping) {
   InitializeDebugging();
+  Process* process = InjectProcess(1234);
 
   dap::ZxdbTracepointSpec spec;
+  spec.id = 1;
   dap::ZxdbTracepointWatchSpec watch;
   watch.data_id = "1234:0x2000:8";
   watch.access_type = "readWrite";
@@ -130,6 +134,53 @@ TEST_F(RequestTracepointTest, WatchpointResolution) {
   EXPECT_EQ(tp->spec().watch->address, 0x2000u);
   EXPECT_EQ(tp->spec().watch->byte_size, 8u);
   EXPECT_EQ(tp->spec().watch->access_type, debug_ipc::BreakpointType::kReadWrite);
+  EXPECT_EQ(tp->scope().type(), ExecutionScope::kTarget);
+  EXPECT_EQ(tp->scope().target(), process->GetTarget());
+
+  // Updating the same tracepoint to an address-only watch without dataId resets scope to kSystem.
+  spec.watch = dap::ZxdbTracepointWatchSpec{.address = 0x3000, .byte_size = 4};
+  auto got_addr = SendSetTracepoints({spec});
+  EXPECT_FALSE(got_addr.error);
+  ASSERT_EQ(got_addr.response.tracepoints.size(), 1u);
+  EXPECT_EQ(tp->scope().type(), ExecutionScope::kSystem);
+}
+
+TEST_F(RequestTracepointTest, WatchpointValidationRejectsMissingProcessAndConflictingLocations) {
+  InitializeDebugging();
+
+  // Missing process for dataId returns unverified info.
+  dap::ZxdbTracepointSpec missing_proc;
+  missing_proc.watch = dap::ZxdbTracepointWatchSpec{.data_id = "9999:0x2000:4"};
+  auto got_missing = SendSetTracepoints({missing_proc});
+  ASSERT_FALSE(got_missing.error);
+  ASSERT_EQ(got_missing.response.tracepoints.size(), 1u);
+  EXPECT_FALSE(got_missing.response.tracepoints[0].verified);
+  ASSERT_TRUE(got_missing.response.tracepoints[0].message.has_value());
+  EXPECT_EQ(got_missing.response.tracepoints[0].message.value(),
+            "No active process to set a watch tracepoint on.");
+
+  // Expression-only watch without dataId or address is rejected.
+  dap::ZxdbTracepointSpec expr_only;
+  expr_only.watch = dap::ZxdbTracepointWatchSpec{.expression = "my_global"};
+  auto got_expr = SendSetTracepoints({expr_only});
+  ASSERT_FALSE(got_expr.error);
+  ASSERT_EQ(got_expr.response.tracepoints.size(), 1u);
+  EXPECT_FALSE(got_expr.response.tracepoints[0].verified);
+  ASSERT_TRUE(got_expr.response.tracepoints[0].message.has_value());
+  EXPECT_EQ(got_expr.response.tracepoints[0].message.value(),
+            "Watch tracepoint requires either dataId or address.");
+
+  // Conflicting dataId and explicit address is rejected.
+  InjectProcess(1234);
+  dap::ZxdbTracepointSpec conflict;
+  conflict.watch = dap::ZxdbTracepointWatchSpec{.data_id = "1234:0x2000:4", .address = 0x3000};
+  auto got_conflict = SendSetTracepoints({conflict});
+  ASSERT_FALSE(got_conflict.error);
+  ASSERT_EQ(got_conflict.response.tracepoints.size(), 1u);
+  EXPECT_FALSE(got_conflict.response.tracepoints[0].verified);
+  ASSERT_TRUE(got_conflict.response.tracepoints[0].message.has_value());
+  EXPECT_EQ(got_conflict.response.tracepoints[0].message.value(),
+            "Conflicting dataId and address in watch tracepoint.");
 }
 
 TEST_F(RequestTracepointTest, TracepointEventEmissionAndNonDapFiltering) {
@@ -411,6 +462,7 @@ TEST_F(RequestTracepointTest, SpecAddressAndLineValidationErrors) {
 
 TEST_F(RequestTracepointTest, WatchByteSizeOverrideAndOverflow) {
   InitializeDebugging();
+  InjectProcess(1234);
 
   dap::ZxdbTracepointSpec overflow_spec;
   overflow_spec.watch =

@@ -4,15 +4,22 @@
 
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
-#include "src/developer/debug/shared/arch.h"
 #include "src/developer/debug/zxdb/client/breakpoint_settings.h"
+#include "src/developer/debug/zxdb/client/execution_scope.h"
+#include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/client/system.h"
 #include "src/developer/debug/zxdb/client/tracepoint.h"
+#include "src/developer/debug/zxdb/common/checked_math.h"
 #include "src/developer/debug/zxdb/common/err_or.h"
 #include "src/developer/debug/zxdb/debug_adapter/context.h"
 #include "src/developer/debug/zxdb/debug_adapter/data_id.h"
@@ -81,6 +88,11 @@ namespace {
 struct AssignedClientIds {
   std::vector<int64_t> assigned_ids;
   std::set<int64_t> incoming_ids;
+};
+
+struct BuiltTracepoint {
+  TracepointSpec spec;
+  ExecutionScope scope;
 };
 
 ErrOr<AssignedClientIds> AssignAndValidateClientIds(
@@ -160,25 +172,38 @@ void PruneRemovedTracepoints(Session* session, const std::set<int64_t>& incoming
   }
 }
 
-ErrOr<TracepointWatchSpec> BuildWatchSpec(const dap::ZxdbTracepointWatchSpec& dap_watch,
-                                          debug::Arch arch) {
+ErrOr<TracepointWatchSpec> BuildWatchSpec(DebugAdapterContext* ctx,
+                                          const dap::ZxdbTracepointWatchSpec& dap_watch,
+                                          ExecutionScope& out_scope) {
+  out_scope = ExecutionScope();
+  if (!dap_watch.data_id.has_value() && !dap_watch.address.has_value()) {
+    return Err("Watch tracepoint requires either dataId or address.");
+  }
+
   TracepointWatchSpec watch;
   if (dap_watch.expression.has_value()) {
     watch.expression = *dap_watch.expression;
   }
+
+  std::optional<DataId> parsed_data_id;
   if (dap_watch.data_id.has_value()) {
-    auto parse_res = DataId::Parse(*dap_watch.data_id);
+    ErrOr<DataId> parse_res = DataId::Parse(*dap_watch.data_id);
     if (parse_res.has_error()) {
       return parse_res.err();
     }
-    watch.address = parse_res.value().address();
-    watch.byte_size = parse_res.value().byte_size();
+    parsed_data_id = parse_res.value();
+    watch.address = parsed_data_id->address();
+    watch.byte_size = parsed_data_id->byte_size();
   }
   if (dap_watch.address.has_value()) {
     if (*dap_watch.address < 0) {
       return Err("Invalid negative watch address.");
     }
-    watch.address = static_cast<uint64_t>(*dap_watch.address);
+    uint64_t explicit_addr = static_cast<uint64_t>(*dap_watch.address);
+    if (parsed_data_id.has_value() && explicit_addr != parsed_data_id->address()) {
+      return Err("Conflicting dataId and address in watch tracepoint.");
+    }
+    watch.address = explicit_addr;
   }
   if (dap_watch.byte_size.has_value()) {
     watch.byte_size = static_cast<uint32_t>(*dap_watch.byte_size);
@@ -191,24 +216,36 @@ ErrOr<TracepointWatchSpec> BuildWatchSpec(const dap::ZxdbTracepointWatchSpec& da
     watch.access_type = access_res.value();
   }
 
-  if (watch.address.has_value() &&
-      *watch.address > std::numeric_limits<uint64_t>::max() - watch.byte_size) {
+  // Make sure we'll never overflow, even though |BreakpointSettings::ValidateSize| below will
+  // validate that the byte_size is a limited set of small values.
+  if (watch.address &&
+      !CheckedAdd(*watch.address, static_cast<uint64_t>(watch.byte_size)).has_value()) {
     return Err("Watch address range overflows 64-bit address space.");
   }
-  if (Err err = BreakpointSettings::ValidateSize(arch, watch.access_type, watch.byte_size);
+  if (Err err = BreakpointSettings::ValidateSize(ctx->session()->arch(), watch.access_type,
+                                                 watch.byte_size);
       err.has_error()) {
     return err;
+  }
+
+  if (parsed_data_id.has_value()) {
+    Process* process = ctx->session()->system().ProcessFromKoid(parsed_data_id->process_koid());
+    if (!process || !process->GetTarget()) {
+      return Err("No active process to set a watch tracepoint on.");
+    }
+    out_scope = ExecutionScope(process->GetTarget());
   }
   return watch;
 }
 
-ErrOr<TracepointSpec> BuildTracepointSpec(const dap::ZxdbTracepointSpec& dap_spec,
-                                          debug::Arch arch) {
+ErrOr<BuiltTracepoint> BuildTracepointSpec(DebugAdapterContext* ctx,
+                                           const dap::ZxdbTracepointSpec& dap_spec) {
   if (dap_spec.file.has_value() != dap_spec.line.has_value()) {
     return Err("Both file and line must be specified together for a line tracepoint.");
   }
 
-  TracepointSpec spec;
+  BuiltTracepoint built;
+  TracepointSpec& spec = built.spec;
   if (dap_spec.function.has_value()) {
     spec.function = *dap_spec.function;
   }
@@ -222,7 +259,7 @@ ErrOr<TracepointSpec> BuildTracepointSpec(const dap::ZxdbTracepointSpec& dap_spe
     spec.file_line = FileLine(*dap_spec.file, static_cast<int>(*dap_spec.line));
   }
   if (dap_spec.watch.has_value()) {
-    auto watch_res = BuildWatchSpec(*dap_spec.watch, arch);
+    auto watch_res = BuildWatchSpec(ctx, *dap_spec.watch, built.scope);
     if (watch_res.has_error()) {
       return watch_res.err();
     }
@@ -255,7 +292,7 @@ ErrOr<TracepointSpec> BuildTracepointSpec(const dap::ZxdbTracepointSpec& dap_spe
   if (dap_spec.max_matching_frames.has_value()) {
     spec.max_matching_frames = static_cast<uint32_t>(*dap_spec.max_matching_frames);
   }
-  return spec;
+  return built;
 }
 
 dap::ZxdbTracepointInfo CreateUnverifiedTracepointInfo(int64_t client_id,
@@ -279,7 +316,7 @@ dap::ZxdbTracepointInfo CreateUnverifiedTracepointInfo(int64_t client_id,
 
 dap::ZxdbTracepointInfo UpsertTracepoint(DebugAdapterContext* ctx, int64_t client_id,
                                          const dap::ZxdbTracepointSpec& dap_spec,
-                                         const TracepointSpec& spec) {
+                                         const BuiltTracepoint& built) {
   auto& existing = ctx->dap_tracepoints();
   auto existing_it = existing.find(client_id);
   bool is_new = (existing_it == existing.end() || !existing_it->second);
@@ -297,8 +334,9 @@ dap::ZxdbTracepointInfo UpsertTracepoint(DebugAdapterContext* ctx, int64_t clien
   if (dap_spec.enabled.has_value() && *dap_spec.enabled != tp->enabled()) {
     tp->SetEnabled(*dap_spec.enabled);
   }
-  if (is_new || !(tp->spec() == spec)) {
-    tp->SetSpec(spec);
+  tp->SetScope(built.scope);
+  if (is_new || !(tp->spec() == built.spec)) {
+    tp->SetSpec(built.spec);
   }
 
   dap::ZxdbTracepointInfo info;
@@ -350,16 +388,16 @@ dap::ResponseOrError<dap::ZxdbSetTracepointsResponse> OnRequestZxdbSetTracepoint
       }
     };
 
-    auto spec_or_err = BuildTracepointSpec(dap_spec, ctx->session()->arch());
-    if (spec_or_err.has_error()) {
+    auto built_or_err = BuildTracepointSpec(ctx, dap_spec);
+    if (built_or_err.has_error()) {
       cleanup_existing();
       response.tracepoints.push_back(
-          CreateUnverifiedTracepointInfo(client_id, dap_spec, spec_or_err.err().msg()));
+          CreateUnverifiedTracepointInfo(client_id, dap_spec, built_or_err.err().msg()));
       continue;
     }
 
-    const TracepointSpec& spec = spec_or_err.value();
-    Err valid_err = spec.Validate();
+    const BuiltTracepoint& built = built_or_err.value();
+    Err valid_err = built.spec.Validate();
     if (valid_err.has_error()) {
       cleanup_existing();
       response.tracepoints.push_back(
@@ -367,7 +405,7 @@ dap::ResponseOrError<dap::ZxdbSetTracepointsResponse> OnRequestZxdbSetTracepoint
       continue;
     }
 
-    response.tracepoints.push_back(UpsertTracepoint(ctx, client_id, dap_spec, spec));
+    response.tracepoints.push_back(UpsertTracepoint(ctx, client_id, dap_spec, built));
   }
 
   return response;

@@ -85,6 +85,9 @@ Callers and implementations must preserve these invariants:
   and their associated variable IDs.
 - `AsyncBacktraceSubscription` syncs and emits non-empty async task trees only
   when all threads in the process stop and the thread has stack frames.
+- A `zxdb.SetTracepoints` watch with a `dataId` applies only to the process
+  that the `dataId` names. A watch with only a raw `address` has no process, so
+  it applies to that address in every attached process.
 - `DebugAdapterContext` tracks and deletes only the breakpoints, tracepoints,
   and filters that it created, preserving user console breakpoints, tracepoints,
   and startup filters.

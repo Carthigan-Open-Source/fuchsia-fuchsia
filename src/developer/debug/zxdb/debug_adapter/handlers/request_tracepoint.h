@@ -10,9 +10,11 @@
 #include <dap/typeof.h>
 #include <dap/types.h>
 
-// LINT.IfChange
 namespace dap {
 
+// Location of a watch tracepoint. A dataId (from dataBreakpointInfo) scopes the watchpoint to the
+// process that the dataId names. A raw address without a dataId has no process, so the watchpoint
+// uses the global scope and is installed at that address in every attached process.
 struct ZxdbTracepointWatchSpec {
   optional<string> data_id;
   optional<integer> address;
@@ -113,12 +115,13 @@ struct ZxdbTracepointEvent : public Event {
 DAP_DECLARE_STRUCT_TYPEINFO(ZxdbTracepointEvent);
 
 }  // namespace dap
-// LINT.ThenChange(//src/lib/debug/dap/python/zxdb/models.py)
 
 namespace zxdb {
 
 class DebugAdapterContext;
 
+// Reconciles the client's declarative tracepoint list against the session's active DAP tracepoints
+// and returns the verified state and assigned client ID for each requested specification.
 dap::ResponseOrError<dap::ZxdbSetTracepointsResponse> OnRequestZxdbSetTracepoints(
     DebugAdapterContext* ctx, const dap::ZxdbSetTracepointsRequest& req);
 
