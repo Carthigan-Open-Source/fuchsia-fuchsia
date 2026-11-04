@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:793
+From //build/config/BUILDCONFIG.gn:791
 
 ### allowed_test_device_types
 
@@ -133,7 +133,7 @@ injected that way can override that option's setting in this list.
 
 **Current value (from the default):** `["detect_stack_use_after_return=1", "quarantine_size_mb=32"]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:18
+From //build/config/sanitizers/sanitizer_default_options.gni:19
 
 ### assembly_board_configs
 
@@ -782,7 +782,7 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/aarch64-unknown-fuchsia/libclang_rt.lsan.a"
@@ -791,11 +791,11 @@ This should never be set as a build argument.
 }
   tsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.so"
+  clang_rt = ""
 }
   static = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.tsan_cxx.a"
+  clang_rt = ""
+  clang_rt_cxx = ""
 }
 }
   ubsan = {
@@ -811,7 +811,7 @@ This should never be set as a build argument.
 }
   aarch64_unknown_linux_gnu = {
   libclang_rt_profile_a = "lib/clang/24/lib/aarch64-unknown-linux-gnu/libclang_rt.profile.a"
-  libunwind_so = "../../../../out/not-default/libunwind.so"
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = {
   asan = {
@@ -834,11 +834,11 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/aarch64-unknown-linux-gnu/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
@@ -863,7 +863,7 @@ This should never be set as a build argument.
 }
   armv7_unknown_linux_gnueabihf = {
   libclang_rt_profile_a = "lib/clang/24/lib/armv7-unknown-linux-gnueabihf/libclang_rt.profile.a"
-  libunwind_so = "../../../../out/not-default/libunwind.so"
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = {
   asan = {
@@ -877,29 +877,29 @@ This should never be set as a build argument.
 }
   hwasan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.hwasan.so"
+  clang_rt = ""
 }
   static = {
-  clang_rt = "../../../../out/not-default/libclang_rt.hwasan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.hwasan_cxx.a"
+  clang_rt = ""
+  clang_rt_cxx = ""
 }
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/armv7-unknown-linux-gnueabihf/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = ""
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.tsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   ubsan = {
@@ -915,7 +915,7 @@ This should never be set as a build argument.
 }
   fallback = {
   libclang_rt_profile_a = ""
-  libunwind_so = "../../../../out/not-default/libunwind.so"
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = { }
 }
@@ -944,20 +944,20 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/riscv64-unknown-fuchsia/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.so"
+  clang_rt = ""
 }
   static = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.tsan_cxx.a"
+  clang_rt = ""
+  clang_rt_cxx = ""
 }
 }
   ubsan = {
@@ -973,7 +973,7 @@ This should never be set as a build argument.
 }
   riscv64_unknown_linux_gnu = {
   libclang_rt_profile_a = "lib/clang/24/lib/riscv64-unknown-linux-gnu/libclang_rt.profile.a"
-  libunwind_so = "../../../../out/not-default/libunwind.so"
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = {
   asan = {
@@ -996,11 +996,11 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/riscv64-unknown-linux-gnu/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
@@ -1530,8 +1530,8 @@ This should never be set as a build argument.
   target = ["x86_64-unknown-fuchsia", "x86_64-fuchsia"]
 }]
   x86_64_pc_windows_msvc = {
-  libclang_rt_profile_a = "../../../../out/not-default/libclang_rt.profile.lib"
-  libunwind_so = "../../../../out/not-default/libunwind.dll"
+  libclang_rt_profile_a = ""
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = { }
 }
@@ -1560,20 +1560,20 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/x86_64-unknown-fuchsia/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.so"
+  clang_rt = ""
 }
   static = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.tsan_cxx.a"
+  clang_rt = ""
+  clang_rt_cxx = ""
 }
 }
   ubsan = {
@@ -1589,7 +1589,7 @@ This should never be set as a build argument.
 }
   x86_64_unknown_linux_gnu = {
   libclang_rt_profile_a = "lib/clang/24/lib/x86_64-unknown-linux-gnu/libclang_rt.profile.a"
-  libunwind_so = "../../../../out/not-default/libunwind.so"
+  libunwind_so = ""
   resource_dir = "lib/clang/24"
   variants = {
   asan = {
@@ -1612,11 +1612,11 @@ This should never be set as a build argument.
 }
   lsan = {
   shared = {
-  clang_rt = "../../../../out/not-default/libclang_rt.lsan.so"
+  clang_rt = ""
 }
   static = {
   clang_rt = "lib/clang/24/lib/x86_64-unknown-linux-gnu/libclang_rt.lsan.a"
-  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
+  clang_rt_cxx = ""
 }
 }
   tsan = {
@@ -4550,7 +4550,7 @@ injected that way can override that option's setting in this list.
 
 **Current value (from the default):** `["allocator_may_return_null=1"]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:96
+From //build/config/sanitizers/sanitizer_default_options.gni:97
 
 ### i_can_haz_atlas_camera
 
@@ -5313,7 +5313,7 @@ injected that way can override that option's setting in this list.
 
 **Current value (from the default):** `[]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:37
+From //build/config/sanitizers/sanitizer_default_options.gni:38
 
 ### magma_debug
 
@@ -8548,7 +8548,7 @@ toolchain, so that recompilations with the new compiler can be triggered.
 When using the prebuilt, this is ignored and the CIPD instance ID of the
 prebuilt is used.
 
-**Current value (from the default):** `"7i5OKiUZ5xQin8V_ptNJBpT6srzebnkgJf01cqRddJwC"`
+**Current value (from the default):** `"IUASEg9BqcUUJMfq-eGpRh9fao7ko9ynyHIJQBr_ctoC"`
 
 From //build/rust/config.gni:57
 
@@ -8641,7 +8641,7 @@ tests) can use the sanitizer_extra_options() mechanism instead.
 
 **Current value (from the default):** `[]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:84
+From //build/config/sanitizers/sanitizer_default_options.gni:85
 
 ### sdk_archive_labels
 
@@ -8810,7 +8810,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:783
+From //build/config/BUILDCONFIG.gn:781
 
 ### select_variant_canonical
 
@@ -8820,7 +8820,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:788
+From //build/config/BUILDCONFIG.gn:786
 
 ### select_variant_shortcuts
 
@@ -8891,7 +8891,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
   name = "kubsan"
   select_variant = [{
   _zircon_cpu = "arm64"
-  dir = ["//zircon/kernel/bin", "//zircon/kernel/arch/arm64/phys", "//zircon/kernel/arch/arm64/phys/boot-shim", "//zircon/kernel/arch/arm64/phys/efi", "//zircon/kernel/phys", "//zircon/kernel/phys/boot-shim", "//zircon/kernel/phys/efi", "//zircon/kernel/phys/test"]
+  dir = ["//zircon/kernel/bin", "//zircon/kernel/arch/arm64/phys", "//zircon/kernel/arch/arm64/phys/boot-shim", "//zircon/kernel/phys", "//zircon/kernel/phys/boot-shim", "//zircon/kernel/phys/test"]
   variant = "ubsan"
 }]
 }]
@@ -9181,7 +9181,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:970
+From //build/config/BUILDCONFIG.gn:968
 
 ### truncate_build_info_commit_date
 
@@ -9212,7 +9212,7 @@ when/if we have an instrumented libstd for Rust.
 
 **Current value (from the default):** `["ignore_noninstrumented_modules=1"]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:67
+From //build/config/sanitizers/sanitizer_default_options.gni:68
 
 ### ubsan_default_options
 
@@ -9229,7 +9229,7 @@ injected that way can override that option's setting in this list.
 
 **Current value (from the default):** `["print_stacktrace=1", "halt_on_error=1"]`
 
-From //build/config/sanitizers/sanitizer_default_options.gni:49
+From //build/config/sanitizers/sanitizer_default_options.gni:50
 
 ### universe_package_labels
 
@@ -9646,7 +9646,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:987
+From //build/config/BUILDCONFIG.gn:985
 
 ### zircon_tracelog
 
