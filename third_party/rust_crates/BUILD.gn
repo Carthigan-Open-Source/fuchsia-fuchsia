@@ -11096,6 +11096,7 @@ rustc_library("hickory-proto-v0_26_3") {
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":prefix-trie-v0_8_4" ]
   deps += [ ":rand-v0_10_3" ]
+  deps += [ ":ring-v0_17_14" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
