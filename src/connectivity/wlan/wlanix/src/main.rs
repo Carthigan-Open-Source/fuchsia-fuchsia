@@ -1151,8 +1151,6 @@ struct ConnectionContext {
     stream: fidl_sme::ConnectTransactionEventStream,
     original_bss_desc: Box<BssDescription>,
     most_recent_connect_time: fasync::BootInstant,
-    current_rssi_dbm: i8,
-    current_snr_db: i8,
     current_channel: Channel,
 }
 
@@ -1297,6 +1295,11 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
             Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect { info }) => {
                 let _wake_lease = power_manager.take_wake_lease("wlanix-process-disconnect").await;
                 let connected_duration = fasync::BootInstant::now() - ctx.most_recent_connect_time;
+                let (current_rssi_dbm, current_snr_db) =
+                    iface.get_connected_network().map(|n| (n.rssi, n.snr)).unwrap_or((
+                        ctx.original_bss_desc.rssi_dbm,
+                        Some(ctx.original_bss_desc.snr_db),
+                    ));
                 telemetry_sender.send(TelemetryEvent::Disconnect {
                     info: wlan_telemetry::DisconnectInfo {
                         iface_id,
@@ -1304,8 +1307,8 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                         is_sme_reconnecting: info.is_sme_reconnecting,
                         disconnect_source: info.disconnect_source,
                         original_bss_desc: ctx.original_bss_desc.clone(),
-                        current_rssi_dbm: ctx.current_rssi_dbm,
-                        current_snr_db: ctx.current_snr_db,
+                        current_rssi_dbm,
+                        current_snr_db,
                         current_channel: ctx.current_channel,
                     },
                 });
@@ -1328,19 +1331,11 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                     disconnect_with_ongoing_reconnect = None;
                 }
             }
-            Ok(fidl_sme::ConnectTransactionEvent::OnSignalReport { ind }) => {
-                if let Some(rssi) = ind.rssi_dbm {
-                    ctx.current_rssi_dbm = rssi;
-                }
-                if let Some(snr) = ind.snr_db {
-                    ctx.current_snr_db = snr;
-                }
-                iface.on_signal_report(ind);
-            }
+            Ok(fidl_sme::ConnectTransactionEvent::OnSignalReport { .. }) => {}
             Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached { cur_rssi_dbm }) => {
                 let _wake_lease =
                     power_manager.take_wake_lease("wlanix-process-rssi-threshold-breached").await;
-                ctx.current_rssi_dbm = cur_rssi_dbm;
+                iface.on_rssi_threshold_breached(cur_rssi_dbm);
                 let mut wifi_state = wifi_state.lock();
                 if let Some(cmd_id) = wifi_state.rssi_monitor_cmd_id {
                     let event =
@@ -1609,8 +1604,6 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                                 stream: connected.transaction_stream,
                                 original_bss_desc: connected.bss.clone(),
                                 most_recent_connect_time: fasync::BootInstant::now(),
-                                current_rssi_dbm: connected.bss.rssi_dbm,
-                                current_snr_db: connected.bss.snr_db,
                                 current_channel: connected.bss.channel,
                             }),
                         )
@@ -5577,6 +5570,13 @@ mod tests {
             .exec
             .set_fake_time(fasync::MonotonicInstant::from_nanos(connection_length_nanos.into()));
 
+        *test_helper.iface_manager.get_client_iface().connected_network.lock() =
+            Some(ifaces::ConnectedNetwork {
+                bssid: Bssid::from([42, 42, 42, 42, 42, 42]),
+                rssi: -68,
+                snr: Some(25),
+            });
+
         let mocked_disconnect_source = fidl_sme::DisconnectSource::Ap(fidl_sme::DisconnectCause {
             mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
             reason_code: fidl_fuchsia_wlan_ieee80211::ReasonCode::ReasonInactivity,
@@ -5638,6 +5638,8 @@ mod tests {
                 assert_eq!(info.disconnect_source, mocked_disconnect_source);
                 assert_eq!(info.original_bss_desc.ssid, Ssid::try_from("foo").unwrap());
                 assert_eq!(info.original_bss_desc.bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
+                assert_eq!(info.current_rssi_dbm, -68);
+                assert_eq!(info.current_snr_db, Some(25));
             }
         );
     }
@@ -5772,38 +5774,6 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_supplicant_sta_signal_report() {
-        let (mut test_helper, mut test_fut) = setup_supplicant_test();
-        let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
-
-        establish_open_connection(&mut test_helper, &mut test_fut, &mut mcast_stream);
-
-        let mocked_signal_report = fidl_internal::SignalReportIndication {
-            rssi_dbm: Some(-35),
-            snr_db: Some(20),
-            tx_rate_500kbps: Some(0),
-            ..Default::default()
-        };
-        {
-            let client_iface = test_helper.iface_manager.get_client_iface();
-            let transaction_handle = client_iface.transaction_handle.lock();
-            let control_handle = transaction_handle.as_ref().expect("No control handle found");
-            control_handle
-                .send_on_signal_report(&mocked_signal_report)
-                .expect("Failed to send OnDisconnect");
-        }
-
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        let signal_report_ind = assert_matches!(
-            iface_calls.lock().pop().expect("iface call history should not be empty"),
-            ClientIfaceCall::OnSignalReport { ind } => ind
-        );
-        assert_eq!(signal_report_ind, mocked_signal_report);
-    }
-
-    #[fuchsia::test]
     fn test_supplicant_sta_rssi_threshold_breached() {
         let (mut test_helper, mut test_fut) = setup_supplicant_test();
         let mut mcast_stream = get_nl80211_mcast(&test_helper.nl80211_proxy, "mlme");
@@ -5878,6 +5848,13 @@ mod tests {
         }
 
         assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let rssi_dbm = assert_matches!(
+            iface_calls.lock().pop().expect("iface call history should not be empty"),
+            ClientIfaceCall::OnRssiThresholdBreached { rssi_dbm } => rssi_dbm
+        );
+        assert_eq!(rssi_dbm, -85);
 
         let power_manager_calls = test_helper.power_manager.calls.lock();
         assert!(
