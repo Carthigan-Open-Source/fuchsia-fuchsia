@@ -2680,11 +2680,10 @@ mod tests {
 
         // First format should be generation 1.
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
         fs.enable_allocations();
         let generation0 = fs.super_block_header().generation;
         assert_eq!(generation0, 1);
@@ -2710,11 +2709,10 @@ mod tests {
 
         // Format again with image_builder_mode.
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
         fs.enable_allocations();
         let generation2 = fs.super_block_header().generation;
         assert!(
@@ -2739,11 +2737,10 @@ mod tests {
 
         // Format again with image_builder_mode (should bump generation)
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         fs.enable_allocations();
         let generation2 = fs.super_block_header().generation;
@@ -2768,9 +2765,8 @@ mod tests {
         let device = DeviceHolder::new(fake_device);
 
         let err = FxFilesystemBuilder::new()
-            .format(true)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
             .err()
             .expect("image_builder_mode format should fail on superblock read I/O error");
@@ -2795,10 +2791,9 @@ mod tests {
                     reclaim_size: 65536,
                     ..Default::default()
                 })
-                .format(true)
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
 
             let _low = fasync::LowPriorityTask::new();
 
@@ -2938,10 +2933,9 @@ mod tests {
                     reclaim_size: 65536,
                     ..Default::default()
                 })
-                .format(true)
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
 
             let _low = fasync::LowPriorityTask::new();
 
@@ -3058,10 +3052,9 @@ mod tests {
             let device = DeviceHolder::new(FakeDevice::new(216384, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystemBuilder::new()
                 .journal_options(super::JournalOptions { reclaim_size, ..Default::default() })
-                .format(true)
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
 
             let _low = fasync::LowPriorityTask::new();
 

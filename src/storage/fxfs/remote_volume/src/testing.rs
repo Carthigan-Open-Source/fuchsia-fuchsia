@@ -40,10 +40,9 @@ impl TestVolume {
             .spawn(move || {
                 fasync::LocalExecutor::default().run_singlethreaded(async move {
                     let filesystem = FxFilesystemBuilder::new()
-                        .format(true)
-                        .open(DeviceHolder::new(FakeDevice::new(16384, 512)))
+                        .format(DeviceHolder::new(FakeDevice::new(16384, 512)))
                         .await
-                        .expect("open filesystem failed");
+                        .expect("format filesystem failed");
                     let root_volume =
                         root_volume(filesystem.clone()).await.expect("root_volume failed");
                     let page_fault_counter = Arc::new(

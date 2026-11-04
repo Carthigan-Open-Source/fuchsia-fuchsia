@@ -4184,7 +4184,7 @@ mod tests {
 
     async fn test_setup() -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
         let device = DeviceHolder::new(FakeDevice::new(8192, 512));
-        let filesystem = FxFilesystemBuilder::new().format(true).open(device).await.unwrap();
+        let filesystem = FxFilesystemBuilder::new().format(device).await.unwrap();
         let blob_resupplied_count =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
         let volumes_directory = VolumesDirectory::new(

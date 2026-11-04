@@ -1714,7 +1714,7 @@ mod tests {
         hooks: Arc<fxfs::hooks::HooksHandle>,
     ) -> (OpenFxFilesystem, FxVolumeAndRoot) {
         let device = DeviceHolder::new(FakeDevice::new(BLOCK_COUNT, BLOCK_SIZE));
-        let fs = FxFilesystemBuilder::new().hooks(hooks).format(true).open(device).await.unwrap();
+        let fs = FxFilesystemBuilder::new().hooks(hooks).format(device).await.unwrap();
         let root_volume = root_volume(fs.clone()).await.unwrap();
         let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
         let store_object_id = store.store_object_id();

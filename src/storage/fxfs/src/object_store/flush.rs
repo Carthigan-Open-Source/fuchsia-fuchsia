@@ -1005,10 +1005,9 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(102400, 512));
         let fs = FxFilesystemBuilder::new()
             .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         // The test creates many files in several stores, and then deletes them.  The deletions
         // create additional layer files, which should be collapsed into the base layers (and
@@ -1080,10 +1079,9 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(65536, 512));
         let fs = FxFilesystemBuilder::new()
             .journal_options(JournalOptions { reclaim_size: 32768, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
         let store = root_volume
             .new_volume("test", NewChildStoreOptions::default())
@@ -1172,10 +1170,9 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(65536, 512));
         let fs = FxFilesystemBuilder::new()
             .journal_options(JournalOptions { reclaim_size: 32768, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
         let store = root_volume
             .new_volume("test", NewChildStoreOptions::default())
@@ -1751,10 +1748,9 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(16384, 512));
         let fs = FxFilesystemBuilder::new()
             .journal_options(JournalOptions { reclaim_size: 32768, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
         let store = root_volume
             .new_volume("test", NewChildStoreOptions::default())

@@ -1697,11 +1697,10 @@ mod tests {
             let reclaim_size = if rng.random_bool(0.5) { 32768 } else { 65536 };
             let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
             let mut fs = FxFilesystemBuilder::new()
-                .format(true)
                 .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
 
             let mut vols = Vec::new();
             {

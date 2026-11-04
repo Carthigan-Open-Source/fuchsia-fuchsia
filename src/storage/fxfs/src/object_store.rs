@@ -3624,12 +3624,7 @@ mod tests {
 
     async fn test_filesystem_with_hooks(hooks: Arc<HooksHandle>) -> OpenFxFilesystem {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
-        FxFilesystemBuilder::new()
-            .hooks(hooks)
-            .format(true)
-            .open(device)
-            .await
-            .expect("open failed")
+        FxFilesystemBuilder::new().hooks(hooks).format(device).await.expect("format failed")
     }
 
     async fn test_filesystem() -> OpenFxFilesystem {
@@ -4417,10 +4412,9 @@ mod tests {
         let fs = FxFilesystemBuilder::new()
             .hooks(fs_hooks)
             .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         {
             let crypt = Arc::new(new_insecure_crypt());
@@ -5623,7 +5617,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_fsck_during_key_pre_cache_stall() {
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
-        let fs = FxFilesystemBuilder::new().format(true).open(device).await.expect("open failed");
+        let fs = FxFilesystemBuilder::new().format(device).await.expect("format failed");
 
         // Initialize crypt without blocker so new_volume doesn't stall.
         let crypt = Arc::new(StallingCrypt::new(Arc::new(new_insecure_crypt())));
@@ -5694,11 +5688,10 @@ mod tests {
     async fn test_writes_to_other_store_not_blocked_by_stall() {
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         // Initialize crypt for store1 with a blocker.
         // We will enable it after volume creation.
@@ -5995,11 +5988,10 @@ mod tests {
     async fn test_unlock_pre_cache_stall_does_not_block_other_stores() {
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         let crypt1 = Arc::new(StallingCrypt::new(Arc::new(new_insecure_crypt())));
         let crypt2 = Arc::new(new_insecure_crypt());
@@ -6114,11 +6106,10 @@ mod tests {
         let crypt2 = Arc::new(new_insecure_crypt());
         let (store1_id, device) = {
             let fs = FxFilesystemBuilder::new()
-                .format(true)
                 .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
 
             let store1_id = {
                 let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
@@ -6322,11 +6313,7 @@ mod tests {
         // Phase 1: Format and set up store1 with some mutations.
         let (store1_id, device) = {
             let (store1_id, fs) = {
-                let fs = FxFilesystemBuilder::new()
-                    .format(true)
-                    .open(device)
-                    .await
-                    .expect("open failed");
+                let fs = FxFilesystemBuilder::new().format(device).await.expect("format failed");
                 let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
                 let store1 = root_vol
                     .new_volume(

@@ -185,10 +185,9 @@ impl FxBlobBuilder {
     /// Creates a new [`FxBlobBuilder`] backed by the given `device`.
     pub async fn new(device: DeviceHolder) -> Result<Self, Error> {
         let filesystem = FxFilesystemBuilder::new()
-            .format(true)
             .trim_config(None)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
             .context("Failed to format filesystem")?;
         filesystem.enable_allocations();
@@ -980,10 +979,9 @@ mod tests {
         let device =
             DeviceHolder::new(FileBackedDevice::new(output_image, BLOCK_SIZE.get() as u32));
         let fs = FxFilesystemBuilder::new()
-            .format(true)
             .trim_config(None)
             .image_builder_mode(Some(SuperBlockInstance::A))
-            .open(device)
+            .format(device)
             .await
             .unwrap();
         fs.enable_allocations();

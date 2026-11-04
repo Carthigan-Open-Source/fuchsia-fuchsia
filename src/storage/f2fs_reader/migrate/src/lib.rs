@@ -1156,12 +1156,11 @@ pub async fn migrate_device(
     let image_builder_mode =
         if offset > FXFS_BLOCK_SIZE { SuperBlockInstance::A } else { SuperBlockInstance::B };
     let mut fxfs = FxFilesystemBuilder::new()
-        .format(true)
         .trim_config(None)
         .image_builder_mode(Some(image_builder_mode))
-        .open(device)
+        .format(device)
         .await
-        .context("Failed to open Fxfs")?;
+        .context("Failed to format Fxfs")?;
 
     {
         let device = fxfs.device();

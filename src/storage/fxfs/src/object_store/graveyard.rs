@@ -492,10 +492,9 @@ mod tests {
         let (device, _object_ids) = {
             let fs = FxFilesystemBuilder::new()
                 .skip_initial_reap(true)
-                .format(true)
-                .open(device)
+                .format(device)
                 .await
-                .expect("open failed");
+                .expect("format failed");
             let root_store = fs.root_store();
 
             let mut object_ids = Vec::new();
@@ -857,10 +856,9 @@ mod tests {
         let fs = FxFilesystemBuilder::new()
             .hooks(fs_hooks)
             .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
-            .expect("open failed");
+            .expect("format failed");
 
         let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
         let num_stores = 9;

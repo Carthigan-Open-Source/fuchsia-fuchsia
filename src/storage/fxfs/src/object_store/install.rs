@@ -1031,8 +1031,7 @@ mod tests {
         let fs = FxFilesystemBuilder::new()
             .hooks(fs_hooks)
             .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
             .unwrap();
 
@@ -1113,8 +1112,7 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(32768, 4096));
         let fs = FxFilesystemBuilder::new()
             .journal_options(JournalOptions { reclaim_size, ..Default::default() })
-            .format(true)
-            .open(device)
+            .format(device)
             .await
             .unwrap();
 
