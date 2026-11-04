@@ -2168,7 +2168,7 @@ mod tests {
         FsckOptions, fsck, fsck_volume, fsck_volume_with_options, fsck_with_options,
     };
     use crate::lsm_tree::Query;
-    use crate::lsm_tree::types::{ItemRef, LayerIterator};
+    use crate::lsm_tree::types::{ItemRef, LayerIterator, MaybeContainsKey};
     use crate::object_handle::{
         ObjectHandle, ObjectProperties, ReadObjectHandle, WriteObjectHandle,
     };
@@ -5265,7 +5265,22 @@ mod tests {
         }
         store.flush().await.expect("flush failed");
 
-        let object = create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), true).await;
+        // Find an object whose first extent bucket does not trigger a Bloom filter false positive
+        // in the flushed base layer.
+        let object = loop {
+            let candidate =
+                create_object_with_key(fs.clone(), Some(&new_insecure_crypt()), true).await;
+            let key =
+                ObjectKey::extent(candidate.object_id(), AttributeId::DATA, 0..block_size * 2);
+            let layer_set = store.tree().layer_set();
+            if layer_set
+                .layers
+                .iter()
+                .any(|l| l.maybe_contains_key(&key) == MaybeContainsKey::False)
+            {
+                break candidate;
+            }
+        };
         let mut buf = object.allocate_buffer(block_size as usize).await;
         buf.fill(0xab);
 
