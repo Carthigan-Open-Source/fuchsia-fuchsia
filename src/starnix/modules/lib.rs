@@ -78,17 +78,7 @@ use std::sync::Arc;
 
 /// Modules that are enabled by default for all containers unless explicitly disabled via
 /// `"-<module>"` in `program.modules`.
-const DEFAULT_MODULES: &[&str] = &[
-    "battery_manager",
-    "device_mapper",
-    "goog_chip_info",
-    "hw_random",
-    "loop",
-    "power_residency",
-    "rtc",
-    "tun",
-    "zram",
-];
+const DEFAULT_MODULES: &[&str] = &["device_mapper", "hw_random", "loop", "rtc", "tun", "zram"];
 
 /// Validates that `name` is a known container module and that `args` (if `Some`) are valid for
 /// that module.
@@ -242,27 +232,20 @@ impl Modules {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ModuleState {
-    DefaultEnabled,
-    Enabled(Vec<String>),
-    Disabled,
-}
-
 /// Configuration and initialization registry for container kernel modules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Modules {
-    entries: BTreeMap<String, ModuleState>,
+    /// Map from module name to `Some(args)` when enabled, or `None` when explicitly disabled via
+    /// `"-<module>"`.
+    entries: BTreeMap<String, Option<Vec<String>>>,
     enable_visual_debugging: bool,
     initial_view_id_annotation: String,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        let entries = DEFAULT_MODULES
-            .iter()
-            .map(|&module| (module.to_string(), ModuleState::DefaultEnabled))
-            .collect();
+        let entries =
+            DEFAULT_MODULES.iter().map(|&module| (module.to_string(), Some(Vec::new()))).collect();
         Self { entries, enable_visual_debugging: false, initial_view_id_annotation: String::new() }
     }
 }
@@ -302,7 +285,7 @@ impl Modules {
     /// Disables `module`, preventing it from being initialized even if enabled by default or in an
     /// included manifest shard.
     fn disable(&mut self, module: &str) {
-        self.entries.insert(module.to_string(), ModuleState::Disabled);
+        self.entries.insert(module.to_string(), None);
     }
 
     /// Enables `module` with no arguments, preserving any arguments or explicit disablement already
@@ -318,14 +301,14 @@ impl Modules {
     /// manifest shard) do not overwrite explicit module arguments.
     pub fn add_with_args(&mut self, module: &str, args: Vec<String>) {
         match self.entries.get_mut(module) {
-            Some(ModuleState::Disabled) => {}
-            Some(ModuleState::Enabled(existing_args)) => {
+            Some(None) => {}
+            Some(Some(existing_args)) => {
                 if !args.is_empty() {
                     *existing_args = args;
                 }
             }
-            Some(ModuleState::DefaultEnabled) | None => {
-                self.entries.insert(module.to_string(), ModuleState::Enabled(args));
+            None => {
+                self.entries.insert(module.to_string(), Some(args));
             }
         }
     }
@@ -337,28 +320,14 @@ impl Modules {
 
     /// Returns the arguments configured for `module`, if enabled.
     pub fn args(&self, module: &str) -> Option<&[String]> {
-        match self.entries.get(module)? {
-            ModuleState::DefaultEnabled => {
-                // `hvdcp_opti` registers its own `power_supply/battery` device, superseding the
-                // default `battery_manager` module unless `battery_manager` was explicitly enabled.
-                if module == "battery_manager"
-                    && matches!(self.entries.get("hvdcp_opti"), Some(ModuleState::Enabled(_)))
-                {
-                    None
-                } else {
-                    Some(&[])
-                }
-            }
-            ModuleState::Enabled(args) => Some(args.as_slice()),
-            ModuleState::Disabled => None,
-        }
+        self.entries.get(module)?.as_deref()
     }
 
     /// Validates all configured module names, module arguments, and cross-module constraints.
     pub fn validate(&self) -> Result<(), Error> {
-        for module in self.entries.keys() {
+        for (module, args) in &self.entries {
             let arg_refs: Option<Vec<&str>> =
-                self.args(module).map(|a| a.iter().map(String::as_str).collect());
+                args.as_ref().map(|a| a.iter().map(String::as_str).collect());
             validate_module(module, arg_refs.as_deref())?;
         }
         if self.is_enabled("battery_manager") && self.is_enabled("hvdcp_opti") {
@@ -382,8 +351,8 @@ impl Modules {
     /// Records the enabled modules and their arguments under a `"modules"` child Inspect node.
     pub fn record_inspect(&self, parent_node: &fuchsia_inspect::Node) {
         parent_node.record_child("modules", |inspect_node| {
-            for module in self.entries.keys() {
-                if let Some(args) = self.args(module) {
+            for (module, args) in &self.entries {
+                if let Some(args) = args {
                     inspect_node.record_string(module, args.join(" "));
                 }
             }
@@ -392,8 +361,8 @@ impl Modules {
 
     /// Initializes all enabled modules in `kernel`.
     pub fn init_modules(&self, kernel: &Arc<Kernel>) -> Result<(), Error> {
-        for module in self.entries.keys() {
-            if let Some(args) = self.args(module) {
+        for (module, args) in &self.entries {
+            if let Some(args) = args {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 self.init_module(module, kernel, &arg_refs)?;
             }
