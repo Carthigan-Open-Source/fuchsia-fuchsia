@@ -35,6 +35,9 @@ ENV_RESULTSTORE_BAZEL = "FX_INTERNAL_RESULTSTORE_BAZEL"
 ENV_BAZEL_DISK_CACHE = "FUCHSIA_BAZEL_DISK_CACHE"
 ENV_BAZEL_DISK_CACHE_SIZE = "FUCHSIA_BAZEL_DISK_CACHE_SIZE"
 
+# Directory name for per-invocation Bazel log directories under FX_BUILD_LOGDIR or ninja build dir.
+BAZEL_LOGS_DIRNAME = "bazel_logs"
+
 
 def socket_env_vars(
     rbe_socket: Path | str | None = None,

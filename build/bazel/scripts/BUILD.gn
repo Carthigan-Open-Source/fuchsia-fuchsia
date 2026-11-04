@@ -32,7 +32,10 @@ if (is_host) {
   python_build_time_tests("build_utils_test") {
     tests = [ "build_utils_test.py" ]
     inputs = [ "//build/bazel/wrapper.bazel.sh" ]
-    deps = [ ":build_utils" ]
+    deps = [
+      ":bazel_invocation",
+      ":build_utils",
+    ]
   }
 
   # Stays GN-only because git_test_utils invokes the host git binary, which is
@@ -476,6 +479,7 @@ if (is_host) {
     sources = [ "workspace_utils.py" ]
     deps = [
       ":bazel_build_flags",
+      ":bazel_invocation",
       ":build_utils",
     ]
   }

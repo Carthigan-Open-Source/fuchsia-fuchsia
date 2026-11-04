@@ -75,6 +75,8 @@ source "${_SCRIPT_ARGS_FILE}"
 [[ -n "${_PREBUILT_PYTHON_DIR}" ]] || die "Missing _PREBUILT_PYTHON_DIR config variable"
 [[ -d "${_PREBUILT_PYTHON_DIR}" ]] || die "_PREBUILT_PYTHON_DIR should be a directory: ${_PREBUILT_PYTHON_DIR}"
 
+[[ -n "${_BAZEL_LOGS_DIRNAME}" ]] || die "Missing _BAZEL_LOGS_DIRNAME config variable"
+
 readonly _REMOTE_SERVICES_BAZELRC="${_NINJA_BUILD_DIR}/regenerator_outputs/remote_services.bazelrc"
 
 readonly _GENERATE_INVOCATION_BAZELRC="${_SRCDIR}/scripts/generate_invocation_bazelrc.py"
@@ -129,10 +131,6 @@ fi
 readonly _BAZEL_INVOCATION_DATE="$(date +%Y%m%d-%H%M%S)"
 readonly _BAZEL_INVOCATION_LOG_DIR_NAME="invocation-${_BAZEL_INVOCATION_DATE}--${RESULTSTORE_invocation_id}"
 
-# LINT.IfChange(bazel_logs_dir)
-readonly _BAZEL_LOGS_DIRNAME="bazel_logs"
-# LINT.ThenChange(//build/scripts/main_build.py:bazel_logs_dir)
-
 if [[ -n "$FX_BUILD_LOGDIR" ]]; then
   readonly _BAZEL_INVOCATION_LOG_PARENT="$FX_BUILD_LOGDIR/${_BAZEL_LOGS_DIRNAME}"
 else
@@ -167,7 +165,7 @@ ln -snf "${_BAZEL_INVOCATION_LOG_DIR_NAME}" "${_BAZEL_INVOCATION_LOG_PARENT}/rec
 
 # For convenience, link from the top_dir to the most recent "bazel_logs" dir.
 # Note that _BAZEL_WORKSPACE is top_dir/workspace.
-ln -snf "${_BAZEL_INVOCATION_LOG_PARENT}" "${_BAZEL_WORKSPACE}/../bazel_logs"
+ln -snf "${_BAZEL_INVOCATION_LOG_PARENT}" "${_BAZEL_WORKSPACE}/../${_BAZEL_LOGS_DIRNAME}"
 
 # In Corp environments with valid gcert credentials, use the credential helper
 # to automatically exchange LOAS for OAuth (Google Cloud Platform) tokens.

@@ -13,6 +13,7 @@ import typing as T
 from pathlib import Path
 from textwrap import dedent
 
+from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.bazel.scripts import build_utils
 from build.bazel.scripts.bazel_build_flags import DefaultBuildFlagsMap
 
@@ -472,6 +473,7 @@ def record_fuchsia_workspace(
         ninja_build_dir=config_path_value(gn_output_dir),
         prebuilt_ninja=config_path_value(ninja_binary),
         prebuilt_python_dir=config_path_value(python_prebuilt_dir),
+        bazel_logs_dirname=shlex.quote(bazel_inv.BAZEL_LOGS_DIRNAME),
     )
 
     generated.record_symlink(

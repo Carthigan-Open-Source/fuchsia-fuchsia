@@ -424,9 +424,7 @@ def _collect_bazel_metadata(log_dir: pathlib.Path) -> JSONObject:
         A dictionary containing the bazel log_dir and a mapping of invocation
         directory names to the list of artifact filenames present in each invocation.
     """
-    # LINT.IfChange(bazel_logs_dir)
-    bazel_log_dir = log_dir / "bazel_logs"
-    # LINT.ThenChange(//build/bazel/wrapper.bazel.sh:bazel_logs_dir)
+    bazel_log_dir = log_dir / bazel_inv.BAZEL_LOGS_DIRNAME
     invocations = dict(_iter_directory_file_map(bazel_log_dir))
     if not invocations:
         return {}

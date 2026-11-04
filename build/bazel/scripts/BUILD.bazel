@@ -156,6 +156,7 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":bazel_build_flags",
+        ":bazel_invocation",
         ":build_utils",
     ],
 )

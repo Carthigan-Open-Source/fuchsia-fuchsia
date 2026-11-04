@@ -3322,7 +3322,7 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
             main_build.mkdir(build_dir)
             main_build.mkdir(out_dir)
 
-            bazel_logs_dir = log_dir / "bazel_logs"
+            bazel_logs_dir = log_dir / bazel_inv.BAZEL_LOGS_DIRNAME
             inv_dir = bazel_logs_dir / "invocation-20261001-143000--uuid"
             main_build.mkdir(inv_dir)
             main_build.write_text(inv_dir / "bazel_invocation", "bazel build")

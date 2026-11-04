@@ -73,6 +73,7 @@ _BAZEL_OUTPUT_USER_ROOT="${bazel_output_user_root}"
 _NINJA_BUILD_DIR="${TEST_BUILD_DIR}"
 _PREBUILT_NINJA="${ninja_bin}"
 _PREBUILT_PYTHON_DIR="${python3_dir}"
+_BAZEL_LOGS_DIRNAME="bazel_logs"
 EOF
 
     mkdir -p "${python3_dir}"
