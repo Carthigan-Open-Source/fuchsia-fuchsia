@@ -1214,4 +1214,206 @@ TEST_P(ParameterizedButtonsTest, FastTapEmitsPressImmediatelyAndReleaseAfterHold
   });
 }
 
+namespace {
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckPingHealthy) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult ping_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    ASSERT_TRUE(ping_res->conditions().has_value());
+    EXPECT_TRUE(ping_res->conditions()->empty());
+    ASSERT_TRUE(ping_res->diagnostics().has_value());
+
+    bool found_thread_running = false;
+    bool found_button_count = false;
+    bool found_gpio_count = false;
+    bool found_total_report_count = false;
+    for (const fuchsia_driver_framework::HealthDiagnosticItem& item : *ping_res->diagnostics()) {
+      if (item.key() == kHealthDiagWorkerThreadRunning) {
+        found_thread_running = true;
+        ASSERT_TRUE(item.value().bool_value().has_value());
+        EXPECT_TRUE(item.value().bool_value().value());
+      } else if (item.key() == kHealthDiagButtonCount) {
+        found_button_count = true;
+        ASSERT_TRUE(item.value().uint_value().has_value());
+        EXPECT_EQ(item.value().uint_value().value(), 1u);
+      } else if (item.key() == kHealthDiagGpioCount) {
+        found_gpio_count = true;
+        ASSERT_TRUE(item.value().uint_value().has_value());
+        EXPECT_EQ(item.value().uint_value().value(), 1u);
+      } else if (item.key() == kHealthDiagTotalReportCount) {
+        found_total_report_count = true;
+        ASSERT_TRUE(item.value().uint_value().has_value());
+        EXPECT_EQ(item.value().uint_value().value(), 0u);
+      } else {
+        ADD_FAILURE() << "Unexpected diagnostic key: " << item.key();
+      }
+    }
+    EXPECT_TRUE(found_thread_running);
+    EXPECT_TRUE(found_button_count);
+    EXPECT_TRUE(found_gpio_count);
+    EXPECT_TRUE(found_total_report_count);
+  });
+}
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckFastHealthy) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult fast_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    EXPECT_TRUE(fast_res->conditions()->empty());
+    ASSERT_TRUE(fast_res->diagnostics().has_value());
+
+    bool found_fast_gpio_read_failures = false;
+    for (const fuchsia_driver_framework::HealthDiagnosticItem& item : *fast_res->diagnostics()) {
+      if (item.key() == kHealthDiagFastGpioReadFailures) {
+        found_fast_gpio_read_failures = true;
+        ASSERT_TRUE(item.value().uint_value().has_value());
+        EXPECT_EQ(item.value().uint_value().value(), 0u);
+      }
+    }
+    EXPECT_TRUE(found_fast_gpio_read_failures);
+  });
+}
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckDeepNotSupported) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult deep_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kDeep);
+    ASSERT_TRUE(deep_res.is_error());
+    EXPECT_EQ(fuchsia_driver_framework::HealthCheckError::kNotSupported, deep_res.error_value());
+  });
+}
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckFastGpioReadFailureCountsConsecutiveChecks) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInEnvironmentTypeContext([](ButtonsTestEnvironment& env) {
+    env.fake_gpio_servers_[0].PushReadResponse(zx::error(ZX_ERR_IO));
+  });
+  zx::time_boot first_gpio_failure_observed = zx::time_boot(ZX_TIME_INFINITE_PAST);
+  ASSERT_NO_FATAL_FAILURE(driver_test().RunInDriverContext([&](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult ping_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    ASSERT_TRUE(ping_res->conditions().has_value());
+    EXPECT_TRUE(ping_res->conditions()->empty());
+
+    HealthCheckResult fast_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    const fuchsia_driver_framework::HealthCondition& cond = fast_res->conditions()->at(0);
+    EXPECT_EQ(cond.status(), fuchsia_driver_framework::HealthStatus::kDegraded);
+    EXPECT_EQ(cond.reason_code(), kHealthReasonGpioReadFailed);
+    EXPECT_EQ(cond.occurrence_count(), 1u);
+    ASSERT_TRUE(cond.first_observed().has_value());
+    first_gpio_failure_observed = *cond.first_observed();
+  }));
+  ASSERT_NE(first_gpio_failure_observed, zx::time_boot(ZX_TIME_INFINITE_PAST));
+
+  // A second consecutive failing kFast increments occurrence_count in the latch while preserving
+  // first_observed from the initial raise.
+  driver_test().RunInEnvironmentTypeContext([](ButtonsTestEnvironment& env) {
+    env.fake_gpio_servers_[0].PushReadResponse(zx::error(ZX_ERR_IO));
+  });
+  driver_test().RunInDriverContext([&](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult fast_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    const fuchsia_driver_framework::HealthCondition& cond = fast_res->conditions()->at(0);
+    EXPECT_EQ(cond.reason_code(), kHealthReasonGpioReadFailed);
+    EXPECT_EQ(cond.occurrence_count(), 2u);
+    ASSERT_TRUE(cond.first_observed().has_value());
+    ASSERT_TRUE(cond.last_observed().has_value());
+    EXPECT_EQ(*cond.first_observed(), first_gpio_failure_observed);
+    EXPECT_GE(*cond.last_observed(), *cond.first_observed());
+  });
+}
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckFastGpioReadFailureRecovers) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInEnvironmentTypeContext([](ButtonsTestEnvironment& env) {
+    env.fake_gpio_servers_[0].PushReadResponse(zx::error(ZX_ERR_IO));
+  });
+  ASSERT_NO_FATAL_FAILURE(driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult fast_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(fast_res->conditions()->at(0).reason_code(), kHealthReasonGpioReadFailed);
+  }));
+
+  // Recover on next kFast when GPIO read succeeds.
+  driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    HealthCheckResult fast_res = driver.device_for_testing()->PerformHealthCheck(
+        fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    EXPECT_TRUE(fast_res->conditions()->empty());
+  });
+}
+
+// NOLINTNEXTLINE(misc-override-with-different-visibility)
+TEST_P(ParameterizedButtonsTest, HealthCheckPingReportsTerminatedWorkerThread) {
+  zx::result<> result = Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam());
+  ASSERT_OK(result);
+
+  driver_test().RunInEnvironmentTypeContext([](ButtonsTestEnvironment& env) {
+    env.fake_gpio_servers_[0].PushReadResponse(zx::error(ZX_ERR_IO));
+    env.fake_gpio_interrupts_[0].trigger(0, zx::clock::get_boot());
+  });
+
+  driver_test().RunInDriverContext([](Buttons& driver) {
+    ASSERT_NE(driver.device_for_testing(), nullptr);
+    bool terminated = false;
+    for (int i = 0; i < 50; ++i) {
+      HealthCheckResult ping_res = driver.device_for_testing()->PerformHealthCheck(
+          fuchsia_driver_framework::HealthCheckRequest::kPing);
+      ASSERT_TRUE(ping_res.is_ok());
+      ASSERT_TRUE(ping_res->conditions().has_value());
+      if (!ping_res->conditions()->empty() &&
+          ping_res->conditions()->at(0).reason_code() == kHealthReasonIrqThreadTerminated) {
+        EXPECT_EQ(ping_res->conditions()->at(0).status(),
+                  fuchsia_driver_framework::HealthStatus::kUnhealthy);
+        terminated = true;
+        break;
+      }
+      zx::nanosleep(zx::deadline_after(zx::msec(10)));
+    }
+    EXPECT_TRUE(terminated);
+  });
+}
+
+}  // namespace
 }  // namespace buttons
