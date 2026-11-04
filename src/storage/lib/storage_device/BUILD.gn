@@ -51,10 +51,12 @@ rustc_test("storage_device_test") {
   deps += [
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
-    "//src/storage/lib/block_client/rust:fake-block-client",
   ]
   if (is_fuchsia) {
-    deps += [ "//sdk/lib/driver/fake-bti/rust" ]
+    deps += [
+      "//sdk/lib/driver/fake-bti/rust",
+      "//src/storage/lib/block_client/rust:fake-block-client",
+    ]
   }
   sources = lib_srcs
 }
@@ -71,7 +73,10 @@ fuchsia_test_package("storage-device-tests") {
 
 group("tests") {
   testonly = true
-  deps = [ ":storage-device-tests" ]
+  deps = [
+    ":storage-device-tests",
+    ":storage_device_test($host_toolchain)",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

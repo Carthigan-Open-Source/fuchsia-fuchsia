@@ -488,6 +488,7 @@ pub use crate::pinned_buffer_allocator::{
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "fuchsia")]
     use crate::buffer::BufferAllocator as BufferAllocatorTrait;
     use crate::buffer_allocator::{BufferAllocator, BufferSource};
     use buddy_allocator::order;

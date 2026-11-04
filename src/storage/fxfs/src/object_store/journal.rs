@@ -1364,11 +1364,14 @@ impl Journal {
                     );
                     current_generation = super_block.generation.wrapping_add(1);
                 }
-                Err(_) => {
-                    // TODO(https://fxbug.dev/463757813): It's not unusual to fail to read
-                    // superblocks when we're formatting a new filesystem but we should probably
-                    // fail the format if we get an IO error.
+                Err(e)
+                    if FxfsError::Inconsistent.matches(&e)
+                        || FxfsError::InvalidVersion.matches(&e) =>
+                {
+                    // It's not unusual to fail to read superblocks when formatting a new or
+                    // previously unformatted/corrupt filesystem.
                 }
+                Err(e) => return Err(e),
             }
         }
 
@@ -2751,6 +2754,31 @@ mod tests {
             generation1
         );
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_image_builder_mode_io_error_fails_format() {
+        use storage_device::fake_device::Op;
+
+        let mut fake_device = FakeDevice::new(8192, 4096);
+        fake_device.set_op_callback(|op| match op {
+            Op::Read => anyhow::bail!("Injected read error"),
+            _ => Ok(()),
+        });
+        let device = DeviceHolder::new(fake_device);
+
+        let err = FxFilesystemBuilder::new()
+            .format(true)
+            .image_builder_mode(Some(SuperBlockInstance::A))
+            .open(device)
+            .await
+            .err()
+            .expect("image_builder_mode format should fail on superblock read I/O error");
+        assert!(
+            !FxfsError::Inconsistent.matches(&err) && !FxfsError::InvalidVersion.matches(&err),
+            "unexpected error: {err:?}"
+        );
+        assert!(format!("{err:?}").contains("Injected read error"), "unexpected error: {err:?}");
     }
 
     #[fuchsia::test]
