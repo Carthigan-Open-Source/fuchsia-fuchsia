@@ -78,6 +78,7 @@ group("tests") {
   # //src/developer/ffx:tests).
   _bazel_tested_tools = [
     "//src/developer/ffx/plugins/coverage",
+    "//src/developer/ffx/plugins/fuzz",
     "efi",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {

@@ -65,6 +65,8 @@ test_suite(
         "//src/developer/ffx/plugins/emulator/commands/list:ffx_emulator_list_test",
         "//src/developer/ffx/plugins/emulator/common:ffx_emulator_common_test",
         "//src/developer/ffx/plugins/emulator/configuration:ffx_emulator_config_test",
+        "//src/developer/ffx/plugins/fuzz:ffx_fuzz_args_test",
+        "//src/developer/ffx/plugins/fuzz:ffx_fuzz_test",
         "//src/developer/ffx/plugins/package/archive:lib_test",
         "//src/developer/ffx/plugins/package/archive/cat:ffx_package_archive_cat_test",
         "//src/developer/ffx/plugins/package/archive/list:ffx_package_archive_list_test",

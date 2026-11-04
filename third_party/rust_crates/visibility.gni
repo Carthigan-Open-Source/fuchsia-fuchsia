@@ -238,7 +238,6 @@ regex_visibility = [
   "//src/developer/ffx/plugins/doctor:*",
   "//src/developer/ffx/plugins/emulator/commands/start:*",
   "//src/developer/ffx/plugins/forward:*",
-  "//src/developer/ffx/plugins/fuzz:*",
   "//src/developer/ffx/plugins/platform/preflight:*",
   "//src/developer/ffx/plugins/profile/cpu/load:*",
   "//src/developer/ffx/plugins/profile/gpu/usage:*",
