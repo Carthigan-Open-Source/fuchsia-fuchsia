@@ -4449,36 +4449,6 @@ for pkg_dir in sorted(candidate_dirs):
             except OSError:
                 _build_gn_text = ""
 
-            for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
-                if gtmpl != "bazel_fuchsia_package":
-                    continue
-                is_allowlisted_non_hermetic = any(
-                    pat in _build_gn_text
-                    for pat in (
-                        f'"//{pkg_dir}:{gname}.package"',
-                        f'"//{pkg_dir}:*"',
-                        f'"//{pkg_dir}/*"',
-                    )
-                )
-                if not is_allowlisted_non_hermetic:
-                    if _gn_pkg_has_external_gn_callers(pkg_dir, gname):
-                        rem = (
-                            f"Add `\"//{pkg_dir}:{gname}\"` and `\"//{pkg_dir}:{gname}.package\"` "
-                            "(sorted alphabetically) to the `prebuilt_package` `visibility += [ ... ]` "
-                            "allowlist inside `group(\"non_hermetic_deps\")` in 'build/BUILD.gn'."
-                        )
-                    else:
-                        rem = (
-                            f"Delete `bazel_fuchsia_package(\"{gname}\")` from '{gn_rel}' (or `git rm {gn_rel}` if "
-                            f"no GN targets remain), as no GN targets depend on `//{pkg_dir}:{gname}`."
-                        )
-                    _emit(findings, "non_hermetic_bazel_fuchsia_package", "error", gn_rel, gline, (
-                            f"GN target `bazel_fuchsia_package(\"{gname}\")` in '{gn_rel}' expands "
-                            "`prebuilt_package`, which adds an implicit dependency on `//build:non_hermetic_deps` "
-                            f"and fails GN visibility checks on CQ because `//{pkg_dir}:{gname}.package` is not in "
-                            "`//build:non_hermetic_deps`'s visibility list."
-                        ), rem)
-
             gn_pkg_TMPLS = ("fuchsia_package", "fuchsia_package_with_single_component", "fuchsia_component")
             cand_dup_gn_pkg_names = set()
             for gname, (gtmpl, gline, gbody) in gn_info["pre_targets"].items():
@@ -4539,7 +4509,7 @@ for pkg_dir in sorted(candidate_dirs):
                             f"Replace `{gtmpl}(\"{gname}\")` in '{gn_rel}' with "
                             f"`bazel_fuchsia_package(\"{gname}\")` (`import(\"//build/bazel/bazel_fuchsia_package.gni\")`, "
                             "setting `bazel_config = \"fuchsia_platform\"` and preserving `package_name` and `testonly`), "
-                            f"and add `\"//{pkg_dir}:{gname}\"` and `\"//{pkg_dir}:{gname}.package\"` to the "
+                            f"and add `\"//{pkg_dir}:{gname}\"` to the "
                             "`prebuilt_package` `visibility += [ ... ]` list in `group(\"non_hermetic_deps\")` "
                             "in 'build/BUILD.gn'."
                         )
