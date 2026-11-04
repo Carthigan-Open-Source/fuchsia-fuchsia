@@ -38,6 +38,7 @@ group("tests") {
     "blob/compress:tests",
     "blob/decompress:tests",
     "blob/hash:tests",
+    "far/cat:tests",
     "far/list:tests",
     "file-hash:tests",
     "ota-manifest/generate:tests",
