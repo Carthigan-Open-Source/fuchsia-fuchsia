@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "bitfield-macros",
     package_url = "https://github.com/dzamlo/rust-bitfield",
-    package_version = "0.19.5",
+    package_version = "0.20.0",
 )
 
 license(
@@ -72,7 +72,7 @@ rust_proc_macro(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.19.5",
+    version = "0.20.0",
     deps = [
         "//third_party/rust_crates/vendor/proc-macro2-1.0.107:proc_macro2",
         "//third_party/rust_crates/vendor/quote-1.0.47:quote",

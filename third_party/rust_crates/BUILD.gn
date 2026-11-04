@@ -220,11 +220,11 @@ group("bit-vec-0.10.1") {
 }
 
 group("bitfield") {
-  public_deps = [ ":bitfield-v0_19_5" ]
+  public_deps = [ ":bitfield-v0_20_0" ]
 }
 
-group("bitfield-0.19.5") {
-  public_deps = [ ":bitfield-v0_19_5" ]
+group("bitfield-0.20.0") {
+  public_deps = [ ":bitfield-v0_20_0" ]
 }
 
 group("bitflags") {
@@ -4767,52 +4767,52 @@ rustc_library("bit-vec-v0_8_0") {
   applicable_licenses = [ ":bit-vec-v0_8_0.license" ]
 }
 
-license("bitfield-v0_19_5.license") {
+license("bitfield-v0_20_0.license") {
   public_package_name = "bitfield"
   license_files = [
-    "//third_party/rust_crates/vendor/bitfield-0.19.5/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bitfield-0.19.5/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bitfield-0.20.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bitfield-0.20.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("bitfield-v0_19_5") {
+rustc_library("bitfield-v0_20_0") {
   crate_name = "bitfield"
-  source_root = "//third_party/rust_crates/vendor/bitfield-0.19.5/src/lib.rs"
-  output_name = "bitfield-d5997e8d2dfad3db"
+  source_root = "//third_party/rust_crates/vendor/bitfield-0.20.0/src/lib.rs"
+  output_name = "bitfield-4bc21516c6134e61"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bitfield-macros-v0_19_5($host_toolchain)" ]
+  deps += [ ":bitfield-macros-v0_20_0($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=d5997e8d2dfad3db",
-    "-Cextra-filename=-d5997e8d2dfad3db",
+    "-Cmetadata=4bc21516c6134e61",
+    "-Cextra-filename=-4bc21516c6134e61",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bitfield-v0_19_5.license" ]
+  applicable_licenses = [ ":bitfield-v0_20_0.license" ]
 }
 
-license("bitfield-macros-v0_19_5.license") {
+license("bitfield-macros-v0_20_0.license") {
   public_package_name = "bitfield_macros"
   license_files = [
-    "//third_party/rust_crates/vendor/bitfield-macros-0.19.5/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bitfield-macros-0.19.5/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/LICENSE-MIT",
   ]
 }
 
-rustc_macro("bitfield-macros-v0_19_5") {
+rustc_macro("bitfield-macros-v0_20_0") {
   crate_name = "bitfield_macros"
   source_root =
-      "//third_party/rust_crates/vendor/bitfield-macros-0.19.5/src/lib.rs"
-  output_name = "bitfield_macros-648646dc06fb3fcd"
+      "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/src/lib.rs"
+  output_name = "bitfield_macros-c031c4f2f9841cd3"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -4827,13 +4827,13 @@ rustc_macro("bitfield-macros-v0_19_5") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=648646dc06fb3fcd",
-    "-Cextra-filename=-648646dc06fb3fcd",
+    "-Cmetadata=c031c4f2f9841cd3",
+    "-Cextra-filename=-c031c4f2f9841cd3",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bitfield-macros-v0_19_5.license" ]
+  applicable_licenses = [ ":bitfield-macros-v0_20_0.license" ]
 }
 
 license("bitflags-v1_3_2.license") {

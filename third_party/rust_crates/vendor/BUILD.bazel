@@ -322,14 +322,14 @@ alias(
 )
 
 alias(
-    name = "bitfield-0.19.5",
-    actual = "//third_party/rust_crates/vendor/bitfield-0.19.5:bitfield",
+    name = "bitfield-0.20.0",
+    actual = "//third_party/rust_crates/vendor/bitfield-0.20.0:bitfield",
     tags = ["manual"],
 )
 
 alias(
     name = "bitfield",
-    actual = "//third_party/rust_crates/vendor/bitfield-0.19.5:bitfield",
+    actual = "//third_party/rust_crates/vendor/bitfield-0.20.0:bitfield",
     tags = ["manual"],
 )
 

@@ -338,7 +338,7 @@ _NORMAL_DEPENDENCIES = {
             "bincode": Label("//third_party/rust_crates/vendor/bincode-1.3.3:bincode"),
             "bit-set": Label("//third_party/rust_crates/vendor/bit-set-0.11.1:bit_set"),
             "bit-vec": Label("//third_party/rust_crates/vendor/bit-vec-0.10.1:bit_vec"),
-            "bitfield": Label("//third_party/rust_crates/vendor/bitfield-0.19.5:bitfield"),
+            "bitfield": Label("//third_party/rust_crates/vendor/bitfield-0.20.0:bitfield"),
             "bitflags": Label("//third_party/rust_crates/vendor/bitflags-2.13.2:bitflags"),
             "blocking": Label("//third_party/rust_crates/vendor/blocking-1.7.0:blocking"),
             "bstr": Label("//third_party/rust_crates/vendor/bstr-1.13.1:bstr"),

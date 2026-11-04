@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "bitfield",
     package_url = "https://github.com/dzamlo/rust-bitfield",
-    package_version = "0.19.5",
+    package_version = "0.20.0",
 )
 
 license(
@@ -55,7 +55,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2021",
     proc_macro_deps = [
-        "//third_party/rust_crates/vendor/bitfield-macros-0.19.5:bitfield_macros",
+        "//third_party/rust_crates/vendor/bitfield-macros-0.20.0:bitfield_macros",
     ],
     rustc_flags = [
         "--cap-lints=allow",
@@ -75,5 +75,5 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.19.5",
+    version = "0.20.0",
 )
