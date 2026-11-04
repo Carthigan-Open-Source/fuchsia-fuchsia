@@ -70,8 +70,7 @@ async fn test_lifecycle(_: ()) {
     let realm = Arc::new(HostRealm::create_with_candidates(test_components).await.unwrap());
 
     // Create and publish an HCI device after HostRealm::create
-    let dev_dir = realm.dev().unwrap();
-    let mut emulator = Emulator::create(dev_dir).await.unwrap();
+    let mut emulator = Emulator::create(realm.svc()).await.unwrap();
     emulator.publish(Emulator::default_settings()).await.unwrap();
 
     // Create bt-host component in HostRealm after device is published

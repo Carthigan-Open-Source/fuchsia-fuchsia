@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::emulator::EMULATOR_ROOT_DRIVER_URL;
+use crate::emulator::EMULATOR_COMPONENT_URL;
 use crate::host_realm::mpsc::Receiver;
 use anyhow::{Error, format_err};
 use cm_rust::push_box;
@@ -12,7 +12,6 @@ use fidl_fuchsia_component::{CreateChildArgs, RealmMarker, RealmProxy};
 use fidl_fuchsia_component_decl::{
     Child, CollectionRef, ConfigOverride, ConfigSingleValue, ConfigValue, Durability, StartupMode,
 };
-use fidl_fuchsia_driver_test as fdt;
 use fidl_fuchsia_hardware_bluetooth as fhbt;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_logger::LogSinkMarker;
@@ -26,7 +25,6 @@ use fuchsia_component_test::{
     Capability, ChildOptions, LocalComponentHandles, RealmBuilder, RealmInstance, Ref, Route,
     ScopedInstance,
 };
-use fuchsia_driver_test::{DriverTestRealmBuilder, DriverTestRealmInstance};
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 use std::sync::Arc;
@@ -35,6 +33,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod constants {
     pub mod receiver {
         pub const MONIKER: &str = "receiver";
+    }
+    pub mod bt_hci_virtual {
+        pub const MONIKER: &str = "bt-hci-virtual";
     }
 }
 
@@ -222,35 +223,6 @@ pub async fn add_host_routes(
     Ok(())
 }
 
-async fn resolve_test_component(
-    test_components: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Result<fidl_fuchsia_component_resolution::Component, Error> {
-    // We need to resolve our test component manually. Eventually component framework could provide
-    // an introspection way of resolving your own component.
-    let resolver = fuchsia_component::client::connect_to_protocol_at_path::<
-        fidl_fuchsia_component_resolution::ResolverMarker,
-    >("/svc/fuchsia.component.resolution.Resolver-hermetic")?;
-
-    let mut resolved_test_component = None;
-    let mut last_err = None;
-
-    for url in test_components {
-        let url_str = url.as_ref();
-        match resolver.resolve(url_str).await {
-            Ok(Ok(component)) => {
-                resolved_test_component = Some(component);
-                break;
-            }
-            Ok(Err(e)) => last_err = Some(format_err!("Failed to resolve {url_str}: {e:?}")),
-            Err(e) => last_err = Some(format_err!("FIDL error resolving {url_str}: {e:?}")),
-        }
-    }
-
-    resolved_test_component.ok_or_else(|| {
-        last_err.unwrap_or_else(|| format_err!("No test component candidate URLs provided"))
-    })
-}
-
 pub struct HostRealm {
     realm: RealmInstance,
     receiver: futures::lock::Mutex<Receiver<ClientEnd<HostMarker>>>,
@@ -263,15 +235,19 @@ impl HostRealm {
         Self::create_with_candidates([test_component]).await
     }
 
-    /// Attempts to create a [`HostRealm`] by resolving the test component from a list of
-    /// candidate URLs, using the first URL that resolves successfully.
+    /// Creates a [`HostRealm`] containing `bt-hci-virtual` and a `bt-host` collection.
     pub async fn create_with_candidates(
-        test_components: impl IntoIterator<Item = impl AsRef<str>>,
+        _test_components: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self, Error> {
-        let resolved_test_component = resolve_test_component(test_components).await?;
-
         let builder = RealmBuilder::new().await?;
-        let _ = builder.driver_test_realm_setup().await?;
+
+        let bt_hci_virtual = builder
+            .add_child(
+                constants::bt_hci_virtual::MONIKER,
+                EMULATOR_COMPONENT_URL,
+                ChildOptions::new(),
+            )
+            .await?;
 
         // Mock the fuchsia.bluetooth.host.Receiver API by creating a channel where the client end
         // of the Host protocol can be extracted from |receiver|.
@@ -306,16 +282,23 @@ impl HostRealm {
 
         add_host_routes(&builder, Ref::collection(BT_HOST_COLLECTION.to_string())).await?;
 
-        let dtr_exposes = vec![Capability::service::<fhbt::ServiceMarker>().into()];
-        let _ = builder.driver_test_realm_add_dtr_exposes(&dtr_exposes).await?;
-
         // Route capabilities between realm components and bt-host-collection
         builder
             .add_route(
                 Route::new()
                     .capability(Capability::service::<fhbt::ServiceMarker>())
-                    .from(Ref::child(fuchsia_driver_test::COMPONENT_NAME))
-                    .to(Ref::collection(BT_HOST_COLLECTION.to_string())),
+                    .from(&bt_hci_virtual)
+                    .to(Ref::collection(BT_HOST_COLLECTION.to_string()))
+                    .to(Ref::parent()),
+            )
+            .await?;
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::service::<fhbt::VirtualControllerServiceMarker>())
+                    .capability(Capability::service::<fhbt::EmulatorServiceMarker>())
+                    .from(&bt_hci_virtual)
+                    .to(Ref::parent()),
             )
             .await?;
         builder
@@ -324,7 +307,8 @@ impl HostRealm {
                     .capability(Capability::protocol::<LogSinkMarker>())
                     .capability(Capability::dictionary("diagnostics"))
                     .from(Ref::parent())
-                    .to(Ref::collection(BT_HOST_COLLECTION.to_string())),
+                    .to(Ref::collection(BT_HOST_COLLECTION.to_string()))
+                    .to(&bt_hci_virtual),
             )
             .await?;
         builder
@@ -345,19 +329,6 @@ impl HostRealm {
             .await?;
 
         let instance = builder.build().await?;
-
-        // Start DriverTestRealm
-        let args = fdt::RealmArgs {
-            root_driver: Some(EMULATOR_ROOT_DRIVER_URL.to_string()),
-            software_devices: Some(vec![fidl_fuchsia_driver_test::SoftwareDevice {
-                device_name: "bt-hci-emulator".to_string(),
-                device_id: bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_BT_HCI_EMULATOR,
-            }]),
-            test_component: Some(resolved_test_component),
-            dtr_exposes: Some(dtr_exposes),
-            ..Default::default()
-        };
-        instance.driver_test_realm_start(args).await?;
 
         let service_watcher =
             Service::open_from_dir(instance.root.get_exposed_dir(), fhbt::ServiceMarker)?
@@ -444,7 +415,7 @@ impl HostRealm {
         &self.realm.root
     }
 
-    pub fn dev(&self) -> Result<fio::DirectoryProxy, Error> {
-        self.realm.driver_test_realm_connect_to_dev()
+    pub fn svc(&self) -> &fio::DirectoryProxy {
+        self.realm.root.get_exposed_dir()
     }
 }

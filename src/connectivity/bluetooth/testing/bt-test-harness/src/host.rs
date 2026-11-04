@@ -133,9 +133,8 @@ impl TestHarness for HostHarness {
 
 async fn new_host_harness(realm: Arc<HostRealm>) -> Result<(HostHarness, Emulator), Error> {
     // Publishing an HCI device can only occur after HostRealm::create() is called
-    let dev_dir = realm.dev().context("failed to open dev directory")?;
     let emulator =
-        Emulator::create(dev_dir).await.context("Error creating emulator root device")?;
+        Emulator::create(realm.svc()).await.context("Error creating emulator root device")?;
     emulator
         .publish(Emulator::default_settings())
         .await
