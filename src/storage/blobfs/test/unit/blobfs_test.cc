@@ -623,16 +623,24 @@ TEST_F(BlobfsTest, PartialFreeInodeFailurePanicsWhenDieOnMutationFailureEnabled)
 
 TEST_F(BlobfsTest, WriteFailurePanicsWhenDieOnMutationFailureEnabled) {
   auto delivery_blob = TestDeliveryBlob::CreateUncompressed(64);
-  device_->set_hook([](const BlockFifoRequest& req, const zx::vmo* _vmo) {
-    if (req.command.opcode == BLOCK_OPCODE_WRITE) {
-      return ZX_ERR_IO;
-    }
-    return ZX_OK;
+  sync_completion_t completion;
+  blobfs()->Sync([&completion](zx_status_t status) {
+    EXPECT_OK(status);
+    sync_completion_signal(&completion);
   });
+  ASSERT_OK(sync_completion_wait(&completion, zx::duration::infinite().get()));
+
   ASSERT_DEATH(
-      { [[maybe_unused]] auto res = CreateBlob(*blobfs(), delivery_blob); },
+      {
+        device_->set_hook([](const BlockFifoRequest& req, const zx::vmo* _vmo) {
+          if (req.command.opcode == BLOCK_OPCODE_WRITE) {
+            return ZX_ERR_IO;
+          }
+          return ZX_OK;
+        });
+        [[maybe_unused]] auto res = CreateBlob(*blobfs(), delivery_blob);
+      },
       "Mutation failure\\. Disk no longer consistent");
-  device_->set_hook({});
 }
 
 }  // namespace
