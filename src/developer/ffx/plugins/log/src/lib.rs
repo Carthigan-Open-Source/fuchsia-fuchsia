@@ -19,8 +19,9 @@ use fho::{FfxMain, FfxTool};
 use futures::future::select;
 use futures::{FutureExt, select};
 use log_command_fdomain::{
-    BootTimeAccessor, DefaultLogFormatter, LogData, LogEntry, LogProcessingResult, LogSubCommand,
-    Symbolize, Timestamp, WriterContainer, dump_logs_from_socket,
+    BootTimeAccessor, DefaultLogFormatter, JsonDeserializeError, LogData, LogEntry,
+    LogProcessingResult, LogSubCommand, Symbolize, Timestamp, WriterContainer,
+    dump_fxt_logs_from_socket, dump_logs_from_socket,
 };
 use std::io::Write;
 use std::pin::pin;
@@ -137,6 +138,7 @@ struct DeviceConnection {
     boot_id: Option<u64>,
     realm_query: RealmQueryProxy,
     was_reboot: bool,
+    is_fxt: bool,
 }
 
 async fn connect_to_rcs(
@@ -219,19 +221,45 @@ async fn connect_to_target(
         rcs::toolbox::connect_with_timeout::<LogSettingsMarker>(&rcs_client, TIMEOUT)
             .await
             .map_err(anyhow::Error::from)?;
-    // Setup stream
-    let params = StreamParameters {
+    // Setup stream: attempt FXT streaming over newer protocol, falling back to JSON.
+    let fxt_params = StreamParameters {
         data_type: Some(fdomain_fuchsia_diagnostics::DataType::Logs),
         stream_mode: Some(*stream_mode),
-        format: Some(fdomain_fuchsia_diagnostics::Format::Json),
+        format: Some(fdomain_fuchsia_diagnostics::Format::Fxt),
         client_selector_configuration: Some(
             fdomain_fuchsia_diagnostics::ClientSelectorConfiguration::SelectAll(true),
         ),
         ..Default::default()
     };
-    let local = match connect_and_stream::<ArchiveAccessorMarker>(&rcs_client, &params).await {
-        Ok(socket) => socket,
-        Err(_) => connect_and_stream::<fhost::ArchiveAccessorMarker>(&rcs_client, &params).await?,
+    let json_params = StreamParameters {
+        format: Some(fdomain_fuchsia_diagnostics::Format::Json),
+        ..fxt_params.clone()
+    };
+    let (local, is_fxt) = match connect_and_stream::<ArchiveAccessorMarker>(
+        &rcs_client,
+        &fxt_params,
+    )
+    .await
+    {
+        Ok(socket) => (socket, true),
+        Err(e) => {
+            log::warn!(
+                "Failed to stream logs using FXT over newer protocol ({e:?}); falling back to JSON"
+            );
+            let socket = match connect_and_stream::<ArchiveAccessorMarker>(
+                &rcs_client,
+                &json_params,
+            )
+            .await
+            {
+                Ok(socket) => socket,
+                Err(_) => {
+                    connect_and_stream::<fhost::ArchiveAccessorMarker>(&rcs_client, &json_params)
+                        .await?
+                }
+            };
+            (socket, false)
+        }
     };
     Ok(DeviceConnection {
         boot_timestamp,
@@ -240,6 +268,7 @@ async fn connect_to_target(
         boot_id,
         realm_query,
         was_reboot,
+        is_fxt,
     })
 }
 
@@ -350,13 +379,24 @@ where
                 .push_unfiltered_log(LogEntry { data: LogData::TargetLog(builder.build()) })
                 .await?;
         }
-        let result = dump_logs_from_socket(
-            connection.log_socket,
-            &mut formatter,
-            &symbolizer,
-            include_timestamp,
-        )
-        .await;
+        let result = if connection.is_fxt {
+            dump_fxt_logs_from_socket(
+                connection.log_socket,
+                &mut formatter,
+                &symbolizer,
+                include_timestamp,
+            )
+            .await
+            .map_err(JsonDeserializeError::from)
+        } else {
+            dump_logs_from_socket(
+                connection.log_socket,
+                &mut formatter,
+                &symbolizer,
+                include_timestamp,
+            )
+            .await
+        };
         if stream_mode == fdomain_fuchsia_diagnostics::StreamMode::Snapshot {
             break;
         }
@@ -1515,5 +1555,35 @@ ffx log --force-set-severity.
         .await;
         environment.disconnect_target();
         assert_matches!(event_stream.next().await, Some(TestEvent::LogSettingsClosed));
+    }
+
+    #[fuchsia::test]
+    async fn logger_dump_fxt_streaming() {
+        logger_dump_test(
+            TestEnvironmentConfig {
+                support_fxt: true,
+                fxt_bytes: testing_utils::test_fxt_bytes_with_message("Hello from FXT!"),
+                messages: vec![testing_utils::test_log(0)],
+                ..Default::default()
+            },
+            LogCommand::default(),
+            "[00000.000000][ffx] INFO: Hello from FXT!\u{1b}[m\n",
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn logger_dump_fxt_fallback_to_json() {
+        logger_dump_test(
+            TestEnvironmentConfig {
+                support_fxt: false,
+                fxt_bytes: testing_utils::test_fxt_bytes_with_message("Hello from FXT!"),
+                messages: vec![testing_utils::test_log(0)],
+                ..Default::default()
+            },
+            LogCommand::default(),
+            "[00000.000000][ffx] INFO: Hello world!\u{1b}[m\n",
+        )
+        .await;
     }
 }
