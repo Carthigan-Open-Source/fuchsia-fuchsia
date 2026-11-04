@@ -25,7 +25,7 @@ ODPM_TRACE_CATEGORIES = ["kernel:meta", "power"]
 # emitting a single data point to Fuchsia trace (`*_odpm_rail` CounterEvent)
 # and Inspect. Setting this to 1 emits a trace event on every hardware poll.
 DEFAULT_POLLS_PER_SERIES_ENTRY = 1
-DEFAULT_POLL_INTERVAL_MS = 100
+DEFAULT_POLL_INTERVAL_MS = 1000
 
 # Track Tracing instances (one per FuchsiaDevice / test class) that have already
 # configured and logged the ODPM polling rate so it only runs the first time it

@@ -34,9 +34,9 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
         mock_ffx.run.return_value = (
             "Successfully updated ODPM polling configuration.\n"
             "ODPM Polling Configuration:\n"
-            "  Hardware poll interval:    100.0 ms (0.100 s)\n"
+            "  Hardware poll interval:    1000.0 ms (1.000 s)\n"
             "  Polls per series entry:    1\n"
-            "  Series recording interval: 0.10 s\n"
+            "  Series recording interval: 1.00 s\n"
         )
         self.mock_tracing._fc_transport = mock.MagicMock(
             _device_address_change=mock.MagicMock(ffx=mock_ffx)
@@ -52,7 +52,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
                 "explore",
                 odpm_utils.ODPM_MONIKER,
                 "--command",
-                "odpm_util config set --polls-per-series-entry 1 --poll-interval-ms 100",
+                "odpm_util config set --polls-per-series-entry 1 --poll-interval-ms 1000",
             ],
             machine=ffx_types.MachineFormat.RAW,
         )
@@ -60,7 +60,7 @@ class OdpmUtilsTest(unittest.IsolatedAsyncioTestCase):
             msg for msg in cm.output if "ODPM polling configuration:" in msg
         ]
         self.assertEqual(len(debug_msgs), 1)
-        self.assertIn("Hardware poll interval:    100.0 ms", debug_msgs[0])
+        self.assertIn("Hardware poll interval:    1000.0 ms", debug_msgs[0])
 
     async def test_stop_trace(self) -> None:
         self.mock_tracing.is_active.return_value = True
