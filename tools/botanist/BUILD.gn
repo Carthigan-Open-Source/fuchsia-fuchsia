@@ -50,6 +50,7 @@ if (is_host) {
   go_library("botanist_lib") {
     sources = [
       "common.go",
+      "phase.go",
       "pkg.go",
     ]
     visibility = [ "//*" ]
@@ -132,6 +133,7 @@ if (is_host) {
   go_test("botanist_lib_tests") {
     sources = [
       "common_test.go",
+      "phase_test.go",
       "pkg_test.go",
     ]
     embed = [ ":botanist_lib" ]

@@ -877,6 +877,20 @@ func setEnviron(environ []string) {
 	}
 }
 
+func logBotanistFailure(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	var pErr *botanist.PhaseError
+	if errors.As(err, &pErr) && pErr.Phase().IsValid() {
+		// LINT.IfChange(botanist_failed_phase_tag)
+		logger.Errorf(ctx, "%s: [phase=%s] %s", constants.BotanistFailedMsg, pErr.Phase(), err)
+		// LINT.ThenChange(/tools/testing/tefmocheck/string_in_log_check.go:botanist_failed_phase_tag)
+		return
+	}
+	logger.Errorf(ctx, "%s: %s", constants.BotanistFailedMsg, err)
+}
+
 func (r *RunCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subcommands.ExitStatus {
 	args := f.Args()
 	if len(args) == 0 {
@@ -937,7 +951,7 @@ func (r *RunCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) sub
 	}
 
 	if err := r.execute(ctx, args); err != nil {
-		logger.Errorf(ctx, "%s: %s", constants.BotanistFailedMsg, err)
+		logBotanistFailure(ctx, err)
 		return subcommands.ExitFailure
 	}
 	return subcommands.ExitSuccess

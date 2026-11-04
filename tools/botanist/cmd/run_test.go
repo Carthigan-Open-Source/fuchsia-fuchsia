@@ -776,3 +776,59 @@ esac
 		}
 	})
 }
+
+func TestLogBotanistFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		executeErr error
+		wantLog    string
+		wantNoLog  string
+		wantEmpty  bool
+	}{
+		{
+			name:       "nil error produces no log output",
+			executeErr: nil,
+			wantEmpty:  true,
+		},
+		{
+			name:       "wrapped PhaseError logs phase tag at prefix",
+			executeErr: fmt.Errorf("start target error: %w", botanist.NewPhaseError(botanist.PhaseTargetProvisioning, errors.New("flash failed"))),
+			wantLog:    "botanist ERROR: botanist failed: [phase=target_provisioning] start target error: flash failed",
+		},
+		{
+			name:       "unclassified generic error omits phase tag",
+			executeErr: errors.New("unexpected internal error"),
+			wantLog:    "botanist ERROR: botanist failed: unexpected internal error",
+			wantNoLog:  "[phase=",
+		},
+		{
+			name:       "zero-value PhaseError with invalid phase omits phase tag",
+			executeErr: fmt.Errorf("wrapped: %w", &botanist.PhaseError{}),
+			wantLog:    "botanist ERROR: botanist failed: wrapped: <nil>",
+			wantNoLog:  "[phase=",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			logCtx := logger.WithLogger(context.Background(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, "botanist "))
+
+			logBotanistFailure(logCtx, tc.executeErr)
+
+			logOutput := logBuf.String()
+			if tc.wantEmpty {
+				if logOutput != "" {
+					t.Errorf("expected no log output for nil error, got:\n%s", logOutput)
+				}
+				return
+			}
+			if tc.wantLog != "" && !strings.Contains(logOutput, tc.wantLog) {
+				t.Errorf("log output missing %q; got:\n%s", tc.wantLog, logOutput)
+			}
+			if tc.wantNoLog != "" && strings.Contains(logOutput, tc.wantNoLog) {
+				t.Errorf("log output unexpectedly contained %q; got:\n%s", tc.wantNoLog, logOutput)
+			}
+		})
+	}
+}

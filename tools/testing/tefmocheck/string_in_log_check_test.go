@@ -1019,6 +1019,42 @@ func TestBotanistErrorPrefixCheck(t *testing.T) {
 			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: failed to run snapshot over ssh: timed out trying to connect to ssh\n",
 			shouldMatch: false,
 		},
+		{
+			name:        "matches bare botanist error line with phase tag",
+			checkString: "botanist ERROR: botanist failed",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=target_boot] some error\n",
+			shouldMatch: true,
+		},
+		{
+			name:        "specific botanist ERROR check matches when wrapped with phase tag",
+			checkString: "botanist ERROR: start target error",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=target_boot] start target error: FFX command failed\n",
+			shouldMatch: true,
+		},
+		{
+			name:        "specific botanist ERROR check does not match inner wrapped error with phase tag",
+			checkString: "botanist ERROR: timed out trying to connect to ssh",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=target_connectivity] failed to run snapshot over ssh: timed out trying to connect to ssh\n",
+			shouldMatch: false,
+		},
+		{
+			name:        "unclosed phase tag on earlier line does not skip valid match on subsequent line",
+			checkString: "botanist ERROR: start target error",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=truncated\n2026-10-01 19:53:56.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=target_boot] start target error: QEMU crashed\n",
+			shouldMatch: true,
+		},
+		{
+			name:        "unclosed phase tag on same line does not skip valid match",
+			checkString: "botanist ERROR: start target error",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=truncated botanist ERROR: botanist failed: [phase=other] other error botanist ERROR: botanist failed: [phase=target_boot] start target error: QEMU crashed\n",
+			shouldMatch: true,
+		},
+		{
+			name:        "unknown or invalid phase tag is ignored and does not match as phase",
+			checkString: "botanist ERROR: start target error",
+			log:         "2026-10-01 19:53:55.445836 botanist: run.go:839: botanist ERROR: botanist failed: [phase=invalid_phase] start target error: QEMU crashed\n",
+			shouldMatch: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := stringInLogCheck{

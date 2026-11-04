@@ -367,7 +367,12 @@ func (c *stringInLogCheck) checkBytes(toCheck []byte, start int, end int) (bool,
 	}
 	if after, ok := strings.CutPrefix(c.String, botanistErrorPrefix); ok {
 		wrapped := botanistErrorPrefix + constants.BotanistFailedMsg + ": " + after
-		return c.checkBytesForString(toCheck, start, end, wrapped)
+		if found, line := c.checkBytesForString(toCheck, start, end, wrapped); found {
+			return true, line
+		}
+		if found, line := c.checkBytesForBotanistPhaseString(toCheck, start, end, after); found {
+			return true, line
+		}
 	}
 	return false, nil
 }
@@ -406,6 +411,60 @@ func (c *stringInLogCheck) findFirstRegex(b []byte) (int, int) {
 	return -1, -1
 }
 
+func (c *stringInLogCheck) checkBytesForBotanistPhaseString(toCheck []byte, start int, end int, after string) (bool, []byte) {
+	// LINT.IfChange(botanist_failed_phase_tag)
+	const wrappedPrefix = botanistErrorPrefix + constants.BotanistFailedMsg + ": "
+	const phaseTagPrefix = wrappedPrefix + "[phase="
+	const phaseTagSuffix = "] "
+	toCheckBlock := toCheck[start:end]
+	prefixBytes := []byte(phaseTagPrefix)
+	suffixBytes := []byte(phaseTagSuffix)
+	afterBytes := []byte(after)
+	var seen []string
+	offset := 0
+	for {
+		idx := bytes.Index(toCheckBlock[offset:], prefixBytes)
+		if idx == -1 {
+			return false, nil
+		}
+		idx += offset
+		rest := toCheckBlock[idx+len(prefixBytes):]
+		closeIdx := bytes.Index(rest, suffixBytes)
+		// LINT.ThenChange(/tools/botanist/cmd/run.go:botanist_failed_phase_tag)
+		if closeIdx == -1 {
+			return false, nil
+		}
+		if nlIdx := bytes.IndexByte(rest[:closeIdx], '\n'); nlIdx != -1 {
+			offset = idx + len(prefixBytes) + nlIdx + 1
+			continue
+		}
+		phaseName := string(rest[:closeIdx])
+		// LINT.IfChange(canonical_phases)
+		switch phaseName {
+		case "environment_and_tools", "target_provisioning", "target_boot", "target_connectivity", "test_execution":
+		default:
+			offset = idx + len(prefixBytes)
+			continue
+		}
+		// LINT.ThenChange(/tools/botanist/phase.go:canonical_phases)
+		// Advance past "[phase=<phaseName>] " to the start of the error message.
+		afterStart := idx + len(prefixBytes) + closeIdx + len(suffixBytes)
+		if !bytes.HasPrefix(toCheckBlock[afterStart:], afterBytes) {
+			offset = idx + len(prefixBytes)
+			continue
+		}
+		phaseTag := string(toCheckBlock[idx+len(wrappedPrefix) : afterStart])
+		offset = afterStart
+		if slices.Contains(seen, phaseTag) {
+			continue
+		}
+		seen = append(seen, phaseTag)
+		wrapped := wrappedPrefix + phaseTag + after
+		if found, line := c.checkBytesForString(toCheck, start, end, wrapped); found {
+			return true, line
+		}
+	}
+}
 func (c *stringInLogCheck) checkBytesForString(toCheck []byte, start int, end int, s string) (bool, []byte) {
 	stringBytes := []byte(s)
 	return c.checkBytesMatch(toCheck, start, end, func(b []byte) (int, int) {

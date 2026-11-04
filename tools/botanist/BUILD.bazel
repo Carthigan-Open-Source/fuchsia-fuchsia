@@ -14,6 +14,7 @@ go_library(
     name = "botanist_lib",
     srcs = [
         "common.go",
+        "phase.go",
         "pkg.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/botanist",
@@ -159,6 +160,7 @@ host_go_test(
     name = "botanist_lib_tests",
     srcs = [
         "common_test.go",
+        "phase_test.go",
         "pkg_test.go",
     ],
     embed = [":botanist_lib"],
