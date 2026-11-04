@@ -231,6 +231,7 @@ if (is_host) {
     }
   }
 
+  # LINT.IfChange
   json_merge("ffx-defaults.json") {
     # the "DEFAULT" config level will be made up of a json merge of the
     # following source json, some of which may be generated. Anything that's
@@ -266,6 +267,8 @@ if (is_host) {
       sources += [ get_label_info(dep, "target_out_dir") + "/config.json" ]
     }
   }
+
+  # LINT.ThenChange(//src/developer/ffx/BUILD.bazel)
 }
 
 # NOTE: this group is included in `//src/developer:tests` and `//src:tests`
