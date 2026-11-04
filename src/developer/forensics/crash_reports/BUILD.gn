@@ -37,7 +37,7 @@ source_set("crash_register") {
   public_deps = [
     ":annotation_map",
     ":product",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/crash_reports/info",
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback/annotations",
@@ -48,7 +48,6 @@ source_set("crash_register") {
   deps = [
     "//sdk/lib/syslog/cpp",
     "//src/lib/files",
-    "//src/lib/fostr/fidl/fuchsia.feedback",
   ]
 }
 

@@ -5,7 +5,7 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_CRASH_REPORTS_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_CRASH_REPORTS_H_
 
-#include <fuchsia/feedback/cpp/fidl.h>
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
 
 #include "src/developer/forensics/crash_reports/crash_register.h"
@@ -39,7 +39,7 @@ class CrashReports {
                feedback_data::DataProviderInternal* data_provider, Options options);
 
   crash_reports::CrashReporter* CrashReporter();
-  fuchsia::feedback::CrashReportingProductRegister* CrashRegister();
+  fidl::Server<fuchsia_feedback::CrashReportingProductRegister>* CrashRegister();
 
   void SetNetworkIsReachable(bool is_reachable);
   void ShutdownImminent();

@@ -30,7 +30,7 @@ cc_test_executable("crash_register_unittest_exe") {
   sources = [ "crash_register_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit-promise",
     "//src/developer/forensics/crash_reports:crash_register",
@@ -59,7 +59,6 @@ cc_test_executable("crash_reporter_unittest_exe") {
   deps = [
     ":scoped_test_report_store",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
     "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
     "//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp",
     "//sdk/lib/fit-promise",

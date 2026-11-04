@@ -86,7 +86,7 @@ class MainService {
 
   InstrumentedBindingSet<fuchsia_feedback::ComponentDataRegister> component_data_register_bindings_;
   InstrumentedBindingSet<fuchsia_feedback::CrashReporter> crash_reporter_bindings_;
-  InstrumentedBindingSet<fuchsia::feedback::CrashReportingProductRegister> crash_register_bindings_;
+  InstrumentedBindingSet<fuchsia_feedback::CrashReportingProductRegister> crash_register_bindings_;
   InstrumentedBindingSet<fuchsia::feedback::DataProvider> data_provider_bindings_;
   InstrumentedBindingSet<fuchsia::feedback::LastRebootInfoProvider> last_reboot_info_bindings_;
 };

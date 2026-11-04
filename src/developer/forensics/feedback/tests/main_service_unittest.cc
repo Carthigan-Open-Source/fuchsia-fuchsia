@@ -65,7 +65,7 @@ class MainServiceTest : public UnitTestFixture {
                       }) {
     AddHandler(main_service_.GetHandler<fuchsia::feedback::LastRebootInfoProvider>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReporter>());
-    AddHandler(main_service_.GetHandler<fuchsia::feedback::CrashReportingProductRegister>());
+    AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReportingProductRegister>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::ComponentDataRegister>());
     AddHandler(main_service_.GetHandler<fuchsia::feedback::DataProvider>());
   }
@@ -128,8 +128,14 @@ TEST_F(MainServiceTest, CrashReports) {
                       crash_reporter_server_end.TakeChannel());
   fidl::Client crash_reporter(std::move(crash_reporter_client_end), dispatcher());
 
-  fuchsia::feedback::CrashReportingProductRegisterPtr crash_reporting_product_register_ptr_;
-  services()->Connect(crash_reporting_product_register_ptr_.NewRequest(dispatcher()));
+  zx::result crash_register_endpoints =
+      fidl::CreateEndpoints<fuchsia_feedback::CrashReportingProductRegister>();
+  ASSERT_TRUE(crash_register_endpoints.is_ok());
+  services()->Connect(
+      fidl::DiscoverableProtocolName<fuchsia_feedback::CrashReportingProductRegister>,
+      crash_register_endpoints->server.TakeChannel());
+  fidl::Client crash_reporting_product_register_ptr(std::move(crash_register_endpoints->client),
+                                                    dispatcher());
 
   bool crash_reporter_called = false;
   crash_reporter
@@ -141,12 +147,19 @@ TEST_F(MainServiceTest, CrashReports) {
       });
 
   bool crash_reporting_product_register_called = false;
-  crash_reporting_product_register_ptr_->UpsertWithAck(
-      "component_url",
-      std::move(fuchsia::feedback::CrashReportingProduct()
-                    .set_name("product_name")
-                    .set_version("product_version")),
-      [&]() { crash_reporting_product_register_called = true; });
+  crash_reporting_product_register_ptr
+      ->UpsertWithAck({{
+          .component_url = "component_url",
+          .product = fuchsia_feedback::CrashReportingProduct({
+              .name = "product_name",
+              .version = "product_version",
+          }),
+      }})
+      .Then([&](fidl::Result<fuchsia_feedback::CrashReportingProductRegister::UpsertWithAck>&
+                    result) {
+        FX_CHECK(result.is_ok());
+        crash_reporting_product_register_called = true;
+      });
 
   RunLoopUntilIdle();
   EXPECT_TRUE(crash_reporter_called);
@@ -163,7 +176,7 @@ TEST_F(MainServiceTest, CrashReports) {
                              })));
 
   crash_reporter = {};
-  crash_reporting_product_register_ptr_.Unbind();
+  crash_reporting_product_register_ptr = {};
   RunLoopUntilIdle();
   EXPECT_THAT(InspectTree(), ChildrenMatch(IsSupersetOf({
                                  AllOf(NodeMatches(NameMatches("fidl")),

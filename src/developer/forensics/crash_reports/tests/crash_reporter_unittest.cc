@@ -6,7 +6,6 @@
 
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <fidl/fuchsia.mem/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
 #include <fuchsia/time/cpp/fidl.h>
 #include <lib/fpromise/result.h>
 #include <lib/syslog/cpp/macros.h>
@@ -566,11 +565,22 @@ TEST_F(CrashReporterTest, Check_RegisteredProduct) {
       std::make_unique<stubs::DataProvider>(kFeedbackAnnotations, kDefaultAttachmentBundleKey));
   SetUpCrashReporterDefaultConfig({kUploadSuccessful});
 
-  fuchsia::feedback::CrashReportingProduct product;
-  product.set_name("some name");
-  product.set_version("some version");
-  product.set_channel("some channel");
-  crash_register_->Upsert(kProgramName, std::move(product));
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_feedback::CrashReportingProductRegister>::Create();
+  fidl::BindServer(dispatcher(), std::move(server_end), crash_register_.get());
+  fidl::Client crash_register_client(std::move(client_end), dispatcher());
+
+  fuchsia_feedback::CrashReportingProduct product({
+      .name = "some name",
+      .version = "some version",
+      .channel = "some channel",
+  });
+  ASSERT_TRUE(crash_register_client
+                  ->Upsert({{
+                      .component_url = kProgramName,
+                      .product = std::move(product),
+                  }})
+                  .is_ok());
 
   ASSERT_TRUE(FileOneCrashReport().is_ok());
 
