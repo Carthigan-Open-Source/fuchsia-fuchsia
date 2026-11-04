@@ -38,7 +38,7 @@ def _link_metrics(
 
 def _make_measurements(
     *,
-    phy_max_mbps: float = 100.0,
+    phy_possible_mbps: float = 100.0,
     tcp_tx_phy: float | None = 90.0,
     tcp_rx_phy: float | None = 90.0,
     udp_tx_phy: float | None = 90.0,
@@ -53,7 +53,7 @@ def _make_measurements(
             "throughput_mbps": throughput_mbps,
             "phy_mode": "he",
             "nss": 2,
-            "phy_max_mbps": phy_max_mbps,
+            "phy_possible_mbps": phy_possible_mbps,
             "link_metrics": _link_metrics(
                 ap_tx_rate=90.0, ap_rx_rate=tcp_tx_phy
             ),
@@ -68,7 +68,7 @@ def _make_measurements(
             "throughput_mbps": throughput_mbps + 1.0,
             "phy_mode": "he",
             "nss": 2,
-            "phy_max_mbps": phy_max_mbps,
+            "phy_possible_mbps": phy_possible_mbps,
             "link_metrics": _link_metrics(
                 ap_tx_rate=tcp_rx_phy, ap_rx_rate=90.0
             ),
@@ -83,7 +83,7 @@ def _make_measurements(
             "throughput_mbps": throughput_mbps + 2.0,
             "phy_mode": "he",
             "nss": 2,
-            "phy_max_mbps": phy_max_mbps,
+            "phy_possible_mbps": phy_possible_mbps,
             "link_metrics": _link_metrics(
                 ap_tx_rate=90.0, ap_rx_rate=udp_tx_phy
             ),
@@ -100,7 +100,7 @@ def _make_measurements(
             "throughput_mbps": throughput_mbps + 3.0,
             "phy_mode": "he",
             "nss": 2,
-            "phy_max_mbps": phy_max_mbps,
+            "phy_possible_mbps": phy_possible_mbps,
             "link_metrics": _link_metrics(
                 ap_tx_rate=udp_rx_phy, ap_rx_rate=90.0
             ),
@@ -203,11 +203,15 @@ class ThroughputUtilsTest(unittest.TestCase):
             self.assertEqual(len(json_data["test_cases"]), 1)
             self.assertEqual(json_data["test_cases"][0]["ap"], "ap0")
 
-            # Verify HTML report contains 'ap' column
+            # Verify HTML report contains 'ap' column and throughput/phy columns
             with open(reporter.html_file_path, "r", encoding="utf-8") as f:
                 html_content = f.read()
             self.assertIn("<th>ap</th>", html_content)
             self.assertIn("ap0", html_content)
+            self.assertIn("<th>result_mbps</th>", html_content)
+            self.assertIn("<th>phy_avg_mbps</th>", html_content)
+            self.assertIn("<th>phy_avg_pct</th>", html_content)
+            self.assertIn("<th>phy_possible_mbps</th>", html_content)
 
             # Verify fuchsiaperf report has un-prefixed labels
             with open(
@@ -279,7 +283,7 @@ class ThroughputUtilsTest(unittest.TestCase):
         self,
     ) -> None:
         passing = _make_measurements(
-            phy_max_mbps=100.0,
+            phy_possible_mbps=100.0,
             tcp_tx_phy=80.0,
             tcp_rx_phy=85.0,
             udp_tx_phy=90.0,
@@ -289,7 +293,7 @@ class ThroughputUtilsTest(unittest.TestCase):
         throughput_utils.assert_phy_rate_targets(passing, 100.0, "iris")
 
         failing_direction = _make_measurements(
-            phy_max_mbps=100.0,
+            phy_possible_mbps=100.0,
             udp_rx_phy=79.9,
         )
         self.assertTrue(
@@ -301,7 +305,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             )
 
         missing_rate = _make_measurements(
-            phy_max_mbps=100.0,
+            phy_possible_mbps=100.0,
             tcp_tx_phy=None,
         )
         self.assertTrue(
@@ -381,7 +385,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             reporter.record_test_case(
                 _test_params(Band.BAND_2G, 1, 20),
                 _make_measurements(
-                    phy_max_mbps=100.0,
+                    phy_possible_mbps=100.0,
                     tcp_tx_phy=60.0,
                     throughput_mbps=30.0,
                 ),
@@ -391,7 +395,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             reporter.record_test_case(
                 _test_params(Band.BAND_5G, 36, 80),
                 _make_measurements(
-                    phy_max_mbps=1200.0,
+                    phy_possible_mbps=1200.0,
                     tcp_tx_phy=500.0,
                     tcp_rx_phy=500.0,
                     udp_tx_phy=500.0,
@@ -404,7 +408,7 @@ class ThroughputUtilsTest(unittest.TestCase):
             reporter.record_test_case(
                 _test_params(Band.BAND_5G, 165, 20),
                 _make_measurements(
-                    phy_max_mbps=100.0,
+                    phy_possible_mbps=100.0,
                     throughput_mbps=75.0,
                 ),
                 ap_name="ap0",
@@ -469,12 +473,12 @@ class ThroughputUtilsTest(unittest.TestCase):
             reporter.write_initial_json()
             reporter.record_test_case(
                 _test_params(Band.BAND_2G, 1, 20),
-                _make_measurements(phy_max_mbps=100.0, tcp_tx_phy=50.0),
+                _make_measurements(phy_possible_mbps=100.0, tcp_tx_phy=50.0),
                 ap_name="ap0",
             )
             reporter.record_test_case(
                 _test_params(Band.BAND_5G, 36, 80),
-                _make_measurements(phy_max_mbps=1200.0, udp_rx_phy=400.0),
+                _make_measurements(phy_possible_mbps=1200.0, udp_rx_phy=400.0),
                 ap_name="ap0",
             )
 
@@ -505,12 +509,12 @@ class ThroughputUtilsTest(unittest.TestCase):
             writer.write_initial_json()
             writer.record_test_case(
                 _test_params(Band.BAND_2G, 1, 20),
-                _make_measurements(phy_max_mbps=100.0, tcp_rx_phy=60.0),
+                _make_measurements(phy_possible_mbps=100.0, tcp_rx_phy=60.0),
                 ap_name="ap0",
             )
             writer.record_test_case(
                 _test_params(Band.BAND_5G, 165, 20),
-                _make_measurements(phy_max_mbps=100.0),
+                _make_measurements(phy_possible_mbps=100.0),
                 ap_name="ap0",
             )
 
@@ -529,6 +533,71 @@ class ThroughputUtilsTest(unittest.TestCase):
                     "ch165_20mhz/udp_rx",
                 ],
             )
+
+    def test_get_phy_avg_mbps(self) -> None:
+        measurements = _make_measurements(
+            tcp_tx_phy=85.0,
+            tcp_rx_phy=95.0,
+        )
+        self.assertEqual(
+            throughput_utils.get_phy_avg_mbps(measurements["tcp_tx"]), 85.0
+        )
+        self.assertEqual(
+            throughput_utils.get_phy_avg_mbps(measurements["tcp_rx"]), 95.0
+        )
+
+        measurements["tcp_tx"]["link_metrics"]["ap_rx_rate_mbps"]["avg"] = None
+        self.assertIsNone(
+            throughput_utils.get_phy_avg_mbps(measurements["tcp_tx"])
+        )
+
+    def test_compute_phy_avg_pct(self) -> None:
+        measurements = _make_measurements(
+            phy_possible_mbps=100.0,
+            tcp_tx_phy=80.0,
+        )
+        self.assertEqual(
+            throughput_utils.compute_phy_avg_pct(measurements["tcp_tx"]), 80.0
+        )
+
+        measurements["tcp_tx"]["phy_possible_mbps"] = 0.0
+        self.assertIsNone(
+            throughput_utils.compute_phy_avg_pct(measurements["tcp_tx"])
+        )
+
+    def test_html_report_columns_and_order(self) -> None:
+        measurements = _make_measurements(
+            phy_possible_mbps=100.0,
+            tcp_tx_phy=90.0,
+            throughput_mbps=65.0,
+        )
+        params = _test_params(Band.BAND_2G, 1, 20)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reporter = throughput_utils.ThroughputReporter(log_path=tmpdir)
+            reporter.write_initial_json()
+            reporter.record_test_case(params, measurements, ap_name="ap0")
+            with mock.patch.object(perf_publish, "publish_fuchsiaperf"):
+                reporter.finalize_reports()
+
+            with open(reporter.html_file_path, "r", encoding="utf-8") as f:
+                html_content = f.read()
+
+            expected_header_sequence = (
+                "<th>result_mbps</th>\n"
+                "        <th>phy_avg_mbps</th>\n"
+                "        <th>phy_avg_pct</th>\n"
+                "        <th>phy_possible_mbps</th>"
+            )
+            self.assertIn(expected_header_sequence, html_content)
+
+            expected_row_sequence = (
+                '<td class="num">65.0</td>\n'
+                '        <td class="num">90.0</td>\n'
+                '        <td class="num">90.0</td>\n'
+                '        <td class="num">100.0</td>'
+            )
+            self.assertIn(expected_row_sequence, html_content)
 
 
 if __name__ == "__main__":
