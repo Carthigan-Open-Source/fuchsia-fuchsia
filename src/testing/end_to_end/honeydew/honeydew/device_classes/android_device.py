@@ -34,6 +34,7 @@ from honeydew.affordances.android_package import (
 from honeydew.affordances.android_session import (
     android_session as android_session_affordance,
 )
+from honeydew.affordances.input import input as input_affordance
 from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -107,7 +108,7 @@ def _parse_screen_size(screen_size: Any) -> ui_types.Size | None:
         Parsed screen size, or None if `screen_size` is None.
 
     Raises:
-        ValueError: If `screen_size` is not in "widthxheight" format.
+        errors.ConfigError: If `screen_size` is not in "widthxheight" format.
     """
     if screen_size is None:
         return None
@@ -115,7 +116,7 @@ def _parse_screen_size(screen_size: Any) -> ui_types.Size | None:
         width_str, height_str = screen_size.split("x")
         return ui_types.Size(int(width_str), int(height_str))
     except (ValueError, AttributeError) as e:
-        raise ValueError(
+        raise errors.ConfigError(
             f"Invalid screen_size parameter: {screen_size!r}. "
             "Expected format 'widthxheight' (e.g., '480x800')."
         ) from e
@@ -661,6 +662,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
 
         await super().on_device_boot()
+        self._screen_size_cache = None
+        self.__dict__.pop("gestures", None)
+        self.__dict__.pop("buttons", None)
 
         if adb_enabled:
             self._on_boot_complete()
@@ -944,6 +948,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
     def _on_screen_size_changed(self) -> None:
         """Hook called when cached screen size changes."""
+        self.__dict__.pop("gestures", None)
 
     def _refresh_screen_size(self) -> None:
         """Populates the cached screen size if it is not already known."""
@@ -1030,6 +1035,38 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         return self.idled_after_boot_prop
 
     # --- Affordances ---
+
+    @properties.Affordance
+    def gestures(self) -> input_affordance.Gestures:
+        """Returns Gestures affordance object.
+
+        Returns:
+            input_affordance.Gestures object
+
+        Raises:
+            errors.NotEnabledError: If user_input is not enabled on this device.
+            errors.NotSupportedError: If Gestures affordance is not supported.
+        """
+        return input_affordance.Gestures(self.user_input, self.screen_size)
+
+    @properties.Affordance
+    def buttons(self) -> input_affordance.Buttons:
+        """Returns Buttons affordance object.
+
+        Returns:
+            input_affordance.Buttons object
+
+        Raises:
+            errors.NotEnabledError: If adb is not enabled.
+            errors.NotSupportedError: If Buttons affordance is not supported.
+        """
+        adb = self.adb
+        user_input = None
+        try:
+            user_input = self.user_input
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            pass
+        return input_affordance.Buttons(adb, user_input)
 
     @properties.Affordance
     def android_session(self) -> android_session_affordance.AndroidSession:

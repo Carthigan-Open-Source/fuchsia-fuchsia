@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.device_classes.android_device.py."""
 
+import asyncio
 import dataclasses
 import ipaddress
 import shutil
@@ -25,10 +26,14 @@ from honeydew.affordances.android_package import (
 from honeydew.affordances.android_session import (
     android_session as android_session_affordance,
 )
+from honeydew.affordances.input import input as input_affordance
 from honeydew.affordances.ui.screenshot import (
     screenshot as screenshot_affordance,
 )
 from honeydew.affordances.ui.user_input import types as ui_types
+from honeydew.affordances.ui.user_input import (
+    user_input as user_input_affordance,
+)
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -1976,7 +1981,7 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(dev.screen_size(), ui_types.Size(1234, 5678))
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ConfigError):
             TestAndroidDevice(
                 device_info=self.dev_info,
                 ffx_config_data=self.ffx_cfg,
@@ -2565,6 +2570,88 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(errors.FuchsiaDeviceError):
             await bare_device.restart_sysui()
+
+    def test_gestures_and_buttons_affordances(self) -> None:
+        """Verifies gestures and buttons affordances and cache invalidation on screen size change."""
+        mock_user_input = mock.create_autospec(
+            user_input_affordance.UserInput, instance=True
+        )
+        with mock.patch.object(
+            fuchsia_device.FuchsiaDevice,
+            "user_input",
+            new_callable=mock.PropertyMock,
+            return_value=mock_user_input,
+        ):
+            gestures1 = self.device.gestures
+            self.assertIsInstance(gestures1, input_affordance.Gestures)
+            self.assertIs(self.device.gestures, gestures1)
+            self.assertEqual(gestures1._screen_size, ui_types.Size(600, 800))
+
+            buttons = self.device.buttons
+            self.assertIsInstance(buttons, input_affordance.Buttons)
+            self.assertIs(self.device.buttons, buttons)
+
+            self.mock_adb.run.return_value = "Physical size: 480x960\n"
+            self.device.screen_size()
+
+            gestures2 = self.device.gestures
+            self.assertIsNot(gestures1, gestures2)
+            self.assertEqual(gestures2._screen_size, ui_types.Size(480, 960))
+            self.assertEqual(
+                self.device._screen_size_cache, ui_types.Size(480, 960)
+            )
+            with (
+                mock.patch.object(
+                    fuchsia_device.FuchsiaDevice,
+                    "on_device_boot",
+                    autospec=True,
+                ),
+                mock.patch.object(
+                    self.device,
+                    "_on_boot_complete",
+                    autospec=True,
+                ) as mock_boot_complete,
+            ):
+                self.device._screen_size_cache = ui_types.Size(480, 960)
+                asyncio.run(self.device.on_device_boot())
+                mock_boot_complete.assert_called_once_with()
+            self.assertIsNone(self.device._screen_size_cache)
+            self.assertNotIn("gestures", self.device.__dict__)
+            self.assertNotIn("buttons", self.device.__dict__)
+
+    def test_gestures_and_buttons_affordances_not_enabled(self) -> None:
+        """Verifies gestures and buttons behavior when dependencies are disabled."""
+        with mock.patch.object(
+            fuchsia_device.FuchsiaDevice,
+            "user_input",
+            new_callable=mock.PropertyMock,
+            side_effect=errors.NotEnabledError("user_input disabled"),
+        ):
+            with self.assertRaises(errors.NotEnabledError):
+                _ = self.device.gestures
+            buttons_no_ui = self.device.buttons
+            self.assertIsInstance(buttons_no_ui, input_affordance.Buttons)
+            self.assertIsNone(buttons_no_ui._user_input)
+            self.device.__dict__.pop("buttons", None)
+
+        with mock.patch.object(
+            android_device.AndroidDevice,
+            "adb",
+            new_callable=mock.PropertyMock,
+            side_effect=errors.NotEnabledError("adb disabled"),
+        ):
+            with self.assertRaises(errors.NotEnabledError):
+                _ = self.device.buttons
+
+        with mock.patch.object(
+            fuchsia_device.FuchsiaDevice,
+            "user_input",
+            new_callable=mock.PropertyMock,
+            side_effect=errors.NotSupportedError("user_input unsupported"),
+        ):
+            buttons = self.device.buttons
+            self.assertIsInstance(buttons, input_affordance.Buttons)
+            self.assertIsNone(buttons._user_input)
 
 
 if __name__ == "__main__":
