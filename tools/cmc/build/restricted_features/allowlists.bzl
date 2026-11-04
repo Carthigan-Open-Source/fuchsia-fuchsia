@@ -16,12 +16,19 @@ lists, which use the same GN visibility syntax as BUILD.gn:
 *   `"//foo/bar/*"`: any target in `//foo/bar` or a subdirectory.
 *   `"//foo/bar:baz"`: only `//foo/bar:baz`.
 
-Features that do not have a Bazel user yet map to `None`.
+Features that do not have a Bazel user yet map to `None`. Allowlists owned by
+the security team are in
+//tools/cmc/build/restricted_features/security_owned/allowlists.bzl.
 """
+
+load(
+    "//tools/cmc/build/restricted_features/security_owned:allowlists.bzl",
+    "SECURITY_OWNED_RESTRICTED_FEATURE_ALLOWLISTS",
+)
 
 visibility(["//build/bazel/rules/components/..."])
 
-RESTRICTED_FEATURE_ALLOWLISTS = {
+RESTRICTED_FEATURE_ALLOWLISTS = SECURITY_OWNED_RESTRICTED_FEATURE_ALLOWLISTS | {
     # Available to all components in fuchsia.git.
     "structured_config": ["*"],
     # LINT.IfChange(dynamic_dictionaries)
@@ -48,9 +55,9 @@ RESTRICTED_FEATURE_ALLOWLISTS = {
 
     # GN-known restricted features that do not have a Bazel user yet.
     # When a Bazel component needs one of these, mirror its allowlist from
-    # //tools/cmc/build/restricted_features/BUILD.gn (or
-    # //tools/cmc/build/restricted_features/security_owned/BUILD.gn) here.
+    # //tools/cmc/build/restricted_features/BUILD.gn here. Mirror allowlists
+    # from //tools/cmc/build/restricted_features/security_owned/BUILD.gn in
+    # //tools/cmc/build/restricted_features/security_owned/allowlists.bzl.
     "allow_long_names": None,
     "allow_non_hermetic_packages": None,
-    "use_dictionaries": None,
 }

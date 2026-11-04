@@ -813,6 +813,55 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
         self.assertNotIn("create_no_exception_channel", tests_json[1]["test"])
 
+    def test_generate_device_tests_json_parallel(self) -> None:
+        self._setUpDeviceTests(["//fake/device_tests"])
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout="\n".join(
+                [
+                    json.dumps(
+                        {
+                            "label": "@@//src/my_test:serial_test",
+                            "package_manifest_execroot_path": "bazel-out/serial_test/package_manifest.json",
+                            "os": "fuchsia",
+                            "cpu": "x64",
+                            "parallel": 1,
+                            "test_components": [
+                                {
+                                    "component_name": "serial_test",
+                                    "package_url": "fuchsia-pkg://fuchsia.com/serial-test#meta/serial_test.cm",
+                                },
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "label": "@@//src/my_test:default_test",
+                            "package_manifest_execroot_path": "bazel-out/default_test/package_manifest.json",
+                            "os": "fuchsia",
+                            "cpu": "x64",
+                            "parallel": 0,
+                            "test_components": [
+                                {
+                                    "component_name": "default_test",
+                                    "package_url": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
+                                },
+                            ],
+                        }
+                    ),
+                ]
+            )
+        )
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        self.assertEqual(len(tests_json), 2)
+        self.assertEqual(tests_json[0]["test"].get("parallel"), 1)
+        self.assertNotIn("parallel", tests_json[1]["test"])
+
     def test_generate_device_tests_json_build_file_inputs(self) -> None:
         self._setUpDeviceTests(["//fake/device_tests:suite"])
         suite_build = self.fuchsia_dir / "fake" / "device_tests" / "BUILD.bazel"

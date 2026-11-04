@@ -23,7 +23,6 @@ rustc_test(
     name = "dictionaries_route_to_all_test_bin",
     srcs = ["src/lib.rs"],
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//examples/components/routing/fidl:echo_rust",
         "//src/lib/fuchsia",
@@ -122,4 +121,5 @@ fx_package(
 fx_test(
     name = "dictionaries_route_to_all_test_root",
     package = ":package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

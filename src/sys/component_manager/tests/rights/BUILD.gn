@@ -3,159 +3,17 @@
 # found in the LICENSE file.
 
 import("//build/component/config.gni")
-import("//build/components.gni")
 
 group("tests") {
   testonly = true
 
-  deps = [ ":rights_integration_test" ]
-}
-
-fuchsia_component("root_storage_offer_rights") {
-  testonly = true
-  manifest = "meta/root_storage_offer_rights.cml"
-}
-
-fuchsia_component("use_storage") {
-  testonly = true
-  deps = [ ":use_storage_bin" ]
-  manifest = "meta/use_storage.cml"
-}
-
-fuchsia_component("root_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_route_directories_from_component_manager_namespace") {
-  testonly = true
-  manifest = "meta/root_route_directories_from_component_manager_namespace.cml"
-}
-
-fuchsia_component("root_expose_intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_expose_intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_invalid_use_in_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_invalid_use_in_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_invalid_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_invalid_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_alias_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_alias_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_invalid_storage_offer_rights") {
-  testonly = true
-  manifest = "meta/root_invalid_storage_offer_rights.cml"
-}
-
-fuchsia_component("root_invalid_expose_intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_invalid_expose_intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_invalid_offer_intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_invalid_offer_intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("root_offer_intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/root_offer_intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("intermediate_expose_dir_rights") {
-  testonly = true
-  manifest = "meta/intermediate_expose_dir_rights.cml"
-}
-
-fuchsia_component("intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("invalid_intermediate_expose_dir_rights") {
-  testonly = true
-  manifest = "meta/invalid_intermediate_expose_dir_rights.cml"
-}
-
-fuchsia_component("invalid_intermediate_offer_dir_rights") {
-  testonly = true
-  manifest = "meta/invalid_intermediate_offer_dir_rights.cml"
-}
-
-fuchsia_component("expose_dir_rights") {
-  testonly = true
-  deps = [ ":expose_dir_rights_bin" ]
-  manifest = "meta/expose_dir_rights.cml"
-}
-
-fuchsia_component("use_dir_rights") {
-  testonly = true
-  deps = [ ":use_dir_rights_bin" ]
-  manifest = "meta/use_dir_rights.cml"
-}
-
-fuchsia_component("invalid_use_dir_rights") {
-  testonly = true
-  deps = [ ":use_dir_rights_bin" ]
-  manifest = "meta/invalid_use_dir_rights.cml"
-}
-
-fuchsia_component("elf_runner_and_environment") {
-  testonly = true
-  manifest = "meta/elf_runner_and_environment.cml"
+  deps = [ ":rights_integration_test_package" ]
 }
 
 component_config("component_manager_config") {
   sources = [
     "//src/sys/component_manager/configs/test_config.base.json5",
     "rights_test_config.json5",
-  ]
-}
-
-fuchsia_component("component_manager_for_rights_test") {
-  testonly = true
-  deps = [
-    ":component_manager_config",
-    "//src/sys/component_manager:bin_with_tracing",
-  ]
-  manifest = "meta/component_manager_for_rights_test.cml"
-}
-
-fuchsia_unittest_package("rights_integration_test") {
-  manifest = "meta/rights_integration_test.cml"
-  deps = [
-    ":component_manager_for_rights_test",
-    ":elf_runner_and_environment",
-    ":expose_dir_rights",
-    ":intermediate_expose_dir_rights",
-    ":intermediate_offer_dir_rights",
-    ":invalid_intermediate_expose_dir_rights",
-    ":invalid_intermediate_offer_dir_rights",
-    ":invalid_use_dir_rights",
-    ":rights_integration_test_bin",
-    ":root_alias_offer_dir_rights",
-    ":root_expose_intermediate_offer_dir_rights",
-    ":root_invalid_expose_intermediate_offer_dir_rights",
-    ":root_invalid_offer_dir_rights",
-    ":root_invalid_offer_intermediate_offer_dir_rights",
-    ":root_invalid_storage_offer_rights",
-    ":root_invalid_use_in_offer_dir_rights",
-    ":root_offer_dir_rights",
-    ":root_offer_intermediate_offer_dir_rights",
-    ":root_route_directories_from_component_manager_namespace",
-    ":root_storage_offer_rights",
-    ":use_dir_rights",
-    ":use_storage",
   ]
 }
 
@@ -200,7 +58,9 @@ rustc_test("rights_integration_test_bin") {
 }
 
 executable("expose_dir_rights_bin") {
+  testonly = true
   sources = [ "expose_dir_rights.cc" ]
+  output_name = "expose_dir_rights"
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -211,10 +71,10 @@ executable("expose_dir_rights_bin") {
     "//zircon/system/ulib/svc",
     "//zircon/system/ulib/zx",
   ]
-  output_name = "expose_dir_rights"
 }
 
 rustc_binary("use_dir_rights_bin") {
+  testonly = true
   sources = [ "use_dir_rights.rs" ]
   output_name = "use_dir_rights"
   source_root = "use_dir_rights.rs"
@@ -233,6 +93,7 @@ rustc_binary("use_dir_rights_bin") {
 }
 
 rustc_binary("use_storage_bin") {
+  testonly = true
   sources = [ "use_storage.rs" ]
   output_name = "use_storage"
   source_root = "use_storage.rs"
@@ -246,5 +107,297 @@ rustc_binary("use_storage_bin") {
     "//src/sys/component_manager/tests/fidl:components_rust",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
+  ]
+}
+
+fuchsia_component_manifest("root_alias_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_alias_offer_dir_rights"
+  manifest = "meta/root_alias_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_alias_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_alias_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest(
+    "root_expose_intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_expose_intermediate_offer_dir_rights"
+  manifest = "meta/root_expose_intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_expose_intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_expose_intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest(
+    "root_invalid_expose_intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_invalid_expose_intermediate_offer_dir_rights"
+  manifest = "meta/root_invalid_expose_intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_invalid_expose_intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_invalid_expose_intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("root_invalid_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_invalid_offer_dir_rights"
+  manifest = "meta/root_invalid_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_invalid_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_invalid_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest(
+    "root_invalid_offer_intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_invalid_offer_intermediate_offer_dir_rights"
+  manifest = "meta/root_invalid_offer_intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_invalid_offer_intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_invalid_offer_intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("root_invalid_storage_offer_rights-manifest") {
+  testonly = true
+  component_name = "root_invalid_storage_offer_rights"
+  manifest = "meta/root_invalid_storage_offer_rights.cml"
+}
+
+fuchsia_component("root_invalid_storage_offer_rights") {
+  testonly = true
+  cm_label = ":root_invalid_storage_offer_rights-manifest"
+}
+
+fuchsia_component_manifest("root_invalid_use_in_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_invalid_use_in_offer_dir_rights"
+  manifest = "meta/root_invalid_use_in_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_invalid_use_in_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_invalid_use_in_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("root_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_offer_dir_rights"
+  manifest = "meta/root_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest(
+    "root_offer_intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "root_offer_intermediate_offer_dir_rights"
+  manifest = "meta/root_offer_intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("root_offer_intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":root_offer_intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest(
+    "root_route_directories_from_component_manager_namespace-manifest") {
+  testonly = true
+  component_name = "root_route_directories_from_component_manager_namespace"
+  manifest = "meta/root_route_directories_from_component_manager_namespace.cml"
+}
+
+fuchsia_component("root_route_directories_from_component_manager_namespace") {
+  testonly = true
+  cm_label = ":root_route_directories_from_component_manager_namespace-manifest"
+}
+
+fuchsia_component_manifest("root_storage_offer_rights-manifest") {
+  testonly = true
+  component_name = "root_storage_offer_rights"
+  manifest = "meta/root_storage_offer_rights.cml"
+}
+
+fuchsia_component("root_storage_offer_rights") {
+  testonly = true
+  cm_label = ":root_storage_offer_rights-manifest"
+}
+
+fuchsia_component_manifest("intermediate_expose_dir_rights-manifest") {
+  testonly = true
+  component_name = "intermediate_expose_dir_rights"
+  manifest = "meta/intermediate_expose_dir_rights.cml"
+}
+
+fuchsia_component("intermediate_expose_dir_rights") {
+  testonly = true
+  cm_label = ":intermediate_expose_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "intermediate_offer_dir_rights"
+  manifest = "meta/intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("invalid_intermediate_expose_dir_rights-manifest") {
+  testonly = true
+  component_name = "invalid_intermediate_expose_dir_rights"
+  manifest = "meta/invalid_intermediate_expose_dir_rights.cml"
+}
+
+fuchsia_component("invalid_intermediate_expose_dir_rights") {
+  testonly = true
+  cm_label = ":invalid_intermediate_expose_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("invalid_intermediate_offer_dir_rights-manifest") {
+  testonly = true
+  component_name = "invalid_intermediate_offer_dir_rights"
+  manifest = "meta/invalid_intermediate_offer_dir_rights.cml"
+}
+
+fuchsia_component("invalid_intermediate_offer_dir_rights") {
+  testonly = true
+  cm_label = ":invalid_intermediate_offer_dir_rights-manifest"
+}
+
+fuchsia_component_manifest("use_storage-manifest") {
+  testonly = true
+  component_name = "use_storage"
+  manifest = "meta/use_storage.cml"
+}
+
+fuchsia_component("use_storage") {
+  testonly = true
+  cm_label = ":use_storage-manifest"
+  deps = [ ":use_storage_bin" ]
+}
+
+fuchsia_component_manifest("expose_dir_rights-manifest") {
+  testonly = true
+  component_name = "expose_dir_rights"
+  manifest = "meta/expose_dir_rights.cml"
+}
+
+fuchsia_component("expose_dir_rights") {
+  testonly = true
+  cm_label = ":expose_dir_rights-manifest"
+  visibility = [
+    ":*",
+    "//src/lib/fuchsia-component-test/tests:*",
+  ]
+  deps = [ ":expose_dir_rights_bin" ]
+}
+
+fuchsia_component_manifest("use_dir_rights-manifest") {
+  testonly = true
+  component_name = "use_dir_rights"
+  manifest = "meta/use_dir_rights.cml"
+}
+
+fuchsia_component("use_dir_rights") {
+  testonly = true
+  cm_label = ":use_dir_rights-manifest"
+  deps = [ ":use_dir_rights_bin" ]
+}
+
+fuchsia_component_manifest("invalid_use_dir_rights-manifest") {
+  testonly = true
+  component_name = "invalid_use_dir_rights"
+  manifest = "meta/invalid_use_dir_rights.cml"
+}
+
+fuchsia_component("invalid_use_dir_rights") {
+  testonly = true
+  cm_label = ":invalid_use_dir_rights-manifest"
+  deps = [ ":use_dir_rights_bin" ]
+}
+
+fuchsia_component_manifest("elf_runner_and_environment-manifest") {
+  testonly = true
+  component_name = "elf_runner_and_environment"
+  manifest = "meta/elf_runner_and_environment.cml"
+}
+
+fuchsia_component("elf_runner_and_environment") {
+  testonly = true
+  cm_label = ":elf_runner_and_environment-manifest"
+  visibility = [
+    ":*",
+    "//src/lib/fuchsia-component-test/tests:*",
+  ]
+}
+
+fuchsia_component_manifest("component_manager_for_rights_test-manifest") {
+  testonly = true
+  component_name = "component_manager_for_rights_test"
+  manifest = "meta/component_manager_for_rights_test.cml"
+}
+
+fuchsia_component("component_manager_for_rights_test") {
+  testonly = true
+  cm_label = ":component_manager_for_rights_test-manifest"
+  deps = [
+    ":component_manager_config",
+    "//src/sys/component_manager:bin_with_tracing",
+  ]
+}
+
+fuchsia_component_manifest("rights_integration_test-manifest") {
+  testonly = true
+  component_name = "rights_integration_test"
+  manifest = "meta/rights_integration_test.cml"
+}
+
+fuchsia_test_component("rights_integration_test_component") {
+  cm_label = ":rights_integration_test-manifest"
+  deps = [ ":rights_integration_test_bin" ]
+}
+
+fuchsia_test_package("rights_integration_test_package") {
+  package_name = "rights_integration_test-gn"
+  test_components = [ ":rights_integration_test_component" ]
+  deps = [
+    ":component_manager_for_rights_test",
+    ":elf_runner_and_environment",
+    ":expose_dir_rights",
+    ":intermediate_expose_dir_rights",
+    ":intermediate_offer_dir_rights",
+    ":invalid_intermediate_expose_dir_rights",
+    ":invalid_intermediate_offer_dir_rights",
+    ":invalid_use_dir_rights",
+    ":root_alias_offer_dir_rights",
+    ":root_expose_intermediate_offer_dir_rights",
+    ":root_invalid_expose_intermediate_offer_dir_rights",
+    ":root_invalid_offer_dir_rights",
+    ":root_invalid_offer_intermediate_offer_dir_rights",
+    ":root_invalid_storage_offer_rights",
+    ":root_invalid_use_in_offer_dir_rights",
+    ":root_offer_dir_rights",
+    ":root_offer_intermediate_offer_dir_rights",
+    ":root_route_directories_from_component_manager_namespace",
+    ":root_storage_offer_rights",
+    ":use_dir_rights",
+    ":use_storage",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
 }

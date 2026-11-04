@@ -38,6 +38,7 @@ fx_packaged_binary(
     testonly = True,
     binary = ":trigger-bin",
     binary_name = "component_manager_test_trigger_bin",
+    visibility = ["//src/sys/component_manager/tests/resolvers/custom:__pkg__"],
 )
 
 fx_component_manifest(

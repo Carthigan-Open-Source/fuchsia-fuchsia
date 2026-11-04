@@ -48,6 +48,7 @@ def format(target):
         "build_only": test_info.build_only,
         "create_no_exception_channel": test_info.create_no_exception_channel,
         "max_log_severity": test_info.max_log_severity,
+        "parallel": test_info.parallel,
         "test_components": [
             {
                 "component_name": component.component_name,

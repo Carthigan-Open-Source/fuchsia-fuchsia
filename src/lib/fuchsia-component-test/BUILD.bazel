@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
@@ -15,6 +16,12 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/nested_component_manager.shard",
+    shard = "meta/nested_component_manager.shard.cml",
+    visibility = ["//src/sys/component_manager/tests:__subpackages__"],
+)
 
 rustc_library(
     name = "fuchsia-component-test-lib",
@@ -57,7 +64,10 @@ rustc_library(
 expect_includes(
     name = "includes",
     includes = ["//sdk/lib/sys/component:realm_builder.shard"],
-    visibility = ["//sdk/lib/sys/component/cpp/testing:__pkg__"],
+    visibility = [
+        "//sdk/lib/sys/component/cpp/testing:__pkg__",
+        "//src/sys/component_manager:__subpackages__",
+    ],
 )
 
 # @bazel2gn:skip

@@ -2,9 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/component:config.bzl", "component_config")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -29,6 +42,13 @@ rustc_test(
     ],
 )
 
+fx_packaged_binary(
+    name = "security_policy_critical_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":security_policy_critical_integration_test_bin",
+    binary_name = "security_policy_critical_integration_test",
+)
+
 fidl_library(
     name = "test.policy",
     testonly = True,
@@ -51,4 +71,105 @@ rustc_binary(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "exit_on_command_packaged_bin",
+    testonly = True,
+    binary = ":exit_on_command_bin",
+    binary_name = "exit_on_command",
+)
+
+component_config(
+    name = "cm_config",
+    testonly = True,
+    srcs = ["cm_config.json5"],
+)
+
+fx_component_manifest(
+    name = "test_root-manifest",
+    testonly = True,
+    component_name = "test_root",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+        "//src/sys/component_manager/tests:meta/elf_runner_and_environment.shard",
+    ],
+    manifest = "meta/test_root.cml",
+)
+
+fx_component(
+    name = "test_root",
+    testonly = True,
+    compiled_manifest = ":test_root-manifest",
+)
+
+fx_component_manifest(
+    name = "exit_on_command-manifest",
+    testonly = True,
+    component_name = "exit_on_command",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/exit_on_command.cml",
+)
+
+fx_component(
+    name = "exit_on_command",
+    testonly = True,
+    compiled_manifest = ":exit_on_command-manifest",
+    deps = [":exit_on_command_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "exit_on_command_no_request-manifest",
+    testonly = True,
+    component_name = "exit_on_command_no_request",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/exit_on_command_no_request.cml",
+)
+
+fx_component(
+    name = "exit_on_command_no_request",
+    testonly = True,
+    compiled_manifest = ":exit_on_command_no_request-manifest",
+    deps = [":exit_on_command_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "security-policy-critical-integration-test-manifest",
+    testonly = True,
+    component_name = "security-policy-critical-integration-test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/component_manager/tests/security_policy:meta/test.shard.cml",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/security-policy-critical-integration-test.cml",
+)
+
+fx_test_component(
+    name = "security-policy-critical-integration-test-component",
+    compiled_manifest = ":security-policy-critical-integration-test-manifest",
+    deps = [":security_policy_critical_integration_test_packaged_bin"],
+)
+
+fx_package(
+    name = "security-policy-critical-integration-test-package",
+    package_name = "security-policy-critical-integration-test",
+    components = [
+        ":exit_on_command",
+        ":exit_on_command_no_request",
+        ":test_root",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/component_manager/tests/security_policy:cm_for_test",
+    ],
+    resources = [":cm_config"],
+    test_components = [":security-policy-critical-integration-test-component"],
+)
+
+fx_test(
+    name = "security-policy-critical-integration-test",
+    package = ":security-policy-critical-integration-test-package",
+    test_type = "system",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

@@ -6,6 +6,24 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "async/meta/reporter.cml",
+        "capability_requested/meta/child.cml",
+        "capability_requested/meta/root.cml",
+        "event_dispatch_order/meta/root.cml",
+        "nested/meta/reporter.cml",
+        "realm_offered/meta/nested.cml",
+        "realm_offered/meta/reporter.cml",
+        "realm_offered/meta/root.cml",
+        "scoped/meta/echo_realm.cml",
+        "scoped/meta/echo_reporter.cml",
+        "scoped/meta/echo_server.cml",
+        "stub/meta/component.cml",
+    ],
+    visibility = ["//src/sys/component_manager/tests/events:__pkg__"],
+)
+
 rustc_binary(
     name = "echo_reporter_bin",
     testonly = True,

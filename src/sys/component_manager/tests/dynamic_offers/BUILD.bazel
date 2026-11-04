@@ -2,13 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
 rustc_test(
     name = "dynamic_offers_bin",
     srcs = ["integration_test.rs"],
+    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
     crate_name = "dynamic_offers",
     crate_root = "integration_test.rs",
     edition = "2024",
@@ -29,4 +36,26 @@ rustc_test(
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_unittest_component(
+    name = "dynamic_offers_test_component",
+    binary = ":dynamic_offers_bin",
+    component_name = "dynamic_offers_test",
+)
+
+fx_package(
+    name = "dyn_offers_test_package",
+    package_name = "dyn_offers_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/component_manager:component-manager-realm-builder-cmp",
+    ],
+    test_components = [":dynamic_offers_test_component"],
+)
+
+fx_test(
+    name = "dyn_offers_test",
+    package = ":dyn_offers_test_package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

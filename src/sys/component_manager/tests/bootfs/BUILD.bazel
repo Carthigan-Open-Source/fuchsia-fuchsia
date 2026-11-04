@@ -66,4 +66,5 @@ fx_package(
 fx_test(
     name = "bootfs-tests",
     package = ":package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

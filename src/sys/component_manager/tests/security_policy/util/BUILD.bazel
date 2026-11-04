@@ -6,6 +6,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Shared test utility library for security_policy integration tests.
 rustc_library(
     name = "security_policy_test_util",
     testonly = True,

@@ -36,15 +36,16 @@ group("prod-fuchsia-component-test") {
 }
 
 bazel_test_suite("fuchsia_component_test_unittests") {
-  target_tests =
-      [ "//src/lib/fuchsia-component-test:fuchsia_component_test_unittests" ]
+  target_tests = [
+    "//src/lib/fuchsia-component-test:fuchsia_component_test_unittests",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_unit_tests",
+  ]
 }
 
 group("tests") {
   testonly = true
   deps = [
     ":fuchsia_component_test_unittests",
-    "realm_builder_server:realm_builder_server_unit_tests",
     "tests",
   ]
 }
@@ -116,5 +117,6 @@ expect_includes("includes") {
   visibility = [
     ":*",
     "//sdk/lib/sys/component/cpp/testing:*",
+    "//src/sys/component_manager/*",
   ]
 }

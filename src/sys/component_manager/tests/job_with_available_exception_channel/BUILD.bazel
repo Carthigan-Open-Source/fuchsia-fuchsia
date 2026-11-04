@@ -61,4 +61,5 @@ fx_test(
     name = "job-with-available-exception-channel-test",
     create_no_exception_channel = True,
     package = ":package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

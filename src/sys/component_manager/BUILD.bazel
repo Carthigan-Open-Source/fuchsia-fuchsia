@@ -14,14 +14,18 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/component:component_id_index.bzl", "component_id_index_config")
+load("//build/component:config.bzl", "component_config")
 load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     [
+        "meta/component_manager.cml",
         "meta/component_manager_root_trace.root_shard.cml",
         "meta/passthrough_diagnostics.shard.cml",
     ],
@@ -409,6 +413,82 @@ rustc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "bin_with_tracing_packaged",
+    binary = ":bin_with_tracing",
+    binary_name = "component_manager_with_tracing",
+    visibility = ["//src/sys/component_manager:__subpackages__"],
+)
+
+# @bazel2gn:skip
+component_config(
+    name = "component_manager_realm_builder_config",
+    srcs = [
+        "//src/sys/component_manager/configs:no_debug.json5",
+        "//src/sys/component_manager/configs:test_config.base.json5",
+    ],
+    dest = "data/component_manager_config",
+)
+
+# @bazel2gn:skip
+component_config(
+    name = "component_manager_realm_builder_debug_config",
+    srcs = [
+        "//src/sys/component_manager/configs:debug.json5",
+        "//src/sys/component_manager/configs:test_config.base.json5",
+    ],
+    dest = "data/component_manager_config",
+)
+
+# @bazel2gn:skip
+component_id_index_config(
+    name = "component_id_index_for_debug_config",
+    sources = [
+        "//src/sys/component_manager/configs:component_id_index_for_debug.json5",
+    ],
+)
+
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "component-manager-realm-builder-cmp-manifest",
+    testonly = True,
+    component_name = "component_manager",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/component_manager.cml",
+)
+
+# This v2 component bundles component manager with a config suitable for running
+# a nested component manager inside of realm builder.
+# @bazel2gn:skip
+fx_component(
+    name = "component-manager-realm-builder-cmp",
+    testonly = True,
+    compiled_manifest = ":component-manager-realm-builder-cmp-manifest",
+    visibility = ["//src/sys/component_manager:__subpackages__"],
+    deps = [
+        ":bin_with_tracing_packaged",
+        ":component_manager_realm_builder_config",
+    ],
+)
+
+# This v2 component bundles component manager with a debug config suitable for
+# running a nested component manager inside of realm builder.
+# @bazel2gn:skip
+fx_component(
+    name = "component-manager-realm-builder-debug-cmp",
+    testonly = True,
+    compiled_manifest = ":component-manager-realm-builder-cmp-manifest",
+    visibility = ["//src/sys/component_manager/tests:__subpackages__"],
+    deps = [
+        ":bin_with_tracing_packaged",
+        ":component_id_index_for_debug_config",
+        ":component_manager_realm_builder_debug_config",
+    ],
+)
+
 fx_component_manifest(
     name = "elf_runner-manifest",
     component_name = "elf_runner",
@@ -439,4 +519,64 @@ measure_tape(
     fidls = ["//sdk/fidl/fuchsia.sys2"],
     target_binding = "rust",
     target_types = ["fuchsia.sys2/Instance"],
+)
+
+# Bazel tests under //src/sys/component_manager. These are exported to `fx test`
+# and infra builders through the `bazel_test_suite()` targets in BUILD.gn.
+# @bazel2gn:skip
+test_suite(
+    name = "component_manager_target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/sys/component_manager/tests/bootfs:bootfs-tests",
+        "//src/sys/component_manager/tests/capability_provider_vfs_compliance:capability-provider-vfs-compliance-integration-test",
+        "//src/sys/component_manager/tests/fuchsia_io:cm_fuchsia_io",
+        "//src/sys/component_manager/tests/job_with_available_exception_channel:job-with-available-exception-channel-test",
+        "//src/sys/component_manager/tests/security_policy/ambient_mark_vmo_exec:security-policy-vmex-integration-test",
+        "//src/sys/component_manager/tests/security_policy/create_raw_processes:security-policy-create-raw-processes-test",
+        "//src/sys/component_manager/tests/security_policy/main_process_critical:security-policy-critical-integration-test",
+    ],
+)
+
+# @bazel2gn:skip
+test_suite(
+    name = "component_manager_hermetic_target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/sys/component_manager/stress_tests:component-manager-stress-tests",
+        "//src/sys/component_manager/tests/abi_compatibility:abi_compatibility_tests",
+        "//src/sys/component_manager/tests/binder:binder_integration_test",
+        "//src/sys/component_manager/tests/builtin_dispatcher_component:builtin_dispatcher_component_test",
+        "//src/sys/component_manager/tests/builtin_runner:builtin-runner-test",
+        "//src/sys/component_manager/tests/collections:collections_integration_test",
+        "//src/sys/component_manager/tests/component-time:component-v1-time-unittests",
+        "//src/sys/component_manager/tests/component-time:component-v2-time-unittests",
+        "//src/sys/component_manager/tests/crash_introspect:crash-introspect-test",
+        "//src/sys/component_manager/tests/destruction:destruction_integration_test",
+        "//src/sys/component_manager/tests/dictionaries:dictionaries_integration_test",
+        "//src/sys/component_manager/tests/dictionaries_route_to_all:dictionaries_route_to_all_test_root",
+        "//src/sys/component_manager/tests/directory_routing:directory_routing_test",
+        "//src/sys/component_manager/tests/dynamic_offers:dyn_offers_test",
+        "//src/sys/component_manager/tests/elf_runner:elf-runner-test",
+        "//src/sys/component_manager/tests/events:events_integration_test",
+        "//src/sys/component_manager/tests/exit_code:exit_code_integration_test",
+        "//src/sys/component_manager/tests/introspector:introspector-integration-test",
+        "//src/sys/component_manager/tests/lifecycle_controller:lifecycle_controller_test",
+        "//src/sys/component_manager/tests/namespace_capabilities:namespace-capabilities-integration-test",
+        "//src/sys/component_manager/tests/ota_health_verification:ota-health-verification-test",
+        "//src/sys/component_manager/tests/panic-test:component_manager_panic_test",
+        "//src/sys/component_manager/tests/pkg_from_framework:pkg_from_framework_test",
+        "//src/sys/component_manager/tests/reboot_on_terminate:reboot_on_terminate_test",
+        "//src/sys/component_manager/tests/resolvers/cast:cast_resolver_test",
+        "//src/sys/component_manager/tests/resolvers/custom:component-manager-test-resolver",
+        "//src/sys/component_manager/tests/resolvers/protocol:resolver-api-test",
+        "//src/sys/component_manager/tests/rights:rights_integration_test",
+        "//src/sys/component_manager/tests/routing:routing_integration_test",
+        "//src/sys/component_manager/tests/security_policy/capability_allowlist:security-policy-capability-allowlist-integration-test",
+        "//src/sys/component_manager/tests/security_policy/next_vdso:security-policy-next-vdso-test",
+        "//src/sys/component_manager/tests/services:component-manager-services-tests",
+        "//src/sys/component_manager/tests/shutdown:shutdown_integration_test",
+        "//src/sys/component_manager/tests/stop_with_escrow:stop_with_escrow_integration_test",
+        "//src/sys/component_manager/tests/storage:storage_integration_test",
+    ],
 )

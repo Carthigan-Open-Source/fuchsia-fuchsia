@@ -23,7 +23,6 @@ rustc_test(
     crate_name = "capability_provider_vfs_compliance_test",
     crate_root = "src/integration_test.rs",
     edition = "2024",
-    tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/rust/zx-status",
@@ -70,4 +69,5 @@ fx_package(
 fx_test(
     name = "capability-provider-vfs-compliance-integration-test",
     package = ":package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

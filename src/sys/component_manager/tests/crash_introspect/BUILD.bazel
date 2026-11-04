@@ -6,13 +6,16 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -43,8 +46,7 @@ fx_component_manifest(
     component_name = "report_then_panic_on_start",
     includes = [
         "//src/sys/component_manager:meta/passthrough_diagnostics.shard.cml",
-        "//src/sys/component_manager/tests:meta/elf_runner_and_environment.shard.cml",
-        "//src/sys/component_manager/tests:meta/use_elf_runner.shard.cml",
+        "//src/sys/component_manager/tests:meta/use_elf_runner.shard",
     ],
     manifest = "meta/report_then_panic_on_start.cml",
 )
@@ -107,4 +109,51 @@ rustc_test(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "crash_introspect_test_packaged_bin",
+    testonly = True,
+    binary = ":crash_introspect_test_bin",
+    binary_name = "crash_introspect_test",
+)
+
+fx_component_manifest(
+    name = "crash-introspect-test-manifest",
+    testonly = True,
+    component_name = "crash-introspect-test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fuchsia-component-test:meta/nested_component_manager.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/crash_introspect_test.cml",
+)
+
+fx_test_component(
+    name = "crash-introspect-test-component",
+    compiled_manifest = ":crash-introspect-test-manifest",
+    deps = [":crash_introspect_test_packaged_bin"],
+)
+
+fx_package(
+    name = "crash-introspect-test-package",
+    package_name = "crash-introspect-test",
+    components = [
+        ":report_then_panic_on_start",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/component_manager:component-manager-realm-builder-cmp",
+    ],
+    test_components = [":crash-introspect-test-component"],
+)
+
+# This test aims to show that component manager behaves in a certain way when
+# a component crashes, which requires that a component crash, which causes an
+# (expected) error log.
+fx_test(
+    name = "crash-introspect-test",
+    max_log_severity = "ERROR",
+    package = ":crash-introspect-test-package",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )

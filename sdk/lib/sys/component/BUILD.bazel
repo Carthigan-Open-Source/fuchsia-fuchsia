@@ -21,6 +21,7 @@ cml_shard(
     name = "realm_builder_no_diagnostics.shard",
     includes = [":realm_builder_base_no_diagnostics.shard"],
     shard = "realm_builder_no_diagnostics.shard.cml",
+    visibility = ["//src/sys/component_manager:__subpackages__"],
 )
 
 cml_shard(
@@ -32,6 +33,7 @@ cml_shard(
         "//src/lib/fuchsia-rseq:__pkg__",
         "//src/starnix/modules/usbfs:__pkg__",
         "//src/sys/cache_manager:__pkg__",
+        "//src/sys/component_manager:__subpackages__",
         "//src/sys/run_test_suite/tests/test_data:__pkg__",
     ],
 )

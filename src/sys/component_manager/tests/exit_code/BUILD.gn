@@ -2,21 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-fuchsia_component("test_root") {
+group("tests") {
   testonly = true
-  manifest = "meta/test_root.cml"
-}
 
-fuchsia_unittest_package("exit_code_integration_test") {
-  manifest = "meta/exit_code_integration_test.cml"
-  deps = [
-    ":exit_code_integration_test_bin",
-    ":exit_with_code",
-    ":test_root",
-    "//src/sys/component_manager:component-manager-realm-builder-debug-cmp",
-  ]
+  deps = [ ":exit_code_integration_test_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -78,5 +67,40 @@ rustc_test("exit_code_integration_test_bin") {
     "//src/sys/lib/component-events",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:test-case",
+  ]
+}
+
+fuchsia_component_manifest("test_root-manifest") {
+  testonly = true
+  component_name = "test_root"
+  manifest = "meta/test_root.cml"
+}
+
+fuchsia_component("test_root") {
+  testonly = true
+  cm_label = ":test_root-manifest"
+}
+
+fuchsia_component_manifest("exit_code_integration_test-manifest") {
+  testonly = true
+  component_name = "exit_code_integration_test"
+  manifest = "meta/exit_code_integration_test.cml"
+}
+
+fuchsia_test_component("exit_code_integration_test_component") {
+  cm_label = ":exit_code_integration_test-manifest"
+  deps = [
+    ":exit_code_integration_test_bin",
+    ":exit_with_code",
+  ]
+}
+
+fuchsia_test_package("exit_code_integration_test_package") {
+  package_name = "exit_code_integration_test-gn"
+  test_components = [ ":exit_code_integration_test_component" ]
+  deps = [
+    ":test_root",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    "//src/sys/component_manager:component-manager-realm-builder-debug-cmp",
   ]
 }

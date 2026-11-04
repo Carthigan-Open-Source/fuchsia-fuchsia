@@ -78,4 +78,5 @@ fx_package(
 fx_test(
     name = "cm_fuchsia_io",
     package = ":tests",
+    visibility = ["//src/sys/component_manager:__pkg__"],
 )
