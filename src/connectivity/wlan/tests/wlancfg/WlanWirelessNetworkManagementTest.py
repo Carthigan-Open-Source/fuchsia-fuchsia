@@ -314,12 +314,11 @@ class WlanWirelessNetworkManagementTest(
                                 ),
                             )
                         ],
+                        enabled=False,
                     ),
                 ]
             )
             self.openwrt_ap.configure_wifi(config)
-            # Disable 5 GHz radio immediately so client connects to 2G
-            self.openwrt_ap.disable_radio(Radio.RADIO_5G)
         elif self.access_point:
             self.setup_ap(
                 ssid,

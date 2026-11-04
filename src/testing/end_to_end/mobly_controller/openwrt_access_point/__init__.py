@@ -379,9 +379,10 @@ class OpenWrtAP:
                     radio = Radio.RADIO_2G
                 case Band.BAND_5G:
                     radio = Radio.RADIO_5G
+            disabled_val = "0" if radio_config.enabled else "1"
             ssh_commands.extend(
                 [
-                    f"uci set wireless.{radio}.disabled='0'",
+                    f"uci set wireless.{radio}.disabled='{disabled_val}'",
                     f"uci set wireless.{radio}.channel='{radio_config.channel.number}'",
                     f"uci set wireless.{radio}.htmode='{radio_config.channel.phy_mode.uci_htmode}'",
                 ]
@@ -430,7 +431,8 @@ class OpenWrtAP:
         self.ssh.run(" && ".join(ssh_commands))
 
         for radio_config in config.radios:
-            self._verify_wifi_status(radio_config.channel.band)
+            if radio_config.enabled:
+                self._verify_wifi_status(radio_config.channel.band)
 
     def get_configured_ssids(self) -> list[str]:
         """Retrieves all currently configured SSIDs from the AP's wireless configuration."""
