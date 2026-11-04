@@ -207,11 +207,6 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             self.access_point.stop_all_aps()
         await super().teardown_test()
 
-    async def teardown_class(self) -> None:
-        for attenuator in getattr(self, "attenuators", []):
-            attenuator.set_atten(0)
-        await super().teardown_class()
-
     async def _wait_for_dut_ip(self, ip_version: IPVersion) -> None:
         netstack_iface = await self.dut.netstack.wait_for_interface(
             PortClass.WLAN_CLIENT

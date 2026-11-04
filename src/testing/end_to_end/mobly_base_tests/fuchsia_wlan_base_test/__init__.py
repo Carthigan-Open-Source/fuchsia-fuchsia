@@ -76,7 +76,8 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
             or []
         )
         for attn in self.attenuators:
-            attn.set_atten(0)
+            # Set a default attenuation for tests which don't explicitly control the attenuator.
+            attn.set_atten(25)
 
     async def setup_test(self) -> None:
         await super().setup_test()
