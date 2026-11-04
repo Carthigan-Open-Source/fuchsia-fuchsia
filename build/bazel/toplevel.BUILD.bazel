@@ -187,7 +187,22 @@ filegroup(
 filegroup(
     name = "avb_testkey_atx_psk",
     srcs = ["third_party/android/platform/external/avb/test/data/testkey_atx_psk.pem"],
-    visibility = ["//src/lib/assembly/test_keys:__pkg__"],
+    visibility = [
+        "//src/lib/assembly/test_keys:__pkg__",
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "avb_atx_metadata",
+    srcs = ["third_party/android/platform/external/avb/test/data/atx_metadata.bin"],
+    visibility = ["//src/sys/pkg/tests/system-tests:__pkg__"],
+)
+
+filegroup(
+    name = "avbtool_py",
+    srcs = ["third_party/android/platform/external/avb/avbtool.py"],
+    visibility = ["//src/sys/pkg/tests/system-tests:__pkg__"],
 )
 
 # Bionic kernel UAPI headers used by //src/lib/android/bionic_compat.
