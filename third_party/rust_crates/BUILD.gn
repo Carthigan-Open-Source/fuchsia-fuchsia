@@ -2988,7 +2988,7 @@ rustc_library("aead-v0_6_1") {
 
   deps = []
   deps += [ ":crypto-common-v0_2_2" ]
-  deps += [ ":inout-v0_2_2" ]
+  deps += [ ":inout-v0_2_5" ]
 
   rustenv = []
 
@@ -6062,7 +6062,7 @@ rustc_library("cipher-v0_5_2") {
   deps = []
   deps += [ ":block-buffer-v0_12_1" ]
   deps += [ ":crypto-common-v0_2_2" ]
-  deps += [ ":inout-v0_2_2" ]
+  deps += [ ":inout-v0_2_5" ]
 
   rustenv = []
 
@@ -12351,18 +12351,18 @@ rustc_library("inotify-sys-v0_1_8") {
   applicable_licenses = [ ":inotify-sys-v0_1_8.license" ]
 }
 
-license("inout-v0_2_2.license") {
+license("inout-v0_2_5.license") {
   public_package_name = "inout"
   license_files = [
-    "//third_party/rust_crates/vendor/inout-0.2.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/inout-0.2.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/inout-0.2.5/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/inout-0.2.5/LICENSE-MIT",
   ]
 }
 
-rustc_library("inout-v0_2_2") {
+rustc_library("inout-v0_2_5") {
   crate_name = "inout"
-  source_root = "//third_party/rust_crates/vendor/inout-0.2.2/src/lib.rs"
-  output_name = "inout-6221ec01de4cd261"
+  source_root = "//third_party/rust_crates/vendor/inout-0.2.5/src/lib.rs"
+  output_name = "inout-b8ed9579a7e991c6"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -12376,14 +12376,14 @@ rustc_library("inout-v0_2_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6221ec01de4cd261",
-    "-Cextra-filename=-6221ec01de4cd261",
+    "-Cmetadata=b8ed9579a7e991c6",
+    "-Cextra-filename=-b8ed9579a7e991c6",
     "--cfg=feature=\"block-padding\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":inout-v0_2_2.license" ]
+  applicable_licenses = [ ":inout-v0_2_5.license" ]
 }
 
 license("iota-v0_2_3.license") {
