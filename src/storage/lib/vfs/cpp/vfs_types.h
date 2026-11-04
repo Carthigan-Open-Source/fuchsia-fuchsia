@@ -80,10 +80,6 @@ struct DeprecatedOptions {
   // certain operations were unprivileged so they may be implicitly added to the resulting `rights`.
   static zx::result<DeprecatedOptions> FromOpen1Flags(fuchsia_io::OpenFlags flags);
 
-  // Converts from fuchsia.io/Directory.Clone flags to |DeprecatedOptions|.
-  static zx::result<DeprecatedOptions> FromCloneFlags(fuchsia_io::OpenFlags flags,
-                                                      VnodeProtocol protocol);
-
   // Converts from |DeprecatedOptions| to fuchsia.io flags.
   fuchsia_io::OpenFlags ToIoV1Flags() const;
 };
