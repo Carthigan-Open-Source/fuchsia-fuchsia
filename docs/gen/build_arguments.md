@@ -27,7 +27,7 @@ main repository.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:110
+From //BUILD.gn:111
 
 ### additional_default_targets
 
@@ -36,7 +36,7 @@ the //:default target
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:126
+From //BUILD.gn:127
 
 ### additional_tefmocheck_labels
 
@@ -45,7 +45,7 @@ Defaults to empty.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:130
+From //BUILD.gn:131
 
 ### all_cpu_kernel_boot_tests
 
@@ -63,7 +63,7 @@ for all supported CPUs, not just $target_cpu.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/phys/BUILD.gn:24
+From //zircon/kernel/phys/BUILD.gn:22
 
 ### all_font_file_paths
 
@@ -142,7 +142,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:114
+From //BUILD.gn:115
 
 ### assembly_partitions_configs
 
@@ -151,7 +151,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:122
+From //BUILD.gn:123
 
 ### assembly_product_configs
 
@@ -160,7 +160,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:118
+From //BUILD.gn:119
 
 ### avb_atx_metadata
 
@@ -573,7 +573,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:138
+From //BUILD.gn:139
 
 **Current value for `target_cpu = "riscv64"`:** `[]`
 
@@ -581,7 +581,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:138
+From //BUILD.gn:139
 
 **Current value for `target_cpu = "x64"`:** `[]`
 
@@ -589,7 +589,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:138
+From //BUILD.gn:139
 
 ### build_should_trace_actions
 
@@ -890,7 +890,7 @@ This should never be set as a build argument.
 }
   static = {
   clang_rt = "lib/clang/24/lib/armv7-unknown-linux-gnueabihf/libclang_rt.lsan.a"
-  clang_rt_cxx = ""
+  clang_rt_cxx = "../../../../out/not-default/libclang_rt.lsan_cxx.a"
 }
 }
   tsan = {
@@ -898,7 +898,7 @@ This should never be set as a build argument.
   clang_rt = "../../../../out/not-default/libclang_rt.tsan.so"
 }
   static = {
-  clang_rt = "../../../../out/not-default/libclang_rt.tsan.a"
+  clang_rt = ""
   clang_rt_cxx = "../../../../out/not-default/libclang_rt.tsan_cxx.a"
 }
 }
@@ -2031,7 +2031,7 @@ test_durations_file.
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:101
+From //BUILD.gn:102
 
 ### delivery_blob_type
 
@@ -2060,7 +2060,7 @@ These are always a dependency of the main product assembly.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:83
+From //BUILD.gn:84
 
 ### dir_docker
 
@@ -3457,7 +3457,7 @@ As these cannot be part of the legacy AIB for a product, there is no
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:47
+From //BUILD.gn:48
 
 ### dont_profile_source_files
 
@@ -3484,7 +3484,7 @@ hardware or emulated).
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:72
+From //BUILD.gn:73
 
 ### emboss_build_dir_to_root
 
@@ -3525,7 +3525,7 @@ From //build/bazel/remote_services.gni:16
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:151
+From //BUILD.gn:152
 
 ### enable_driver_lab
 
@@ -4047,7 +4047,7 @@ packages instead of explicitly adding the labels of the
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:61
+From //BUILD.gn:62
 
 ### extra_bazel_assembly_targets
 
@@ -4442,7 +4442,7 @@ Fully hermetic tests (both by packaging and at runtime)
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:68
+From //BUILD.gn:69
 
 ### honeydew_adb_keys_dir
 
@@ -4474,7 +4474,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:90
+From //BUILD.gn:91
 
 **Current value for `target_cpu = "riscv64"`:** `[]`
 
@@ -4482,7 +4482,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:90
+From //BUILD.gn:91
 
 **Current value for `target_cpu = "x64"`:** `[]`
 
@@ -4490,7 +4490,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:90
+From //BUILD.gn:91
 
 ### host_os
 
@@ -4505,7 +4505,7 @@ These will be added to the build using the host toolchain.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:78
+From //BUILD.gn:79
 
 ### host_tools_base_path_override
 
@@ -6330,7 +6330,7 @@ bundle.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:142
+From //BUILD.gn:143
 
 ### profile_source_files
 
@@ -8650,7 +8650,7 @@ extension mechanism for IDK bits outside of the main repository.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:105
+From //BUILD.gn:106
 
 ### sdk_cross_compile_host_tools
 
@@ -9043,7 +9043,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:35
+From //BUILD.gn:36
 
 **Current value for `target_cpu = "riscv64"`:** `["//bundles/docs_roller"]`
 
@@ -9051,7 +9051,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:35
+From //BUILD.gn:36
 
 **Current value for `target_cpu = "x64"`:** `["//bundles/docs_roller"]`
 
@@ -9059,7 +9059,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:35
+From //BUILD.gn:36
 
 ### target_os
 
@@ -9133,13 +9133,13 @@ afterwards.
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:96
+From //BUILD.gn:97
 
 ### test_package_labels
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:150
+From //BUILD.gn:151
 
 ### thinlto_cache_dir
 
@@ -9240,7 +9240,7 @@ the build.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:32
+From //BUILD.gn:33
 
 ### update_goldens
 
@@ -9487,14 +9487,6 @@ Valid values: "cpp", "rust"
 **Current value (from the default):** `"rust"`
 
 From //src/graphics/display/drivers/virtio-gpu-display/BUILD.gn:15
-
-### virtmagma_debug
-
-Enable verbose logging in virtmagma-related code
-
-**Current value (from the default):** `false`
-
-From //src/graphics/lib/magma/include/virtio/virtmagma_debug.gni:7
 
 ### vm_tracing_level
 
