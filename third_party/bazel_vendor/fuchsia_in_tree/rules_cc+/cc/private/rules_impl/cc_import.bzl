@@ -164,8 +164,8 @@ def _cc_import_impl(ctx):
     additional_make_variable_substitutions = cc_helper.get_toolchain_global_make_variables(cc_toolchain, feature_configuration)
     additional_make_variable_substitutions.update(cc_helper.get_cc_flags_make_variable(ctx, feature_configuration, cc_toolchain))
 
-    runtimes_deps = semantics.get_cc_runtimes(ctx, True)
-    runtimes_copts = semantics.get_cc_runtimes_copts(ctx)
+    runtimes_deps = cc_helper.get_cc_runtimes(ctx, True)
+    runtimes_copts = cc_helper.get_cc_runtimes_copts(ctx)
     compilation_contexts = cc_helper.get_compilation_contexts_from_deps(runtimes_deps)
     (compilation_context, _) = cc_common.compile(
         actions = ctx.actions,
@@ -438,7 +438,7 @@ Subject to <a href="${link make-variables}">"Make variable"</a> substitution.
 Each string is prepended with the package path and passed to the C++ toolchain for
 expansion via the "include_paths" CROSSTOOL feature. A toolchain running on a POSIX system
 with typical feature definitions will produce
-<code>-isystem path_to_package/include_entry</code>.
+<code>-I path_to_package/include_entry</code>.
 This should only be used for third-party libraries that
 do not conform to the Google style of writing #include statements.
 Unlike <a href="#cc_binary.copts">COPTS</a>, these flags are added for this rule

@@ -13,6 +13,9 @@
 # limitations under the License.
 """A Starlark cc_toolchain configuration rule"""
 
+#buildifier: disable=bzl-visibility
+load("@bazel_features//private:util.bzl", "ge")
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
 load(
     "@rules_cc//cc:cc_toolchain_config_lib.bzl",
@@ -34,10 +37,15 @@ load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain_config_info.bzl", "CcToolchainConfigInfo")
 load("@rules_cc//cc/toolchains:feature_injection.bzl", "FeatureInfo", "convert_feature")
 
+def _cpp_module_extension(compiler):
+    """Returns the BMI/CMI file extension for cpp_module artifact_name_pattern."""
+    if compiler == "gcc" and ge("9.0.0"):
+        return ".gcm"
+    return ".pcm"
+
 def _target_os_version(ctx):
-    platform_type = ctx.fragments.apple.single_arch_platform.platform_type
     xcode_config = ctx.attr._xcode_config[apple_common.XcodeVersionConfig]
-    return xcode_config.minimum_os_for_platform_type(platform_type)
+    return xcode_config.minimum_os_for_platform_type(apple_common.platform_type.macos)
 
 def layering_check_features(compiler, extra_flags_per_feature, is_macos):
     if compiler != "clang":
@@ -124,15 +132,23 @@ def parse_headers_support(parse_headers_tool_path):
                     flag_groups = [
                         flag_group(
                             flags = [
-                                # Note: This treats all headers as C++ headers, which may lead to
-                                # parsing failures for C headers that are not valid C++.
-                                # For such headers, use features = ["-parse_headers"] to selectively
-                                # disable parsing.
                                 "-xc++-header",
                                 "-fsyntax-only",
                             ],
                         ),
                     ],
+                    with_features = [with_feature_set(not_features = ["parse_headers_as_c"])],
+                ),
+                flag_set(
+                    flag_groups = [
+                        flag_group(
+                            flags = [
+                                "-xc-header",
+                                "-fsyntax-only",
+                            ],
+                        ),
+                    ],
+                    with_features = [with_feature_set(features = ["parse_headers_as_c"])],
                 ),
             ],
             implies = [
@@ -148,6 +164,7 @@ def parse_headers_support(parse_headers_tool_path):
     ]
     features = [
         feature(name = "parse_headers"),
+        feature(name = "parse_headers_as_c"),
     ]
     return action_configs, features
 
@@ -238,13 +255,27 @@ def _sanitizer_feature(name = "", specific_compile_flags = [], specific_link_fla
 
 def _impl(ctx):
     is_linux = ctx.attr.target_libc != "macosx"
+    target_macos_and_use_libtool = not is_linux and ctx.attr._use_libtool_on_macos[BuildSettingInfo].value
     profile_correction_flags = get_profile_correction_flags(ctx)
 
     tool_paths = [
         tool_path(name = name, path = path)
         for name, path in ctx.attr.tool_paths.items()
+        if name != "libtool"
     ]
     action_configs = []
+
+    action_configs.append(action_config(
+        action_name = ACTION_NAMES.cpp_link_static_library,
+        tools = [
+            tool(
+                path = ctx.attr.tool_paths.get("libtool", ctx.attr.tool_paths["ar"]),
+                with_features = [with_feature_set(features = ["libtool"])],
+            ),
+            tool(path = ctx.attr.tool_paths["ar"]),
+        ],
+        implies = ["archiver_flags", "linker_param_file"],
+    ))
 
     llvm_cov = ctx.attr.tool_paths.get("llvm-cov")
     if llvm_cov:
@@ -257,6 +288,18 @@ def _impl(ctx):
             ],
         )
         action_configs.append(llvm_cov_action)
+
+    llvm_profdata = ctx.attr.tool_paths.get("llvm-profdata")
+    if llvm_profdata:
+        llvm_profdata_action = action_config(
+            action_name = ACTION_NAMES.llvm_profdata,
+            tools = [
+                tool(
+                    path = llvm_profdata,
+                ),
+            ],
+        )
+        action_configs.append(llvm_profdata_action)
 
     objcopy = ctx.attr.tool_paths.get("objcopy")
     if objcopy:
@@ -738,6 +781,7 @@ def _impl(ctx):
                     ACTION_NAMES.cpp_compile,
                     ACTION_NAMES.cpp_module_codegen,
                     ACTION_NAMES.cpp20_module_codegen,
+                    ACTION_NAMES.lto_backend,
                 ],
                 flag_groups = [
                     flag_group(
@@ -1365,7 +1409,7 @@ def _impl(ctx):
 
     libtool_feature = feature(
         name = "libtool",
-        enabled = not is_linux,
+        enabled = target_macos_and_use_libtool,
     )
 
     archiver_flags_feature = feature(
@@ -1704,6 +1748,7 @@ def _impl(ctx):
     archive_param_file_feature = feature(
         name = "archive_param_file",
         enabled = True,
+        requires = [] if is_linux else [feature_set(features = ["libtool"])],
     )
 
     asan_feature = _sanitizer_feature(
@@ -1848,6 +1893,35 @@ def _impl(ctx):
 
     skip_virtual_includes_feature = feature(name = "skip_virtual_includes")
 
+    # Clang -ftime-trace support
+    trace_feature = feature(
+        name = "trace",
+        provides = ["trace"],
+    )
+
+    clang_trace_feature = feature(
+        name = "clang_trace",
+        flag_sets = [
+            flag_set(
+                actions = [
+                    ACTION_NAMES.c_compile,
+                    ACTION_NAMES.cpp_compile,
+                    ACTION_NAMES.cpp_module_compile,
+                    ACTION_NAMES.cpp20_module_compile,
+                    ACTION_NAMES.objc_compile,
+                    ACTION_NAMES.objcpp_compile,
+                ],
+                flag_groups = [
+                    flag_group(
+                        flags = ["-ftime-trace"],
+                    ),
+                ],
+            ),
+        ],
+        requires = [feature_set(features = ["trace"])],
+        enabled = True,
+    )
+
     # TODO(#8303): Mac crosstool should also declare every feature.
     if is_linux:
         # Linux artifact name patterns are the default.
@@ -1855,7 +1929,7 @@ def _impl(ctx):
             artifact_name_pattern(
                 category_name = "cpp_module",
                 prefix = "",
-                extension = ".pcm",
+                extension = _cpp_module_extension(ctx.attr.compiler),
             ),
         ]
         features = [
@@ -1996,6 +2070,11 @@ def _impl(ctx):
     extra_rules_based_features = depset(ctx.attr.extra_enabled_features + ctx.attr.extra_known_features)
     features.extend([convert_feature(extra_feature[FeatureInfo], enabled = extra_feature in ctx.attr.extra_enabled_features) for extra_feature in extra_rules_based_features.to_list()])
 
+    features.extend([
+        trace_feature,
+    ])
+    if ctx.attr.compiler == "clang":
+        features.append(clang_trace_feature)
     return cc_common.create_cc_toolchain_config_info(
         ctx = ctx,
         features = features,
@@ -2062,11 +2141,13 @@ This is only offered as a migration bridge for projects transitioning to rule-ba
         "tool_paths": attr.string_dict(),
         "toolchain_identifier": attr.string(mandatory = True),
         "unfiltered_compile_flags": attr.string_list(),
-        "_xcode_config": attr.label(default = configuration_field(
-            fragment = "apple",
-            name = "xcode_config_label",
-        )),
+        "_use_libtool_on_macos": attr.label(
+            default = "@rules_cc//cc/toolchains/args/archiver_flags:use_libtool_on_macos",
+        ),
+        "_xcode_config": attr.label(
+            default = "@apple_support//xcode:version_config",
+        ),
     },
-    fragments = ["apple", "cpp"],
+    fragments = ["cpp"],
     provides = [CcToolchainConfigInfo],
 )

@@ -17,7 +17,6 @@ load("@bazel_skylib//lib:paths.bzl", "paths")
 load("//cc:build_settings.bzl", "cc")
 load("//cc/common:cc_common.bzl", "cc_common")
 load("//cc/common:cc_helper.bzl", "cc_helper")
-load("//cc/common:semantics.bzl", cc_semantics = "semantics")
 load(":objc_common.bzl", "objc_common")
 load(":objc_compilation_artifacts_info.bzl", "CompilationArtifactsInfo")
 load(":objc_intermediate_artifacts.bzl", "create_intermediate_artifacts")
@@ -77,7 +76,13 @@ def _build_common_variables(
         extra_enabled_features = [],
         attr_linkopts = [],
         alwayslink = False,
-        direct_cc_compilation_contexts = []):
+        direct_cc_compilation_contexts = [],
+        requested_features = None,
+        unsupported_features = None):
+    if requested_features == None:
+        requested_features = ctx.features
+    if unsupported_features == None:
+        unsupported_features = ctx.disabled_features
     compilation_attributes = _create_compilation_attributes(ctx = ctx)
     intermediate_artifacts = create_intermediate_artifacts(ctx = ctx)
     if empty_compilation_artifacts:
@@ -112,7 +117,9 @@ def _build_common_variables(
         extra_enabled_features = extra_enabled_features,
         objc_compilation_context = objc_compilation_context,
         objc_linking_context = objc_linking_context,
+        requested_features = requested_features,
         toolchain = toolchain,
+        unsupported_features = unsupported_features,
         alwayslink = alwayslink,
         use_pch = use_pch,
         objc_config = ctx.fragments.objc,
@@ -120,14 +127,12 @@ def _build_common_variables(
     )
 
 def _build_feature_configuration(common_variables, support_parse_headers):
-    ctx = common_variables.ctx
-
     enabled_features = []
-    enabled_features.extend(ctx.features)
+    enabled_features.extend(common_variables.requested_features)
     enabled_features.extend(common_variables.extra_enabled_features)
 
     disabled_features = []
-    disabled_features.extend(ctx.disabled_features)
+    disabled_features.extend(common_variables.unsupported_features)
     disabled_features.extend(common_variables.extra_disabled_features)
 
     if not support_parse_headers:
@@ -172,10 +177,10 @@ def _compile(
     compilation_contexts = (
         objc_compilation_context.cc_compilation_contexts +
         cc_helper.get_compilation_contexts_from_deps(
-            cc_semantics.get_cc_runtimes(common_variables.ctx, True),
+            cc_helper.get_cc_runtimes(common_variables.ctx, True),
         )
     )
-    runtimes_copts = cc_semantics.get_cc_runtimes_copts(common_variables.ctx)
+    runtimes_copts = cc_helper.get_cc_runtimes_copts(common_variables.ctx)
 
     return cc_common.compile(
         actions = common_variables.ctx.actions,
@@ -427,7 +432,7 @@ def _get_object_files(ctx):
     pic_objects = []
     for src in ctx.files.srcs:
         path = src.path
-        if path.endswith(".pic.o") or path.endswith(".o") and not path.endswith(".nopic.o"):
+        if path.endswith(".o") and not path.endswith(".nopic.o"):
             pic_objects.append(src)
 
     objects = []

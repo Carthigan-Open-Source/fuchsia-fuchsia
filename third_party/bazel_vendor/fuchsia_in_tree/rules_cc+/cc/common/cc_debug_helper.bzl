@@ -31,7 +31,8 @@ def create_debug_packager_actions(
         feature_configuration,
         linking_mode,
         use_pic = True,
-        lto_artifacts = []):
+        lto_artifacts = [],
+        dwp_exec_group = None):
     """Creates intermediate and final dwp creation action(s)
 
     Args:
@@ -44,6 +45,9 @@ def create_debug_packager_actions(
         linking_mode: (str) See cc_helper.bzl%linker_mode
         use_pic: (bool)
         lto_artifacts: ([CcLtoBackendArtifacts])
+        dwp_exec_group: (str) the exec group to use for the final dwp action
+    Returns:
+        dwo_files: (depset) The dwo_files used to generate the dwp_output
     """
     dwo_files = _collect_transitive_dwo_artifacts(
         cc_compilation_outputs,
@@ -62,7 +66,7 @@ def create_debug_packager_actions(
     dwo_files_list = dwo_files.to_list()
     if len(dwo_files_list) == 0:
         ctx.actions.write(dwp_output, "", False)
-        return
+        return dwo_files
 
     # We apply a hierarchical action structure to limit the maximum number of inputs to any
     # single action.
@@ -97,7 +101,11 @@ def create_debug_packager_actions(
         arguments = [packager["arguments"]],
         inputs = packager["inputs"],
         outputs = packager["outputs"],
+        exec_group = dwp_exec_group,
+        env = packager["env"],
+        use_default_shell_env = True,
     )
+    return dwo_files
 
 def _collect_transitive_dwo_artifacts(cc_compilation_outputs, cc_debug_context, linking_mode, use_pic, lto_backend_artifacts):
     dwo_files = []
@@ -199,6 +207,8 @@ def _create_intermediate_dwp_packagers(
                     arguments = [packager["arguments"]],
                     inputs = packager["inputs"],
                     outputs = packager["outputs"],
+                    env = packager["env"],
+                    use_default_shell_env = True,
                 )
                 intermediate_outputs.append(intermediate_output)
         else:
@@ -208,6 +218,11 @@ def _create_intermediate_dwp_packagers(
     return None
 
 def _new_dwp_action(ctx, cc_toolchain, feature_configuration, dwp_tools):
+    variables = cc_common.create_compile_variables(
+        feature_configuration = feature_configuration,
+        cc_toolchain = cc_toolchain,
+    )
+
     return {
         "tools": dwp_tools,
         # Old toolchains use tool_paths.  But, those same old toolchains don't support the new
@@ -219,4 +234,9 @@ def _new_dwp_action(ctx, cc_toolchain, feature_configuration, dwp_tools):
         "arguments": ctx.actions.args(),
         "inputs": [],
         "outputs": [],
+        "env": cc_common.get_environment_variables(
+            feature_configuration = feature_configuration,
+            action_name = ACTION_NAMES.dwp,
+            variables = variables,
+        ),
     }  # buildifier: disable=unsorted-dict-items

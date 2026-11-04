@@ -30,10 +30,11 @@ def _cc_library_impl(ctx):
     cc_toolchain = find_cc_toolchain(ctx)
     cc_helper.report_invalid_options(cc_toolchain, ctx.fragments.cpp)
 
+    features = ctx.features
     feature_configuration = cc_common.configure_features(
         ctx = ctx,
         cc_toolchain = cc_toolchain,
-        requested_features = ctx.features,
+        requested_features = features,
         unsupported_features = ctx.disabled_features,
     )
 
@@ -45,22 +46,24 @@ def _cc_library_impl(ctx):
     _check_no_repeated_srcs(ctx)
 
     semantics.check_can_use_implementation_deps(ctx)
-    interface_deps = ctx.attr.deps + semantics.get_cc_runtimes(ctx, True)
-    runtimes_copts = semantics.get_cc_runtimes_copts(ctx)
+    interface_deps = ctx.attr.deps + cc_helper.get_cc_runtimes(ctx, True)
+    runtimes_copts = cc_helper.get_cc_runtimes_copts(ctx)
     compilation_contexts = cc_helper.get_compilation_contexts_from_deps(interface_deps)
     implementation_compilation_contexts = cc_helper.get_compilation_contexts_from_deps(ctx.attr.implementation_deps)
 
     additional_make_variable_substitutions = cc_helper.get_toolchain_global_make_variables(cc_toolchain, feature_configuration)
     additional_make_variable_substitutions.update(cc_helper.get_cc_flags_make_variable(ctx, feature_configuration, cc_toolchain))
 
+    disallowed_copts_infos = getattr(cc_toolchain, "disallowed_copts_infos", [])
+
     (compilation_context, srcs_compilation_outputs) = cc_common.compile(
         actions = ctx.actions,
         name = ctx.label.name,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
-        user_compile_flags = runtimes_copts + cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "copts"),
-        conly_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "conlyopts"),
-        cxx_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "cxxopts"),
+        user_compile_flags = runtimes_copts + cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "copts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
+        conly_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "conlyopts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
+        cxx_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "cxxopts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
         defines = cc_helper.defines(ctx, additional_make_variable_substitutions),
         local_defines = cc_helper.local_defines(ctx, additional_make_variable_substitutions) + cc_helper.get_local_defines_for_runfiles_lookup(ctx, ctx.attr.deps + ctx.attr.implementation_deps),
         includes = cc_helper.include_dirs(ctx, additional_make_variable_substitutions),
@@ -110,7 +113,7 @@ def _cc_library_impl(ctx):
     linking_contexts = cc_helper.get_linking_contexts_from_deps(ctx.attr.deps)
     linking_contexts.extend(
         cc_helper.get_linking_contexts_from_deps(
-            ctx.attr.implementation_deps + semantics.get_cc_runtimes(ctx, True),
+            ctx.attr.implementation_deps + cc_helper.get_cc_runtimes(ctx, True),
         ),
     )
     if ctx.file.linkstamp != None:
@@ -137,9 +140,15 @@ def _cc_library_impl(ctx):
             dll_name_suffix = cc_helper.dll_hash_suffix(ctx, feature_configuration, ctx.fragments.cpp)
             generated_def_file = None
 
-            def_parser = ctx.file._def_parser
-            if def_parser != None:
-                generated_def_file = cc_helper.generate_def_file(ctx, def_parser, compilation_outputs.objects, ctx.label.name + dll_name_suffix)
+            generated_def_file = cc_helper.generate_def_file(
+                ctx,
+                ctx.file._def_parser,
+                compilation_outputs.objects,
+                ctx.label.name + dll_name_suffix,
+                cc_toolchain,
+                feature_configuration,
+            )
+            if generated_def_file != None:
                 output_group_builder["def_file"] = depset([generated_def_file])
 
             win_def_file = cc_helper.get_windows_def_file_for_linking(ctx, ctx.file.win_def_file, generated_def_file, feature_configuration)
@@ -453,11 +462,12 @@ def _build_map_identifier_to_artifact(artifacts):
         libraries[identifier] = artifact
     return libraries
 
+_ARTIFACT_IDENTIFIER_COMPOUND_SUFFIXES = (".pic.a", ".nopic.a", ".pic.lo")
+
 def _identifier_of_artifact(artifact):
     name = artifact.short_path
-    for pic_suffix in [".pic.a", ".nopic.a", ".pic.lo"]:
-        if name.endswith(pic_suffix):
-            return name[:len(name) - len(pic_suffix)]
+    if name.endswith(_ARTIFACT_IDENTIFIER_COMPOUND_SUFFIXES):
+        return name.rsplit(".", 2)[0]
 
     return name[:len(name) - len(artifact.extension) - 1]
 

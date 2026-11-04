@@ -59,11 +59,6 @@ cc_library(
 )
 
 filegroup(
-    name = "grep-includes",
-    srcs = ["grep-includes.sh"],
-)
-
-filegroup(
     name = "empty",
     srcs = [],
 )
@@ -75,7 +70,9 @@ filegroup(
 
 filegroup(
     name = "srcs",
-    srcs = glob(["**"]),
+    srcs = glob(["**"]) + [
+        "//cc/private/toolchain/test:srcs",
+    ],
 )
 
 filegroup(

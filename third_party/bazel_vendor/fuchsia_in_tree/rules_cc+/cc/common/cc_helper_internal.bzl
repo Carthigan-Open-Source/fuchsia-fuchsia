@@ -43,6 +43,55 @@ def wrap_with_check_private_api(symbol):
 CPP_SOURCE_TYPE_HEADER = "HEADER"
 CPP_SOURCE_TYPE_SOURCE = "SOURCE"
 CPP_SOURCE_TYPE_CLIF_INPUT_PROTO = "CLIF_INPUT_PROTO"
+CC_RUNTIMES_TOOLCHAIN_TYPE = Label("@bazel_tools//tools/cpp:cc_runtimes_toolchain_type")
+
+def get_cc_runtimes(ctx, is_library):
+    """Returns the list of C++ runtime dependency targets for the rule.
+
+    Args:
+      ctx: The rule context.
+      is_library: True if the target being evaluated is a library rule (which
+        excludes malloc and link_extra_lib), False otherwise.
+
+    Returns:
+      A list of Target objects representing the required runtime libraries.
+    """
+    runtimes = []
+
+    # Executable builds also include the "malloc" and "link_extra_lib" libraries.
+    if not is_library:
+        runtimes.append(ctx.attr.link_extra_lib)
+
+        if ctx.fragments.cpp.custom_malloc != None:
+            # ctx.attr._default_malloc is set via ctx.fragments.cpp.custom_malloc.
+            runtimes.append(ctx.attr._default_malloc)
+        else:
+            runtimes.append(ctx.attr.malloc)
+
+    cc_runtimes_toolchain = ctx.toolchains[CC_RUNTIMES_TOOLCHAIN_TYPE]
+
+    # All builds include the runtimes from the cc_runtimes_toolchain.
+    if cc_runtimes_toolchain:
+        runtimes += cc_runtimes_toolchain.cc_runtimes_info.runtimes
+    elif hasattr(ctx.attr, "tags") and "__CC_STL__" in ctx.attr.tags:
+        # TODO(b/141613846): Remove this workaround.
+        pass
+    elif getattr(ctx.attr, "_stl", None) != None:
+        runtimes.append(ctx.attr._stl)
+
+    return runtimes
+
+def get_cc_runtimes_copts(ctx):
+    """Returns the C++ compiler flags required by the C++ runtimes toolchain.
+
+    Args:
+      ctx: The rule context.
+
+    Returns:
+      A list of command-line compiler option strings from the runtimes toolchain.
+    """
+    cc_runtimes_toolchain = ctx.toolchains[CC_RUNTIMES_TOOLCHAIN_TYPE]
+    return cc_runtimes_toolchain.cc_runtimes_info.copts if cc_runtimes_toolchain else []
 
 def get_fdo_build_stamp(cpp_configuration, fdo_context, feature_configuration):
     """Returns the FDO build stamp.
@@ -71,16 +120,16 @@ def get_fdo_build_stamp(cpp_configuration, fdo_context, feature_configuration):
 def get_linkstamp_stamps(
         cc_toolchain,
         feature_configuration,
-        label_replacement,
-        output_replacement,
+        target_name,
+        build_target,
         additional_linkstamp_defines):
     """Returns a dict of stamps for linkstamp compilation/PostMark.
 
     Args:
       cc_toolchain: The C++ toolchain provider.
       feature_configuration: The feature configuration.
-      label_replacement: String to replace ${LABEL} in linkstamp defines.
-      output_replacement: String to replace ${OUTPUT_PATH} in linkstamp defines.
+      target_name: Value for the G3_TARGET_NAME linkstamp define.
+      build_target: Value for the G3_BUILD_TARGET linkstamp define.
       additional_linkstamp_defines: A list of additional defines for linkstamp compilation.
 
     Returns:
@@ -100,23 +149,30 @@ def get_linkstamp_stamps(
         # depend on which target(s) were specified on the command line.  So in that case we
         # have to use the (obscure) name of the .so file instead, or more precisely the path of
         # the .so file relative to the workspace root.
-        "G3_TARGET_NAME": label_replacement,
+        "G3_TARGET_NAME": target_name,
         # G3_BUILD_TARGET is a C string literal containing the output of this
         # link.  (An undocumented and untested invariant is that G3_BUILD_TARGET is the
         # location of the executable, either absolutely, or relative to the directory part of
         # BUILD_INFO.)
-        "G3_BUILD_TARGET": output_replacement,
+        "G3_BUILD_TARGET": build_target,
     }
     if fdo_build_stamp:
         stamps["BUILD_FDO_TYPE"] = fdo_build_stamp
+
+    fdo_context = getattr(cc_toolchain, "_fdo_context", None)
+    if fdo_context:
+        fdo_profile_changelist = getattr(fdo_context, "fdo_profile_changelist", None)
+        if fdo_profile_changelist:
+            stamps["BUILD_FDO_PROFILE_CHANGELIST"] = fdo_profile_changelist
+        memprof_profile_changelist = getattr(fdo_context, "memprof_profile_changelist", None)
+        if memprof_profile_changelist:
+            stamps["BUILD_MEMPROF_PROFILE_CHANGELIST"] = memprof_profile_changelist
 
     if feature_configuration.is_enabled("thin_lto"):
         stamps["BUILD_LTO_TYPE"] = "thin"
 
     if additional_linkstamp_defines:
         for d in additional_linkstamp_defines:
-            # TODO: b/503100490 - This replacement looks redundant, but we should remove this in a separate CL.
-            d = d.replace("${LABEL}", label_replacement).replace("${OUTPUT_PATH}", output_replacement)
             if "=" in d:
                 k, v = d.split("=", 1)
                 stamps[k] = v
@@ -223,8 +279,6 @@ extensions = struct(
     CC_HEADER = _CC_HEADER,
     CC_TEXTUAL_INCLUDE = _CC_TEXTUAL_INCLUDE,
     ASSEMBLER_WITH_C_PREPROCESSOR = _ASSEMBLER_WITH_C_PREPROCESSOR,
-    # TODO(b/345158656): Remove ASSESMBLER_WITH_C_PREPROCESSOR after next blaze release
-    ASSESMBLER_WITH_C_PREPROCESSOR = _ASSEMBLER_WITH_C_PREPROCESSOR,
     ASSEMBLER = _ASSEMBLER,
     CLIF_INPUT_PROTO = _CLIF_INPUT_PROTO,
     CLIF_OUTPUT_PROTO = _CLIF_OUTPUT_PROTO,
@@ -233,6 +287,7 @@ extensions = struct(
     ALWAYSLINK_LIBRARY = _ALWAYSLINK_LIBRARY,
     ALWAYSLINK_PIC_LIBRARY = _ALWAYSLINK_PIC_LIBRARY,
     SHARED_LIBRARY = _SHARED_LIBRARY,
+    INTERFACE_SHARED_LIBRARY = _INTERFACE_SHARED_LIBRARY,
     OBJECT_FILE = _OBJECT_FILE,
     PIC_OBJECT_FILE = _PIC_OBJECT_FILE,
     CC_AND_OBJC = _CC_AND_OBJC,

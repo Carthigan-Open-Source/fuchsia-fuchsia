@@ -18,7 +18,7 @@ load("//cc:cc_postmark.bzl", "postmark")
 load("//cc:find_cc_toolchain.bzl", "find_cc_toolchain")
 load("//cc/common:cc_common.bzl", "cc_common")
 load("//cc/common:cc_debug_helper.bzl", "create_debug_packager_actions")
-load("//cc/common:cc_helper.bzl", "cc_helper", "linker_mode")
+load("//cc/common:cc_helper.bzl", "artifact_category", "cc_helper", "linker_mode")
 load("//cc/common:cc_info.bzl", "CcInfo")
 load("//cc/common:debug_package_info.bzl", "DebugPackageInfo")
 load("//cc/common:semantics.bzl", "semantics")
@@ -31,6 +31,10 @@ _CcLauncherInfo = getattr(cc_common, "launcher_provider", None)
 # TODO(blaze-team): cleanup lint target types
 _EXECUTABLE = "executable"
 _DYNAMIC_LIBRARY = "dynamic_library"
+
+_INTERFACE_SHARED_LIBRARY_EXTENSIONS = tuple(cc_helper.extensions.INTERFACE_SHARED_LIBRARY)
+_ALWAYSLINK_LIBRARY_EXTENSIONS = tuple(cc_helper.extensions.ALWAYSLINK_LIBRARY + [".lo.lib"])
+_STATIC_LIBRARY_EXTENSIONS = tuple(cc_helper.extensions.ARCHIVE + [".rlib"])
 
 _IOS_SIMULATOR_TARGET_CPUS = ["ios_x86_64", "ios_i386", "ios_sim_arm64"]
 _IOS_DEVICE_TARGET_CPUS = ["ios_armv6", "ios_arm64", "ios_armv7", "ios_armv7s", "ios_arm64e"]
@@ -169,10 +173,10 @@ def _collect_runfiles(ctx, feature_configuration, cc_toolchain, libraries, cc_li
 
     builder = builder.merge_all([
         _default_runfiles_function(ctx, runtime)
-        for runtime in semantics.get_cc_runtimes(ctx, _is_link_shared(ctx))
+        for runtime in cc_helper.get_cc_runtimes(ctx, _is_link_shared(ctx))
     ] + [
         ctx.runfiles(transitive_files = _runfiles_function(runtime, linking_mode != linker_mode.LINKING_DYNAMIC))
-        for runtime in semantics.get_cc_runtimes(ctx, _is_link_shared(ctx))
+        for runtime in cc_helper.get_cc_runtimes(ctx, _is_link_shared(ctx))
     ])
 
     return (builder.merge(ctx.runfiles(files = builder_artifacts, transitive_files = depset(builder_transitive_artifacts))), runtime_objects_for_coverage)
@@ -208,7 +212,7 @@ def _get_dynamic_libraries_for_runtime(link_statically, libraries):
     return dynamic_libraries_for_runtime
 
 def _get_providers(ctx):
-    all_deps = ctx.attr.deps + semantics.get_cc_runtimes(ctx, _is_link_shared(ctx))
+    all_deps = ctx.attr.deps + cc_helper.get_cc_runtimes(ctx, _is_link_shared(ctx))
     return [dep[CcInfo] for dep in all_deps if CcInfo in dep]
 
 def _filter_libraries_that_are_linked_dynamically(ctx, feature_configuration, cc_linking_context):
@@ -283,7 +287,7 @@ def _filter_libraries_that_are_linked_dynamically(ctx, feature_configuration, cc
     # Deps that came from cc_runtimes may have been filtered out above, so we need to re-add them.
     # For example, libc++/libstdc++ or malloc-like deps should still be linked in normally
     # even though they will also be a transitive dep of things in dynamic_deps.
-    cc_runtimes = semantics.get_cc_runtimes(ctx, _is_link_shared(ctx))
+    cc_runtimes = cc_helper.get_cc_runtimes(ctx, _is_link_shared(ctx))
     cc_runtimes_infos = [dep[CcInfo] for dep in cc_runtimes if CcInfo in dep]
 
     return cc_common.merge_cc_infos(direct_cc_infos = [
@@ -332,7 +336,7 @@ def _create_transitive_linking_actions(
     # entries during linking process.
     for libs in precompiled_files[:]:
         for artifact in libs:
-            if (_matches([".so", ".dylib", ".dll", ".pyd", ".ifso", ".tbd", ".lib", ".dll.a"], artifact.basename) or
+            if (artifact.basename.endswith(_INTERFACE_SHARED_LIBRARY_EXTENSIONS) or
                 cc_helper.is_valid_shared_library_artifact(artifact)):
                 library_to_link = cc_common.create_library_to_link(
                     actions = ctx.actions,
@@ -341,7 +345,7 @@ def _create_transitive_linking_actions(
                     dynamic_library = artifact,
                 )
                 libraries_for_current_cc_linking_context.append(library_to_link)
-            elif _matches([".pic.lo", ".lo", ".lo.lib"], artifact.basename):
+            elif artifact.basename.endswith(_ALWAYSLINK_LIBRARY_EXTENSIONS):
                 library_to_link = cc_common.create_library_to_link(
                     actions = ctx.actions,
                     feature_configuration = feature_configuration,
@@ -350,7 +354,7 @@ def _create_transitive_linking_actions(
                     alwayslink = True,
                 )
                 libraries_for_current_cc_linking_context.append(library_to_link)
-            elif _matches([".a", ".lib", ".pic.a", ".rlib"], artifact.basename) and not _matches([".if.lib"], artifact.basename):
+            elif artifact.basename.endswith(_STATIC_LIBRARY_EXTENSIONS) and not artifact.basename.endswith(".if.lib"):
                 library_to_link = cc_common.create_library_to_link(
                     actions = ctx.actions,
                     feature_configuration = feature_configuration,
@@ -423,12 +427,6 @@ def _get_link_staticness(ctx, cpp_config, force_linkstatic, _is_dbg_build):
     else:
         return linker_mode.LINKING_DYNAMIC
 
-def _matches(extensions, target):
-    for extension in extensions:
-        if target.endswith(extension):
-            return True
-    return False
-
 def _is_link_shared(ctx):
     return hasattr(ctx.attr, "linkshared") and ctx.attr.linkshared
 
@@ -466,11 +464,10 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
 
     precompiled_files = cc_helper.build_precompiled_files(ctx)
     link_target_type = _EXECUTABLE
+    linked_artifact_category = artifact_category.EXECUTABLE
     if _is_link_shared(ctx):
         link_target_type = _DYNAMIC_LIBRARY
-    is_dynamic_link_type = True
-    if link_target_type == _EXECUTABLE:
-        is_dynamic_link_type = False
+        linked_artifact_category = artifact_category.DYNAMIC_LIBRARY
     semantics.validate_attributes(ctx)
 
     # TODO(b/198254254): Fill in empty providers if needed.
@@ -480,9 +477,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
     # the target name.
     # This is no longer necessary, the toolchain can figure out the correct file extensions.
     target_name = ctx.label.name
-    has_legacy_link_shared_name = (_is_link_shared(ctx) and
-                                   (_matches([".so", ".dylib", ".dll", ".pyd"], target_name) or
-                                    cc_helper.is_valid_shared_library_name(target_name)))
+    has_legacy_link_shared_name = _is_link_shared(ctx) and cc_helper.is_valid_shared_library_name(target_name)
     binary = None
     is_dbg_build = (cc_toolchain._cpp_configuration.compilation_mode() == "dbg")
     if has_legacy_link_shared_name:
@@ -491,7 +486,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
         binary = cc_helper.get_linked_artifact(
             ctx = ctx,
             cc_toolchain = cc_toolchain,
-            is_dynamic_link_type = is_dynamic_link_type,
+            linked_artifact_category = linked_artifact_category,
         )
     linking_mode = _get_link_staticness(
         ctx,
@@ -512,22 +507,24 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
 
     cc_helper.check_cpp_modules(ctx, feature_configuration)
 
-    all_deps = ctx.attr.deps + semantics.get_cc_runtimes(ctx, _is_link_shared(ctx))
+    all_deps = ctx.attr.deps + cc_helper.get_cc_runtimes(ctx, _is_link_shared(ctx))
     compilation_context_deps = [dep[CcInfo].compilation_context for dep in all_deps if CcInfo in dep]
 
-    runtimes_copts = semantics.get_cc_runtimes_copts(ctx)
+    runtimes_copts = cc_helper.get_cc_runtimes_copts(ctx)
 
     additional_make_variable_substitutions = cc_helper.get_toolchain_global_make_variables(cc_toolchain, feature_configuration)
     additional_make_variable_substitutions.update(cc_helper.get_cc_flags_make_variable(ctx, feature_configuration, cc_toolchain))
+
+    disallowed_copts_infos = getattr(cc_toolchain, "disallowed_copts_infos", [])
 
     (compilation_context, compilation_outputs) = cc_common.compile(
         name = ctx.label.name,
         actions = ctx.actions,
         feature_configuration = feature_configuration,
         cc_toolchain = cc_toolchain,
-        user_compile_flags = runtimes_copts + cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "copts"),
-        conly_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "conlyopts"),
-        cxx_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "cxxopts"),
+        user_compile_flags = runtimes_copts + cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "copts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
+        conly_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "conlyopts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
+        cxx_flags = cc_helper.get_copts(ctx, feature_configuration, additional_make_variable_substitutions, attr = "cxxopts", requested_features = features, disallowed_copts_infos = disallowed_copts_infos),
         defines = cc_helper.defines(ctx, additional_make_variable_substitutions),
         local_defines = cc_helper.local_defines(ctx, additional_make_variable_substitutions) + cc_helper.get_local_defines_for_runfiles_lookup(ctx, ctx.attr.deps),
         includes = cc_helper.include_dirs(ctx, additional_make_variable_substitutions),
@@ -550,7 +547,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
     link_variables = {}
 
     # Allows the dynamic library generated for code of test targets to be linked separately.
-    link_compile_output_separately = ctx.attr._is_test and linking_mode == linker_mode.LINKING_DYNAMIC and cpp_config.dynamic_mode() == "DEFAULT" and ("dynamic_link_test_srcs" in ctx.features)
+    link_compile_output_separately = ctx.attr._is_test and linking_mode == linker_mode.LINKING_DYNAMIC and cpp_config.dynamic_mode() == "DEFAULT" and ("dynamic_link_test_srcs" in features)
 
     is_windows_enabled = cc_common.is_enabled(feature_configuration = feature_configuration, feature_name = "targets_windows")
 
@@ -598,9 +595,14 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
                             if library.objects != None:
                                 object_files.extend(library.objects)
 
-            def_parser = ctx.file._def_parser
-            if def_parser != None:
-                generated_def_file = cc_helper.generate_def_file(ctx, def_parser, object_files, binary.basename)
+            generated_def_file = cc_helper.generate_def_file(
+                ctx,
+                ctx.file._def_parser,
+                object_files,
+                binary.basename,
+                cc_toolchain,
+                feature_configuration,
+            )
             custom_win_def_file = ctx.file.win_def_file
             win_def_file = cc_helper.get_windows_def_file_for_linking(ctx, custom_win_def_file, generated_def_file, feature_configuration)
             link_variables["def_file_path"] = win_def_file.path
@@ -707,7 +709,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
     stripped_file = ctx.outputs.stripped_binary
     cc_helper.create_strip_action(ctx, cc_toolchain, cpp_config, binary, stripped_file, feature_configuration)
     dwp_file = ctx.outputs.dwp_file
-    create_debug_packager_actions(
+    dwo_files = create_debug_packager_actions(
         ctx,
         cc_toolchain,
         dwp_file,
@@ -717,6 +719,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
         linking_mode = linking_mode,
         use_pic = use_pic,
         lto_artifacts = cc_linking_outputs_binary.all_lto_artifacts(),
+        dwp_exec_group = "cpp_dwp",
     )
     explicit_dwp_file = dwp_file
     if not cc_helper.should_create_per_object_debug_info(feature_configuration, cpp_config):
@@ -811,6 +814,7 @@ def cc_binary_impl(ctx, additional_linkopts, force_linkstatic = False):
         stripped_file = stripped_file,
         unstripped_file = binary,
         dwp_file = explicit_dwp_file,
+        dwo_files = dwo_files,
     )
     binary_info = struct(
         files = files_to_build,

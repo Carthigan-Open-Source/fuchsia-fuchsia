@@ -13,6 +13,7 @@
 # limitations under the License.
 """Rules for configuring the C++ toolchain (experimental)."""
 
+load("@bazel_features//:features.bzl", "bazel_features")
 load(
     ":lib_cc_configure.bzl",
     "get_cpu_value",
@@ -21,18 +22,32 @@ load(
 load(":unix_cc_configure.bzl", "configure_unix_toolchain")
 load(":windows_cc_configure.bzl", "configure_windows_toolchain")
 
+def _should_disable_toolchain(repository_ctx):
+    """Returns true if the toolchain should be disabled based on environment variables."""
+    env = repository_ctx.os.environ
+    if env.get("BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN") == "1":
+        return True
+
+    # Keep macOS toolchain before bazel 9.x
+    if not bazel_features.cc.cc_common_is_in_rules_cc:
+        return False
+
+    macos_legacy_support = env.get("BAZEL_USE_LEGACY_MACOS_TOOLCHAIN", "0") == "1"
+    if repository_ctx.os.name.startswith("mac os") and not macos_legacy_support:
+        return True
+
+    return False
+
 def cc_autoconf_toolchains_impl(repository_ctx):
     """Generate BUILD file with 'toolchain' targets for the local host C++ toolchain.
 
     Args:
       repository_ctx: repository context
+
+    Returns:
+      repo_metadata consumed by bazel
     """
-    env = repository_ctx.os.environ
-
-    # Should we try to find C++ toolchain at all? If not, we don't have to generate toolchains for C++ at all.
-    should_detect_cpp_toolchain = "BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN" not in env or env["BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN"] != "1"
-
-    if should_detect_cpp_toolchain:
+    if not _should_disable_toolchain(repository_ctx):
         if repository_ctx.os.name.lower().find("windows") != -1:
             build_path = "@rules_cc//cc/private/toolchain:BUILD.windows_toolchains.tpl"
         else:
@@ -47,11 +62,16 @@ def cc_autoconf_toolchains_impl(repository_ctx):
             {"%{name}": get_cpu_value(repository_ctx)},
         )
     else:
-        repository_ctx.file("BUILD", "# C++ toolchain autoconfiguration was disabled by BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN env variable.")
+        repository_ctx.file("BUILD", "# C++ toolchain autoconfiguration was disabled by BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1 or BAZEL_USE_LEGACY_MACOS_TOOLCHAIN=0.")
+
+    if hasattr(repository_ctx, "repo_metadata"):
+        return repository_ctx.repo_metadata(reproducible = True)
+    return None
 
 cc_autoconf_toolchains = repository_rule(
     environ = [
         "BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN",
+        "BAZEL_USE_LEGACY_MACOS_TOOLCHAIN",
     ],
     implementation = cc_autoconf_toolchains_impl,
     configure = True,
@@ -63,11 +83,12 @@ def cc_autoconf_impl(repository_ctx, overriden_tools = dict()):
     Args:
        repository_ctx: repository context
        overriden_tools: dict of tool paths to use instead of autoconfigured tools
-    """
 
-    env = repository_ctx.os.environ
+    Returns:
+      repo_metadata consumed by bazel
+    """
     cpu_value = get_cpu_value(repository_ctx)
-    if "BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN" in env and env["BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN"] == "1":
+    if _should_disable_toolchain(repository_ctx):
         paths = resolve_labels(repository_ctx, [
             "@rules_cc//cc/private/toolchain:BUILD.empty.tpl",
             "@rules_cc//cc/private/toolchain:empty_cc_toolchain_config.bzl",
@@ -79,6 +100,7 @@ def cc_autoconf_impl(repository_ctx, overriden_tools = dict()):
     elif cpu_value == "freebsd" or cpu_value == "openbsd":
         paths = resolve_labels(repository_ctx, [
             "@rules_cc//cc/private/toolchain:BUILD.static.bsd",
+            "@rules_cc//cc/private/toolchain:armeabi_cc_toolchain_config.bzl",
             "@rules_cc//cc/private/toolchain:bsd_cc_toolchain_config.bzl",
         ])
 
@@ -86,6 +108,7 @@ def cc_autoconf_impl(repository_ctx, overriden_tools = dict()):
         # autoconfigure this platform too. Theoretically, FreeBSD and OpenBSD
         # should be straightforward to add but we cannot run them in a Docker
         # container so skipping until we have proper tests for these platforms.
+        repository_ctx.symlink(paths["@rules_cc//cc/private/toolchain:armeabi_cc_toolchain_config.bzl"], "armeabi_cc_toolchain_config.bzl")
         repository_ctx.symlink(paths["@rules_cc//cc/private/toolchain:bsd_cc_toolchain_config.bzl"], "cc_toolchain_config.bzl")
         repository_ctx.symlink(paths["@rules_cc//cc/private/toolchain:BUILD.static.bsd"], "BUILD")
     elif cpu_value in ["x64_windows", "arm64_windows"]:
@@ -94,6 +117,10 @@ def cc_autoconf_impl(repository_ctx, overriden_tools = dict()):
         configure_windows_toolchain(repository_ctx)
     else:
         configure_unix_toolchain(repository_ctx, cpu_value, overriden_tools)
+
+    if hasattr(repository_ctx, "repo_metadata"):
+        return repository_ctx.repo_metadata(reproducible = False)
+    return None
 
 MSVC_ENVVARS = [
     "BAZEL_VC",
@@ -130,6 +157,7 @@ cc_autoconf = repository_rule(
         "BAZEL_TARGET_LIBC",
         "BAZEL_TARGET_SYSTEM",
         "BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN",
+        "BAZEL_USE_LEGACY_MACOS_TOOLCHAIN",
         "BAZEL_USE_LLVM_NATIVE_COVERAGE",
         "BAZEL_WIN32_WINNT",
         "BAZEL_LLVM",
