@@ -150,8 +150,8 @@ The commit body must clearly explain the scope and details of the migration so h
 
 List footers in the following exact order (from most relevant to human reviewers to automated metadata):
 
-1. **`Bug:` / `Fixed:`** *(Optional)*
-   - Include a `Bug: <issue-id>` (or `Fixed: <issue-id>`) line when applicable. Omit this line if there is no relevant issue.
+1. **`Bug:` / `Fixed:` / `Fixes:`** *(Optional)*
+   - Include a `Bug: <issue-id>` (or `Fixed: <issue-id>` / `Fixes: <issue-id>`) line when applicable. Omit this line if there is no relevant issue.
    - Agents **MUST** verify that any specified bug ID(s) are valid, in a Fuchsia Buganizer component, and relevant to the change.
    - See [`determining_appropriate_bug_footer.md`](/build/beads/references/migration/commit_message/determining_appropriate_bug_footer.md) for details.
 

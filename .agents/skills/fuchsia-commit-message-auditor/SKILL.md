@@ -117,8 +117,9 @@ Test: fx test commit_msg_checker_test
     genuinely performed. Diagnostics (e.g., `--list`, `git status`) and code
     formatting are **not** tests. Never fabricate tests or use `TODO`/`TBD`.
     Wrap at 72 chars; use multiple `Test:` lines for multiple suites.
-  - `Bug: <id>` / `Fixed: <id>` (**Recommended**): One per line (`Bug: None` if
-    standalone). `Fixed:` auto-closes the issue upon submission.
+  - `Bug: <id>` / `Fixed: <id>` / `Fixes: <id>` (**Recommended**): One per line
+    (`Bug: None` if standalone). `Fixed:` and `Fixes:` auto-close the issue upon
+    submission.
   - `Multiply: <test_name>` (Optional): Trigger deflake runs in infra for
     new/modified tests.
   - `Change-Id:` (**Gerrit Hook**):

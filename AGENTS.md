@@ -449,9 +449,10 @@ guide](docs/contribute/commit-message-style-guide.md).
 
 *   **Footer:**
     *   **Bug:** Include a `Bug: <issue-id>` line to link to an issue. This
-        is recommended when applicable but not required. Use `Fixed:` to
-        automatically close the issue. Do not make up an issue-id. If you do
-        not know a relevant issue-id, ask the user for one.
+        is recommended when applicable but not required. Use `Fixed:` or
+        `Fixes:` to automatically close the issue. Do not make up an
+        issue-id. If you do not know a relevant issue-id, ask the user for
+        one.
     *   **Test:** A `Test:` line is optional and only serves as an indicator
         to human reviewers; it has no effect on presubmit tests (use
         `Multiply: <test_name>` to trigger deflake runs for new or modified
