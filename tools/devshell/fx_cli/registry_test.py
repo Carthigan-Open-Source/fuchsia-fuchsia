@@ -15,19 +15,30 @@ from unittest import mock
 
 import registry
 
+_PRESERVED_ENV_VARS = (
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "RUNFILES_DIR",
+    "RUNFILES_MANIFEST_FILE",
+    "TEST_SRCDIR",
+    "LD_LIBRARY_PATH",
+)
+
 
 def _find_tool_launcher() -> list[str] | None:
-    this_dir = Path(__file__).resolve().parent
-    if (this_dir / "registry.py").is_file():
-        return [sys.executable, str(this_dir / "registry.py")]
     rel = "tools/devshell/fx_cli/registry"
-    candidates = [
-        Path(rel),
-        Path("_main") / rel,
-    ]
-    runfiles_dir = os.environ.get("RUNFILES_DIR")
-    if runfiles_dir:
-        candidates.insert(0, Path(runfiles_dir) / "_main" / rel)
+    candidates: list[Path] = []
+    for env_var in ("TEST_SRCDIR", "RUNFILES_DIR"):
+        base = os.environ.get(env_var)
+        if base:
+            base_path = Path(base)
+            candidates.append(base_path / "_main" / rel)
+    candidates.extend(
+        [
+            Path("_main") / rel,
+            Path(rel),
+        ]
+    )
     for candidate in candidates:
         if (
             candidate.is_file()
@@ -35,6 +46,12 @@ def _find_tool_launcher() -> list[str] | None:
             and not candidate.name.endswith(".py")
         ):
             return [str(candidate)]
+
+    this_dir = Path(__file__).resolve().parent
+    if (this_dir / "registry.py").is_file():
+        return [sys.executable, str(this_dir / "registry.py")]
+
+    for candidate in candidates:
         py_cand = candidate.with_suffix(".py")
         if py_cand.is_file():
             return [sys.executable, str(py_cand)]
@@ -51,6 +68,10 @@ class FxRegistryToolTests(unittest.TestCase):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         }
+        for key in _PRESERVED_ENV_VARS:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
         if fuchsia_dir is not None:
             env["FUCHSIA_DIR"] = str(fuchsia_dir)
         if launcher_cmd is not None:
@@ -429,6 +450,202 @@ class FxRegistryToolTests(unittest.TestCase):
                 )
                 self.assertNotEqual(proc_bad_sum.returncode, 0)
                 self.assertIn("summary", proc_bad_sum.stderr)
+
+    def test_find_tool_launcher_prefers_bazel_runfiles_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            isolated_cwd = root / "empty_cwd"
+            isolated_cwd.mkdir(parents=True, exist_ok=True)
+
+            fake_src_dir = root / "src"
+            fake_src_dir.mkdir(parents=True, exist_ok=True)
+            fake_registry_py = fake_src_dir / "registry.py"
+            fake_registry_py.write_text("# registry\n", encoding="utf-8")
+            fake_test_py = fake_src_dir / "registry_test.py"
+            fake_test_py.write_text("# test\n", encoding="utf-8")
+            expected_fallback = [
+                sys.executable,
+                str(fake_registry_py.resolve()),
+            ]
+
+            with (
+                contextlib.chdir(isolated_cwd),
+                mock.patch.object(
+                    sys.modules[__name__], "__file__", str(fake_test_py)
+                ),
+            ):
+                test_srcdir = root / "test_srcdir"
+                bzlmod_launcher = (
+                    test_srcdir
+                    / "_main"
+                    / "tools"
+                    / "devshell"
+                    / "fx_cli"
+                    / "registry"
+                )
+                bzlmod_launcher.parent.mkdir(parents=True, exist_ok=True)
+                bzlmod_launcher.write_text(
+                    "#!/bin/sh\nexit 0\n", encoding="utf-8"
+                )
+                bzlmod_launcher.chmod(0o755)
+
+                with mock.patch.dict(
+                    os.environ, {"TEST_SRCDIR": str(test_srcdir)}, clear=True
+                ):
+                    self.assertEqual(
+                        _find_tool_launcher(), [str(bzlmod_launcher)]
+                    )
+
+                runfiles_dir = root / "runfiles_dir"
+                runfiles_launcher = (
+                    runfiles_dir
+                    / "_main"
+                    / "tools"
+                    / "devshell"
+                    / "fx_cli"
+                    / "registry"
+                )
+                runfiles_launcher.parent.mkdir(parents=True, exist_ok=True)
+                runfiles_launcher.write_text(
+                    "#!/bin/sh\nexit 0\n", encoding="utf-8"
+                )
+                runfiles_launcher.chmod(0o755)
+
+                with mock.patch.dict(
+                    os.environ, {"RUNFILES_DIR": str(runfiles_dir)}, clear=True
+                ):
+                    self.assertEqual(
+                        _find_tool_launcher(), [str(runfiles_launcher)]
+                    )
+
+                # A launcher placed under "main/" (rather than Bzlmod "_main/")
+                # is not matched and falls back to [sys.executable, registry.py].
+                unmatched_main_dir = root / "unmatched_main_dir"
+                unmatched_main_launcher = (
+                    unmatched_main_dir
+                    / "main"
+                    / "tools"
+                    / "devshell"
+                    / "fx_cli"
+                    / "registry"
+                )
+                unmatched_main_launcher.parent.mkdir(
+                    parents=True, exist_ok=True
+                )
+                unmatched_main_launcher.write_text(
+                    "#!/bin/sh\nexit 0\n", encoding="utf-8"
+                )
+                unmatched_main_launcher.chmod(0o755)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "TEST_SRCDIR": str(unmatched_main_dir),
+                        "RUNFILES_DIR": str(unmatched_main_dir),
+                    },
+                    clear=True,
+                ):
+                    self.assertEqual(_find_tool_launcher(), expected_fallback)
+
+                # Non-executable file falls back to [sys.executable, registry.py],
+                # isolated from any CWD-relative launcher outside isolated_cwd.
+                bzlmod_launcher.chmod(0o644)
+                cwd_with_launcher = root / "cwd_with_launcher"
+                cwd_rel_launcher = (
+                    cwd_with_launcher
+                    / "tools"
+                    / "devshell"
+                    / "fx_cli"
+                    / "registry"
+                )
+                cwd_rel_launcher.parent.mkdir(parents=True, exist_ok=True)
+                cwd_rel_launcher.write_text(
+                    "#!/bin/sh\nexit 0\n", encoding="utf-8"
+                )
+                cwd_rel_launcher.chmod(0o755)
+
+                cwd_with_unmatched_main = root / "cwd_with_unmatched_main"
+                cwd_main_launcher = (
+                    cwd_with_unmatched_main
+                    / "main"
+                    / "tools"
+                    / "devshell"
+                    / "fx_cli"
+                    / "registry"
+                )
+                cwd_main_launcher.parent.mkdir(parents=True, exist_ok=True)
+                cwd_main_launcher.write_text(
+                    "#!/bin/sh\nexit 0\n", encoding="utf-8"
+                )
+                cwd_main_launcher.chmod(0o755)
+
+                with mock.patch.dict(
+                    os.environ, {"TEST_SRCDIR": str(test_srcdir)}, clear=True
+                ):
+                    with contextlib.chdir(cwd_with_launcher):
+                        self.assertEqual(
+                            _find_tool_launcher(),
+                            ["tools/devshell/fx_cli/registry"],
+                        )
+                    with contextlib.chdir(cwd_with_unmatched_main):
+                        self.assertEqual(
+                            _find_tool_launcher(), expected_fallback
+                        )
+                    self.assertEqual(_find_tool_launcher(), expected_fallback)
+
+    def test_run_registry_preserves_python_and_runfiles_env(self) -> None:
+        ambient_env = {
+            "PATH": "/custom/bin:/usr/bin",
+            "PYTHONHOME": "/hermetic/python",
+            "PYTHONPATH": "/hermetic/python/lib_python314.zip",
+            "RUNFILES_DIR": "/bazel/runfiles",
+            "RUNFILES_MANIFEST_FILE": "/bazel/MANIFEST",
+            "TEST_SRCDIR": "/bazel/srcdir",
+            "LD_LIBRARY_PATH": "/hermetic/lib",
+            "FUCHSIA_DIR": "/ambient/fuchsia/must/not/leak",
+            "UNRELATED_ENV": "must_not_leak",
+        }
+        fake_completed = subprocess.CompletedProcess(
+            args=["/fake/registry", "list"],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+        with (
+            mock.patch.dict(os.environ, ambient_env, clear=True),
+            mock.patch.object(
+                sys.modules[__name__],
+                "_find_tool_launcher",
+                return_value=["/fake/registry"],
+            ),
+            mock.patch.object(
+                subprocess, "run", return_value=fake_completed
+            ) as mock_run,
+        ):
+            self._run_registry(["list"], fuchsia_dir=None)
+            passed_env = mock_run.call_args.kwargs["env"]
+            self.assertEqual(
+                passed_env,
+                {
+                    "PATH": "/custom/bin:/usr/bin",
+                    "PYTHONHOME": "/hermetic/python",
+                    "PYTHONPATH": "/hermetic/python/lib_python314.zip",
+                    "RUNFILES_DIR": "/bazel/runfiles",
+                    "RUNFILES_MANIFEST_FILE": "/bazel/MANIFEST",
+                    "TEST_SRCDIR": "/bazel/srcdir",
+                    "LD_LIBRARY_PATH": "/hermetic/lib",
+                },
+            )
+            self.assertNotIn("FUCHSIA_DIR", passed_env)
+
+            self._run_registry(["list"], fuchsia_dir=Path("/explicit/fuchsia"))
+            passed_env_with_dir = mock_run.call_args.kwargs["env"]
+            self.assertEqual(
+                passed_env_with_dir["FUCHSIA_DIR"], "/explicit/fuchsia"
+            )
+            self.assertEqual(
+                passed_env_with_dir["PYTHONHOME"], "/hermetic/python"
+            )
 
 
 if __name__ == "__main__":
