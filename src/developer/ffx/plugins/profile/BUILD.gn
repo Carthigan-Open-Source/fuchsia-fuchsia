@@ -65,6 +65,12 @@ if (is_host) {
     deps = [
       ":ffx_profile_tests($host_toolchain)",
       "memory:tests",
+
+      # Bazel-migrated plugins whose unit tests are no longer aggregated by
+      # :ffx_profile_tests.
+      "cpu/load:tests",
+      "gpu/usage:tests",
+      "network/activity:tests",
     ]
   }
 }
