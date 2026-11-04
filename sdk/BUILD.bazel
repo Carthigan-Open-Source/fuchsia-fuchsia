@@ -179,9 +179,12 @@ filegroup(
         "//build/bazel/platforms:is_fuchsia_" + target_cpu: [
             atom.removesuffix("_idk")
             for atom in ALL_CC_SOURCE_LIBRARY_ATOMS
-            # TODO(https://fxbug.dev/579123566): Remove exception once
+            # TODO(https://fxbug.dev/579123566): Remove exceptions once
             # fuchsia.driver.framework builds at numbered API levels.
-            if atom != "//sdk/lib/driver/incoming/cpp:cpp_idk"
+            if atom not in [
+                "//sdk/lib/driver/incoming/cpp:cpp_idk",
+                "//sdk/lib/driver/logging/cpp:cpp_idk",
+            ]
         ],
         "//conditions:default": [],
     }),
