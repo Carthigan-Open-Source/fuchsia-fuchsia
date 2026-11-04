@@ -29,10 +29,12 @@ rustc_library(
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/symbol-index:lib",
         "//src/developer/ffx/lib/writer:lib",
-        "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:glob",
         "//third_party/rust_crates/vendor:rayon",
+        "//third_party/rust_crates/vendor:schemars",
+        "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:thiserror",
     ],
 )
 
@@ -57,5 +59,6 @@ host_rustc_test(
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
