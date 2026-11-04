@@ -153,6 +153,12 @@ pub trait Ipv4Header {
         self.get_header_prefix().dscp_and_ecn
     }
 
+    /// The total length of the packet (header + body) in bytes, as recorded
+    /// in the header's Total Length field.
+    fn total_len(&self) -> u16 {
+        self.get_header_prefix().total_len.get()
+    }
+
     /// The identification.
     fn id(&self) -> u16 {
         self.get_header_prefix().id.get()
@@ -1534,6 +1540,7 @@ mod tests {
     fn test_parse() {
         let mut bytes = &hdr_prefix_to_bytes(new_hdr_prefix())[..];
         let packet = bytes.parse::<Ipv4Packet<_>>().unwrap();
+        assert_eq!(packet.total_len(), 20);
         assert_eq!(packet.id(), 0x0102);
         assert_eq!(packet.ttl(), 0x03);
         assert_eq!(packet.proto(), IpProto::Tcp.into());

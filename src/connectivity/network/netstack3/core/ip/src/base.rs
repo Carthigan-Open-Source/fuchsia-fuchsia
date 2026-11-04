@@ -1357,7 +1357,9 @@ impl<
 {
 }
 
-fn is_unicast_assigned<I: IpLayerIpExt>(status: &I::AddressStatus) -> bool {
+/// Returns whether `status` indicates a unicast address that is assigned to the
+/// device it was queried for.
+pub(crate) fn is_unicast_assigned<I: IpLayerIpExt>(status: &I::AddressStatus) -> bool {
     #[derive(GenericOverIp)]
     #[generic_over_ip(I, Ip)]
     struct WrapAddressStatus<'a, I: IpLayerIpExt>(&'a I::AddressStatus);
