@@ -133,11 +133,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.hardware.i2c.Service",
         member_name: "device",
     },
-    "input-report" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.input.report.Service",
-        member_name: "input_device",
-    },
     "input" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.input.Service",

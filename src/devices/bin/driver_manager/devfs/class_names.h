@@ -88,8 +88,6 @@ const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"gpu", {ServiceEntry::kDevfs, "fuchsia.gpu.magma.Service", "device"}},
     {"hrtimer", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.hrtimer.Service", "device"}},
     {"i2c", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.i2c.Service", "device"}},
-    {"input-report",
-     {ServiceEntry::kDevfsAndService, "fuchsia.input.report.Service", "input_device"}},
     {"input", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.input.Service", "controller"}},
     {"light", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.light.LightService", "light"}},
     {"media-codec",
