@@ -109,12 +109,8 @@ filegroup(
         # Tests `fx_package()`, `fx_test_component()`, `fx_test()`,
         # `fx_unittest_component()`, and `fx_unittest_package()`.
         "//build/bazel/rules/packages/tests:quick_build_only_tests",
-        # Build libraries that support next-generation FIDL bindings for Rust.
-        # TODO(https://fxbug.dev/454452299): Replace these build-only tests with:
-        # * A `test_suite()` containing all the test targets in the package once the tests build.
-        # * A "..._rust_next" bindings target or (better) an executable that
-        #   uses the bindings once they are implemented.
-        "//src/lib/fidl/rust_next:build_only_tests",
+        # Build tests for libraries that support next-generation FIDL bindings for Rust.
+        "//src/lib/fidl/rust_next:tests",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host
@@ -167,12 +163,8 @@ filegroup(
         # To guard against build regression before ffx main binary target is fully migrated.
         "//src/developer/ffx/frontends/ffx",
 
-        # Build libraries that support next-generation FIDL bindings for Rust.
-        # TODO(https://fxbug.dev/454452299): Replace these build-only tests with:
-        # * A `test_suite()` containing all the test targets in the package once the tests build.
-        # * A "..._rust_next" bindings target or (better) an executable that
-        #   uses the bindings once they are implemented.
-        "//src/lib/fidl/rust_next:build_only_tests",
+        # Build tests for libraries that support next-generation FIDL bindings for Rust.
+        "//src/lib/fidl/rust_next:tests",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
