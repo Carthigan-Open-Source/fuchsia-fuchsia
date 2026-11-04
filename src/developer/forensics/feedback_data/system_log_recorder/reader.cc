@@ -116,8 +116,8 @@ std::vector<std::string_view> ParseMessages(const std::string_view log) {
   messages.reserve(20000);
 
   // Consider the first line the start of a new message, regardless of whether or not it matches a
-  // message.
-  messages.emplace_back(log.substr(0, 1));
+  // message. It initially spans all of |log| and is trimmed below if another message follows.
+  messages.emplace_back(log);
 
   std::string_view remainder = ToNextLine(log.substr(1));
   while (!remainder.empty()) {
@@ -126,7 +126,7 @@ std::vector<std::string_view> ParseMessages(const std::string_view log) {
       remainder = ToNextLine(remainder);
     }
 
-    // "Grow" the last message's data.
+    // Resize the last message so it ends at the start of the next message or the end of |log|.
     const char* const end = (!remainder.empty()) ? remainder.data() : log.data() + log.size();
     messages.back() = std::string_view(messages.back().data(), end - messages.back().data());
 

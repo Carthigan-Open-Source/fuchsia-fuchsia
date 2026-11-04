@@ -244,6 +244,21 @@ TEST(ReaderTest, SortsMessagesMultipleFiles) {
 )");
 }
 
+TEST(ReaderTest, PreservesSingleLineLog) {
+  files::ScopedTempDir temp_dir;
+
+  const std::string message = "[15604.000][07559][07687][] INFO: line 0\n";
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), message));
+
+  float compression_ratio;
+  IdentityDecoder decoder;
+
+  const fit::result<ReaderError, std::string> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, message);
+}
+
 }  // namespace
 }  // namespace system_log_recorder
 }  // namespace feedback_data
