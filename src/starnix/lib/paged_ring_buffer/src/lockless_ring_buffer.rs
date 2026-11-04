@@ -275,9 +275,9 @@ mod test_hooks {
     use super::LocklessRingBuffer;
     use std::cell::RefCell;
 
-    /// Points in `reserve()`, `try_reserve_on_page()` and `advance_to_next_page()` where a test can
-    /// run code, to force an interleaving that another thread would otherwise have to hit by
-    /// chance.
+    /// Points in `reserve()`, `try_reserve_on_page()`, `advance_to_next_page()` and
+    /// `swap_reader_page()` where a test can run code, to force an interleaving that another thread
+    /// would otherwise have to hit by chance.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum TestHook {
         /// In `try_reserve_on_page()`, after the claim is sized and before its CAS.
@@ -290,6 +290,8 @@ mod test_hooks {
         /// In the overwrite path of `advance_to_next_page()`, after the check of the head page's
         /// writers and before the lock CAS on `tail_node.next`.
         BeforeOverwriteLock,
+        /// In `swap_reader_page()`, after the checks before the lock and before taking it.
+        BeforeSwapLock,
     }
 
     thread_local! {
@@ -823,11 +825,10 @@ impl LocklessRingBuffer {
                 let locked_next = Node::make_val(next_idx, FLAG_UPDATE);
                 #[cfg(test)]
                 test_hooks::run_test_hook(test_hooks::TestHook::BeforeOverwriteLock, self);
-                // AcqRel on success:
-                // - Acquire: reads the Release store of the `FLAG_HEADER` link, so this thread sees
-                //   what the thread that stored it saw, including the `tail_page` value that the
-                //   check below relies on.
-                // - Release: orders nothing. The unlock stores below publish this thread's writes.
+                // Acquire on success: reads the Release store of the `FLAG_HEADER` link, so this
+                // thread sees what the thread that stored it saw, including the `tail_page` value
+                // that the check below relies on. No Release: the unlock stores below publish this
+                // thread's writes.
                 // Relaxed on failure: nothing is read; the caller retries after the yield.
                 // Strong CAS: a failure returns `Yielded` rather than retrying in a loop, so a
                 // spurious failure would cost a yield.
@@ -836,7 +837,7 @@ impl LocklessRingBuffer {
                     .compare_exchange(
                         expected_next,
                         locked_next,
-                        Ordering::AcqRel,
+                        Ordering::Acquire,
                         Ordering::Relaxed,
                     )
                     .is_ok()
@@ -1100,7 +1101,7 @@ impl LocklessRingBuffer {
             // W. So neither the take nor the drop happens.
             //
             // Gaps: TODO(https://fxbug.dev/570251032) comments mark them.
-            // fxr/1885690, fxr/1881169 and fxr/1903103 close them.
+            // fxr/1881169 and fxr/1903103 close them.
             let closed = match tail_node.try_join() {
                 Err(closed) => closed,
                 Ok(writer) => {
@@ -1181,6 +1182,13 @@ impl LocklessRingBuffer {
         loop {
             let head_val = self.head_page.load(Ordering::Acquire);
             let head_idx = Node::get_index(head_val);
+            // Acquire: if the `tail_page` load below returns a value whose index is not `head_idx`,
+            // the load synchronizes-with the thread that moved the tail off `head_node`. Step 1a
+            // of the proof at the `current_writers` load relies on the Acquire. The thread that
+            // stored the `head_page` value loaded above saw the tail on `head_node` or past it.
+            // So a `tail_page` value with another index comes from the CAS that moved the tail off
+            // `head_node`, or from a later CAS in the release sequence of that CAS. While `read()`
+            // holds `ref_count`, every update of `tail_page` is a CAS.
             let tail_val = self.tail_page.load(Ordering::Acquire);
             let tail_idx = tail_val.index() as usize;
             if head_idx == tail_idx {
@@ -1188,49 +1196,100 @@ impl LocklessRingBuffer {
                 return None;
             }
             let head_node = &self.nodes[head_idx];
-            // Perform a single Acquire load on `active_writers` to establish happens-before with the finalizing writer.
-            // We check concurrently that the page is finalized (PAGE_ACTIVE_BIT is cleared to 0) and that there are no active writers (count is 0).
-            let active_writers = head_node.active_writers.load(Ordering::Acquire);
-            // TODO(https://fxbug.dev/570251032): This check and the `tail_page` check above run
-            // before the head link is locked, and the lock CAS below compares only the link
-            // value. With overwrite, a reader preempted here can find the same link value after
-            // the ring has wrapped, and take `head_node` while the tail or an active writer is on
-            // it.
-            // We can swap the page if it is no longer active and has no active writers.
-            // We ignore the PAGE_FINALIZED_BIT when determining if the page is ready.
+            // Cheap check before taking `FLAG_UPDATE`. The check under the lock below decides.
+            // Relaxed: that check loads `active_writers` again with Acquire.
+            let active_writers = head_node.active_writers.load(Ordering::Relaxed);
             if (active_writers & (PAGE_ACTIVE_BIT | ACTIVE_WRITERS_MASK)) != 0 {
                 return None;
             }
-            let mut size_bytes = [0u8; 8];
-            head_node.page_data.read_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &mut size_bytes);
-            let size = u64::from_le_bytes(size_bytes);
-            if size == 0 {
-                // This can happen even if `head_page != tail_page` (the ring is not empty).
-                // Specifically, if a writer advanced the tail to the next page, the global
-                // `head_page` pointer may have advanced, but the active writer on this new
-                // `head_page` has not yet called `commit()` or finalized the page.
-                // Thus, the data size field at offset 8 in the page header remains 0.
-                return None;
-            }
-            let next_val = head_node.next.load(Ordering::Acquire);
-            let next_idx = Node::get_index(next_val);
             let prev_val = head_node.prev.load(Ordering::Acquire);
             let prev_idx = Node::get_index(prev_val);
             let prev_node = &self.nodes[prev_idx];
-            // Try to lock the head page by setting UPDATE flag on prev.next
+            #[cfg(test)]
+            test_hooks::run_test_hook(test_hooks::TestHook::BeforeSwapLock, self);
+            // Lock the head link by setting `FLAG_UPDATE` on `prev_node.next`.
             let expected_next = Node::make_val(head_idx, FLAG_HEADER);
             let locked_next = Node::make_val(head_idx, FLAG_UPDATE);
+            // Acquire on success: reads the Release store of the `FLAG_HEADER` link. Step 1b of
+            // the proof at the `current_writers` load relies on the Acquire. No Release: the
+            // unlock stores below publish this thread's writes.
+            // Relaxed on failure: nothing is read; the loop starts over.
             if prev_node
                 .next
                 .compare_exchange_weak(
                     expected_next,
                     locked_next,
-                    Ordering::AcqRel,
+                    Ordering::Acquire,
                     Ordering::Relaxed,
                 )
                 .is_ok()
             {
-                // Locked! Now perform the swap.
+                // Locked. While `prev_node.next` is `FLAG_UPDATE`, no writer can drop `head_node`
+                // or move the tail from `prev_node` onto it. Check again: the ring can wrap while
+                // this thread is preempted and restore the same link value, so the checks before
+                // the lock may describe an earlier use of `head_node`.
+                //
+                // TODO(https://fxrev.dev/1869266): An overwriting writer stores the new head
+                // link before `head_page`. A reader that loaded `head_page` during an earlier use
+                // of `head_node` can lock the link in between and take the page. The writer's
+                // `head_page` store then names the reader page. Until a writer drops another page,
+                // every `read()` spins 100,000 times, logging a warning each time, and returns
+                // `EAGAIN`.
+                //
+                // Load `active_writers` before `tail_page`, so that if the tail is on `head_node`,
+                // the `tail_page` load sees it:
+                //   1. The Acquire `active_writers` load returns a value stored at or after the
+                //      last reset of `head_node`. A thread that saw `head_node` closed since that
+                //      reset happens-before the `active_writers` load, in one of two ways:
+                //      a. The `head_page` load read the store that made `head_node` the head since
+                //         its last reset. Then the Acquire `tail_page` load before the lock
+                //         synchronizes-with the thread that moved the tail off `head_node`.
+                //      b. The `head_page` load read an older store, and an overwriter has since
+                //         made `head_node` the head again. Only an overwriter can move the head
+                //         while the reader holds `reader_active`. In a 2-node ring the overwriter
+                //         closed `head_node` itself. Otherwise the overwriter saw the tail past
+                //         `head_node` with an Acquire `tail_page` load. Then the overwriter stored
+                //         the `FLAG_HEADER` link with Release, and the lock CAS reads that store or
+                //         a later Release store that passes it on.
+                //   2. A value stored since that reset with `PAGE_ACTIVE_BIT` clear is in the
+                //      release sequence of the Release `fetch_and` in `finalize_and_leave()`. So
+                //      the `active_writers` load synchronizes-with the finalizing writer, which
+                //      joined `head_node` after it loaded the `tail_page` value that moved the
+                //      tail onto `head_node`.
+                // By steps 1 and 2, the tail's move onto `head_node` happens-before the `tail_page`
+                // load, so the `tail_page` load returns that value or a later one.
+                // Relaxed `tail_page`: coherence is enough.
+                let current_writers = head_node.active_writers.load(Ordering::Acquire);
+                let current_tail_idx = self.tail_page.load(Ordering::Relaxed).index() as usize;
+                if (current_writers & (PAGE_ACTIVE_BIT | ACTIVE_WRITERS_MASK)) != 0
+                    || head_idx == current_tail_idx
+                {
+                    // Restore the head link and give up. Release: the next thread to lock the link
+                    // reads this store, not the `FLAG_HEADER` store that this thread's lock CAS
+                    // read, so this store passes on what this thread acquired. The proof at the
+                    // `tail_node.try_join()` call in `reserve()` relies on the Release, so that no
+                    // thread takes or drops a page while a writer is joined to it.
+                    prev_node.next.store(expected_next, Ordering::Release);
+                    return None;
+                }
+
+                let mut size_bytes = [0u8; 8];
+                head_node.page_data.read_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &mut size_bytes);
+                let size = u64::from_le_bytes(size_bytes);
+                // A finalized page holds at least one record: a writer finalizes only when its
+                // record doesn't fit, and `reserve()` rejects records that don't fit on an empty
+                // page. So 0 means a stale reset in `advance_to_next_page()` cleared `data_size`
+                // before storing `PAGE_ACTIVE_BIT`. The page can't be read. With overwrite, a
+                // writer eventually drops it. Without, `read()` returns `EAGAIN` from then on, and
+                // writers fail with `ENOSPC` once the ring fills.
+                if size == 0 {
+                    // Release: as above.
+                    prev_node.next.store(expected_next, Ordering::Release);
+                    return None;
+                }
+
+                let next_val = head_node.next.load(Ordering::Acquire);
+                let next_idx = Node::get_index(next_val);
                 let reader_idx = self.reader_page.load(Ordering::Acquire);
                 let next_node = &self.nodes[next_idx];
 
@@ -1808,6 +1867,132 @@ mod tests {
         let mut dest = VecOutputBuffer::new(page_size);
         assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
         assert_eq!(read_data_size(dest.data()), page_size - LocklessRingBuffer::PAGE_HEADER_SIZE);
+    }
+
+    /// Writes `size` to the `data_size` field of `node`'s page header.
+    fn write_data_size(node: &Node, size: u64) {
+        node.page_data.write_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &size.to_le_bytes());
+    }
+
+    /// Returns a 3-page ring, without overwrite, with a 100-byte record on Node 0 and the tail
+    /// on Node 1, so that Node 0 is a finalized head page. The ring is 0 -> 1 -> 0 and Node 2
+    /// is the reader page, so Node 1 links to the head.
+    fn new_ring_with_finalized_head_0() -> LocklessRingBuffer {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, false, fuchsia_trace::Id::new())
+                .unwrap();
+        let (res, _, _) = buffer.reserve(100).unwrap();
+        buffer.commit(res);
+        let (res, _, _) =
+            buffer.reserve((*PAGE_SIZE) as usize - LocklessRingBuffer::PAGE_HEADER_SIZE).unwrap();
+        assert_eq!(res.node_idx, 1);
+        buffer.commit(res);
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        buffer
+    }
+
+    #[test]
+    fn test_swap_reader_page_unlocks_head_link_on_zero_data_size() {
+        let buffer = new_ring_with_finalized_head_0();
+
+        // A finalized head page whose `data_size` was cleared. The check runs under the
+        // `FLAG_UPDATE` lock, so rejecting the page must restore `FLAG_HEADER` on the head link.
+        // Otherwise no reader or overwriting writer could lock it again.
+        write_data_size(&buffer.nodes[0], 0);
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+
+        write_data_size(&buffer.nodes[0], 100);
+        assert_eq!(buffer.swap_reader_page(), Some(0));
+    }
+
+    #[test]
+    fn test_swap_reader_page_skips_head_with_active_writer() {
+        let buffer = new_ring_with_finalized_head_0();
+
+        // A writer is still active on Node 0. The check before the lock must reject the page
+        // before the lock CAS, so the `BeforeSwapLock` hook stays armed.
+        // `test_swap_reader_page_rechecks_writers_under_lock` covers the check under the lock.
+        // Relaxed: this test is single-threaded.
+        buffer.nodes[0].active_writers.fetch_add(1, Ordering::Relaxed);
+        let hook = set_test_hook(TestHook::BeforeSwapLock, |_| {});
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert!(test_hook_is_armed());
+        drop(hook);
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+
+        // Relaxed: this test is single-threaded.
+        buffer.nodes[0].active_writers.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(buffer.swap_reader_page(), Some(0));
+    }
+
+    #[test]
+    fn test_swap_reader_page_rechecks_writers_under_lock() {
+        let buffer = new_ring_with_finalized_head_0();
+
+        // A writer joins Node 0 after the check before the lock. `reserve()` joins only a page
+        // with `PAGE_ACTIVE_BIT` set, so this state comes from a wrap: a writer joins Node 0 in its
+        // next use, another writer finalizes it, and Node 0 becomes the head again. The check
+        // under the lock must reject the page and restore `FLAG_HEADER` on the head link.
+        let _hook = set_test_hook(TestHook::BeforeSwapLock, |buffer| {
+            // Relaxed: this test is single-threaded.
+            buffer.nodes[0].active_writers.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert!(!test_hook_is_armed());
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+
+        // Relaxed: this test is single-threaded.
+        buffer.nodes[0].active_writers.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(buffer.swap_reader_page(), Some(0));
+    }
+
+    #[test]
+    fn test_swap_reader_page_rechecks_active_bit_under_lock() {
+        let buffer = new_ring_with_finalized_head_0();
+        // Relaxed: this test is single-threaded.
+        let finalized = buffer.nodes[0].active_writers.load(Ordering::Relaxed);
+
+        // A reset in `advance_to_next_page()` (see the TODOs there) stores `PAGE_ACTIVE_BIT` on
+        // Node 0 after the check before the lock. A real reset clears `data_size` first; this
+        // test leaves it alone, so that only the `PAGE_ACTIVE_BIT` check can reject the page.
+        // The check under the lock must reject it and restore `FLAG_HEADER` on the head link.
+        let _hook = set_test_hook(TestHook::BeforeSwapLock, |buffer| {
+            buffer.nodes[0].active_writers.store(PAGE_ACTIVE_BIT, Ordering::Relaxed);
+        });
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert!(!test_hook_is_armed());
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+
+        buffer.nodes[0].active_writers.store(finalized, Ordering::Relaxed);
+        assert_eq!(buffer.swap_reader_page(), Some(0));
+    }
+
+    #[test]
+    fn test_swap_reader_page_rechecks_tail_under_lock() {
+        let buffer = new_ring_with_finalized_head_0();
+        let tail_on_node_1 = buffer.tail_page.load(Ordering::Relaxed);
+        assert_eq!(tail_on_node_1.index(), 1);
+        let tail_on_node_0 = tail_on_node_1.next(0);
+
+        // After the checks before the lock, which saw the tail on Node 1, the ring wraps and the
+        // tail moves onto Node 0 again, as `tail_on_node_0`, while Node 0 is the finalized head.
+        // That needs a 2-node ring, as here. The hook models the wrap by storing
+        // `tail_on_node_0`. The check under the lock must see the tail on Node 0, reject the
+        // page, and restore `FLAG_HEADER` on the head link.
+        let _hook = set_test_hook(TestHook::BeforeSwapLock, move |buffer| {
+            buffer.tail_page.store(tail_on_node_0, Ordering::Relaxed);
+        });
+        assert_eq!(buffer.swap_reader_page(), None);
+        assert!(!test_hook_is_armed());
+        assert_eq!(buffer.nodes[1].next.load(Ordering::Relaxed), Node::make_val(0, FLAG_HEADER));
+        assert_eq!(buffer.head_page.load(Ordering::Relaxed), 0);
+
+        buffer.tail_page.store(tail_on_node_0.next(1), Ordering::Relaxed);
+        assert_eq!(buffer.swap_reader_page(), Some(0));
     }
 
     #[test]
