@@ -1206,6 +1206,9 @@ pub mod test_utils {
     use ieee80211::{MacAddrBytes, Ssid};
     use wlan_common::random_bss_description;
 
+    pub const FAKE_STA_ADDR: fidl_ieee80211::MacAddr = [13, 37, 13, 37, 13, 37];
+    pub const FAKE_FACTORY_ADDR: fidl_ieee80211::MacAddr = [12, 34, 56, 78, 90, 12];
+
     pub static FAKE_IFACE_RESPONSE: fidl_device_service::QueryIfaceResponse =
         fidl_device_service::QueryIfaceResponse {
             role: fidl_fuchsia_wlan_common::WlanMacRole::Client,
@@ -1322,6 +1325,7 @@ pub mod test_utils {
         pub scan_results: Mutex<Vec<fidl_sme::ScanResult>>,
         pub signal_report: Mutex<Option<fidl_stats::SignalReport>>,
         pub iface_stats: Mutex<Option<fidl_stats::IfaceStats>>,
+        pub fail_query: Mutex<bool>,
         pub fail_start_sched_scan: Mutex<bool>,
         pub start_sched_scan_yielding_rx: Mutex<Option<mpsc::Receiver<()>>>,
     }
@@ -1339,6 +1343,7 @@ pub mod test_utils {
                 scan_results: Mutex::new(vec![fake_scan_result()]),
                 signal_report: Mutex::new(None),
                 iface_stats: Mutex::new(None),
+                fail_query: Mutex::new(false),
                 fail_start_sched_scan: Mutex::new(false),
                 start_sched_scan_yielding_rx: Mutex::new(None),
             }
@@ -1349,13 +1354,16 @@ pub mod test_utils {
     impl ClientIface for TestClientIface {
         async fn query(&self) -> Result<fidl_device_service::QueryIfaceResponse, Error> {
             self.calls.lock().push(ClientIfaceCall::Query);
+            if *self.fail_query.lock() {
+                return Err(format_err!("query failed"));
+            }
             Ok(fidl_device_service::QueryIfaceResponse {
                 role: fidl_common::WlanMacRole::Client,
                 id: 1,
                 phy_id: 42,
                 phy_assigned_id: 1337,
-                sta_addr: [13, 37, 13, 37, 13, 37],
-                factory_addr: [13, 37, 13, 37, 13, 37],
+                sta_addr: FAKE_STA_ADDR,
+                factory_addr: FAKE_FACTORY_ADDR,
             })
         }
 

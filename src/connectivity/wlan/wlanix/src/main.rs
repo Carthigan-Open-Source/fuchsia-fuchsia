@@ -131,6 +131,23 @@ async fn handle_wifi_sta_iface_request<I: IfaceManager, P: PowerManager>(
                 });
             responder.send(result).context("send SetMacAddress response")?;
         }
+        fidl_wlanix::WifiStaIfaceRequest::GetFactoryMacAddress { responder } => {
+            let (iface, iface_id) = get_iface_and_log(
+                "fidl_wlanix::WifiStaIfaceRequest::GetFactoryMacAddress",
+                iface_manager,
+                IFACE_NAME,
+            )
+            .await?;
+            let result = match iface.query().await {
+                Ok(response) => Ok(response.factory_addr),
+                Err(e) => {
+                    error!("Failed to query iface {}: {}", iface_id, e);
+                    Err(zx::sys::ZX_ERR_INTERNAL)
+                }
+            };
+            let result = result.as_ref().map_err(|status| *status);
+            responder.send(result).context("send GetFactoryMacAddress response")?;
+        }
         fidl_wlanix::WifiStaIfaceRequest::GetApfPacketFilterSupport { responder } => {
             let (_iface, iface_id) = get_iface_and_log(
                 "fidl_wlanix::WifiStaIfaceRequest::GetApfPacketFilterSupport",
@@ -3705,7 +3722,8 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream, create_request_stream};
 
     use crate::ifaces::test_utils::{
-        ClientIfaceCall, FAKE_IFACE_RESPONSE, IfaceManagerCall, TestIfaceManager,
+        ClientIfaceCall, FAKE_FACTORY_ADDR, FAKE_IFACE_RESPONSE, FAKE_STA_ADDR, IfaceManagerCall,
+        TestIfaceManager,
     };
     use anyhow::format_err;
     use assert_matches::assert_matches;
@@ -5019,7 +5037,7 @@ mod tests {
         let response = assert_matches!(
             test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
             Poll::Ready(Ok(Ok(response))) => response);
-        assert_eq!(response.mac_addr.unwrap(), [13u8, 37, 13, 37, 13, 37]);
+        assert_eq!(response.mac_addr.unwrap(), FAKE_STA_ADDR);
     }
 
     #[fuchsia::test]
@@ -5041,7 +5059,7 @@ mod tests {
         let response = assert_matches!(
             test_helper.exec.run_until_stalled(&mut get_mac_address_fut),
             Poll::Ready(Ok(Ok(response))) => response);
-        assert_eq!(response.mac_addr.unwrap(), [13u8, 37, 13, 37, 13, 37]);
+        assert_eq!(response.mac_addr.unwrap(), FAKE_STA_ADDR);
     }
 
     #[test_case(
@@ -8404,6 +8422,41 @@ mod tests {
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetMacAddress(addr) => {
             assert_eq!(*addr, mac);
         });
+    }
+
+    #[fuchsia::test]
+    fn test_wifi_sta_iface_get_factory_mac_address() {
+        let (mut test_helper, mut test_fut) = setup_wifi_test();
+
+        let mut get_mac_fut = pin!(test_helper.wifi_sta_iface_proxy.get_factory_mac_address());
+        assert_matches!(test_helper.exec.run_until_stalled(&mut get_mac_fut), Poll::Pending);
+        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Query);
+
+        let response = assert_matches!(
+            test_helper.exec.run_until_stalled(&mut get_mac_fut),
+            Poll::Ready(Ok(response)) => response
+        );
+        assert_eq!(response, Ok(FAKE_FACTORY_ADDR));
+    }
+
+    #[fuchsia::test]
+    fn test_wifi_sta_iface_get_factory_mac_address_error() {
+        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        *test_helper.iface_manager.client_iface.lock().as_ref().unwrap().fail_query.lock() = true;
+
+        let mut get_mac_fut = pin!(test_helper.wifi_sta_iface_proxy.get_factory_mac_address());
+        assert_matches!(test_helper.exec.run_until_stalled(&mut get_mac_fut), Poll::Pending);
+        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+
+        let response = assert_matches!(
+            test_helper.exec.run_until_stalled(&mut get_mac_fut),
+            Poll::Ready(Ok(response)) => response
+        );
+        assert_eq!(response, Err(zx::sys::ZX_ERR_INTERNAL));
     }
 
     #[fuchsia::test]
