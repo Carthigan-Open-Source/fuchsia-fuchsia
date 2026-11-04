@@ -142,19 +142,6 @@ fuchsia_test_package("fshost_tests") {
   test_components = [ ":fshost_tests_component" ]
 }
 
-source_set("admin-client") {
-  sources = [
-    "admin-client.cc",
-    "admin-client.h",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 group("tests") {
   testonly = true
   public_deps = [
