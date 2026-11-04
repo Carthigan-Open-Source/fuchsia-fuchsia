@@ -20,6 +20,7 @@ host_test_data_files(
     ],
     dest_dir = "test_data/ffx_lib_pkg/empty-repo/keys",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/pbtool:__pkg__"],
 )
 
 host_test_data_files(
@@ -36,6 +37,7 @@ host_test_data_files(
     ],
     dest_dir = "test_data/ffx_lib_pkg/empty-repo/repository",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/pbtool:__pkg__"],
 )
 
 rustc_library(

@@ -90,6 +90,7 @@ test_suite(
         "//tools/net/sshutil:sshutil_tests",
         "//tools/net/tftp:tftp_tests",
         "//tools/orchestrate:tests",
+        "//tools/pbtool:pbtool_test",
         "//tools/qemu:qemu_tests",
         "//tools/readme_fuchsia:tests",
         "//tools/rust-unsafe-analyzer:rust-unsafe-analyzer-test",

@@ -115,7 +115,6 @@ group("tests_no_e2e") {
     "//tools/net/netboot:tests($host_toolchain)",
     "//tools/net/sshutil:tests($host_toolchain)",
     "//tools/net/tftp:tests($host_toolchain)",
-    "//tools/pbtool:tests($host_toolchain)",
     "//tools/pkgstats:tests",
     "//tools/power_config:tests",
     "//tools/pretty_serial:tests",
