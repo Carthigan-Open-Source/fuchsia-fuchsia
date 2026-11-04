@@ -110,6 +110,8 @@ test_suite(
         "//src/developer/ffx/plugins/session/drop-power-lease:ffx_session_drop_power_lease_test",
         "//src/developer/ffx/plugins/session/remove:ffx_session_remove_test",
         "//src/developer/ffx/plugins/session/restart:ffx_session_restart_test",
+        "//src/developer/ffx/plugins/session/start:ffx_session_start_test",
+        "//src/developer/ffx/plugins/session/stop:ffx_session_stop_test",
         "//src/developer/ffx/plugins/setui/accessibility:ffx_setui_accessibility_args_test",
         "//src/developer/ffx/plugins/setui/accessibility:ffx_setui_accessibility_test",
         "//src/developer/ffx/plugins/setui/audio:ffx_setui_audio_args_test",
