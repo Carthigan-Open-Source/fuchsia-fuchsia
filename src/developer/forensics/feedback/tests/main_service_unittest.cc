@@ -64,7 +64,7 @@ class MainServiceTest : public UnitTestFixture {
                           },
                       }) {
     AddHandler(main_service_.GetHandler<fuchsia::feedback::LastRebootInfoProvider>());
-    AddHandler(main_service_.GetHandler<fuchsia::feedback::CrashReporter>());
+    AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReporter>());
     AddHandler(main_service_.GetHandler<fuchsia::feedback::CrashReportingProductRegister>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::ComponentDataRegister>());
     AddHandler(main_service_.GetHandler<fuchsia::feedback::DataProvider>());
@@ -122,16 +122,23 @@ TEST_F(MainServiceTest, LastReboot) {
 }
 
 TEST_F(MainServiceTest, CrashReports) {
-  fuchsia::feedback::CrashReporterPtr crash_reporter_ptr_;
-  services()->Connect(crash_reporter_ptr_.NewRequest(dispatcher()));
+  auto [crash_reporter_client_end, crash_reporter_server_end] =
+      fidl::Endpoints<fuchsia_feedback::CrashReporter>::Create();
+  services()->Connect(fidl::DiscoverableProtocolName<fuchsia_feedback::CrashReporter>,
+                      crash_reporter_server_end.TakeChannel());
+  fidl::Client crash_reporter(std::move(crash_reporter_client_end), dispatcher());
 
   fuchsia::feedback::CrashReportingProductRegisterPtr crash_reporting_product_register_ptr_;
   services()->Connect(crash_reporting_product_register_ptr_.NewRequest(dispatcher()));
 
   bool crash_reporter_called = false;
-  crash_reporter_ptr_->FileReport(
-      std::move(fuchsia::feedback::CrashReport().set_program_name("program_name")),
-      [&](fuchsia::feedback::CrashReporter_FileReport_Result) { crash_reporter_called = true; });
+  crash_reporter
+      ->FileReport(fuchsia_feedback::CrashReport({
+          .program_name = "program_name",
+      }))
+      .Then([&](fidl::Result<fuchsia_feedback::CrashReporter::FileReport>&) {
+        crash_reporter_called = true;
+      });
 
   bool crash_reporting_product_register_called = false;
   crash_reporting_product_register_ptr_->UpsertWithAck(
@@ -155,7 +162,7 @@ TEST_F(MainServiceTest, CrashReports) {
                                        }))),
                              })));
 
-  crash_reporter_ptr_.Unbind();
+  crash_reporter = {};
   crash_reporting_product_register_ptr_.Unbind();
   RunLoopUntilIdle();
   EXPECT_THAT(InspectTree(), ChildrenMatch(IsSupersetOf({

@@ -58,8 +58,9 @@ cc_test_executable("crash_reporter_unittest_exe") {
 
   deps = [
     ":scoped_test_report_store",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
     "//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",
@@ -126,7 +127,7 @@ cc_test_executable("filing_result_unittest_exe") {
   sources = [ "filing_result_unittest.cc" ]
 
   deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/crash_reports:filing_result",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//third_party/googletest:gtest",

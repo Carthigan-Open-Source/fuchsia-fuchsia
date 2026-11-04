@@ -174,9 +174,10 @@ MainService::GetHandler() {
 }
 
 template <>
-::fidl::InterfaceRequestHandler<fuchsia::feedback::CrashReporter> MainService::GetHandler() {
-  return [this](::fidl::InterfaceRequest<fuchsia::feedback::CrashReporter> request) {
-    crash_reporter_bindings_.AddBinding(std::move(request));
+::fidl::ProtocolHandler<fuchsia_feedback::CrashReporter>
+MainService::GetHandler<fuchsia_feedback::CrashReporter>() {
+  return [this](::fidl::ServerEnd<fuchsia_feedback::CrashReporter> server_end) {
+    crash_reporter_bindings_.AddBinding(std::move(server_end));
   };
 }
 

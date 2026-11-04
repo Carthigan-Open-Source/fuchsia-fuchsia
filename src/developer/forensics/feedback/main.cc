@@ -194,7 +194,7 @@ int main() {
           }});
 
   component.AddPublicService(main_service->GetHandler<fuchsia::feedback::LastRebootInfoProvider>());
-  component.AddPublicService(main_service->GetHandler<fuchsia::feedback::CrashReporter>());
+  component.AddPublicService(main_service->GetHandler<fuchsia_feedback::CrashReporter>());
   component.AddPublicService(
       main_service->GetHandler<fuchsia::feedback::CrashReportingProductRegister>());
   component.AddPublicService(main_service->GetHandler<fuchsia_feedback::ComponentDataRegister>());
