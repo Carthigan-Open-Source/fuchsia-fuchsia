@@ -66,7 +66,7 @@ use crate::internal::device::{
 };
 use crate::internal::icmp::counters::{IcmpCountersIpExt, IcmpRxCounters, IcmpTxCounters};
 use crate::internal::local_delivery::{IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta};
-use crate::internal::path_mtu::PmtuHandler;
+use crate::internal::path_mtu::{PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
 use crate::internal::socket::{
     DelegatedRouteResolutionOptions, DelegatedSendOptions, IpSocketArgs, IpSocketHandler,
     OptionDelegationMarker, RouteResolutionOptions, SendOptions,
@@ -1139,78 +1139,85 @@ impl<
                 let error = if dest_unreachable.code()
                     == Icmpv4DestUnreachableCode::FragmentationRequired
                 {
-                    let mtu = if let Some(next_hop_mtu) = dest_unreachable.message().next_hop_mtu()
-                    {
-                        // We are updating the path MTU from the destination
-                        // address of this `packet` (which is an IP address on
-                        // this node) to some remote (identified by the source
-                        // address of this `packet`).
-                        //
-                        // `update_pmtu_if_less` will only update the PMTU if
-                        // the Dest Unreachable message's MTU field had a value
-                        // that was at least the IPv4 minimum MTU (which is
-                        // required by IPv4 RFC 791).
-                        core_ctx.update_pmtu_if_less(
-                            bindings_ctx,
-                            dst_ip.get(),
-                            src_ip.get(),
-                            Mtu::new(u32::from(next_hop_mtu.get())),
-                        )
-                    } else {
-                        // If the Next-Hop MTU from an incoming ICMP message is
-                        // `0`, then we assume the source node of the ICMP
-                        // message does not implement RFC 1191 and therefore
-                        // does not actually use the Next-Hop MTU field and
-                        // still considers it as an unused field.
-                        //
-                        // In this case, the only information we have is the
-                        // size of the original IP packet that was too big (the
-                        // original packet header should be included in the ICMP
-                        // response). Here we will simply reduce our PMTU
-                        // estimate to a value less than the total length of the
-                        // original packet. See RFC 1191 Section 5.
-                        //
-                        // `update_pmtu_next_lower` may return an error, but it
-                        // will only happen if no valid lower value exists from
-                        // the original packet's length. It is safe to silently
-                        // ignore the error when we have no valid lower PMTU
-                        // value as the node from `src_ip` would not be IP RFC
-                        // compliant and we expect this to be very rare (for
-                        // IPv4, the lowest MTU value for a link can be 68
-                        // bytes).
-                        let (original_packet_buf, inner_body) = dest_unreachable.body().bytes();
-                        // Note: ICMP Dest Unreachable messages don't have a variable size body.
-                        debug_assert!(inner_body.is_none());
-                        if original_packet_buf.len() >= 4 {
-                            // We need the first 4 bytes as the total length
-                            // field is at bytes 2/3 of the original packet
-                            // buffer.
-                            let total_len =
-                                u16::from_be_bytes(original_packet_buf[2..4].try_into().unwrap());
+                    // We are updating the path MTU from the destination
+                    // address of this `packet` (which is an IP address on
+                    // this node) to some remote (identified by the source
+                    // address of this `packet`).
+                    let path_src = PmtuSrcAddr::new(dst_ip.get());
+                    let path_dst = PmtuDstAddr::new(src_ip.get());
+                    let mtu = match (path_src, path_dst) {
+                        (None, _) | (_, None) => None,
+                        (Some(path_src), Some(path_dst)) => {
+                            if let Some(next_hop_mtu) = dest_unreachable.message().next_hop_mtu() {
+                                // `update_pmtu_if_less` will only update the PMTU if
+                                // the Dest Unreachable message's MTU field had a value
+                                // that was at least the IPv4 minimum MTU (which is
+                                // required by IPv4 RFC 791).
+                                core_ctx.update_pmtu_if_less(
+                                    bindings_ctx,
+                                    path_src,
+                                    path_dst,
+                                    Mtu::new(u32::from(next_hop_mtu.get())),
+                                )
+                            } else {
+                                // If the Next-Hop MTU from an incoming ICMP message is
+                                // `0`, then we assume the source node of the ICMP
+                                // message does not implement RFC 1191 and therefore
+                                // does not actually use the Next-Hop MTU field and
+                                // still considers it as an unused field.
+                                //
+                                // In this case, the only information we have is the
+                                // size of the original IP packet that was too big (the
+                                // original packet header should be included in the ICMP
+                                // response). Here we will simply reduce our PMTU
+                                // estimate to a value less than the total length of the
+                                // original packet. See RFC 1191 Section 5.
+                                //
+                                // `update_pmtu_next_lower` may return an error, but it
+                                // will only happen if no valid lower value exists from
+                                // the original packet's length. It is safe to silently
+                                // ignore the error when we have no valid lower PMTU
+                                // value as the node from `src_ip` would not be IP RFC
+                                // compliant and we expect this to be very rare (for
+                                // IPv4, the lowest MTU value for a link can be 68
+                                // bytes).
+                                let (original_packet_buf, inner_body) =
+                                    dest_unreachable.body().bytes();
+                                // Note: ICMP Dest Unreachable messages don't have a variable size body.
+                                debug_assert!(inner_body.is_none());
+                                if original_packet_buf.len() >= 4 {
+                                    // We need the first 4 bytes as the total length
+                                    // field is at bytes 2/3 of the original packet
+                                    // buffer.
+                                    let total_len = u16::from_be_bytes(
+                                        original_packet_buf[2..4].try_into().unwrap(),
+                                    );
 
-                            trace!(
-                                "<IcmpIpTransportContext as IpTransportContext<Ipv4>>::\
+                                    trace!(
+                                        "<IcmpIpTransportContext as IpTransportContext<Ipv4>>::\
                                 receive_ip_packet: Next-Hop MTU is 0 so using the next best PMTU \
                                 value from {total_len}"
-                            );
+                                    );
 
-                            core_ctx.update_pmtu_next_lower(
-                                bindings_ctx,
-                                dst_ip.get(),
-                                src_ip.get(),
-                                Mtu::new(u32::from(total_len)),
-                            )
-                        } else {
-                            // Ok to silently ignore as RFC 792 requires nodes
-                            // to send the original IP packet header + 64 bytes
-                            // of the original IP packet's body so the node
-                            // itself is already violating the RFC.
-                            trace!(
-                                "<IcmpIpTransportContext as IpTransportContext<Ipv4>>::\
+                                    core_ctx.update_pmtu_next_lower(
+                                        bindings_ctx,
+                                        path_src,
+                                        path_dst,
+                                        Mtu::new(u32::from(total_len)),
+                                    )
+                                } else {
+                                    // Ok to silently ignore as RFC 792 requires nodes
+                                    // to send the original IP packet header + 64 bytes
+                                    // of the original IP packet's body so the node
+                                    // itself is already violating the RFC.
+                                    trace!(
+                                        "<IcmpIpTransportContext as IpTransportContext<Ipv4>>::\
                                 receive_ip_packet: Original packet buf is too small to get \
                                 original packet len so ignoring"
-                            );
-                            None
+                                    );
+                                    None
+                                }
+                            }
                         }
                     };
                     mtu.and_then(|mtu| {
@@ -2103,12 +2110,17 @@ impl<
                     // Packet Too Big message's MTU field had a value that was
                     // at least the IPv6 minimum MTU (which is required by IPv6
                     // RFC 8200).
-                    let mtu = core_ctx.update_pmtu_if_less(
-                        bindings_ctx,
-                        dst_ip.get(),
-                        src_ip.get(),
-                        Mtu::new(packet_too_big.message().mtu()),
-                    );
+                    let path_src = PmtuSrcAddr::new(dst_ip.get());
+                    let path_dst = PmtuDstAddr::new(src_ip.get());
+                    let mtu = match (path_src, path_dst) {
+                        (None, _) | (_, None) => None,
+                        (Some(path_src), Some(path_dst)) => core_ctx.update_pmtu_if_less(
+                            bindings_ctx,
+                            path_src,
+                            path_dst,
+                            Mtu::new(packet_too_big.message().mtu()),
+                        ),
+                    };
                     if let Some(mtu) = mtu {
                         receive_icmpv6_error(
                             core_ctx,

@@ -92,8 +92,8 @@ use netstack3_ip::{
     self as ip, AddableEntryEither, AddableMetric, AddressStatus, Destination, DropReason,
     FragmentTimerId, FragmentationCounters, GsoCounters, GsoSourceCounters, InternalForwarding,
     IpDeviceIngressStateContext, IpLayerTimerId, Ipv4PresentAddressStatus,
-    Ipv6PresentAddressStatus, NextHop, RawMetric, ReceivePacketAction, ResolveRouteError,
-    ResolvedRoute, RoutableIpAddr,
+    Ipv6PresentAddressStatus, NextHop, PmtuDstAddr, PmtuSrcAddr, RawMetric, ReceivePacketAction,
+    ResolveRouteError, ResolvedRoute, RoutableIpAddr,
 };
 
 // Some helper functions
@@ -1719,6 +1719,9 @@ fn create_packet_too_big_buf<A: IpAddress>(
 }
 
 trait GetPmtuIpExt: TestIpExt + IpExt {
+    /// Gets the cached PMTU between `local_ip` and `remote_ip`.
+    ///
+    /// Panics if `local_ip` or `remote_ip` are not valid PMTU addresses.
     fn get_pmtu<BC: BindingsContext>(
         state: &StackState<BC>,
         local_ip: Self::Addr,
@@ -1732,6 +1735,8 @@ impl GetPmtuIpExt for Ipv4 {
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
     ) -> Option<Mtu> {
+        let local_ip = PmtuSrcAddr::new(local_ip).unwrap();
+        let remote_ip = PmtuDstAddr::new(remote_ip).unwrap();
         state.ipv4().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip)
     }
 }
@@ -1742,6 +1747,8 @@ impl GetPmtuIpExt for Ipv6 {
         local_ip: Ipv6Addr,
         remote_ip: Ipv6Addr,
     ) -> Option<Mtu> {
+        let local_ip = PmtuSrcAddr::new(local_ip).unwrap();
+        let remote_ip = PmtuDstAddr::new(remote_ip).unwrap();
         state.ipv6().inner.pmtu_cache().lock().get_pmtu(local_ip, remote_ip)
     }
 }
