@@ -1396,7 +1396,7 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context():
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
+            self.assertEqual(env[rs_profile.ENV_RESULTSTORE_NINJA], "0")
             self.assertEqual(env[bazel_inv.ENV_RESULTSTORE_BAZEL], "0")
 
         # 2. Test resultstore="ninja" (only Ninja)
@@ -1405,7 +1405,7 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context():
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "1")
+            self.assertEqual(env[rs_profile.ENV_RESULTSTORE_NINJA], "1")
             self.assertEqual(env[bazel_inv.ENV_RESULTSTORE_BAZEL], "0")
 
         # 3. Test resultstore="bazel" (only Bazel, local dev with unrestricted LOAS)
@@ -1420,7 +1420,7 @@ class BuildInvocationTest(MainBuildTestBase):
             ):
                 invocation = main_build.BuildInvocation(context)
                 env = invocation.get_build_env()
-                self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
+                self.assertEqual(env[rs_profile.ENV_RESULTSTORE_NINJA], "0")
                 self.assertEqual(
                     env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore"
                 )
@@ -1431,7 +1431,7 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context():
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
+            self.assertEqual(env[rs_profile.ENV_RESULTSTORE_NINJA], "0")
             self.assertEqual(
                 env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore_infra"
             )
@@ -1442,7 +1442,7 @@ class BuildInvocationTest(MainBuildTestBase):
         with self.mock_invocation_context():
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "1")
+            self.assertEqual(env[rs_profile.ENV_RESULTSTORE_NINJA], "1")
             self.assertEqual(
                 env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore_infra"
             )

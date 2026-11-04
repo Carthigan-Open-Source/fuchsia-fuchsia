@@ -996,11 +996,9 @@ class FuchsiaBuildContext(object):
         env.update(self.auth_env)
 
         resultstore = self.config.resultstore
-        # LINT.IfChange(resultstore_ninja_env_vars)
-        env["FX_INTERNAL_RESULTSTORE_NINJA"] = (
+        env[rs_profile.ENV_RESULTSTORE_NINJA] = (
             "1" if resultstore in ("all", "ninja") else "0"
         )
-        # LINT.ThenChange(//build/resultstore/fuchsia-rsproxy-wrap.sh:resultstore_ninja_env_vars)
 
         # FX_INTERNAL_RESULTSTORE_BAZEL convention: "0" indicates disabled
         # to downstream wrapper.bazel.sh and devshell test assertions.
