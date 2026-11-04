@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_LIB_DEVICETREE_TESTS_ZBI_H_
-#define ZIRCON_KERNEL_LIB_DEVICETREE_TESTS_ZBI_H_
+#ifndef LIB_DEVICETREE_TESTS_ZBI_H_
+#define LIB_DEVICETREE_TESTS_ZBI_H_
 
 #include <fuchsia/boot/cpp/fidl.h>
 #include <lib/fdio/directory.h>
@@ -35,4 +35,4 @@ struct DevicetreeItem {
   }
 };
 
-#endif  // ZIRCON_KERNEL_LIB_DEVICETREE_TESTS_ZBI_H_
+#endif  // LIB_DEVICETREE_TESTS_ZBI_H_

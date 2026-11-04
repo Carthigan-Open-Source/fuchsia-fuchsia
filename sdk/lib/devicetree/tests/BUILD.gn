@@ -25,8 +25,8 @@ test("devicetree-tests") {
     "node-path-tests.cc",
   ]
   deps = [
-    "//zircon/kernel/lib/devicetree",
-    "//zircon/kernel/lib/devicetree/testing",
+    "//sdk/lib/devicetree",
+    "//sdk/lib/devicetree/testing",
     "//zircon/system/ulib/zxtest",
   ]
   if (is_fuchsia && current_cpu == "arm64") {
@@ -45,7 +45,7 @@ fuchsia_unittest_package("devicetree-test-package") {
   package_name = "devicetree-test"
   deps = [
     ":devicetree-tests",
-    "//zircon/kernel/lib/devicetree/testing",
+    "//sdk/lib/devicetree/testing",
   ]
   manifest = "meta/devicetree-tests.cml"
   test_specs = {

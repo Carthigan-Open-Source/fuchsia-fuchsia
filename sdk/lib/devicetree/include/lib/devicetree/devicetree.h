@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_DEVICETREE_H_
-#define ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_DEVICETREE_H_
+#ifndef LIB_DEVICETREE_DEVICETREE_H_
+#define LIB_DEVICETREE_DEVICETREE_H_
 
 #include <lib/fit/result.h>
 #include <zircon/assert.h>
@@ -1028,4 +1028,4 @@ class Devicetree {
 
 }  // namespace devicetree
 
-#endif  // ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_DEVICETREE_H_
+#endif  // LIB_DEVICETREE_DEVICETREE_H_

@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_LIB_DEVICETREE_TESTING_INCLUDE_LIB_DEVICETREE_TESTING_LOADED_DTB_H_
-#define ZIRCON_KERNEL_LIB_DEVICETREE_TESTING_INCLUDE_LIB_DEVICETREE_TESTING_LOADED_DTB_H_
+#ifndef LIB_DEVICETREE_TESTING_LOADED_DTB_H_
+#define LIB_DEVICETREE_TESTING_LOADED_DTB_H_
 
 #include <lib/devicetree/devicetree.h>
 #include <lib/fit/result.h>
@@ -33,4 +33,4 @@ fit::result<std::string, LoadedDtb> LoadDtb(std::string_view dtb_file);
 
 }  // namespace devicetree::testing
 
-#endif  // ZIRCON_KERNEL_LIB_DEVICETREE_TESTING_INCLUDE_LIB_DEVICETREE_TESTING_LOADED_DTB_H_
+#endif  // LIB_DEVICETREE_TESTING_LOADED_DTB_H_

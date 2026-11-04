@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_INTERNAL_DEVICETREE_H_
-#define ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_INTERNAL_DEVICETREE_H_
+#ifndef LIB_DEVICETREE_INTERNAL_DEVICETREE_H_
+#define LIB_DEVICETREE_INTERNAL_DEVICETREE_H_
 
 #include <inttypes.h>
 #include <zircon/assert.h>
@@ -56,4 +56,4 @@ constexpr uint64_t ParseCells(ByteView bytes, uint32_t num_cells) {
 
 }  // namespace devicetree::internal
 
-#endif  // ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_INTERNAL_DEVICETREE_H_
+#endif  // LIB_DEVICETREE_INTERNAL_DEVICETREE_H_

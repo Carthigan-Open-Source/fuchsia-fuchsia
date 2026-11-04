@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_MATCHER_H_
-#define ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_MATCHER_H_
+#ifndef LIB_DEVICETREE_MATCHER_H_
+#define LIB_DEVICETREE_MATCHER_H_
 
 #include <stddef.h>
 
@@ -293,4 +293,4 @@ constexpr bool Match(const devicetree::Devicetree& devicetree, Matchers&&... mat
 
 }  // namespace devicetree
 
-#endif  // ZIRCON_KERNEL_LIB_DEVICETREE_INCLUDE_LIB_DEVICETREE_MATCHER_H_
+#endif  // LIB_DEVICETREE_MATCHER_H_
