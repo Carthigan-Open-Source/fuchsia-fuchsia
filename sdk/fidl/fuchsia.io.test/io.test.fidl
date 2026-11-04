@@ -55,7 +55,7 @@ type HarnessConfig = struct {
     supports_truncate bool;
 
     /// The set of attributes the filesystem supports. If mutable attributes are reported, the
-    /// harness must support [`fuchsia.io/Node.SetAttr`] and [`fuchsia.io/Node.UpdateAttributes`].
+    /// harness must support [`fuchsia.io/Node.UpdateAttributes`].
     supported_attributes fuchsia.io.NodeAttributesQuery;
 
     /// Directories support creating files, Rename, Link, and Unlink.

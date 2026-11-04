@@ -154,34 +154,6 @@ void FileConnection::Sync(SyncCompleter::Sync& completer) {
   });
 }
 
-#if FUCHSIA_API_LEVEL_AT_LEAST(28)
-void FileConnection::DeprecatedGetAttr(DeprecatedGetAttrCompleter::Sync& completer) {
-#else
-void FileConnection::GetAttr(GetAttrCompleter::Sync& completer) {
-#endif  // FUCHSIA_API_LEVEL_AT_LEAST(28)
-  if (!(rights() & fio::Rights::kGetAttributes)) {
-    completer.Reply(ZX_ERR_BAD_HANDLE, {});
-    return;
-  }
-  zx::result attrs = vnode()->GetAttributes();
-  if (attrs.is_ok()) {
-    completer.Reply(ZX_OK, attrs->ToIoV1NodeAttributes(*vnode()));
-  } else {
-    completer.Reply(attrs.error_value(), {});
-  }
-}
-
-#if FUCHSIA_API_LEVEL_AT_LEAST(28)
-void FileConnection::DeprecatedSetAttr(DeprecatedSetAttrRequestView request,
-                                       DeprecatedSetAttrCompleter::Sync& completer) {
-#else
-void FileConnection::SetAttr(SetAttrRequestView request, SetAttrCompleter::Sync& completer) {
-#endif  // FUCHSIA_API_LEVEL_AT_LEAST(28)
-  VnodeAttributesUpdate update =
-      VnodeAttributesUpdate::FromIo1(request->attributes, request->flags);
-  completer.Reply(Connection::NodeUpdateAttributes(update).status_value());
-}
-
 void FileConnection::GetAttributes(fio::wire::NodeGetAttributesRequest* request,
                                    GetAttributesCompleter::Sync& completer) {
   if (!(rights() & fuchsia_io::Rights::kGetAttributes)) {

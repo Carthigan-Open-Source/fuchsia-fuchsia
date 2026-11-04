@@ -101,34 +101,6 @@ impl<T: Symlink> Connection<T> {
                 trace::duration!("storage", "Symlink::Sync");
                 responder.send(Ok(()))?;
             }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::SymlinkRequest::DeprecatedGetAttr { responder } => {
-                // TODO(https://fxbug.dev/293947862): Restrict GET_ATTRIBUTES.
-                let (status, attrs) = crate::common::io2_to_io1_attrs(
-                    self.symlink.as_ref(),
-                    fio::Rights::GET_ATTRIBUTES,
-                )
-                .await;
-                responder.send(status, &attrs)?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::SymlinkRequest::GetAttr { responder } => {
-                // TODO(https://fxbug.dev/293947862): Restrict GET_ATTRIBUTES.
-                let (status, attrs) = crate::common::io2_to_io1_attrs(
-                    self.symlink.as_ref(),
-                    fio::Rights::GET_ATTRIBUTES,
-                )
-                .await;
-                responder.send(status, &attrs)?;
-            }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::SymlinkRequest::DeprecatedSetAttr { responder, .. } => {
-                responder.send(Status::ACCESS_DENIED.into_raw())?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::SymlinkRequest::SetAttr { responder, .. } => {
-                responder.send(Status::ACCESS_DENIED.into_raw())?;
-            }
             fio::SymlinkRequest::GetAttributes { query, responder } => {
                 async move {
                     match self.handle_get_attributes(query).await {

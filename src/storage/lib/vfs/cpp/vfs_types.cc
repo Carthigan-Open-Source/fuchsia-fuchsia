@@ -105,20 +105,6 @@ fio::OpenFlags RightsToOpenFlags(fio::Rights rights) {
   return flags;
 }
 
-fio::wire::NodeAttributes VnodeAttributes::ToIoV1NodeAttributes(const fs::Vnode& vnode) const {
-  // Filesystems that don't support hard links typically report a value of 1 for the link count.
-  constexpr uint64_t kDefaultLinkCount = 1;
-  return fio::wire::NodeAttributes{
-      .mode = mode.has_value() ? *mode
-                               : internal::GetPosixMode(vnode.GetProtocols(), vnode.GetAbilities()),
-      .id = id.value_or(fio::wire::kInoUnknown),
-      .content_size = content_size.value_or(0),
-      .storage_size = storage_size.value_or(0),
-      .link_count = link_count.value_or(kDefaultLinkCount),
-      .creation_time = creation_time.value_or(0),
-      .modification_time = modification_time.value_or(0)};
-}
-
 namespace internal {
 
 fio::Rights DownscopeRights(fio::Rights rights, VnodeProtocol protocol) {

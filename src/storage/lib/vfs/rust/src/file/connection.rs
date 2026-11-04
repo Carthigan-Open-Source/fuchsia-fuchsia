@@ -4,7 +4,6 @@
 
 use crate::common::{
     decode_extended_attribute_value, encode_extended_attribute_value, extended_attributes_sender,
-    io1_to_io2_attrs,
 };
 use crate::execution_scope::ExecutionScope;
 use crate::file::common::new_connection_validate_options;
@@ -603,52 +602,6 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
                     responder.send(this.file.sync(SyncMode::Normal).await.map_err(Status::into_raw))
                 }
                 .trace(trace::trace_future_args!("storage", "File::Sync"))
-                .await?;
-            }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::FileRequest::DeprecatedGetAttr { responder } => {
-                async move {
-                    let (status, attrs) =
-                        crate::common::io2_to_io1_attrs(this.file.as_ref(), this.options.rights)
-                            .await;
-                    responder.send(status, &attrs)
-                }
-                .trace(trace::trace_future_args!("storage", "File::GetAttr"))
-                .await?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::FileRequest::GetAttr { responder } => {
-                async move {
-                    let (status, attrs) =
-                        crate::common::io2_to_io1_attrs(this.file.as_ref(), this.options.rights)
-                            .await;
-                    responder.send(status, &attrs)
-                }
-                .trace(trace::trace_future_args!("storage", "File::GetAttr"))
-                .await?;
-            }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::FileRequest::DeprecatedSetAttr { flags, attributes, responder } => {
-                async move {
-                    let result = this
-                        .as_mut()
-                        .handle_update_attributes(io1_to_io2_attrs(flags, attributes))
-                        .await;
-                    responder.send(Status::result_into_raw(result))
-                }
-                .trace(trace::trace_future_args!("storage", "File::SetAttr"))
-                .await?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::FileRequest::SetAttr { flags, attributes, responder } => {
-                async move {
-                    let result = this
-                        .as_mut()
-                        .handle_update_attributes(io1_to_io2_attrs(flags, attributes))
-                        .await;
-                    responder.send(Status::result_into_raw(result))
-                }
-                .trace(trace::trace_future_args!("storage", "File::SetAttr"))
                 .await?;
             }
             fio::FileRequest::GetAttributes { query, responder } => {

@@ -220,38 +220,6 @@ impl<N: Node> Connection<N> {
                 trace::duration!("storage", "Node::Sync");
                 responder.send(Err(Status::NOT_SUPPORTED.into_raw()))?;
             }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::NodeRequest::DeprecatedGetAttr { responder } => {
-                async move {
-                    let (status, attrs) =
-                        crate::common::io2_to_io1_attrs(self.node.as_ref(), self.options.rights)
-                            .await;
-                    responder.send(status, &attrs)
-                }
-                .trace(trace::trace_future_args!("storage", "Node::GetAttr"))
-                .await?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::NodeRequest::GetAttr { responder } => {
-                async move {
-                    let (status, attrs) =
-                        crate::common::io2_to_io1_attrs(self.node.as_ref(), self.options.rights)
-                            .await;
-                    responder.send(status, &attrs)
-                }
-                .trace(trace::trace_future_args!("storage", "Node::GetAttr"))
-                .await?;
-            }
-            #[cfg(fuchsia_api_level_at_least = "28")]
-            fio::NodeRequest::DeprecatedSetAttr { flags: _, attributes: _, responder } => {
-                trace::duration!("storage", "Node::SetAttr");
-                responder.send(Status::BAD_HANDLE.into_raw())?;
-            }
-            #[cfg(not(fuchsia_api_level_at_least = "28"))]
-            fio::NodeRequest::SetAttr { flags: _, attributes: _, responder } => {
-                trace::duration!("storage", "Node::SetAttr");
-                responder.send(Status::BAD_HANDLE.into_raw())?;
-            }
             fio::NodeRequest::GetAttributes { query, responder } => {
                 async move {
                     if !self.options.rights.intersects(fio::Operations::GET_ATTRIBUTES) {

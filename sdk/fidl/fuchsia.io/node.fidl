@@ -56,28 +56,28 @@ type ExtendedAttributeValue = flexible resource union {
 type EmptyStruct = struct {};
 
 type NodeAttributesQuery = flexible bits : uint64 {
-    /// Requests [`NodeAttributes.protocols`].
+    /// Requests [`ImmutableNodeAttributes.protocols`].
     PROTOCOLS = 0x1;
 
-    /// Requests [`NodeAttributes.abilities`].
+    /// Requests [`ImmutableNodeAttributes.abilities`].
     ABILITIES = 0x2;
 
-    /// Requests [`NodeAttributes.content_size`].
+    /// Requests [`ImmutableNodeAttributes.content_size`].
     CONTENT_SIZE = 0x4;
 
-    /// Requests [`NodeAttributes.storage_size`].
+    /// Requests [`ImmutableNodeAttributes.storage_size`].
     STORAGE_SIZE = 0x8;
 
-    /// Requests [`NodeAttributes.link_count`].
+    /// Requests [`ImmutableNodeAttributes.link_count`].
     LINK_COUNT = 0x10;
 
-    /// Requests [`NodeAttributes.id`].
+    /// Requests [`ImmutableNodeAttributes.id`].
     ID = 0x20;
 
-    /// Requests [`NodeAttributes.creation_time`].
+    /// Requests [`MutableNodeAttributes.creation_time`].
     CREATION_TIME = 0x40;
 
-    /// Requests [`NodeAttributes.modification_time`].
+    /// Requests [`MutableNodeAttributes.modification_time`].
     MODIFICATION_TIME = 0x80;
 
     /// Posix attributes.
@@ -292,32 +292,6 @@ type NodeAttributes2 = struct {
 @available(removed=29)
 const NODE_PROTOCOL_NAME string = "fuchsia.io/Node";
 
-/// The fields of 'attributes' which are used to update the Node are indicated
-/// by the 'flags' argument.
-@strict_audit(bug="https://fxbug.dev/467128288", state="PENDING_REVIEW")
-type NodeAttributeFlags = strict bits : uint32 {
-    CREATION_TIME = 0x00000001;
-    MODIFICATION_TIME = 0x00000002;
-};
-
-/// NodeAttributes defines generic information about a filesystem node.
-type NodeAttributes = struct {
-    /// Protection bits and node type information describe in 'mode'.
-    mode uint32;
-    /// A filesystem-unique ID.
-    id uint64;
-    /// Node size, in bytes.
-    content_size uint64;
-    /// Space needed to store node (possibly larger than size), in bytes.
-    storage_size uint64;
-    /// Hard link count.
-    link_count uint64;
-    /// Time of creation (may be updated manually after creation) in ns since Unix epoch, UTC.
-    creation_time uint64;
-    /// Time of last modification in ns since Unix epoch, UTC.
-    modification_time uint64;
-};
-
 const MAX_FS_NAME_BUFFER uint64 = 32;
 
 /// Node defines the minimal interface for entities which can be accessed in a filesystem.
@@ -405,58 +379,6 @@ open protocol Node {
                 target SymlinkTarget;
             };
         }:optional;
-    });
-
-    /// Acquires information about the node.
-    ///
-    /// This method requires the [`Rights.GET_ATTRIBUTES`] right.
-    @available(replaced=28, renamed="DeprecatedGetAttr")
-    @selector("fuchsia.io1/Node.GetAttr")
-    strict GetAttr() -> (struct {
-        s zx.Result;
-        attributes NodeAttributes;
-    });
-
-    /// DEPRECATED - Use `Node.GetAttributes` instead.
-    ///
-    /// This method requires the [`Rights.GET_ATTRIBUTES`] right.
-    // TODO(https://fxbug.dev/324081103): Delete (don't just set removed=NEXT)  // NEVER_REPLACE_NEXT
-    // this method once we have no remaining out-of-tree callers, or when we
-    // drop support for API level 28.
-    @available(added=28, deprecated=HEAD, note="Use fuchsia.io/Node.GetAttributes instead.")
-    @selector("fuchsia.io1/Node.GetAttr")
-    strict DeprecatedGetAttr() -> (struct {
-        s zx.Result;
-        attributes NodeAttributes;
-    });
-
-    /// Updates information about the node.
-    ///
-    /// Returns `ZX_ERR_NOT_SUPPORTED` if any attributes specified by [`flags`] are not supported.
-    ///
-    /// This method requires following rights: `OpenFlags.RIGHT_WRITABLE`, otherwise returns
-    /// `ZX_ERR_BAD_HANDLE`.
-    @available(replaced=28, renamed="DeprecatedSetAttr")
-    @selector("fuchsia.io1/Node.SetAttr")
-    strict SetAttr(struct {
-        flags NodeAttributeFlags;
-        attributes NodeAttributes;
-    }) -> (struct {
-        s zx.Result;
-    });
-
-
-    /// DEPRECATED - Use `Node.UpdateAttributes` instead.
-    // TODO(https://fxbug.dev/324081103): Delete (don't just set removed=NEXT)  // NEVER_REPLACE_NEXT
-    // this method once  we have no remaining out-of-tree callers, or when we
-    // drop support for API level 28.
-    @available(added=28, deprecated=HEAD, note="Use fuchsia.io/Node.UpdateAttributes instead.")
-    @selector("fuchsia.io1/Node.SetAttr")
-    strict DeprecatedSetAttr(struct {
-        flags NodeAttributeFlags;
-        attributes NodeAttributes;
-    }) -> (struct {
-        s zx.Result;
     });
 
     /// Acquires the `Directory.Open` rights and flags used to access this file.
@@ -644,7 +566,7 @@ open protocol Node {
     strict GetAttributes(struct {
         /// Set the corresponding bit to one to query that particular attribute.
         ///
-        /// The elements here correspond one-to-one with [`NodeAttributes`].
+        /// The elements here correspond one-to-one with [`NodeAttributes2`].
         query NodeAttributesQuery;
     }) -> (NodeAttributes2) error zx.Status;
 
