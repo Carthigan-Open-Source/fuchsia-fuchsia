@@ -11,7 +11,6 @@ exports_files(
     visibility = ["//src/devices/lib/driver:__pkg__"],
 )
 
-# LINT.IfChange(driver_runtime_impl)
 fx_cc_library(
     name = "driver_runtime_impl",
     srcs = [
@@ -52,11 +51,13 @@ fx_cc_library(
         "//sdk/lib/driver/runtime:driver_runtime_testing",
         "//sdk/lib/fidl/cpp/wire",
         "//src/devices/lib/log",
-        "//src/zircon/lib/zircon:headers",
+        # In Bazel on Fuchsia, Zircon syscall headers come from //src/zircon/lib/zircon:headers.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/trace",
     ],
+    public_configs = [":include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         ":__subpackages__",
@@ -70,4 +71,3 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
-# LINT.ThenChange(BUILD.gn:driver_runtime_impl)
