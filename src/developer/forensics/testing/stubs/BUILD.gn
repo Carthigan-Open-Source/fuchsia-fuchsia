@@ -53,13 +53,13 @@ source_set("crash_reporter") {
   ]
 
   public_deps = [
-    ":fidl_server",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/fit",
+    "//src/developer/forensics/crash_reports:crash_reporter_internal",
     "//zircon/system/ulib/zx",
   ]
 
   deps = [
-    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fsl",
   ]

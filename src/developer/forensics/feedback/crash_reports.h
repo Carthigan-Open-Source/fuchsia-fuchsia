@@ -38,7 +38,7 @@ class CrashReports {
                feedback::AnnotationManager* annotation_manager,
                feedback_data::DataProviderInternal* data_provider, Options options);
 
-  fuchsia::feedback::CrashReporter* CrashReporter();
+  crash_reports::CrashReporter* CrashReporter();
   fuchsia::feedback::CrashReportingProductRegister* CrashRegister();
 
   void SetNetworkIsReachable(bool is_reachable);

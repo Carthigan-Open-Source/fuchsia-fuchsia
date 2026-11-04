@@ -31,10 +31,10 @@ source_set("reporter") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
     "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/sys/cpp",
+    "//src/developer/forensics/crash_reports:crash_reporter_internal",
     "//src/developer/forensics/feedback/reboot_log",
     "//src/developer/forensics/utils:errors",
     "//src/developer/forensics/utils/cobalt",
@@ -42,6 +42,8 @@ source_set("reporter") {
   ]
 
   deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/files",

@@ -5,9 +5,11 @@
 #ifndef SRC_DEVELOPER_FORENSICS_CRASH_REPORTS_CRASH_REPORTER_H_
 #define SRC_DEVELOPER_FORENSICS_CRASH_REPORTS_CRASH_REPORTER_H_
 
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <fuchsia/feedback/cpp/fidl.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async/dispatcher.h>
+#include <lib/fit/function.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <lib/zx/clock.h>
 
@@ -15,6 +17,7 @@
 #include <string>
 
 #include "src/developer/forensics/crash_reports/crash_register.h"
+#include "src/developer/forensics/crash_reports/crash_reporter_internal.h"
 #include "src/developer/forensics/crash_reports/crash_server.h"
 #include "src/developer/forensics/crash_reports/info/crash_reporter_info.h"
 #include "src/developer/forensics/crash_reports/info/info_context.h"
@@ -34,7 +37,7 @@
 namespace forensics {
 namespace crash_reports {
 
-class CrashReporter : public fuchsia::feedback::CrashReporter {
+class CrashReporter : public fuchsia::feedback::CrashReporter, public CrashReporterInternal {
  public:
   CrashReporter(async_dispatcher_t* dispatcher,
                 const std::shared_ptr<sys::ServiceDirectory>& services, timekeeper::Clock* clock,
@@ -55,6 +58,10 @@ class CrashReporter : public fuchsia::feedback::CrashReporter {
 
   // |fuchsia::feedback::CrashReporter|
   void FileReport(fuchsia::feedback::CrashReport report, FileReportCallback callback) override;
+
+  // |CrashReporterInternal|
+  void FileReportInternal(fuchsia_feedback::CrashReport report,
+                          FileReportInternalCallback callback) override;
 
  private:
   void File(fuchsia::feedback::CrashReport report, ProgramShortname program_shortname,

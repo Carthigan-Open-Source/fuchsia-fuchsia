@@ -10,6 +10,7 @@
 #include <lib/fit/function.h>
 #include <lib/zx/time.h>
 
+#include "src/developer/forensics/crash_reports/crash_reporter_internal.h"
 #include "src/developer/forensics/feedback/config.h"
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 #include "src/developer/forensics/last_reboot/last_reboot_info_provider.h"
@@ -30,7 +31,7 @@ class LastReboot {
   };
 
   LastReboot(async_dispatcher_t* dispatcher, cobalt::Logger* cobalt, RedactorBase* redactor,
-             fuchsia::feedback::CrashReporter* crash_reporter, Options options);
+             crash_reports::CrashReporterInternal* crash_reporter, Options options);
 
   fuchsia::feedback::LastRebootInfoProvider* LastRebootInfoProvider();
 

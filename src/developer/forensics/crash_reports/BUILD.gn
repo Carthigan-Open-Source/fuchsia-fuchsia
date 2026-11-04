@@ -52,6 +52,15 @@ source_set("crash_register") {
   ]
 }
 
+source_set("crash_reporter_internal") {
+  sources = [ "crash_reporter_internal.h" ]
+
+  public_deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/fit",
+  ]
+}
+
 source_set("crash_reporter") {
   sources = [
     "crash_reporter.cc",
@@ -62,6 +71,7 @@ source_set("crash_reporter") {
 
   public_deps = [
     ":crash_register",
+    ":crash_reporter_internal",
     ":crash_server",
     ":filing_result",
     ":log_tags",
@@ -87,6 +97,7 @@ source_set("crash_reporter") {
 
   deps = [
     ":constants",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_hlcpp_conversion",
     "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/utils/cobalt",

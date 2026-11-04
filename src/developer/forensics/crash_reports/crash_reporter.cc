@@ -4,6 +4,7 @@
 
 #include "src/developer/forensics/crash_reports/crash_reporter.h"
 
+#include <fidl/fuchsia.feedback/cpp/hlcpp_conversion.h>
 #include <fuchsia/mem/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/fit/defer.h>
@@ -206,6 +207,20 @@ void CrashReporter::FileReport(fuchsia::feedback::CrashReport report, FileReport
   }
 
   File(std::move(report), *program_shortname, /*is_hourly_snapshot=*/false, std::move(callback));
+}
+
+void CrashReporter::FileReportInternal(fuchsia_feedback::CrashReport report,
+                                       FileReportInternalCallback callback) {
+  // TODO(https://fxbug.dev/519297761): Remove the conversions once CrashReporter uses natural FIDL
+  // bindings.
+  FileReport(fidl::NaturalToHLCPP(std::move(report)),
+             [callback = std::move(callback)](CrashReporter_FileReport_Result result) mutable {
+               if (result.is_err()) {
+                 callback(fit::error(fidl::HLCPPToNatural(result.err())));
+               } else {
+                 callback(fit::ok(fidl::HLCPPToNatural(std::move(result.response().results))));
+               }
+             });
 }
 
 void CrashReporter::File(fuchsia::feedback::CrashReport report, ProgramShortname program_shortname,

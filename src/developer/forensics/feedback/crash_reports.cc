@@ -59,7 +59,7 @@ CrashReports::CrashReports(async_dispatcher_t* dispatcher,
                       &crash_server_, &report_store_, data_provider,
                       options.snapshot_collector_window_duration) {}
 
-fuchsia::feedback::CrashReporter* CrashReports::CrashReporter() { return &crash_reporter_; }
+crash_reports::CrashReporter* CrashReports::CrashReporter() { return &crash_reporter_; }
 
 fuchsia::feedback::CrashReportingProductRegister* CrashReports::CrashRegister() {
   return &crash_register_;

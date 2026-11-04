@@ -8,7 +8,6 @@
 #include <lib/fit/result.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
-#include <zircon/errors.h>
 
 #include <optional>
 #include <utility>
@@ -56,30 +55,31 @@ CrashReporter::~CrashReporter() {
       << ErrorMessage("is fatal", ToString(is_fatal_), ToString(expectations_.is_fatal));
 }
 
-void CrashReporter::FileReport(FileReportRequest& request, FileReportCompleter::Sync& completer) {
-  FX_CHECK(request.report().crash_signature().has_value());
-  FX_CHECK(request.report().attachments().has_value());
-  FX_CHECK(request.report().attachments()->size() == 1u);
+void CrashReporter::FileReportInternal(fuchsia_feedback::CrashReport report,
+                                       FileReportInternalCallback callback) {
+  FX_CHECK(report.crash_signature().has_value());
+  FX_CHECK(report.attachments().has_value());
+  FX_CHECK(report.attachments()->size() == 1u);
 
-  crash_signature_ = *request.report().crash_signature();
+  crash_signature_ = *report.crash_signature();
 
-  fuchsia_feedback::Attachment& attachment = request.report().attachments()->at(0);
+  fuchsia_feedback::Attachment& attachment = report.attachments()->at(0);
   if (!fsl::StringFromVmo(
           fsl::SizedVmo(std::move(attachment.value().vmo()), attachment.value().size()),
           &reboot_log_)) {
     FX_LOGS(ERROR) << "error parsing feedback log VMO as string";
-    completer.Reply(fit::error(fuchsia_feedback::FilingError::kInvalidArgsError));
+    callback(fit::error(fuchsia_feedback::FilingError::kInvalidArgsError));
     return;
   }
 
-  if (request.report().program_uptime().has_value()) {
-    uptime_ = zx::duration(*request.report().program_uptime());
+  if (report.program_uptime().has_value()) {
+    uptime_ = zx::duration(*report.program_uptime());
   } else {
     uptime_ = std::nullopt;
   }
 
-  if (request.report().is_fatal().has_value()) {
-    is_fatal_ = *request.report().is_fatal();
+  if (report.is_fatal().has_value()) {
+    is_fatal_ = *report.is_fatal();
   } else {
     is_fatal_ = std::nullopt;
   }
@@ -88,17 +88,17 @@ void CrashReporter::FileReport(FileReportRequest& request, FileReportCompleter::
   results.result(fuchsia_feedback::FilingSuccess::kReportUploaded);
   results.report_id("01234567890abcdef");
 
-  completer.Reply(fit::ok(std::move(results)));
+  callback(fit::ok(std::move(results)));
 }
 
-void CrashReporterAlwaysReturnsError::FileReport(FileReportRequest& request,
-                                                 FileReportCompleter::Sync& completer) {
-  completer.Reply(fit::error(fuchsia_feedback::FilingError::kInvalidArgsError));
+void CrashReporterAlwaysReturnsError::FileReportInternal(fuchsia_feedback::CrashReport report,
+                                                         FileReportInternalCallback callback) {
+  callback(fit::error(fuchsia_feedback::FilingError::kInvalidArgsError));
 }
 
-void CrashReporterNoFileExpected::FileReport(FileReportRequest& request,
-                                             FileReportCompleter::Sync& completer) {
-  FX_CHECK(false) << "No call to FileReport() expected";
+void CrashReporterNoFileExpected::FileReportInternal(fuchsia_feedback::CrashReport report,
+                                                     FileReportInternalCallback callback) {
+  FX_CHECK(false) << "No call to FileReportInternal() expected";
 }
 
 }  // namespace stubs
