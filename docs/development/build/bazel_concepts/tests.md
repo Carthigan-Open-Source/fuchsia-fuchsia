@@ -66,6 +66,24 @@ Hence, to define a Fuchsia-compatible host test in Bazel:
   also implement extra Fuchsia-specific features, which are critical for parsing
   test results in infra.
 
+- For C/C++ tests, `host_cc_test()` builds its binary with
+  `fx_cc_test_binary()` and adds nothing else to `host_test()`. To also run an
+  `fx_cc_test_binary()` that is already packaged as a device test on host, wrap
+  it with `host_test()` instead of defining a second binary from the same
+  sources, like a GN `test()` that is built in both the Fuchsia and host
+  toolchains:
+
+  ```starlark
+  load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+  load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+  host_test(
+      name = "foo_unittests_host_test",
+      binary = ":foo_unittests",
+      target_compatible_with = HOST_OS_CONSTRAINTS,
+  )
+  ```
+
 - Do **NOT** assume the execution location of a test binary (e.g. from
   `out/default`), as it is launched from a directory whose exact path is not
   predictable.

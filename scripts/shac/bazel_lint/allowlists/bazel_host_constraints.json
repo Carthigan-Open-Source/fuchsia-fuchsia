@@ -9,10 +9,6 @@
             "bug": "https://fxbug.dev/567965595"
         },
         {
-            "path": "build/bazel/rules/host_tests/host_cc_test.bzl",
-            "bug": "https://fxbug.dev/567965595"
-        },
-        {
             "path": "build/bazel/rules/host_tests/host_shac_test.bzl",
             "bug": "https://fxbug.dev/567965595"
         },

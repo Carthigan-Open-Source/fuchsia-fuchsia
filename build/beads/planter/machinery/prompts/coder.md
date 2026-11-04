@@ -195,13 +195,13 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **C++ test binaries**: Migrate GN `test("<name>")` and `cc_test_executable("<name>")` to
   `fx_cc_test_binary` (never `fx_cc_binary(testonly = True)`; set `disable_lto = False` only if GN
   set `disable_lto = false`). For a GN `test()` built on host (`:<name>($host_toolchain)` in a GN
-  group), add a Bazel `host_cc_test(name = "<name>_host_test", ...)`
-  (`//build/bazel/rules/host_tests:host_cc_test.bzl`) with the same compile and link attributes
-  (`srcs`, `deps`, `copts`, `defines`, ...; it takes no `build_flags` or `disable_lto`) and GN `args`
-  as `test_args`, exported as in **Exporting to CQ** (never wrap the `fx_cc_test_binary` in
-  `host_test()`), and a hand-written GN `host_test("<name>_host_test")` above the sentinel inside
-  `if (is_host)` (`binary_path = "$root_out_dir/<output_name>"`, `deps = [ ":<name>" ]`,
-  `target = get_label_info(":<name>", "label_with_toolchain")`), and point the GN group at it.
+  group), add a Bazel `host_test(name = "<name>_host_test", binary = ":<name>",
+  target_compatible_with = HOST_OS_CONSTRAINTS)` (`//build/bazel/rules/host_tests:host_test.bzl`)
+  wrapping the same `fx_cc_test_binary` (never a second binary from the same sources) with GN `args`
+  as `test_args`, exported as in **Exporting to CQ**, and a hand-written GN
+  `host_test("<name>_host_test")` above the sentinel inside `if (is_host)` (`binary_path =
+  "$root_out_dir/<output_name>"`, `deps = [ ":<name>" ]`, `target = get_label_info(":<name>",
+  "label_with_toolchain")`), and point the GN group at it.
 - **Custom `.cml` tests**: Only when a test needs a custom `.cml` or extra capability shards,
   unroll `fx_packaged_binary` (`install_root = "test/"` for `fx_cc_test_binary` when `.cml` uses
   `test/<bin>`) + `fx_component_manifest` (runner shard
@@ -210,14 +210,15 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `fx_test_component` + `fx_package(test_components = [...])` + `fx_test` (`max_log_severity` from
   `log_settings.max_severity`).
 - **Host tests**: Use `host_rustc_test` (including `ffx_plugin` unit tests via `crate = ":<name>"`
-  or `":<name>_args"`), `wrap_host_rust_test`, `host_cc_test` (C++), `host_py_test`,
+  or `":<name>_args"`), `wrap_host_rust_test`, `host_cc_test` (host-only C++), `host_py_test`,
   or `host_go_test`; map GN `args` to `test_args`. Stage `host_test_data` with
   `host_test_data_{files,map}` (`//build/bazel/rules/host_tests:host_test_data.bzl`,
-  `dest_dir = "..."`) in `test_data` (never `data`) on `host_rustc_test` and `host_cc_test`. bazel2gn
-  cannot translate `test_data`, so in dual builds mark the test target itself `# @bazel2gn:skip`
-  (condition 3; never skip `test_data` alone), export via the ancestor `test_suite`, drop unused GN
-  `host_test_data`, and update `#[cfg(test)]`/test-file `../../<dir>/...` or `current_exe()` paths to
-  one `<dest_dir>/...` path (no `.exists()` fallback).
+  `dest_dir = "..."`) in `test_data` (never `data`) on `host_rustc_test` and `host_cc_test` (`data`
+  on `host_test`). bazel2gn cannot translate `test_data`, so in dual builds mark a `host_rustc_test`
+  itself `# @bazel2gn:skip` (condition 3; never skip `test_data` alone; bazel2gn already ignores
+  `host_cc_test` and `host_test`), export via the ancestor `test_suite`, drop unused GN
+  `host_test_data`, and update `#[cfg(test)]`/test-file `../../<dir>/...` or `current_exe()` paths
+  to one `<dest_dir>/...` path (no `.exists()` fallback).
 - **Exporting to CQ**: Wire tests into the nearest ancestor `BUILD.bazel` `test_suite`
   (`target_tests` or `host_tests`; skip this when a check reports the test external-repo blocked
   (`external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or a `gn_build`

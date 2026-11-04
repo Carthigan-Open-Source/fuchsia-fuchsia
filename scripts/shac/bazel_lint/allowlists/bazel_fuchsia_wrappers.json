@@ -68,10 +68,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/rules/host_tests/host_cc_test.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/rules/host_tests/tests/cc/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

@@ -7,7 +7,7 @@
 import("//build/testing/host_test.gni")
 
 # The GN copy of the `zxc_host_unittests` Bazel host test. bazel2gn doesn't
-# translate `host_cc_test()` yet (https://fxbug.dev/574121341), and the
+# translate `host_test()` yet (https://fxbug.dev/574121341), and the
 # generated `cc_test_executable("zxc_unittests")` doesn't register a host test
 # by itself.
 if (is_host) {

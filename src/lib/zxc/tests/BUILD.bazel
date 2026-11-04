@@ -2,8 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
-load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
@@ -39,12 +40,9 @@ fx_test(
     visibility = ["//src/lib:__pkg__"],
 )
 
-host_cc_test(
+host_test(
     name = "zxc_host_unittests",
-    srcs = ["result_tests.cc"],
+    binary = ":zxc_unittests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/lib:__pkg__"],
-    deps = [
-        "//zircon/system/ulib/zx",
-        "//zircon/system/ulib/zxtest",
-    ],
 )

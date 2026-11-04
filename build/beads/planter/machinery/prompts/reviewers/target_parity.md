@@ -162,15 +162,18 @@ emit findings to re-litigate rules owned by passing checks:
    - C++ `test("<name>")` and `cc_test_executable()` must migrate to `fx_cc_test_binary` (reject
      `fx_cc_binary(testonly = True)` except the LTO-preserving `cc_test_executable()` case above);
      bazel2gn generates GN `cc_test_executable()`. A GN `test()`
-     that GN built on host also needs a Bazel `host_cc_test` (not `host_test()` wrapping the
-     `fx_cc_test_binary`) and a hand-written GN `host_test()` that runs the generated binary.
+     that GN built on host also needs a Bazel `host_test()` wrapping the same `fx_cc_test_binary`
+     (reject a `host_cc_test` that duplicates its sources) and a hand-written GN `host_test()` that
+     runs the generated binary.
    - Preserve `package_name`, `max_log_severity`, test `args` (`test_args` on `host_*_test`), and
      host vs. device execution. For host tests with `host_test_data`, stage files via
      `host_test_data_files`/`host_test_data_map` passed in `test_data` (never `data`) on
-     `host_rustc_test`, which is `# @bazel2gn:skip` in dual builds since bazel2gn cannot
-     translate `test_data`; flag such targets in `data`), accepting
-     minimal `#[cfg(test)]`/test-file edits that replace hardcoded GN `../../<pkg>/...` or
-     `current_exe()` paths with one `<dest_dir>/...` path (no `.exists()` fallback probing).
+     `host_rustc_test` and `host_cc_test`, or in `data` on `host_test`; `host_rustc_test` is
+     `# @bazel2gn:skip` in dual builds since bazel2gn cannot translate `test_data` (bazel2gn already
+     ignores `host_cc_test` and `host_test`); flag `host_rustc_test`/`host_cc_test` targets that
+     use `data`), accepting minimal `#[cfg(test)]`/test-file edits that replace hardcoded GN
+     `../../<pkg>/...` or `current_exe()` paths with one `<dest_dir>/...` path (no `.exists()`
+     fallback probing).
      Reject (`passed=false`) partial migrations that leave standalone GN tests or test packages
      above the sentinel due to unmigrated external dependencies.
    - **Valid `# @bazel2gn:skip` conditions on tests in Case 2**: Reject (`passed=false`)

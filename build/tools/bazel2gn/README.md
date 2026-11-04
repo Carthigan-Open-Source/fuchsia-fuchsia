@@ -353,9 +353,9 @@ so `bazel2gn` translates test rules too:
     `testonly = true` (`testonly = False` is an error) and
     `emit_tool_path = false`, and `disable_lto` passes through when explicitly
     set. Like the Bazel macro, it doesn't register a test. `bazel2gn` doesn't
-    translate `host_cc_test()` yet, so the GN copy of a C++ host test is a
-    hand-written GN `host_test()` that runs the generated binary, above the
-    sentinel.
+    translate `host_cc_test()` or `host_test()` yet, so the GN copy of a C++
+    host test is a hand-written GN `host_test()` that runs the generated
+    binary, above the sentinel.
 *   `rustc_test()` maps to GN `rustc_test()`. With `crate = ":<lib>"`, the
     crate must be defined in the same `BUILD.bazel`, and its `srcs`,
     `crate_root`, `edition`, `rustc_env`, `deps`, `proc_macro_deps`,

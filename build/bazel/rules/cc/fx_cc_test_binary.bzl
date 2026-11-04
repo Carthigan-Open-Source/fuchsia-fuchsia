@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Macro for defining a C++ binary that runs as a test once packaged."""
+"""Macro for defining a C/C++ test binary for device and/or host tests."""
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
@@ -44,12 +44,21 @@ def _fx_cc_test_binary_impl(
     )
 
 fx_cc_test_binary = macro(
-    doc = """Defines a C/C++ binary that runs as a test once packaged.
+    doc = """Defines a C/C++ test binary, for device and/or host tests.
 
     This is not a Bazel test rule: it builds a plain `cc_binary` (through
-    `fx_cc_binary()`). A test binary built for Fuchsia must run on a device, so
-    it only becomes a test once it is packaged with `fx_unittest_package()`,
-    `fx_unittest_component()`, or `fx_packaged_binary()` + `fx_test_component()`.
+    `fx_cc_binary()`), which only becomes a test once it is wrapped by a test
+    runner rule:
+
+    - For device tests, package it with `fx_unittest_package()`,
+      `fx_unittest_component()`, or `fx_packaged_binary()` +
+      `fx_test_component()`.
+    - For host tests, wrap it with `host_test(binary = ...)` and
+      `target_compatible_with = HOST_OS_CONSTRAINTS`, or use `host_cc_test()`
+      for a host-only test.
+
+    The same target can be used for both, like a GN `test()` that is built in
+    both the Fuchsia and host toolchains.
 
     Targets defined with `fx_cc_test_binary()` are always `testonly = True`, and
     are linked with `//build/config/lto:no-fat-lto-objects-linking` by default
