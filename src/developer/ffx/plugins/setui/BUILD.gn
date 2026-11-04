@@ -63,6 +63,9 @@ group("tests") {
 
     # Plugins migrated to Bazel define standalone unit test targets that are
     # not aggregated by `:ffx_setui_tests`.
+    "accessibility:tests",
+    "audio:tests",
+    "display:tests",
     "do_not_disturb:tests",
     "factory_reset:tests",
     "input:tests",
