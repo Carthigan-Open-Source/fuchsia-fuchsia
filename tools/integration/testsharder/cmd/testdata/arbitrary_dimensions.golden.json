@@ -51,14 +51,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "host_x64/foo.sh",
                     "gn_label": "//tools/other:foo(//build/toolchain/host_x64)",
                     "source_label": "//tools/other:foo",
@@ -182,14 +182,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "host_x64/bar.sh",
                     "gn_label": "//tools/other:bar(//build/toolchain/host_x64)",
                     "source_label": "//tools/other:bar",
@@ -304,14 +304,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "host_x64/bar.sh",
                     "gn_label": "//tools/other:bar(//build/toolchain/host_x64)",
                     "source_label": "//tools/other:bar",
@@ -397,14 +397,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "host_x64/foo.sh",
                     "gn_label": "//tools/other:foo(//build/toolchain/host_x64)",
                     "source_label": "//tools/other:foo",

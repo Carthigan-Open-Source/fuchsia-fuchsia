@@ -55,14 +55,14 @@
         ],
         "timeout_secs": 602,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/another-boot-test#meta/another-boot-test.cm",
                     "gn_label": "//src/something:another-boot-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//tools/other:another-boot-test",
@@ -196,14 +196,14 @@
         ],
         "timeout_secs": 602,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/boot-test#meta/boot-test.cm",
                     "gn_label": "//src/something:boot-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//tools/other:boot-test",

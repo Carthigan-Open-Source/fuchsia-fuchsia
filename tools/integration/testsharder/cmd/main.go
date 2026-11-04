@@ -7,6 +7,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -525,14 +527,15 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	if shards == nil {
-		shards = []*testsharder.Shard{}
-	}
-
-	encoder := json.NewEncoder(f)
 	// Use 4-space indents so golden files are compatible with `fx format-code`.
-	encoder.SetIndent("", "    ")
-	if err := encoder.Encode(&shards); err != nil {
+	encoder := jsontext.NewEncoder(f, jsontext.WithIndent("    "))
+	if err := jsonv2.MarshalEncode(
+		encoder,
+		&shards,
+		jsonv2.Deterministic(true),
+		json.FormatDurationAsNano(true),
+		json.OmitEmptyWithLegacySemantics(true),
+	); err != nil {
 		return fmt.Errorf("failed to encode shards: %v", err)
 	}
 

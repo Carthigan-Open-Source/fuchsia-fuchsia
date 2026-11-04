@@ -50,14 +50,14 @@
         ],
         "timeout_secs": 604,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-test#meta/unaffected-test.cm",
                     "gn_label": "//src/something:unaffected-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-test",
@@ -184,14 +184,14 @@
         ],
         "timeout_secs": 842,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-test#meta/affected-test.cm",
                     "gn_label": "//src/something:affected-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-test",
@@ -317,14 +317,14 @@
         ],
         "timeout_secs": 842,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/multiplied-affected-test#meta/multiplied-affected-test.cm",
                     "gn_label": "//src/something:multiplied-affected-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:multiplied-affected-test",

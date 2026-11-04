@@ -51,14 +51,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/bar#meta/bar.cm",
                     "gn_label": "//src/something:bar(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:bar",
@@ -183,14 +183,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/baz#meta/baz.cm",
                     "gn_label": "//src/something:baz(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:baz",
@@ -315,14 +315,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/foo#meta/foo.cm",
                     "gn_label": "//src/something:foo(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:foo",

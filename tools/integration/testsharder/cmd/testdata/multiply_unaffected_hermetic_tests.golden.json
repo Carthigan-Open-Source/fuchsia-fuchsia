@@ -55,14 +55,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-nonhermetic-test#meta/affected-nonhermetic-test.cm",
                     "gn_label": "//src/something:affected-nonhermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-nonhermetic-test",
@@ -182,9 +182,9 @@
         "summary": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-hermetic-test#meta/unaffected-hermetic-test.cm",
                     "gn_label": "//src/something:unaffected-hermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-hermetic-test",
@@ -210,9 +210,9 @@
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-hermetic-test#meta/unaffected-hermetic-test.cm",
                     "gn_label": "//src/something:unaffected-hermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-hermetic-test",
@@ -236,7 +236,7 @@
             ]
         },
         "expects_ssh": true,
-        "bot_dimensions": null,
+        "bot_dimensions": {},
         "build_metadata": {}
     },
     {
@@ -295,14 +295,14 @@
         ],
         "timeout_secs": 602,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-hermetic-multiplied-test#meta/unaffected-hermetic-multiplied-test.cm",
                     "gn_label": "//src/something:unaffected-hermetic-multiplied-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-hermetic-multiplied-test",

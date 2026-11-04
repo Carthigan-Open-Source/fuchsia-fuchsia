@@ -89,14 +89,14 @@
         ],
         "timeout_secs": 1814,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/fast1#meta/fast1.cm",
                     "gn_label": "//src/something:fast1(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:fast1",
@@ -114,9 +114,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/fast3#meta/fast3.cm",
                     "gn_label": "//src/something:fast3(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:fast3",
@@ -134,9 +134,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/fast2#meta/fast2.cm",
                     "gn_label": "//src/something:fast2(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:fast2",
@@ -261,14 +261,14 @@
         ],
         "timeout_secs": 1502,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/slow#meta/slow.cm",
                     "gn_label": "//src/something:slow(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:slow",

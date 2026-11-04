@@ -95,14 +95,14 @@
         ],
         "timeout_secs": 1206,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-test3#meta/affected-test3.cm",
                     "gn_label": "//src/something:affected-test3(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-test3",
@@ -120,9 +120,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-test1#meta/affected-test1.cm",
                     "gn_label": "//src/something:affected-test1(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-test1",
@@ -140,9 +140,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-test2#meta/affected-test2.cm",
                     "gn_label": "//src/something:affected-test2(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-test2",

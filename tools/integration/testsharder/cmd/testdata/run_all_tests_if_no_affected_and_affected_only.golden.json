@@ -76,14 +76,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-nonhermetic-test#meta/affected-nonhermetic-test.cm",
                     "gn_label": "//src/something:affected-nonhermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-nonhermetic-test",
@@ -105,9 +105,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-nonhermetic-test#meta/unaffected-nonhermetic-test.cm",
                     "gn_label": "//src/something:unaffected-nonhermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-nonhermetic-test",
@@ -261,14 +261,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/affected-hermetic-test#meta/affected-hermetic-test.cm",
                     "gn_label": "//src/something:affected-hermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:affected-hermetic-test",
@@ -290,9 +290,9 @@
                     "metadata": {}
                 },
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/unaffected-hermetic-test#meta/unaffected-hermetic-test.cm",
                     "gn_label": "//src/something:unaffected-hermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:unaffected-hermetic-test",

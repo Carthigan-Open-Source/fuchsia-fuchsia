@@ -54,14 +54,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/nonhermetic-test#meta/nonhermetic-test.cm",
                     "gn_label": "//src/something:nonhermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:nonhermetic-test",
@@ -193,14 +193,14 @@
         ],
         "timeout_secs": 0,
         "summary": {
-            "tests": null
+            "tests": []
         },
         "summary_if_skipped": {
             "tests": [
                 {
-                    "output_files": null,
+                    "output_files": [],
                     "output_dir": "",
-                    "cases": null,
+                    "cases": [],
                     "name": "fuchsia-pkg://fuchsia.com/hermetic-test#meta/hermetic-test.cm",
                     "gn_label": "//src/something:hermetic-test(//build/toolchain/fuchsia:x64)",
                     "source_label": "//src/something:hermetic-test",
