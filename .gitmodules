@@ -73,11 +73,6 @@
 	url = https://fuchsia.googlesource.com/third_party/dart-pkg
 	name = third_party/dart-pkg
 	ignore = all
-[submodule "third_party/double-conversion"]
-	path = third_party/double-conversion
-	url = https://fuchsia.googlesource.com/third_party/google/double-conversion
-	name = third_party/google/double-conversion
-	ignore = all
 [submodule "third_party/etnaviv_gpu_tests"]
 	path = third_party/etnaviv_gpu_tests
 	url = https://fuchsia.googlesource.com/third_party/etnaviv_gpu_tests
@@ -722,4 +717,9 @@
 	path = third_party/acpica/src
 	url = https://fuchsia.googlesource.com/third_party/acpica
 	name = third_party/acpica
+	ignore = all
+[submodule "third_party/double-conversion/src"]
+	path = third_party/double-conversion/src
+	url = https://fuchsia.googlesource.com/third_party/google/double-conversion
+	name = third_party/google/double-conversion
 	ignore = all
