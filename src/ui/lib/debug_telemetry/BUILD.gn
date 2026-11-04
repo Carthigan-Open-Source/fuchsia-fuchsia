@@ -6,8 +6,16 @@ import("//build/components.gni")
 import("//build/rust/rustc_library.gni")
 import("//tools/cmc/build/expect_includes.gni")
 
+expect_includes("gpu_includes") {
+  includes = [ "meta/gpu.shard.cml" ]
+}
+
 expect_includes("kernel_includes") {
   includes = [ "meta/kernel.shard.cml" ]
+}
+
+expect_includes("scenic_includes") {
+  includes = [ "meta/scenic.shard.cml" ]
 }
 
 expect_includes("all_includes") {
@@ -19,14 +27,21 @@ rustc_library("debug_telemetry") {
   with_unit_tests = true
 
   deps = [
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+    "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_rust",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
     "//sdk/rust/zx",
+    "//src/lib/diagnostics/hierarchy/rust",
+    "//src/lib/diagnostics/reader/rust",
+    "//src/lib/diagnostics/selectors",
+    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-fs",
     "//third_party/rust_crates:futures",
   ]
 
   test_deps = [
-    "//src/lib/fidl/rust/fidl",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
   ]
@@ -35,14 +50,26 @@ rustc_library("debug_telemetry") {
 
   sources = [
     "src/cpu.rs",
+    "src/gpu.rs",
     "src/lib.rs",
     "src/memory.rs",
+    "src/scenic.rs",
   ]
+}
+
+group("gpu") {
+  public_deps = [ ":debug_telemetry" ]
+  deps = [ ":gpu_includes" ]
 }
 
 group("kernel") {
   public_deps = [ ":debug_telemetry" ]
   deps = [ ":kernel_includes" ]
+}
+
+group("scenic") {
+  public_deps = [ ":debug_telemetry" ]
+  deps = [ ":scenic_includes" ]
 }
 
 group("all") {
