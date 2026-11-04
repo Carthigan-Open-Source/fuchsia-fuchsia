@@ -57,7 +57,7 @@ impl PackageFetcher {
     ///   2. a Self that enables pushing work onto the queue
     pub(crate) fn new(
         max_concurrency: usize,
-        package_index: Arc<async_lock::RwLock<crate::index::PackageIndex>>,
+        package_index: Arc<crate::index::PackageIndex>,
         blobfs_client: blobfs::Client,
         blob_fetcher: crate::blob_fetcher::BlobFetcher,
         root_dir_factory: crate::root_dir::RootDirFactory,
@@ -145,7 +145,7 @@ async fn fetch(
     pkg_id: fuchsia_hash::Hash,
     blob_source: http::Uri,
     gc_protection: fpkg::GcProtection,
-    package_index: &async_lock::RwLock<crate::index::PackageIndex>,
+    package_index: &crate::index::PackageIndex,
     blobfs_client: &blobfs::Client,
     blob_fetcher: &crate::blob_fetcher::BlobFetcher,
     root_dir_factory: &crate::root_dir::RootDirFactory,
@@ -160,7 +160,7 @@ async fn fetch(
         "hash" => pkg_id.to_string().as_str(),
         "gc_protection" => format!("{gc_protection:?}").as_str()
     );
-    let gc_guard = package_index.write().await.start_writing(pkg_id, gc_protection);
+    let gc_guard = package_index.start_writing(pkg_id, gc_protection).await;
     let fetch_ret = fetch_impl(
         pkg_id,
         blob_source,
@@ -174,7 +174,7 @@ async fn fetch(
         trace_id,
     )
     .await;
-    let stop_ret = package_index.write().await.stop_writing(gc_guard);
+    let stop_ret = package_index.stop_writing(gc_guard).await;
     match (fetch_ret, stop_ret) {
         (fetch_ret, Ok(())) => fetch_ret,
         (Ok(_), Err(e)) => Err(Error::ClearWritingIndex(e)),
@@ -188,7 +188,7 @@ async fn fetch(
 async fn fetch_impl(
     pkg_id: fuchsia_merkle::Hash,
     blob_source: http::Uri,
-    package_index: &async_lock::RwLock<crate::index::PackageIndex>,
+    package_index: &crate::index::PackageIndex,
     gc_protection: fpkg::GcProtection,
     blobfs_client: &blobfs::Client,
     blob_fetcher: &crate::blob_fetcher::BlobFetcher,
@@ -244,9 +244,8 @@ async fn fetch_impl(
             .collect::<HashSet<_>>();
         all_blobs.extend(&subpackages);
         let () = package_index
-            .write()
-            .await
             .add_blobs(pkg_id, subpackages.clone(), gc_protection)
+            .await
             .map_err(Error::ProtectBlobs)?;
         for sub in subpackages {
             if queued.insert(sub) {
@@ -256,9 +255,8 @@ async fn fetch_impl(
         }
         let content = root_dir.external_file_hashes().copied().collect::<HashSet<_>>();
         let () = package_index
-            .write()
-            .await
             .add_blobs(pkg_id, content.clone(), gc_protection)
+            .await
             .map_err(Error::ProtectBlobs)?;
         let mut missing_content = vec![];
         {
@@ -284,7 +282,7 @@ async fn fetch_impl(
         }
         ret.get_or_insert(root_dir);
     }
-    let () = package_index.write().await.complete_retained_blobs(pkg_id, all_blobs);
+    let () = package_index.complete_retained_blobs(pkg_id, all_blobs).await;
     let root_dir = ret.expect("queue starts with an entry");
     Ok(match gc_protection {
         fpkg::GcProtection::Retained => MaybeCachedRootDir::Uncached(Arc::new(root_dir)),

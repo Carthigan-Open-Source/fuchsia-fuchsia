@@ -78,9 +78,22 @@ impl RetainedIndex {
         true
     }
 
+    /// Merges the blobs known to `other` into the packages that this index also tracks.
+    pub fn add_known_blobs(&mut self, other: Self) {
+        for (meta_hash, blobs) in other.packages {
+            let _: bool = self.merge_blobs(&meta_hash, blobs);
+        }
+    }
+
     /// Whether all required blobs of `meta_hash` have been determined.
     pub fn has_complete_blobs(&self, meta_hash: &Hash) -> bool {
         self.packages.get(meta_hash).is_some_and(RequiredBlobs::is_complete)
+    }
+
+    /// The packages whose required blobs have not all been determined yet, e.g. because their
+    /// meta.far or a subpackage's meta.far was not available when they were added.
+    pub fn packages_with_partial_blobs(&self) -> impl Iterator<Item = Hash> {
+        self.packages.iter().filter_map(|(hash, blobs)| blobs.is_partial().then_some(*hash))
     }
 
     /// Replaces this retained index instance with other, populating other's blob sets
@@ -339,7 +352,35 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn has_complete_blobs_checks_completeness() {
+    fn add_known_blobs_extends_tracked_packages_only_and_merges_completeness() {
+        let mut index = RetainedIndex::from_packages(hashmap! {
+            hash(0) => RequiredBlobs::Partial(HashSet::from_iter([hash(31)])),
+            hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
+            hash(2) => RequiredBlobs::Complete(HashSet::from_iter([hash(20)])),
+            hash(3) => RequiredBlobs::Partial(HashSet::new()),
+        });
+
+        index.add_known_blobs(RetainedIndex::from_packages(hashmap! {
+            hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(30)])),
+            hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(11)])),
+            hash(2) => RequiredBlobs::Partial(HashSet::from_iter([hash(21)])),
+            hash(3) => RequiredBlobs::Partial(HashSet::new()),
+            hash(4) => RequiredBlobs::Complete(HashSet::from_iter([hash(40)])),
+        }));
+
+        assert_eq!(
+            index,
+            RetainedIndex::from_packages(hashmap! {
+                hash(0) => RequiredBlobs::Complete(HashSet::from_iter([hash(30), hash(31)])),
+                hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(10), hash(11)])),
+                hash(2) => RequiredBlobs::Complete(HashSet::from_iter([hash(20), hash(21)])),
+                hash(3) => RequiredBlobs::Partial(HashSet::new()),
+            })
+        );
+    }
+
+    #[fuchsia::test]
+    fn packages_with_partial_blobs_excludes_complete_packages() {
         let index = RetainedIndex::from_packages(hashmap! {
             hash(0) => RequiredBlobs::Partial(HashSet::new()),
             hash(1) => RequiredBlobs::Complete(HashSet::new()),
@@ -352,6 +393,10 @@ mod tests {
         assert!(index.has_complete_blobs(&hash(2)));
         assert!(!index.has_complete_blobs(&hash(3)));
         assert!(!index.has_complete_blobs(&hash(4)));
+        assert_eq!(
+            HashSet::<Hash>::from_iter(index.packages_with_partial_blobs()),
+            HashSet::from([hash(0), hash(3)])
+        );
     }
 
     #[test]

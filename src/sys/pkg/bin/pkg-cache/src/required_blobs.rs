@@ -30,8 +30,18 @@ impl RequiredBlobs {
         }
     }
 
+    pub(crate) fn into_hashes(self) -> HashSet<Hash> {
+        match self {
+            Self::Partial(hashes) | Self::Complete(hashes) => hashes,
+        }
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         matches!(self, Self::Complete(_))
+    }
+
+    pub(crate) fn is_partial(&self) -> bool {
+        matches!(self, Self::Partial(_))
     }
 
     /// Merges `other` into `self`, unioning their blob sets and marking `self` `Complete` if either
