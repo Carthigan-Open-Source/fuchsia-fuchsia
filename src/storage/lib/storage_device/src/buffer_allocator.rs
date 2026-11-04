@@ -334,11 +334,6 @@ impl BufferAllocator {
         &self.source
     }
 
-    /// Takes the buffer source from the allocator and consumes the allocator.
-    pub fn take_buffer_source(self) -> BufferSource {
-        self.source
-    }
-
     /// Returns an identifier for this allocator based on its memory address.
     pub fn identifier(&self) -> usize {
         std::ptr::from_ref(self).addr()

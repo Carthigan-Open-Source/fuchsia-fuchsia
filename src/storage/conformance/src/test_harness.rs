@@ -117,15 +117,6 @@ impl TestHarness {
         }
     }
 
-    /// Returns the abilities [`io_test::Symlink`] objects should have for the harness.
-    pub fn supported_symlink_abilities(&self) -> fio::Abilities {
-        let mut abilities = fio::Abilities::GET_ATTRIBUTES;
-        if self.supports_mutable_attrs() {
-            abilities |= fio::Abilities::UPDATE_ATTRIBUTES;
-        }
-        abilities
-    }
-
     /// Returns true if the harness supports at least one mutable attribute, false otherwise.
     ///
     /// *NOTE*: To allow testing the [`fio::NodeProxy::update_attributes`] method, harnesses that

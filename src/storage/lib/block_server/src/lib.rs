@@ -1725,15 +1725,6 @@ impl Operation {
         Ok(None)
     }
 
-    /// Returns true if the specified write flags are set.
-    pub fn has_write_flag(&self, value: WriteFlags) -> bool {
-        if let Operation::Write { options, .. } = self {
-            options.flags.contains(value)
-        } else {
-            false
-        }
-    }
-
     /// Removes `value` from the request's write flags and returns true if the flag was set.
     pub fn take_write_flag(&mut self, value: WriteFlags) -> bool {
         if let Operation::Write { options, .. } = self {

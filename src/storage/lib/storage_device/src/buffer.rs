@@ -642,11 +642,6 @@ impl<'a> MutableBufferRef<'a> {
             trusted: self.trusted,
         }
     }
-
-    /// Consumes this reference and returns a mutable pointer slice.
-    pub fn into_mut_ptr_slice(self) -> MutPtrByteSlice<'a> {
-        self.slice
-    }
 }
 
 /// An iterator over slice chunks of a `BufferRef`.

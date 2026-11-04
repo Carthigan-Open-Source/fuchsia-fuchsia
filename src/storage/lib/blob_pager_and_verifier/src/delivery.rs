@@ -32,11 +32,6 @@ impl<'a> UnverifiedPages<'a> {
         self.slice.len()
     }
 
-    /// Returns the length of the payload in pages.
-    pub fn len_in_pages(&self) -> usize {
-        self.slice.len() / (zx::system_get_page_size() as usize)
-    }
-
     /// Returns the byte offset within the shared delivery VMO.
     pub fn delivery_offset(&self) -> u64 {
         self.delivery_offset

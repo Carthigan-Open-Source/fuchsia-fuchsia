@@ -11,93 +11,11 @@ use fidl_fuchsia_io as fio;
 use fuchsia_sync::Mutex;
 use smallvec::SmallVec;
 use std::ops::{ControlFlow, Range};
-use syncio::zxio_node_attributes_t;
 use zerocopy::FromBytes;
 
 // Re-exported because they appear in the public `SyncIo` trait signatures, so that implementors
 // outside of Starnix don't need to depend on `syncio` directly.
 pub use syncio::{AllocateMode, XattrSetMode, zxio_fsverity_descriptor_t};
-
-/// Converts FIDL attributes to `zxio_node_attributes_t`.
-///
-/// NOTE: This does not work for _all_ attributes e.g. fsverity options and root hash.
-fn zxio_attr_from_fidl(
-    mutable: &fio::MutableNodeAttributes,
-    immutable: &fio::ImmutableNodeAttributes,
-) -> zxio_node_attributes_t {
-    let mut out_attr = zxio_node_attributes_t::default();
-    if let Some(protocols) = immutable.protocols {
-        out_attr.protocols = protocols.bits();
-        out_attr.has.protocols = true;
-    }
-    if let Some(abilities) = immutable.abilities {
-        out_attr.abilities = abilities.bits();
-        out_attr.has.abilities = true;
-    }
-    if let Some(id) = immutable.id {
-        out_attr.id = id;
-        out_attr.has.id = true;
-    }
-    if let Some(content_size) = immutable.content_size {
-        out_attr.content_size = content_size;
-        out_attr.has.content_size = true;
-    }
-    if let Some(storage_size) = immutable.storage_size {
-        out_attr.storage_size = storage_size;
-        out_attr.has.storage_size = true;
-    }
-    if let Some(link_count) = immutable.link_count {
-        out_attr.link_count = link_count;
-        out_attr.has.link_count = true;
-    }
-    if let Some(creation_time) = mutable.creation_time {
-        out_attr.creation_time = creation_time;
-        out_attr.has.creation_time = true;
-    }
-    if let Some(modification_time) = mutable.modification_time {
-        out_attr.modification_time = modification_time;
-        out_attr.has.modification_time = true;
-    }
-    if let Some(access_time) = mutable.access_time {
-        out_attr.access_time = access_time;
-        out_attr.has.access_time = true;
-    }
-    if let Some(mode) = mutable.mode {
-        out_attr.mode = mode;
-        out_attr.has.mode = true;
-    }
-    if let Some(uid) = mutable.uid {
-        out_attr.uid = uid;
-        out_attr.has.uid = true;
-    }
-    if let Some(gid) = mutable.gid {
-        out_attr.gid = gid;
-        out_attr.has.gid = true;
-    }
-    if let Some(rdev) = mutable.rdev {
-        out_attr.rdev = rdev;
-        out_attr.has.rdev = true;
-    }
-    if let Some(change_time) = immutable.change_time {
-        out_attr.change_time = change_time;
-        out_attr.has.change_time = true;
-    }
-    if let Some(casefold) = mutable.casefold {
-        out_attr.casefold = casefold;
-        out_attr.has.casefold = true;
-    }
-    if let Some(verity_enabled) = immutable.verity_enabled {
-        out_attr.fsverity_enabled = verity_enabled;
-        out_attr.has.fsverity_enabled = true;
-    }
-    if let Some(policy) = mutable.encryption_policy {
-        out_attr.encryption_policy.key_identifier = policy.key_identifier;
-        out_attr.encryption_policy.flags = policy.flags.bits();
-        out_attr.has.encryption_policy = true;
-    }
-    out_attr
-}
-
 /// A handle to an open directory connection for iterating over directory entries.
 ///
 /// Readdir is a stateful operation, unlike all the other file and directory operations handled by
@@ -139,12 +57,9 @@ pub trait Factory<T> {
     fn create_symlink(self, io: T, info: fio::SymlinkInfo) -> Self::Result;
 }
 
-/// Waits for the fuchsia.io `OnRepresentation` event and then uses the factory to create an an
-/// appropriate object.  This returns attributes (as requested by the corresponding `open` call)
+/// Waits for the fuchsia.io `OnRepresentation` event and then uses the factory to create an
+/// appropriate object. This returns attributes (as requested by the corresponding `open` call)
 /// that are present in the `OnRepresentation` event.
-///
-/// NOTE: The attributes returned are not comprehensive.  Check `zxio_attr_from_fidl` above for
-/// supported attributes.
 pub fn create_with_on_representation<F: Factory<RemoteIo>>(
     proxy: fio::NodeSynchronousProxy,
     factory: F,
@@ -357,17 +272,6 @@ impl RemoteIo {
         let (client_end, server_end) = zx::Channel::create();
         self.proxy.clone(server_end.into()).map_err(|_| zx::Status::IO)?;
         Ok(client_end.into())
-    }
-
-    /// Returns attributes mapped to `zxio_node_attributes_t`.
-    ///
-    /// NOTE: Not all attributes are supported. See `zxio_attr_from_fidl` above for supported
-    /// attributes.
-    pub fn attr_get_zxio(
-        &self,
-        query: fio::NodeAttributesQuery,
-    ) -> Result<zxio_node_attributes_t, zx::Status> {
-        self.attr_get(query).map(|(m, i)| zxio_attr_from_fidl(&m, &i))
     }
 
     fn cast_proxy<T: From<zx::Channel> + Into<zx::NullableHandle>>(&self) -> zx::Unowned<'_, T> {
