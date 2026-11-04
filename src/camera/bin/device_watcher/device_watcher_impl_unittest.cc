@@ -118,6 +118,9 @@ class DeviceEventHandler : public fidl::AsyncEventHandler<fuchsia_camera3::Devic
 
 class DeviceWatcherImplTest : public gtest::TestLoopFixture {
  protected:
+  // Whether the camera is there when the watcher's first scan completes. If not, tests add it.
+  virtual bool CameraPresentAtFirstScan() const { return true; }
+
   void SetUp() override {
     ASSERT_EQ(camera_loop_.StartThread("fake-camera"), ZX_OK);
 
@@ -137,7 +140,9 @@ class DeviceWatcherImplTest : public gtest::TestLoopFixture {
         });
     ASSERT_TRUE(watcher.is_ok());
     watcher_ = watcher.take_value();
-    watcher_->AddDeviceByPath(kDevicePath);
+    if (CameraPresentAtFirstScan()) {
+      watcher_->AddDeviceByPath(kDevicePath);
+    }
     watcher_->UpdateClients();
 
     auto client = fidl::Endpoints<fuchsia_camera3::DeviceWatcher>::Create();
@@ -293,6 +298,31 @@ TEST_F(DeviceWatcherImplTest, ResetsRelaunchAttemptsWhenDeviceIsReAdded) {
 
   RunLoopFor(zx::min(10));
   EXPECT_EQ(realm_.created_children().size(), 8u);
+}
+
+class DeviceWatcherImplLateCameraTest : public DeviceWatcherImplTest {
+ protected:
+  bool CameraPresentAtFirstScan() const override { return false; }
+};
+
+TEST_F(DeviceWatcherImplLateCameraTest, ReportsCameraAddedAfterFirstScan) {
+  // The first scan found no camera.
+  Watch();
+  RunLoopUntilIdle();
+  ASSERT_FALSE(watch_pending_);
+  EXPECT_TRUE(events_.empty());
+
+  // The camera driver comes up after the first scan, as it can at boot. The pending WatchDevices
+  // call returns with the camera, instead of waiting for some later device change.
+  Watch();
+  RunLoopUntilIdle();
+  ASSERT_TRUE(watch_pending_);
+  watcher_->AddDeviceByPath(kDevicePath);
+  RunLoopUntilIdle();
+  ASSERT_FALSE(watch_pending_);
+  ASSERT_EQ(events_.size(), 1u);
+  EXPECT_EQ(events_[0].Which(), Tag::kAdded);
+  EXPECT_EQ(realm_.created_children(), std::vector<std::string>{kChildName});
 }
 
 }  // namespace

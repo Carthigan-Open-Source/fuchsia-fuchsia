@@ -189,6 +189,11 @@ void DeviceWatcherImpl::AddDeviceByPath(const std::string& path) {
                                           << ". This device will not be exposed to clients.";
     return;
   }
+
+  // Clients that connect before the first scan completes are queued until UpdateClients(), so this
+  // only reaches clients when the camera appears after that scan, e.g. because its driver started
+  // late. Their pending WatchDevices calls return with the new camera.
+  NotifyClients();
 }
 
 fpromise::result<PersistentDeviceId, zx_status_t> DeviceWatcherImpl::AddMipiCsiDevice(
