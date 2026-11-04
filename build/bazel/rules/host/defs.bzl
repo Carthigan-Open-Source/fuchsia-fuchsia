@@ -9,6 +9,7 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/host:fx_host_tool.bzl", _fx_host_tool = "fx_host_tool", _fx_script_host_tool = "fx_script_host_tool")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_binary")
 
 # Use with the `target_compatible_with` attribute to declare that a target
@@ -168,3 +169,6 @@ rustc_binary_host_tool = macro(
         ),
     },
 )
+
+fx_host_tool = _fx_host_tool
+fx_script_host_tool = _fx_script_host_tool
