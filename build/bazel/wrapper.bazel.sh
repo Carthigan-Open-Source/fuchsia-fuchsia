@@ -100,68 +100,7 @@ readonly _PREBUILT_PYTHON3="${_PREBUILT_PYTHON_DIR}/bin/python3"
 # installed (Bazel would complain otherwise with an error).
 export BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 
-# Determines the command used in this invocation, and separate arguments
-# that follow a -- from the rest, so we can inject extra arguments
-# *before* it, as this is crucial to properly wrap invocations such
-# as `bazel run <config_args> -- <target> <cmd_args>`.
-#
-# This sets the following global variable:
-#
-# _BAZEL_COMMAND: The bazel command (e.g. "version", "info" or "build")
-# _BAZEL_PRE_COMMAND_ARGS: All options that appear before the command
-# _BAZEL_POST_COMMAND_ARGS: All options that appear after the command,
-#     up to -- if provided.
-# _BAZEL_REST_ARGS: Empty list, or "--" followed by other arguments that
-#     follow it.
-#
-function parse_bazel_command () {
-  _BAZEL_COMMAND=
-  _BAZEL_PRE_COMMAND_ARGS=()
-  _BAZEL_POST_COMMAND_ARGS=()
-  _BAZEL_REST_ARGS=()
-
-  while [[ "${#@}" -gt 0 ]]; do
-    case "$1" in
-      --)
-       _BAZEL_REST_ARGS=("$@")
-       break
-       ;;
-      -*)
-       if [[ -z "${_BAZEL_COMMAND}" ]]; then
-         _BAZEL_PRE_COMMAND_ARGS+=("$1")
-       else
-         _BAZEL_POST_COMMAND_ARGS+=("$1")
-       fi
-       ;;
-      *)
-       if [[ -z "${_BAZEL_COMMAND}" ]]; then
-         _BAZEL_COMMAND="$1"
-       else
-         _BAZEL_POST_COMMAND_ARGS+=("$1")
-       fi
-       ;;
-    esac
-    shift
-  done
-}
-
-parse_bazel_command "$@"
-
-# The original invocation without -- and the args that follow it.
-_BAZEL_DIRECT_ARGS=(
-    "${_BAZEL_PRE_COMMAND_ARGS[@]}"
-    "${_BAZEL_COMMAND}"
-    "${_BAZEL_POST_COMMAND_ARGS[@]}"
-)
-
-# Make bazel_command_does_configuration non-empty when the current
-# Bazel command requires analysis / build configurations.
-bazel_command_does_configuration=
-case "${_BAZEL_COMMAND}" in
-  cquery | aquery | build | run | test | vendor)
-      bazel_command_does_configuration=true
-      ;;
-esac
+_BAZEL_PRE_COMMAND_ARGS=()
 
 # We generate our own invocation id, to make it easier to propagate its value
 # to sub-build invocations.
@@ -172,10 +111,6 @@ if [[ -z "${RESULTSTORE_PARENT_BUILD_ID:-}" && -n "${FX_BUILD_UUID:-}" ]]; then
 else
   readonly RESULTSTORE_invocation_id="${RESULTSTORE_invocation_id:-$("${_PREBUILT_PYTHON3}" -S -c 'import uuid; print(uuid.uuid4())')}"
 fi
-
-# A list of extra Bazel arguments that must appear after the
-# command.
-_BAZEL_EXTRA_ARGS=()
 
 # The following step is sensitive to special environment variables:
 #   * per-invocation build metadata
@@ -234,23 +169,6 @@ ln -snf "${_BAZEL_INVOCATION_LOG_DIR_NAME}" "${_BAZEL_INVOCATION_LOG_PARENT}/rec
 # Note that _BAZEL_WORKSPACE is top_dir/workspace.
 ln -snf "${_BAZEL_INVOCATION_LOG_PARENT}" "${_BAZEL_WORKSPACE}/../bazel_logs"
 
-
-# Non-remote configuration permits use of a disk-cache, below.
-has_remote_config=
-for arg in "${_BAZEL_DIRECT_ARGS[@]}"
-do
-  # Check for infra and non-infra config variations to allow for local testing.
-  # "sponge" and "resultstore" come from 'build/bazel/remote_services.gni',
-  # and are added in 'build/bazel/bazel_action.gni'.
-  # TODO(https://fxbug.dev/445093719): This method doesn't work if the same
-  # configs are indirectly enabled.
-  case "$arg" in
-    --config=remote | --config=remote_cache_only)  # Remote build execution service
-      has_remote_config=true
-      ;;
-  esac
-done
-
 # In Corp environments with valid gcert credentials, use the credential helper
 # to automatically exchange LOAS for OAuth (Google Cloud Platform) tokens.
 # Note: --config=gcertauth is generated into _INVOCATION_BAZELRC when
@@ -292,20 +210,20 @@ _BAZEL_PRE_COMMAND_ARGS+=(
 # Except when running the 'vendor' command itself, include
 # .bazelrc arguments to enable the use of our custom
 # Bazel registry and vendor directory.
-if [[ "${_BAZEL_COMMAND}" != "vendor" ]]; then
+is_vendor_command=false
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    -*) ;;
+    vendor) is_vendor_command=true; break ;;
+    *) break ;;
+  esac
+done
+if [[ "$is_vendor_command" == "false" ]]; then
   _BAZEL_PRE_COMMAND_ARGS+=(
     --bazelrc="${_VENDORING_BAZELRC}"
   )
 fi
-
-# Add remote related arguments for configuration-sensitive commands.
-# It is likely that this is only required for commands that build artifacts
-# (i.e. build, run, test but not cquery and aquery) but err on the side of
-# caution.
-[[ -n "${bazel_command_does_configuration}" ]] &&
-  _BAZEL_EXTRA_ARGS+=(
-    --config=_profiling
-  )
 
 # Setting $USER so `bazel` won't fail in environments with fake UIDs. Even if
 # the USER is not actually used. See https://fxbug.dev/42063551#c9.
@@ -360,13 +278,7 @@ _bazel_command=(
     "${_bazel_env[@]}"
     "${_bazel_exec}"
     "${_BAZEL_PRE_COMMAND_ARGS[@]}"
-)
-# When "${BAZEL_COMMAND} is empty, do not add it nor _BAZEL_EXTRA_ARGS to _bazel_command,
-[[ -n "${_BAZEL_COMMAND}" ]] && _bazel_command+=("${_BAZEL_COMMAND}" "${_BAZEL_EXTRA_ARGS[@]}")
-
-_bazel_command+=(
-    "${_BAZEL_POST_COMMAND_ARGS[@]}"
-    "${_BAZEL_REST_ARGS[@]}"
+    "$@"
 )
 
 # Save the final invocation to a log file.

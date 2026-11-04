@@ -137,6 +137,10 @@ def _log_options_bazelrc(log_dir: Path) -> Iterable[str]:
     yield f"common --experimental_workspace_rules_log_file={workspace_log}"
     yield f"common:exec_log --execution_log_compact_file={exec_log}"
     yield f"common:_profiling --profile={profile_log}"
+    yield "build --config=_profiling"
+    yield "aquery --config=_profiling"
+    yield "cquery --config=_profiling"
+    yield "vendor --config=_profiling"
 
 
 def generate_invocation(

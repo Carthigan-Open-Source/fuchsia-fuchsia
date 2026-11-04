@@ -410,6 +410,22 @@ class GenerateInvocationTest(unittest.TestCase):
             "common:_profiling --profile=/tmp/fake/log_dir/command.profile.gz",
             config.bazelrc_lines,
         )
+        self.assertIn(
+            "build --config=_profiling",
+            config.bazelrc_lines,
+        )
+        self.assertIn(
+            "aquery --config=_profiling",
+            config.bazelrc_lines,
+        )
+        self.assertIn(
+            "cquery --config=_profiling",
+            config.bazelrc_lines,
+        )
+        self.assertIn(
+            "vendor --config=_profiling",
+            config.bazelrc_lines,
+        )
 
 
 class MainEnvWrapperTest(unittest.TestCase):
