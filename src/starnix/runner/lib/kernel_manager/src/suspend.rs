@@ -394,19 +394,27 @@ fn process_resume_priority(process: &zx::Process) -> u8 {
 }
 
 fn process_resume_priority_for_name(name: &[u8]) -> u8 {
-    if contains_subslice(name, b"starnix_kernel") {
-        4
-    } else if contains_subslice(name, b"suspend-service")
-        || contains_subslice(name, b"android.system.suspend")
-    {
-        3
-    } else if contains_subslice(name, b"system_server") {
-        2
-    } else if contains_subslice(name, b"surfaceflinger") {
-        1
-    } else {
-        0
+    macro_rules! b {
+        ($val:expr) => {
+            $val as &[u8]
+        };
     }
+    const PRIORITIES: &[&[&[u8]]] = &[
+        &[b!(b"starnix_kernel")],
+        &[b!(b"suspend-service"), b!(b"android.system.suspend")],
+        &[b!(b"system_server")],
+        &[b!(b"surfaceflinger")],
+    ];
+    let mut priority: u8 = PRIORITIES.len() as u8;
+    for processes in PRIORITIES {
+        for process in *processes {
+            if contains_subslice(name, process) {
+                return priority;
+            }
+        }
+        priority -= 1;
+    }
+    return priority;
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
