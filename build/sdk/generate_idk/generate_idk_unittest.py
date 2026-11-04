@@ -887,6 +887,67 @@ class GenerateIdkTests(unittest.TestCase):
                 generate_idk.MergedIDK().merge_with(a).merge_with(b)
             self.assertIn("Multiple non-identical files", str(e.exception))
 
+    def test_create_relative_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as dir:
+            d = pathlib.Path(dir)
+            src = d / "src" / "lib" / "foo.h"
+            src.parent.mkdir(parents=True)
+            src.write_text("foo")
+
+            dest = d / "idk" / "pkg" / "foo" / "foo.h"
+            dest.parent.mkdir(parents=True)
+            generate_idk.create_relative_symlink(dest, src)
+
+            self.assertEqual(
+                dest.readlink(), pathlib.Path("../../../src/lib/foo.h")
+            )
+            self.assertEqual(dest.read_text(), "foo")
+
+    def test_create_relative_symlink_resolves_symlinked_src(self) -> None:
+        # The source may be a symlink itself, like the files in
+        # sdk/exported/bazel_internal_only. The IDK must link directly to the
+        # real file instead of chaining through the intermediate symlink.
+        with tempfile.TemporaryDirectory() as dir:
+            d = pathlib.Path(dir)
+            real = d / "src" / "lib" / "foo.h"
+            real.parent.mkdir(parents=True)
+            real.write_text("foo")
+            exported = d / "exported" / "pkg" / "foo" / "foo.h"
+            exported.parent.mkdir(parents=True)
+            exported.symlink_to("../../../src/lib/foo.h")
+
+            dest = d / "idk" / "pkg" / "foo" / "foo.h"
+            dest.parent.mkdir(parents=True)
+            generate_idk.create_relative_symlink(dest, exported)
+
+            self.assertEqual(
+                dest.readlink(), pathlib.Path("../../../src/lib/foo.h")
+            )
+            self.assertEqual(dest.read_text(), "foo")
+
+    def test_create_relative_symlink_resolves_symlinked_dest(self) -> None:
+        # The output directory may be reached through a symlink. The link
+        # value must be relative to the real location of the output file.
+        with tempfile.TemporaryDirectory() as dir:
+            d = pathlib.Path(dir)
+            src = d / "src" / "lib" / "foo.h"
+            src.parent.mkdir(parents=True)
+            src.write_text("foo")
+            real_out = d / "disk" / "build" / "out"
+            real_out.mkdir(parents=True)
+            (d / "out").symlink_to("disk/build/out")
+
+            dest = d / "out" / "idk" / "foo.h"
+            dest.parent.mkdir(parents=True)
+            generate_idk.create_relative_symlink(dest, src)
+
+            # A lexical relative path from `out/idk` would be
+            # `../../src/lib/foo.h`, which dangles from `disk/build/out/idk`.
+            self.assertEqual(
+                dest.readlink(), pathlib.Path("../../../../src/lib/foo.h")
+            )
+            self.assertEqual(dest.read_text(), "foo")
+
 
 if __name__ == "__main__":
     unittest.main()

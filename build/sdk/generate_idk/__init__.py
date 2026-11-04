@@ -8,6 +8,7 @@ import dataclasses
 import filecmp
 import itertools
 import json
+import os
 import pathlib
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -476,6 +477,25 @@ class MergedIDK:
             "root": "..",
             "schema_version": "1",
         }
+
+
+def create_relative_symlink(dest_path: pathlib.Path, src: pathlib.Path) -> None:
+    """Create a relative symlink at `dest_path` pointing to the file `src`.
+
+    `src` may itself be a symlink (e.g. in exported IDK collections such as
+    sdk/exported/bazel_internal_only), and `dest_path` may live under a
+    symlinked directory. Both sides are resolved before computing the link
+    value, so that the new link points directly at the real file rather
+    than forming a chain of symlinks. A chain is problematic because its
+    first hop does not change when the real file moves, which defeats
+    content hashing of the IDK (see
+    //build/bazel/scripts/compute_content_hash.py).
+    """
+    dest_path.symlink_to(
+        os.path.relpath(
+            os.path.realpath(src), os.path.realpath(dest_path.parent)
+        )
+    )
 
 
 def _merge_atoms(
