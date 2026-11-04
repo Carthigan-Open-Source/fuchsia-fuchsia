@@ -641,7 +641,7 @@ TEST_F(CapsExecTest, RegularUserExecutingSUIDRootGetsAllCapabilities) {
         test_helper::SetCapabilityEffective(CAP_SETPCAP);
 
         // Leave only CAP_SETPCAP in effective capabilities.
-        for (int cap = 0; cap < cap_last_cap_; cap++) {
+        for (int cap = 0; cap <= cap_last_cap_; cap++) {
           if (cap == CAP_SETPCAP) {
             continue;
           }

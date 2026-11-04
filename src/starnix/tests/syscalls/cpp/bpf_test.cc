@@ -286,7 +286,7 @@ class BpfMapTest : public BpfTestBase {
     bpf_attr attr = {
         .info =
             {
-                .bpf_fd = (unsigned)map_fd_.get(),
+                .bpf_fd = (unsigned)map_fd,
                 .info_len = sizeof(map_info),
                 .info = (uintptr_t)&map_info,
             },
@@ -476,7 +476,7 @@ class BpfMapTest : public BpfTestBase {
   int map_fd() const { return map_fd_.get(); }
   int ringbuf_fd() const { return ringbuf_fd_.get(); }
 
- private:
+ protected:
   fbl::unique_fd array_fd_;
   fbl::unique_fd map_fd_;
   fbl::unique_fd ringbuf_fd_;
@@ -650,6 +650,7 @@ TEST_F(BpfMapTest, MapReadOnly) {
 
 TEST_F(BpfMapTest, PinMap) {
   const char* pin_path = "/sys/fs/bpf/foo";
+  unlink(pin_path);
 
   Pin(map_fd(), pin_path);
   EXPECT_EQ(access(pin_path, F_OK), 0) << strerror(errno);
@@ -658,15 +659,15 @@ TEST_F(BpfMapTest, PinMap) {
   ASSERT_EQ(statx(AT_FDCWD, pin_path, 0, STATX_ATIME, &statx1), 0) << strerror(errno);
 
   // Close the map fd.
-  EXPECT_EQ(close(map_fd()), 0);
+  map_fd_.reset();
 
   // Sleep a bit to allow the atime to change.
   usleep(10000);
 
   union bpf_attr attr = {.pathname = (uintptr_t)pin_path};
-  int map_fd = bpf(BPF_OBJ_GET, &attr);
-  ASSERT_GE(map_fd, 0) << strerror(errno);
-  CheckMapInfo(map_fd);
+  fbl::unique_fd pinned_map_fd(bpf(BPF_OBJ_GET, &attr));
+  ASSERT_TRUE(pinned_map_fd.is_valid()) << strerror(errno);
+  CheckMapInfo(pinned_map_fd.get());
 
   // The atime should have changed.
   struct statx statx2;
@@ -674,6 +675,7 @@ TEST_F(BpfMapTest, PinMap) {
   EXPECT_TRUE(statx1.stx_atime.tv_sec < statx2.stx_atime.tv_sec ||
               (statx1.stx_atime.tv_sec == statx2.stx_atime.tv_sec &&
                statx1.stx_atime.tv_nsec < statx2.stx_atime.tv_nsec));
+  EXPECT_EQ(unlink(pin_path), 0) << strerror(errno);
 }
 
 TEST_F(BpfMapTest, FreezeMap) {

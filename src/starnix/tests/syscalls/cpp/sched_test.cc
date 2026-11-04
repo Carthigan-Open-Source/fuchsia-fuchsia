@@ -414,11 +414,8 @@ TEST(SetPriorityTest, NonRootCannotExceedRLimits) {
 
   ready.holder.hold();
 
-  fork_helper.RunInForkedProcess([ready = std::move(ready.holder),
-                                  complete = std::move(complete.poker), target_pid]() mutable {
+  fork_helper.RunInForkedProcess([complete = std::move(complete.poker), target_pid]() mutable {
     Become(kUser1Uid, kUser1Uid);
-
-    ready.hold();
 
     for (int niceness = 19; niceness >= 20 - kNicenessRlimitCur; niceness--) {
       EXPECT_EQ(setpriority(PRIO_PROCESS, target_pid, niceness), 0);
@@ -467,11 +464,8 @@ TEST(SetPriorityTest, MaintainingAndIncreasingNicenessAllowedDespiteExceededRLim
 
   ready.holder.hold();
 
-  fork_helper.RunInForkedProcess([ready = std::move(ready.holder),
-                                  complete = std::move(complete.poker), target_pid]() mutable {
+  fork_helper.RunInForkedProcess([complete = std::move(complete.poker), target_pid]() mutable {
     Become(kUser1Uid, kUser1Uid);
-
-    ready.hold();
 
     for (int niceness = -20; niceness <= 19; niceness++) {
       // Increasing niceness is never disallowed by the rlimit.
@@ -1048,11 +1042,8 @@ TEST(SchedSetSchedulerTest, NonRootCannotExceedRLimits) {
 
   ready.holder.hold();
 
-  fork_helper.RunInForkedProcess([ready = std::move(ready.holder),
-                                  complete = std::move(complete.poker), target_pid]() mutable {
+  fork_helper.RunInForkedProcess([complete = std::move(complete.poker), target_pid]() mutable {
     Become(kUser1Uid, kUser1Uid);
-
-    ready.hold();
 
     sched_param param{};
 
@@ -1143,11 +1134,8 @@ TEST(SchedSetSchedulerTest, MaintainingAndDecreasingPriorityAllowedDespiteExceed
 
   ready.holder.hold();
 
-  fork_helper.RunInForkedProcess([ready = std::move(ready.holder),
-                                  complete = std::move(complete.poker), target_pid]() mutable {
+  fork_helper.RunInForkedProcess([complete = std::move(complete.poker), target_pid]() mutable {
     Become(kUser1Uid, kUser1Uid);
-
-    ready.hold();
 
     int min_priority = SAFE_SYSCALL(sched_get_priority_min(SCHED_FIFO));
     int max_priority = SAFE_SYSCALL(sched_get_priority_max(SCHED_FIFO));
@@ -2011,42 +1999,8 @@ TEST(SuccessivePoliciesTest, UnusedNicenessCanBeChanged) {
   constexpr int kFirstNiceness = 12;
   constexpr int kSecondNiceness = kFirstNiceness + 2;
 
-  sched_param param{};
-  sched_param observed_param{};
-
-  param.sched_priority = 0;
-  SAFE_SYSCALL(sched_setscheduler(0, SCHED_BATCH, &param));
-  SAFE_SYSCALL(setpriority(PRIO_PROCESS, 0, kFirstNiceness));
-  observed_param.sched_priority = -1;
-  EXPECT_EQ(SAFE_SYSCALL(sched_getscheduler(0)), SCHED_BATCH);
-  SAFE_SYSCALL(sched_getparam(0, &observed_param));
-  EXPECT_EQ(observed_param.sched_priority, 0);
-  errno = 0;
-  EXPECT_EQ(SAFE_SYSCALL(getpriority(PRIO_PROCESS, 0)), kFirstNiceness);
-  EXPECT_EQ(errno, 0);
-
-  param.sched_priority = 33;
-  SAFE_SYSCALL(sched_setscheduler(0, SCHED_FIFO, &param));
-  observed_param.sched_priority = -1;
-  EXPECT_EQ(SAFE_SYSCALL(sched_getscheduler(0)), SCHED_FIFO);
-  SAFE_SYSCALL(sched_getparam(0, &observed_param));
-  EXPECT_EQ(observed_param.sched_priority, 33);
-
-  SAFE_SYSCALL(setpriority(PRIO_PROCESS, 0, kSecondNiceness));
-
-  param.sched_priority = 35;
-  SAFE_SYSCALL(sched_setscheduler(0, SCHED_RR, &param));
-  observed_param.sched_priority = -1;
-  EXPECT_EQ(SAFE_SYSCALL(sched_getscheduler(0)), SCHED_RR);
-  SAFE_SYSCALL(sched_getparam(0, &observed_param));
-  EXPECT_EQ(observed_param.sched_priority, 35);
-
-  param.sched_priority = 0;
-  SAFE_SYSCALL(sched_setscheduler(0, SCHED_OTHER, &param));
-  EXPECT_EQ(SAFE_SYSCALL(sched_getscheduler(0)), SCHED_OTHER);
-  EXPECT_EQ(SAFE_SYSCALL(getpriority(PRIO_PROCESS, 0)), kSecondNiceness);
-
-  test_helper::ForkHelper().RunInForkedProcess([kFirstNiceness, kSecondNiceness]() {
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([kFirstNiceness, kSecondNiceness]() {
     sched_param param{};
     sched_param observed_param{};
 
@@ -2082,6 +2036,7 @@ TEST(SuccessivePoliciesTest, UnusedNicenessCanBeChanged) {
     EXPECT_EQ(SAFE_SYSCALL(sched_getscheduler(0)), SCHED_OTHER);
     EXPECT_EQ(SAFE_SYSCALL(getpriority(PRIO_PROCESS, 0)), kSecondNiceness);
   });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
 TEST(SuccessivePoliciesTest, UnusedNicenessIsStillSubjectToRLimit) {

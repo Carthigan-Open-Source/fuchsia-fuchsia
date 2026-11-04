@@ -84,7 +84,7 @@ void fail(const char* msg, int exit_code) {
 
 extern "C" void _start() {
 #if defined(__x86_64__)
-  constexpr size_t kXmmRegisterWidth = 128;
+  constexpr size_t kXmmRegisterWidth = 16;
   std::byte buffer[kXmmRegisterWidth * 16];
 
 #define MOVUPS_XMM_TO_ADDR(reg, addr) asm("movups %%xmm" #reg ", %0" : : "m"(addr) : "memory");
@@ -169,7 +169,7 @@ extern "C" void _start() {
     fail("fpscr\n", 16);
   }
 #elif defined(__aarch64__)
-  constexpr size_t kQRegisterWidth = 128;
+  constexpr size_t kQRegisterWidth = 16;
   std::byte q_register_buffer[32 * kQRegisterWidth];
   uint64_t fpcr = 0;
   uint64_t fpsr = 0;
@@ -261,40 +261,41 @@ extern "C" void _start() {
   uint64_t fp_registers[32];
   uint32_t fcsr;
   std::byte v_registers[32 * 16];  // Assuming VLEN=128
+  std::byte* vregs_ptr = v_registers;
 
   __asm__ volatile(
-      "fld  f0,  0 * 8(%[regs])\n"
-      "fld  f1,  1 * 8(%[regs])\n"
-      "fld  f2,  2 * 8(%[regs])\n"
-      "fld  f3,  3 * 8(%[regs])\n"
-      "fld  f4,  4 * 8(%[regs])\n"
-      "fld  f5,  5 * 8(%[regs])\n"
-      "fld  f6,  6 * 8(%[regs])\n"
-      "fld  f7,  7 * 8(%[regs])\n"
-      "fld  f8,  8 * 8(%[regs])\n"
-      "fld  f9,  9 * 8(%[regs])\n"
-      "fld f10, 10 * 8(%[regs])\n"
-      "fld f11, 11 * 8(%[regs])\n"
-      "fld f12, 12 * 8(%[regs])\n"
-      "fld f13, 13 * 8(%[regs])\n"
-      "fld f14, 14 * 8(%[regs])\n"
-      "fld f15, 15 * 8(%[regs])\n"
-      "fld f16, 16 * 8(%[regs])\n"
-      "fld f17, 17 * 8(%[regs])\n"
-      "fld f18, 18 * 8(%[regs])\n"
-      "fld f19, 19 * 8(%[regs])\n"
-      "fld f20, 20 * 8(%[regs])\n"
-      "fld f21, 21 * 8(%[regs])\n"
-      "fld f22, 22 * 8(%[regs])\n"
-      "fld f23, 23 * 8(%[regs])\n"
-      "fld f24, 24 * 8(%[regs])\n"
-      "fld f25, 25 * 8(%[regs])\n"
-      "fld f26, 26 * 8(%[regs])\n"
-      "fld f27, 27 * 8(%[regs])\n"
-      "fld f28, 28 * 8(%[regs])\n"
-      "fld f29, 29 * 8(%[regs])\n"
-      "fld f30, 30 * 8(%[regs])\n"
-      "fld f31, 31 * 8(%[regs])\n"
+      "fsd  f0,  0 * 8(%[regs])\n"
+      "fsd  f1,  1 * 8(%[regs])\n"
+      "fsd  f2,  2 * 8(%[regs])\n"
+      "fsd  f3,  3 * 8(%[regs])\n"
+      "fsd  f4,  4 * 8(%[regs])\n"
+      "fsd  f5,  5 * 8(%[regs])\n"
+      "fsd  f6,  6 * 8(%[regs])\n"
+      "fsd  f7,  7 * 8(%[regs])\n"
+      "fsd  f8,  8 * 8(%[regs])\n"
+      "fsd  f9,  9 * 8(%[regs])\n"
+      "fsd f10, 10 * 8(%[regs])\n"
+      "fsd f11, 11 * 8(%[regs])\n"
+      "fsd f12, 12 * 8(%[regs])\n"
+      "fsd f13, 13 * 8(%[regs])\n"
+      "fsd f14, 14 * 8(%[regs])\n"
+      "fsd f15, 15 * 8(%[regs])\n"
+      "fsd f16, 16 * 8(%[regs])\n"
+      "fsd f17, 17 * 8(%[regs])\n"
+      "fsd f18, 18 * 8(%[regs])\n"
+      "fsd f19, 19 * 8(%[regs])\n"
+      "fsd f20, 20 * 8(%[regs])\n"
+      "fsd f21, 21 * 8(%[regs])\n"
+      "fsd f22, 22 * 8(%[regs])\n"
+      "fsd f23, 23 * 8(%[regs])\n"
+      "fsd f24, 24 * 8(%[regs])\n"
+      "fsd f25, 25 * 8(%[regs])\n"
+      "fsd f26, 26 * 8(%[regs])\n"
+      "fsd f27, 27 * 8(%[regs])\n"
+      "fsd f28, 28 * 8(%[regs])\n"
+      "fsd f29, 29 * 8(%[regs])\n"
+      "fsd f30, 30 * 8(%[regs])\n"
+      "fsd f31, 31 * 8(%[regs])\n"
       "frcsr %[fcsr]\n"
       // Save 32 vector registers. Since we can only save 8 registers at a time with `vs8r.v`,
       // we do it in 4 chunks of 8, incrementing the pointer by the size of 8 vector registers
@@ -308,8 +309,8 @@ extern "C" void _start() {
       "vs8r.v v16, (%[vregs])\n"
       "add %[vregs], %[vregs], t0\n"
       "vs8r.v v24, (%[vregs])\n"
-      : [fcsr] "=r"(fcsr)
-      : [regs] "r"(fp_registers), [vregs] "r"(v_registers)
+      : [fcsr] "=r"(fcsr), [vregs] "+r"(vregs_ptr)
+      : [regs] "r"(fp_registers)
       : "t0", "memory");
   for (size_t i = 0; i < 32; ++i) {
     if (fp_registers[i] != 0) {

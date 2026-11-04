@@ -39,11 +39,12 @@ int DoProcessMRelease(int pidfd, int flags = 0) {
   return static_cast<int>(syscall(SYS_process_mrelease, pidfd, flags));
 }
 
-int GetProcessRSSMemorySize(pid_t pid) {
+std::optional<size_t> GetProcessRSSMemorySize(pid_t pid) {
   auto path = std::format("/proc/{}/status", pid);
   std::ifstream file(path);
   if (!file.is_open()) {
-    return testing::AssertionFailure() << "Unable to open " << path;
+    ADD_FAILURE() << "Unable to open " << path;
+    return std::nullopt;
   }
 
   std::string line;
@@ -57,11 +58,12 @@ int GetProcessRSSMemorySize(pid_t pid) {
       if (kb_pos != std::string::npos) {
         value_str.erase(kb_pos);
       }
-      return std::atoi(value_str.c_str());
+      return static_cast<size_t>(std::strtoull(value_str.c_str(), nullptr, 10));
     }
   }
 
-  return testing::AssertionFailure() << "Did not find rss value";
+  ADD_FAILURE() << "Did not find rss value";
+  return std::nullopt;
 }
 
 std::string GetMapsString(pid_t pid) {
@@ -377,8 +379,8 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulRelease) {
       << "ptrace PTRACE_SEIZE failed: " << strerror(errno);
 
   // Open a pidfd for the child process.
-  int child_pidfd = DoPidFdOpen(child_pid);
-  ASSERT_THAT(child_pidfd, SyscallSucceeds());
+  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   int status;
   // Sync with child when the child has completed the memory allocation
@@ -423,9 +425,12 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulRelease) {
 
   // Verify the RSS size decreases 1MB and `maps` info has no change after memory is released.
   auto msize = GetProcessRSSMemorySize(child_pid);
+  ASSERT_TRUE(msize.has_value());
   auto maps_str = GetMapsString(child_pid);
-  EXPECT_THAT(DoProcessMRelease(child_pidfd), SyscallSucceeds());
-  EXPECT_GT(msize, GetProcessRSSMemorySize(child_pid) + 1024);
+  EXPECT_THAT(DoProcessMRelease(child_pidfd.get()), SyscallSucceeds());
+  auto after_msize = GetProcessRSSMemorySize(child_pid);
+  ASSERT_TRUE(after_msize.has_value());
+  EXPECT_GT(*msize, *after_msize + 1024);
   EXPECT_EQ(maps_str, GetMapsString(child_pid));
 
   // Wait for the child process to terminate and check its status.
