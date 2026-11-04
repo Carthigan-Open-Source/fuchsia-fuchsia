@@ -13,7 +13,7 @@
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/developer/debug/shared/test_with_loop.h"
 #include "src/lib/fxl/strings/string_printf.h"
-#include "src/lib/unwinder/unwind_local.h"
+#include "src/lib/unwinder/tests/unwind_local.h"
 
 namespace unwinder {
 

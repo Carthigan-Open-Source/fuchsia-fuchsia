@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_UNWINDER_UNWIND_LOCAL_H_
-#define SRC_LIB_UNWINDER_UNWIND_LOCAL_H_
+#ifndef SRC_LIB_UNWINDER_TESTS_UNWIND_LOCAL_H_
+#define SRC_LIB_UNWINDER_TESTS_UNWIND_LOCAL_H_
 
 #include "src/lib/unwinder/frame.h"
 #include "src/lib/unwinder/memory.h"
@@ -20,4 +20,4 @@ void UnwindLocalAsync(Memory* local_memory, AsyncMemory::Delegate* delegate,
 
 }  // namespace unwinder
 
-#endif  // SRC_LIB_UNWINDER_UNWIND_LOCAL_H_
+#endif  // SRC_LIB_UNWINDER_TESTS_UNWIND_LOCAL_H_

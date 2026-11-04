@@ -21,7 +21,11 @@ build_flags(
 fx_cc_library(
     name = "tests",
     testonly = True,
-    srcs = ["test_unwinding.cc"],
+    srcs = [
+        "test_unwinding.cc",
+        "unwind_local.cc",
+        "unwind_local.h",
+    ],
     implementation_deps = [
         ":cfi_only",
         ":fp_only",

@@ -39,7 +39,11 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 source_set("tests") {
   testonly = true
-  sources = [ "test_unwinding.cc" ]
+  sources = [
+    "test_unwinding.cc",
+    "unwind_local.cc",
+    "unwind_local.h",
+  ]
   deps = [
     ":cfi_only",
     ":fp_only",
