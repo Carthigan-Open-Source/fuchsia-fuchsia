@@ -290,6 +290,12 @@ class LoopbackDevice:
 class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
     """Base Mobly test class for USB Zero Function test suites."""
 
+    # Default to True for existing functional tests that use the Linux
+    # `usbtest` kernel driver. Subclasses that use userspace usbdevfs set this
+    # to False because `usbtest` can hang the host in an unkillable D state on
+    # transfer stalls (b/559943380) and does not support loopback.
+    LOAD_USBTEST_DRIVER: bool = True
+
     def __init__(
         self,
         mobly_configs: Any,
@@ -342,13 +348,14 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
 
         self.target_serial = await self._resolve_target_serial()
 
-        self.driver_controller = UsbTestController(
-            vendor=USB_ZERO_VID, product=USB_ZERO_PID, alt=0
-        )
-        try:
-            self.driver_controller.load_driver()
-        except Exception as e:
-            _LOGGER.warning("Could not load usbtest driver: %s", e)
+        if self.LOAD_USBTEST_DRIVER:
+            self.driver_controller = UsbTestController(
+                vendor=USB_ZERO_VID, product=USB_ZERO_PID, alt=0
+            )
+            try:
+                self.driver_controller.load_driver()
+            except Exception as e:
+                _LOGGER.warning("Could not load usbtest driver: %s", e)
 
         self._initial_config_raw = get_usb_config(self.dut)
         self._initial_functions = parse_usb_config_functions(
@@ -487,9 +494,22 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
                 try:
                     set_usb_config(self.dut, restore_str)
+                    # set_usb_config runs over serial and returns before the
+                    # host finishes re-enumerating CDC Ethernet. Wait for FFX
+                    # reachability and re-open Fuchsia Controller before
+                    # super().teardown_class() runs over FFX.
+                    if "cdc" in self._initial_functions:
+                        self.dut.ffx.run(
+                            ["target", "wait", "--timeout", "60"],
+                            timeout=65,
+                            log_status_on_failure=False,
+                            disable_controlmaster=True,
+                        )
+                        self.dut.fuchsia_controller.after_usb_reconnect()
                 except Exception as e:
                     _LOGGER.error(
-                        "Failed to restore initial USB configuration: %s",
+                        "Failed to restore initial USB configuration or "
+                        "reconnect to the device: %s",
                         e,
                     )
                     restore_err = e

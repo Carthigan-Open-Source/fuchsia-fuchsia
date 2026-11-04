@@ -42,10 +42,22 @@ group("zero_function_stress_test") {
   public_deps = [ "stress:zero_function_stress_test($host_toolchain)" ]
 }
 
+group("zero_function_throughput_test") {
+  testonly = true
+  public_deps = [ "performance:zero_function_throughput_test" ]
+}
+
+group("zero_function_throughput_large_test") {
+  testonly = true
+  public_deps = [ "performance:zero_function_throughput_large_test" ]
+}
+
 group("zero_function") {
   testonly = true
   public_deps = [
     ":zero_function_stress_test",
     ":zero_function_test",
+    ":zero_function_throughput_large_test",
+    ":zero_function_throughput_test",
   ]
 }

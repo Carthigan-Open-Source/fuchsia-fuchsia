@@ -197,6 +197,14 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.mock_set_usb_config.assert_called_once_with(
             test_instance.dut, "cdc,adb"
         )
+        dut: Any = test_instance.dut
+        dut.ffx.run.assert_called_once_with(
+            ["target", "wait", "--timeout", "60"],
+            timeout=65,
+            log_status_on_failure=False,
+            disable_controlmaster=True,
+        )
+        dut.fuchsia_controller.after_usb_reconnect.assert_called_once()
         mock_controller.unload_driver.assert_called_once()
 
     async def test_teardown_class_raises_if_restore_fails(self) -> None:
@@ -380,6 +388,25 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         mock_backend_cls.assert_called_once_with(
             device_path="/dev/bus/usb/001/002"
         )
+
+    @mock.patch("zero_function.UsbTestController")
+    async def test_setup_class_skips_usbtest_driver_when_disabled(
+        self, mock_controller: mock.MagicMock
+    ) -> None:
+        """Verifies setup_class skips loading usbtest when LOAD_USBTEST_DRIVER is False."""
+        test_instance = self._create_test_instance()
+        test_instance.LOAD_USBTEST_DRIVER = False
+        dut: Any = test_instance.dut
+        dut.ffx.run.return_value = f"Registered: {USB_ZERO_FUNCTION_DRIVER_URL}"
+        with mock.patch.object(
+            test_instance,
+            "configure_zero_function",
+            return_value="/dev/bus/usb/001/002",
+        ):
+            await test_instance.setup_class()
+
+        mock_controller.assert_not_called()
+        self.assertIsNone(test_instance.driver_controller)
 
     @mock.patch("zero_function.UsbTestController")
     async def test_setup_class_registers_driver_successfully(

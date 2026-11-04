@@ -65,6 +65,8 @@ VIRTUAL_HUB_TESTS=(
 PERFORMANCE_TESTS=(
   adb_throughput_test
   adb_throughput_large_test
+  zero_function_throughput_test
+  zero_function_throughput_large_test
 )
 
 function show_help() {
@@ -82,6 +84,7 @@ Test selection:
 Single-test shorthands:
       --virtual-disconnect   Same as --test usb_virtual_disconnect_test
       --adb-perf             Same as --test adb_throughput_test
+      --zero-perf            Same as --test zero_function_throughput_test
 
 Other options:
   -t, --device NAME          Target device (runs `fx -t NAME test`)
@@ -134,6 +137,8 @@ Physical disconnect (--physical-disconnect, needs USB power hub):
 Performance (-p):
   adb_throughput_test
   adb_throughput_large_test
+  zero_function_throughput_test
+  zero_function_throughput_large_test
 EOF
 }
 
@@ -184,6 +189,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --adb-perf)
       EXPLICIT_TESTS+=("adb_throughput_test")
+      EXPLICIT_SELECTION=true
+      shift
+      ;;
+    --zero-perf)
+      EXPLICIT_TESTS+=("zero_function_throughput_test")
       EXPLICIT_SELECTION=true
       shift
       ;;
