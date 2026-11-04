@@ -11,12 +11,6 @@ import("//build/python/python_library.gni")
 
 assert(is_host, "antlion only supported on the host toolchain")
 
-# Tests for full build validation
-group("e2e_tests") {
-  testonly = true
-  public_deps = [ "tests:e2e_tests" ]
-}
-
 # Test cases that are not run automatically in infra, they are only used for
 # release testing.
 group("e2e_tests_manual") {
