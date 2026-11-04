@@ -202,6 +202,54 @@ TEST(ReaderTest, SortsMessagesDifferentTimestampLength) {
   EXPECT_EQ(*result, output_message);
 }
 
+TEST(ReaderTest, SortsMessagesUnpaddedTimestamps) {
+  files::ScopedTempDir temp_dir;
+
+  const std::string msg_0 = "[10.000][07559][07687][] INFO: line 0";
+  const std::string msg_1 = "[00002.000][07559][07687][] INFO: line 1";
+
+  const std::string input_message =
+      fxl::JoinStrings(std::vector<std::string>{msg_0, msg_1}, "\n") + "\n";
+  const std::string output_message =
+      fxl::JoinStrings(std::vector<std::string>{msg_1, msg_0}, "\n") + "\n";
+
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
+
+  float compression_ratio;
+  IdentityDecoder decoder;
+
+  const fit::result<ReaderError, std::string> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, output_message);
+}
+
+TEST(ReaderTest, TreatsInvalidHeadersAsContinuationLines) {
+  files::ScopedTempDir temp_dir;
+
+  const std::string leading = "[00000.5][07559][07687][] INFO: leading non-3-digit msecs";
+  const std::string msg_0 =
+      "[00002.000][07559][07687][] INFO: line 0\n"
+      "[00000.5][07559][07687][] INFO: non-3-digit msecs\n"
+      "[4294967296.000][07559][07687][] INFO: seconds overflow";
+  const std::string msg_1 = "[00001.000][07559][07687][] INFO: line 1";
+
+  const std::string input_message =
+      fxl::JoinStrings(std::vector<std::string>{leading, msg_0, msg_1}, "\n") + "\n";
+  const std::string output_message =
+      fxl::JoinStrings(std::vector<std::string>{leading, msg_1, msg_0}, "\n") + "\n";
+
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
+
+  float compression_ratio;
+  IdentityDecoder decoder;
+
+  const fit::result<ReaderError, std::string> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(*result, output_message);
+}
+
 TEST(ReaderTest, SortsMessagesMultipleFiles) {
   files::ScopedTempDir temp_dir;
 

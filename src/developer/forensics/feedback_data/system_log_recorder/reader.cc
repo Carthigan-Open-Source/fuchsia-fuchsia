@@ -122,7 +122,7 @@ std::vector<std::string_view> ParseMessages(const std::string_view log) {
   std::string_view remainder = ToNextLine(log.substr(1));
   while (!remainder.empty()) {
     // Find either the start of the next message in |log| or the end of |log|.
-    while (!remainder.empty() && !MatchesLogMessage(remainder)) {
+    while (!remainder.empty() && !ParseLogHeader(remainder).has_value()) {
       remainder = ToNextLine(remainder);
     }
 
@@ -149,23 +149,14 @@ std::string PostProcess(const std::string_view log) {
 
   // Don't sort with the first message if it doesn't have a timestamp.
   auto begin = messages.begin();
-  if (!MatchesLogMessage(*begin)) {
+  if (!ParseLogHeader(*begin).has_value()) {
     ++begin;
   }
 
-  std::stable_sort(
-      begin, messages.end(), [](const std::string_view lhs, const std::string_view rhs) {
-        const std::string_view lhs_timestamp = lhs.substr(lhs.find('['), lhs.find(']'));
-        const std::string_view rhs_timestamp = rhs.substr(rhs.find('['), rhs.find(']'));
-
-        // The timestamp format is "%05d.%03d" so longer strings mean larger timestamps and then
-        // we only need to compare the strings if the length is the same.
-        if (lhs_timestamp.size() != rhs_timestamp.size()) {
-          return lhs_timestamp.size() < rhs_timestamp.size();
-        }
-
-        return lhs_timestamp < rhs_timestamp;
-      });
+  std::stable_sort(begin, messages.end(),
+                   [](const std::string_view lhs, const std::string_view rhs) {
+                     return ParseLogHeader(lhs) < ParseLogHeader(rhs);
+                   });
 
   std::string final_log;
   final_log.reserve(log.size());

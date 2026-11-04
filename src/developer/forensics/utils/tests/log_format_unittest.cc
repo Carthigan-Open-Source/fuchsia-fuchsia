@@ -8,10 +8,15 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#include "src/developer/forensics/testing/gpretty_printers.h"
 
 namespace forensics {
 namespace {
@@ -100,126 +105,260 @@ TEST(LogFormatTest, Check_InsertsDroppedLogMessageMultiple) {
       "[15604.001][07559][07687][foo, bar] WARN: !!! DROPPED 2 LOGS !!!\n[15604.001][07559][07687][foo, bar] INFO: line 1\n");
 }
 
-struct MatchesLogMessageTestCase {
+struct ParseLogHeaderTestCase {
   std::string test_name;
   std::string input;
-  bool expected;
+  std::optional<zx::time_boot> expected;
 };
 
-using MatchesLogMessageTest = TestWithParam<MatchesLogMessageTestCase>;
+using ParseLogHeaderTest = TestWithParam<ParseLogHeaderTestCase>;
 
-TEST_P(MatchesLogMessageTest, MatchesLogMessage) {
-  const MatchesLogMessageTestCase& test_case = GetParam();
-  EXPECT_EQ(MatchesLogMessage(test_case.input), test_case.expected);
+TEST_P(ParseLogHeaderTest, ParsesLogHeader) {
+  const ParseLogHeaderTestCase& test_case = GetParam();
+  EXPECT_EQ(ParseLogHeader(test_case.input), test_case.expected);
 }
 
-INSTANTIATE_TEST_SUITE_P(WithVariousInputs, MatchesLogMessageTest,
-                         ValuesIn(std::vector<MatchesLogMessageTestCase>({
-                             {
-                                 .test_name = "FormattedMessage",
-                                 .input = Format(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")),
-                                 .expected = true,
-                             },
-                             {
-                                 .test_name = "HeaderOnly",
-                                 .input = "[15604.000][07559][07687]",
-                                 .expected = true,
-                             },
-                             {
-                                 .test_name = "EmptyString",
-                                 .input = "",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "CannotDecodeMessage",
-                                 .input = "!!! CANNOT DECODE!!!\n",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingSeconds",
-                                 .input = "[.000][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "NonDigitInSeconds",
-                                 .input = "[156a4.000][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingTimestampDot",
-                                 .input = "[15604][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingMilliseconds",
-                                 .input = "[15604.][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "NonDigitInMilliseconds",
-                                 .input = "[15604.0a0][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingProcessKoidOpenBracket",
-                                 .input = "[15604.000]07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingProcessKoid",
-                                 .input = "[15604.000][][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "NonDigitInProcessKoid",
-                                 .input = "[15604.000][075a9][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingThreadKoidOpenBracket",
-                                 .input = "[15604.000][07559]07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "MissingThreadKoid",
-                                 .input = "[15604.000][07559][]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "NonDigitInThreadKoid",
-                                 .input = "[15604.000][07559][076a7]",
-                                 .expected = false,
-                             },
-                             {
-                                 // Non-ASCII bytes are negative when char is signed.
-                                 .test_name = "NonAsciiSeconds",
-                                 .input = "[\xd9\xa1.000][07559][07687]",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "EndsInSeconds",
-                                 .input = "[15604",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "EndsInMilliseconds",
-                                 .input = "[15604.000",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "EndsInProcessKoid",
-                                 .input = "[15604.000][07559",
-                                 .expected = false,
-                             },
-                             {
-                                 .test_name = "EndsInThreadKoid",
-                                 .input = "[15604.000][07559][07687",
-                                 .expected = false,
-                             },
-                         })),
-                         [](const TestParamInfo<MatchesLogMessageTestCase>& info) {
-                           return info.param.test_name;
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    WithVariousInputs, ParseLogHeaderTest,
+    ValuesIn(std::vector<ParseLogHeaderTestCase>({
+        {
+            .test_name = "HeaderOnly",
+            .input = "[15604.000][07559][07687]",
+            .expected = zx::time_boot(zx::sec(15604).get()),
+        },
+        {
+            .test_name = "NonZeroMilliseconds",
+            .input = "[15604.025][07559][07687]",
+            .expected = zx::time_boot((zx::sec(15604) + zx::msec(25)).get()),
+        },
+        {
+            .test_name = "LargeValues",
+            .input = "[4294967295.999][18446744073709551615][18446744073709551614]",
+            .expected = zx::time_boot(
+                (zx::sec(std::numeric_limits<uint32_t>::max()) + zx::msec(999)).get()),
+        },
+        {
+            .test_name = "EmptyString",
+            .input = "",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "CannotDecodeMessage",
+            .input = "!!! CANNOT DECODE!!!\n",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingSeconds",
+            .input = "[.000][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "NonDigitInSeconds",
+            .input = "[156a4.000][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingTimestampDot",
+            .input = "[15604][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingMilliseconds",
+            .input = "[15604.][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "TwoDigitMilliseconds",
+            .input = "[15604.00][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "FourDigitMilliseconds",
+            .input = "[15604.0000][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "SecondsOverflow",
+            .input = "[4294967296.000][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "NonDigitInMilliseconds",
+            .input = "[15604.0a0][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingProcessKoidOpenBracket",
+            .input = "[15604.000]07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingProcessKoid",
+            .input = "[15604.000][][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "NonDigitInProcessKoid",
+            .input = "[15604.000][075a9][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "ProcessKoidOverflow",
+            .input = "[15604.000][18446744073709551616][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingThreadKoidOpenBracket",
+            .input = "[15604.000][07559]07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "MissingThreadKoid",
+            .input = "[15604.000][07559][]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "NonDigitInThreadKoid",
+            .input = "[15604.000][07559][076a7]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "ThreadKoidOverflow",
+            .input = "[15604.000][07559][18446744073709551616]",
+            .expected = std::nullopt,
+        },
+        {
+            // Non-ASCII bytes are negative when char is signed.
+            .test_name = "NonAsciiSeconds",
+            .input = "[\xd9\xa1.000][07559][07687]",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "EndsInSeconds",
+            .input = "[15604",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "EndsInMilliseconds",
+            .input = "[15604.000",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "EndsInProcessKoid",
+            .input = "[15604.000][07559",
+            .expected = std::nullopt,
+        },
+        {
+            .test_name = "EndsInThreadKoid",
+            .input = "[15604.000][07559][07687",
+            .expected = std::nullopt,
+        },
+    })),
+    [](const TestParamInfo<ParseLogHeaderTestCase>& info) { return info.param.test_name; });
+
+struct FormatRoundTripTestCase {
+  std::string test_name;
+  zx::time_boot timestamp;
+  uint64_t pid;
+  uint64_t tid;
+  uint32_t dropped_logs;
+  std::string text;
+  zx::time_boot expected_timestamp;
+};
+
+using FormatRoundTripTest = TestWithParam<FormatRoundTripTestCase>;
+
+TEST_P(FormatRoundTripTest, FormatAndParseLogHeaderRoundTrip) {
+  const FormatRoundTripTestCase& test_case = GetParam();
+  fuchsia::logger::LogMessage message =
+      BuildLogMessage(FUCHSIA_LOG_INFO, test_case.text,
+                      /*timestamp_offset=*/zx::nsec(0), /*tags=*/{"foo", "bar"});
+  message.time = test_case.timestamp;
+  message.pid = test_case.pid;
+  message.tid = test_case.tid;
+  message.dropped_logs = test_case.dropped_logs;
+
+  const std::string formatted = Format(message);
+  EXPECT_EQ(ParseLogHeader(formatted), test_case.expected_timestamp);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WithVariousMessages, FormatRoundTripTest,
+    ValuesIn(std::vector<FormatRoundTripTestCase>({
+        {
+            .test_name = "ZeroTimestamp",
+            .timestamp = zx::time_boot(0),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot(0),
+        },
+        {
+            .test_name = "MillisecondPrecision",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(25)).get()),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(25)).get()),
+        },
+        {
+            .test_name = "SubMillisecondTruncated",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(25) + zx::usec(999)).get()),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(25)).get()),
+        },
+        {
+            .test_name = "LargeTimestampOverFiveDigits",
+            .timestamp = zx::time_boot((zx::sec(100000) + zx::msec(999)).get()),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(100000) + zx::msec(999)).get()),
+        },
+        {
+            .test_name = "ZeroKoids",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+            .pid = 0,
+            .tid = 0,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+        },
+        {
+            .test_name = "LargeKoids",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+            .pid = std::numeric_limits<uint64_t>::max(),
+            .tid = std::numeric_limits<uint64_t>::max() - 1,
+            .dropped_logs = 0,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+        },
+        {
+            .test_name = "WithDroppedLogs",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 2,
+            .text = "line 1",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(1)).get()),
+        },
+        {
+            .test_name = "MultilineMessage",
+            .timestamp = zx::time_boot((zx::sec(15604) + zx::msec(4)).get()),
+            .pid = kLogMessageProcessId,
+            .tid = kLogMessageThreadId,
+            .dropped_logs = 0,
+            .text = "multi\nline\nmessage",
+            .expected_timestamp = zx::time_boot((zx::sec(15604) + zx::msec(4)).get()),
+        },
+    })),
+    [](const TestParamInfo<FormatRoundTripTestCase>& info) { return info.param.test_name; });
 
 }  // namespace
 }  // namespace forensics

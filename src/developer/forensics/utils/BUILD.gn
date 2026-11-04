@@ -77,12 +77,14 @@ source_set("logs") {
     "log_format.h",
   ]
 
-  public_deps = [ "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//zircon/system/ulib/zx",
+  ]
 
   deps = [
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
-    "//zircon/system/ulib/zx",
   ]
 }
 
