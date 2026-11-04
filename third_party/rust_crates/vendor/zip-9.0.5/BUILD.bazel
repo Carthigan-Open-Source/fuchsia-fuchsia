@@ -82,6 +82,6 @@ rust_library(
         "//third_party/rust_crates/vendor/crc32fast-1.5.3:crc32fast",
         "//third_party/rust_crates/vendor/flate2-1.1.10:flate2",
         "//third_party/rust_crates/vendor/indexmap-2.14.2:indexmap",
-        "//third_party/rust_crates/vendor/typed-path-0.12.3:typed_path",
+        "//third_party/rust_crates/vendor/typed-path-0.12.4:typed_path",
     ],
 )
