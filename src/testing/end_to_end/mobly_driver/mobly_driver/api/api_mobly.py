@@ -259,8 +259,8 @@ def new_testbed_config(
                 controller[api_infra.ATTENUATOR] = [
                     {
                         "Address": attenuator_ip,
-                        "attenuator_ports_wifi_2g": [1, 2, 3],
-                        "attenuator_ports_wifi_5g": [1, 2, 3],
+                        "attenuator_ports_wifi_2g": [0, 1, 2, 3],
+                        "attenuator_ports_wifi_5g": [0, 1, 2, 3],
                     }
                 ]
                 attenuator_controller = {

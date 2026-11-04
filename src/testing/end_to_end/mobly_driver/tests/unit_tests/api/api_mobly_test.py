@@ -383,11 +383,13 @@ class ApiMoblyTest(unittest.TestCase):
                                             {
                                                 "Address": "192.168.42.15",
                                                 "attenuator_ports_wifi_2g": [
+                                                    0,
                                                     1,
                                                     2,
                                                     3,
                                                 ],
                                                 "attenuator_ports_wifi_5g": [
+                                                    0,
                                                     1,
                                                     2,
                                                     3,
