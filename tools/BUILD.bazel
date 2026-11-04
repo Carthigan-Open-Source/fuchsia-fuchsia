@@ -46,6 +46,7 @@ test_suite(
         "//tools/docsgen/tests:host_tests",
         "//tools/emulator:emulator_tests",
         "//tools/fidl/fidlgen_rust/codegen:fidlgen_rust_lib_tests",
+        "//tools/fidl/fidlgen_rust_next/examples/calculator:calculator_bin_host_test",
         "//tools/fidl/gidl-format:gidl_format_tests",
         "//tools/fidl/gidl/lib/mixer:gidl_mixer_tests",
         "//tools/fidl/gidl/lib/parser:gidl_parser_tests",
@@ -117,5 +118,13 @@ test_suite(
         "//tools/virtual_device:virtual_device_test",
         "//tools/whereiscl:host_tests",
         "//tools/zedmon/client:bin_test",
+    ],
+)
+
+test_suite(
+    name = "target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//tools/fidl/fidlgen_rust_next/examples/calculator:rust_next_calculator_unittests",
     ],
 )
