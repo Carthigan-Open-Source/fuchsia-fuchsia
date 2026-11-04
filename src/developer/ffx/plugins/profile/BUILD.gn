@@ -71,6 +71,8 @@ if (is_host) {
       "cpu/load:tests",
       "gpu/usage:tests",
       "network/activity:tests",
+      "power/logger:tests",
+      "temperature/logger:tests",
     ]
   }
 }
