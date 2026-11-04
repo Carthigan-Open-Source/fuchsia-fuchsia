@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -390,10 +391,11 @@ void Client::SetDisplayMode(SetDisplayModeRequestView request,
   DisplayConfig& display_config = *display_configs_it;
 
   if (!display::Mode::IsValid(request->mode)) {
-    fdf::error("SetDisplayMode called with invalid mode: {}x{} @ {}.{:03} Hz",
+    fdf::error("SetDisplayMode called with invalid mode: {}x{} @ {}.{:03} Hz, flags 0x{:x}",
                request->mode.active_area.width, request->mode.active_area.height,
                request->mode.refresh_rate_millihertz / 1000,
-               request->mode.refresh_rate_millihertz % 1000);
+               request->mode.refresh_rate_millihertz % 1000,
+               static_cast<uint32_t>(request->mode.flags));
     completer.Close(ZX_ERR_INVALID_ARGS);
     return;
   }

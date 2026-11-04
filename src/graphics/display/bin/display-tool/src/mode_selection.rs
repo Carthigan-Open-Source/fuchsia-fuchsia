@@ -73,14 +73,21 @@ pub fn set_refresh_rate(
     let index = closest_refresh_rate_mode(modes, refresh_rate_hz)
         .ok_or_else(|| format_err!("display {} reports no modes", display.id().0))?;
     let mode = &modes[index];
+    let variable_refresh_rate_suffix =
+        if mode.flags.contains(fidl_display_types::ModeFlags::VARIABLE_REFRESH_RATE) {
+            " (variable refresh rate)"
+        } else {
+            ""
+        };
     println!(
-        "Display {}: requested {:.3} Hz, selected mode {}: {:.3} Hz @ {}x{}",
+        "Display {}: requested {:.3} Hz, selected mode {}: {:.3} Hz @ {}x{}{}",
         display.id().0,
         refresh_rate_hz,
         index,
         f64::from(mode.refresh_rate_millihertz) / 1000.0,
         mode.active_area.width,
-        mode.active_area.height
+        mode.active_area.height,
+        variable_refresh_rate_suffix
     );
     if is_far_from_requested_rate(refresh_rate_hz, mode.refresh_rate_millihertz) {
         println!(
@@ -124,6 +131,19 @@ mod tests {
             active_area: fidl_math::SizeU { width, height },
             refresh_rate_millihertz,
             flags: fidl_display_types::ModeFlags::empty(),
+        }
+    }
+
+    /// A mode flagged `VARIABLE_REFRESH_RATE`; `refresh_rate_millihertz` is its maximum rate.
+    fn variable_mode(
+        width: u32,
+        height: u32,
+        refresh_rate_millihertz: u32,
+    ) -> fidl_display_types::Mode {
+        fidl_display_types::Mode {
+            active_area: fidl_math::SizeU { width, height },
+            refresh_rate_millihertz,
+            flags: fidl_display_types::ModeFlags::VARIABLE_REFRESH_RATE,
         }
     }
 
@@ -175,5 +195,17 @@ mod tests {
     fn modes_with_other_resolutions_are_skipped() {
         let modes = vec![mode(100, 100, 60_000), mode(200, 200, 30_000), mode(100, 100, 24_000)];
         expect_eq!(closest_refresh_rate_mode(&modes, 30.0), Some(2));
+    }
+
+    #[gtest]
+    #[fuchsia::test]
+    fn flagged_mode_is_selected_like_any_other() {
+        let modes = vec![
+            variable_mode(1080, 2400, 117_794),
+            mode(1080, 2400, 117_794),
+            mode(1080, 2400, 58_897),
+        ];
+        expect_eq!(closest_refresh_rate_mode(&modes, 120.0), Some(0));
+        expect_eq!(closest_refresh_rate_mode(&modes, 60.0), Some(2));
     }
 }

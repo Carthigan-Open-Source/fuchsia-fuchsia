@@ -58,6 +58,10 @@ does not name one). The mode takes effect when the command commits its first
 configuration, so `info` ignores it. `frame-rate-test` prints the
 selected mode's rate as its expected frame rate.
 
+Modes flagged `VARIABLE_REFRESH_RATE` are listed with "(variable refresh rate)"
+in `info` and on the selected mode line; their rate is the maximum rate, and the
+display may refresh less often.
+
 ---
 
 ## Intended use for display testing
