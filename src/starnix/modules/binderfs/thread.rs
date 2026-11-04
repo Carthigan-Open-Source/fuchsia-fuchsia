@@ -240,6 +240,9 @@ pub struct BinderThread {
     /// notify pollers of this thread without acquiring the lock.
     pub command_queue_poll_waiters: WaitQueue,
 
+    /// Waiters waiting for all pending transactions in the owning `BinderProcess` to complete.
+    pub freeze_waiters: WaitQueue,
+
     /// A shared queue of available threads for the `BinderProcess`.
     pub available_threads: Arc<AvailableThreads>,
 }
@@ -253,6 +256,7 @@ impl BinderThread {
             Arc::clone(&command_event),
         );
         let command_queue_poll_waiters = inner_state.command_queue.poll_waiters.clone();
+        let freeze_waiters = binder_proc.freeze_waiters.clone();
         let available_threads = binder_proc.available_threads.clone();
         let weak_binder_proc = binder_proc.weak_self.clone();
         let state = inner_state.into();
@@ -266,6 +270,7 @@ impl BinderThread {
             registration: AtomicU8::new(RegistrationState::Unregistered.to_u8()),
             command_event,
             command_queue_poll_waiters,
+            freeze_waiters,
             available_threads,
         })
     }
@@ -279,7 +284,9 @@ impl BinderThread {
 
     /// Acquire the lock to the binder thread's mutable state.
     pub fn lock(&self) -> BinderThreadGuard<'_> {
-        BinderThreadGuard { guard: self.state.lock(), thread: self }
+        let guard = self.state.lock();
+        let had_pending_transactions = guard.has_pending_transactions();
+        BinderThreadGuard { guard, thread: self, had_pending_transactions }
     }
 
     pub fn ordered_lock<'a>(
@@ -287,7 +294,12 @@ impl BinderThread {
         t2: &'a Self,
     ) -> (BinderThreadGuard<'a>, BinderThreadGuard<'a>) {
         let (g1, g2) = ordered_lock(&t1.state, &t2.state);
-        (BinderThreadGuard { guard: g1, thread: t1 }, BinderThreadGuard { guard: g2, thread: t2 })
+        let had_pending_1 = g1.has_pending_transactions();
+        let had_pending_2 = g2.has_pending_transactions();
+        (
+            BinderThreadGuard { guard: g1, thread: t1, had_pending_transactions: had_pending_1 },
+            BinderThreadGuard { guard: g2, thread: t2, had_pending_transactions: had_pending_2 },
+        )
     }
 
     /// Returns the task associated with this thread, if it is running and has an intact file
@@ -303,6 +315,8 @@ impl Releasable for BinderThread {
     fn release<'a>(self, context: Self::Context<'a>) {
         let state = self.state.into_inner();
         let releasing_with_pending = state.releasing_with_pending_transactions;
+        let mut had_pending_transactions =
+            releasing_with_pending || state.has_pending_transactions();
         let command_addresses = state
             .command_queue
             .commands
@@ -313,7 +327,7 @@ impl Releasable for BinderThread {
             })
             .collect::<smallvec::SmallVec<[_; 4]>>();
         state.release(context);
-        if let Some(proc) = self.binder_proc.upgrade() {
+        let notify_freeze_waiters = if let Some(proc) = self.binder_proc.upgrade() {
             let mut proc_state = proc.lock();
             if releasing_with_pending {
                 proc_state.releasing_threads_with_pending_transactions =
@@ -323,9 +337,15 @@ impl Releasable for BinderThread {
             }
             for address in command_addresses {
                 if let Some(active) = proc_state.active_transactions.get_mut(&address) {
-                    active.is_pending = false;
+                    had_pending_transactions |= std::mem::replace(&mut active.is_pending, false);
                 }
             }
+            had_pending_transactions && !proc.has_pending_transactions(&proc_state)
+        } else {
+            had_pending_transactions
+        };
+        if notify_freeze_waiters {
+            self.freeze_waiters.notify_all();
         }
     }
 }
@@ -409,6 +429,7 @@ impl Drop for InFlightReplyGuard<'_> {
 pub struct BinderThreadGuard<'a> {
     guard: LockDepGuard<'a, BinderThreadState>,
     thread: &'a BinderThread,
+    had_pending_transactions: bool,
 }
 
 impl<'a> BinderThreadGuard<'a> {
@@ -529,6 +550,9 @@ impl Drop for BinderThreadGuard<'_> {
         self.guard.available = is_available;
         if is_available && !was_available {
             self.thread.available_threads.push(self.thread.weak_self.clone());
+        }
+        if self.had_pending_transactions && !self.guard.has_pending_transactions() {
+            self.thread.freeze_waiters.notify_all();
         }
         self.thread.registration.store(self.guard.registration.to_u8(), Ordering::Release);
     }

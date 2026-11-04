@@ -125,13 +125,45 @@ pub struct BinderFreezeState {
     pub freeze_subscribers: Vec<(WeakRef<BinderProcess>, binder_uintptr_t)>,
     /// Status of the binder freeze.
     pub freeze_status: FreezeStatus,
+    /// Number of in-flight `BINDER_FREEZE(enable=1)` operations waiting for transactions to drain
+    /// in the current `thaw_generation`.
+    pub freezing_count: usize,
+    /// Monotonic counter incremented on every `thaw()` to invalidate any in-flight
+    /// `BINDER_FREEZE(enable=1)` waiters that started before the thaw.
+    pub thaw_generation: u64,
+    /// Whether a `BINDER_FREEZE(enable=1)` operation has completed without a subsequent `thaw()`.
+    pub committed_frozen: bool,
 }
 
 impl BinderFreezeState {
-    pub fn freeze(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
+    pub fn begin_freeze(&mut self) -> u64 {
+        self.freezing_count += 1;
         self.freeze_status.frozen = true;
         self.freeze_status.has_async_recv = false;
         self.freeze_status.has_sync_recv = false;
+        self.thaw_generation
+    }
+
+    pub fn cancel_freeze(
+        &mut self,
+        expected_generation: u64,
+        state: &mut BinderProcessState,
+    ) -> bool {
+        if self.thaw_generation != expected_generation {
+            return false;
+        }
+        self.freezing_count = self.freezing_count.saturating_sub(1);
+        if self.freezing_count == 0 && !self.committed_frozen {
+            self.freeze_status.frozen = false;
+            return state.unfreeze_oneway_transactions();
+        }
+        false
+    }
+
+    pub fn notify_frozen(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
+        self.freezing_count = self.freezing_count.saturating_sub(1);
+        self.committed_frozen = true;
+        self.freeze_status.frozen = true;
         let mut pending_notifications = Vec::new();
         self.freeze_subscribers.retain(|(proc, cookie)| {
             if let Some(p) = proc.re_own() {
@@ -151,10 +183,19 @@ impl BinderFreezeState {
         pending_notifications
     }
 
+    #[cfg(test)]
+    pub fn freeze(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
+        self.begin_freeze();
+        self.notify_frozen()
+    }
+
     pub fn thaw(
         &mut self,
         state: &mut BinderProcessState,
     ) -> (Vec<(OwnedRef<BinderProcess>, Command)>, bool) {
+        self.thaw_generation += 1;
+        self.freezing_count = 0;
+        self.committed_frozen = false;
         self.freeze_status.frozen = false;
         self.freeze_status.has_async_recv = false;
         self.freeze_status.has_sync_recv = false;
@@ -533,6 +574,10 @@ pub struct BinderProcess {
     /// FD events when commands are available.
     pub process_waiters: starnix_core::task::WaitQueue,
 
+    /// A WaitQueue used to notify waiters waiting for pending transactions to drain during
+    /// `BINDER_FREEZE`.
+    pub freeze_waiters: starnix_core::task::WaitQueue,
+
     /// A queue of threads that are available to handle commands.
     /// A thread adds itself to this queue when it transitions to being available.
     pub available_threads: Arc<AvailableThreads>,
@@ -574,6 +619,7 @@ impl BinderProcess {
             freeze_state: Default::default(),
             state: Default::default(),
             process_waiters: Default::default(),
+            freeze_waiters: Default::default(),
             available_threads: Default::default(),
             thread_pool: Default::default(),
         });
@@ -654,6 +700,7 @@ impl BinderProcess {
                 thread.command_queue_poll_waiters.notify_all();
             }
             self.process_waiters.notify_all();
+            self.freeze_waiters.notify_all();
         }
     }
 
@@ -788,8 +835,8 @@ impl BinderProcess {
         // Drop the state associated with the now completed transaction, releasing any temporary
         // strong handle references under the same process lock acquisition.
         let mut drop_actions = RefCountActions::default();
-        release_after!(drop_actions, (), {
-            let (active_transaction, should_wake) = {
+        let notify_freeze_waiters = release_after!(drop_actions, (), {
+            let (active_transaction, should_wake, notify_freeze_waiters) = {
                 let mut proc_state = self.lock();
                 let mut active_transaction = proc_state.active_transactions.remove(&buffer_ptr);
                 let mut should_wake = false;
@@ -817,19 +864,32 @@ impl BinderProcess {
                         }
                     }
                 }
-                (active_transaction, should_wake)
+                let was_pending = active_transaction.as_ref().is_some_and(|t| t.is_pending);
+                (
+                    active_transaction,
+                    should_wake,
+                    was_pending && !self.has_pending_transactions(&proc_state),
+                )
             };
             release_after!(active_transaction, &mut drop_actions, {
                 if should_wake {
                     self.wake_process_and_available_thread();
                 }
             });
+            notify_freeze_waiters
         });
 
         // Reclaim the memory.
-        let mut shared_memory_lock = self.shared_memory.lock();
-        let shared_memory = shared_memory_lock.as_mut().ok_or_else(|| errno!(ENOMEM))?;
-        shared_memory.free_buffer(buffer_ptr)
+        let res = self
+            .shared_memory
+            .lock()
+            .as_mut()
+            .ok_or_else(|| errno!(ENOMEM))
+            .and_then(|shared_memory| shared_memory.free_buffer(buffer_ptr));
+        if notify_freeze_waiters {
+            self.freeze_waiters.notify_all();
+        }
+        res
     }
 
     /// Handle a binder thread's request to increment/decrement a strong/weak reference to a remote
@@ -1083,7 +1143,7 @@ impl BinderProcess {
         owner_freeze_state.freeze_subscribers.push((self.weak_self.clone(), cookie));
         let info = binder_frozen_state_info {
             cookie,
-            is_frozen: if owner_freeze_state.freeze_status.frozen { 1 } else { 0 },
+            is_frozen: if owner_freeze_state.committed_frozen { 1 } else { 0 },
             reserved: 0,
         };
         self.enqueue_command(Command::FrozenBinder(info).into());
@@ -1337,6 +1397,8 @@ impl Releasable for BinderProcess {
         for thread in self.thread_pool.into_inner().into_values() {
             thread.release(context);
         }
+
+        self.freeze_waiters.notify_all();
     }
 }
 

@@ -5514,13 +5514,33 @@ pub mod tests {
 
             const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xAAAAAAAA;
 
-            // Register a death notification handler.
+            // Start an in-flight freeze, then thaw, then start a second in-flight freeze. A late
+            // `cancel_freeze` from the pre-thaw generation must not cancel the new freeze.
+            let stale_gen = owner.proc.freeze_state.lock().begin_freeze();
+            owner.proc.freeze_state.lock().thaw(&mut owner.proc.lock());
+            let active_gen = owner.proc.freeze_state.lock().begin_freeze();
+            assert!(
+                !owner.proc.freeze_state.lock().cancel_freeze(stale_gen, &mut owner.proc.lock())
+            );
+            assert!(owner.proc.freeze_state.lock().freeze_status.frozen);
+            assert_eq!(owner.proc.freeze_state.lock().freezing_count, 1);
+            assert!(
+                !owner.proc.freeze_state.lock().cancel_freeze(active_gen, &mut owner.proc.lock())
+            );
+            assert!(!owner.proc.freeze_state.lock().freeze_status.frozen);
+            assert_eq!(owner.proc.freeze_state.lock().freezing_count, 0);
+
+            // Start an in-flight freeze before subscribing. Until `notify_frozen()` commits the
+            // freeze, newly registered subscribers must observe `is_frozen: 0`.
+            owner.proc.freeze_state.lock().begin_freeze();
+
+            // Register a freeze notification handler.
             client
                 .proc
                 .handle_request_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
                 .expect("request freeze notification");
 
-            // The client process should acknowledge the request.
+            // The client process should acknowledge the request with the committed state (0).
             assert_matches!(
                 client.proc.lock().command_queue.pop_front(),
                 Some(QueuedCommand {
@@ -5529,7 +5549,7 @@ pub mod tests {
                 })
             );
 
-            let pending_notifications = owner.proc.freeze_state.lock().freeze();
+            let pending_notifications = owner.proc.freeze_state.lock().notify_frozen();
             for (proc, cmd) in pending_notifications {
                 proc.enqueue_command(cmd.into());
                 proc.release(current_task.kernel());

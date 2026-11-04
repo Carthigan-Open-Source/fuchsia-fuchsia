@@ -9,7 +9,8 @@ use crate::objects::{
     SerializedBinderObject, TransactionData,
 };
 use crate::process::{
-    ActiveTransaction, BinderProcess, BinderProcessGuard, RequestType, TransientTransactionState,
+    ActiveTransaction, BinderFreezeState, BinderProcess, BinderProcessGuard, BinderProcessState,
+    RequestType, TransientTransactionState,
 };
 use crate::resource_accessor::{
     RemoteIoctl, RemoteMemoryAccessor, RemoteResourceAccessor, ResourceAccessor,
@@ -44,7 +45,8 @@ use starnix_core::vfs::{
 };
 use starnix_logging::{log_error, log_trace, log_warn, track_stub, with_zx_name};
 use starnix_sync::{
-    BinderContextManagerLevel, BinderProcsLevel, LockDepMutex, LockDepRwLock, ordered_lock_vec,
+    BinderContextManagerLevel, BinderProcsLevel, LockDepGuard, LockDepMutex, LockDepRwLock,
+    ordered_lock_vec,
 };
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::convert::IntoFidl as _;
@@ -55,7 +57,7 @@ use starnix_types::ownership::{
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EINTR, Errno};
+use starnix_uapi::errors::{EINTR, ETIMEDOUT, Errno};
 use starnix_uapi::math::round_up_to_increment;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -626,72 +628,175 @@ impl BinderDriver {
 
                 let mut pending_notifications = Vec::with_capacity(target_binder_procs.len());
 
-                let res = release_iter_after!(target_binder_procs, current_task.kernel(), {
-                    let freeze_locks =
-                        target_binder_procs.iter().map(|p| &p.freeze_state).collect::<Vec<_>>();
-                    // Do not allow freezing process with more than 16 binders as lockdep
-                    // doesn't support it.
-                    if freeze_locks.len() > 16 {
-                        return error!(ENOTSUP);
-                    }
-                    let state_locks =
-                        target_binder_procs.iter().map(|p| &p.state).collect::<Vec<_>>();
+                let wait_state =
+                    release_iter_after!(target_binder_procs, current_task.kernel(), {
+                        let freeze_locks =
+                            target_binder_procs.iter().map(|p| &p.freeze_state).collect::<Vec<_>>();
+                        // Do not allow freezing process with more than 16 binders as lockdep
+                        // doesn't support it.
+                        if freeze_locks.len() > 16 {
+                            return error!(ENOTSUP);
+                        }
+                        let state_locks =
+                            target_binder_procs.iter().map(|p| &p.state).collect::<Vec<_>>();
 
-                    let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
-                    let mut target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
-                    if !freezing {
+                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
+                        let mut target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+                        if !freezing {
+                            let mut procs_to_wake = Vec::new();
+                            for (proc, (bp_freeze, bp_state)) in target_binder_procs.iter().zip(
+                                target_binder_procs_freeze_locked
+                                    .iter_mut()
+                                    .zip(target_binder_procs_state_locked.iter_mut()),
+                            ) {
+                                let (notifications, should_wake) = bp_freeze.thaw(bp_state);
+                                pending_notifications.extend(notifications);
+                                if should_wake {
+                                    procs_to_wake.push(proc);
+                                }
+                            }
+                            drop(target_binder_procs_state_locked);
+                            drop(target_binder_procs_freeze_locked);
+                            for proc in &target_binder_procs {
+                                proc.freeze_waiters.notify_all();
+                            }
+                            for proc in procs_to_wake {
+                                proc.wake_process_and_available_thread();
+                            }
+                            return Ok(None);
+                        }
+
+                        let waiter = (timeout_ms > 0).then(|| {
+                            let waiter = Waiter::new();
+                            for proc in target_binder_procs.iter() {
+                                proc.freeze_waiters.wait_async(&waiter);
+                            }
+                            waiter
+                        });
+
+                        if !target_binder_procs
+                            .iter()
+                            .zip(target_binder_procs_state_locked.iter())
+                            .any(|(proc, state)| proc.has_pending_transactions(state))
+                        {
+                            for bp in target_binder_procs_freeze_locked.iter_mut() {
+                                bp.begin_freeze();
+                                pending_notifications.extend(bp.notify_frozen());
+                            }
+                            return Ok(None);
+                        }
+
+                        let Some(waiter) = waiter else {
+                            return error!(EAGAIN);
+                        };
+
+                        let weak_target_procs = target_binder_procs
+                            .iter()
+                            .zip(target_binder_procs_freeze_locked.iter_mut())
+                            .map(|(proc, bp)| (OwnedRef::downgrade(proc), bp.begin_freeze()))
+                            .collect::<Vec<(WeakRef<BinderProcess>, u64)>>();
+
+                        let deadline = zx::MonotonicInstant::after(
+                            zx::MonotonicDuration::from_millis(timeout_ms as i64),
+                        );
+
+                        Ok(Some((weak_target_procs, waiter, deadline)))
+                    })?;
+
+                if let Some((weak_target_procs, mut waiter, deadline)) = wait_state {
+                    let rollback_freezes = |live_procs: &[(TempRef<'_, BinderProcess>, u64)],
+                                            mut freeze_locked: Vec<
+                        LockDepGuard<'_, BinderFreezeState>,
+                    >,
+                                            mut state_locked: Vec<
+                        LockDepGuard<'_, BinderProcessState>,
+                    >| {
                         let mut procs_to_wake = Vec::new();
-                        for (proc, (bp_freeze, bp_state)) in target_binder_procs.iter().zip(
-                            target_binder_procs_freeze_locked
-                                .iter_mut()
-                                .zip(target_binder_procs_state_locked.iter_mut()),
-                        ) {
-                            let (notifications, should_wake) = bp_freeze.thaw(bp_state);
-                            pending_notifications.extend(notifications);
-                            if should_wake {
-                                procs_to_wake.push(proc);
+                        for ((proc, expected_gen), (bp_freeze, bp_state)) in live_procs
+                            .iter()
+                            .zip(freeze_locked.iter_mut().zip(state_locked.iter_mut()))
+                        {
+                            if bp_freeze.cancel_freeze(*expected_gen, bp_state) {
+                                procs_to_wake.push(proc.deref());
                             }
                         }
-                        drop(target_binder_procs_state_locked);
-                        drop(target_binder_procs_freeze_locked);
+                        drop(state_locked);
+                        drop(freeze_locked);
                         for proc in procs_to_wake {
                             proc.wake_process_and_available_thread();
                         }
-                        return Ok(SUCCESS);
-                    }
+                    };
 
-                    // Avoid freezing the target procs if there is any pending transaction
-                    if target_binder_procs
-                        .iter()
-                        .zip(target_binder_procs_state_locked.iter())
-                        .any(|(proc, state)| proc.has_pending_transactions(state))
-                    {
-                        if timeout_ms > 0 {
-                            track_stub!(
-                                TODO("https://fxbug.dev/391657004"),
-                                "BINDER_FREEZE timeout"
-                            );
+                    loop {
+                        let wait_res = waiter.wait_until(current_task, deadline);
+
+                        let live_procs = weak_target_procs
+                            .iter()
+                            .filter_map(|(proc, expected_gen)| {
+                                Some((proc.upgrade()?, *expected_gen))
+                            })
+                            .collect::<Vec<_>>();
+                        let freeze_locks =
+                            live_procs.iter().map(|(p, _)| &p.freeze_state).collect::<Vec<_>>();
+                        let state_locks =
+                            live_procs.iter().map(|(p, _)| &p.state).collect::<Vec<_>>();
+                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
+                        let target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+
+                        let timed_out = match wait_res {
+                            Ok(()) => false,
+                            Err(err) if err == ETIMEDOUT => true,
+                            Err(err) => {
+                                rollback_freezes(
+                                    &live_procs,
+                                    target_binder_procs_freeze_locked,
+                                    target_binder_procs_state_locked,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        if live_procs.is_empty() {
+                            return error!(EINVAL);
                         }
-                        return error!(EAGAIN);
-                    }
 
-                    target_binder_procs_freeze_locked.iter_mut().for_each(|bp| {
-                        pending_notifications.extend(bp.freeze());
-                    });
-                    Ok(SUCCESS)
-                });
+                        let thawed = target_binder_procs_freeze_locked
+                            .iter()
+                            .zip(live_procs.iter())
+                            .any(|(bp, (_, expected_gen))| bp.thaw_generation != *expected_gen);
 
-                if res.is_ok() {
-                    for (proc, cmd) in pending_notifications {
-                        proc.enqueue_command(cmd.into());
-                        proc.release(current_task.kernel());
-                    }
-                } else {
-                    for (proc, _) in pending_notifications {
-                        proc.release(current_task.kernel());
+                        if !timed_out && !thawed {
+                            waiter = Waiter::new();
+                            for (proc, _) in live_procs.iter() {
+                                proc.freeze_waiters.wait_async(&waiter);
+                            }
+                        }
+
+                        if !thawed
+                            && !live_procs
+                                .iter()
+                                .zip(target_binder_procs_state_locked.iter())
+                                .any(|((proc, _), state)| proc.has_pending_transactions(state))
+                        {
+                            target_binder_procs_freeze_locked.iter_mut().for_each(|bp| {
+                                pending_notifications.extend(bp.notify_frozen());
+                            });
+                            break;
+                        } else if thawed || timed_out {
+                            rollback_freezes(
+                                &live_procs,
+                                target_binder_procs_freeze_locked,
+                                target_binder_procs_state_locked,
+                            );
+                            return error!(EAGAIN);
+                        }
                     }
                 }
-                return res;
+
+                for (proc, cmd) in pending_notifications {
+                    proc.enqueue_command(cmd.into());
+                    proc.release(current_task.kernel());
+                }
+                return Ok(SUCCESS);
             }
             uapi::BINDER_GET_FROZEN_INFO => {
                 if user_arg.is_null() {
