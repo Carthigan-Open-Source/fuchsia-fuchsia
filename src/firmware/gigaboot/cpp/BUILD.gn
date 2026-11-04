@@ -175,6 +175,7 @@ template("gigaboot_esp") {
       "gbl_loader.h",
       "main.cc",
       "malloc.cc",
+      "stdout.cc",
       "sysdeps.cc",
       "zircon_boot_ops.cc",
     ]
@@ -184,10 +185,12 @@ template("gigaboot_esp") {
       "legacy_c_gigaboot",
       "//src/firmware/lib/zircon_boot:in_tree",
       "//src/lib/zbitl",
+      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:boot-zbi",
-      "//zircon/kernel/phys:symbolize",
+      "//zircon/kernel/phys/efi:protocol",
+      "//zircon/system/ulib/uart",
       "//zircon/third_party/ulib/cksum",
       gigaboot_backends,
     ]

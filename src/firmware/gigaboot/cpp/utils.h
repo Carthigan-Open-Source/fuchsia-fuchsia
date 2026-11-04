@@ -19,6 +19,7 @@
 #include <efi/protocol/disk-io.h>
 #include <efi/protocol/file.h>
 #include <efi/protocol/graphics-output.h>
+#include <efi/protocol/loaded-image.h>
 #include <efi/protocol/managed-network.h>
 #include <efi/protocol/serial-io.h>
 #include <efi/protocol/simple-text-output.h>
@@ -28,6 +29,9 @@
 #include <fbl/vector.h>
 #include <phys/efi/main.h>
 #include <phys/efi/protocol.h>
+
+template <>
+inline constexpr const efi_guid& kEfiProtocolGuid<efi_loaded_image_protocol> = LoadedImageProtocol;
 
 template <>
 inline constexpr const efi_guid& kEfiProtocolGuid<efi_device_path_protocol> = DevicePathProtocol;

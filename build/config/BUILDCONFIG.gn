@@ -665,7 +665,6 @@ declare_args() {
             "//zircon/kernel/bin",
             "//zircon/kernel/arch/$_zircon_cpu/phys",
             "//zircon/kernel/arch/$_zircon_cpu/phys/boot-shim",
-            "//zircon/kernel/arch/$_zircon_cpu/phys/efi",
             "//zircon/kernel/phys",
             "//zircon/kernel/phys/boot-shim",
             "//zircon/kernel/phys/efi",
