@@ -452,11 +452,11 @@ guide](docs/contribute/commit-message-style-guide.md).
         is recommended when applicable but not required. Use `Fixed:` to
         automatically close the issue. Do not make up an issue-id. If you do
         not know a relevant issue-id, ask the user for one.
-    *   **Test:** A `Test:` line is required to describe how the change was
-        verified. Describe how the change is tested, whether new tests were
-        added, and what kind of tests they are (unit, integration, or end-to-end
-        tests). If no new tests are needed (e.g., for a documentation
-        change), you can use `Test: None` with a brief explanation.
+    *   **Test:** A `Test:` line is optional and only serves as an indicator
+        to human reviewers; it has no effect on presubmit tests (use
+        `Multiply: <test_name>` to trigger deflake runs for new or modified
+        tests). If included, describe the actual verification performed; omit
+        it rather than writing `Test: None` when no tests were run.
     *   **Change-Ids:** Preserve `Change-Id` footers when editing, amending,
         squashing, or rebasing commits. Gerrit uses these to link git commits
         to Change Lists. If multiple commits are combined, ensure ONLY the
@@ -472,7 +472,5 @@ guide for quick reference within the agent's primary
 context file.
 
 Bug: 12345
-Test: None, documentation change.
-
 Change-Id: Iabcdef1234567890abcdef1234567890abcdef12
 ```
