@@ -29,7 +29,12 @@ group("tests") {
   testonly = true
   deps = [
     ":ffx_package_tests($host_toolchain)",
+
+    # Plugins migrated to Bazel define standalone unit test targets that are
+    # not aggregated by `:ffx_package_tests`.
     "archive:tests",
+    "archive/cat:tests",
+    "archive/list:tests",
     "blob/compress:tests",
     "blob/decompress:tests",
     "blob/hash:tests",
