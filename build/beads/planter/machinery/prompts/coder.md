@@ -13,8 +13,10 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    `# @bazel2gn:skip`, delete their manual definitions above
    `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` in `BUILD.gn`, and run
    `fx bazel2gn -d <dir>`. Keep only GN-only constructs above the sentinel (`.gni` imports, `config()`,
-   `bazel_test_suite`, `group("tests")`, or Rust `public_deps` forwarding groups; report any
-   unavoidable local exception in `disputed_findings` in `CoderReport`).
+   `bazel_test_suite`, `group("tests")`, or Rust `public_deps` forwarding groups that still have
+   callers; delete an uncalled forwarding group, since its default public visibility re-exposes the
+   migrated target, and name it in `summary`; report any unavoidable local exception in
+   `disputed_findings` in `CoderReport`).
 
 ## Workflow & Build-Only Scope
 1. Check `BUILD.gn` direct `//...` deps across all non-dead targets and tests for `BUILD.bazel` on
