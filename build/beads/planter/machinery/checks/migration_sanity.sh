@@ -630,9 +630,11 @@ else:
     changed.update(git_lines(["diff", "--name-only", change_base]))
     changed.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
 head_subj = git_lines(["log", "-1", "--format=%s", "HEAD"])
+head_body = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
+head_is_merged_cl = bool(re.search(r"(?m)^Reviewed-on:\s*\S", head_body))
 parent_subj = git_lines(["log", "-1", "--format=%s", "HEAD~1"])
 mig_prefixes = ("[bazel_migration]", "[bazel2gn]", "[bazel]")
-if head_subj and head_subj[0].startswith(mig_prefixes):
+if head_subj and head_subj[0].startswith(mig_prefixes) and not head_is_merged_cl:
     head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
     # Match HEAD's files against every assigned target directory (multi-directory batches).
     if not target_dirs or any(
@@ -1695,7 +1697,12 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             migratable_entries.append((gname, gtmpl, eff_body))
 
     if not migratable_entries:
-        return False, []
+        non_conv = [
+            f"//{pkg_dir}:{name} ({tmpl})"
+            for name, (tmpl, _, _) in pre_targets.items()
+            if tmpl != "group"
+        ]
+        return bool(non_conv), non_conv
 
     in_scope_roots = [d for d in ([pkg_dir] + list(target_dirs)) if d]
     tp_mapped = _collect_third_party_mapped_pkgs()
@@ -1706,7 +1713,7 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     all_ext_blockers = []
     any_blocked = False
 
-    for _, _, eff_body in migratable_entries:
+    for tname, ttmpl, eff_body in migratable_entries:
         unmig_deps, _, gn_blocked = inspect_gn_target_deps(
             eff_body, pkg_dir, expanded_pre, set()
         )
@@ -1786,7 +1793,11 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
                         for cd in c_unmig:
                             if cd not in unmig_deps:
                                 unmig_deps.append(cd)
-                        gn_blocked = gn_blocked or c_blocked
+                        if c_blocked:
+                            gn_blocked = True
+                            c_desc = f"//{child_p} (GN-only target)"
+                            if c_desc not in local_blockers:
+                                local_blockers.append(c_desc)
                         sub_queue.append((child_p, c_body))
 
         ext_unmig = [

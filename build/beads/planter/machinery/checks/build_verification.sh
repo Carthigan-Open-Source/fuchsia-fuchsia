@@ -182,19 +182,33 @@ changed = (
     if env_changed
     else git_lines(["diff", "--name-only", change_base]) + git_lines(["ls-files", "--others", "--exclude-standard"])
 )
+# Check whether a commit is already merged upstream (on origin/main, origin/master,
+# jiri/head, or carrying a Gerrit Reviewed-on: footer).
+def _is_upstream_commit(commit_sha):
+    if not commit_sha:
+        return False
+    head_body = "\n".join(git_lines(["log", "-1", "--format=%B", commit_sha]))
+    if re.search(r"(?m)^Reviewed-on:\s*\S", head_body):
+        return True
+    for ref_name in ("origin/main", "origin/master", "jiri/head"):
+        ref_c = (git_lines(["rev-parse", "--verify", f"{ref_name}^{{commit}}"]) or [""])[0]
+        if not ref_c:
+            continue
+        if ref_c == commit_sha:
+            return True
+        mb = (git_lines(["merge-base", ref_c, commit_sha]) or [""])[0]
+        if mb and mb == commit_sha:
+            return True
+    return False
+
+
 # Fall back to HEAD~1 only when HEAD is a local migration commit for target_dirs
-# (never when HEAD is already merged on origin/main or belongs to a stacked parent).
+# (never when HEAD is already merged upstream or belongs to a stacked parent).
 if not changed:
     head_subj = (git_lines(["log", "-1", "--format=%s", "HEAD"]) or [""])[0]
     head_c = (git_lines(["rev-parse", "--verify", "HEAD^{commit}"]) or [""])[0]
     base_c = (git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or [""])[0]
-    origin_c = (git_lines(["rev-parse", "--verify", "origin/main^{commit}"]) or [""])[0]
-    merge_c = (
-        (git_lines(["merge-base", origin_c, head_c]) or [""])[0]
-        if (origin_c and head_c)
-        else ""
-    )
-    head_on_origin = bool(origin_c and head_c and merge_c == head_c)
+    head_on_origin = _is_upstream_commit(head_c)
     head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
     head_touches_td = not target_dirs or any(
         any(p == td or p.startswith(td + "/") for td in target_dirs)
@@ -1313,13 +1327,20 @@ REMEDIATION = {
 
 findings = []
 head_sha = (git_lines(["rev-parse", "HEAD"]) or [""])[0]
+base_sha = (git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or [""])[0]
+head_is_upstream = _is_upstream_commit(head_sha)
 uploaded_commit_env = os.environ.get("PLANTER_UPLOADED_COMMIT", "").strip()
 worktree_dirty_vs_head = bool(
     git_lines(["diff", "--name-only", "HEAD", "--"])
     or [u for u in git_lines(["ls-files", "--others", "--exclude-standard"]) if any(u == d or u.startswith(d + "/") for d in dirs)]
 )
 head_subj = (git_lines(["log", "-1", "--format=%s", "HEAD"]) or [""])[0]
-if (change_base != "HEAD" or "[bazel_migration]" in head_subj) and not worktree_dirty_vs_head:
+has_local_commit = bool(
+    changed
+    and not head_is_upstream
+    and ((head_sha and base_sha and head_sha != base_sha) or "[bazel_migration]" in head_subj)
+)
+if has_local_commit and not worktree_dirty_vs_head:
     toolchains_map, _ = load_toolchains()
     tests_json_targets = None
     build_dir_rel = (read(".fx-build-dir") or "").strip()
@@ -1594,7 +1615,7 @@ if (change_base != "HEAD" or "[bazel_migration]" in head_subj) and not worktree_
                 })
             fx_test_lbls = [
                 re.sub(r"^@@?//", "//", lbl).split("(", 1)[0]
-                for lbl in re.findall(r"@?//[^\s,;\"'`]+", test_cmd)
+                for lbl in re.findall(r"(?<![:\w])@?//[^\s,;\"'`]+", test_cmd)
             ]
             non_test_lbls = [
                 lbl for lbl in fx_test_lbls if not is_structural_fx_test_label(lbl)
