@@ -594,6 +594,12 @@ impl<B: SplitByteSlice> Ipv4Packet<B> {
                 Nat64TranslationResult::Forward(v6_pkt_builder.wrap_body(common_serializer))
             }
 
+            Ipv4Proto::Proto(IpProto::Esp) => {
+                let v6_pkt_builder = v6_builder(Ipv6Proto::Proto(IpProto::Esp));
+                let common_serializer = Nat64Serializer::Other(self.body().into_serializer());
+                Nat64TranslationResult::Forward(v6_pkt_builder.wrap_body(common_serializer))
+            }
+
             // Don't forward packets that use IANA's reserved protocol; they're
             // invalid.
             Ipv4Proto::Proto(IpProto::Reserved) => Nat64TranslationResult::Drop,
@@ -1951,8 +1957,10 @@ mod tests {
     fn test_nat64_translate_non_tcp_udp_icmp() {
         const PAYLOAD: [u8; 10] = [0, 1, 2, 3, 3, 4, 5, 7, 8, 9];
 
+        // Use a protocol number reserved for experimentation (RFC 3692) so that
+        // this exercises the `Other` translation path.
         let (ipv4_builder, ipv6_builder) =
-            create_ipv4_and_ipv6_builders(Ipv4Proto::Other(50), Ipv6Proto::Other(50));
+            create_ipv4_and_ipv6_builders(Ipv4Proto::Other(253), Ipv6Proto::Other(253));
 
         let mut v4_pkt_buf = (&PAYLOAD)
             .into_serializer()

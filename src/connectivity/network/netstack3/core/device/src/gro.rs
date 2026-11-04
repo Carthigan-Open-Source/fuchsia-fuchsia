@@ -334,7 +334,7 @@ impl<'a> TransportPacket<'a> {
             .ok()
             .map(TransportPacket::Tcp),
             // TODO(https://fxbug.dev/555942793): Implement GRO for UDP.
-            IpProto::Udp | IpProto::Reserved => None,
+            IpProto::Udp | IpProto::Esp | IpProto::Reserved => None,
         }
     }
 

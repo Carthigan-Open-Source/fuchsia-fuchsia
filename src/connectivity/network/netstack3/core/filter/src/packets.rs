@@ -2564,7 +2564,10 @@ fn parse_transport_header_in_ipv4_packet<B: ParseBuffer>(
         Ipv4Proto::Proto(IpProto::Udp) => parse_udp_header::<_, Ipv4>(body),
         Ipv4Proto::Proto(IpProto::Tcp) => parse_tcp_header::<_, Ipv4>(body, src_ip, dst_ip),
         Ipv4Proto::Icmp => parse_icmpv4_header(body),
-        Ipv4Proto::Proto(IpProto::Reserved) | Ipv4Proto::Igmp | Ipv4Proto::Other(_) => None,
+        Ipv4Proto::Proto(IpProto::Esp)
+        | Ipv4Proto::Proto(IpProto::Reserved)
+        | Ipv4Proto::Igmp
+        | Ipv4Proto::Other(_) => None,
     }
 }
 
@@ -2578,7 +2581,10 @@ fn parse_transport_header_in_ipv6_packet<B: ParseBuffer>(
         Ipv6Proto::Proto(IpProto::Udp) => parse_udp_header::<_, Ipv6>(body),
         Ipv6Proto::Proto(IpProto::Tcp) => parse_tcp_header::<_, Ipv6>(body, src_ip, dst_ip),
         Ipv6Proto::Icmpv6 => parse_icmpv6_header(body),
-        Ipv6Proto::Proto(IpProto::Reserved) | Ipv6Proto::NoNextHeader | Ipv6Proto::Other(_) => None,
+        Ipv6Proto::Proto(IpProto::Esp)
+        | Ipv6Proto::Proto(IpProto::Reserved)
+        | Ipv6Proto::NoNextHeader
+        | Ipv6Proto::Other(_) => None,
     }
 }
 
@@ -2715,7 +2721,10 @@ impl<'a> ParsedTransportHeaderMut<'a, Ipv4> {
                 Some(Self::Tcp(TcpSegmentRaw::parse_mut(body, ()).ok()?))
             }
             Ipv4Proto::Icmp => Some(Self::Icmp(Icmpv4PacketRaw::parse_mut(body, ()).ok()?)),
-            Ipv4Proto::Proto(IpProto::Reserved) | Ipv4Proto::Igmp | Ipv4Proto::Other(_) => None,
+            Ipv4Proto::Proto(IpProto::Esp)
+            | Ipv4Proto::Proto(IpProto::Reserved)
+            | Ipv4Proto::Igmp
+            | Ipv4Proto::Other(_) => None,
         }
     }
 }
@@ -2733,9 +2742,10 @@ impl<'a> ParsedTransportHeaderMut<'a, Ipv6> {
                 Some(Self::Tcp(TcpSegmentRaw::parse_mut(body, ()).ok()?))
             }
             Ipv6Proto::Icmpv6 => Some(Self::Icmp(Icmpv6PacketRaw::parse_mut(body, ()).ok()?)),
-            Ipv6Proto::Proto(IpProto::Reserved) | Ipv6Proto::NoNextHeader | Ipv6Proto::Other(_) => {
-                None
-            }
+            Ipv6Proto::Proto(IpProto::Esp)
+            | Ipv6Proto::Proto(IpProto::Reserved)
+            | Ipv6Proto::NoNextHeader
+            | Ipv6Proto::Other(_) => None,
         }
     }
 }

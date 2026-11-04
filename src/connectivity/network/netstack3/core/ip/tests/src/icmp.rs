@@ -333,6 +333,14 @@ fn test_protocol_unreachable(test_mark_reflection: bool) {
                     test_mark_reflection,
                 );
             }
+            // ESP is dropped without an ICMP error. Per [RFC 4303 Section
+            // 3.4.2]:
+            //
+            //   If no valid Security Association exists for this packet the
+            //   receiver MUST discard the packet; this is an auditable event.
+            //
+            // [RFC 4303 Section 3.4.2]: https://datatracker.ietf.org/doc/html/rfc4303#section-3.4.2
+            Ipv4Proto::Proto(IpProto::Esp) => {}
             Ipv4Proto::Icmp
             | Ipv4Proto::Igmp
             | Ipv4Proto::Proto(IpProto::Udp)
@@ -351,6 +359,7 @@ fn test_protocol_unreachable(test_mark_reflection: bool) {
             | Ipv6Proto::Proto(IpProto::Udp)
             | Ipv6Proto::Proto(IpProto::Tcp)
             | Ipv6Proto::Other(_)
+            | Ipv6Proto::Proto(IpProto::Esp)
             | Ipv6Proto::Proto(IpProto::Reserved) => {}
         }
     }
