@@ -4981,6 +4981,259 @@ pub mod tests {
     }
 
     #[fuchsia::test]
+    async fn frozen_info_reports_pending_transactions() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+            let (_, guard) =
+                register_binder_object(&receiver.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle = sender
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            const FIRST_TRANSACTION_CODE: u32 = 42;
+            let transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: FIRST_TRANSACTION_CODE,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+
+            device
+                .handle_transaction(&sender.context(current_task), &mut Vec::new(), transaction)
+                .expect("handle_transaction");
+
+            let request_buffer_addr = match receiver.proc.lock().command_queue.front() {
+                Some(QueuedCommand {
+                    command:
+                        Command::Transaction {
+                            data: TransactionData { buffers: TransactionBuffers { data, .. }, .. },
+                            ..
+                        },
+                    ..
+                }) => data.address,
+                other => panic!("expected unread Command::Transaction, got {:?}", other),
+            };
+
+            let status_addr = map_object_anywhere(
+                current_task,
+                &binder_frozen_status_info { pid: 0, sync_recv: 0, async_recv: 0 },
+            );
+            let query_sync_recv = |pid: u32| -> u32 {
+                sender
+                    .proc
+                    .get_memory_accessor(current_task, None)
+                    .write_object(
+                        UserRef::<binder_frozen_status_info>::new(status_addr),
+                        &binder_frozen_status_info { pid, sync_recv: 0, async_recv: 0 },
+                    )
+                    .expect("write binder_frozen_status_info");
+                device
+                    .ioctl(
+                        current_task,
+                        &sender.proc,
+                        None,
+                        uapi::BINDER_GET_FROZEN_INFO,
+                        status_addr.into(),
+                        Vec::new(),
+                    )
+                    .expect("BINDER_GET_FROZEN_INFO ioctl");
+                sender
+                    .proc
+                    .get_memory_accessor(current_task, None)
+                    .read_object(UserRef::<binder_frozen_status_info>::new(status_addr))
+                    .expect("read binder_frozen_status_info")
+                    .sync_recv
+            };
+
+            let receiver_pid = receiver.proc.key.id as u32;
+            let sender_pid = sender.proc.key.id as u32;
+
+            // While the transaction is unread in `active_transactions`, bit 1 of `sync_recv` is
+            // set on both the receiver and the sender.
+            assert_eq!(query_sync_recv(receiver_pid) & 0b10, 0b10);
+            assert_eq!(query_sync_recv(sender_pid) & 0b10, 0b10);
+
+            // Dequeue `BR_TRANSACTION` on the receiver thread and free the transaction buffer
+            // (`BC_FREE_BUFFER`). While the transaction remains on `receiver.thread`'s
+            // `transactions` stack, bit 1 of `sync_recv` stays set.
+            let receiver_context = OperationContext {
+                current_task: receiver.task(),
+                binder_proc: &receiver.proc,
+                binder_thread: &receiver.thread,
+                memory_accessor: receiver.task().task.deref(),
+            };
+            let receiver_read_buf = map_memory(receiver.task(), UserAddress::default(), *PAGE_SIZE);
+            device
+                .handle_thread_read(
+                    &receiver_context,
+                    &UserBuffer { address: receiver_read_buf, length: *PAGE_SIZE as usize },
+                )
+                .expect("receiver handle_thread_read");
+            receiver
+                .proc
+                .handle_free_buffer(request_buffer_addr)
+                .expect("receiver handle_free_buffer");
+            assert!(!receiver.thread.lock().transactions.is_empty());
+            assert_eq!(query_sync_recv(receiver_pid) & 0b10, 0b10);
+            assert_eq!(query_sync_recv(sender_pid) & 0b10, 0b10);
+
+            // Send `BC_REPLY` from the receiver. The receiver's pending transaction state clears,
+            // while the sender's pending transaction state remains set until `BR_REPLY` is read.
+            let reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: FIRST_TRANSACTION_CODE,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device.handle_reply(&receiver_context, &mut Vec::new(), reply).expect("handle_reply");
+            assert_eq!(query_sync_recv(receiver_pid) & 0b10, 0);
+            assert_eq!(query_sync_recv(sender_pid) & 0b10, 0b10);
+
+            // Once the sender reads `BR_REPLY`, bit 1 of `sync_recv` is cleared on the sender too.
+            let sender_read_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            device
+                .handle_thread_read(
+                    &sender.context(current_task),
+                    &UserBuffer { address: sender_read_buf, length: *PAGE_SIZE as usize },
+                )
+                .expect("sender handle_thread_read");
+            assert_eq!(query_sync_recv(receiver_pid) & 0b10, 0);
+            assert_eq!(query_sync_recv(sender_pid) & 0b10, 0);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn thread_exit_clears_unread_pending_transaction() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+            let (_, guard) =
+                register_binder_object(&receiver.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle = sender
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            // Register a worker thread on `receiver.proc` and make it available so the incoming
+            // synchronous transaction is queued directly on the worker thread's `command_queue`.
+            let worker_task = create_task(kernel, "worker");
+            let worker_thread = receiver
+                .proc
+                .find_or_register_thread(&worker_task.task)
+                .expect("register worker thread");
+            let fake_waiter = {
+                let mut thread_state = worker_thread.lock();
+                thread_state.registration = RegistrationState::Main;
+                thread_state.begin_wait()
+            };
+
+            const FIRST_TRANSACTION_CODE: u32 = 42;
+            let transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: FIRST_TRANSACTION_CODE,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_transaction(&sender.context(current_task), &mut Vec::new(), transaction)
+                .expect("handle_transaction");
+            assert_matches!(
+                worker_thread.lock().command_queue.commands.front(),
+                Some(QueuedCommand { command: Command::Transaction { .. }, .. })
+            );
+
+            drop(fake_waiter);
+            worker_thread.release(kernel);
+
+            let freeze_info_addr = map_object_anywhere(
+                current_task,
+                &binder_freeze_info { pid: receiver.proc.key.id as u32, enable: 1, timeout_ms: 0 },
+            );
+            let frozen_status_addr = map_object_anywhere(
+                current_task,
+                &binder_frozen_status_info {
+                    pid: receiver.proc.key.id as u32,
+                    sync_recv: 0,
+                    async_recv: 0,
+                },
+            );
+
+            assert_eq!(
+                device.ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    freeze_info_addr.into(),
+                    Vec::new(),
+                ),
+                Err(errno!(EAGAIN))
+            );
+
+            // Have the target worker thread exit via `BINDER_THREAD_EXIT` while the unread
+            // `Command::Transaction` is still in its thread `command_queue`.
+            device
+                .ioctl(
+                    &worker_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_THREAD_EXIT,
+                    UserAddress::NULL.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_THREAD_EXIT ioctl");
+
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_GET_FROZEN_INFO,
+                    frozen_status_addr.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_GET_FROZEN_INFO ioctl");
+            let status = receiver
+                .proc
+                .get_memory_accessor(current_task, None)
+                .read_object(UserRef::<binder_frozen_status_info>::new(frozen_status_addr))
+                .expect("read binder_frozen_status_info");
+            assert_eq!(status.sync_recv & 0b10, 0);
+
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    freeze_info_addr.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_FREEZE after BINDER_THREAD_EXIT");
+
+            worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
     async fn frozen_reply_when_process_frozen() {
         spawn_kernel_and_run(async |current_task| {
             let device = BinderDevice::default();

@@ -80,6 +80,9 @@ pub struct BinderProcessState {
     /// same cookie was in-flight, waiting for BC_FREEZE_NOTIFICATION_DONE before sending
     /// BR_CLEAR_FREEZE_NOTIFICATION_DONE.
     pub pending_clear_freeze_notifications: BTreeSet<binder_uintptr_t>,
+    /// Number of threads currently being unregistered and released that had pending transactions
+    /// when removed from `thread_pool`.
+    pub releasing_threads_with_pending_transactions: usize,
 }
 
 /// The state of the death notifications that a process requested for a given cookie.
@@ -172,12 +175,6 @@ impl BinderFreezeState {
     }
 }
 
-impl BinderProcessState {
-    pub fn has_pending_transactions(&self) -> bool {
-        !self.active_transactions.is_empty()
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 
 pub struct FreezeStatus {
@@ -195,6 +192,8 @@ pub struct FreezeStatus {
 pub struct ActiveTransaction {
     /// The transaction's request type.
     pub request_type: RequestType,
+    /// Whether this transaction is still pending for `BINDER_FREEZE` and `BINDER_GET_FROZEN_INFO`.
+    pub is_pending: bool,
     /// The state associated with the transaction.
     ///
     /// Invariant: `state.proc` always points to the receiving [`BinderProcess`] whose
@@ -553,6 +552,17 @@ impl BinderProcess {
         BinderProcessGuard(Guard::new(self, self.state.lock()))
     }
 
+    pub fn has_pending_transactions(&self, state: &BinderProcessState) -> bool {
+        !state.closed
+            && (state.releasing_threads_with_pending_transactions > 0
+                || state.active_transactions.values().any(|t| t.is_pending)
+                || self
+                    .thread_pool
+                    .lock()
+                    .values()
+                    .any(|t| t.state.lock().has_pending_transactions()))
+    }
+
     /// Return the `BinderThread` with the given `task.tid`, creating it if it doesn't exist.
     pub fn find_or_register_thread(&self, task: &Task) -> Result<OwnedRef<BinderThread>, Errno> {
         let mut thread_pool = self.thread_pool.lock();
@@ -582,6 +592,11 @@ impl BinderProcess {
                         .auxiliary_threads_count
                         .checked_sub(1)
                         .expect("Attempt to decrement auxiliary_threads_count below 0");
+                }
+                let mut thread_state = thread.state.lock();
+                if thread_state.has_pending_transactions() {
+                    state.releasing_threads_with_pending_transactions += 1;
+                    thread_state.releasing_with_pending_transactions = true;
                 }
             }
             removed

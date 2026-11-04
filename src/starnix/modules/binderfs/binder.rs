@@ -647,23 +647,11 @@ impl BinderDriver {
                         target_binder_procs.iter().map(|p| &p.state).collect::<Vec<_>>();
                     let target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
 
-                    let thread_pool_locks =
-                        target_binder_procs.iter().map(|p| &p.thread_pool).collect::<Vec<_>>();
-                    let target_binder_procs_thread_pool_locked =
-                        ordered_lock_vec(&thread_pool_locks);
-                    let threads_locks = target_binder_procs_thread_pool_locked
-                        .iter()
-                        .flat_map(|pool| pool.values().map(|t| &t.state))
-                        .collect::<Vec<_>>();
-                    let threads_locked = ordered_lock_vec(&threads_locks);
-
                     // Avoid freezing the target procs if there is any pending transaction
-                    if target_binder_procs_state_locked
+                    if target_binder_procs
                         .iter()
-                        .any(|binder_process| binder_process.has_pending_transactions())
-                        || threads_locked
-                            .iter()
-                            .any(|binder_thread| binder_thread.has_pending_transactions())
+                        .zip(target_binder_procs_state_locked.iter())
+                        .any(|(proc, state)| proc.has_pending_transactions(state))
                     {
                         if timeout_ms > 0 {
                             track_stub!(
@@ -711,21 +699,21 @@ impl BinderDriver {
                 }
                 let mut has_sync_recv = false;
                 let mut has_async_recv = false;
+                let mut has_pending_txns = false;
                 release_iter_after!(target_binder_procs, current_task.kernel(), {
                     target_binder_procs.iter().for_each(|binder_proc| {
                         let freeze_state = binder_proc.freeze_state.lock();
+                        let proc_state = binder_proc.state.lock();
                         has_sync_recv |= freeze_state.freeze_status.has_sync_recv;
                         has_async_recv |= freeze_state.freeze_status.has_async_recv;
+                        has_pending_txns |= binder_proc.has_pending_transactions(&proc_state);
                     });
                 });
                 memory_accessor.write_object(
                     user_ref,
                     &binder_frozen_status_info {
                         pid,
-                        // TODO(https://fxbug.dev/391657004): After timeout is supported, use
-                        // the second right bit as the indicator whether it has any pending
-                        // transactions.
-                        sync_recv: has_sync_recv as u32,
+                        sync_recv: (has_sync_recv as u32) | ((has_pending_txns as u32) << 1),
                         async_recv: has_async_recv as u32,
                     },
                 )?;
@@ -1060,7 +1048,12 @@ impl BinderDriver {
             "data_size" => data.transaction_data.data_size as u64,
             "offsets_size" => data.transaction_data.offsets_size as u64
         );
-        context.binder_thread.lock().reset_extended_error();
+        let oneway = data.transaction_data.flags & transaction_flags_TF_ONE_WAY != 0;
+        let in_flight_transaction = {
+            let mut thread_state = context.binder_thread.lock();
+            thread_state.reset_extended_error();
+            (!oneway).then(|| thread_state.begin_transaction())
+        };
         // SAFETY: Transactions can only refer to handles.
         let handle = unsafe { data.transaction_data.target.handle }.into();
 
@@ -1084,7 +1077,6 @@ impl BinderDriver {
         release_after!(actions, (), {
             release_after!(guard, &mut actions, {
                 let target_proc = target_proc.ok_or(TransactionError::Dead)?;
-                let oneway = data.transaction_data.flags & transaction_flags_TF_ONE_WAY != 0;
                 // Track freeze status if the target proc is frozen
                 let is_target_frozen = {
                     let mut freeze_state = target_proc.freeze_state.lock();
@@ -1165,6 +1157,7 @@ impl BinderDriver {
                         buffers.data.address,
                         ActiveTransaction {
                             request_type: RequestType::Oneway { object: object.clone() },
+                            is_pending: true,
                             state: transaction_state.into_state(),
                         }
                         .into(),
@@ -1214,8 +1207,10 @@ impl BinderDriver {
                             trace_id,
                         };
 
-                        thread_state.enqueue_command(Command::TwoWayTransactionComplete.into());
-                        thread_state.transactions.push(TransactionRole::Sender(transaction_sender));
+                        thread_state.complete_begin_transaction(
+                            in_flight_transaction.expect("two-way transaction in flight"),
+                            transaction_sender,
+                        );
                         (target_thread, thread_state.transactions.len())
                     };
 
@@ -1224,6 +1219,7 @@ impl BinderDriver {
                         buffers.data.address,
                         ActiveTransaction {
                             request_type: RequestType::RequestResponse,
+                            is_pending: true,
                             state: transaction_state.into_state(),
                         }
                         .into(),
@@ -1292,14 +1288,14 @@ impl BinderDriver {
             "offsets_size" => data.transaction_data.offsets_size as u64
         );
         // Find the process and thread that initiated the transaction. This reply is for them.
-        let (peer, trace_id) = {
+        let (peer, trace_id, in_flight_reply) = {
             let mut thread_state = context.binder_thread.lock();
             thread_state.reset_extended_error();
             thread_state.pop_transaction_caller()?
         };
         let Some((target_proc, target_thread)) = peer.upgrade() else {
             // The thread that initiated the transaction is dead, so there is nobody to reply to.
-            context.binder_thread.lock().enqueue_command(Command::TransactionComplete.into());
+            context.binder_thread.lock().complete_reply(in_flight_reply);
             return Ok(());
         };
         let mut send_reply = || -> Result<TransactionBuffers, TransactionError> {
@@ -1315,11 +1311,13 @@ impl BinderDriver {
                 None,
             )?;
 
-            // Register the transaction buffer.
+            // Register the transaction buffer. The sender thread's transaction stack already
+            // tracks this transaction as pending until BR_REPLY is read.
             target_proc.lock().active_transactions.insert(
                 buffers.data.address,
                 ActiveTransaction {
                     request_type: RequestType::RequestResponse,
+                    is_pending: false,
                     state: transaction_state.into_state(),
                 }
                 .into(),
@@ -1360,7 +1358,7 @@ impl BinderDriver {
                 target_thread.deliver_failed_reply(context.binder_proc.identifier(), &e, trace_id);
             }
         }
-        binder_thread.enqueue_command(Command::TransactionComplete.into());
+        binder_thread.complete_reply(in_flight_reply);
         Ok(())
     }
 
@@ -1699,9 +1697,16 @@ impl BinderDriver {
 
                 let is_terminal = command.is_terminal();
                 match command {
-                    Command::Transaction { sender, .. } => {
+                    Command::Transaction { sender, data } => {
                         // The transaction is synchronous and we're expected to give a reply, so
-                        // push the transaction onto the transaction stack.
+                        // push the transaction onto the transaction stack. Once on the thread's
+                        // transaction stack, its pending status is tracked by the thread until
+                        // BC_REPLY rather than by the buffer entry in `active_transactions`.
+                        if let Some(active) =
+                            proc_state.active_transactions.get_mut(&data.buffers.data.address)
+                        {
+                            active.is_pending = false;
+                        }
                         let tx = TransactionRole::Receiver { peer: sender, trace_id };
                         thread_state.transactions.push(tx);
                     }

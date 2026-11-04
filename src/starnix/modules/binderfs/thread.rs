@@ -216,6 +216,9 @@ pub struct BinderThread {
     /// Weak reference to self.
     pub weak_self: WeakRef<BinderThread>,
 
+    /// Weak reference to the owning `BinderProcess`.
+    pub binder_proc: WeakRef<BinderProcess>,
+
     pub tid: Pid,
 
     // The underlying Zircon thread which backs this binder thread.
@@ -251,10 +254,12 @@ impl BinderThread {
         );
         let command_queue_poll_waiters = inner_state.command_queue.poll_waiters.clone();
         let available_threads = binder_proc.available_threads.clone();
+        let weak_binder_proc = binder_proc.weak_self.clone();
         let state = inner_state.into();
 
         OwnedRef::new_cyclic(|weak_self| Self {
             weak_self,
+            binder_proc: weak_binder_proc,
             tid,
             thread,
             state,
@@ -296,7 +301,32 @@ impl Releasable for BinderThread {
     type Context<'a> = &'a Kernel;
 
     fn release<'a>(self, context: Self::Context<'a>) {
-        self.state.into_inner().release(context);
+        let state = self.state.into_inner();
+        let releasing_with_pending = state.releasing_with_pending_transactions;
+        let command_addresses = state
+            .command_queue
+            .commands
+            .iter()
+            .filter_map(|queued| match &queued.command {
+                Command::Transaction { data, .. } => Some(data.buffers.data.address),
+                _ => None,
+            })
+            .collect::<smallvec::SmallVec<[_; 4]>>();
+        state.release(context);
+        if let Some(proc) = self.binder_proc.upgrade() {
+            let mut proc_state = proc.lock();
+            if releasing_with_pending {
+                proc_state.releasing_threads_with_pending_transactions =
+                    proc_state.releasing_threads_with_pending_transactions.checked_sub(1).expect(
+                        "Attempt to decrement releasing_threads_with_pending_transactions below 0",
+                    );
+            }
+            for address in command_addresses {
+                if let Some(active) = proc_state.active_transactions.get_mut(&address) {
+                    active.is_pending = false;
+                }
+            }
+        }
     }
 }
 
@@ -323,6 +353,57 @@ pub struct BinderThreadState {
     /// The extended error recorded for the calling thread since it last started a transaction or
     /// reply, or `None` if no error has been recorded. Reported by `BINDER_GET_EXTENDED_ERROR`.
     pub extended_error: Option<binder_extended_error>,
+    /// Whether `unregister_thread` incremented
+    /// `BinderProcessState::releasing_threads_with_pending_transactions` for this thread.
+    pub releasing_with_pending_transactions: bool,
+    /// Whether this thread is currently in the middle of initiating a synchronous transaction
+    /// before pushing `TransactionRole::Sender` onto `transactions`.
+    transaction_in_flight: bool,
+    /// Whether this thread is currently in the middle of sending a reply after popping the
+    /// `TransactionRole::Receiver` from `transactions` and before completing the reply.
+    reply_in_flight: bool,
+}
+
+/// Guard returned by [`BinderThreadGuard::begin_transaction`] that keeps the thread marked as
+/// having an outgoing synchronous transaction in flight until it is consumed by
+/// [`BinderThreadGuard::complete_begin_transaction`] or dropped on error.
+#[must_use]
+pub struct InFlightTransactionGuard<'a> {
+    thread: &'a BinderThread,
+}
+
+impl InFlightTransactionGuard<'_> {
+    fn deactivate(self) {
+        // Do not call the destructor.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for InFlightTransactionGuard<'_> {
+    fn drop(&mut self) {
+        self.thread.lock().transaction_in_flight = false;
+    }
+}
+
+/// Token returned by [`BinderThreadGuard::pop_transaction_caller`] that keeps the thread marked as
+/// having a reply in flight until [`BinderThreadGuard::complete_reply`] is called (or the guard is
+/// dropped).
+#[must_use]
+pub struct InFlightReplyGuard<'a> {
+    thread: &'a BinderThread,
+}
+
+impl InFlightReplyGuard<'_> {
+    fn deactivate(self) {
+        // Do not call the destructor.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for InFlightReplyGuard<'_> {
+    fn drop(&mut self) {
+        self.thread.lock().reply_in_flight = false;
+    }
 }
 
 pub struct BinderThreadGuard<'a> {
@@ -331,6 +412,68 @@ pub struct BinderThreadGuard<'a> {
 }
 
 impl<'a> BinderThreadGuard<'a> {
+    /// Marks this thread as initiating an outgoing synchronous transaction while its lock is
+    /// released to copy transaction buffers.
+    pub fn begin_transaction(mut self) -> InFlightTransactionGuard<'a> {
+        debug_assert!(!self.guard.transaction_in_flight);
+        self.guard.transaction_in_flight = true;
+        InFlightTransactionGuard { thread: self.thread }
+    }
+
+    /// Enqueues `Command::TwoWayTransactionComplete` and pushes `sender` onto `transactions`,
+    /// consuming the [`InFlightTransactionGuard`] token.
+    pub fn complete_begin_transaction(
+        &mut self,
+        in_flight: InFlightTransactionGuard<'_>,
+        sender: TransactionSender,
+    ) {
+        debug_assert!(std::ptr::eq(self.thread, in_flight.thread));
+        debug_assert!(self.guard.transaction_in_flight);
+        in_flight.deactivate();
+        self.guard.transaction_in_flight = false;
+        self.guard.enqueue_command(Command::TwoWayTransactionComplete.into());
+        self.guard.transactions.push(TransactionRole::Sender(sender));
+    }
+
+    /// Pops the transaction this thread is replying to, and returns the peer that sent it (which
+    /// may be dead) along with an [`InFlightReplyGuard`] token that keeps the reply marked as in
+    /// flight until [`BinderThreadGuard::complete_reply`] is called. Fails if this thread is not
+    /// handling a transaction.
+    pub fn pop_transaction_caller(
+        mut self,
+    ) -> Result<(WeakBinderPeer, fuchsia_trace::Id, InFlightReplyGuard<'a>), TransactionError> {
+        match self.guard.transactions.pop() {
+            Some(TransactionRole::Receiver { peer, trace_id }) => {
+                log_trace!(
+                    "binder transaction popped from thread {} for peer {:?}",
+                    self.guard.tid,
+                    peer
+                );
+                debug_assert!(!self.guard.reply_in_flight);
+                self.guard.reply_in_flight = true;
+                Ok((peer, trace_id, InFlightReplyGuard { thread: self.thread }))
+            }
+            Some(transaction @ TransactionRole::Sender(_)) => {
+                // The thread is waiting for the reply to its own transaction, which must stay on
+                // its transaction stack.
+                self.guard.transactions.push(transaction);
+                log_warn!("caller got confused, nothing to reply to!");
+                error!(EINVAL)?
+            }
+            None => error!(EINVAL)?,
+        }
+    }
+
+    /// Completes an in-flight reply by clearing `reply_in_flight` and enqueuing
+    /// `Command::TransactionComplete`, consuming the [`InFlightReplyGuard`] token.
+    pub fn complete_reply(&mut self, in_flight: InFlightReplyGuard<'_>) {
+        debug_assert!(std::ptr::eq(self.thread, in_flight.thread));
+        debug_assert!(self.guard.reply_in_flight);
+        in_flight.deactivate();
+        self.guard.reply_in_flight = false;
+        self.guard.enqueue_command(Command::TransactionComplete.into());
+    }
+
     /// Initiates a non-requeueable wait on this thread's `command_event` while holding
     /// `BinderThreadGuard`, so dropping the guard immediately afterward observes the waiting state
     /// and registers the thread in `available_threads` if eligible.
@@ -402,6 +545,9 @@ impl BinderThreadState {
             request_kick: false,
             available: false,
             extended_error: None,
+            releasing_with_pending_transactions: false,
+            transaction_in_flight: false,
+            reply_in_flight: false,
         }
     }
 
@@ -430,7 +576,7 @@ impl BinderThreadState {
             log_trace!("thread {:?} is not waiting", self.tid);
             return false;
         }
-        if !self.transactions.is_empty() {
+        if !self.transactions.is_empty() || self.transaction_in_flight || self.reply_in_flight {
             log_trace!("thread {:?} is in a transaction {:?}", self.tid, self.transactions);
             return false;
         }
@@ -465,31 +611,6 @@ impl BinderThreadState {
         self.command_queue.push_back(command);
     }
 
-    /// Pops the transaction this thread is replying to, and returns the peer that sent it, which
-    /// may be dead. Fails if this thread is not handling a transaction.
-    pub fn pop_transaction_caller(
-        &mut self,
-    ) -> Result<(WeakBinderPeer, fuchsia_trace::Id), TransactionError> {
-        match self.transactions.pop() {
-            Some(TransactionRole::Receiver { peer, trace_id }) => {
-                log_trace!(
-                    "binder transaction popped from thread {} for peer {:?}",
-                    self.tid,
-                    peer
-                );
-                Ok((peer, trace_id))
-            }
-            Some(transaction @ TransactionRole::Sender(_)) => {
-                // The thread is waiting for the reply to its own transaction, which must stay on
-                // its transaction stack.
-                self.transactions.push(transaction);
-                log_warn!("caller got confused, nothing to reply to!");
-                error!(EINVAL)?
-            }
-            None => error!(EINVAL)?,
-        }
-    }
-
     /// Notifies this thread that the reply to the transaction it sent to `target_proc` could not
     /// be delivered because of `error`, and pops that transaction from its transaction stack.
     ///
@@ -521,6 +642,13 @@ impl BinderThreadState {
 
     pub fn has_pending_transactions(&self) -> bool {
         !self.transactions.is_empty()
+            || self.transaction_in_flight
+            || self.reply_in_flight
+            || self
+                .command_queue
+                .commands
+                .iter()
+                .any(|queued| matches!(queued.command, Command::Transaction { .. }))
     }
 }
 
