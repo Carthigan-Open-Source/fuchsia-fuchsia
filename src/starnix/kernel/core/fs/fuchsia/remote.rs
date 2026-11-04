@@ -4736,8 +4736,8 @@ mod test {
 
         spawn_kernel_with_selinux_and_run(async move |current_task, security_server| {
             security_server.set_enforcing(false);
-            security_server.load_policy(TEST_POLICY.to_vec()).expect("policy load failed");
-            security::selinuxfs_policy_loaded(current_task);
+            security::selinuxfs_load_policy(current_task, TEST_POLICY.to_vec())
+                .expect("load policy");
 
             let fs = RemoteFs::new_fs(
                 &current_task.kernel(),

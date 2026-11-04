@@ -1469,8 +1469,7 @@ mod tests {
             )
             .to_vec();
             security_server.set_enforcing(false);
-            security_server.load_policy(policy_bytes).expect("policy load failed");
-            security::selinuxfs_policy_loaded(current_task);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
             let (sender_file, receiver_file) = UnixSocket::new_pair(
                 current_task,

@@ -28,9 +28,7 @@ use starnix_core::vfs::{
     fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
     fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
 };
-use starnix_logging::{
-    __track_stub_inner, BugRef, impossible_error, log_error, log_info, track_stub,
-};
+use starnix_logging::{__track_stub_inner, BugRef, impossible_error, log_error, track_stub};
 use starnix_sync::{LockDepMutex, SeLinuxFsContextSidLock};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
@@ -222,7 +220,7 @@ impl SeLinuxFs {
         dir.entry("member", MemberApi::new_node(), mode!(IFREG, 0o666));
         dir.entry("relabel", RelabelApi::new_node(), mode!(IFREG, 0o666));
         dir.entry("user", UserApi::new_node(), mode!(IFREG, 0o666));
-        dir.entry("load", LoadApi::new_node(security_server.clone()), mode!(IFREG, 0o600));
+        dir.entry("load", LoadApi::new_node(), mode!(IFREG, 0o600));
         dir.entry(
             "commit_pending_bools",
             CommitBooleansApi::new_node(security_server.clone()),
@@ -258,13 +256,11 @@ impl SeLinuxFs {
 
 /// "load" API, accepting a binary policy in a single `write()` operation, which must be at seek
 /// position zero.
-struct LoadApi {
-    security_server: Arc<SecurityServer>,
-}
+struct LoadApi;
 
 impl LoadApi {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SeLinuxApi::new_node(move || Ok(Self { security_server: security_server.clone() }))
+    fn new_node() -> impl FsNodeOps {
+        SeLinuxApi::new_node(|| Ok(Self))
     }
 }
 
@@ -273,16 +269,9 @@ impl SeLinuxApiOps for LoadApi {
         SecurityPermission::LoadPolicy
     }
     fn api_write_with_task(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        log_info!("Loading {} byte policy", data.len());
-        self.security_server.load_policy(data).map_err(|error| {
+        security::selinuxfs_load_policy(current_task, data).inspect_err(|error| {
             log_error!("Policy load error: {}", error);
-            errno!(EINVAL)
-        })?;
-
-        // Allow one-time initialization of state that requires a loaded policy.
-        security::selinuxfs_policy_loaded(current_task);
-
-        Ok(())
+        })
     }
 }
 

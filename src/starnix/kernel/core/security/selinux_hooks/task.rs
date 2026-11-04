@@ -1910,8 +1910,8 @@ mod tests {
         const UNBOUNDED_CONTEXT: &[u8] = b"test_u:test_r:unbounded_t:s0";
 
         spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
-            security_server.load_policy(BINARY_POLICY.to_vec()).expect("policy load failed");
-            crate::security::selinuxfs_policy_loaded(current_task);
+            crate::security::selinuxfs_load_policy(current_task, BINARY_POLICY.to_vec())
+                .expect("load policy");
 
             mutate_attrs_for_test(&current_task, |attrs| {
                 attrs.current_sid =

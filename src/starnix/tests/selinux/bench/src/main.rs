@@ -90,9 +90,9 @@ where
 {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
         pin_thread_to_big_cores();
-        security_server.load_policy(POLICY_BYTES.to_vec()).unwrap();
-        // Hooks skip all SELinux checks until the kernel is notified that a policy was loaded.
-        security::selinuxfs_policy_loaded(current_task);
+        // Load the policy via the hook, rather than `SecurityServer::load_policy()`, so that the
+        // kernel's SELinux state is activated; otherwise hooks skip all SELinux checks.
+        security::selinuxfs_load_policy(current_task, POLICY_BYTES.to_vec()).unwrap();
         // Enforce the policy, so that benchmarks fail on unexpected denials, rather than measure
         // their audit logging.
         security_server.set_enforcing(true);

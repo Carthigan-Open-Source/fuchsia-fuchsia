@@ -39,6 +39,7 @@ pub mod tests {
         DesiredAddress, MappingName, MappingOptions, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE,
         ProtectionFlags,
     };
+    use starnix_core::security;
     use starnix_core::signals::{SignalInfo, send_standard_signal};
     use starnix_core::task::{
         CurrentTask, EventHandler, ExitStatus, Kernel, RoleOverrides, SchedulerManager, Task,
@@ -7610,11 +7611,9 @@ pub mod tests {
         const HOOKS_TESTS_BINARY_POLICY: &[u8] =
             include_bytes!("../../lib/selinux/testdata/micro_policies/hooks_tests_policy");
 
-        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-            security_server
-                .load_policy(HOOKS_TESTS_BINARY_POLICY.to_vec())
-                .expect("policy load failed");
-            starnix_core::security::selinuxfs_policy_loaded(current_task);
+        spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+            security::selinuxfs_load_policy(current_task, HOOKS_TESTS_BINARY_POLICY.to_vec())
+                .expect("load policy");
 
             let (memory, secctx_buffer) = execute_security_context_transaction(current_task);
 

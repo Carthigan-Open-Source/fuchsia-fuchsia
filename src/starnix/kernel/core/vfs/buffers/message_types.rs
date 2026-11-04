@@ -739,8 +739,7 @@ mod tests {
             )
             .to_vec();
             security_server.set_enforcing(true);
-            security_server.load_policy(policy_bytes).expect("policy load failed");
-            security::selinuxfs_policy_loaded(current_task);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
             let data_size = data.total_size(current_task);
             let header_size = CMsgHdrPtr::size_of_object_for(current_task);

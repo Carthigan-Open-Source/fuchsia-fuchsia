@@ -2451,13 +2451,31 @@ pub fn selinuxfs_init_null(current_task: &CurrentTask, null_fs_node: &FileHandle
     selinux_hooks::selinuxfs::selinuxfs_init_null(current_task, null_fs_node)
 }
 
-/// Called by the "selinuxfs" when a policy has been successfully loaded, to allow policy-dependent
-/// initialization to be completed. This includes resolving labeling schemes and state for
-/// file-systems mounted prior to policy load (e.g. the "selinuxfs" itself), and initializing
-/// security state for any file nodes they may already contain.
-pub fn selinuxfs_policy_loaded(current_task: &CurrentTask) {
-    track_hook_duration!("security.hooks.selinuxfs_policy_loaded");
-    selinux_hooks::selinuxfs::selinuxfs_policy_loaded(current_task)
+/// Loads a new SELinux policy into the SELinux LSM and completes policy-dependent
+/// initialization. This includes resolving labeling schemes and state for file-systems mounted
+/// prior to policy load (e.g. the "selinuxfs" itself), and initializing security state for any file
+/// nodes they may already contain.
+///
+/// Returns `EINVAL` if `policy_data` is malformed or invalid. On failure, any previously loaded
+/// policy, and the SELinux LSM's state, remain unchanged.
+///
+/// The calling code must have determined that the caller is permitted to load the policy (e.g. via
+/// [`selinuxfs_check_access()`] in the case of the "selinuxfs" "load" API).
+///
+/// Note that `current_task` is used as the subject for `filesystem` permission checks if any
+/// file-systems mounted prior to policy load specified SELinux mount options (see
+/// https://fxbug.dev/581698688).
+///
+/// Panics if SELinux is not enabled, or if labeling cannot be resolved for a file-system mounted
+/// prior to policy load.
+pub fn selinuxfs_load_policy(
+    current_task: &CurrentTask,
+    policy_data: Vec<u8>,
+) -> Result<(), Errno> {
+    // This API is only accessible via SELinuxFS if SELinux is enabled, and is called to set the
+    // policy, so unconditionally call into the LSM.
+    track_hook_duration!("security.hooks.selinuxfs_load_policy");
+    selinux_hooks::selinuxfs::selinuxfs_load_policy(current_task, policy_data)
 }
 
 /// Used by the "selinuxfs" module to access the SELinux administration API, if enabled.
