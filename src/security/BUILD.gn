@@ -6,6 +6,7 @@ import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//src/security:target_tests" ]
+  host_tests = [ "//src/security:host_tests" ]
 }
 
 group("security") {
