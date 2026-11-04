@@ -18,6 +18,8 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/async_patterns/testing/cpp:cpp_idk",
     "//sdk/lib/component/incoming/cpp:cpp_idk",
     "//sdk/lib/component/outgoing/cpp:cpp_idk",
+    "//sdk/lib/driver/component/cpp:cpp_idk",
+    "//sdk/lib/driver/component/cpp:node_idk",
     "//sdk/lib/driver/devfs/cpp:cpp_idk",
     "//sdk/lib/driver/fake-object/cpp:cpp_idk",
     "//sdk/lib/driver/incoming/cpp:cpp_idk",

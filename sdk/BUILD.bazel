@@ -182,6 +182,7 @@ filegroup(
             # TODO(https://fxbug.dev/579123566): Remove exceptions once
             # fuchsia.driver.framework builds at numbered API levels.
             if atom not in [
+                "//sdk/lib/driver/component/cpp:cpp_idk",
                 "//sdk/lib/driver/incoming/cpp:cpp_idk",
                 "//sdk/lib/driver/logging/cpp:cpp_idk",
                 "//sdk/lib/driver/node/cpp:cpp_idk",
