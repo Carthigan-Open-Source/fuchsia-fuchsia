@@ -14,6 +14,10 @@ load(
     "BUILD_FLAGS_CC_MACRO_ATTRS",
     "wrap_cc_macro_args_with_build_flags",
 )
+load(
+    "@rules_cc//cc:cc_rules_extension_support.bzl",
+    _cc_shared_library_for_inherit_attrs = "cc_shared_library",
+)
 load("@rules_cc//cc:defs.bzl", "cc_shared_library")
 load(
     "//build/bazel/rules/cc:instrumentation.bzl",
@@ -125,9 +129,7 @@ fx_cc_shared_library = macro(
     (overriding any transitive_features values), but not to its dependencies.
     """,
     implementation = _fx_cc_shared_library_impl,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_shared_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_shared_library,
+    inherit_attrs = _cc_shared_library_for_inherit_attrs,
     attrs = {
         "public_configs": attr.string_list(
             doc = "Unused in Bazel, for GN conversion only.",

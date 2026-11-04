@@ -10,6 +10,7 @@ Because the Zircon/kernel toolchain is not yet supported in Bazel, the rules
 are currently just thin wrappers around the built-in C++ rules.
 """
 
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 
 visibility([
@@ -216,9 +217,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_library,
+    inherit_attrs = _cc_library_for_inherit_attrs,
     implementation = _cc_shared_library_zx_impl,
     attrs = {
         "includes": attr.string_list(
@@ -278,9 +277,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_library,
+    inherit_attrs = _cc_library_for_inherit_attrs,
     implementation = _cc_source_library_zx_impl,
     attrs = {
         "includes": attr.string_list(
@@ -338,9 +335,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_library,
+    inherit_attrs = _cc_library_for_inherit_attrs,
     implementation = _cc_static_library_zx_impl,
     attrs = {
         "includes": attr.string_list(

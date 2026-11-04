@@ -14,6 +14,7 @@ load(
     "BUILD_FLAGS_CC_MACRO_ATTRS",
     "wrap_cc_macro_args_with_build_flags",
 )
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_binary_for_inherit_attrs = "cc_binary")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
 load(
     "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
@@ -113,9 +114,7 @@ fx_cc_binary = macro(
     any transitive_features values), but not to its dependencies.
     """,
     implementation = _fx_cc_binary_impl,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_binary()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_binary,
+    inherit_attrs = _cc_binary_for_inherit_attrs,
     attrs = {
         # Override the configurable `linkshared` inherited from cc_binary():
         # symbolic macros see configurable values as select() objects (which

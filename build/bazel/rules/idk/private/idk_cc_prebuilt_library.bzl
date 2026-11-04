@@ -5,6 +5,7 @@
 """Defines an IDK C/C++ prebuilt library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library", "cc_shared_library")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
@@ -514,9 +515,7 @@ The values of all deps args must be iterable. That means they cannot contain
 that only apply to Fuchsia.
 """,
     implementation = _idk_cc_prebuilt_library_impl,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_library,
+    inherit_attrs = _cc_library_for_inherit_attrs,
     attrs = {
         "prebuilt_library_type": attr.string(
             doc = """The type of the library - either "shared" or "static".""",

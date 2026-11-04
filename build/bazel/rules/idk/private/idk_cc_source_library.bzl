@@ -5,6 +5,7 @@
 """Defines an IDK C/C++ source library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//build/bazel/rules:zx_library.bzl", "apply_common_zx_library_modifications")
 load(
@@ -299,9 +300,7 @@ The values of all deps args must be iterable. That means they cannot contain
 `select()` statements. Instead, use `fuchsia_deps` for public dependencies
 that only apply to Fuchsia.""",
     implementation = _idk_cc_source_library_impl,
-    # TODO(https://fxbug.dev/446694542): Remove `native.` once the
-    # `cc_library()` wrapper is a symbolic macro.
-    inherit_attrs = native.cc_library,
+    inherit_attrs = _cc_library_for_inherit_attrs,
     attrs = {
         "idk_name": attr.string(
             doc = """Name of the library in the IDK. Usually matches `name`.
