@@ -18,6 +18,7 @@ test_suite(
         "//src/virtualization/lib/cli:guest_cli_tests",
         "//src/virtualization/lib/guest_config:guest-config-tests",
         "//src/virtualization/lib/machina-virtio-device:machina-virtio-device-tests",
+        "//src/virtualization/lib/qcow:qcow_unittests",
         "//src/virtualization/lib/virtio-device:virtio-device-tests",
     ],
 )
