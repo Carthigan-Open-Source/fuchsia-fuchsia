@@ -23,13 +23,17 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <optional>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -2369,6 +2373,180 @@ TEST(ProcKallsymsTest, KptrRestrictControlsKernelSymbolAddresses) {
     ASSERT_TRUE(newly_opened->stext.has_value());
     EXPECT_NE(*newly_opened->stext, 0u);
   }
+}
+
+// Parses a whole decimal string. Returns std::nullopt if it is not a valid number.
+std::optional<uint64_t> ParseUint64(const std::string& value) {
+  char* end = nullptr;
+  errno = 0;
+  const uint64_t result = strtoull(value.c_str(), &end, 10);
+  if (value.empty() || errno != 0 || *end != '\0') {
+    return std::nullopt;
+  }
+  return result;
+}
+
+// Returns the value of `field` in /proc/<pid>/status contents, in kB.
+std::optional<uint64_t> StatusFieldKb(const std::string& status, std::string_view field) {
+  const std::string key = std::format("\n{}:", field);
+  const size_t pos = status.find(key);
+  if (pos == std::string::npos) {
+    return std::nullopt;
+  }
+  const char* start = status.c_str() + pos + key.size();
+  char* end = nullptr;
+  errno = 0;
+  const uint64_t value = strtoull(start, &end, 10);
+  if (end == start || errno != 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+// A process that reads the memory stats of another process must see a mapping that the other
+// process created after its previous read, even when the two reads are close together.
+TEST(ProcfsMemoryStatsTest, StatusOfOtherProcessReflectsNewMapping) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kPages = 1024;
+  const uint64_t mapping_kb = kPages * page_size / 1024;
+  const std::string status_path = std::format("/proc/{}/status", getpid());
+
+  test_helper::ForkHelper helper;
+  int to_child[2];
+  int to_parent[2];
+  ASSERT_THAT(pipe2(to_child, O_CLOEXEC), SyscallSucceeds());
+  ASSERT_THAT(pipe2(to_parent, O_CLOEXEC), SyscallSucceeds());
+  fbl::unique_fd child_reads(to_child[0]);
+  fbl::unique_fd parent_writes(to_child[1]);
+  fbl::unique_fd parent_reads(to_parent[0]);
+  fbl::unique_fd child_writes(to_parent[1]);
+
+  helper.RunInForkedProcess([&] {
+    parent_writes.reset();
+    parent_reads.reset();
+
+    std::string before;
+    ASSERT_TRUE(files::ReadFileToString(status_path, &before));
+    std::optional<uint64_t> vm_size_before = StatusFieldKb(before, "VmSize");
+    ASSERT_TRUE(vm_size_before.has_value()) << before;
+
+    char token = 0;
+    ASSERT_EQ(write(child_writes.get(), &token, 1), 1);
+    ASSERT_EQ(read(child_reads.get(), &token, 1), 1);
+
+    std::string after;
+    ASSERT_TRUE(files::ReadFileToString(status_path, &after));
+    std::optional<uint64_t> vm_size_after = StatusFieldKb(after, "VmSize");
+    ASSERT_TRUE(vm_size_after.has_value()) << after;
+    EXPECT_GE(*vm_size_after, *vm_size_before + mapping_kb);
+  });
+  child_reads.reset();
+  child_writes.reset();
+
+  char token = 0;
+  ASSERT_EQ(read(parent_reads.get(), &token, 1), 1);
+  auto mapping = test_helper::ScopedMMap::MMap(nullptr, kPages * page_size, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_TRUE(mapping.is_ok());
+  ASSERT_EQ(write(parent_writes.get(), &token, 1), 1);
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// /proc/self/status, statm and stat must stay well-formed and consistent while other threads map,
+// split and unmap memory.
+TEST(ProcfsMemoryStatsTest, MemoryStatsStayConsistentWhileMappingsChange) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kAnchorPages = 256;
+  constexpr size_t kChurnPages = 8;
+  constexpr int kChurnThreads = 2;
+  constexpr int kReads = 100;
+
+  // This mapping stays in place for the whole test, so every read must account for it.
+  auto anchor =
+      test_helper::ScopedMMap::MMap(nullptr, kAnchorPages * page_size, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_TRUE(anchor.is_ok());
+  memset(anchor.value().mapping(), 1, kAnchorPages * page_size);
+  const uint64_t anchor_kb = kAnchorPages * page_size / 1024;
+
+  std::atomic<bool> stop = false;
+  std::atomic<int> churn_failures = 0;
+  std::vector<std::thread> churn_threads;
+  churn_threads.reserve(kChurnThreads);
+  for (int i = 0; i < kChurnThreads; ++i) {
+    churn_threads.emplace_back([&stop, &churn_failures, page_size] {
+      const size_t size = kChurnPages * page_size;
+      while (!stop.load()) {
+        void* addr =
+            mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (addr == MAP_FAILED) {
+          churn_failures++;
+          continue;
+        }
+        memset(addr, 2, size);
+        // Changing the protection of one page splits the mapping.
+        if (mprotect(addr, page_size, PROT_READ) != 0) {
+          churn_failures++;
+        }
+        if (munmap(addr, size) != 0) {
+          churn_failures++;
+        }
+      }
+    });
+  }
+  auto stop_churn = fit::defer([&] {
+    stop = true;
+    for (std::thread& thread : churn_threads) {
+      thread.join();
+    }
+  });
+
+  for (int i = 0; i < kReads; ++i) {
+    std::string status;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/status", &status));
+    std::optional<uint64_t> vm_size = StatusFieldKb(status, "VmSize");
+    std::optional<uint64_t> vm_rss = StatusFieldKb(status, "VmRSS");
+    ASSERT_TRUE(vm_size.has_value() && vm_rss.has_value()) << status;
+    EXPECT_GE(*vm_size, anchor_kb);
+    EXPECT_LE(*vm_rss, *vm_size);
+    EXPECT_THAT(status, ContainsRegex("\nUid:\t[0-9]+\t[0-9]+\t[0-9]+\t[0-9]+\n"));
+    EXPECT_THAT(status, ContainsRegex("\nGid:\t[0-9]+\t[0-9]+\t[0-9]+\t[0-9]+\n"));
+    EXPECT_THAT(status, ContainsRegex("\nGroups:\t[0-9 ]*\n"));
+
+    std::string statm;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/statm", &statm));
+    char* end = nullptr;
+    const uint64_t size_pages = strtoull(statm.c_str(), &end, 10);
+    ASSERT_NE(end, statm.c_str()) << statm;
+    const char* resident_start = end;
+    const uint64_t resident_pages = strtoull(resident_start, &end, 10);
+    ASSERT_NE(end, resident_start) << statm;
+    EXPECT_GE(size_pages, kAnchorPages);
+    EXPECT_LE(resident_pages, size_pages);
+
+    std::string stat;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/stat", &stat));
+    // vsize and rss are fields 23 and 24. The fields after the command name start at field 3.
+    const size_t comm_end = stat.rfind(')');
+    ASSERT_NE(comm_end, std::string::npos) << stat;
+    std::istringstream fields(stat.substr(comm_end + 1));
+    std::string field;
+    std::optional<uint64_t> vsize;
+    std::optional<uint64_t> rss_pages;
+    for (int n = 3; n <= 24 && fields >> field; ++n) {
+      if (n == 23) {
+        vsize = ParseUint64(field);
+      } else if (n == 24) {
+        rss_pages = ParseUint64(field);
+      }
+    }
+    ASSERT_TRUE(vsize.has_value() && rss_pages.has_value()) << stat;
+    EXPECT_GE(*vsize, kAnchorPages * page_size) << stat;
+    EXPECT_LE(*rss_pages * page_size, *vsize) << stat;
+  }
+
+  stop_churn.call();
+  EXPECT_EQ(churn_failures.load(), 0);
 }
 
 }  // namespace
