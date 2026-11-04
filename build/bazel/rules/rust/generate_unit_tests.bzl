@@ -236,7 +236,6 @@ _ALLOWED_PACKAGES = {
     "src/ui/lib/input-device-constants": True,
     "third_party/lz4/rust": True,
     "tools/cmc": True,
-    "tools/create": True,
     "tools/pretty_serial": True,
 }
 
