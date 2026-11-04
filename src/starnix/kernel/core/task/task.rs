@@ -1604,7 +1604,7 @@ impl Task {
     /// backing process (a Starnix kernel thread) is intentionally excluded.
     pub fn get_zircon_identity(&self) -> Option<ZirconIdentity> {
         let process = self.thread_group().get_process_koid().ok()?;
-        let thread = self.running_state().ok()?.thread.get()?.koid;
+        let thread = self.running_state().ok()?.thread.get()?.koid();
         Some(ZirconIdentity { process, thread })
     }
 
