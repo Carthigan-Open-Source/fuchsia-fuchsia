@@ -14,7 +14,6 @@ source_set("recorder") {
     ":poisson_sampler",
     "//sdk/fidl/fuchsia.memory.sampler:fuchsia.memory.sampler_cpp",
     "//sdk/lib/component/incoming/cpp",
-    "//src/lib/elf-search",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
@@ -51,7 +50,6 @@ sdk_shared_library("instrumentation") {
 
   runtime_deps = [
     "//sdk/lib/fdio",
-    "//zircon/system/ulib/trace-engine",
     "//zircon/system/ulib/zx",
   ]
 }

@@ -231,6 +231,7 @@ TEST(RecorderTest, SetModulesInfo) {
       EXPECT_LE(kMeaningfulModuleMapLength, request->module_map().size());
 
       auto& module_map = request->module_map()[0];
+      EXPECT_LT(0U, module_map.build_id().size());
       EXPECT_GE(static_cast<size_t>(fuchsia_memory_sampler::kBuildIdBytes),
                 module_map.build_id().size());
       EXPECT_LE(kMeaningfulExecutableSegmentsLength, module_map.executable_segments().size());
@@ -239,6 +240,19 @@ TEST(RecorderTest, SetModulesInfo) {
       EXPECT_NE(0U, segment.start_address());
       EXPECT_NE(0U, segment.relative_address());
       EXPECT_NE(0U, segment.size());
+
+      const auto self_code_addr = reinterpret_cast<uintptr_t>(&GetSamplerThatAlwaysSamples);
+      bool found_self_segment = false;
+      for (const auto& mod : request->module_map()) {
+        EXPECT_LT(0U, mod.build_id().size());
+        for (const auto& seg : mod.executable_segments()) {
+          if (self_code_addr >= seg.start_address() &&
+              self_code_addr < seg.start_address() + seg.size()) {
+            found_self_segment = true;
+          }
+        }
+      }
+      EXPECT_TRUE(found_self_segment);
     }
     ~Sampler() override { EXPECT_TRUE(called_); }
 
