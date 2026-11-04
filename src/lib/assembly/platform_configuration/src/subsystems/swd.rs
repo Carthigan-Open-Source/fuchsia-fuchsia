@@ -533,4 +533,56 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_use_driver_blob_paging_config() {
+        use crate::subsystems::ConfigurationBuilderImpl;
+
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &Default::default(),
+            gendir: Default::default(),
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+
+        // Default with Fxfs: true
+        {
+            let mut builder: ConfigurationBuilderImpl = Default::default();
+            let config = SwdConfig::default();
+            SwdSubsystemConfig::define_configuration(
+                &context,
+                &(&config, &VolumeConfig::Fxfs),
+                &mut builder,
+            )
+            .unwrap();
+            let completed_config = builder.build();
+            assert_eq!(
+                completed_config
+                    .configuration_capabilities
+                    .get("fuchsia.pkgcache.UseDriverBlobPaging"),
+                Some(&Config::new(ConfigValueType::Bool, true.into())),
+            );
+        }
+
+        // Default with Fvm: false
+        {
+            let mut builder: ConfigurationBuilderImpl = Default::default();
+            let config = SwdConfig::default();
+            SwdSubsystemConfig::define_configuration(
+                &context,
+                &(&config, &VolumeConfig::Fvm(Default::default())),
+                &mut builder,
+            )
+            .unwrap();
+            let completed_config = builder.build();
+            assert_eq!(
+                completed_config
+                    .configuration_capabilities
+                    .get("fuchsia.pkgcache.UseDriverBlobPaging"),
+                Some(&Config::new(ConfigValueType::Bool, false.into())),
+            );
+        }
+    }
 }
