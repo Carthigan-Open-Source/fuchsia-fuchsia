@@ -104,11 +104,22 @@ class Config:
 
 @dataclasses.dataclass(frozen=True)
 class FeatureLayer:
-    """An orchestrated wrapper layer, its storage, and its generated artifacts."""
+    """An orchestrated wrapper layer, its storage, and its generated artifacts.
+
+    Attributes:
+        name: Short identifier for the feature layer (e.g. "tui", "rbe").
+        prefix: Command prefix tokens to prepend to the wrapped command.
+        log_dir: Directory where the layer stores its logs and temporary files.
+        env: Environment additions and updates to merge into the final command
+            environment. Values defined here override base environment entries.
+        artifacts: Named paths to generated artifact files.
+        post_build_uploads: List of file paths to upload after the build completes.
+    """
 
     name: str
     prefix: list[str]
     log_dir: pathlib.Path
+    env: Mapping[str, str] = dataclasses.field(default_factory=dict)
     artifacts: Mapping[str, pathlib.Path] = dataclasses.field(
         default_factory=dict
     )
@@ -123,11 +134,50 @@ class WrapContext:
     def __init__(
         self,
         config: Config,
+        environ: Mapping[str, str],
         source_dir: pathlib.Path = _SOURCE_DIR,
     ) -> None:
         self.config = config
+        self.environ = environ
         self.source_dir = source_dir
         self.log_dir = resolve_log_dir(config, source_dir)
+
+    @property
+    def active_layers(self) -> list[FeatureLayer]:
+        """Returns all active feature layers in canonical nesting order (outer to inner).
+
+        Layer Nesting Order Rationale:
+        1. tui (buildminder): Outermost layer. Starts the local Buildminder server,
+           which binds and listens on a local UNIX domain socket (JOBSTATUS_ADDR).
+           Must wrap resultstore so JOBSTATUS_ADDR is exported and ready before
+           rsproxy initializes its gRPC client channel.
+        2. resultstore (rsproxy): Connects to JOBSTATUS_ADDR (if active) to stream
+           JobStatus events, and handles cloud metadata uploads. Must wrap profile
+           and rbe so their logs and artifacts can be collected for post-build uploads.
+        3. profile: Wraps rbe and build actions to collect system-wide resource
+           usage and telemetry.
+        4. rbe (reproxy): Innermost proxy layer. Starts the local reproxy daemon to
+           serve remote execution requests directly from Ninja and Bazel build actions.
+        """
+        layers = [
+            self.tui,
+            self.resultstore,
+            self.profile,
+            self.rbe,
+        ]
+        return [layer for layer in layers if layer is not None]
+
+    def execution_env(self) -> dict[str, str]:
+        """Accumulates the execution environment across all active feature layers.
+
+        Because active layers are iterated in outer-to-inner order, inner layers
+        override environment variables set by outer layers in the event of a conflict,
+        consistent with nested lexical scoping.
+        """
+        env = dict(self.environ)
+        for layer in self.active_layers:
+            env.update(layer.env)
+        return env
 
     def setup(self) -> None:
         """Performs filesystem and preflight setup for active wrappers."""
@@ -291,12 +341,6 @@ class WrapContext:
     @functools.cached_property
     def resultstore(self) -> FeatureLayer | None:
         """Composes the ResultStore rsproxy wrapper feature layer."""
-        return self._compose_resultstore()
-
-    def _compose_resultstore(
-        self,
-        extra_post_build_uploads: Sequence[pathlib.Path] = (),
-    ) -> FeatureLayer | None:
         # The ResultStore proxy (rsproxy) is required in two scenarios:
         # 1. Cloud metadata and log uploads are enabled (enable_resultstore=True).
         # 2. Buildminder is active (via interactive TUI or failure summarization),
@@ -329,7 +373,6 @@ class WrapContext:
             all_post_build_uploads.extend(self.profile.post_build_uploads)
         if self.rbe:
             all_post_build_uploads.extend(self.rbe.post_build_uploads)
-        all_post_build_uploads.extend(extra_post_build_uploads)
 
         if self.config.enable_resultstore:
             for f in self.config.pre_build_uploads:
@@ -346,24 +389,12 @@ class WrapContext:
             post_build_uploads=all_post_build_uploads,
         )
 
-    def command_prefix(
-        self,
-        extra_post_build_uploads: Sequence[pathlib.Path] = (),
-    ) -> list[str]:
+    def command_prefix(self) -> list[str]:
         """Composes the combined wrapper command prefix in canonical order."""
         self.setup()
-        layers = [
-            self.tui,
-            self._compose_resultstore(
-                extra_post_build_uploads=extra_post_build_uploads
-            ),
-            self.profile,
-            self.rbe,
-        ]
         prefix: list[str] = []
-        for layer in layers:
-            if layer is not None:
-                prefix.extend(layer.prefix)
+        for layer in self.active_layers:
+            prefix.extend(layer.prefix)
         return prefix
 
 
@@ -580,8 +611,9 @@ def main(argv: Sequence[str]) -> int:
     if config is None:
         return 0
 
-    context = WrapContext(config)
+    context = WrapContext(config, environ=os.environ)
     full_cmd = context.command_prefix() + command
+    exec_env = context.execution_env()
 
     if config.verbose:
         ts_msg("Starting build wrapper orchestration")
@@ -591,7 +623,7 @@ def main(argv: Sequence[str]) -> int:
         print(" ".join(full_cmd))
         return 0
 
-    os.execvp(full_cmd[0], full_cmd)
+    os.execvpe(full_cmd[0], full_cmd, exec_env)
 
 
 if __name__ == "__main__":

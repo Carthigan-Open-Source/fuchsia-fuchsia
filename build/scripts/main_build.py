@@ -1629,10 +1629,20 @@ class BuildInvocation(object):
         """Construct the configuration for the top-level build wrappers."""
         context = self.context
         pre_build_uploads: list[pathlib.Path] = []
+        post_build_uploads: list[pathlib.Path] = []
         if context.config.resultstore in ("all", "ninja"):
             args_gn = context.args_gn
             if exists(args_gn):
                 pre_build_uploads.append(args_gn)
+            ninja_log_dir = self.log_dir / "ninja_logs"
+            post_build_uploads.extend(
+                [
+                    ninja_log_dir / "ninja_action_metrics.json",
+                    ninja_log_dir / "ninja_dirty_sources.log",
+                    context.ninja_edge_weights_csv,
+                    context.ninja_build_trace_path,
+                ]
+            )
 
         use_machine_credentials = context.rbe_auth_type == "machine" and (
             context.config.resultstore == "none"
@@ -1650,6 +1660,7 @@ class BuildInvocation(object):
             reproxy_cfgs=context.get_reproxy_configs(),
             enable_resultstore=context.config.resultstore in ("all", "ninja"),
             pre_build_uploads=pre_build_uploads,
+            post_build_uploads=post_build_uploads,
             tui=context.config.tui,
             summarize_failures=context.config.summarize_failures,
             verbose=context.config.verbose,
@@ -1661,17 +1672,14 @@ class BuildInvocation(object):
         """The WrapContext for orchestrating top-level build wrappers."""
         config = self.top_build_wrap_config()
         return top_build_wrap.WrapContext(
-            config, source_dir=self.context.source_dir
+            config,
+            environ=self.context.env,
+            source_dir=self.context.source_dir,
         )
 
-    def top_build_command_prefix(
-        self,
-        post_build_uploads: Sequence[pathlib.Path] = (),
-    ) -> list[str]:
+    def top_build_command_prefix(self) -> list[str]:
         """Construct the prefix command for the top-level wrapper."""
-        return self.wrap_context.command_prefix(
-            extra_post_build_uploads=post_build_uploads
-        )
+        return self.wrap_context.command_prefix()
 
     def timeout_command_prefix(self) -> Iterable[str]:
         """Constructs the build_timeout wrapper prefix.
@@ -1733,22 +1741,7 @@ class BuildInvocation(object):
                 preflight_actions=preflight_actions,
             )
 
-        resultstore_post_build_uploads: list[pathlib.Path] = []
-        if context.config.resultstore in ("all", "ninja"):
-            if command_type == "ninja":
-                ninja_log_dir = self.log_dir / "ninja_logs"
-                resultstore_post_build_uploads.extend(
-                    [
-                        ninja_log_dir / "ninja_action_metrics.json",
-                        ninja_log_dir / "ninja_dirty_sources.log",
-                        context.ninja_edge_weights_csv,
-                        context.ninja_build_trace_path,
-                    ]
-                )
-
-        top_cmd = self.top_build_command_prefix(
-            post_build_uploads=resultstore_post_build_uploads
-        )
+        top_cmd = self.top_build_command_prefix()
 
         # Prepare Ninja-specific options
         if command_type == "ninja":

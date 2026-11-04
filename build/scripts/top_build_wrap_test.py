@@ -14,7 +14,8 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+from unittest import mock
 
 from build.scripts import python_subprocess, top_build_wrap
 
@@ -42,7 +43,9 @@ class TopBuildWrapTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def make_context(self, **kwargs: Any) -> top_build_wrap.WrapContext:
+    def make_context(
+        self, environ: Mapping[str, str] | None = None, **kwargs: Any
+    ) -> top_build_wrap.WrapContext:
         """Helper to create a WrapContext with test defaults."""
         defaults: dict[str, Any] = {
             "build_dir": self.build_dir,
@@ -50,7 +53,9 @@ class TopBuildWrapTest(unittest.TestCase):
         }
         defaults.update(kwargs)
         return top_build_wrap.WrapContext(
-            top_build_wrap.Config(**defaults), source_dir=self.tmp_path
+            top_build_wrap.Config(**defaults),
+            environ=environ if environ is not None else {},
+            source_dir=self.tmp_path,
         )
 
     def run_dry_run(self, executable: Sequence[str]) -> str:
@@ -66,6 +71,64 @@ class TopBuildWrapTest(unittest.TestCase):
             "target",
         ]
         return python_subprocess.check_output(cmd, source_dir=self.tmp_path)
+
+    def test_execution_env_returns_copy_of_environ(self) -> None:
+        base_env = {"FOO": "bar", "PATH": "/bin"}
+        context = self.make_context(environ=base_env)
+        env = context.execution_env()
+        self.assertEqual(env, base_env)
+        self.assertIsNot(env, base_env)
+
+    def test_execution_env_merges_layer_env(self) -> None:
+        base_env = {"FOO": "bar", "SHARED": "orig"}
+        context = self.make_context(environ=base_env)
+        mock_layer = top_build_wrap.FeatureLayer(
+            name="mock",
+            prefix=["mock-wrap"],
+            log_dir=self.log_dir,
+            env={"BAZ": "qux", "SHARED": "override"},
+        )
+        with mock.patch.object(
+            top_build_wrap.WrapContext,
+            "active_layers",
+            new_callable=mock.PropertyMock,
+            return_value=[mock_layer],
+        ):
+            env = context.execution_env()
+            self.assertEqual(
+                env,
+                {
+                    "FOO": "bar",
+                    "SHARED": "override",
+                    "BAZ": "qux",
+                },
+            )
+
+    def test_execution_env_inner_layer_overrides_outer_layer(self) -> None:
+        base_env = {"VAR": "base"}
+        context = self.make_context(environ=base_env)
+        outer_layer = top_build_wrap.FeatureLayer(
+            name="outer",
+            prefix=[],
+            log_dir=self.log_dir,
+            env={"VAR": "outer_val", "OUTER": "1"},
+        )
+        inner_layer = top_build_wrap.FeatureLayer(
+            name="inner",
+            prefix=[],
+            log_dir=self.log_dir,
+            env={"VAR": "inner_val", "INNER": "1"},
+        )
+        with mock.patch.object(
+            top_build_wrap.WrapContext,
+            "active_layers",
+            new_callable=mock.PropertyMock,
+            return_value=[outer_layer, inner_layer],
+        ):
+            env = context.execution_env()
+            self.assertEqual(env["VAR"], "inner_val")
+            self.assertEqual(env["OUTER"], "1")
+            self.assertEqual(env["INNER"], "1")
 
     def test_all_layers_disabled_by_default(self) -> None:
         context = self.make_context()
@@ -311,18 +374,15 @@ class TopBuildWrapTest(unittest.TestCase):
             enable_resultstore=True,
             resultstore_auth_type="auto",
             pre_build_uploads=[pathlib.Path("/path/pre.txt")],
+            post_build_uploads=[pathlib.Path("/path/post.txt")],
         )
-        assert context.resultstore is not None
-        self.assertEqual(
-            context.resultstore.log_dir.name,
-            top_build_wrap._RSPROXY_LOGS_DIR,
-        )
-        layer = context._compose_resultstore(
-            extra_post_build_uploads=[pathlib.Path("/path/post.txt")],
-        )
+        layer = context.resultstore
         self.assertIsNotNone(layer)
         assert layer is not None
-        self.assertEqual(layer.log_dir.name, top_build_wrap._RSPROXY_LOGS_DIR)
+        self.assertEqual(
+            layer.log_dir.name,
+            top_build_wrap._RSPROXY_LOGS_DIR,
+        )
         self.assertEqual(layer.artifacts, {"log_dir": layer.log_dir})
         self.assertEqual(
             layer.prefix,
@@ -499,6 +559,22 @@ class TopBuildWrapTest(unittest.TestCase):
         script_path = pathlib.Path(top_build_wrap.__file__).resolve()
         stdout = self.run_dry_run([sys.executable, "-S", str(script_path)])
         self.assertEqual(stdout, "ninja target")
+
+    @mock.patch("os.execvpe")
+    def test_main_delegates_to_execvpe(self, mock_execvpe: mock.Mock) -> None:
+        argv = [
+            "--build-dir",
+            str(self.build_dir),
+            "--log-dir",
+            str(self.log_dir),
+            "--",
+            "ninja",
+            "target",
+        ]
+        top_build_wrap.main(argv)
+        mock_execvpe.assert_called_once_with(
+            "ninja", ["ninja", "target"], mock.ANY
+        )
 
 
 if __name__ == "__main__":
