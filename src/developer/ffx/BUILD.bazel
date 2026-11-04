@@ -39,6 +39,7 @@ test_suite(
     tests = [
         "//src/developer/fastboot:lib_test",
         "//src/developer/ffx/lib/arg_parsing:lib_test",
+        "//src/developer/ffx/lib/auth:auth_test",
         "//src/developer/ffx/lib/buildid:lib_test",
         "//src/developer/ffx/lib/compat_info:lib_test",
         "//src/developer/ffx/lib/diagnostics/analytics:lib_test",
