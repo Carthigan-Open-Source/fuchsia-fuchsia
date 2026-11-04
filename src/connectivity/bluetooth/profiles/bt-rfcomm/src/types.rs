@@ -4,13 +4,14 @@
 
 use anyhow::Error;
 use bt_rfcomm::ServerChannel;
-use fidl::endpoints::ClientEnd;
+use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{
     ChannelParameters, Psm, SecurityRequirements, ServiceDefinition, combine_channel_parameters,
     combine_security_requirements,
 };
 use fuchsia_bluetooth::types::PeerId;
+use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::profile::{psms_from_service_definitions, server_channels_from_service_definitions};
@@ -127,15 +128,89 @@ pub struct AdvertiseParams {
 impl AdvertiseParams {
     pub fn into_advertise_request(
         self,
-        receiver: ClientEnd<bredr::ConnectionReceiverMarker>,
+        connection_receiver: ClientEnd<bredr::ConnectionReceiver2Marker>,
     ) -> bredr::ProfileAdvertiseRequest {
         let fidl_services = ServiceDefinition::try_into_fidl(&self.services).unwrap();
 
         bredr::ProfileAdvertiseRequest {
             services: Some(fidl_services),
             parameters: Some((&self.parameters).try_into().unwrap()),
-            receiver: Some(receiver),
+            connection_receiver: Some(connection_receiver),
             ..Default::default()
+        }
+    }
+}
+
+/// Event received from a `Profile.Advertise` client's connection receiver stream.
+#[derive(Debug)]
+pub enum ClientReceiverEvent {
+    OnRevoke,
+    Unknown,
+}
+
+/// Client proxy for a `Profile.Advertise` connection receiver, supporting both
+/// `ConnectionReceiver2` and the deprecated `ConnectionReceiver`.
+#[derive(Clone, Debug)]
+pub enum ConnectionReceiverClient {
+    V1(bredr::ConnectionReceiverProxy),
+    V2(bredr::ConnectionReceiver2Proxy),
+}
+
+impl ConnectionReceiverClient {
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::V1(proxy) => proxy.is_closed(),
+            Self::V2(proxy) => proxy.is_closed(),
+        }
+    }
+
+    pub fn connected(
+        &self,
+        peer_id: PeerId,
+        channel: bredr::Channel,
+        protocol: Vec<bredr::ProtocolDescriptor>,
+    ) -> Result<(), fidl::Error> {
+        match self {
+            Self::V1(proxy) => proxy.connected(&peer_id.into(), channel, &protocol),
+            Self::V2(proxy) => {
+                let _ = proxy
+                    .connected(bredr::ConnectionReceiver2ConnectedRequest {
+                        peer_id: Some(peer_id.into()),
+                        channel: Some(channel),
+                        protocol: Some(protocol),
+                        ..Default::default()
+                    })
+                    .check()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the event stream for the underlying connection receiver proxy.
+    ///
+    /// Panics if called multiple times on the same proxy (or a clone of it).
+    pub fn take_event_stream(
+        &self,
+    ) -> BoxStream<'static, Result<ClientReceiverEvent, fidl::Error>> {
+        match self {
+            Self::V1(proxy) => proxy
+                .take_event_stream()
+                .map_ok(|event| match event {
+                    bredr::ConnectionReceiverEvent::OnRevoke {} => ClientReceiverEvent::OnRevoke,
+                    bredr::ConnectionReceiverEvent::_UnknownEvent { .. } => {
+                        ClientReceiverEvent::Unknown
+                    }
+                })
+                .boxed(),
+            Self::V2(proxy) => proxy
+                .take_event_stream()
+                .map_ok(|event| match event {
+                    bredr::ConnectionReceiver2Event::OnRevoke {} => ClientReceiverEvent::OnRevoke,
+                    bredr::ConnectionReceiver2Event::_UnknownEvent { .. } => {
+                        ClientReceiverEvent::Unknown
+                    }
+                })
+                .boxed(),
         }
     }
 }
@@ -145,7 +220,7 @@ impl AdvertiseParams {
 pub struct ServiceGroup {
     /// Connection to the FIDL client that made the `bredr.Advertise` request.
     /// Incoming L2CAP connections from a remote peer are relayed to this connection `receiver`.
-    receiver: bredr::ConnectionReceiverProxy,
+    receiver: ConnectionReceiverClient,
 
     /// The ChannelParameters for this service advertisement.
     channel_parameters: ChannelParameters,
@@ -161,10 +236,7 @@ pub struct ServiceGroup {
 }
 
 impl ServiceGroup {
-    pub fn new(
-        receiver: bredr::ConnectionReceiverProxy,
-        channel_parameters: ChannelParameters,
-    ) -> Self {
+    pub fn new(receiver: ConnectionReceiverClient, channel_parameters: ChannelParameters) -> Self {
         Self {
             receiver,
             channel_parameters,
@@ -203,7 +275,7 @@ impl ServiceGroup {
         channel: bredr::Channel,
         protocol: Vec<bredr::ProtocolDescriptor>,
     ) -> Result<(), Error> {
-        self.receiver.connected(&peer_id.into(), channel, &protocol).map_err(|e| e.into())
+        self.receiver.connected(peer_id, channel, protocol).map_err(Into::into)
     }
 
     /// Sets the ServiceDefinitions for this group.
@@ -304,11 +376,11 @@ pub(crate) mod tests {
         }]
     }
 
-    fn build_service_group() -> (ServiceGroup, bredr::ConnectionReceiverRequestStream) {
-        let (client, server) = create_proxy_and_stream::<bredr::ConnectionReceiverMarker>();
+    fn build_service_group() -> (ServiceGroup, bredr::ConnectionReceiver2RequestStream) {
+        let (client, server) = create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
         let params = Default::default();
 
-        (ServiceGroup::new(client, params), server)
+        (ServiceGroup::new(ConnectionReceiverClient::V2(client), params), server)
     }
 
     #[test]
@@ -480,10 +552,12 @@ pub(crate) mod tests {
 
         // We expect the connected request to be relayed to the client.
         let () = match exec.run_until_stalled(&mut server.next()) {
-            Poll::Ready(Some(Ok(bredr::ConnectionReceiverRequest::Connected {
-                peer_id, ..
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
             }))) => {
-                assert_eq!(peer_id, id.into());
+                responder.send().expect("can respond");
+                assert_eq!(payload.peer_id, Some(id.into()));
             }
             x => panic!("Expected ready but got: {:?}", x),
         };
