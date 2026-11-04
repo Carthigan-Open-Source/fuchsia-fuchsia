@@ -17,6 +17,7 @@ exports_files(
     visibility = [
         "//build/bazel/bazel_idk/tests:__subpackages__",
         "//sdk/lib:__subpackages__",
+        "//src/performance/memory/heapdump/instrumentation:__pkg__",
         "//zircon/system/ulib/trace-engine:__pkg__",
     ],
 )

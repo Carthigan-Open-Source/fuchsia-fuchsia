@@ -233,6 +233,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"cc_library":               {"includes": true},
 	"fx_cc_library":            {"includes": true},
 	"idk_cc_source_library":    {"includes": true},
+	"idk_cc_shared_library":    {"version_script": true},
 	"idk_cc_shared_library_zx": {"version_script": true},
 	// We do not need to include the "stamp" destination in GN because it is implicitly created by
 	// the rule.
@@ -447,8 +448,20 @@ var compiledActionAttrMap = map[string]string{
 // idkCcAttrMap maps from attribute name in Bazel IDK C++ rules to GN parameter names.
 var idkCcAttrMap = mustMergeMaps(idkAttrMap, ccLibAttrMap)
 
+// idkCcSharedAttrMap maps from attribute name in Bazel IDK C++ shared library
+// rules to GN parameter names.
+var idkCcSharedAttrMap = mustMergeMaps(idkCcAttrMap, map[string]string{
+	"linkopts": "ldflags",
+})
+
 // idkZxAttrMap maps from attribute name in Bazel IDK C++ ZX rules to GN parameter names.
 var idkZxAttrMap = mustMergeMaps(idkCcAttrMap, zxInIDKAttrMap)
+
+// idkZxSharedAttrMap maps from attribute name in Bazel IDK C++ ZX shared
+// library rules to GN parameter names.
+var idkZxSharedAttrMap = mustMergeMaps(idkZxAttrMap, map[string]string{
+	"linkopts": "ldflags",
+})
 
 // idkFIDLAttrMap maps from attribute name in Bazel IDK FIDL rules to GN parameter names.
 var idkFIDLAttrMap = mustMergeMaps(idkAttrMap, fidlAttrMap)
@@ -532,8 +545,8 @@ var attrMapsByRules = map[string]map[string]string{
 	"zither_fidl_library": fidlAttrMap,
 
 	// IDK
-	"idk_cc_shared_library":      idkCcAttrMap,
-	"idk_cc_shared_library_zx":   idkZxAttrMap,
+	"idk_cc_shared_library":      idkCcSharedAttrMap,
+	"idk_cc_shared_library_zx":   idkZxSharedAttrMap,
 	"idk_cc_source_library":      idkCcAttrMap,
 	"idk_cc_source_library_zx":   idkZxAttrMap,
 	"idk_cc_static_library":      idkCcAttrMap,
