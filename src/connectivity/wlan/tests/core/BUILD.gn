@@ -326,6 +326,10 @@ python_mobly_test("rvr_test_5g_rx") {
 group("tests_host") {
   testonly = true
   public_deps = [
+    # Infra groups only run `:roam_request_test_should_succeed` because the
+    # expected fail permutations take significantly longer to run, so this full
+    # test is only run manually.
+    ":roam_request_test",
     ":tests_for_fyi",
     ":tests_for_fyi_iperf",
     ":tests_for_fyi_iperf_attenuator",
