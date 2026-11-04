@@ -761,7 +761,30 @@ def collect_exports_files_vis_scopes(tree, var_table, pkg_path):
 
 # Collect rule target names that already had an explicit narrow visibility list at change_base.
 def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
-    refs = [change_base, "HEAD~1"] if change_base != "HEAD" else ["HEAD~1"]
+    wt_diff = False
+    try:
+        wt_out = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                workdir,
+                "diff",
+                "--name-only",
+                "HEAD",
+                "--",
+                rel_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        wt_diff = bool(wt_out)
+    except Exception:
+        pass
+    refs = (
+        ["HEAD~1"]
+        if (change_base == "HEAD" and not wt_diff)
+        else [change_base, "HEAD~1"]
+    )
     for ref in dict.fromkeys(refs):
         try:
             prev_src = subprocess.check_output(
@@ -772,6 +795,7 @@ def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
             prev_tree = ast.parse(prev_src, filename=rel_path)
         except Exception:
             continue
+        prev_var_table = rl.extract_bazel_var_table(prev_tree)
         narrow_targets = set()
         for node in ast.walk(prev_tree):
             if not isinstance(node, ast.Call):
@@ -786,13 +810,13 @@ def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
                     and isinstance(kw.value.value, str)
                 ):
                     tname = kw.value.value
-                elif kw.arg == "visibility" and isinstance(kw.value, ast.List):
-                    has_vis = True
-                    vis_vals = [
-                        e.value
-                        for e in kw.value.elts
-                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
-                    ]
+                elif kw.arg == "visibility":
+                    vis_entries = rl.extract_list_entries(
+                        kw.value, prev_var_table, getattr(kw, "lineno", 1)
+                    )
+                    if vis_entries is not None:
+                        has_vis = True
+                        vis_vals = [v for (v, _) in vis_entries]
             if (
                 tname
                 and has_vis

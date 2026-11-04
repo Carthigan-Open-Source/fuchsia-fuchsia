@@ -171,7 +171,21 @@ GN_TARGET_PARAM_VARS = {
 FETCH_TTL_SECS = 15
 
 _NON_DEP_LIST_RE = re.compile(
-    r"\b(?:visibility|packages)\s*\+?=\s*\[[^\]]*\]", re.DOTALL
+    r"\b(?:visibility|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[[^\]]*\]",
+    re.DOTALL,
+)
+_GN_NON_DEP_VAR_RE = re.compile(
+    r"\b(?:visibility|packages|assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+)
+_GN_MEMBERSHIP_CHECK_RE = re.compile(
+    r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*"
+    r"(?:\+\s*\[[^\]]+\]\s*-\s*\[[^\]]+\]\s*[!=]=\s*\1\b"
+    r"|[!=]=\s*\1\s*\+\s*\[[^\]]+\]\s*-\s*\[[^\]]+\])",
+    re.DOTALL,
+)
+_EXCLUDED_DEP_LIST_RE = re.compile(
+    r"\b(?:assert_no_deps|_?excluded_[A-Za-z0-9_]*)\s*\+?=\s*\[([^\]]*)\]",
+    re.DOTALL,
 )
 _SUITE_LIST_RE = re.compile(
     r"\b(?:target_tests|host_tests)\s*\+?=\s*\[[^\]]*\]", re.DOTALL
@@ -1118,11 +1132,154 @@ def discover_referencing_build_files(
     return found
 
 
+def _blank_match(m):
+    return re.sub(r"[^\n]", " ", m.group(0))
+
+
+def _blank_spans(text, spans):
+    """Replaces `(start_offset, end_offset)` inclusive spans with spaces, preserving offsets."""
+    if not spans:
+        return text
+    merged = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    out = []
+    pos = 0
+    n = len(text)
+    for s, e in merged:
+        end = min(n, e + 1)
+        if s > pos:
+            out.append(text[pos:s])
+        if end > s:
+            out.append(" " * (end - s))
+        pos = max(pos, end)
+    if pos < n:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _blank_non_interp_string_contents(text):
+    """Blanks non-interpolated string literal contents so prose/paths never match identifiers."""
+    if not text:
+        return ""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in ('"', "'"):
+            q = c
+            out.append(q)
+            i += 1
+            while i < n:
+                sc = text[i]
+                if sc == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if sc == q:
+                    out.append(q)
+                    i += 1
+                    break
+                if q == '"' and sc == "$" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt == "{":
+                        close_b = text.find("}", i + 2)
+                        if close_b != -1:
+                            out.append(text[i : close_b + 1])
+                            i = close_b + 1
+                            continue
+                    elif nxt.isalpha() or nxt == "_":
+                        m_id = re.match(r"[A-Za-z_]\w*", text[i + 1 :])
+                        tok = m_id.group(0)
+                        out.append("$" + tok)
+                        i += 1 + len(tok)
+                        continue
+                out.append(" ")
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _uses_any_ident(code, idents):
+    """Returns True if `code` references any top-level/interpolated identifier in `idents`."""
+    return bool(idents) and any(
+        re.search(r"(?<![.\w])" + re.escape(ident) + r"\b", code)
+        for ident in idents
+    )
+
+
+def _expand_gn_label_variants(raw_lbl):
+    """Returns normalized GN label variants (with and without `:default_target` or toolchain)."""
+    s = raw_lbl.strip().strip('"').strip("'")
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    if not s.startswith("//"):
+        return {s} if s else set()
+    variants = {s}
+    pkg_part, sep, tgt_part = s[2:].partition(":")
+    pkg_clean = pkg_part.strip("/")
+    default_t = os.path.basename(pkg_clean)
+    if sep:
+        variants.add(f"//{pkg_clean}:{tgt_part}")
+        if tgt_part == default_t:
+            variants.add(f"//{pkg_clean}")
+    else:
+        variants.add(f"//{pkg_clean}")
+        if default_t:
+            variants.add(f"//{pkg_clean}:{default_t}")
+    return variants
+
+
+def _is_gn_label_excluded(raw_lbl, excluded_labels):
+    """Returns True if `raw_lbl` matches any entry or package wildcard in `excluded_labels`."""
+    if not excluded_labels:
+        return False
+    if _expand_gn_label_variants(raw_lbl) & excluded_labels:
+        return True
+    s = raw_lbl.strip().strip('"').strip("'")
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    if s.startswith("//"):
+        pkg_clean = s[2:].partition(":")[0].strip("/")
+        if (
+            f"//{pkg_clean}:*" in excluded_labels
+            or f"//{pkg_clean}/*" in excluded_labels
+        ):
+            return True
+    return False
+
+
+def _extract_excluded_gn_labels(no_comments):
+    """Returns frozenset of GN label variants listed in assert_no_deps / _?excluded_* lists."""
+    if "excluded_" not in no_comments and "assert_no_deps" not in no_comments:
+        return frozenset()
+    excluded = set()
+    for excl_m in _EXCLUDED_DEP_LIST_RE.finditer(no_comments):
+        for raw_excl in re.findall(r'"([^"]+)"', excl_m.group(1)):
+            excluded |= _expand_gn_label_variants(raw_excl)
+    return frozenset(excluded)
+
+
 def strip_non_dep_lists(no_comments, is_gn):
-    """Removes list attributes that reference targets without creating a dependency edge."""
-    stripped = _NON_DEP_LIST_RE.sub("", no_comments)
+    """Replaces non-dependency attributes/constructs with spaces while preserving offsets."""
+    stripped = _NON_DEP_LIST_RE.sub(_blank_match, no_comments)
     if not is_gn:
         return stripped
+    stripped = _GN_NON_DEP_VAR_RE.sub(_blank_match, stripped)
+    stripped = _GN_MEMBERSHIP_CHECK_RE.sub(_blank_match, stripped)
+    for _ in range(3):
+        stripped = re.sub(
+            r"\bforeach\s*\([^)]*\)\s*\{\s*\}"
+            r"|(?<!\belse\s)\bif\s*\([^)]*\)\s*\{\s*\}(?!\s*else\b)",
+            _blank_match,
+            stripped,
+        )
     out = []
     pos = 0
     for m in _BAZEL_TEST_SUITE_OPEN_RE.finditer(stripped):
@@ -1137,7 +1294,7 @@ def strip_non_dep_lists(no_comments, is_gn):
                 depth -= 1
             i += 1
         out.append(stripped[pos:start])
-        out.append(_SUITE_LIST_RE.sub("", stripped[start:i]))
+        out.append(_SUITE_LIST_RE.sub(_blank_match, stripped[start:i]))
         pos = i
     out.append(stripped[pos:])
     return "".join(out)
@@ -1181,6 +1338,41 @@ def build_file_cache(matched_files, origin_main_sources=None):
     return file_cache
 
 
+_GN_CONTROL_AND_TARGET_FUNCS = frozenset(
+    {
+        "if",
+        "else",
+        "foreach",
+        "template",
+        "declare_args",
+        "assert",
+        "not_needed",
+        "import",
+        "set_defaults",
+        "pool",
+        "toolchain",
+        "target",
+        "action",
+        "action_foreach",
+        "copy",
+        "executable",
+        "group",
+        "loadable_module",
+        "shared_library",
+        "source_set",
+        "static_library",
+        "rust_library",
+        "rust_proc_macro",
+        "rustc_binary",
+        "rustc_library",
+        "rustc_macro",
+        "rustc_test",
+        "fidl",
+        "fidl_library",
+    }
+)
+
+
 def parse_gni_template_blocks(no_comments):
     """Returns {template_name: (start_offset, end_offset, body_str)} for template() blocks."""
     tmpls = {}
@@ -1192,6 +1384,285 @@ def parse_gni_template_blocks(no_comments):
             no_comments[m.end() : close_idx],
         )
     return tmpls
+
+
+def _parse_gni_top_vars(text, tmpls=None):
+    """Returns `(var_spans, rhs_deps)` for top-level variable assignments outside templates.
+
+    `var_spans`: `{var_name: [(rhs_start, rhs_end), ...]}` in `text` character offsets.
+    `rhs_deps`: `{var_name: set_of_referenced_identifiers}` on the RHS of `var_name`.
+    """
+    top_text = _blank_spans(
+        text, [(s, e) for _, (s, e, _) in (tmpls or {}).items()]
+    )
+    search_top = _blank_non_interp_string_contents(top_text)
+    target_block_spans = []
+    pos_scan = 0
+    n_top = len(search_top)
+    for cm in re.finditer(r"(?<![.\w=+\-])\b([A-Za-z_]\w*)\s*\(", search_top):
+        if cm.start() < pos_scan:
+            continue
+        line_start = search_top.rfind("\n", 0, cm.start()) + 1
+        if search_top[line_start : cm.start()].rstrip().endswith("="):
+            continue
+        close_p = pcl.find_closing_delim(search_top, cm.end() - 1, "(", ")")
+        j = close_p + 1
+        while j < n_top and search_top[j].isspace():
+            j += 1
+        if j < n_top and search_top[j] == "{":
+            close_b = pcl.find_closing_delim(search_top, j, "{", "}")
+            if cm.group(1) not in ("if", "foreach", "declare_args"):
+                target_block_spans.append((cm.start(), close_b))
+                pos_scan = close_b + 1
+
+    var_code = _blank_spans(search_top, target_block_spans)
+    var_spans = {}
+    rhs_deps = {}
+    n = len(var_code)
+    scan_pos = 0
+    for vm in re.finditer(
+        r"(?<![!<>=+\-*/.])\b([A-Za-z_]\w*)\s*(\+?=)(?!=)", var_code
+    ):
+        if vm.start() < scan_pos:
+            continue
+        vname = vm.group(1)
+        idx = vm.end()
+        depth = 0
+        last_tok = ""
+        rhs_tokens = set()
+        while idx < n:
+            ch = var_code[idx]
+            if ch in " \t\r":
+                idx += 1
+                continue
+            if ch == "\n":
+                if depth > 0 or last_tok in (
+                    "+",
+                    "-",
+                    "==",
+                    "!=",
+                    "<=",
+                    ">=",
+                    "&&",
+                    "||",
+                    "!",
+                    "=",
+                    "+=",
+                ):
+                    idx += 1
+                    continue
+                j = idx + 1
+                while j < n and var_code[j] in " \t\r":
+                    j += 1
+                if j < n and var_code[j] in ("+", "-", "&", "|", "=", "!"):
+                    idx = j
+                    continue
+                break
+            if ch == "[":
+                if depth == 0:
+                    close_br = pcl.find_closing_delim(var_code, idx, "[", "]")
+                    rhs_tokens.update(
+                        re.findall(
+                            r"\b([A-Za-z_]\w*)\b", var_code[idx:close_br]
+                        )
+                    )
+                    rhs_tokens.discard(vname)
+                    last_tok = "]"
+                    idx = close_br + 1
+                    continue
+                depth += 1
+                last_tok = "["
+                idx += 1
+                continue
+            if ch in ("(", "{"):
+                depth += 1
+                last_tok = ch
+                idx += 1
+                continue
+            if ch in (")", "}", "]"):
+                if depth == 0:
+                    break
+                depth -= 1
+                last_tok = ch
+                idx += 1
+                continue
+            if ch.isalpha() or ch == "_":
+                m_id = re.match(r"[A-Za-z_]\w*", var_code[idx:])
+                ident = m_id.group(0)
+                if ident != vname:
+                    rhs_tokens.add(ident)
+                last_tok = ident
+                idx += len(ident)
+                continue
+            if var_code[idx : idx + 2] in ("==", "!=", "<=", ">=", "&&", "||"):
+                last_tok = var_code[idx : idx + 2]
+                idx += 2
+                continue
+            last_tok = ch
+            idx += 1
+        scan_pos = idx
+        if (
+            vname not in GN_TARGET_PARAM_VARS
+            and vname not in _GN_CONTROL_AND_TARGET_FUNCS
+        ):
+            var_spans.setdefault(vname, []).append((vm.end(), idx))
+            rhs_deps.setdefault(vname, set()).update(rhs_tokens)
+    return var_spans, rhs_deps
+
+
+def _resolve_gni_enclosing_scopes(pos, tmpls, var_spans, rhs_deps):
+    """Returns `(frozenset(enc_tmpls), frozenset(enc_vars))` for match offset `pos` in a `.gni`."""
+    direct_tmpls = {t for t, (s, e, _) in tmpls.items() if s <= pos <= e}
+    direct_vars = {
+        v
+        for v, spans in var_spans.items()
+        if any(s <= pos <= e for s, e in spans)
+    }
+    enc_vars = set(direct_vars)
+    changed = True
+    while changed:
+        changed = False
+        for v, deps in rhs_deps.items():
+            if v not in enc_vars and (deps & enc_vars):
+                enc_vars.add(v)
+                changed = True
+
+    enc_tmpls = set(direct_tmpls)
+    if enc_vars:
+        for t, (_, _, tbody) in tmpls.items():
+            if t not in enc_tmpls:
+                tbody_code = _blank_non_interp_string_contents(
+                    strip_non_dep_lists(tbody, True)
+                )
+                if _uses_any_ident(tbody_code, enc_vars):
+                    enc_tmpls.add(t)
+
+    changed = True
+    while changed:
+        changed = False
+        for t, (_, _, tbody) in tmpls.items():
+            if t not in enc_tmpls and any(
+                re.search(r"\b" + re.escape(c) + r"\s*\(", tbody)
+                for c in enc_tmpls
+            ):
+                enc_tmpls.add(t)
+                changed = True
+
+    return frozenset(enc_tmpls), frozenset(enc_vars)
+
+
+def _propagate_gni_downstream_scopes(
+    imp_text, imp_dir, target_gni_rel, active_tmpls, active_vars
+):
+    """Computes `(top_direct_use, next_active_tmpls, next_active_vars)` when `imp_text` imports `target_gni_rel`."""
+    cand_tmpls = parse_gni_template_blocks(imp_text)
+    imp_stripped = strip_non_dep_lists(imp_text, True)
+    imp_code = _blank_non_interp_string_contents(imp_stripped)
+    cand_vars, cand_rhs = _parse_gni_top_vars(imp_stripped, cand_tmpls)
+
+    top_level_import = False
+    importing_tmpls = set()
+    for m_imp in GN_IMPORT_RE.finditer(imp_text):
+        imp_p = m_imp.group(1)
+        resolved_p = (
+            imp_p[2:].strip("/")
+            if imp_p.startswith("//")
+            else os.path.normpath(os.path.join(imp_dir, imp_p)).strip("/")
+        )
+        if resolved_p != target_gni_rel:
+            continue
+        enc_imp_t = {
+            t for t, (s, e, _) in cand_tmpls.items() if s <= m_imp.start() <= e
+        }
+        if enc_imp_t:
+            importing_tmpls |= enc_imp_t
+        else:
+            top_level_import = True
+
+    cand_top_code = _blank_spans(
+        imp_code, [(s, e) for _, (s, e, _) in cand_tmpls.items()]
+    )
+    cand_non_var_code = _blank_spans(
+        cand_top_code,
+        [sp for spans in cand_vars.values() for sp in spans],
+    )
+    top_direct_use = top_level_import and (
+        (
+            bool(active_tmpls)
+            and any(
+                re.search(r"\b" + re.escape(t) + r"\s*\(", cand_non_var_code)
+                for t in active_tmpls
+            )
+        )
+        or (
+            bool(active_vars)
+            and _uses_any_ident(cand_non_var_code, active_vars)
+        )
+    )
+    if top_direct_use:
+        return True, None, None
+
+    wanted = set(active_tmpls or ()) | set(active_vars or ())
+    next_vars = set()
+    if top_level_import:
+        next_vars = {
+            vn
+            for vn, spans in cand_vars.items()
+            if any(_uses_any_ident(imp_code[vs:ve], wanted) for vs, ve in spans)
+        }
+        changed_v = True
+        while changed_v:
+            changed_v = False
+            for vn, deps in cand_rhs.items():
+                if vn not in next_vars and (deps & next_vars):
+                    next_vars.add(vn)
+                    changed_v = True
+
+    wanted_in_tmpl = wanted | next_vars
+    cand_tmpl_pool = cand_tmpls.keys() if top_level_import else importing_tmpls
+    wrappers = set()
+    for t in cand_tmpl_pool:
+        if t in cand_tmpls:
+            tbody = cand_tmpls[t][2]
+            tbody_code = _blank_non_interp_string_contents(
+                strip_non_dep_lists(tbody, True)
+            )
+            if _uses_any_ident(tbody_code, wanted_in_tmpl) or (
+                active_tmpls
+                and any(
+                    re.search(r"\b" + re.escape(c) + r"\s*\(", tbody_code)
+                    for c in active_tmpls
+                )
+            ):
+                wrappers.add(t)
+
+    changed_t = True
+    while changed_t:
+        changed_t = False
+        for t, (_, _, tbody) in cand_tmpls.items():
+            if t not in wrappers and any(
+                re.search(r"\b" + re.escape(c) + r"\s*\(", tbody)
+                for c in wrappers
+            ):
+                wrappers.add(t)
+                changed_t = True
+
+    if top_level_import:
+        next_active_tmpls = (
+            frozenset(set(active_tmpls or ()) | wrappers)
+            if (active_tmpls or wrappers)
+            else None
+        )
+        next_active_vars = (
+            frozenset(set(active_vars or ()) | next_vars)
+            if (active_vars or next_vars)
+            else None
+        )
+    else:
+        next_active_tmpls = frozenset(wrappers) if wrappers else None
+        next_active_vars = None
+
+    return False, next_active_tmpls, next_active_vars
 
 
 def _gni_basename_importers(workdir, basename, grep_cache):
@@ -1230,43 +1701,27 @@ def _gni_basename_importers(workdir, basename, grep_cache):
     return hits
 
 
-def gni_importer_pkgs(
+def _raw_gni_importers(
     workdir,
     gni_rel,
-    match_pos=None,
-    gni_no_comments=None,
     active_tmpls=None,
+    active_vars=None,
     depth=0,
     importer_cache=None,
     grep_cache=None,
 ):
-    """Returns packages whose BUILD.gn imports `gni_rel` and invokes any enclosing template."""
     if importer_cache is None:
         importer_cache = {}
     if grep_cache is None:
         grep_cache = {}
-    if active_tmpls is None and match_pos is not None and gni_no_comments:
-        tmpls = parse_gni_template_blocks(gni_no_comments)
-        enclosing = {t for t, (s, e, _) in tmpls.items() if s <= match_pos <= e}
-        if enclosing:
-            changed = True
-            while changed:
-                changed = False
-                for t, (_, _, tbody) in tmpls.items():
-                    if t not in enclosing and any(
-                        re.search(r"\b" + re.escape(c) + r"\s*\(", tbody)
-                        for c in enclosing
-                    ):
-                        enclosing.add(t)
-                        changed = True
-            active_tmpls = frozenset(enclosing)
-    cache_key = (gni_rel, active_tmpls)
+    cache_key = (gni_rel, active_tmpls, active_vars)
     if cache_key in importer_cache:
         return importer_cache[cache_key]
-    importer_cache[cache_key] = set()
+    importer_cache[cache_key] = (set(), {})
     if depth > 3:
-        return set()
+        return set(), {}
     importers = set()
+    excl_by_pkg = {}
     for imp_abs in _gni_basename_importers(
         workdir, os.path.basename(gni_rel), grep_cache
     ):
@@ -1279,69 +1734,143 @@ def gni_importer_pkgs(
         except OSError:
             continue
         imp_dir = os.path.dirname(imp_rel).strip("/")
-        for path in GN_IMPORT_RE.findall(imp_text):
-            resolved = (
+        imports_target = any(
+            (
                 path[2:].strip("/")
                 if path.startswith("//")
                 else os.path.normpath(os.path.join(imp_dir, path)).strip("/")
             )
-            if resolved != gni_rel:
-                continue
-            if imp_rel.endswith(".gni"):
-                if active_tmpls is None:
-                    importers |= gni_importer_pkgs(
+            == gni_rel
+            for path in GN_IMPORT_RE.findall(imp_text)
+        )
+        if not imports_target:
+            continue
+        file_excl = _extract_excluded_gn_labels(imp_text)
+        if imp_rel.endswith(".gni"):
+            if active_tmpls is None and active_vars is None:
+                sub_imps, sub_excl = _raw_gni_importers(
+                    workdir,
+                    imp_rel,
+                    active_tmpls=None,
+                    active_vars=None,
+                    depth=depth + 1,
+                    importer_cache=importer_cache,
+                    grep_cache=grep_cache,
+                )
+            else:
+                (
+                    top_direct_use,
+                    next_active_tmpls,
+                    next_active_vars,
+                ) = _propagate_gni_downstream_scopes(
+                    imp_text, imp_dir, gni_rel, active_tmpls, active_vars
+                )
+                if top_direct_use:
+                    sub_imps, sub_excl = _raw_gni_importers(
                         workdir,
                         imp_rel,
                         active_tmpls=None,
+                        active_vars=None,
+                        depth=depth + 1,
+                        importer_cache=importer_cache,
+                        grep_cache=grep_cache,
+                    )
+                elif (
+                    next_active_tmpls is not None
+                    or next_active_vars is not None
+                ):
+                    sub_imps, sub_excl = _raw_gni_importers(
+                        workdir,
+                        imp_rel,
+                        active_tmpls=next_active_tmpls,
+                        active_vars=next_active_vars,
                         depth=depth + 1,
                         importer_cache=importer_cache,
                         grep_cache=grep_cache,
                     )
                 else:
-                    cand_tmpls = parse_gni_template_blocks(imp_text)
-                    spans = [(s, e) for _, (s, e, _) in cand_tmpls.items()]
-                    top_call = any(
-                        not any(s <= mc.start() <= e for s, e in spans)
-                        for c in active_tmpls
-                        for mc in re.finditer(
-                            r"\b" + re.escape(c) + r"\s*\(", imp_text
-                        )
-                    )
-                    if top_call:
-                        importers |= gni_importer_pkgs(
-                            workdir,
-                            imp_rel,
-                            active_tmpls=None,
-                            depth=depth + 1,
-                            importer_cache=importer_cache,
-                            grep_cache=grep_cache,
-                        )
-                    else:
-                        wrappers = {
-                            t
-                            for t, (_, _, tbody) in cand_tmpls.items()
-                            if any(
-                                re.search(
-                                    r"\b" + re.escape(c) + r"\s*\(", tbody
-                                )
-                                for c in active_tmpls
-                            )
-                        }
-                        importers |= gni_importer_pkgs(
-                            workdir,
-                            imp_rel,
-                            active_tmpls=frozenset(active_tmpls | wrappers),
-                            depth=depth + 1,
-                            importer_cache=importer_cache,
-                            grep_cache=grep_cache,
-                        )
-            elif active_tmpls is None or any(
-                re.search(r"\b" + re.escape(t) + r"\s*\(", imp_text)
-                for t in active_tmpls
-            ):
+                    sub_imps, sub_excl = set(), {}
+            importers |= sub_imps
+            for p in sub_imps:
+                merged_e = sub_excl.get(p, frozenset()) | file_excl
+                if merged_e:
+                    excl_by_pkg[p] = excl_by_pkg.get(p, frozenset()) | merged_e
+        else:
+            matched_pkg = False
+            if active_tmpls is None and active_vars is None:
+                matched_pkg = True
+            else:
+                imp_code = _blank_non_interp_string_contents(
+                    strip_non_dep_lists(imp_text, True)
+                )
+                tmpl_match = bool(active_tmpls) and any(
+                    re.search(r"\b" + re.escape(t) + r"\s*\(", imp_code)
+                    for t in active_tmpls
+                )
+                var_match = bool(active_vars) and _uses_any_ident(
+                    imp_code, active_vars
+                )
+                if tmpl_match or var_match:
+                    matched_pkg = True
+            if matched_pkg:
                 importers.add(imp_dir)
-    importer_cache[cache_key] = importers
-    return importers
+                if file_excl:
+                    excl_by_pkg[imp_dir] = (
+                        excl_by_pkg.get(imp_dir, frozenset()) | file_excl
+                    )
+    res = (importers, excl_by_pkg)
+    importer_cache[cache_key] = res
+    return res
+
+
+def gni_importer_pkgs(
+    workdir,
+    gni_rel,
+    match_pos=None,
+    gni_no_comments=None,
+    active_tmpls=None,
+    active_vars=None,
+    depth=0,
+    importer_cache=None,
+    grep_cache=None,
+    target_label=None,
+):
+    """Returns packages whose BUILD.gn imports `gni_rel` and uses any enclosing template/variable."""
+    if importer_cache is None:
+        importer_cache = {}
+    if grep_cache is None:
+        grep_cache = {}
+    if (
+        active_tmpls is None
+        and active_vars is None
+        and match_pos is not None
+        and gni_no_comments
+    ):
+        tmpls = parse_gni_template_blocks(gni_no_comments)
+        var_spans, rhs_deps = _parse_gni_top_vars(gni_no_comments, tmpls)
+        enc_tmpls, enc_vars = _resolve_gni_enclosing_scopes(
+            match_pos, tmpls, var_spans, rhs_deps
+        )
+        if enc_tmpls:
+            active_tmpls = enc_tmpls
+        if enc_vars:
+            active_vars = enc_vars
+    importers, excl_by_pkg = _raw_gni_importers(
+        workdir,
+        gni_rel,
+        active_tmpls=active_tmpls,
+        active_vars=active_vars,
+        depth=depth,
+        importer_cache=importer_cache,
+        grep_cache=grep_cache,
+    )
+    if not target_label or not excl_by_pkg:
+        return set(importers)
+    return {
+        p
+        for p in importers
+        if not _is_gn_label_excluded(target_label, excl_by_pkg.get(p))
+    }
 
 
 def resolve_in_tree_bzl_path(workdir, raw_label, cur_pkg):
@@ -1642,9 +2171,31 @@ def extract_gn_forwarding_groups(
     return forwarding
 
 
+def extract_bazel_var_table(tree):
+    """Extracts top-level variable name -> AST expression bindings from a BUILD.bazel AST."""
+    var_table = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    var_table[t.id] = node.value
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.op, ast.Add)
+            and isinstance(node.target, ast.Name)
+        ):
+            prev = var_table.get(node.target.id)
+            var_table[node.target.id] = (
+                ast.BinOp(left=prev, op=ast.Add(), right=node.value)
+                if prev is not None
+                else node.value
+            )
+    return var_table
+
+
 def parse_package_bazel_targets(tree, src_lines):
     """Extracts target sets, variable table, and alias map from a parsed BUILD.bazel AST."""
-    var_table = {}
+    var_table = extract_bazel_var_table(tree)
     bazel_targets = []
     package_targets = set()
     non_gn_synced_targets = set()
@@ -1653,12 +2204,6 @@ def parse_package_bazel_targets(tree, src_lines):
     idk_targets = set()
     bazel2gn_skipped_targets = set()
     alias_map = {}
-
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    var_table[t.id] = node.value
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -1918,27 +2463,18 @@ def compute_package_rdeps(
             if not m_list:
                 continue
             tmpls = parse_gni_template_blocks(strp)
-            spans = [(s, e) for _, (s, e, _) in tmpls.items()]
-            top_strp = "".join(
-                ch if not any(s <= idx <= e for s, e in spans) else " "
-                for idx, ch in enumerate(strp)
-            )
-            v_names = (
-                set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*\+?=\s*\[", top_strp))
-                - GN_TARGET_PARAM_VARS
-            )
+            var_spans, rhs_deps = _parse_gni_top_vars(strp, tmpls)
+            v_names = set(var_spans.keys())
             scoped_matches = [
                 (
-                    frozenset(
-                        t
-                        for t, (s, e, _) in tmpls.items()
-                        if s <= m_obj.start() <= e
+                    *_resolve_gni_enclosing_scopes(
+                        m_obj.start(), tmpls, var_spans, rhs_deps
                     ),
                     m_obj,
                 )
                 for m_obj in m_list
             ]
-            if tmpls or v_names:
+            if tmpls or v_names or scoped_matches:
                 out[f"//{g_rel}"] = (set(tmpls.keys()), v_names, scoped_matches)
         if out:
             gni_pat_args = [arg for lbl in sorted(out) for arg in ("-e", lbl)]
@@ -2082,7 +2618,14 @@ def compute_package_rdeps(
                 visibility_only_packages.add(caller_pkg)
             continue
 
+        excluded_labels = set()
+        if rel.endswith((".gn", ".gni")):
+            for excl_m in _EXCLUDED_DEP_LIST_RE.finditer(no_comments):
+                for raw_excl in re.findall(r'"([^"]+)"', excl_m.group(1)):
+                    excluded_labels |= _expand_gn_label_variants(raw_excl)
+
         gni_call_matches = []
+        gni_call_trigger = {}
         if rel.endswith((".gn", ".gni")) and gni_template_map:
             rel_dir = os.path.dirname(rel).strip("/")
             imported_gni_lbls = {
@@ -2092,6 +2635,7 @@ def compute_package_rdeps(
                 + os.path.normpath(os.path.join(rel_dir, imp_p)).strip("/")
                 for imp_p in GN_IMPORT_RE.findall(stripped)
             }
+            stripped_code = _blank_non_interp_string_contents(stripped)
             for gni_lbl, (
                 t_names,
                 v_names,
@@ -2099,20 +2643,29 @@ def compute_package_rdeps(
             ) in gni_template_map.items():
                 if gni_lbl not in imported_gni_lbls:
                     continue
-                has_top_var_ref = any(
-                    re.search(r"\b" + re.escape(vn) + r"\b", stripped)
-                    for vn in v_names
-                )
+                used_top_vars = {
+                    vn for vn in v_names if _uses_any_ident(stripped_code, {vn})
+                }
                 called_tmpls = {
                     tn
                     for tn in t_names
-                    if re.search(r"\b" + re.escape(tn) + r"\s*\(", stripped)
+                    if re.search(
+                        r"\b" + re.escape(tn) + r"\s*\(", stripped_code
+                    )
                 }
-                for enc_tmpls, m_obj in scoped_matches:
-                    if (enc_tmpls and (enc_tmpls & called_tmpls)) or (
-                        not enc_tmpls and has_top_var_ref
-                    ):
-                        gni_call_matches.append(m_obj)
+                for enc_tmpls, enc_vars, m_obj in scoped_matches:
+                    matched_tmpls = enc_tmpls & called_tmpls
+                    matched_vars = enc_vars & used_top_vars
+                    if not (matched_tmpls or matched_vars):
+                        continue
+                    if _is_gn_label_excluded(m_obj.group(0), excluded_labels):
+                        continue
+                    gni_call_matches.append(m_obj)
+                    gni_call_trigger[id(m_obj)] = (
+                        gni_lbl[2:].strip("/"),
+                        frozenset(matched_tmpls),
+                        frozenset(matched_vars),
+                    )
 
         all_matches = (
             list(abs_label_re.finditer(no_comments))
@@ -2218,33 +2771,83 @@ def compute_package_rdeps(
                     excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
                 gn_only_ref_packages.add(caller_pkg)
                 continue
+            if rel.endswith(".gni") and id(m) in gni_call_trigger:
+                src_gni_rel, trig_tmpls, trig_vars = gni_call_trigger[id(m)]
+                (
+                    top_direct_use,
+                    next_active_tmpls,
+                    next_active_vars,
+                ) = _propagate_gni_downstream_scopes(
+                    no_comments,
+                    caller_pkg,
+                    src_gni_rel,
+                    trig_tmpls or None,
+                    trig_vars or None,
+                )
+                propagates_downstream = (
+                    top_direct_use
+                    or next_active_tmpls is not None
+                    or next_active_vars is not None
+                )
+            else:
+                top_direct_use = False
+                next_active_tmpls = None
+                next_active_vars = None
+                propagates_downstream = True
             if (
                 caller_pkg.startswith("build/")
                 and (rel.endswith(".bzl") or rel.endswith(".gni"))
                 and "verification" not in os.path.basename(rel)
+                and propagates_downstream
             ):
                 has_macro_injected_rdeps = True
-            gni_importers = (
-                gni_importer_pkgs(
-                    workdir,
-                    rel,
-                    match_pos=m.start(),
-                    gni_no_comments=no_comments,
-                    importer_cache=importer_cache,
-                    grep_cache=grep_cache,
+
+            if (
+                rel.endswith(".gni")
+                and not caller_pkg.startswith("build/")
+                and propagates_downstream
+            ):
+                if id(m) in gni_call_trigger:
+                    gni_importers = gni_importer_pkgs(
+                        workdir,
+                        rel,
+                        active_tmpls=(
+                            None if top_direct_use else next_active_tmpls
+                        ),
+                        active_vars=(
+                            None if top_direct_use else next_active_vars
+                        ),
+                        importer_cache=importer_cache,
+                        grep_cache=grep_cache,
+                        target_label=m.group(0),
+                    )
+                else:
+                    gni_importers = gni_importer_pkgs(
+                        workdir,
+                        rel,
+                        match_pos=m.start(),
+                        gni_no_comments=no_comments,
+                        importer_cache=importer_cache,
+                        grep_cache=grep_cache,
+                        target_label=m.group(0),
+                    )
+            else:
+                gni_importers = set()
+
+            if rel.endswith(".gni") and not caller_pkg.startswith("build/"):
+                if gni_importers and norm_caller and norm_caller != pkg_norm:
+                    true_rdep_packages.add(norm_caller)
+                    if owner is not None:
+                        per_target_rdeps[owner].add(norm_caller)
+                callers = sorted(gni_importers - {pkg_norm})
+            elif not propagates_downstream:
+                callers = []
+            else:
+                callers = (
+                    sorted(gni_importers - {pkg_norm})
+                    if gni_importers
+                    else [norm_caller]
                 )
-                if rel.endswith(".gni") and not caller_pkg.startswith("build/")
-                else set()
-            )
-            if gni_importers and norm_caller and norm_caller != pkg_norm:
-                true_rdep_packages.add(norm_caller)
-                if owner is not None:
-                    per_target_rdeps[owner].add(norm_caller)
-            callers = (
-                sorted(gni_importers - {pkg_norm})
-                if gni_importers
-                else [norm_caller]
-            )
             for caller in callers:
                 true_rdep_packages.add(caller)
                 if owner is None:
@@ -2335,6 +2938,7 @@ def get_preexisting_vis_info(workdir, rel_path, change_base="HEAD"):
                 text=True,
             )
             prev_tree = ast.parse(prev_src, filename=rel_path)
+            prev_var_table = extract_bazel_var_table(prev_tree)
             vis_vals, no_vis_targets, has_pkg_default_vis = set(), set(), False
             for node in ast.walk(prev_tree):
                 if not isinstance(node, ast.Call):
@@ -2366,12 +2970,12 @@ def get_preexisting_vis_info(workdir, rel_path, change_base="HEAD"):
                         tname = kw.value.value
                     elif kw.arg == "visibility":
                         has_vis = True
-                        if isinstance(kw.value, ast.List):
-                            for elt in kw.value.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(
-                                    elt.value, str
-                                ):
-                                    vis_vals.add(elt.value)
+                        vis_entries = extract_list_entries(
+                            kw.value, prev_var_table, getattr(kw, "lineno", 1)
+                        )
+                        if vis_entries is not None:
+                            for val, _ in vis_entries:
+                                vis_vals.add(val)
                 if tname and not has_vis:
                     no_vis_targets.add(tname)
             return vis_vals, no_vis_targets, has_pkg_default_vis

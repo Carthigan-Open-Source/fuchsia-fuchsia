@@ -761,6 +761,319 @@ rustc_library(
         )
         self.assertNotIn("unimplemented_fidl_rust_next_dep", split_cats)
 
+    def test_rdeps_gni_variable_scoping_and_excluded_lists(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            def write(rel, content):
+                p = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(textwrap.dedent(content))
+
+            write(
+                "src/lib/multi/BUILD.gn",
+                """
+                rustc_library("used") {}
+                rustc_library("unused") {}
+                rustc_library("member") {}
+                rustc_library("excluded") {}
+                rustc_library("wrapped") {}
+                """,
+            )
+            write(
+                "src/lists/defs.gni",
+                """
+                used_list = [ "//src/lib/multi:used" ]
+                unused_list = [ "//src/lib/multi:unused" ]
+                allowlist_var = [ "//src/lib/multi:member" ]
+                base_excl_src = [ "//src/lib/multi:excluded" ]
+                combined_list = used_list
+                combined_list += base_excl_src
+
+                template("inner_wrap") {
+                  group(target_name) {
+                    deps = [ "//src/lib/multi:wrapped" ]
+                  }
+                }
+                """,
+            )
+            write(
+                "src/lists/reexport.gni",
+                """
+                import("//src/lists/defs.gni")
+
+                template("outer_wrap") {
+                  inner_wrap(target_name) {}
+                }
+                """,
+            )
+            write(
+                "src/consumer/dep_user/BUILD.gn",
+                """
+                import("//src/lists/defs.gni")
+
+                _excluded_targets = [
+                  "//src/lib/multi:excluded",
+                ]
+
+                group("all") {
+                  deps = combined_list
+                }
+                """,
+            )
+            write(
+                "src/consumer/allowlist_user/BUILD.gn",
+                """
+                import("//src/lists/defs.gni")
+
+                _is_allowed = allowlist_var + [ target_name ] - [ target_name ] != allowlist_var
+                _is_not_allowed = allowlist_var != allowlist_var + [ target_name ] - [ target_name ]
+                if (allowlist_var == allowlist_var + [ target_name ] - [ target_name ]) {
+                }
+                group("vis_only") {
+                  visibility = []
+                  foreach(t, allowlist_var) {
+                    visibility += [ "${t}_sub" ]
+                  }
+                }
+                """,
+            )
+            write(
+                "src/consumer/wrap_user/BUILD.gn",
+                """
+                import("//src/lists/reexport.gni")
+
+                outer_wrap("my_target") {}
+                """,
+            )
+
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+
+            (
+                true_rdeps,
+                per_target_rdeps,
+                per_target_direct_rdeps,
+                _,
+                _,
+                _,
+            ) = rl.compute_package_rdeps(
+                tmpdir,
+                "src/lib/multi",
+                ["used", "unused", "member", "excluded", "wrapped"],
+                set(),
+                set(),
+                {},
+            )
+            self.assertEqual(
+                set(per_target_direct_rdeps["used"].keys()),
+                {"src/consumer/dep_user"},
+            )
+            self.assertEqual(
+                per_target_rdeps["used"],
+                {"src/consumer/dep_user", "src/lists"},
+            )
+            self.assertEqual(per_target_rdeps["unused"], set())
+            self.assertEqual(per_target_rdeps["member"], set())
+            self.assertEqual(per_target_rdeps["excluded"], set())
+            self.assertEqual(
+                set(per_target_direct_rdeps["wrapped"].keys()),
+                {"src/consumer/wrap_user"},
+            )
+            self.assertEqual(
+                per_target_rdeps["wrapped"],
+                {"src/consumer/wrap_user", "src/lists"},
+            )
+            self.assertEqual(
+                true_rdeps,
+                {
+                    "src/consumer/dep_user",
+                    "src/consumer/wrap_user",
+                    "src/lists",
+                },
+            )
+
+    def test_visibility_audit_preexisting_variable_bound_visibility(self):
+        vis_audit_sh = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "visibility_audit.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            callers = []
+            for area in (
+                "cobalt",
+                "connectivity",
+                "developer",
+                "diagnostics",
+                "media",
+                "power",
+                "security",
+            ):
+                for idx in range(3):
+                    pkg = f"src/{area}/comp_{idx}"
+                    callers.append(f"//{pkg}:__pkg__")
+                    cdir = os.path.join(tmpdir, pkg)
+                    os.makedirs(cdir, exist_ok=True)
+                    with open(os.path.join(cdir, "BUILD.bazel"), "w") as f:
+                        f.write(
+                            f'rustc_library(name = "c_{idx}", deps = ["//src/lib/shared"])\n'
+                        )
+
+            vis_entries_src = ",\n    ".join(f'"{c}"' for c in callers)
+            shared_dir = os.path.join(tmpdir, "src/lib/shared")
+            os.makedirs(shared_dir, exist_ok=True)
+            with open(os.path.join(shared_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    f"""SHARED_VIS = [
+    {vis_entries_src},
+]
+
+SHARED_VIS += []
+
+rustc_library(
+    name = "shared",
+    srcs = ["lib.rs"],
+    visibility = SHARED_VIS,
+)
+"""
+                )
+            with open(os.path.join(shared_dir, "lib.rs"), "w") as f:
+                f.write("pub fn f() {}\n")
+
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+
+            # Edit an unrelated attribute on the target with pre-existing variable visibility.
+            with open(os.path.join(shared_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    f"""SHARED_VIS = [
+    {vis_entries_src},
+]
+
+SHARED_VIS += []
+
+rustc_library(
+    name = "shared",
+    srcs = ["lib.rs"],
+    edition = "2024",
+    visibility = SHARED_VIS,
+)
+"""
+                )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "update target"],
+                check=True,
+            )
+
+            vis_vals, no_vis, has_default = rl.get_preexisting_vis_info(
+                tmpdir, "src/lib/shared/BUILD.bazel", "HEAD~1"
+            )
+            self.assertEqual(vis_vals, set(callers))
+            self.assertEqual(no_vis, set())
+            self.assertFalse(has_default)
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/lib/shared"
+            env["PLANTER_CHANGE_BASE"] = "HEAD~1"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            va_out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            errors = [
+                f for f in json.loads(va_out) if f.get("severity") == "error"
+            ]
+            self.assertEqual(errors, [])
+
+            # Also verify uncommitted edits (change_base == HEAD) resolve
+            # pre-existing variable-bound visibility from HEAD while catching
+            # a newly added sprawling variable-bound visibility list.
+            other_callers = []
+            for area in (
+                "cobalt",
+                "connectivity",
+                "developer",
+                "diagnostics",
+                "media",
+                "power",
+                "security",
+            ):
+                for idx in range(3):
+                    opkg = f"src/{area}/other_{idx}"
+                    other_callers.append(f"//{opkg}:__pkg__")
+                    odir = os.path.join(tmpdir, opkg)
+                    os.makedirs(odir, exist_ok=True)
+                    with open(os.path.join(odir, "BUILD.bazel"), "w") as f:
+                        f.write(
+                            f'rustc_library(name = "o_{idx}", deps = ["//src/lib/shared:shared_new"])\n'
+                        )
+            other_vis_entries_src = ",\n    ".join(
+                f'"{c}"' for c in other_callers
+            )
+            with open(os.path.join(shared_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    f"""SHARED_VIS = [
+    {vis_entries_src},
+]
+
+SHARED_VIS += []
+
+NEW_SPRAWLING_VIS = [
+    {other_vis_entries_src},
+]
+
+rustc_library(
+    name = "shared",
+    srcs = ["lib.rs"],
+    edition = "2024",
+    visibility = SHARED_VIS,
+)
+
+rustc_library(
+    name = "shared_new",
+    srcs = ["lib.rs"],
+    visibility = NEW_SPRAWLING_VIS,
+)
+"""
+                )
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            va_wt_out = subprocess.check_output(
+                [vis_audit_sh], env=env, text=True
+            )
+            wt_errors = [
+                f for f in json.loads(va_wt_out) if f.get("severity") == "error"
+            ]
+            self.assertEqual(len(wt_errors), 1)
+            self.assertEqual(
+                wt_errors[0]["category"], "overly_narrow_global_visibility"
+            )
+            self.assertIn("shared_new", wt_errors[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
