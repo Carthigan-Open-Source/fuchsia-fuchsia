@@ -939,6 +939,11 @@ zx_status_t Client::ImportImageForCapture(const display::ImageMetadata& image_me
 void Client::StartCapture(StartCaptureRequestView request, StartCaptureCompleter::Sync& completer) {
   TRACE_DURATION("gfx", "Display::Client::StartCapture");
 
+  if (!is_owner_) {
+    completer.ReplyError(ZX_ERR_NOT_CONNECTED);
+    return;
+  }
+
   // Ensure display driver supports/implements capture.
   if (!controller_.supports_capture()) {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
@@ -1002,6 +1007,11 @@ void Client::SetMinimumRgb(SetMinimumRgbRequestView request,
 void Client::SetDisplayPowerMode(SetDisplayPowerModeRequestView request,
                                  SetDisplayPowerModeCompleter::Sync& completer) {
   TRACE_DURATION("gfx", "Display::Client::SetDisplayPowerMode");
+
+  if (!is_owner_) {
+    completer.ReplyError(ZX_ERR_NOT_CONNECTED);
+    return;
+  }
 
   const display::DisplayId display_id = display::DisplayId(request->display_id);
   auto display_configs_it = display_configs_.find(display_id);
