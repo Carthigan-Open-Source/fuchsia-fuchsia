@@ -271,7 +271,6 @@ class Minfs final : public TransactionalFs {
 #endif
 
   [[nodiscard]] bool IsJournalErrored();
-  void EnqueueAllocation(std::unique_ptr<PendingWork> transaction);
 
   // Complete a transaction by enqueueing its WritebackWork to the WritebackQueue.
   void CommitTransaction(std::unique_ptr<Transaction> transaction) final;
@@ -489,8 +488,6 @@ class Minfs final : public TransactionalFs {
 [[nodiscard]] zx::result<fs::JournalSuperblock> ReplayJournal(Bcache* bc, const Superblock& info);
 #endif
 
-// write the inode data of this vnode to disk (default does not update time values)
-void SyncVnode(fbl::RefPtr<VnodeMinfs> vn, uint32_t flags);
 void DumpInfo(const Superblock& info);
 void DumpInode(const Inode* inode, ino_t ino);
 zx_time_t GetTimeUTC();
