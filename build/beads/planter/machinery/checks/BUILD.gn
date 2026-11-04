@@ -13,6 +13,7 @@ if (is_host) {
     testonly = true
     enable_mypy = false
     sources = [
+      "bazel_minimality_test.py",
       "planter_check_lib.py",
       "planter_check_lib_test.py",
       "planter_version_test.py",

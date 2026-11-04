@@ -84,7 +84,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 ### 2. Rust (`rustc_*`), Go (`go_*`), FIDL & `.gni` Build Args
 - **Rust**: Load `rustc_library`, `rustc_binary`, `rustc_proc_macro`, `rustc_test` from
   `//build/bazel/rules/rust:rustc_<rule>.bzl`. Omit default `crate_name == name` (modulo `-`/`_`),
-  `version = "0.1.0"`, and default `crate_root`. Map a GN `rustc_binary` `output_name` to
+  `version = "0.1.0"`, default `crate_root`, and default `lint_config` (`testonly`/test targets
+  default to `clippy_warn_default`). Map a GN `rustc_binary` `output_name` to
   `binary_name`, not `crate_name` (rules_rust names the executable from `binary_name`).
   - **Host tools**: For GN host-tool binaries (often in `install_host_tools()`), use
     `{rustc,cc,go}_binary_host_tool` (`//build/bazel/rules/host:defs.bzl`) and replace the GN

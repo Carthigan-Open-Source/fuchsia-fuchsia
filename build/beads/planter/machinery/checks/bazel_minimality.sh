@@ -17,6 +17,10 @@ set -euo pipefail
 #      * version = "0.1.0" on first-party (in-tree) rustc_* targets
 #      * crate_root = "src/lib.rs" on rustc_library
 #      * crate_root = "src/main.rs" on rustc_binary
+#      * lint_config matching the Fuchsia Rust wrapper macro default
+#        (//build/config/rust/lints:clippy_warn_default on testonly rustc_* and
+#        test targets, or //build/config/rust/lints:clippy_warn_production when
+#        inline unit tests are not enabled)
 #      * output_name = "<x>" or out = "<x>" when identical to target name (and
 #        unsupported output_name on go_binary / go_binary_host_tool)
 #      * unsupported manifest attributes (`component_name`, `manifest`, `includes`,
@@ -345,6 +349,75 @@ if _env_changed is not None:
 else:
     changed = set(git_lines(["diff", "--name-only", change_base]))
     changed.update(untracked)
+
+
+_RUST_LINT_CONFIG_WRAPPER_RULES = (
+    "rustc_library",
+    "rustc_binary",
+    "rustc_dylib",
+    "rustc_proc_macro",
+    "rustc_embed_files",
+    "rustc_binary_host_tool",
+    "idk_rustc_binary_host_tool",
+    "ffx_tool",
+    "idk_ffx_tool",
+    "ffx_plugin",
+    "rustc_test",
+    "host_rustc_test",
+)
+
+
+def _redundant_rust_lint_config_info(call_node: ast.Call, r_name: str, p_dir: str):
+    """Returns (raw_lint_cfg, lineno, is_testonly_target) when lint_config matches r_name's default."""
+    if r_name not in _RUST_LINT_CONFIG_WRAPPER_RULES:
+        return None
+    l_cfg = None
+    lineno = getattr(call_node, "lineno", 1)
+    for kw in call_node.keywords:
+        if (
+            kw.arg == "lint_config"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            l_cfg = kw.value.value
+            lineno = getattr(kw.value, "lineno", getattr(kw, "lineno", lineno))
+            break
+    if l_cfg is None:
+        return None
+    stripped = l_cfg.lstrip("@")
+    if stripped.startswith(":") and p_dir == "build/config/rust/lints":
+        norm_l_cfg = f"//build/config/rust/lints{stripped}"
+    else:
+        norm_l_cfg = stripped
+    # ffx_plugin neither declares nor forwards `testonly` or `with_*_unit_tests`;
+    # its four inner rustc_library subtargets always default to clippy_warn_production.
+    is_testonly_target = r_name in ("rustc_test", "host_rustc_test") or (
+        r_name != "ffx_plugin"
+        and any(
+            kw.arg == "testonly"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in call_node.keywords
+        )
+    )
+    has_inline_unit_tests = r_name != "ffx_plugin" and any(
+        kw.arg in ("with_unit_tests", "with_host_unit_tests")
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value is True
+        for kw in call_node.keywords
+    )
+    default_lint_cfg = (
+        "//build/config/rust/lints:clippy_warn_default"
+        if is_testonly_target
+        else (
+            "//build/config/rust/lints:clippy_warn_production"
+            if not has_inline_unit_tests
+            else ""
+        )
+    )
+    if default_lint_cfg and norm_l_cfg == default_lint_cfg:
+        return (l_cfg, lineno, is_testonly_target)
+    return None
 
 
 def get_pkg_area(pkg: str) -> str:
@@ -2014,11 +2087,13 @@ for rel_path, full_path in bazel_files:
         tree = ast.parse(source, filename=rel_path)
     except Exception:
         continue
+    pkg_dir = os.path.dirname(rel_path)
     # Whitespace-free copy of the file and per-target call slices at the change base:
     # pre-existing targets, attributes, and @bazel2gn annotations predate the change.
     base_bazel_text = "\n".join(git_lines(["show", f"{change_base}:{rel_path}"]))
     base_bazel_flat = re.sub(r"\s+", "", base_bazel_text)
     base_target_flats = {}
+    base_redundant_lint_targets = set()
     if base_bazel_text:
         try:
             base_tree = ast.parse(base_bazel_text, filename=rel_path)
@@ -2040,6 +2115,8 @@ for rel_path, full_path in bazel_files:
                         base_target_flats[(b_rule, b_kw.value.value)] = re.sub(
                             r"\s+", "", b_seg
                         )
+                        if _redundant_rust_lint_config_info(b_node, b_rule, pkg_dir) is not None:
+                            base_redundant_lint_targets.add((b_rule, b_kw.value.value))
         except Exception:
             pass
 
@@ -2052,7 +2129,6 @@ for rel_path, full_path in bazel_files:
             return True
         return re.sub(r"\s+", "", attr_snippet) in b_flat
 
-    pkg_dir = os.path.dirname(rel_path)
     base_gn_lines = git_lines(["show", f"{change_base}:{pkg_dir}/BUILD.gn"])
     base_gn_text = "\n".join(base_gn_lines)
     src_lines = source.splitlines()
@@ -4146,6 +4222,38 @@ for rel_path, full_path in bazel_files:
             ):
                 _emit(findings, "redundant_default_attribute", "error", rel_path, lineno, f"Target '{target_name}' ({rule_name}) specifies redundant `crate_root = \"{c_root}\"`, "
                         f"which is the default for `{rule_name}`.", "Remove `crate_root` from BUILD.bazel and re-run `fx bazel2gn`.")
+
+        # 3a. Redundant default lint_config on Fuchsia Rust wrapper macros
+        lint_info = _redundant_rust_lint_config_info(node, rule_name, pkg_dir)
+        if lint_info is not None:
+            is_preexisting_lint = (
+                (rule_name, target_name) in base_redundant_lint_targets
+                if target_name
+                else bool(
+                    base_bazel_flat
+                    and re.sub(r"\s+", "", ast.get_source_segment(source, node) or "")
+                    in base_bazel_flat
+                )
+            )
+            if not is_preexisting_lint:
+                l_cfg, lineno, is_testonly_target = lint_info
+                disp_name = target_name or "<unnamed>"
+                _emit(
+                    findings,
+                    "redundant_default_attribute",
+                    "error",
+                    rel_path,
+                    lineno,
+                    f"Target '{disp_name}' ({rule_name}) specifies redundant "
+                    f'`lint_config = "{l_cfg}"`, which `{rule_name}` already selects by default'
+                    + (
+                        " when `testonly = True`."
+                        if is_testonly_target and rule_name not in ("rustc_test", "host_rustc_test")
+                        else "."
+                    ),
+                    "Remove `lint_config` (and any accompanying `# @bazel2gn:skip` or workaround comment) "
+                    "from BUILD.bazel and re-run `fx bazel2gn` if dual-building.",
+                )
 
         # 3b. Redundant output_name / gn_output_name / out matching name (or unsupported output_name on go_binary / fx_cc_*)
         for out_attr in ("output_name", "gn_output_name", "out"):
