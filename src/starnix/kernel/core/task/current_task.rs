@@ -265,7 +265,7 @@ impl CurrentTask {
 
         *self.files.borrow_mut() = None;
         self.mm = None;
-        self.task.running_state.update(None);
+        self.task.running_state.write(&self.write()).update(None);
 
         self.trigger_delayed_releaser();
 

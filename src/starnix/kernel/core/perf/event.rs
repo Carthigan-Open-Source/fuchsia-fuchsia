@@ -11,7 +11,7 @@ use fuchsia_inspect::Property;
 use fuchsia_rcu::RcuDroppableArc;
 use paged_ring_buffer::LocklessRingBuffer;
 use starnix_logging::log_error;
-use starnix_sync::{LockDepMutex, PerfTraceEventQueueListLock};
+use starnix_sync::{LockDepMutex, LockGuarded, PerfTraceEventQueueListLock};
 use starnix_types::PAGE_SIZE;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{errno, error};
@@ -119,10 +119,13 @@ impl TraceEvent {
     }
 }
 
+#[derive(Default)]
+struct TraceEventQueueState;
+
 /// Stores all trace events.
 pub struct TraceEventQueue {
     /// The trace events.
-    ring_buffer: RcuDroppableArc<LocklessRingBuffer>,
+    ring_buffer: LockGuarded<RcuDroppableArc<LocklessRingBuffer>, TraceEventQueueState>,
 
     /// Async ID for read track grouping.
     pub async_id_read: fuchsia_trace::Id,
@@ -171,7 +174,7 @@ impl<'a> TraceEventQueue {
         ring_buffer.disable()?;
 
         Ok(Self {
-            ring_buffer: RcuDroppableArc::new(ring_buffer),
+            ring_buffer: LockGuarded::new(RcuDroppableArc::new(ring_buffer)),
             async_id_read,
             async_id_write,
             cpu_id,
@@ -270,9 +273,9 @@ pub struct TraceEventQueueList {
     // `tracing_enabled`, and `configured_buffer_size_kb` change together, as Linux
     // `trace_types_lock` does. Readers of `tracing_enabled` and `configured_buffer_size_kb`
     // and writers to the queues do not take it.
-    state_mutex: LockDepMutex<(), PerfTraceEventQueueListLock>,
-    tracing_enabled: Arc<AtomicBool>,
-    configured_buffer_size_kb: AtomicUsize,
+    state_mutex: LockDepMutex<TraceEventQueueState, PerfTraceEventQueueListLock>,
+    tracing_enabled: LockGuarded<AtomicBool, TraceEventQueueState>,
+    configured_buffer_size_kb: LockGuarded<AtomicUsize, TraceEventQueueState>,
     tracefs_node: fuchsia_inspect::Node,
     buffer_size_kb_property: fuchsia_inspect::UintProperty,
     total_capacity_bytes_property: fuchsia_inspect::UintProperty,
@@ -308,8 +311,8 @@ impl TraceEventQueueList {
         Self {
             queues,
             state_mutex: Default::default(),
-            tracing_enabled: Arc::new(AtomicBool::new(false)),
-            configured_buffer_size_kb: AtomicUsize::new(default_size_kb),
+            tracing_enabled: LockGuarded::new(AtomicBool::new(false)),
+            configured_buffer_size_kb: LockGuarded::new(AtomicUsize::new(default_size_kb)),
             tracefs_node,
             buffer_size_kb_property,
             total_capacity_bytes_property,
@@ -336,7 +339,7 @@ impl TraceEventQueueList {
         if size_kb == 0 {
             return error!(EINVAL);
         }
-        let _lock = self.state_mutex.lock();
+        let lock = self.state_mutex.lock();
         let enabled = self.is_enabled();
 
         let page_size_kb = (*PAGE_SIZE as usize) / 1024;
@@ -363,10 +366,10 @@ impl TraceEventQueueList {
 
         // All succeeded; swap in the new buffers.
         for (queue, new_buffer) in self.queues.iter().zip(new_buffers) {
-            queue.ring_buffer.update(new_buffer);
+            queue.ring_buffer.write(&lock).update(new_buffer);
         }
 
-        self.configured_buffer_size_kb.store(actual_size_kb, Ordering::Release);
+        self.configured_buffer_size_kb.write(&lock).store(actual_size_kb, Ordering::Release);
         self.buffer_size_kb_property.set(actual_size_kb as u64);
         self.total_capacity_bytes_property.set(total_capacity_bytes as u64);
 
@@ -378,7 +381,7 @@ impl TraceEventQueueList {
     /// keeps the buffer readable after `tracing_on` is cleared, `disable()` discards each queue's
     /// contents, so enabling a disabled queue starts from empty.
     pub fn enable(&self) -> Result<(), Errno> {
-        let _lock = self.state_mutex.lock();
+        let lock = self.state_mutex.lock();
         let mut first_error = None;
         for queue in &self.queues {
             if let Err(e) = queue.enable() {
@@ -390,14 +393,14 @@ impl TraceEventQueueList {
         if let Some(e) = first_error {
             return Err(e);
         }
-        self.tracing_enabled.store(true, Ordering::Release);
+        self.tracing_enabled.write(&lock).store(true, Ordering::Release);
         Ok(())
     }
 
     pub fn disable(&self) -> Result<(), Errno> {
-        let _lock = self.state_mutex.lock();
+        let lock = self.state_mutex.lock();
         // Set disabled to stop new access to the queue, then clean up each one.
-        self.tracing_enabled.store(false, Ordering::Release);
+        self.tracing_enabled.write(&lock).store(false, Ordering::Release);
         let mut first_error = None;
         let mut total_dropped = 0;
         for queue in &self.queues {

@@ -53,7 +53,7 @@ use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{SyscallLogFilter, log_debug, log_error, log_info, log_warn};
 use starnix_sync::{
     ComponentControllerLock, KernelSwapFiles, LockDepGuard, LockDepMutex, MountsLevel, RwSeqLock,
-    RwSeqLockGuard, SyscallLogFiltersLock,
+    RwSeqLockGuard, SyscallLogFiltersLock, WriteProof,
 };
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{Errno, errno};
@@ -238,11 +238,15 @@ impl MountsWriteToken {
     }
 }
 
+impl WriteProof<MountsWriteToken> for MountsWriteToken {}
+
 /// A guard special cased for mount operations to defer destroying mounts until after all
 /// modifications of the global mount tree are completed.
 pub struct MountsWriteGuard<'a> {
     guard: Option<RwSeqLockGuard<'a, LockDepGuard<'a, MountsWriteToken>>>,
 }
+
+impl WriteProof<MountsWriteToken> for MountsWriteGuard<'_> {}
 
 impl<'a> MountsWriteGuard<'a> {
     fn new(guard: RwSeqLockGuard<'a, LockDepGuard<'a, MountsWriteToken>>) -> Self {

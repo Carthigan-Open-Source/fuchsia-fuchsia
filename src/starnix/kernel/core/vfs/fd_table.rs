@@ -12,7 +12,7 @@ use fuchsia_rcu::{RcuDroppable, RcuReadScope, rcu_drop};
 use fuchsia_rcu_collections::rcu_array::RcuArray;
 use linux_uapi::{FD_CLOEXEC, FIOCLEX, FIONCLEX};
 use macro_rules_attribute::apply;
-use starnix_sync::{FdTableMutableStateLock, LockDepRwLock};
+use starnix_sync::{FdTableMutableStateLock, LockDepRwLock, LockGuarded};
 use starnix_syscalls::SyscallResult;
 use starnix_types::ownership::Releasable;
 use starnix_uapi::errors::Errno;
@@ -365,7 +365,7 @@ impl FdTableMutableState<Base = FdTable> {
             new_entries.push(EncodedEntry::default());
         }
         FdTable {
-            entries: RcuArray::from(new_entries),
+            entries: LockGuarded::new(RcuArray::from(new_entries)),
             mutable_state: LockDepRwLock::new(FdTableMutableState {
                 share_count: 1,
                 next_fd: self.next_fd,
@@ -425,8 +425,9 @@ impl FdTableMutableState<Base = FdTable> {
         }
         let raw_fd = raw_fd as usize;
         if view.len() <= raw_fd {
-            // SAFETY: The write guard excludes concurrent writers.
-            unsafe { self.base.entries.ensure_at_least(raw_fd + 1) };
+            // SAFETY: `self` is the write guard for `self.base`'s mutable state, which serializes
+            // updates to `self.base.entries`, and we hold it exclusively via `&mut self`.
+            unsafe { self.base.entries.write(self).ensure_at_least(raw_fd + 1) };
             view = self.base.read_entries(scope);
         }
         let id = self.base.id();
@@ -531,11 +532,7 @@ impl FdTableMutableState<Base = FdTable> {
 #[derive(Debug)]
 pub struct FdTable {
     /// The entries of the `FdTable`.
-    ///
-    /// # Thread Safety
-    ///
-    /// Must only be modified while holding the `mutable_state` lock.
-    entries: RcuArray<EncodedEntry>,
+    entries: LockGuarded<RcuArray<EncodedEntry>, FdTableMutableState>,
 
     /// The mutable state of the `FdTable`.
     mutable_state: LockDepRwLock<FdTableMutableState, FdTableMutableStateLock>,

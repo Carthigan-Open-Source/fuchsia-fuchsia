@@ -21,7 +21,8 @@ use fidl_fuchsia_io as fio;
 use once_cell::sync::OnceCell;
 use starnix_logging::{impossible_error, log_warn, track_stub};
 use starnix_sync::{
-    DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, RemoteBundleInnerLock,
+    DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, LockGuarded,
+    RemoteBundleInnerLock,
 };
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
@@ -188,7 +189,7 @@ struct File {
     /// Set once `fetch_and_refresh_info` has filled in the size attributes from the backing memory.
     /// Files in a remote bundle are immutable blobs, so the cached `FsNodeInfo` stays accurate from
     /// then on and later calls do not need to refresh it.
-    info_refreshed: AtomicBool,
+    info_refreshed: LockGuarded<AtomicBool, FsNodeInfo>,
 }
 
 enum Inner {
@@ -235,7 +236,7 @@ impl FsNodeOps for File {
         // The content of a remote bundle cannot change, so once the size attributes have been
         // refreshed there is no need to take the lock, query the VMO and rewrite the info again.
         if flags.contains(StatxFlags::AT_STATX_DONT_SYNC)
-            || self.info_refreshed.load(Ordering::Acquire)
+            || self.info_refreshed.load(Ordering::Relaxed)
         {
             return Ok(info.read());
         }
@@ -256,9 +257,10 @@ impl FsNodeOps for File {
         };
         let mut info = info.write();
         update_info_from_attrs(&mut info, &attrs);
-        // Published while the write lock is held so that a thread that observes the flag also
-        // observes the refreshed info when it takes the read lock.
-        self.info_refreshed.store(true, Ordering::Release);
+        // Relaxed is sufficient: the flag is stored while the info write lock is held, and a
+        // thread that observes it then takes the read lock, which orders the refreshed info. The
+        // flag is not used to synchronize anything else.
+        self.info_refreshed.write(&info).store(true, Ordering::Relaxed);
         Ok(LockDepWriteGuard::downgrade(info))
     }
 
@@ -496,7 +498,7 @@ impl FsNodeOps for DirectoryObject {
                     File {
                         inner: Inner::NeedsVmo(file).into(),
                         exec_memory: OnceCell::new(),
-                        info_refreshed: AtomicBool::new(false),
+                        info_refreshed: LockGuarded::new(AtomicBool::new(false)),
                     },
                     info,
                 ))
@@ -668,7 +670,7 @@ mod test {
                     .expect("fetch_and_refresh_info failed");
                 assert_eq!(info.size, 6);
                 assert_eq!(info.link_count, 1);
-                assert!(file_ops.info_refreshed.load(Ordering::Acquire));
+                assert!(file_ops.info_refreshed.load(Ordering::Relaxed));
             }
 
             let file_token =

@@ -24,7 +24,7 @@ use macro_rules_attribute::apply;
 use starnix_logging::{log_debug, log_warn, set_zx_name};
 use starnix_registers::HeapRegs;
 use starnix_sync::{
-    LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
+    LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
     TaskCommandLevel, TaskCredsLock,
 };
 use starnix_task_command::TaskCommand;
@@ -75,6 +75,15 @@ atomic_bitflags! {
         /// - A handler that leaves via `siglongjmp` keeps it set.
         /// - It isn't set for crashes that started before shutdown.
         const IN_CORE_DUMP_SIGNAL_HANDLER = 1 << 7;
+    }
+}
+
+impl starnix_sync::AtomicRead for AtomicTaskFlags {
+    type Value = TaskFlags;
+
+    #[inline(always)]
+    fn load(&self, order: Ordering) -> Self::Value {
+        Self::load(self, order)
     }
 }
 
@@ -560,21 +569,14 @@ impl TaskMutableState<Base = Task> {
     }
 
     fn store_stopped(&mut self, state: StopState) {
-        // We don't actually use the guard but we require it to enforce that the
-        // caller holds the thread group's mutable state lock (identified by
-        // mutable access to the thread group's mutable state).
-
-        self.base.stop_state.store(state, Ordering::Relaxed)
+        self.base.stop_state.write(self).store(state, Ordering::Relaxed)
     }
 
     pub fn update_flags(&mut self, clear: TaskFlags, set: TaskFlags) {
-        // We don't actually use the guard but we require it to enforce that the
-        // caller holds the task's mutable state lock (identified by mutable
-        // access to the task's mutable state).
-
         debug_assert_eq!(clear ^ set, clear | set);
         let observed = self.base.flags();
-        let swapped = self.base.flags.swap((observed | set) & !clear, Ordering::Relaxed);
+        let swapped =
+            self.base.flags.write(self).swap((observed | set) & !clear, Ordering::Relaxed);
         debug_assert_eq!(swapped, observed);
     }
 
@@ -746,6 +748,9 @@ impl TaskStateCode {
     }
 }
 
+#[derive(Debug, RcuDroppable, Default)]
+struct TaskCredsLockState;
+
 /// The information of the task that needs to be available to the `ThreadGroup` while computing
 /// which process a wait can target. It is necessary to shared this data with the `ThreadGroup` so
 /// that it is available while the task is being dropped and so is not accessible from a weak
@@ -761,16 +766,16 @@ pub struct TaskPersistentInfoState {
 
     /// The security credentials for this task. These are only set when the task is the CurrentTask,
     /// or on task creation.
-    creds: RcuDroppableArc<Credentials>,
+    creds: LockGuarded<RcuDroppableArc<Credentials>, TaskCredsLockState>,
 
     // A lock for the security credentials. Writers must take the lock, readers that need to ensure
     // that the task state does not change may take the lock.
-    creds_lock: LockDepRwLock<(), TaskCredsLock>,
+    creds_lock: LockDepRwLock<TaskCredsLockState, TaskCredsLock>,
 }
 
 /// Guard for reading locked credentials.
 pub struct CredentialsReadGuard<'a> {
-    _lock: LockDepReadGuard<'a, ()>,
+    _lock: LockDepReadGuard<'a, TaskCredsLockState>,
     creds: RcuReadGuard<Credentials>,
 }
 
@@ -779,19 +784,6 @@ impl<'a> Deref for CredentialsReadGuard<'a> {
 
     fn deref(&self) -> &Self::Target {
         self.creds.deref()
-    }
-}
-
-/// Guard for writing credentials. No `CredentialsReadGuard` to the same task can concurrently
-///  exist.
-pub struct CredentialsWriteGuard<'a> {
-    _lock: LockDepWriteGuard<'a, ()>,
-    creds: &'a RcuDroppableArc<Credentials>,
-}
-
-impl<'a> CredentialsWriteGuard<'a> {
-    pub fn update(&mut self, creds: Arc<Credentials>) {
-        self.creds.update(creds);
     }
 }
 
@@ -806,7 +798,7 @@ impl TaskPersistentInfoState {
             tid,
             pid,
             command: command.into(),
-            creds: RcuDroppableArc::new(creds),
+            creds: LockGuarded::new(RcuDroppableArc::new(creds)),
             creds_lock: Default::default(),
         })
     }
@@ -842,11 +834,12 @@ impl TaskPersistentInfoState {
         // SAFETY: `creds_lock` remains live via the `persistent_info` reference to `Self`.
         let lock = unsafe {
             let raw_lock = self.creds_lock.write();
-            std::mem::transmute::<LockDepWriteGuard<'_, ()>, LockDepWriteGuard<'static, ()>>(
-                raw_lock,
-            )
+            std::mem::transmute::<
+                LockDepWriteGuard<'_, TaskCredsLockState>,
+                LockDepWriteGuard<'static, TaskCredsLockState>,
+            >(raw_lock)
         };
-        CurrentTaskCredentialsWriteGuard { _lock: lock, persistent_info }
+        CurrentTaskCredentialsWriteGuard { lock, persistent_info }
     }
 }
 
@@ -887,14 +880,14 @@ pub type TaskPersistentInfo = Arc<TaskPersistentInfoState>;
 pub struct CurrentTaskCredentialsWriteGuard {
     // Drop order is critical: the lock must be dropped BEFORE the persistent_info Arc.
     // Rust drops fields in declaration order (top-to-bottom).
-    // So _lock is dropped first, then persistent_info.
-    _lock: LockDepWriteGuard<'static, ()>,
-    pub persistent_info: TaskPersistentInfo,
+    // So lock is dropped first, then persistent_info.
+    lock: LockDepWriteGuard<'static, TaskCredsLockState>,
+    persistent_info: TaskPersistentInfo,
 }
 
 impl CurrentTaskCredentialsWriteGuard {
     pub fn update(self, current_task: &CurrentTask, creds: Arc<Credentials>) {
-        self.persistent_info.creds.update(creds.clone());
+        self.persistent_info.creds.write(&self.lock).update(creds.clone());
         *current_task.current_creds.borrow_mut() = CurrentCreds::Cached(creds);
 
         // The /proc/pid directory's ownership is updated when the task's euid
@@ -961,17 +954,13 @@ pub struct Task {
     /// The running state of the task.
     ///
     /// This is `None` for exited tasks.
-    pub running_state: RcuArc<TaskRunningState>,
+    pub(super) running_state: LockGuarded<RcuArc<TaskRunningState>, TaskMutableState>,
 
     /// The stop state of the task, distinct from the stop state of the thread group.
-    ///
-    /// Must only be set when the `mutable_state` write lock is held.
-    stop_state: AtomicStopState,
+    stop_state: LockGuarded<AtomicStopState, TaskMutableState>,
 
     /// The flags for the task.
-    ///
-    /// Must only be set the then `mutable_state` write lock is held.
-    flags: AtomicTaskFlags,
+    flags: LockGuarded<AtomicTaskFlags, TaskMutableState>,
 
     /// The mutable state of the Task.
     mutable_state:
@@ -1152,7 +1141,7 @@ impl Task {
                 pid: pid.clone(),
                 kernel: Arc::clone(&thread_group.kernel),
                 thread_group,
-                running_state: RcuArc::new(Some(Arc::new(TaskRunningState {
+                running_state: LockGuarded::new(RcuArc::new(Some(Arc::new(TaskRunningState {
                     thread: Default::default(),
                     files: Some(files).into(),
                     mm: RcuArc::new(mm),
@@ -1160,10 +1149,10 @@ impl Task {
                     abstract_socket_namespace,
                     abstract_vsock_namespace,
                     proc_pid_directory_cache: Default::default(),
-                }))),
+                })))),
                 vfork_event,
-                stop_state: AtomicStopState::new(StopState::Awake),
-                flags: AtomicTaskFlags::new(TaskFlags::empty()),
+                stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
+                flags: LockGuarded::new(AtomicTaskFlags::new(TaskFlags::empty())),
                 mutable_state: TaskMutableState {
                     clear_child_tid: UserRef::default(),
                     signals: SignalState::with_mask(signal_mask),

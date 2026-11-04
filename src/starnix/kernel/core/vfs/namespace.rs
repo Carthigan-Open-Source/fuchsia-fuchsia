@@ -23,7 +23,7 @@ use crate::vfs::{
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
 use starnix_logging::log_warn;
-use starnix_sync::{LockDepMutex, MountSubmountsLock, MountsLock, NamespaceFlagsLock};
+use starnix_sync::{LockDepMutex, LockGuarded, MountSubmountsLock, MountsLock, NamespaceFlagsLock};
 use starnix_uapi::arc_key::{ArcKey, PtrKey, WeakKey};
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::device_id::DeviceId;
@@ -396,15 +396,15 @@ enum MountpointState {
 #[derive(Default)]
 struct MountRelations {
     /// Attachment state of this [`Mount`] relative to its parent [`Mount`] in the [`Namespace`].
-    mountpoint: RcuBox<MountpointState>,
+    mountpoint: LockGuarded<RcuBox<MountpointState>, MountsWriteToken>,
     /// The active submounts, keyed by the directory entry in this mount where they are mounted.
     submounts: LockDepMutex<HashMap<PtrKey<DirEntry>, Submount>, MountSubmountsLock>,
     /// A lock-free RCU friendly view of [submounts].
     submount_lookup: RcuRawHashMap<WeakKey<DirEntry>, Weak<Mount>>,
     /// The membership of this mount in its peer group.
-    peer_group: RcuArc<PeerGroup>,
+    peer_group: LockGuarded<RcuArc<PeerGroup>, MountsWriteToken>,
     /// The membership of this mount in a PeerGroup's downstream.
-    upstream: RcuBox<Option<(Weak<PeerGroup>, PtrKey<Mount>)>>,
+    upstream: LockGuarded<RcuBox<Option<(Weak<PeerGroup>, PtrKey<Mount>)>>, MountsWriteToken>,
 }
 
 impl MountRelations {
@@ -483,32 +483,27 @@ impl MountRelations {
         self.submount_lookup.len()
     }
 
-    fn set_mountpoint(
-        &self,
-        _guard: &MountsWriteToken,
-        parent: Weak<Mount>,
-        entry: Weak<DirEntry>,
-    ) {
-        self.mountpoint.update(MountpointState::Attached { parent, entry });
+    fn set_mountpoint(&self, guard: &MountsWriteToken, parent: Weak<Mount>, entry: Weak<DirEntry>) {
+        self.mountpoint.write(guard).update(MountpointState::Attached { parent, entry });
     }
 
-    fn detach_mountpoint(&self, _guard: &MountsWriteToken) {
-        self.mountpoint.update(MountpointState::Detached);
+    fn detach_mountpoint(&self, guard: &MountsWriteToken) {
+        self.mountpoint.write(guard).update(MountpointState::Detached);
     }
 
     fn mountpoint<'a>(&'a self, scope: &'a starnix_rcu::RcuReadScope) -> &'a MountpointState {
         self.mountpoint.as_ref(scope)
     }
 
-    fn take_peer_group(&self, _guard: &MountsWriteToken) -> Option<Arc<PeerGroup>> {
+    fn take_peer_group(&self, guard: &MountsWriteToken) -> Option<Arc<PeerGroup>> {
         let peer_group = self.peer_group.upgrade();
-        self.peer_group.update(None);
+        self.peer_group.write(guard).update(None);
         peer_group
     }
 
-    fn take_upstream(&self, _guard: &MountsWriteToken) -> Option<(Weak<PeerGroup>, PtrKey<Mount>)> {
+    fn take_upstream(&self, guard: &MountsWriteToken) -> Option<(Weak<PeerGroup>, PtrKey<Mount>)> {
         let upstream = self.upstream.cloned();
-        self.upstream.update(None);
+        self.upstream.write(guard).update(None);
         upstream
     }
 }
@@ -1040,13 +1035,16 @@ impl Mount {
             guard.defer_drop(prev);
         }
         group.add(guard, self);
-        self.relations.peer_group.update(Some(group));
+        self.relations.peer_group.write(guard).update(Some(group));
     }
 
     fn set_upstream(self: &Arc<Mount>, guard: &MountsWriteToken, group: &Arc<PeerGroup>) {
         self.remove_from_upstream(guard);
         group.add_downstream(guard, self);
-        self.relations.upstream.update(Some((Arc::downgrade(group), Arc::as_ptr(self).into())));
+        self.relations
+            .upstream
+            .write(guard)
+            .update(Some((Arc::downgrade(group), Arc::as_ptr(self).into())));
     }
 
     /// Is the mount in a peer group? Corresponds to MS_SHARED.
@@ -2447,8 +2445,8 @@ impl Drop for Mount {
         let kernel = self.kernel();
         let peer_group = self.relations.peer_group.upgrade();
         let upstream = self.relations.upstream.cloned();
-        self.relations.peer_group.update(None);
-        self.relations.upstream.update(None);
+        self.relations.peer_group.get_mut().update(None);
+        self.relations.upstream.get_mut().update(None);
         if peer_group.is_some() || upstream.is_some() {
             let mount_ptr = PtrKey::from(self as &Mount);
             register_delayed_call(move |_current_task| {

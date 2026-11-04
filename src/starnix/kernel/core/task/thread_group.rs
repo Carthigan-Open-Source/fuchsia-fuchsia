@@ -28,7 +28,7 @@ use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{log_debug, log_error, log_info, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepRwLock, ThreadGroupLimits, ThreadGroupMutableStateLock,
+    LockDepMutex, LockDepRwLock, LockGuarded, ThreadGroupLimits, ThreadGroupMutableStateLock,
     ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock, allow_subclass,
 };
 use starnix_task_command::TaskCommand;
@@ -307,9 +307,7 @@ pub struct ThreadGroup {
     pub drop_notifier: DropNotifier,
 
     /// Whether the process is currently stopped.
-    ///
-    /// Must only be set when the `mutable_state` write lock is held.
-    stop_state: AtomicStopState,
+    stop_state: LockGuarded<AtomicStopState, ThreadGroupMutableState>,
 
     /// The mutable state of the ThreadGroup.
     mutable_state: LockDepRwLock<ThreadGroupMutableState, ThreadGroupMutableStateLock>,
@@ -333,7 +331,7 @@ pub struct ThreadGroup {
 
     /// Whether or not there are any pending signals available for tasks in this thread group.
     /// Used to avoid having to acquire the signal state lock in hot paths.
-    pub has_pending_signals: AtomicBool,
+    pub has_pending_signals: LockGuarded<AtomicBool, QueuedSignals>,
 
     /// The monotonic time at which the thread group started.
     pub start_time: zx::MonotonicInstant,
@@ -640,7 +638,7 @@ impl ThreadGroup {
                 ),
                 next_seccomp_filter_id: Default::default(),
                 ptracees: Default::default(),
-                stop_state: AtomicStopState::new(StopState::Awake),
+                stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
                 pending_signals: Default::default(),
                 has_pending_signals: Default::default(),
                 start_time: zx::MonotonicInstant::get(),
@@ -2063,7 +2061,7 @@ impl ThreadGroup {
     {
         let mut signals = self.pending_signals.lock();
         let r = signals.take_next_where(predicate);
-        self.has_pending_signals.store(!signals.is_empty(), Ordering::Relaxed);
+        self.has_pending_signals.write(&signals).store(!signals.is_empty(), Ordering::Relaxed);
         r
     }
 
@@ -2582,11 +2580,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     }
 
     fn store_stopped(&mut self, state: StopState) {
-        // We don't actually use the guard but we require it to enforce that the
-        // caller holds the thread group's mutable state lock (identified by
-        // mutable access to the thread group's mutable state).
-
-        self.base.stop_state.store(state, Ordering::Relaxed)
+        self.base.stop_state.write(self).store(state, Ordering::Relaxed)
     }
 
     /// Synchronously transitions this [`ThreadGroup`] to [`ThreadGroupRunState::Exiting`] and marks
@@ -2683,7 +2677,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         if queue_on_group {
             let mut pending_signals = self.base.pending_signals.lock();
             pending_signals.enqueue(signal_info.clone());
-            self.base.has_pending_signals.store(true, Ordering::Relaxed);
+            self.base.has_pending_signals.write(&pending_signals).store(true, Ordering::Relaxed);
         }
 
         let tasks: Vec<Pid> = self.tasks.iter().map(|info| info.tid.clone()).collect();
