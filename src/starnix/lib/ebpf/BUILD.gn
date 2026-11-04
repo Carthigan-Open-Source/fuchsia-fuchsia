@@ -58,13 +58,9 @@ rustc_library("ebpf") {
   crate_name = "ebpf"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
-  proc_macro_deps = [
-    "//third_party/rust_crates:derivative",
-    "//third_party/rust_crates:paste",
-  ]
+  proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
   deps = [
     "//src/starnix/lib/linux_uapi",
-    "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
@@ -97,13 +93,10 @@ rustc_test("ebpf_test") {
     sources += [ "src/memio/riscv64.rs" ]
   }
   edition = "2024"
-  proc_macro_deps = [
-                      "//third_party/rust_crates:derivative",
-                      "//third_party/rust_crates:paste",
-                    ] + [ "//third_party/rust_crates:pest_derive" ]
+  proc_macro_deps = [ "//third_party/rust_crates:derivative" ] +
+                    [ "//third_party/rust_crates:pest_derive" ]
   deps = [
            "//src/starnix/lib/linux_uapi",
-           "//third_party/rust_crates:bitflags",
            "//third_party/rust_crates:byteorder",
            "//third_party/rust_crates:smallvec",
            "//third_party/rust_crates:static_assertions",

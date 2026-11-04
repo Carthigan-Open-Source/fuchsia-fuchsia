@@ -118,9 +118,7 @@ impl TestProgram {
                                     ebpf::link_instructions(&program, &linkage)
                                         .map(|linked| {
                                             let instructions: Vec<u64> =
-                                                <[u64]>::ref_from_bytes(linked.as_bytes())
-                                                    .unwrap()
-                                                    .to_owned();
+                                                linked.into_iter().map(u64::from).collect();
                                             febpf::LinkedProgram::Bytecode(febpf::Bytecode {
                                                 instructions,
                                             })

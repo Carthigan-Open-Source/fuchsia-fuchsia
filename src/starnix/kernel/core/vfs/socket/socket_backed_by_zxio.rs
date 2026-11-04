@@ -350,8 +350,8 @@ impl ZxioBackedSocket {
             self.zxio.clone_handle().map_err(|_| errno!(EIO))?.into(),
         )
         .into_sync_proxy();
-        let code: &[u64] = zerocopy::transmute_ref!(program.code());
-        let result = packet_socket.attach_bpf_filter_unsafe(code, zx::MonotonicInstant::INFINITE);
+        let code: Vec<u64> = program.code().iter().map(ebpf::EbpfInstruction::get).collect();
+        let result = packet_socket.attach_bpf_filter_unsafe(&code, zx::MonotonicInstant::INFINITE);
         result.map_err(|_: fidl::Error| errno!(EIO))?.map_err(|e| {
             Errno::with_context(
                 ErrnoCode::from_error_code(e.into_primitive() as i16),

@@ -766,7 +766,7 @@ impl Type {
                 Type::PtrToArray { id: id2, offset },
             ) if id1 == id2 => {
                 let bound =
-                    offset.checked_add(1u64).ok_or(VerifierErrorKind::PointerOffsetOverflow)?;
+                    offset.checked_add_u64(1).ok_or(VerifierErrorKind::PointerOffsetOverflow)?;
                 context.update_array_bounds(id1.clone(), bound);
                 (type1, type2)
             }
@@ -1561,7 +1561,7 @@ impl StackOffset {
     }
 
     fn add<T: Into<ScalarValueData>>(self, rhs: T) -> Self {
-        Self(self.0 + rhs)
+        Self(self.0 + rhs.into())
     }
 }
 

@@ -310,8 +310,7 @@ fn link_program_to_fidl_bytecode(
     linkage: &ebpf::ProgramLinkageInfo,
 ) -> Result<febpf::Bytecode, febpf::LinkError> {
     let linked = ebpf::link_instructions(program, linkage).map_err(ebpf_api::link_error_to_fidl)?;
-    let code_u64: &[u64] = zerocopy::transmute_ref!(linked.as_slice());
-    Ok(febpf::Bytecode { instructions: code_u64.to_vec() })
+    Ok(febpf::Bytecode { instructions: linked.into_iter().map(u64::from).collect() })
 }
 
 fn spawn_program_linker(

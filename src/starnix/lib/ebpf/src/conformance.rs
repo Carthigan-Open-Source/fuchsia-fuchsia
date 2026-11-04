@@ -28,7 +28,6 @@ pub mod test {
     use std::str::FromStr;
     use std::sync::{Arc, LazyLock};
     use test_case::test_case;
-    use zerocopy::IntoBytes;
 
     #[derive(Parser)]
     #[grammar_inline = r##"
@@ -1136,7 +1135,7 @@ RAW = { "-- raw" ~ EOL ~
                 let code = code.as_ref().unwrap();
                 assert_eq!(raw.len(), code.len());
                 for (raw, code) in raw.iter().zip(code.iter()) {
-                    assert_eq!(raw.as_bytes(), code.as_bytes());
+                    assert_eq!(raw, code);
                 }
                 if result.is_none() {
                     // Special case that only tests the assembler.

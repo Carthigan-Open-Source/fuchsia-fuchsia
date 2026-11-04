@@ -2,16 +2,43 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::api::EbpfMapType;
 use crate::visitor::{ProgramCounter, Register};
-use linux_uapi::{E2BIG, EACCES, EINVAL, bpf_map_type};
+
+pub const E2BIG: u32 = 7;
+pub const EACCES: u32 = 13;
+pub const EINVAL: u32 = 22;
 
 /// An error reported by the eBPF verifier, bundling the error kind with the
 /// instruction PC where it occurred (or `None` for program-wide errors).
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Copy)]
 pub struct VerifierError {
     pub kind: VerifierErrorKind,
     pub pc: Option<ProgramCounter>,
 }
+
+// Explicit `Clone`, `PartialEq`, and `Eq` avoid derived `Option::eq` trait-clause indirection in
+// LLBC / Aeneas translation.
+impl Clone for VerifierError {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl PartialEq for VerifierError {
+    fn eq(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        match (self.pc, other.pc) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for VerifierError {}
 
 impl VerifierError {
     /// The Linux errno corresponding to this error.
@@ -20,8 +47,8 @@ impl VerifierError {
     }
 }
 
-impl std::fmt::Display for VerifierError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.pc {
             Some(pc) => write!(f, "at PC {pc}: {}", self.kind),
             None => self.kind.fmt(f),
@@ -29,187 +56,178 @@ impl std::fmt::Display for VerifierError {
     }
 }
 
-impl std::error::Error for VerifierError {}
+impl core::error::Error for VerifierError {}
 
 /// Specific error kinds reported by the eBPF verifier.
 ///
 /// Each variant maps to an errno that matches the one returned by the Linux
 /// verifier for the equivalent failure, see [`VerifierErrorKind::errno`].
-#[derive(thiserror::Error, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum VerifierErrorKind {
     // Program-level limits.
-    #[error("ebpf program too long")]
     ProgramTooLarge,
-
-    #[error("verification complexity limit exceeded")]
     ComplexityLimitExceeded,
 
     // Malformed instructions.
-    #[error("invalid op code {0:x}")]
     InvalidOpcode(u8),
-
-    #[error("invalid byte swap width: {0}")]
     InvalidByteSwapWidth(i32),
-
-    #[error("invalid shift value: {0}")]
     InvalidShift(i32),
-
-    #[error("division by zero")]
     DivByZero,
-
-    #[error("invalid atomic operation {0:x}")]
     InvalidAtomicOp(u8),
-
-    #[error("unsupported call type {0}")]
     UnsupportedCallType(u8),
-
-    #[error("lddw is missing its second instruction")]
     IncompleteLddw,
-
-    #[error("second instruction of lddw has non-zero fields")]
     MalformedLddw,
-
-    #[error("unsupported lddw source {0}")]
     UnsupportedLddwSource(u8),
-
-    #[error("R{0} is invalid")]
     InvalidRegister(Register),
 
     // Control flow.
-    #[error("jump outside of program")]
     JumpOutOfBounds,
-
-    #[error("execution falls off the end of the program")]
     FellOffProgramEnd,
-
-    #[error("unknown helper {0}")]
     UnknownHelper(u32),
 
     // Map references in lddw.
-    #[error("lddw with invalid map index: {0}")]
     InvalidMapIndex(u32),
-
-    #[error("lddw map value requires an array map, map at index {0} has type {1}")]
-    LddwMapValueNotArray(u32, bpf_map_type),
-
-    #[error("array has no entry")]
+    LddwMapValueNotArray(u32, EbpfMapType),
     EmptyArrayMap,
-
-    #[error("map value offset {0} out of bounds for value_size {1}")]
     InvalidMapValueOffset(i32, u32),
 
     // Helper arguments.
-    #[error("buffer size is not a constant")]
     NonConstantBufferSize,
-
-    #[error("helper expects program argument {0}")]
     ExpectedProgramArgument(u8),
-
-    #[error("incorrect type for helper argument {0}")]
     HelperArgumentTypeMismatch(usize),
-
-    #[error("helper argument {0} is not a map")]
     HelperArgumentNotMap(u8),
-
-    #[error("map type {0} not allowed in helper")]
-    InvalidMapTypeForHelper(bpf_map_type),
+    InvalidMapTypeForHelper(EbpfMapType),
 
     // Resources.
-    #[error("access to released resource")]
     UseAfterRelease,
-
-    #[error("resource already released")]
     DoubleRelease,
-
-    #[error("some resources have not been released at exit time")]
     ResourceLeak,
 
     // Memory access.
-    #[error("write into map forbidden")]
     WriteToReadOnlyMap,
-
-    #[error("write into read-only memory forbidden")]
     WriteToReadOnlyMemory,
-
-    #[error("out of bounds memory access")]
     OutOfBoundsMemoryAccess,
-
-    #[error("pointer offset overflow")]
     PointerOffsetOverflow,
-
-    #[error("pointer arithmetic with uninitialized scalar")]
     UninitializedPointerArithmetic,
-
-    #[error("store through a non-pointer value")]
     StoreToNonPointer,
-
-    #[error("load through a non-pointer value")]
     LoadFromNonPointer,
-
-    #[error("cannot store a pointer or an uninitialized value to memory")]
     InvalidStoredValue,
 
     // Struct access.
-    #[error("no struct field at this offset")]
     InvalidStructFieldAccess,
-
-    #[error("store to a read-only field")]
     WriteToReadOnlyField,
-
-    #[error("inconsistent struct field access")]
     InconsistentStructFieldAccess,
-
-    #[error("instruction mixes struct and non-struct memory access")]
     InconsistentMemoryAccess,
 
     // Stack access.
-    #[error("variable stack offset")]
     VariableStackOffset,
-
-    #[error("stack access out of bounds")]
     StackAccessOutOfBounds,
-
-    #[error("misaligned stack access")]
     MisalignedStackAccess,
-
-    #[error("misaligned atomic access")]
     MisalignedAtomicAccess,
-
-    #[error("atomic access is allowed only to the stack and map values")]
     AtomicAccessNotAllowed,
-
-    #[error("reading unwritten value from the stack")]
     UninitializedStackRead,
-
-    #[error("reading non scalar value from the stack")]
     NonScalarStackRead,
-
-    #[error("cannot store part of a non scalar value on the stack")]
     PartialNonScalarStackStore,
-
-    #[error("cannot load part of a non scalar value from the stack")]
     PartialNonScalarStackLoad,
 
     // Registers.
-    #[error("R{0} is read-only")]
     WriteToReadOnlyRegister(Register),
-
-    #[error("non permitted comparison")]
     InvalidComparison,
-
-    #[error("register 0 is incorrect at exit time")]
     InvalidReturnValue,
-
-    #[error("byte swap requires an initialized scalar register")]
     InvalidByteSwapTarget,
 
     // Packet access.
-    #[error("R{0} is not a packet")]
     RegisterNotPacket(Register),
-
-    #[error("access to unwritten offset")]
     UninitializedPacketOffset,
 }
+
+impl core::fmt::Display for VerifierErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ProgramTooLarge => write!(f, "ebpf program too long"),
+            Self::ComplexityLimitExceeded => write!(f, "verification complexity limit exceeded"),
+            Self::InvalidOpcode(op) => write!(f, "invalid op code {op:x}"),
+            Self::InvalidByteSwapWidth(w) => write!(f, "invalid byte swap width: {w}"),
+            Self::InvalidShift(s) => write!(f, "invalid shift value: {s}"),
+            Self::DivByZero => write!(f, "division by zero"),
+            Self::InvalidAtomicOp(op) => write!(f, "invalid atomic operation {op:x}"),
+            Self::UnsupportedCallType(t) => write!(f, "unsupported call type {t}"),
+            Self::IncompleteLddw => write!(f, "lddw is missing its second instruction"),
+            Self::MalformedLddw => write!(f, "second instruction of lddw has non-zero fields"),
+            Self::UnsupportedLddwSource(src) => write!(f, "unsupported lddw source {src}"),
+            Self::InvalidRegister(reg) => write!(f, "R{reg} is invalid"),
+            Self::JumpOutOfBounds => write!(f, "jump outside of program"),
+            Self::FellOffProgramEnd => write!(f, "execution falls off the end of the program"),
+            Self::UnknownHelper(id) => write!(f, "unknown helper {id}"),
+            Self::InvalidMapIndex(idx) => write!(f, "lddw with invalid map index: {idx}"),
+            Self::LddwMapValueNotArray(idx, map_type) => {
+                write!(
+                    f,
+                    "lddw map value requires an array map, map at index {idx} has type {map_type}"
+                )
+            }
+            Self::EmptyArrayMap => write!(f, "array has no entry"),
+            Self::InvalidMapValueOffset(off, size) => {
+                write!(f, "map value offset {off} out of bounds for value_size {size}")
+            }
+            Self::NonConstantBufferSize => write!(f, "buffer size is not a constant"),
+            Self::ExpectedProgramArgument(arg) => {
+                write!(f, "helper expects program argument {arg}")
+            }
+            Self::HelperArgumentTypeMismatch(idx) => {
+                write!(f, "incorrect type for helper argument {idx}")
+            }
+            Self::HelperArgumentNotMap(idx) => write!(f, "helper argument {idx} is not a map"),
+            Self::InvalidMapTypeForHelper(t) => write!(f, "map type {t} not allowed in helper"),
+            Self::UseAfterRelease => write!(f, "access to released resource"),
+            Self::DoubleRelease => write!(f, "resource already released"),
+            Self::ResourceLeak => write!(f, "some resources have not been released at exit time"),
+            Self::WriteToReadOnlyMap => write!(f, "write into map forbidden"),
+            Self::WriteToReadOnlyMemory => write!(f, "write into read-only memory forbidden"),
+            Self::OutOfBoundsMemoryAccess => write!(f, "out of bounds memory access"),
+            Self::PointerOffsetOverflow => write!(f, "pointer offset overflow"),
+            Self::UninitializedPointerArithmetic => {
+                write!(f, "pointer arithmetic with uninitialized scalar")
+            }
+            Self::StoreToNonPointer => write!(f, "store through a non-pointer value"),
+            Self::LoadFromNonPointer => write!(f, "load through a non-pointer value"),
+            Self::InvalidStoredValue => {
+                write!(f, "cannot store a pointer or an uninitialized value to memory")
+            }
+            Self::InvalidStructFieldAccess => write!(f, "no struct field at this offset"),
+            Self::WriteToReadOnlyField => write!(f, "store to a read-only field"),
+            Self::InconsistentStructFieldAccess => write!(f, "inconsistent struct field access"),
+            Self::InconsistentMemoryAccess => {
+                write!(f, "instruction mixes struct and non-struct memory access")
+            }
+            Self::VariableStackOffset => write!(f, "variable stack offset"),
+            Self::StackAccessOutOfBounds => write!(f, "stack access out of bounds"),
+            Self::MisalignedStackAccess => write!(f, "misaligned stack access"),
+            Self::MisalignedAtomicAccess => write!(f, "misaligned atomic access"),
+            Self::AtomicAccessNotAllowed => {
+                write!(f, "atomic access is allowed only to the stack and map values")
+            }
+            Self::UninitializedStackRead => write!(f, "reading unwritten value from the stack"),
+            Self::NonScalarStackRead => write!(f, "reading non scalar value from the stack"),
+            Self::PartialNonScalarStackStore => {
+                write!(f, "cannot store part of a non scalar value on the stack")
+            }
+            Self::PartialNonScalarStackLoad => {
+                write!(f, "cannot load part of a non scalar value from the stack")
+            }
+            Self::WriteToReadOnlyRegister(reg) => write!(f, "R{reg} is read-only"),
+            Self::InvalidComparison => write!(f, "non permitted comparison"),
+            Self::InvalidReturnValue => write!(f, "register 0 is incorrect at exit time"),
+            Self::InvalidByteSwapTarget => {
+                write!(f, "byte swap requires an initialized scalar register")
+            }
+            Self::RegisterNotPacket(reg) => write!(f, "R{reg} is not a packet"),
+            Self::UninitializedPacketOffset => write!(f, "access to unwritten offset"),
+        }
+    }
+}
+
+impl core::error::Error for VerifierErrorKind {}
 
 impl VerifierErrorKind {
     /// The Linux errno corresponding to this error.
@@ -278,6 +296,44 @@ impl VerifierErrorKind {
     }
 }
 
+/// Errors reported during classic BPF to eBPF conversion.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum CbpfError {
+    ProgramTooLarge(usize),
+    InvalidInstruction(u16),
+    InvalidScratchOffset(u32),
+    InvalidJumpOffset(u32),
+}
+
+impl core::fmt::Display for CbpfError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ProgramTooLarge(len) => write!(f, "cBPF program too large: {len} instructions"),
+            Self::InvalidInstruction(code) => {
+                write!(f, "Invalid cBPF instruction code: 0x{code:x}")
+            }
+            Self::InvalidScratchOffset(offset) => {
+                write!(f, "Invalid cBPF scratch memory offset: 0x{offset:x}")
+            }
+            Self::InvalidJumpOffset(offset) => {
+                write!(f, "Invalid cBPF jump offset: 0x{offset:x}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for CbpfError {}
+
+// ---------------------------------------------------------------------------
+// Host / outer wrappers and `linux_uapi` parity checks
+// ---------------------------------------------------------------------------
+
+use static_assertions::const_assert_eq;
+
+const_assert_eq!(E2BIG, linux_uapi::E2BIG);
+const_assert_eq!(EACCES, linux_uapi::EACCES);
+const_assert_eq!(EINVAL, linux_uapi::EINVAL);
+
 /// Specific error kinds reported when linking a verified eBPF program against
 /// target-process linkage metadata.
 #[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
@@ -317,6 +373,17 @@ pub enum EbpfError {
 
     #[error("Invalid cBPF jump offset: 0x{0:x}")]
     InvalidCbpfJumpOffset(u32),
+}
+
+impl From<CbpfError> for EbpfError {
+    fn from(err: CbpfError) -> Self {
+        match err {
+            CbpfError::ProgramTooLarge(len) => Self::CbpfProgramTooLarge(len),
+            CbpfError::InvalidInstruction(code) => Self::InvalidCbpfInstruction(code),
+            CbpfError::InvalidScratchOffset(offset) => Self::InvalidCbpfScratchOffset(offset),
+            CbpfError::InvalidJumpOffset(offset) => Self::InvalidCbpfJumpOffset(offset),
+        }
+    }
 }
 
 impl From<LinkError> for EbpfError {
@@ -383,6 +450,8 @@ mod tests {
         assert_eq!(VerifierErrorKind::VariableStackOffset.errno(), EACCES);
         assert_eq!(VerifierErrorKind::StackAccessOutOfBounds.errno(), EACCES);
         assert_eq!(VerifierErrorKind::MisalignedStackAccess.errno(), EACCES);
+        assert_eq!(VerifierErrorKind::MisalignedAtomicAccess.errno(), EACCES);
+        assert_eq!(VerifierErrorKind::AtomicAccessNotAllowed.errno(), EACCES);
         assert_eq!(VerifierErrorKind::UninitializedStackRead.errno(), EACCES);
         assert_eq!(VerifierErrorKind::NonScalarStackRead.errno(), EACCES);
         assert_eq!(VerifierErrorKind::PartialNonScalarStackStore.errno(), EACCES);

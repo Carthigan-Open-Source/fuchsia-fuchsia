@@ -320,8 +320,12 @@ pub fn sys_bpf(
             log_trace!("BPF_PROG_LOAD");
             security::check_bpf_access(current_task, cmd, &prog_attr, attr_size)?;
 
-            let user_code = UserRef::<EbpfInstruction>::new(UserAddress::from(prog_attr.insns));
-            let code = current_task.read_objects_to_vec(user_code, prog_attr.insn_cnt as usize)?;
+            let user_code = UserRef::<u64>::new(UserAddress::from(prog_attr.insns));
+            let code = current_task
+                .read_objects_to_vec(user_code, prog_attr.insn_cnt as usize)?
+                .into_iter()
+                .map(EbpfInstruction::from)
+                .collect::<Vec<_>>();
 
             let mut log_buffer =
                 if prog_attr.log_level != 0 && prog_attr.log_buf != 0 && prog_attr.log_size > 1 {
