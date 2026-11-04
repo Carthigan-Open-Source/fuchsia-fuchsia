@@ -566,48 +566,48 @@
     },
     {
         "package": "fuchsia/third_party/rust/host/linux-amd64",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "7i5OKiUZ5xQin8V_ptNJBpT6srzebnkgJf01cqRddJwC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "IUASEg9BqcUUJMfq-eGpRh9fao7ko9ynyHIJQBr_ctoC"
     },
     {
         "package": "fuchsia/third_party/rust/host/linux-arm64",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "wJQSFp_HrBQSht2EOnZKegn8lyREO6SWAC6rxG5WnwAC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "3J8xwTtZSE8drVnCKFEYqgJvdDPoFkFWvvOIkOP90FEC"
     },
     {
         "package": "fuchsia/third_party/rust/host/mac-amd64",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "-OV149GBKfxqykw0SrPavu0cvIaTScUlcX_iZZOBbL4C"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "MkV7w5I7Lg47BvuHm7cburh-jAL2hnh1SpaFNLD48VgC"
     },
     {
         "package": "fuchsia/third_party/rust/host/mac-arm64",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "kDd0GJa2VsIZi_dN8BgMk8ju6JrO7uGTsIti9YgvPCoC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "QWQMruskCovB4lgj1Osipz8TNY1-Pww0I4no7He9CBkC"
     },
     {
         "package": "fuchsia/third_party/rust/host/windows-amd64",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "ELWfX09-AyS40aoOk45Ff_4dLxoiE3TcJZ53kH5BPFIC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "6aHGpK3RLo8uBfFK2HwzRDYpPGp5XhlZmd9VQTR-hWwC"
     },
     {
         "package": "fuchsia/third_party/rust/target/aarch64-apple-darwin",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "_JSwuAYUXMWSKiR-2UwfHXU8tAQdInhTy4cVw5lqlHYC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "nkMPesFs_Gq_5m1M3JDIcWKOAnu4z62qyCDDbsrZbm8C"
     },
     {
         "package": "fuchsia/third_party/rust/target/aarch64-unknown-linux-gnu",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "4PaV0CAbs4U1v8FxRV7mO-KKQgFC4DHYr0u0AitCbzMC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "-2cyf-4DRSMZHIPMnOtd0dg4qC_FcjyLqBvhlNUwZQ8C"
     },
     {
         "package": "fuchsia/third_party/rust/target/fuchsia",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "AKK73EhVrf2nLAxqjNl9Ek4eqbpAWnrmoLk2u66NjnYC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "Twt8sp00PPZfyxj4rzeXSJjF09Clk68frXa9ZQKto6oC"
     },
     {
         "package": "fuchsia/third_party/rust/target/riscv64gc-unknown-linux-gnu",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "6G8SB-wMnnxqhZn1tcQkzlqPsu-fwmNpVIL7XAYufR0C"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "v4hepyEYJn1zRJW0Lf_URRwdjBlfyboVembyb1uu8wgC"
     },
     {
         "package": "fuchsia/third_party/rust/target/wasm32-unknown-unknown",
@@ -616,13 +616,13 @@
     },
     {
         "package": "fuchsia/third_party/rust/target/x86_64-apple-darwin",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "GyOA_InOmhZiN4b9MMrxxngaVTWCZKqrt1CQyrTyhegC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "ReNkLMXl0neahxhWR8lRPzSfv3RYSyj_hWrhMblxNo4C"
     },
     {
         "package": "fuchsia/third_party/rust/target/x86_64-unknown-linux-gnu",
-        "version": "git_revisions:42cfc04deaa723bc21611f3f9d7c8651be6300df,61aea712077a33fc4aa2be6594f5957686be2547",
-        "instance_id": "zvoWq768kaiq5W92ZWowqdkPLQobzejUclf8E0IM67IC"
+        "version": "git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547",
+        "instance_id": "2fVI3iB2R8GBFTjYQ_ye9DLnPY-UTV-RIl7zopC15aQC"
     },
     {
         "package": "fuchsia/third_party/rust_bindgen/linux-amd64",
