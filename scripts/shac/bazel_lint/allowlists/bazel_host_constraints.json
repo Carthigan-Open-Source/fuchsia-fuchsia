@@ -188,10 +188,6 @@
             "bug": "https://fxbug.dev/567965595"
         },
         {
-            "path": "src/developer/ffx/lib/rcs/BUILD.bazel",
-            "bug": "https://fxbug.dev/567965595"
-        },
-        {
             "path": "src/developer/ffx/lib/sdk/BUILD.bazel",
             "bug": "https://fxbug.dev/567965595"
         },
@@ -301,10 +297,6 @@
         },
         {
             "path": "src/storage/lib/vfs/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/567965595"
-        },
-        {
-            "path": "src/sys/lib/notify-batch-watcher/BUILD.bazel",
             "bug": "https://fxbug.dev/567965595"
         },
         {
