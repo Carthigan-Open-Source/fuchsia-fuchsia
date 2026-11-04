@@ -62,6 +62,7 @@ test_suite(
         "//src/developer/ffx/plugins/config:ffx_config_plugin_test",
         "//src/developer/ffx/plugins/coverage:ffx_coverage_test",
         "//src/developer/ffx/plugins/debug/limbo:ffx_debug_limbo_test",
+        "//src/developer/ffx/plugins/debug/symbol-index:ffx_debug_symbol_index_test",
         "//src/developer/ffx/plugins/emulator/commands/list:ffx_emulator_list_test",
         "//src/developer/ffx/plugins/emulator/common:ffx_emulator_common_test",
         "//src/developer/ffx/plugins/emulator/configuration:ffx_emulator_config_test",

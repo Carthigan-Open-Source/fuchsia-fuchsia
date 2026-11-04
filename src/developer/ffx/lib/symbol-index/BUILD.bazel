@@ -7,6 +7,14 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "test_data/another.json",
+        "test_data/main.json",
+    ],
+    visibility = ["//src/developer/ffx/plugins/debug/symbol-index:__pkg__"],
+)
+
 # "symbol-index is used cross toolchain with
 #  //sdk.
 # @bazel2gn:raw_attribute:deps += [ ":symbol_index_json($default_toolchain)" ]
