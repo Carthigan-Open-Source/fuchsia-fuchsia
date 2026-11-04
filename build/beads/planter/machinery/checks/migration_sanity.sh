@@ -666,6 +666,44 @@ for p in changed:
             candidate_dirs.add(d)
 
 
+_changed_lines_cache = {}
+
+
+def get_file_added_lines(rel_path):
+    """Returns a set of 1-based line numbers added or modified in rel_path relative to change_base.
+
+    Returns None if the file did not exist at change_base (i.e. every line is new) or if
+    change_base cannot be resolved.
+    """
+    if rel_path in _changed_lines_cache:
+        return _changed_lines_cache[rel_path]
+    if not change_base:
+        _changed_lines_cache[rel_path] = None
+        return None
+    try:
+        subprocess.check_call(
+            ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{rel_path}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        _changed_lines_cache[rel_path] = None
+        return None
+
+    diff_lines = git_lines(["diff", "-U0", change_base, "--", rel_path])
+    added_lines = set()
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+    for dl in diff_lines:
+        m = hunk_re.match(dl)
+        if m:
+            start_ln = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            for ln in range(start_ln, start_ln + count):
+                added_lines.add(ln)
+    _changed_lines_cache[rel_path] = added_lines
+    return added_lines
+
+
 def parse_bazel_targets(bazel_path, pkg_dir="", text=None):
     if text is None:
         try:
@@ -5082,6 +5120,7 @@ for pkg_dir in sorted(candidate_dirs):
 
     rules_used = set()
     rust_tests = []
+    added_lines_in_bazel = get_file_added_lines(bazel_rel)
     for node in btree.body:
         if (
             isinstance(node, ast.Expr)
@@ -5092,6 +5131,10 @@ for pkg_dir in sorted(candidate_dirs):
             and isinstance(node.value.args[0], ast.Constant)
             and isinstance(node.value.args[0].value, str)
         ):
+            if added_lines_in_bazel is not None:
+                stmt_lines = range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)
+                if not any(ln in added_lines_in_bazel for ln in stmt_lines):
+                    continue
             mod_label = node.value.args[0].value
             # Collateral-edited packages (no target_dirs, only visibility/constraint/load
             # edits): skip load() statements that existed verbatim at the base revision.
