@@ -39,6 +39,7 @@ test_suite(
         "//src/lib/assembly/test_util:test_util_test",
         "//src/lib/assembly/update_package:update_package_test",
         "//src/lib/assembly/update_packages_manifest:update_packages_manifest_test",
+        "//src/lib/assembly/validate_package:validate_package_test",
         "//src/lib/assembly/zbi:zbi_test",
     ],
 )

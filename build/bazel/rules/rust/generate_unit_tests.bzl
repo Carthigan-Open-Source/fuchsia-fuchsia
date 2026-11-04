@@ -110,7 +110,6 @@ _ALLOWED_PACKAGES = {
     "src/lib/assembly/tool": True,
     "src/lib/assembly/update_packages_manifest": True,
     "src/lib/assembly/util": True,
-    "src/lib/assembly/validate_package": True,
     "src/lib/assembly/validate_util": True,
     "src/lib/assembly/vbmeta": True,
     "src/lib/async-utils": True,
