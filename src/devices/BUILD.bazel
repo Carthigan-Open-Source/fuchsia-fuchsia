@@ -25,5 +25,7 @@ test_suite(
         "//src/devices/radar/lib/vmo-manager:vmo-manager-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",
+        "//src/devices/testing/fake-bti/test:fake-bti-test",
+        "//src/devices/testing/fake-resource/test:fake-resource-test",
     ],
 )

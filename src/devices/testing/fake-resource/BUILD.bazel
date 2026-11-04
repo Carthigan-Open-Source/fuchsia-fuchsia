@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:zx_library.bzl", "cc_static_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Static C++ standard library linkage is configured by the Bazel C++ toolchain;
+# preserve the GN config for dual-build parity.
+# TODO(https://fxbug.dev/421888626): Properly specify static_cpp_standard_library in Bazel.
+# @bazel2gn:raw_attribute:configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
+cc_static_library_zx(
+    name = "fake-resource",
+    testonly = True,
+    srcs = ["fake-resource.cc"],
+    hdrs = ["include/lib/fake-resource/resource.h"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/testing/fake-object",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+)
