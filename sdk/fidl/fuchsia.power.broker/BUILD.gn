@@ -38,8 +38,6 @@ fidl("fuchsia.power.broker") {
   visibility = [
     ":*",
     "//examples/power/*",
-    "//sdk:*",
-    "//sdk/fidl:*",
     "//sdk/fidl/fuchsia.driver.development/*",
     "//sdk/fidl/fuchsia.driver.framework/*",
     "//sdk/fidl/fuchsia.hardware.hrtimer/*",

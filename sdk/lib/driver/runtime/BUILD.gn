@@ -57,7 +57,6 @@ sdk_source_set("driver_runtime") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/runtime/rust/fdf_sys:*",
     "//sdk/lib/driver/symbols:*",
     "//sdk/lib/fidl_driver:*",
@@ -92,7 +91,6 @@ sdk_source_set("driver_runtime_cpp") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//examples/drivers/*",
     "//sdk/lib/driver/*",
     "//sdk/lib/fidl_driver:*",
@@ -122,7 +120,6 @@ sdk_source_set("driver_runtime_env") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/runtime/*",
     "//sdk/lib/fidl_driver/tests/transport/*",
     "//src/devices/bin/driver_runtime/*",
@@ -148,7 +145,6 @@ sdk_source_set("driver_runtime_env_cpp") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/runtime/testing/cpp:*",
     "//sdk/lib/driver/testing/cpp:*",
     "//src/connectivity/*",
@@ -174,7 +170,6 @@ sdk_source_set("driver_runtime_testing") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/runtime/*",
     "//sdk/lib/driver/testing/*",
     "//sdk/lib/fidl_driver/tests/transport/*",

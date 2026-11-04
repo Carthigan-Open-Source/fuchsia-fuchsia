@@ -1674,6 +1674,7 @@ def parse_package_bazel_targets(tree, src_lines):
         actual = None
         is_test_package = False
         is_testonly = False
+        has_sdk_category = False
         for kw in node.keywords:
             if (
                 kw.arg == "name"
@@ -1698,6 +1699,11 @@ def parse_package_bazel_targets(tree, src_lines):
                     and kw.value.id in ("True", "true")
                 ):
                     is_testonly = True
+            elif kw.arg == "sdk_category" and not (
+                isinstance(kw.value, ast.Constant)
+                and kw.value.value == "excluded"
+            ):
+                has_sdk_category = True
         if tname:
             bazel_targets.append(tname)
             if is_testonly:
@@ -1713,7 +1719,9 @@ def parse_package_bazel_targets(tree, src_lines):
                 test_rule_targets.add(tname)
             if func == "fx_component_manifest" and is_testonly:
                 test_rule_targets.add(tname)
-            if func.startswith("idk_"):
+            if func.startswith("idk_") or (
+                func == "fidl_library" and has_sdk_category
+            ):
                 idk_targets.add(tname)
             if has_bazel2gn_skip_comment(src_lines, node.lineno):
                 bazel2gn_skipped_targets.add(tname)
@@ -2022,6 +2030,15 @@ def compute_package_rdeps(
 
     gni_template_map = collect_gni_template_matches(abs_label_re)
 
+    # Iterate through all build files (BUILD.gn, BUILD.bazel, *.gni, *.bzl) across the
+    # repository that were pre-matched in `file_cache` as referencing `//{pkg_norm}`.
+    # For each candidate referencing file `fpath`:
+    #   - `rel`: Path of the referencing file relative to the checkout root.
+    #   - `caller_pkg`: Directory/package path containing the referencing file (i.e. the
+    #     referencing consumer or dependent package).
+    # We inspect whether `fpath` contains actual target dependencies (in `stripped`, where
+    # visibility and package list declarations have been removed) to distinguish true
+    # reverse dependencies from comment-only or visibility-only references.
     for fpath, (no_comments, stripped) in file_cache.items():
         rel = os.path.relpath(fpath, workdir)
         caller_pkg = os.path.dirname(rel).strip("/")
@@ -2181,6 +2198,22 @@ def compute_package_rdeps(
                 non_gn_synced_targets,
                 gn_nonconvertible_targets,
             ):
+                if excluded_gn_only_out is not None:
+                    excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
+                gn_only_ref_packages.add(caller_pkg)
+                continue
+            # `caller_pkg` is the package directory of the referencing build file.
+            # If the referencing file lives directly in a top-level SDK allowlist package
+            # ("build/sdk" or "sdk/fidl"), it references this target as part of an IDK
+            # collection allowlist or group (e.g. partner_idk_versioned_shared_libraries).
+            # Bazel IDK atom rules and GN templates automatically inject visibility to these
+            # top-level collection targets, so the migrated target does not need to explicitly
+            # grant them visibility in BUILD.bazel. Classifying them as `gn_only_ref_packages`
+            # prevents the audit and rdep discovery from expecting redundant visibility entries.
+            # Note: This only checks exact top-level package roots; legitimate library consumers
+            # in subdirectories (such as "sdk/lib/..." or "sdk/fidl/...") are NOT excluded and
+            # are tracked as true reverse dependencies.
+            if caller_pkg in ("build/sdk", "sdk/fidl"):
                 if excluded_gn_only_out is not None:
                     excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
                 gn_only_ref_packages.add(caller_pkg)

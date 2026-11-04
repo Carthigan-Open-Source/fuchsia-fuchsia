@@ -37,8 +37,6 @@ idk_cc_source_library(
     stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
-        "//build/sdk:__pkg__",
-        "//sdk:__pkg__",
         "//sdk/lib/driver/devicetree/testing:__pkg__",
         "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
         "//src/media/audio/drivers/tests:__pkg__",

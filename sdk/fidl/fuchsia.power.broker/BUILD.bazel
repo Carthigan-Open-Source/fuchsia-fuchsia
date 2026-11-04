@@ -20,8 +20,6 @@ fidl_library(
     # This is still experimental, so restricting visibility for now.
     visibility = [
         "//examples/power:__subpackages__",
-        "//sdk:__pkg__",
-        "//sdk/fidl:__pkg__",
         "//sdk/fidl/fuchsia.driver.development:__subpackages__",
         "//sdk/fidl/fuchsia.driver.framework:__subpackages__",
         "//sdk/fidl/fuchsia.hardware.hrtimer:__subpackages__",

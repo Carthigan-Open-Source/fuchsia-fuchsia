@@ -1515,6 +1515,19 @@ for rel_path in sorted(candidate_files):
                     ),
                     f"Remove '//sdk:__pkg__' from the visibility of '{target_name}' and re-run fx bazel2gn.",
                 )
+            elif val in ("//build/sdk:__pkg__", "//build/sdk:__subpackages__", "//sdk/fidl:__pkg__"):
+                emit_finding(
+                    "redundant_sdk_visibility",
+                    "error",
+                    rel_path,
+                    lineno,
+                    (
+                        f"Target '{target_name}' includes redundant '{val}' in visibility. Bazel IDK atom rules "
+                        "and GN SDK templates (sdk_source_set, sdk_prebuilt_library_impl, fidl_library) inject "
+                        "required SDK visibility automatically."
+                    ),
+                    f"Remove '{val}' from visibility and re-run fx bazel2gn.",
+                )
             elif val == "//:__subpackages__" and is_test_rule and not target_rdeps and not has_macro_injected_rdeps:
                 emit_finding(
                     "overbroad_test_target_visibility",

@@ -15,7 +15,6 @@ idk_cc_source_library(
     include_base = "//sdk",
     stable = True,
     visibility = [
-        "//build/sdk:__pkg__",
         "//sdk/lib/driver/component/cpp:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/developer:__subpackages__",

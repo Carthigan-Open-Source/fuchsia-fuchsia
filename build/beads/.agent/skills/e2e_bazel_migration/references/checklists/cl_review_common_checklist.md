@@ -25,6 +25,7 @@ This checklist defines the universal review criteria and standards for code chan
 
 * [ ] **No Package Default Visibility:** Avoid setting package-level default visibility (`package(default_visibility = [...])`).
 * [ ] **Restrictive Target Visibility:** Set target-level `visibility` as restrictively as possible on individual targets based on the `determining_bazel_visibility` skill (prefer private/package-local or specific packages over `"//visibility:public"`).
+* [ ] **No Redundant SDK Visibility:** Do not add `"//build/sdk:__pkg__"`, `"//build/sdk:__subpackages__"`, or `"//sdk/fidl:__pkg__"` to `visibility` in `BUILD.bazel`. SDK atom rules in Bazel and SDK templates in GN (`sdk_source_set`, `sdk_prebuilt_library_impl`, `sdk_shared_library`, `sdk_static_library`, `fidl_library`, `fidl`) inject required SDK collection visibility automatically (legitimate consumers in subdirectories such as `//sdk/lib/...` are permitted).
 
 ---
 

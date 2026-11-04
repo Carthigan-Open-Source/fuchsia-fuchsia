@@ -23,7 +23,6 @@ idk_cc_source_library(
     public_configs = ["//sdk/config"],
     stable = True,
     visibility = [
-        "//build/sdk:__pkg__",
         "//sdk/lib/driver/fake-bti/cpp:__pkg__",
         "//sdk/lib/driver/fake-resource/cpp:__pkg__",
     ],

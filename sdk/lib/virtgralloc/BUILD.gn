@@ -45,7 +45,6 @@ sdk_source_set("virtgralloc_headers") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//vendor/google/*",
   ]
 }

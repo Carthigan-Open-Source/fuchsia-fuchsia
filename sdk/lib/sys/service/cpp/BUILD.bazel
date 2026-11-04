@@ -31,7 +31,6 @@ idk_cc_source_library(
     stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
-        "//build/sdk:__pkg__",
         "//sdk/lib/driver/power/cpp:__pkg__",
         "//sdk/lib/sys/cpp:__pkg__",
         "//src/devices/bus/drivers/platform/test/power-integration-test:__pkg__",

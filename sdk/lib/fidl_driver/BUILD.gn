@@ -43,7 +43,6 @@ sdk_source_set("fidl_driver_transport") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/incoming/cpp:*",
     "//sdk/lib/driver/outgoing/cpp:*",
     "//src/devices/bin/driver_runtime:*",

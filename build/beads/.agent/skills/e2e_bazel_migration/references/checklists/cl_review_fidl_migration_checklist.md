@@ -20,6 +20,7 @@ This checklist defines the target-specific review criteria and standards for cod
 * [ ] **SDK Category Mapping:** `sdk_category` in `BUILD.gn` is mapped to `category` in `BUILD.bazel`.
 * [ ] **Value Equality:** All mapped attribute values across `BUILD.gn` and `BUILD.bazel` are identical.
 * [ ] **No Extra Attributes:** Extra attributes (apart from `visibility`) are not added to `BUILD.bazel` if not present in `BUILD.gn`.
+* [ ] **No Redundant SDK Visibility:** Verify that `BUILD.bazel` does not contain `"//sdk/fidl:__pkg__"` in `visibility`. SDK visibility is automatically injected by `fidl_library` in GN and Bazel IDK atom rules (consumers in subdirectories such as `//sdk/fidl/...` or `//sdk/lib/...` are permitted).
 
 ---
 

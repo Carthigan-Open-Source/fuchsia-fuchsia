@@ -68,7 +68,6 @@ sdk_source_set("cpp") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/component/cpp:*",
     "//src/connectivity/*",
     "//src/developer/*",

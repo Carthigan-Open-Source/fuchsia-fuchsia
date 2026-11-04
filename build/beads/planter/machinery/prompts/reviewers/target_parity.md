@@ -7,10 +7,11 @@ equivalence between the original `BUILD.gn` and the migrated `BUILD.bazel`.
 Deterministic checks (`run_checks.sh`) enforce mechanical invariants. Do **NOT** fail a review or
 emit findings to re-litigate rules owned by passing checks:
 - **Visibility tiers & allowlists** (`visibility_audit`): Do not re-evaluate narrow vs. rollup
-  thresholds, `:__pkg__` redundancy, or `per_target_recommended_visibility` entries when
-  `visibility_audit` passed. Only flag visibility if a target uses `"//visibility:public"` outside
-  `//build/bazel_sdk/...` or exposes an internal vendor subpath instead of
-  `"//vendor/google:__subpackages__"`.
+  thresholds, `:__pkg__` or SDK collection visibility redundancy (`"//build/sdk:__pkg__"`,
+  `"//build/sdk:__subpackages__"`, `"//sdk/fidl:__pkg__"`), or `per_target_recommended_visibility`
+  entries when `visibility_audit` passed. Only flag visibility if a target uses
+  `"//visibility:public"` outside `//build/bazel_sdk/...` or exposes an internal vendor subpath
+  instead of `"//vendor/google:__subpackages__"`.
 - **Commit message formatting** (`commit_message_format`): Do not nitpick subject tags, line length,
   `Bazel-Migration-Target:` footers, or `Test:` footer syntax/line counts.
 - **Lint config mechanics & dict reuse** (`lint_config_parity`, `shared_config_reuse`): Defer to

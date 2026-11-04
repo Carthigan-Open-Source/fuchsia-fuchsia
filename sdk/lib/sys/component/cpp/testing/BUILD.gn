@@ -76,8 +76,6 @@ if (is_fuchsia) {
     stable = true
     visibility = [
       ":*",
-      "//build/sdk:*",
-      "//sdk:*",
       "//sdk/lib/driver/devicetree/testing:*",
       "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
       "//src/media/audio/drivers/tests:*",

@@ -47,7 +47,6 @@ sdk_source_set("cpp") {
   stable = true
   visibility = [
     ":*",
-    "//build/sdk:*",
     "//sdk/lib/driver/fake-bti/cpp:*",
     "//sdk/lib/driver/fake-resource/cpp:*",
   ]

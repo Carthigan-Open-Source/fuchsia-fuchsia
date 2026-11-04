@@ -26,7 +26,10 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
 3. Set each target's `visibility` from `find_rdeps` (`per_target_recommended_visibility`).
    - A label in a `.gni` template is checked in the invoking `BUILD.gn` package; grant visibility
      to the caller package, not the `.gni` directory.
-   - `idk_*` macros already add `"//sdk:__pkg__"`; do not repeat it.
+   - `idk_*` macros and GN SDK templates automatically inject SDK collection visibility
+     (`"//sdk:__pkg__"`, `"//build/sdk:__pkg__"`, `"//build/sdk:__subpackages__"`,
+     `"//sdk/fidl:__pkg__"`), so do not add those to `visibility` (consumers in subdirectories
+     such as `//sdk/lib/...` or `//sdk/fidl/...` are still needed when they depend on the target).
    - Omit `":__pkg__"` (implicit; bazel2gn adds GN `":*"` itself, so never add it via
      `raw_attribute`), never use `"//visibility:public"` outside `//build/bazel_sdk/...`,
      and expose vendor callers via `"//vendor/google:__subpackages__"`.

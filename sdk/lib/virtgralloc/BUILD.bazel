@@ -19,8 +19,5 @@ idk_cc_source_library(
     stable = True,
     visibility = [
         "//vendor/google:__subpackages__",
-
-        # For bazel2gn.
-        "//build/sdk:__pkg__",
     ],
 )
