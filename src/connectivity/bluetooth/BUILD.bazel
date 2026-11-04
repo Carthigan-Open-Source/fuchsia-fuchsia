@@ -11,6 +11,7 @@ test_suite(
     name = "bluetooth_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/connectivity/bluetooth/core/bt-gap:tests",
         "//src/connectivity/bluetooth/examples/bt-device-id-client:tests",
         "//src/connectivity/bluetooth/examples/bt-fastpair-client:tests",
         "//src/connectivity/bluetooth/examples/bt-le-battery-monitor:tests",
