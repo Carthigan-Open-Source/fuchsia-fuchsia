@@ -161,7 +161,8 @@ emit findings to re-litigate rules owned by passing checks:
    - C++ `test("<name>")` and `cc_test_executable()` must migrate to `fx_cc_test_binary` (reject
      `fx_cc_binary(testonly = True)` except the LTO-preserving `cc_test_executable()` case above);
      bazel2gn generates GN `cc_test_executable()`. A GN `test()`
-     that GN built on host also needs a hand-written GN `host_test()` that runs the generated binary.
+     that GN built on host also needs a Bazel `host_cc_test` (not `host_test()` wrapping the
+     `fx_cc_test_binary`) and a hand-written GN `host_test()` that runs the generated binary.
    - Preserve `package_name`, `max_log_severity`, test `args` (`test_args` on `host_*_test`), and
      host vs. device execution. For host tests with `host_test_data`, stage files via
      `host_test_data_files`/`host_test_data_map` passed in `test_data` (never `data`) on

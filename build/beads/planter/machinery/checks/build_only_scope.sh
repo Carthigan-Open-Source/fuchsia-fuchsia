@@ -549,7 +549,7 @@ def check_allowed_host_test_data_path_edit(path: str):
     has_host_test_with_data = bool(
         re.search(
             r"\b(?:host_rustc_test|wrap_host_rust_test|host_go_test|host_py_test"
-            r"|host_test|with_host_unit_tests)\b",
+            r"|host_cc_test|host_test|with_host_unit_tests)\b",
             bzl_text,
         )
         and re.search(r"\b(?:data|test_data)\s*=", bzl_text)

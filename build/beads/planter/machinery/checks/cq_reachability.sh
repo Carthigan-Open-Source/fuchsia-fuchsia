@@ -13,7 +13,7 @@ set -euo pipefail
 #    `tests`).
 # 2. The package must be registered in a parent BUILD file so CQ builds it.
 # 3. Every Bazel test that Fuchsia test runners can run (`fx_test`, `host_rustc_test`,
-#    `host_go_test`, `host_py_test`, `host_test`, `wrap_host_rust_test`, and the
+#    `host_go_test`, `host_py_test`, `host_cc_test`, `host_test`, `wrap_host_rust_test`, and the
 #    `<name>_test` host test of `rustc_*(with_unit_tests = "host"|"both")` or
 #    `with_host_unit_tests = True`) must be listed,
 #    directly or through a Bazel `test_suite`, in a GN `bazel_test_suite` (`fx_test` in
@@ -91,7 +91,14 @@ FETCH_TTL_SECS = (
 findings = []
 
 DEVICE_TEST_RULES = {"fx_test", "fx_unittest_package"}
-HOST_TEST_RULES = {"host_rustc_test", "host_go_test", "host_py_test", "host_test", "wrap_host_rust_test"}
+HOST_TEST_RULES = {
+    "host_rustc_test",
+    "host_go_test",
+    "host_py_test",
+    "host_cc_test",
+    "host_test",
+    "wrap_host_rust_test",
+}
 # The GN copy bazel2gn generates for a test runs the GN build of the test, so it never stands
 # in for exporting the Bazel test: both run while the library is in both build systems.
 GN_CONVERTED_HOST_TEST_RULES = set()

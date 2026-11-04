@@ -203,6 +203,7 @@ IMPLICIT_HOST_ONLY_MACROS = {
     "ffx_plugin",
     "ffx_tool",
     "go_binary_host_tool",
+    "host_cc_test",
     "host_go_test",
     "host_rustc_test",
     "host_shac_test",

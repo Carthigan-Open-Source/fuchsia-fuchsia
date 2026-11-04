@@ -957,9 +957,12 @@ for pkg in sorted(candidate_dirs):
                     "(a GN file listed it with `($host_toolchain)`), but the generated\n"
                     "`cc_test_executable()` doesn't register a host test and no GN `host_test()`\n"
                     "in this BUILD.gn runs it, so GN silently stops running it.",
-                    "Add a Bazel host test for it and a hand-written GN `host_test()` above the\n"
-                    f'BAZEL2GN SENTINEL with `deps = [ ":{name}" ]`, `binary_path` set to the binary\n'
-                    f'and `target = get_label_info(":{name}", "label_with_toolchain")`, and point\n'
+                    f'Add a Bazel `host_cc_test(name = "{name}_host_test", ...)` (not a `host_test()`\n'
+                    "wrapping the fx_cc_test_binary) with the same compile and link attributes,\n"
+                    "exported to CQ as in the coder instructions, and a hand-written\n"
+                    f'GN `host_test()` above the BAZEL2GN SENTINEL with `deps = [ ":{name}" ]`,\n'
+                    "`binary_path` set to the binary and\n"
+                    f'`target = get_label_info(":{name}", "label_with_toolchain")`, and point\n'
                     "the GN group at it with `($host_toolchain)`, as in the coder instructions.",
                 )
             elif is_test_to_cc_test_executable:
