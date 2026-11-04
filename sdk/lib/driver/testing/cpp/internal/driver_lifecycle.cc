@@ -22,6 +22,12 @@ DriverUnderTestBase::~DriverUnderTestBase() {
   }
 }
 
+void DriverUnderTestBase::OnHealthAlert(
+    fidl::WireEvent<fuchsia_driver_framework::Driver::OnHealthAlert>* event) {
+  std::scoped_lock lock(health_alerts_mutex_);
+  health_alerts_.push_back(fidl::ToNatural(event->alert));
+}
+
 void DriverUnderTestBase::on_fidl_error(fidl::UnbindInfo error) {
   std::lock_guard guard(checker_);
   if (stop_completer_.has_value()) {
@@ -74,6 +80,42 @@ zx::result<> DriverUnderTestBase::Stop() {
   driver_registration_symbol_.v1.destroy(token_.value());
   token_.reset();
   return zx::ok();
+}
+
+DriverRuntime::AsyncTask<zx::result<DriverUnderTestBase::HealthCheckResult>>
+DriverUnderTestBase::CheckHealth(fuchsia_driver_framework::HealthCheckRequest request) {
+  std::scoped_lock guard(checker_);
+  fdf::Arena arena('HLTH');
+  fpromise::bridge<zx::result<HealthCheckResult>> bridge;
+  driver_client_.buffer(arena)->HealthCheck(request).Then(
+      [completer = bridge.completer.bind()](
+          fdf::WireUnownedResult<fuchsia_driver_framework::Driver::HealthCheck>& result) mutable {
+        if (!result.ok()) {
+          completer(zx::error(result.error().status()));
+          return;
+        }
+
+        if (result->is_error()) {
+          completer(zx::ok(fit::error(result->error_value())));
+          return;
+        }
+
+        completer(zx::ok(fit::ok(fidl::ToNatural(*result->value()))));
+      });
+
+  return DriverRuntime::AsyncTask<zx::result<HealthCheckResult>>(bridge.consumer.promise());
+}
+
+std::vector<fuchsia_driver_framework::HealthAlert> DriverUnderTestBase::TakeHealthAlerts() {
+  std::scoped_lock lock(health_alerts_mutex_);
+  std::vector<fuchsia_driver_framework::HealthAlert> alerts = std::move(health_alerts_);
+  health_alerts_.clear();
+  return alerts;
+}
+
+size_t DriverUnderTestBase::PendingHealthAlertCount() const {
+  std::scoped_lock lock(health_alerts_mutex_);
+  return health_alerts_.size();
 }
 
 }  // namespace fdf_testing::internal

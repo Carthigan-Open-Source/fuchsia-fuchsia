@@ -6,6 +6,7 @@
 #define LIB_DRIVER_TESTING_CPP_DRIVER_TEST_H_
 
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/driver/testing/cpp/health_test_utils.h>
 #include <lib/driver/testing/cpp/internal/internals.h>
 
 // This library provides RAII-style classes for writing driver unit tests. It contains two classes,
@@ -274,11 +275,45 @@ class DriverTestCommon {
   // take affect on the next start of the driver and cannot modify an already started driver.
   void SetServiceValidator(bool enable) { enable_service_connect_validation_ = enable; }
 
+  // Sends a `HealthCheck` request over the `Driver` channel to the driver under test and waits for
+  // its reply. Must be called after `StartDriver` succeeds and before `StopDriver`.
+  zx::result<fit::result<fuchsia_driver_framework::HealthCheckError,
+                         fuchsia_driver_framework::HealthCheckResponse>>
+  CheckHealth(fuchsia_driver_framework::HealthCheckRequest request =
+                  fuchsia_driver_framework::HealthCheckRequest::kPing) {
+    ZX_ASSERT_MSG(StartedSuccessfully(),
+                  "Cannot call |CheckHealth| before |StartDriver| succeeds.");
+    ZX_ASSERT_MSG(!prepare_stop_result_.has_value(),
+                  "Cannot call |CheckHealth| after |StopDriver|.");
+    return CheckHealthInner(request);
+  }
+
+  // Drains and returns all `OnHealthAlert` events emitted by the driver under test in FIFO order.
+  // Pending dispatcher work is pumped first so alerts already queued on the driver dispatcher have
+  // arrived at the test client before draining.
+  std::vector<fuchsia_driver_framework::HealthAlert> TakeHealthAlerts() {
+    ZX_ASSERT_MSG(DriverExists(),
+                  "Cannot call |TakeHealthAlerts| after |ShutdownAndDestroyDriver|.");
+    return TakeHealthAlertsInner();
+  }
+
+  // Returns the number of `OnHealthAlert` events currently queued without draining them.
+  size_t PendingHealthAlertCount() {
+    ZX_ASSERT_MSG(DriverExists(),
+                  "Cannot call |PendingHealthAlertCount| after |ShutdownAndDestroyDriver|.");
+    return PendingHealthAlertCountInner();
+  }
+
  private:
   virtual zx::result<> StartDriverInner(fuchsia_driver_framework::DriverStartArgs start_args) = 0;
   virtual zx::result<> StopDriverInner() = 0;
   virtual bool DriverExists() = 0;
   virtual void ShutdownAndDestroyDriverInner() = 0;
+  virtual zx::result<fit::result<fuchsia_driver_framework::HealthCheckError,
+                                 fuchsia_driver_framework::HealthCheckResponse>>
+  CheckHealthInner(fuchsia_driver_framework::HealthCheckRequest request) = 0;
+  virtual std::vector<fuchsia_driver_framework::HealthAlert> TakeHealthAlertsInner() = 0;
+  virtual size_t PendingHealthAlertCountInner() = 0;
 
   bool StartedSuccessfully() const { return start_result_.has_value() && start_result_->is_ok(); }
 
@@ -381,6 +416,49 @@ class BackgroundDriverTest final : public internal::DriverTestCommon<Configurati
   void ShutdownAndDestroyDriverInner() override {
     this->runtime().ShutdownBackgroundDispatcher(dut_dispatcher_->get(),
                                                  [this]() { dut_.reset(); });
+  }
+
+  zx::result<fit::result<fuchsia_driver_framework::HealthCheckError,
+                         fuchsia_driver_framework::HealthCheckResponse>>
+  CheckHealthInner(fuchsia_driver_framework::HealthCheckRequest request) override {
+    return this->runtime().RunToCompletion(
+        dut_->SyncCall(&fdf_testing::internal::DriverUnderTest<DriverType>::CheckHealth, request));
+  }
+
+  std::vector<fuchsia_driver_framework::HealthAlert> TakeHealthAlertsInner() override {
+    DrainPendingHealthAlerts();
+    return dut_->SyncCall(&fdf_testing::internal::DriverUnderTest<DriverType>::TakeHealthAlerts);
+  }
+
+  size_t PendingHealthAlertCountInner() override {
+    DrainPendingHealthAlerts();
+    return dut_->SyncCall(
+        &fdf_testing::internal::DriverUnderTest<DriverType>::PendingHealthAlertCount);
+  }
+
+  // Pumps dut_dispatcher_ until no more `OnHealthAlert` events arrive. Each SyncCall barriers
+  // behind the work already queued on dut_dispatcher_ (tasks that call ReportHealthAlert, and the
+  // channel read that delivers the resulting FIDL event). The driver transport reads one message
+  // per channel-read callback and only then re-arms the wait, so when several alerts are in flight
+  // a single barrier would observe only the first one; iterate until the count stops changing.
+  void DrainPendingHealthAlerts() {
+    // A driver that emits alerts continuously would never let the count settle; bound the pump so
+    // such a test fails loudly instead of hanging.
+    constexpr size_t kMaxDrainIterations = 1000;
+    size_t prev = dut_->SyncCall(
+        &fdf_testing::internal::DriverUnderTest<DriverType>::PendingHealthAlertCount);
+    for (size_t i = 0; i < kMaxDrainIterations; ++i) {
+      size_t curr = dut_->SyncCall(
+          &fdf_testing::internal::DriverUnderTest<DriverType>::PendingHealthAlertCount);
+      if (curr == prev) {
+        return;
+      }
+      prev = curr;
+    }
+    ZX_PANIC(
+        "Health alerts kept arriving for %zu dispatcher rounds; is the driver emitting them "
+        "continuously?",
+        kMaxDrainIterations);
   }
 
   fdf::UnownedSynchronizedDispatcher dut_dispatcher_;
@@ -486,6 +564,22 @@ class ForegroundDriverTest final : public internal::DriverTestCommon<Configurati
   bool DriverExists() override { return dut_.has_value(); }
   void ShutdownAndDestroyDriverInner() override {
     this->runtime().ResetForegroundDispatcher([this]() { dut_.reset(); });
+  }
+
+  zx::result<fit::result<fuchsia_driver_framework::HealthCheckError,
+                         fuchsia_driver_framework::HealthCheckResponse>>
+  CheckHealthInner(fuchsia_driver_framework::HealthCheckRequest request) override {
+    return this->runtime().RunToCompletion(dut_->CheckHealth(request));
+  }
+
+  std::vector<fuchsia_driver_framework::HealthAlert> TakeHealthAlertsInner() override {
+    this->runtime().RunUntilIdle();
+    return dut_->TakeHealthAlerts();
+  }
+
+  size_t PendingHealthAlertCountInner() override {
+    this->runtime().RunUntilIdle();
+    return dut_->PendingHealthAlertCount();
   }
 
   std::optional<fdf::UnownedSynchronizedDispatcher> bg_task_dispatcher_;

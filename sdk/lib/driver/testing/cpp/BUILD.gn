@@ -35,6 +35,7 @@ sdk_source_set("cpp") {
     "driver_runtime.cc",
     "driver_runtime.h",
     "driver_test.h",
+    "health_test_utils.h",
     "internal/driver_lifecycle.cc",
     "internal/driver_lifecycle.h",
     "internal/internals.h",
