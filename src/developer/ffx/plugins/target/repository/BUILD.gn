@@ -30,6 +30,8 @@ group("tests") {
     ":ffx_target_repository_tests",
 
     # Standalone tests for Bazel-migrated plugins.
+    "deregister:tests",
     "list:tests",
+    "register:tests",
   ]
 }
