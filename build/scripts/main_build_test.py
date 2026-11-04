@@ -35,6 +35,7 @@ if str(_FUCHSIA_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_ROOT))
 
 from build.auth import gcloud
+from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
 from build.resultstore import rs_profile
 from build.scripts import (
@@ -777,10 +778,10 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
             self.assertEqual(env["RS_cas_service"], f"unix://{rbe_socket}")
             self.assertEqual(env["RS_rs_service"], f"unix://{bes_socket}")
             self.assertEqual(
-                env["FX_INTERNAL_BAZEL_RBE_SOCKET_PATH"], str(rbe_socket)
+                env[bazel_inv.ENV_BAZEL_RBE_SOCKET], str(rbe_socket)
             )
             self.assertEqual(
-                env["FX_INTERNAL_BAZEL_RESULTSTORE_SOCKET_PATH"],
+                env[bazel_inv.ENV_BAZEL_RESULTSTORE_SOCKET],
                 str(bes_socket),
             )
 
@@ -1396,7 +1397,7 @@ class BuildInvocationTest(MainBuildTestBase):
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
             self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_BAZEL"], "0")
+            self.assertEqual(env[bazel_inv.ENV_RESULTSTORE_BAZEL], "0")
 
         # 2. Test resultstore="ninja" (only Ninja)
         context = self.create_context(resultstore="ninja")
@@ -1405,7 +1406,7 @@ class BuildInvocationTest(MainBuildTestBase):
             invocation = main_build.BuildInvocation(context)
             env = invocation.get_build_env()
             self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "1")
-            self.assertEqual(env["FX_INTERNAL_RESULTSTORE_BAZEL"], "0")
+            self.assertEqual(env[bazel_inv.ENV_RESULTSTORE_BAZEL], "0")
 
         # 3. Test resultstore="bazel" (only Bazel, local dev with unrestricted LOAS)
         context = self.create_context(resultstore="bazel")
@@ -1421,7 +1422,7 @@ class BuildInvocationTest(MainBuildTestBase):
                 env = invocation.get_build_env()
                 self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
                 self.assertEqual(
-                    env["FX_INTERNAL_RESULTSTORE_BAZEL"], "resultstore"
+                    env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore"
                 )
 
         # 4. Test resultstore="bazel" (only Bazel, infra with BUILDBUCKET_ID)
@@ -1432,7 +1433,7 @@ class BuildInvocationTest(MainBuildTestBase):
             env = invocation.get_build_env()
             self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "0")
             self.assertEqual(
-                env["FX_INTERNAL_RESULTSTORE_BAZEL"], "resultstore_infra"
+                env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore_infra"
             )
 
         # 5. Test resultstore="all" (both tools)
@@ -1443,7 +1444,7 @@ class BuildInvocationTest(MainBuildTestBase):
             env = invocation.get_build_env()
             self.assertEqual(env["FX_INTERNAL_RESULTSTORE_NINJA"], "1")
             self.assertEqual(
-                env["FX_INTERNAL_RESULTSTORE_BAZEL"], "resultstore_infra"
+                env[bazel_inv.ENV_RESULTSTORE_BAZEL], "resultstore_infra"
             )
 
     def test_get_build_env_rbe_casfs(self) -> None:
@@ -1477,10 +1478,10 @@ class BuildInvocationTest(MainBuildTestBase):
             self.assertEqual(env["RS_cas_service"], f"unix://{rbe_socket}")
             self.assertEqual(env["RS_rs_service"], f"unix://{bes_socket}")
             self.assertEqual(
-                env["FX_INTERNAL_BAZEL_RBE_SOCKET_PATH"], str(rbe_socket)
+                env[bazel_inv.ENV_BAZEL_RBE_SOCKET], str(rbe_socket)
             )
             self.assertEqual(
-                env["FX_INTERNAL_BAZEL_RESULTSTORE_SOCKET_PATH"],
+                env[bazel_inv.ENV_BAZEL_RESULTSTORE_SOCKET],
                 str(bes_socket),
             )
 
