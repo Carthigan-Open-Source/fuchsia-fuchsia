@@ -841,7 +841,6 @@ def main() -> int:
 # See http://artifax/9020260014f8dc51
 _BACKUP_OUT_CONFIG_FLAG_RELPATH = Path(".fx/config/backup-out-config")
 _OUT_CONFIG_BACKUPS_RELPATH = Path(".fx/out-config-backups")
-_BACKUP_OUT_CONFIG_FILES = ("args.gn", "fx.config")
 
 
 def is_backup_out_config_enabled(fuchsia_dir: Path) -> bool:
@@ -855,11 +854,11 @@ def is_backup_out_config_enabled(fuchsia_dir: Path) -> bool:
 
 
 def maybe_backup_out_config(fuchsia_dir: Path, build_dir: Path) -> None:
-    """Mirrors build_dir/{args.gn,fx.config} and the out/default symlink into //.fx/out-config-backups/.
+    """Mirrors build_dir/args.gn and the out/default symlink into //.fx/out-config-backups/.
 
     When //.fx/config/backup-out-config sets BACKUP_OUT_CONFIG=1 (e.g. in ABFS
     workspaces where //out is excluded from snapshots), this backs up the active
-    build directory's args.gn, fx.config, and out/default symlink under
+    build directory's args.gn and out/default symlink under
     //.fx/out-config-backups/ (matching //out's structure 1:1) so they can be
     restored across workspace unmounts.
     """
@@ -871,11 +870,10 @@ def maybe_backup_out_config(fuchsia_dir: Path, build_dir: Path) -> None:
     backup_dir = backups_root / resolved_build_dir.name
     if backup_dir.is_symlink():
         backup_dir.unlink()
-    for fname in _BACKUP_OUT_CONFIG_FILES:
-        src = resolved_build_dir / fname
-        if src.is_file():
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            write_file_if_changed(backup_dir / fname, src.read_text())
+    args_gn = resolved_build_dir / "args.gn"
+    if args_gn.is_file():
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        write_file_if_changed(backup_dir / "args.gn", args_gn.read_text())
 
     out_default = fuchsia_dir / "out" / "default"
     if out_default.is_symlink():

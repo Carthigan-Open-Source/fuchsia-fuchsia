@@ -269,9 +269,7 @@ class BackupOutConfigTest(unittest.TestCase):
         self.assertEqual(
             (backup_dir / "args.gn").read_text(), 'target_cpu = "x64"\n'
         )
-        self.assertEqual(
-            (backup_dir / "fx.config").read_text(), "FUCHSIA_ARCH=x64\n"
-        )
+        self.assertFalse((backup_dir / "fx.config").exists())
         self.assertTrue(backup_default.is_symlink())
         self.assertEqual(os.readlink(backup_default), "core.x64-balanced")
 
