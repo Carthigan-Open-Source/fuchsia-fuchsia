@@ -288,6 +288,15 @@ declare -r vars_sh="${fuchsia_dir}/tools/devshell/lib/vars.sh"
 # shellcheck disable=SC1090
 source "${vars_sh}" || exit $?
 
+# ABFS workspaces exclude out/ from snapshots with the casfs.exclude xattr,
+# which is lost whenever out/ is deleted. Mark it before anything below (e.g.
+# Python writing to PYTHONPYCACHEPREFIX, or `fx set`) can write under it.
+# This is a no-op on other filesystems and on read-only checkouts.
+if command -v setfattr >/dev/null 2>&1; then
+  { [[ -d "${FUCHSIA_OUT_DIR}" ]] || mkdir -p "${FUCHSIA_OUT_DIR}"; } 2>/dev/null &&
+    setfattr -n casfs.exclude -v 1 "${FUCHSIA_OUT_DIR}" 2>/dev/null || true
+fi
+
 declare -r metrics_sh="${fuchsia_dir}/tools/devshell/lib/metrics.sh"
 # shellcheck disable=SC1090
 source "${metrics_sh}" || exit $?
