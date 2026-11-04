@@ -12,7 +12,7 @@
 #include "src/developer/debug/zxdb/expr/expr_token.h"
 #include "src/developer/debug/zxdb/expr/expr_value.h"
 #include "src/developer/debug/zxdb/symbols/base_type.h"
-#include "third_party/double-conversion/double-conversion/double-conversion.h"
+#include "third_party/double-conversion/src/double-conversion/double-conversion.h"
 
 namespace zxdb {
 

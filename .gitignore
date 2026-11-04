@@ -110,6 +110,8 @@ tables_generator_tests_*.txt
 /third_party/colorama/colorama
 !/third_party/curl/
 /third_party/curl/src
+!/third_party/double-conversion/
+/third_party/double-conversion/src
 !/third_party/libpng/
 /third_party/libpng/src
 !/third_party/llvm-libc/

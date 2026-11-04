@@ -107,10 +107,10 @@
              revision="c029983310e7b806aa4c75463d3a013c9558abde"
              gerrithost="https://chromium-review.googlesource.com"/>
     <project name="third_party/google/double-conversion"
-             path="third_party/double-conversion"
+             path="third_party/double-conversion/src"
              remote="https://fuchsia.googlesource.com/third_party/google/double-conversion"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="91582664cf9631a23102de4eee3b42ade75cd8e8"/>
+             revision="1dce44c4313a6f356fcfa4b3e8887f037ac0bf23"/>
     <project name="third_party/curl"
              path="third_party/curl/src"
              remote="https://fuchsia.googlesource.com/third_party/curl"

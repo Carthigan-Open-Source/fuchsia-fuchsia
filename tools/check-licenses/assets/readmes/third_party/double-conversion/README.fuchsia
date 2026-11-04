@@ -1,9 +1,10 @@
 Name: double-conversion
-
-License File: LICENSE
- -> License File Format: Single License
- -> License Classifications: BSD-3-Clause, Copyright
-
-License File: COPYING
- -> License File Format: Single License
- -> License Classifications: BSD-3-Clause, Copyright
+URL: https://github.com/google/double-conversion
+Version: 3.1.5
+Revision: 1dce44c4313a6f356fcfa4b3e8887f037ac0bf23
+Security Critical: no
+License: BSD-3-Clause
+License File: src/LICENSE
+License File: src/COPYING
+Description:
+Binary-decimal and decimal-binary conversion routines for IEEE doubles.
