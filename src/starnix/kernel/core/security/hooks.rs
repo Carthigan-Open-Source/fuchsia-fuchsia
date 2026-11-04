@@ -2455,21 +2455,18 @@ pub fn selinuxfs_init_null(current_task: &CurrentTask, null_fs_node: &FileHandle
 /// initialization to be completed. This includes resolving labeling schemes and state for
 /// file-systems mounted prior to policy load (e.g. the "selinuxfs" itself), and initializing
 /// security state for any file nodes they may already contain.
-// TODO: https://fxbug.dev/362917997 - Remove this when SELinux LSM is modularized.
 pub fn selinuxfs_policy_loaded(current_task: &CurrentTask) {
     track_hook_duration!("security.hooks.selinuxfs_policy_loaded");
     selinux_hooks::selinuxfs::selinuxfs_policy_loaded(current_task)
 }
 
 /// Used by the "selinuxfs" module to access the SELinux administration API, if enabled.
-// TODO: https://fxbug.dev/335397745 - Return a more restricted API, or ...
-// TODO: https://fxbug.dev/362917997 - Remove this when SELinux LSM is modularized.
+// TODO: https://fxbug.dev/335397745 - Return a more restricted API.
 pub fn selinuxfs_get_admin_api(current_task: &CurrentTask) -> Option<Arc<SecurityServer>> {
     current_task.kernel().security_state.state.as_ref().map(|state| state.server.clone())
 }
 
 /// Used by the "selinuxfs" module to perform checks on SELinux API file accesses.
-// TODO: https://fxbug.dev/362917997 - Remove this when SELinux LSM is modularized.
 pub fn selinuxfs_check_access(
     current_task: &CurrentTask,
     permission: SecurityPermission,
