@@ -33,7 +33,6 @@ _COMMON_DEPS = [
     "//src/lib/fuchsia-sync",
     "//src/lib/trace/rust:trace",
     "//third_party/rust_crates/vendor:bstr",
-    "//third_party/rust_crates/vendor:futures",
 ]
 
 rustc_proc_macro(

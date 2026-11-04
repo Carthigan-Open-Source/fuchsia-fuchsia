@@ -93,7 +93,6 @@ _COMMON_DEPS = [
   "//src/lib/fuchsia-sync",
   "//src/lib/trace/rust:trace",
   "//third_party/rust_crates:bstr",
-  "//third_party/rust_crates:futures",
 ]
 
 # To avoid "Assignment had no effect" from GN.

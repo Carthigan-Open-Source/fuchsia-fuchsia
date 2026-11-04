@@ -110,12 +110,6 @@ unsafe impl<T: RcuDroppable> RcuDroppable for [T] {}
 unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::Sender<T> {}
 // SAFETY: std::sync::mpsc::SyncSender closes the channel on drop without blocking.
 unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::SyncSender<T> {}
-// SAFETY: futures::channel::mpsc::Sender closes the channel on drop without blocking.
-unsafe impl<T: Send + 'static> RcuDroppable for futures::channel::mpsc::Sender<T> {}
-// SAFETY: futures::channel::mpsc::UnboundedSender closes the channel on drop without blocking.
-unsafe impl<T: Send + 'static> RcuDroppable for futures::channel::mpsc::UnboundedSender<T> {}
-// SAFETY: futures::channel::oneshot::Sender cancels the channel on drop without blocking.
-unsafe impl<T: Send + 'static> RcuDroppable for futures::channel::oneshot::Sender<T> {}
 // SAFETY: AtomicPtr has a trivial drop and does not own or drop the pointee.
 unsafe impl<T: 'static> RcuDroppable for std::sync::atomic::AtomicPtr<T> {}
 // SAFETY: RcuPtr has a trivial drop and does not own or drop the pointee.
@@ -225,6 +219,5 @@ mod tests {
         assert_rcu_droppable::<ComplexStruct>();
         assert_rcu_droppable::<bstr::BString>();
         assert_rcu_droppable::<fuchsia_sync::Completion>();
-        assert_rcu_droppable::<futures::channel::mpsc::UnboundedSender<u32>>();
     }
 }
