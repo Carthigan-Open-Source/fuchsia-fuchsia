@@ -7,11 +7,10 @@ use fidl_fuchsia_bluetooth_pandora::{
     RootcanalClientControllerRequest, RootcanalClientControllerRequestStream, ServiceError,
 };
 use fidl_fuchsia_hardware_bluetooth::{
-    VirtualControllerCreateLoopbackDeviceRequest, VirtualControllerMarker,
+    VirtualControllerCreateLoopbackDeviceRequest, VirtualControllerServiceMarker,
 };
 use fuchsia_async::net::TcpStream;
 use fuchsia_async::{self as fasync};
-use fuchsia_bluetooth::constants::DEV_DIR;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_sync::Mutex;
 
@@ -25,12 +24,6 @@ use std::sync::Arc;
 
 // Across all three link types, ACL has the largest frame at 1028. Add a byte of UART header.
 const UART_MAX_FRAME_BUFFER_SIZE: usize = 1029;
-
-/// The name of the test node to which bt_hci_virtual can expect to bind, i.e. the first positional
-/// argument in `ffx driver test-node add ______ fuchsia.COMPATIBLE=bt`.
-fn emulator_test_node_name() -> String {
-    "bt-hci-emulator".to_string()
-}
 
 // Read from `read_stream` exactly as many bytes as fit in `buf`. Returns error if EOF encountered
 // before that number of bytes can be read.
@@ -135,17 +128,14 @@ async fn channel_reader(
 }
 
 /// Opens the virtual loopback device, creates a channel to pass to it and returns that channel.
-async fn open_virtual_device(control_device: &str) -> Result<fasync::Channel, Error> {
-    let dev_directory =
-        fuchsia_fs::directory::open_in_namespace(DEV_DIR, fuchsia_fs::PERM_READABLE)
-            .expect("unable to open directory");
-
-    let controller = device_watcher::recursive_wait_and_open::<VirtualControllerMarker>(
-        &dev_directory,
-        control_device,
-    )
-    .await
-    .with_context(|| format!("failed to open {}", control_device))?;
+async fn open_virtual_device() -> Result<fasync::Channel, Error> {
+    let controller = fuchsia_component::client::Service::open(VirtualControllerServiceMarker)
+        .context("failed to open VirtualControllerService")?
+        .watch_for_any()
+        .await
+        .context("failed to find VirtualControllerService instance")?
+        .connect_to_device()
+        .context("failed to connect to VirtualController protocol")?;
 
     let (remote_channel, local_channel) = zx::Channel::create();
     let request = VirtualControllerCreateLoopbackDeviceRequest {
@@ -203,10 +193,9 @@ impl RootcanalClient {
         };
         log::debug!("Connected");
 
-        let channel_res =
-            open_virtual_device(&(emulator_test_node_name() + "/bt_hci_virtual")).await;
+        let channel_res = open_virtual_device().await;
         let Ok(channel) = channel_res else {
-            return Err((ServiceError::Failed, channel_res.unwrap_err().into()));
+            return Err((ServiceError::Failed, channel_res.unwrap_err()));
         };
 
         *self.task.lock() = ClientTask::Running {
