@@ -63,7 +63,6 @@ rustc_test(
     srcs = ["src/lib.rs"],
     crate_name = "environ",
     edition = "2024",
-    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
@@ -84,7 +83,7 @@ fx_component_manifest(
     testonly = True,
     component_name = "environ_integration_test",
     includes = [
-        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/inspect:offer.shard",
         "//sdk/lib/syslog:client.shard",
         "//src/sys/test_runners/rust:default.shard.cml",
     ],
