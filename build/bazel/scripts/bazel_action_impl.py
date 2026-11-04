@@ -41,7 +41,10 @@ from build.bazel.scripts.bazel_action_file_copy_utils import (
     write_file_if_changed,
 )
 
-# LINT.ThenChange(//build/bazel/bazel_action.gni:bazel_action_impl_imports, //build/bazel/scripts/BUILD.gn:bazel_action_impl_imports)
+# LINT.ThenChange(
+#   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+#   //build/bazel/scripts/BUILD.gn:bazel_action_impl_imports,
+# )
 
 
 # Set this to True to debug operations locally in this script.

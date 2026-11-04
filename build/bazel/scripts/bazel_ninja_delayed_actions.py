@@ -36,7 +36,10 @@ from build.bazel.scripts.workspace_utils import (
 )
 from build.python.modules.depfile.depfile import DepFile
 
-# LINT.ThenChange(//build/bazel/bazel_action.gni:delayed_action_imports, //build/bazel/scripts/BUILD.gn:delayed_action_imports)
+# LINT.ThenChange(
+#   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+#   //build/bazel/scripts/BUILD.gn:delayed_action_imports,
+# )
 
 # Set this to True to debug operations locally in this script.
 # IMPORTANT: Setting this to True will result in Ninja timeouts in CQ

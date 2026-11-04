@@ -203,8 +203,10 @@ if (is_host) {
       "//build/api:debug_symbols",
     ]
 
-    # LINT.ThenChange(//build/bazel/scripts/bazel_action_impl.py:imports,
-    # //build/bazel/bazel_action.gni:bazel_action_impl_imports)
+    # LINT.ThenChange(
+    #   //build/bazel/scripts/bazel_action_impl.py:imports,
+    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+    # )
   }
 
   python_library("bazel_ninja_delayed_actions") {
@@ -223,8 +225,10 @@ if (is_host) {
       "//build/python/modules/depfile",
     ]
 
-    # LINT.ThenChange(//build/bazel/scripts/bazel_ninja_delayed_actions.py:imports,
-    # //build/bazel/bazel_action.gni:delayed_action_imports)
+    # LINT.ThenChange(
+    #   //build/bazel/scripts/bazel_ninja_delayed_actions.py:imports,
+    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+    # )
   }
 
   python_build_time_tests("bazel_ninja_delayed_actions_test") {
