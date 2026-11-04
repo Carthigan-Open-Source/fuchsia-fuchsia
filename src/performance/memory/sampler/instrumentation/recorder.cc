@@ -24,11 +24,11 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
-#include <unordered_set>
 #include <vector>
 
 #include <fbl/auto_lock.h>
 
+#include "allocation_table.h"
 #include "poisson_sampler.h"
 #include "recorder.h"
 
@@ -178,17 +178,11 @@ void Recorder::Disconnect() {
     singleton.store(nullptr, std::memory_order_release);
   }
 
-  // Release the tracked allocations, but do so outside of `lock_`: clearing
-  // the set frees one node per entry, and this runs inside an allocator hook
-  // on an arbitrary application thread. Swapping the set out under the lock is
-  // O(1), and the nodes are then freed once `stale_allocations` goes out of
-  // scope, without any other thread waiting on us.
-  std::unordered_set<void*> stale_allocations;
   {
     fbl::AutoLock lock(&lock_);
     client_ = {};
-    stale_allocations.swap(recorded_allocations_);
   }
+  recorded_allocations_.Clear();
 }
 
 // Profiling every single allocation has a large impact on the
@@ -197,7 +191,7 @@ void Recorder::Disconnect() {
 // allocations, reducing the overhead while hopefully capturing enough
 // relevant data to be useful.
 void Recorder::MaybeRecordAllocation(void* address, size_t size) {
-  if (is_disabled_.load(std::memory_order_relaxed)) {
+  if (address == nullptr || is_disabled_.load(std::memory_order_relaxed)) {
     return;
   }
 
@@ -210,11 +204,13 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
     return;
   }
 
-  // Store the address of the allocation if still active.
-  {
-    fbl::AutoLock lock(&lock_);
-    if (!is_disabled_.load(std::memory_order_relaxed)) {
-      recorded_allocations_.emplace(address);
+  // Store the address of the allocation if still active. Re-check
+  // `is_disabled_` after inserting so that an allocation racing with
+  // `Disconnect()` cannot remain in `recorded_allocations_` after `Clear()`.
+  if (!is_disabled_.load(std::memory_order_relaxed)) {
+    recorded_allocations_.Insert(address);
+    if (is_disabled_.load(std::memory_order_acquire)) [[unlikely]] {
+      recorded_allocations_.TryRemove(address);
     }
   }
 }
@@ -321,17 +317,12 @@ bool Recorder::RecordAllocation(void* address, size_t size, uint64_t sampling_in
 }
 
 void Recorder::MaybeForgetAllocation(void* address) {
-  if (is_disabled_.load(std::memory_order_relaxed)) {
+  if (address == nullptr || is_disabled_.load(std::memory_order_relaxed)) {
     return;
   }
 
-  {
-    fbl::AutoLock lock(&lock_);
-    auto allocation = recorded_allocations_.find(address);
-    if (allocation == recorded_allocations_.end()) {
-      return;
-    }
-    recorded_allocations_.erase(allocation);
+  if (!recorded_allocations_.TryRemove(address)) {
+    return;
   }
 
   ForgetAllocation(address);
