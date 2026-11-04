@@ -87,6 +87,7 @@ test_suite(
         "//src/developer/ffx/plugins/product/list:lib_test",
         "//src/developer/ffx/plugins/product/lookup:lib_test",
         "//src/developer/ffx/plugins/product/show:lib_test",
+        "//src/developer/ffx/plugins/product_bundle/bisect:ffx_product_bundle_bisect_test",
         "//src/developer/ffx/plugins/product_bundle/create:ffx_product_bundle_create_test",
         "//src/developer/ffx/plugins/profile/cpu/load:ffx_cpu_load_test",
         "//src/developer/ffx/plugins/profile/gpu/usage:ffx_gpu_usage_args_test",
