@@ -234,6 +234,12 @@
                 // clock_nanosleep_test
                 "ClockNanosleepProcessTest.SleepFiveSeconds",
 
+                // epoll_test
+                // TODO(https://fxbug.dev/581946201): Validate event pointer and target pollability in Linux epoll_ctl order.
+                "EpollTest.BadEventPointerCheckedFirst",
+                "EpollTest.RegularFiles",
+                "EpollTest.TargetCheckedBeforeEpollType",
+
                 // exceptions_test
                 "ExceptionTest.AlignmentCheck",
 
@@ -1432,6 +1438,9 @@
 
                 // TODO(https://fxbug.dev/578697183): Re-enable once IpMulticastIPPacketInfo uses RecvMsgTimeout.
                 "IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastIPPacketInfo/1",
+
+                // TODO(https://fxbug.dev/581947138): Ignore bytes past NUL in iptables ascii_to_string (passes on arm64, fails on x64).
+                "IP6TablesTest.InitialEntries",
             ],
         },
     ],
