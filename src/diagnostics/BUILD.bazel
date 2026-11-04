@@ -22,6 +22,7 @@ test_suite(
 test_suite(
     name = "target_tests",
     tests = [
+        "//src/diagnostics/lib/log-command:log-command-test",
         "//src/diagnostics/lib/ring-buffer:ring-buffer-tests",
         "//src/diagnostics/lib/sampler-config:sampler-config-tests",
         "//src/diagnostics/tests/inspect-system:tests",
