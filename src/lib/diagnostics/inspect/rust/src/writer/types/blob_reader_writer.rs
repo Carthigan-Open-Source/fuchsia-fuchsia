@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-/// Error returned when a read or write on a `BlobProperty` or
+/// Error returned when a read or write on a [`BlobProperty`](crate::writer::BlobProperty) or
 /// [`BlobReaderWriter`] exceeds its payload capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BoundsError {
@@ -13,8 +13,8 @@ pub enum BoundsError {
 }
 
 /// A scoped reader and writer providing read-modify-write access to the payload section of a
-/// `BlobProperty` while its 32-byte `"BLOB"` header seqlock is held during
-/// `BlobProperty::atomic_write`.
+/// [`BlobProperty`](crate::writer::BlobProperty) while its 32-byte `"BLOB"` header seqlock is held
+/// during [`BlobProperty::atomic_write`](crate::writer::BlobProperty::atomic_write).
 ///
 /// All offsets on `BlobReaderWriter` are relative to the **payload section**: offset `0` refers
 /// to the first byte immediately *after* the 32-byte `"BLOB"` header (VMO byte offset 32).
@@ -31,8 +31,6 @@ pub struct BlobReaderWriter<'a> {
 }
 
 impl<'a> BlobReaderWriter<'a> {
-    // TODO(https://fxbug.dev/573703359): Remove once BlobProperty is wired up.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn new(payload: &'a mut [u8]) -> Self {
         Self { payload }
