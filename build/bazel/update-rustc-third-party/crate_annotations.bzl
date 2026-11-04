@@ -606,7 +606,7 @@ CRATE_ANNOTATIONS = {
     ],
     "zerocopy": [
         crate.annotation(
-            version = "0.8.61",
+            version = "0.8.63",
             crate_features = [
                 "alloc",
                 "std",
@@ -618,7 +618,7 @@ CRATE_ANNOTATIONS = {
     ],
     "zerocopy-derive": [
         crate.annotation(
-            version = "0.8.61",
+            version = "0.8.63",
             rustc_flags = [
                 "--cfg=zerocopy_derive_union_into_bytes",
             ],

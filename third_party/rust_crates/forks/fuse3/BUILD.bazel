@@ -87,6 +87,6 @@ rust_library(
         "//third_party/rust_crates/vendor/tokio-1.54.1:tokio",
         "//third_party/rust_crates/vendor/tracing-0.1.44:tracing",
         "//third_party/rust_crates/vendor/which-8.0.6:which",
-        "//third_party/rust_crates/vendor/zerocopy-0.8.61:zerocopy",
+        "//third_party/rust_crates/vendor/zerocopy-0.8.63:zerocopy",
     ],
 )
