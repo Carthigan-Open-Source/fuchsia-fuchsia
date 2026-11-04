@@ -249,9 +249,6 @@ std::vector<HermeticFidelityTest::Frequency> HermeticFidelityTest::GetTestFreque
     }
     return frequencies;
   }
-  if (tc.single_frequency_to_test.has_value()) {
-    return {freq_to_struct(tc.single_frequency_to_test.value())};
-  }
 
   for (auto freq_idx = 0u; freq_idx < kNumReferenceFreqs; ++freq_idx) {
     frequencies.push_back({
@@ -659,22 +656,6 @@ void HermeticFidelityTest::Run(
   ASSERT_LE(tc.low_cut_frequency, low_pass_frequency)
       << "low_cut_frequency (" << tc.low_cut_frequency << ") cannot exceed low_pass_frequency ("
       << low_pass_frequency << ")";
-
-  if (tc.single_frequency_to_test.has_value()) {
-    ASSERT_LE(tc.single_frequency_to_test.value(), nyquist_limit)
-        << "Specified frequency (" << tc.single_frequency_to_test.value() << ") exceeds "
-        << nyquist_limit << ", the Nyquist limit for this input/output pair ("
-        << tc.input_format.frames_per_second() << ", " << tc.output_format.frames_per_second()
-        << ")";
-    if (tc.low_pass_frequency.has_value()) {
-      ASSERT_LE(tc.single_frequency_to_test.value(), tc.low_pass_frequency.value())
-          << "Specified frequency (" << tc.single_frequency_to_test.value() << ") exceeds "
-          << tc.low_pass_frequency.value() << ", the specified low-pass limit";
-    }
-    ASSERT_GE(tc.single_frequency_to_test.value(), tc.low_cut_frequency)
-        << "Specified frequency (" << tc.single_frequency_to_test.value() << ") is less than "
-        << tc.low_cut_frequency << ", the specified low-cut limit";
-  }
 
   // This is the factor mentioned earlier (where we set input_signal_frames_to_measure_double). We
   // apply this adjustment to freq, to perfectly fit an integral number of wavelengths into the

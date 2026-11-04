@@ -83,9 +83,6 @@ class HermeticFidelityTest : public HermeticPipelineTest {
     std::optional<float> gain_db;
 
     PipelineConstants pipeline;
-    // Only test this one frequency, not the full-spectrum set.
-    // TODO(https://fxbug.dev/578042235): Remove once all callers use `frequencies_to_test`.
-    std::optional<int32_t> single_frequency_to_test;
     // Frequencies to test. If unspecified or empty, all reference frequencies are tested.
     // Non-owning view; the underlying storage must outlive `Run()`.
     std::span<const int32_t> frequencies_to_test = {};
