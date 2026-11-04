@@ -133,6 +133,7 @@ if (is_host) {
       "check_product_bundles_manifest.py",
       "config/clang/generate_config_json.py",
       "config/fuchsia/get_platform_version.py",
+      "config/sanitizers/tests/check_elf_section.py",
       "copy_tree.py",
       "cpp/binaries.py",
       "cpp/verify_pragma_once.py",

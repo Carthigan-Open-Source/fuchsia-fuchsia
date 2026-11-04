@@ -185,6 +185,7 @@ sanitizer_rustflags("asan.rustflags") {
   shared_runtime = is_fuchsia
 }
 
+# LINT.IfChange(asan_and_lsan_options)
 sanitizer_default_options("asan_default_options") {
   # The asan runtime includes the lsan and ubsan runtimes, which parse their
   # own options.
@@ -268,6 +269,8 @@ sanitizer_extra_options(
   tags = [ "asan" ]
   sanitizer = "asan"
 }
+
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:asan_and_lsan_options)
 
 config("no_sanitizers") {
   cflags = [ "-fno-sanitize=all" ]
@@ -368,8 +371,11 @@ sanitizer_rustflags("ubsan.rustflags") {
   shared_runtime = is_fuchsia
 }
 
+# LINT.IfChange(ubsan_default_options)
 sanitizer_default_options("ubsan_default_options") {
 }
+
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:ubsan_default_options)
 
 # LINT.IfChange(sancov)
 variant("sancov") {
@@ -398,8 +404,11 @@ sanitizer_rustflags("tsan.rustflags") {
   shared_runtime = false
 }
 
+# LINT.IfChange(tsan_default_options)
 sanitizer_default_options("tsan_default_options") {
 }
+
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:tsan_default_options)
 
 # LINT.IfChange(hwasan)
 variant("hwasan") {
@@ -423,6 +432,7 @@ sanitizer_rustflags("hwasan.rustflags") {
   shared_runtime = is_fuchsia
 }
 
+# LINT.IfChange(hwasan_default_options)
 sanitizer_default_options("hwasan_default_options") {
   # The hwasan runtime includes the ubsan and lsan runtime, which parses its
   # own options.
@@ -432,6 +442,10 @@ sanitizer_default_options("hwasan_default_options") {
   ]
 }
 
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:hwasan_default_options)
+
+# LINT.IfChange(sanitizers_use_symbolizer_markup)
 extra_options_for_all_sanitizers("sanitizers_use_symbolizer_markup") {
   args = [ "enable_symbolizer_markup=1" ]
 }
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:sanitizers_use_symbolizer_markup)

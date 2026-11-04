@@ -79,7 +79,10 @@ def _fx_cc_binary_impl(
         # for host binaries (fdio_config has no deps there) and for shared
         # libraries (executable_link_deps are ignored for them). Targets can
         # opt out with disable_build_flags.
-        build_flags = [Label("//build/config/fuchsia:fdio_config")] + build_flags,
+        build_flags = [
+            Label("//build/config/fuchsia:fdio_config"),
+            Label("//build/config/fuchsia:maybe_scudo_default_options"),
+        ] + build_flags,
         # LINT.ThenChange(//build/bazel/config/BUILD.gn:fdio_config)
         disable_build_flags = disable_build_flags,
 

@@ -316,6 +316,7 @@ compiler_config("static-pie-config") {
 
 # LINT.ThenChange(BUILD.bazel:static-pie-config)
 
+# LINT.IfChange(scudo_default_options)
 group("maybe_scudo_default_options") {
   if (scudo_default_options != "" && scudo_default_options != []) {
     public_deps = [ ":scudo_default_options" ]
@@ -324,6 +325,8 @@ group("maybe_scudo_default_options") {
 
 sanitizer_default_options("scudo_default_options") {
 }
+
+# LINT.ThenChange(BUILD.bazel:scudo_default_options)
 
 # TODO(https://fxbug.dev/42180987): This works around a toolchain issue in LTO builds
 # where code generation results in a dependency on a Zircon vDSO call but

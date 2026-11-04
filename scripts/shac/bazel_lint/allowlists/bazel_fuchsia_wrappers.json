@@ -113,6 +113,10 @@
             ]
         },
         {
+            "path": "build/config/sanitizers/sanitizer_default_options.bzl",
+            "bug": "https://fxbug.dev/570203009"
+        },
+        {
             "path": "sdk/lib/driver/async-helpers/cpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

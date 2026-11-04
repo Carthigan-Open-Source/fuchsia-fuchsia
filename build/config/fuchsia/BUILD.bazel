@@ -2,10 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_build_info//:args.bzl", "scudo_default_options")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/config/sanitizers:sanitizer_default_options.bzl", "sanitizer_default_options")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -104,3 +106,19 @@ compiler_build_flags(
     visibility = ["//:__subpackages__"],
 )
 # LINT.ThenChange(BUILD.gn:static-pie-config)
+
+# LINT.IfChange(scudo_default_options)
+sanitizer_default_options(
+    name = "scudo_default_options",
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "maybe_scudo_default_options",
+    executable_link_deps = select({
+        "@platforms//os:fuchsia": [":scudo_default_options"],
+        "//conditions:default": [],
+    }) if scudo_default_options and scudo_default_options != [""] else [],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:scudo_default_options)

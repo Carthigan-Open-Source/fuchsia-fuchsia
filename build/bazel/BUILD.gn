@@ -476,6 +476,89 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//build/config/clang/clang.gni:clang_ml_inliner)
+  # BEGIN sanitizer_default_options.gni
+  # LINT.IfChange(sanitizer_default_options)
+  declaration = "//build/config/sanitizers/sanitizer_default_options.gni"
+  import(declaration)
+
+  _asan_default_options = asan_default_options
+  if (_asan_default_options == "") {
+    _asan_default_options = []
+  } else if (_asan_default_options == "$_asan_default_options") {
+    _asan_default_options = [ _asan_default_options ]
+  }
+  _hwasan_default_options = hwasan_default_options
+  if (_hwasan_default_options == "") {
+    _hwasan_default_options = []
+  } else if (_hwasan_default_options == "$_hwasan_default_options") {
+    _hwasan_default_options = [ _hwasan_default_options ]
+  }
+  _lsan_default_options = lsan_default_options
+  if (_lsan_default_options == "") {
+    _lsan_default_options = []
+  } else if (_lsan_default_options == "$_lsan_default_options") {
+    _lsan_default_options = [ _lsan_default_options ]
+  }
+  _scudo_default_options = scudo_default_options
+  if (_scudo_default_options == "") {
+    _scudo_default_options = []
+  } else if (_scudo_default_options == "$_scudo_default_options") {
+    _scudo_default_options = [ _scudo_default_options ]
+  }
+  _tsan_default_options = tsan_default_options
+  if (_tsan_default_options == "") {
+    _tsan_default_options = []
+  } else if (_tsan_default_options == "$_tsan_default_options") {
+    _tsan_default_options = [ _tsan_default_options ]
+  }
+  _ubsan_default_options = ubsan_default_options
+  if (_ubsan_default_options == "") {
+    _ubsan_default_options = []
+  } else if (_ubsan_default_options == "$_ubsan_default_options") {
+    _ubsan_default_options = [ _ubsan_default_options ]
+  }
+
+  contents += [
+    {
+      name = "asan_default_options"
+      value = _asan_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "hwasan_default_options"
+      value = _hwasan_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "lsan_default_options"
+      value = _lsan_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "scudo_default_options"
+      value = _scudo_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "tsan_default_options"
+      value = _tsan_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "ubsan_default_options"
+      value = _ubsan_default_options
+      type = "array_of_strings"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.gni:sanitizer_default_options)
+  # END sanitizer_default_options.gni
 }
 
 if (current_toolchain == default_toolchain) {

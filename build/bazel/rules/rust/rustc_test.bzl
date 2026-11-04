@@ -37,6 +37,9 @@ def _rustc_test_impl(
         rust_rule_name = "rust_test",
         build_flags = build_flags,
         target_type = "rust_executable",
+        default_build_flags = [
+            Label("//build/config/fuchsia:maybe_scudo_default_options"),
+        ],
     )
 
     rust_test(

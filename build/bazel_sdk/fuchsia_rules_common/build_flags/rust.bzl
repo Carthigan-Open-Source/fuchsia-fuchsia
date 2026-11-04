@@ -286,7 +286,8 @@ def wrap_rust_macro_args_with_build_flags(
         name,
         rust_rule_name,
         build_flags,
-        target_type):
+        target_type,
+        default_build_flags = []):
     """Wrap the keyword arguments of a given rust_xxx() wrapping macro.
 
     This is useful in macros that need to wrap regular rust_xxxx() rules
@@ -316,6 +317,8 @@ def wrap_rust_macro_args_with_build_flags(
        build_flags: (list[string]) List of build_flags() labels.
        target_type: (string) The type of target being wrapped, must
            be one of "rust_common", "rust_executable" or "rust_shared_library".
+       default_build_flags: (list[Label]) List of default build_flags() labels
+           to apply to this target (e.g. for executables).
     Returns:
        A new keyword-argument with updated values.
     """
@@ -325,7 +328,7 @@ def wrap_rust_macro_args_with_build_flags(
             ", ".join(BUILD_FLAGS_RUST_TARGET_TYPES),
         ))
 
-    if not build_flags and (target_type == "rust_common" or rust_rule_name == "rust_proc_macro"):
+    if not build_flags and not default_build_flags and (target_type == "rust_common" or rust_rule_name == "rust_proc_macro"):
         # Note that this check will not work when the lists are empty
         # `select("//conditions/default": [])` values, which happens
         # when the attributes are defined without `configurable = False`
@@ -342,7 +345,7 @@ def wrap_rust_macro_args_with_build_flags(
     final_build_flags_name = name + ".final_build_flags"
     _final_rust_build_flags(
         name = final_build_flags_name,
-        build_flags = build_flags,
+        build_flags = default_build_flags + build_flags,
         target_type = target_type,
         testonly = testonly,
     )
