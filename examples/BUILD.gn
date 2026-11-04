@@ -10,7 +10,6 @@ group("examples") {
     ":tests",
     "components",
     "cowsay",
-    "cpp",
     "diagnostics",
     "drivers",
     "fidl",
@@ -42,7 +41,6 @@ if (is_fuchsia) {
     deps = [
       ":bazel_tests",
       "components:hermetic_tests",
-      "cpp:hermetic_tests",
       "diagnostics:hermetic_tests",
       "drivers:hermetic_tests",
       "fidl:hermetic_tests",

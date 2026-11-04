@@ -14,11 +14,10 @@ fx_cc_test_binary(
         "testclock.cc",
         "testclock.h",
     ],
-    # clocktree headers are under ../include; GN sets include_dirs via :include.
+    # clocktree headers are under ../include.
     copts = [
         "-Isrc/devices/clock/lib/clocktree/include",
-    ],  # @bazel2gn:raw_overwrite:[ ":include" ]
-    gn_output_name = "clocktree_test",
+    ],
     tags = ["manual"],
     deps = [
         "//sdk/lib/fdio",

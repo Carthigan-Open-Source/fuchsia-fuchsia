@@ -8,23 +8,17 @@ load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 package(default_applicable_licenses = ["//:license"])
 
 # Aggregated into //src/ui:host_tests.
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     tests = [":yuv_unittests"],
     visibility = ["//src/ui:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn only maps -W... flags in copts,
-# so emit GN cflags = [ "-O3" ] via @bazel2gn:raw_attribute and skip copts.
-# @bazel2gn:raw_attribute:cflags = [ "-O3" ]
 fx_cc_library(
     name = "yuv",
     srcs = ["yuv.cc"],
     hdrs = ["yuv.h"],
     # Always optimize regardless of --release or debug.
-    # TODO(https://fxbug.dev/570694755): Emitted as cflags via @bazel2gn:raw_attribute above.
-    # @bazel2gn:skip
     copts = ["-O3"],
     alwayslink = True,
 )

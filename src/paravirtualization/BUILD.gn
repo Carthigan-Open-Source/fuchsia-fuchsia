@@ -15,6 +15,5 @@ group("tests") {
     ":bazel_tests",
     "lib:tests",
     "vsock:tests",
-    "vsock-loopback:tests",
   ]
 }
