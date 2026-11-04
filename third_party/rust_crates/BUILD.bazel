@@ -21,7 +21,6 @@ exports_files([
 # //third_party/rust_crates/vendor to these package_groups, so each name must
 # match the group_visibility variable name in Cargo.toml.
 
-# LINT.IfChange
 package_group(
     name = "md5_visibility",
     packages = [
@@ -123,4 +122,3 @@ package_group(
         "//vendor/...",
     ],
 )
-# LINT.ThenChange(//third_party/rust_crates/visibility.gni)
