@@ -13,7 +13,8 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <re2/re2.h>
+
+#include "re2/re2.h"
 
 namespace uuid {
 namespace {

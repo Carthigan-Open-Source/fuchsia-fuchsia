@@ -12,8 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <re2/re2.h>
-
+#include "re2/re2.h"
 #include "src/developer/memory/metrics/capture.h"
 #include "src/developer/memory/metrics/mas_cache.h"
 

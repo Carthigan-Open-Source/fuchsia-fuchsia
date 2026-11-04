@@ -8,8 +8,7 @@
 
 #include <format>
 
-#include <re2/re2.h>
-
+#include "re2/re2.h"
 #include "src/developer/forensics/feedback/annotations/types.h"
 #include "src/developer/forensics/utils/regexp.h"
 #include "src/lib/files/file.h"

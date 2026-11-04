@@ -14,9 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include <re2/re2.h>
-
 #include "absl/strings/string_view.h"
+#include "re2/re2.h"
 #include "src/developer/forensics/utils/regexp.h"
 #include "src/lib/fxl/strings/string_printf.h"
 

@@ -10,8 +10,7 @@
 #include <optional>
 #include <string_view>
 
-#include <re2/re2.h>
-
+#include "re2/re2.h"
 #include "third_party/rapidjson/include/rapidjson/document.h"
 
 namespace memory {
