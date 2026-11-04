@@ -5321,7 +5321,165 @@ pub mod tests {
                 .read_object(UserRef::<binder_frozen_status_info>::new(frozen_status_info_address))
                 .expect("read returned binder frozen status");
             assert_eq!(read_frozen_status_info.sync_recv, 1);
-            assert_eq!(read_frozen_status_info.async_recv, 0)
+            assert_eq!(read_frozen_status_info.async_recv, 0);
+
+            // Submit two oneway transactions to the frozen receiver process. The first is queued
+            // on `receiver.proc`'s `command_queue` with `handling_oneway_transaction = true` and
+            // the second is queued in `object.oneway_transactions`. Both should be buffered
+            // without setting bit 1 (pending transactions) of sync_recv or causing a subsequent
+            // BINDER_FREEZE(enable=1) to fail with EAGAIN.
+            let oneway_transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: FIRST_TRANSACTION_CODE,
+                    flags: transaction_flags_TF_ONE_WAY,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            for _ in 0..2 {
+                device
+                    .handle_transaction(
+                        &sender.context(current_task),
+                        &mut Vec::new(),
+                        oneway_transaction,
+                    )
+                    .expect("oneway transaction to frozen process");
+                assert_matches!(
+                    sender.thread.lock().command_queue.pop_front(),
+                    Some(QueuedCommand { command: Command::PendingFrozen, .. })
+                );
+            }
+            assert!(!receiver.proc.lock().has_runnable_commands());
+
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_GET_FROZEN_INFO,
+                    frozen_status_info_address.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_GET_FROZEN_INFO ioctl after oneway");
+            let read_frozen_status_info = receiver
+                .proc
+                .get_memory_accessor(current_task, None)
+                .read_object(UserRef::<binder_frozen_status_info>::new(frozen_status_info_address))
+                .expect("read returned binder frozen status");
+            assert_eq!(read_frozen_status_info.sync_recv, 1);
+            assert_eq!(read_frozen_status_info.async_recv, 1);
+
+            let nonblocking_freeze_address = map_object_anywhere(
+                &current_task,
+                &binder_freeze_info { pid: receiver.proc.key.id as u32, enable: 1, timeout_ms: 0 },
+            );
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    nonblocking_freeze_address.into(),
+                    Vec::new(),
+                )
+                .expect("re-freezing process with buffered frozen oneway transaction");
+
+            // Thawing the process promotes the buffered oneway transaction to pending, so
+            // BINDER_GET_FROZEN_INFO reports bit 1 of sync_recv set and a subsequent non-blocking
+            // BINDER_FREEZE(enable=1) fails with EAGAIN until the buffer is freed.
+            let thaw_address = map_object_anywhere(
+                &current_task,
+                &binder_freeze_info { pid: receiver.proc.key.id as u32, enable: 0, timeout_ms: 0 },
+            );
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    thaw_address.into(),
+                    Vec::new(),
+                )
+                .expect("thawing process");
+            assert!(receiver.proc.lock().has_runnable_commands());
+
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_GET_FROZEN_INFO,
+                    frozen_status_info_address.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_GET_FROZEN_INFO ioctl after thaw");
+            let read_frozen_status_info = receiver
+                .proc
+                .get_memory_accessor(current_task, None)
+                .read_object(UserRef::<binder_frozen_status_info>::new(frozen_status_info_address))
+                .expect("read returned binder frozen status");
+            assert_eq!(read_frozen_status_info.sync_recv, 2);
+            assert_eq!(read_frozen_status_info.async_recv, 0);
+
+            assert_eq!(
+                device.ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    nonblocking_freeze_address.into(),
+                    Vec::new(),
+                ),
+                Err(errno!(EAGAIN))
+            );
+
+            // Dequeue the first promoted `Command::OnewayTransaction` and free its buffer. The
+            // second buffered oneway transaction in `object.oneway_transactions` is scheduled onto
+            // `command_queue` and keeps `BINDER_FREEZE(enable=1)` returning `EAGAIN` until its
+            // buffer is also freed.
+            for i in 0..2 {
+                let oneway_buffer_addr = match receiver.proc.lock().command_queue.pop_front() {
+                    Some(QueuedCommand {
+                        command:
+                            Command::OnewayTransaction(TransactionData {
+                                buffers: TransactionBuffers { data, .. },
+                                ..
+                            }),
+                        ..
+                    }) => data.address,
+                    other => panic!("expected Command::OnewayTransaction, got {:?}", other),
+                };
+                receiver
+                    .proc
+                    .handle_free_buffer(oneway_buffer_addr)
+                    .expect("handle_free_buffer for thawed oneway transaction");
+
+                if i == 0 {
+                    assert_eq!(
+                        device.ioctl(
+                            current_task,
+                            &receiver.proc,
+                            None,
+                            uapi::BINDER_FREEZE,
+                            nonblocking_freeze_address.into(),
+                            Vec::new(),
+                        ),
+                        Err(errno!(EAGAIN))
+                    );
+                }
+            }
+
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    nonblocking_freeze_address.into(),
+                    Vec::new(),
+                )
+                .expect("freezing process after freeing thawed oneway transaction buffers");
         })
         .await;
     }

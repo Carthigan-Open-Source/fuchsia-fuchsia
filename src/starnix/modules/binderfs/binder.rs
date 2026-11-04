@@ -190,7 +190,7 @@ impl FileOps for BinderConnection {
                         drop(thread_state);
 
                         let proc_state = binder_process.lock();
-                        if !proc_state.command_queue.is_empty() {
+                        if proc_state.has_runnable_commands() {
                             FdEvents::POLLIN | FdEvents::POLLOUT
                         } else {
                             FdEvents::POLLOUT
@@ -634,18 +634,31 @@ impl BinderDriver {
                     if freeze_locks.len() > 16 {
                         return error!(ENOTSUP);
                     }
-                    let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
-
-                    if !freezing {
-                        target_binder_procs_freeze_locked.iter_mut().for_each(|bp| {
-                            pending_notifications.extend(bp.thaw());
-                        });
-                        return Ok(SUCCESS);
-                    }
-
                     let state_locks =
                         target_binder_procs.iter().map(|p| &p.state).collect::<Vec<_>>();
-                    let target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+
+                    let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
+                    let mut target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+                    if !freezing {
+                        let mut procs_to_wake = Vec::new();
+                        for (proc, (bp_freeze, bp_state)) in target_binder_procs.iter().zip(
+                            target_binder_procs_freeze_locked
+                                .iter_mut()
+                                .zip(target_binder_procs_state_locked.iter_mut()),
+                        ) {
+                            let (notifications, should_wake) = bp_freeze.thaw(bp_state);
+                            pending_notifications.extend(notifications);
+                            if should_wake {
+                                procs_to_wake.push(proc);
+                            }
+                        }
+                        drop(target_binder_procs_state_locked);
+                        drop(target_binder_procs_freeze_locked);
+                        for proc in procs_to_wake {
+                            proc.wake_process_and_available_thread();
+                        }
+                        return Ok(SUCCESS);
+                    }
 
                     // Avoid freezing the target procs if there is any pending transaction
                     if target_binder_procs
@@ -1077,18 +1090,15 @@ impl BinderDriver {
         release_after!(actions, (), {
             release_after!(guard, &mut actions, {
                 let target_proc = target_proc.ok_or(TransactionError::Dead)?;
-                // Track freeze status if the target proc is frozen
-                let is_target_frozen = {
+                // Reject synchronous transactions immediately if the target process is already
+                // frozen. Freeze state is also re-checked when registering the transaction in
+                // `active_transactions` after `copy_transaction_buffers`.
+                if !oneway {
                     let mut freeze_state = target_proc.freeze_state.lock();
                     if freeze_state.freeze_status.frozen {
-                        freeze_state.freeze_status.has_sync_recv |= !oneway;
-                        freeze_state.freeze_status.has_async_recv |= oneway;
+                        freeze_state.freeze_status.has_sync_recv = true;
+                        return Err(TransactionError::Frozen);
                     }
-                    freeze_state.freeze_status.frozen
-                };
-                // If the target proc is frozen in the sync transaction, reply with the Frozen error
-                if is_target_frozen && !oneway {
-                    return Err(TransactionError::Frozen);
                 }
                 let target_task = target_proc.get_task().ok_or(TransactionError::Dead)?;
 
@@ -1141,126 +1151,151 @@ impl BinderDriver {
 
                 let trace_id = fuchsia_trace::Id::new();
 
-                if oneway {
-                    // The caller is not expecting a reply.
-                    context.binder_thread.lock().enqueue_command(
-                        if is_target_frozen {
-                            Command::PendingFrozen
-                        } else {
-                            Command::OnewayTransactionComplete
+                // Re-check `target_proc.freeze_state` while holding `target_proc.state` to avoid
+                // racing with a concurrent `BINDER_FREEZE` during `copy_transaction_buffers`.
+                {
+                    let mut freeze_state = target_proc.freeze_state.lock();
+                    let is_target_frozen = freeze_state.freeze_status.frozen;
+                    if is_target_frozen {
+                        freeze_state.freeze_status.has_sync_recv |= !oneway;
+                        freeze_state.freeze_status.has_async_recv |= oneway;
+                        if !oneway {
+                            drop(freeze_state);
+                            transaction_state.release(());
+                            if let Some(shared_memory) = target_proc.shared_memory.lock().as_mut() {
+                                let _ = shared_memory.free_buffer(buffers.data.address);
+                            }
+                            return Err(TransactionError::Frozen);
                         }
-                        .into(),
-                    );
+                    }
+                    let mut target_proc_state = target_proc.lock();
 
-                    // Register the transaction buffer.
-                    target_proc.lock().active_transactions.insert(
+                    // Register the transaction buffer. Oneway transactions sent to an already
+                    // frozen process are buffered until thaw/unfreeze and do not count as pending
+                    // in-flight transactions while the process remains frozen.
+                    target_proc_state.active_transactions.insert(
                         buffers.data.address,
                         ActiveTransaction {
-                            request_type: RequestType::Oneway { object: object.clone() },
-                            is_pending: true,
+                            request_type: if oneway {
+                                RequestType::Oneway { object: object.clone() }
+                            } else {
+                                RequestType::RequestResponse
+                            },
+                            is_pending: !is_target_frozen,
                             state: transaction_state.into_state(),
                         }
                         .into(),
                     );
 
-                    // Oneway transactions are enqueued on the binder object and processed one at a time.
-                    // This guarantees that oneway transactions are processed in the order they are
-                    // submitted, and one at a time.
-                    let mut object_state = object.lock();
-                    if object_state.handling_oneway_transaction {
-                        // Currently, a oneway transaction is being handled. Queue this one so that it is
-                        // scheduled when the buffer from the in-progress transaction is freed.
-                        object_state.oneway_transactions.push_back((transaction, trace_id));
+                    if oneway {
+                        // The caller is not expecting a reply.
+                        context.binder_thread.lock().enqueue_command(
+                            if is_target_frozen {
+                                Command::PendingFrozen
+                            } else {
+                                Command::OnewayTransactionComplete
+                            }
+                            .into(),
+                        );
+
+                        // Oneway transactions are enqueued on the binder object and processed one
+                        // at a time. Keep `freeze_state` and `target_proc_state` locked while
+                        // locking `object` and enqueueing so a post-freeze oneway transaction
+                        // cannot overtake a pre-freeze oneway transaction.
+                        let mut object_state = object.lock();
+                        if object_state.handling_oneway_transaction {
+                            // Currently, a oneway transaction is being handled. Queue this one so
+                            // that it is scheduled when the buffer from the in-progress transaction
+                            // is freed.
+                            object_state.oneway_transactions.push_back((transaction, trace_id));
+                            return Ok(());
+                        }
+
+                        // No oneway transactions are being handled, which means that no buffer will
+                        // be freed, kicking off scheduling from the oneway queue. Instead, we must
+                        // schedule the transaction regularly, but mark the object as handling a
+                        // oneway transaction.
+                        object_state.handling_oneway_transaction = true;
+                        drop(object_state);
+
+                        let queued =
+                            QueuedCommand::new(Command::OnewayTransaction(transaction), trace_id);
+                        on_command_enqueued(&queued.command, queued.trace_id);
+                        target_proc_state.command_queue.push_back(queued);
+                        drop(target_proc_state);
+                        drop(freeze_state);
+
+                        if !is_target_frozen {
+                            target_proc.wake_process_and_available_thread();
+                        }
                         return Ok(());
                     }
+                }
 
-                    // No oneway transactions are being handled, which means that no buffer will be
-                    // freed, kicking off scheduling from the oneway queue. Instead, we must schedule
-                    // the transaction regularly, but mark the object as handling a oneway transaction.
-                    object_state.handling_oneway_transaction = true;
-
-                    drop(object_state);
-                    target_proc.enqueue_command(QueuedCommand::new(
-                        Command::OnewayTransaction(transaction),
-                        trace_id,
-                    ));
-                } else {
-                    // Make the sender thread part of the transaction so it doesn't get scheduled to handle
-                    // any other transactions. `TwoWayTransactionComplete` is enqueued before the
-                    // transaction is dispatched to the target, so that it is always read before
-                    // the reply (or failure) for this transaction.
-                    let (target_thread, expected_len) = {
-                        let mut thread_state = context.binder_thread.lock();
-                        let target_thread = match match thread_state.transactions.last() {
-                            Some(TransactionRole::Receiver { peer, .. }) => peer.upgrade(),
-                            _ => None,
-                        } {
-                            Some((proc, thread)) if proc.key == target_proc.key => Some(thread),
-                            _ => None,
-                        };
-
-                        let transaction_sender = TransactionSender {
-                            target_proc: target_proc.identifier(),
-                            target_thread: target_thread.as_ref().map(|t| t.tid.clone()),
-                            is_alive: true,
-                            target_thread_handle: target_thread.as_ref().map(|t| t.thread.clone()),
-                            trace_id,
-                        };
-
-                        thread_state.complete_begin_transaction(
-                            in_flight_transaction.expect("two-way transaction in flight"),
-                            transaction_sender,
-                        );
-                        (target_thread, thread_state.transactions.len())
+                // Make the sender thread part of the transaction so it doesn't get scheduled to handle
+                // any other transactions. `TwoWayTransactionComplete` is enqueued before the
+                // transaction is dispatched to the target, so that it is always read before
+                // the reply (or failure) for this transaction.
+                let (target_thread, expected_len) = {
+                    let mut thread_state = context.binder_thread.lock();
+                    let target_thread = match match thread_state.transactions.last() {
+                        Some(TransactionRole::Receiver { peer, .. }) => peer.upgrade(),
+                        _ => None,
+                    } {
+                        Some((proc, thread)) if proc.key == target_proc.key => Some(thread),
+                        _ => None,
                     };
 
-                    // Register the transaction buffer.
-                    target_proc.lock().active_transactions.insert(
-                        buffers.data.address,
-                        ActiveTransaction {
-                            request_type: RequestType::RequestResponse,
-                            is_pending: true,
-                            state: transaction_state.into_state(),
-                        }
-                        .into(),
-                    );
-
-                    let queued = QueuedCommand::new(
-                        Command::Transaction {
-                            sender: WeakBinderPeer::new(context.binder_proc, context.binder_thread),
-                            data: transaction,
-                        },
+                    let transaction_sender = TransactionSender {
+                        target_proc: target_proc.identifier(),
+                        target_thread: target_thread.as_ref().map(|t| t.tid.clone()),
+                        is_alive: true,
+                        target_thread_handle: target_thread.as_ref().map(|t| t.thread.clone()),
                         trace_id,
-                    );
+                    };
 
-                    if let Some(target_thread) = target_thread {
-                        target_thread.lock().enqueue_command(queued);
-                    } else {
-                        // If we don't have an already known target thread, select one if
-                        // available.
-                        if let Some(thread) = target_proc.enqueue_command(queued) {
-                            // If we were able to schedule on a thread's queue (rather than on a
-                            // process' queue), we can update the sender record with that
-                            // information.
-                            let mut binder_thread_state = context.binder_thread.lock();
-                            // If in the time between us dropping the thread lock and reacquiring
-                            // it, if target has died, generate_dead_replies could have popped the
-                            // transaction from our stack.
-                            if binder_thread_state.transactions.len() == expected_len {
-                                if let Some(TransactionRole::Sender(TransactionSender {
-                                    target_proc: id,
-                                    is_alive: true,
-                                    target_thread_handle,
-                                    ..
-                                })) = binder_thread_state.transactions.last_mut()
-                                    && *id == target_proc.identifier()
-                                {
-                                    *target_thread_handle = Some(thread.thread.clone());
-                                }
+                    thread_state.complete_begin_transaction(
+                        in_flight_transaction.expect("two-way transaction in flight"),
+                        transaction_sender,
+                    );
+                    (target_thread, thread_state.transactions.len())
+                };
+
+                let queued = QueuedCommand::new(
+                    Command::Transaction {
+                        sender: WeakBinderPeer::new(context.binder_proc, context.binder_thread),
+                        data: transaction,
+                    },
+                    trace_id,
+                );
+
+                if let Some(target_thread) = target_thread {
+                    target_thread.lock().enqueue_command(queued);
+                } else {
+                    // If we don't have an already known target thread, select one if
+                    // available.
+                    if let Some(thread) = target_proc.enqueue_command(queued) {
+                        // If we were able to schedule on a thread's queue (rather than on a
+                        // process' queue), we can update the sender record with that
+                        // information.
+                        let mut binder_thread_state = context.binder_thread.lock();
+                        // If in the time between us dropping the thread lock and reacquiring
+                        // it, if target has died, generate_dead_replies could have popped the
+                        // transaction from our stack.
+                        if binder_thread_state.transactions.len() == expected_len {
+                            if let Some(TransactionRole::Sender(TransactionSender {
+                                target_proc: id,
+                                is_alive: true,
+                                target_thread_handle,
+                                ..
+                            })) = binder_thread_state.transactions.last_mut()
+                                && *id == target_proc.identifier()
+                            {
+                                *target_thread_handle = Some(thread.thread.clone());
                             }
                         }
                     }
-                };
+                }
                 Ok(())
             })
         })
@@ -1422,27 +1457,31 @@ impl BinderDriver {
                 from_process_queue: false,
             }
         } else if wait_for_proc_work {
-            if let Some(queued) = proc_state.command_queue.front() {
-                if !is_first_command && queued.command.is_terminal() {
-                    return DequeueResult::Empty;
-                }
-                if !may_fit(&queued.command) {
-                    return DequeueResult::InsufficientBuffer;
-                }
-                let queued = proc_state
-                    .command_queue
-                    .pop_front()
-                    .expect("process command queue was checked to be non-empty");
-                on_command_dequeued(&queued.command, queued.trace_id);
-                if let Command::Transaction { sender, .. } = &queued.command {
-                    if let Some((_proc, sender_thread)) = sender.upgrade() {
-                        sender_thread.try_assign_owner(worker_thread);
-                    }
-                }
-                DequeueResult::Command { queued, from_process_queue: true }
-            } else {
-                DequeueResult::Empty
+            let Some(idx) = proc_state
+                .command_queue
+                .iter()
+                .position(|queued| proc_state.is_command_runnable(&queued.command))
+            else {
+                return DequeueResult::Empty;
+            };
+            let queued = &proc_state.command_queue[idx];
+            if !is_first_command && queued.command.is_terminal() {
+                return DequeueResult::Empty;
             }
+            if !may_fit(&queued.command) {
+                return DequeueResult::InsufficientBuffer;
+            }
+            let queued = proc_state
+                .command_queue
+                .remove(idx)
+                .expect("process command queue index was checked to be valid");
+            on_command_dequeued(&queued.command, queued.trace_id);
+            if let Command::Transaction { sender, .. } = &queued.command {
+                if let Some((_proc, sender_thread)) = sender.upgrade() {
+                    sender_thread.try_assign_owner(worker_thread);
+                }
+            }
+            DequeueResult::Command { queued, from_process_queue: true }
         } else {
             DequeueResult::Empty
         }
@@ -1741,7 +1780,7 @@ impl BinderDriver {
             if bytes_read > batch_start || end_read {
                 let wake_process = thread_state.transactions.is_empty()
                     && thread_state.command_queue.is_empty()
-                    && !proc_state.command_queue.is_empty();
+                    && proc_state.has_runnable_commands();
                 drop(thread_state);
                 drop(proc_state);
 

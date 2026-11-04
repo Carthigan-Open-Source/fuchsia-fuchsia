@@ -151,10 +151,14 @@ impl BinderFreezeState {
         pending_notifications
     }
 
-    pub fn thaw(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
+    pub fn thaw(
+        &mut self,
+        state: &mut BinderProcessState,
+    ) -> (Vec<(OwnedRef<BinderProcess>, Command)>, bool) {
         self.freeze_status.frozen = false;
         self.freeze_status.has_async_recv = false;
         self.freeze_status.has_sync_recv = false;
+        let should_wake = state.unfreeze_oneway_transactions();
         let mut pending_notifications = Vec::new();
         self.freeze_subscribers.retain(|(proc, cookie)| {
             if let Some(p) = proc.re_own() {
@@ -171,7 +175,41 @@ impl BinderFreezeState {
                 false
             }
         });
-        pending_notifications
+        (pending_notifications, should_wake)
+    }
+}
+
+impl BinderProcessState {
+    pub fn unfreeze_oneway_transactions(&mut self) -> bool {
+        let mut had_frozen_oneway = false;
+        for transaction in self.active_transactions.values_mut() {
+            if matches!(transaction.request_type, RequestType::Oneway { .. })
+                && !transaction.is_pending
+            {
+                transaction.is_pending = true;
+                had_frozen_oneway = true;
+            }
+        }
+        had_frozen_oneway && !self.command_queue.is_empty()
+    }
+
+    pub fn is_command_runnable(&self, command: &Command) -> bool {
+        if let Command::OnewayTransaction(data) = command {
+            self.active_transactions.get(&data.buffers.data.address).is_none_or(|t| t.is_pending)
+        } else {
+            true
+        }
+    }
+
+    pub fn has_runnable_commands(&self) -> bool {
+        self.command_queue.iter().any(|queued| self.is_command_runnable(&queued.command))
+    }
+
+    pub fn enqueue_command(&mut self, command: QueuedCommand) -> bool {
+        let is_runnable = self.is_command_runnable(&command.command);
+        crate::trace::on_command_enqueued(&command.command, command.trace_id);
+        self.command_queue.push_back(command);
+        is_runnable
     }
 }
 
@@ -690,12 +728,13 @@ impl BinderProcess {
         // Handle oneway transactions explicitly. They should always target the process queue to
         // avoid accidentally handling them during an ongoing transaction.
         if matches!(command.command, Command::OnewayTransaction(_)) {
-            crate::trace::on_command_enqueued(&command.command, command.trace_id);
-            self.lock().command_queue.push_back(command);
+            let should_wake = self.lock().enqueue_command(command);
 
             // Since OnewayTransactions are routed to the process queue, we must explicitly
             // wake waiters and available threads so it can grab the command, rather than letting it stall.
-            self.wake_process_and_available_thread();
+            if should_wake {
+                self.wake_process_and_available_thread();
+            }
             return None;
         }
 
@@ -750,41 +789,39 @@ impl BinderProcess {
         // strong handle references under the same process lock acquisition.
         let mut drop_actions = RefCountActions::default();
         release_after!(drop_actions, (), {
-            let active_transaction = {
+            let (active_transaction, should_wake) = {
                 let mut proc_state = self.lock();
                 let mut active_transaction = proc_state.active_transactions.remove(&buffer_ptr);
+                let mut should_wake = false;
                 if let Some(active_transaction) = active_transaction.as_mut() {
                     active_transaction.state.release_handles(&mut proc_state, &mut drop_actions);
+                    // Check if this was a oneway transaction and schedule the next oneway if this
+                    // is the case.
+                    if let RequestType::Oneway { object } = &active_transaction.request_type {
+                        let mut object_state = object.lock();
+                        assert!(
+                            object_state.handling_oneway_transaction,
+                            "freeing a oneway buffer implies that a oneway transaction was being handled"
+                        );
+                        if let Some((transaction, trace)) =
+                            object_state.oneway_transactions.pop_front()
+                        {
+                            drop(object_state);
+
+                            let queued =
+                                QueuedCommand::new(Command::OnewayTransaction(transaction), trace);
+                            should_wake = proc_state.enqueue_command(queued);
+                        } else {
+                            // No more oneway transactions queued, mark the queue handling as done.
+                            object_state.handling_oneway_transaction = false;
+                        }
+                    }
                 }
-                active_transaction
+                (active_transaction, should_wake)
             };
             release_after!(active_transaction, &mut drop_actions, {
-                // Check if this was a oneway transaction and schedule the next oneway if this is the case.
-                if let Some(ActiveTransaction {
-                    request_type: RequestType::Oneway { object },
-                    ..
-                }) = active_transaction.as_ref().map(|at| at.deref())
-                {
-                    let mut object_state = object.lock();
-                    assert!(
-                        object_state.handling_oneway_transaction,
-                        "freeing a oneway buffer implies that a oneway transaction was being handled"
-                    );
-                    if let Some((transaction, trace)) = object_state.oneway_transactions.pop_front()
-                    {
-                        // Drop the lock, as we've completed all mutations and don't want to hold this
-                        // lock while acquiring any others.
-                        drop(object_state);
-
-                        // Schedule the transaction
-                        self.enqueue_command(QueuedCommand::new(
-                            Command::OnewayTransaction(transaction),
-                            trace,
-                        ));
-                    } else {
-                        // No more oneway transactions queued, mark the queue handling as done.
-                        object_state.handling_oneway_transaction = false;
-                    }
+                if should_wake {
+                    self.wake_process_and_available_thread();
                 }
             });
         });
