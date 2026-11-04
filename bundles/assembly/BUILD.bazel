@@ -4386,6 +4386,9 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "ui_package_eng_userdebug_with_synthetic_device_support",
     flexible_packages = ["//bundles/assembly/bazel_inputs/src/ui:ui_with_synthetic_device_support_package"],
+    core_shards = [
+        "//src/ui:meta/ui_with_synthetic_device_support.core_shard.cml",
+    ],
 )
 
 # Fan support

@@ -8,6 +8,7 @@ exports_files(
     [
         "meta/ui.core_shard.cml",
         "meta/ui_routes_base.shard.cml",
+        "meta/ui_with_synthetic_device_support.core_shard.cml",
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
 )
