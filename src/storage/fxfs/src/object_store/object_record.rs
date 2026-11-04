@@ -9,7 +9,6 @@ pub use legacy::{
 };
 
 // TODO(https://fxbug.dev/42178223): need validation after deserialization.
-use crate::checksum::Checksums;
 use crate::log::error;
 use crate::lsm_tree::types::{
     FuzzyHash, Item, ItemRef, LayerKey, MergeType, OrdLowerBound, OrdUpperBound, SortByU64, Value,
@@ -906,44 +905,6 @@ pub enum ObjectKindV62 {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
-#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKindV49 {
-    File {
-        /// The number of references to this file.
-        refs: u64,
-    },
-    Directory {
-        /// The number of sub-directories in this directory.
-        sub_dirs: u64,
-        /// If set, contains the wrapping key id used to encrypt the file contents and filenames in
-        /// this directory.
-        wrapping_key_id: Option<WrappingKeyId>,
-        /// If true, all files and sub-directories created in this directory will support case
-        /// insensitive (but case-preserving) file naming.
-        casefold: bool,
-    },
-    Graveyard,
-    Symlink {
-        /// The number of references to this symbolic link.
-        refs: u64,
-        /// `link` is the target of the link and has no meaning within Fxfs; clients are free to
-        /// interpret it however they like.
-        #[serde(with = "crate::zerocopy_serialization")]
-        link: Box<[u8]>,
-    },
-    EncryptedSymlink {
-        /// The number of references to this symbolic link.
-        refs: u64,
-        /// `link` is the target of the link and has no meaning within Fxfs; clients are free to
-        /// interpret it however they like.
-        /// `link` is stored here in encrypted form, encrypted with the symlink's key using the
-        /// same encryption scheme as the one used to encrypt filenames.
-        #[serde(with = "crate::zerocopy_serialization")]
-        link: Box<[u8]>,
-    },
-}
-
 /// This consists of POSIX attributes that are not used in Fxfs but it may be meaningful to some
 /// clients to have the ability to to set and retrieve these values.
 pub type PosixAttributes = PosixAttributesV32;
@@ -1194,14 +1155,6 @@ impl ObjectValue {
     /// Creates an ObjectValue for an insertion/replacement of an object extent.
     pub fn extent(device_offset: u64, key_id: u64) -> ObjectValue {
         ObjectValue::Extent(ExtentValue::new_raw(device_offset, key_id))
-    }
-    /// Creates an ObjectValue for an insertion/replacement of an object extent.
-    pub fn extent_with_checksum(
-        device_offset: u64,
-        checksum: Checksums,
-        key_id: u64,
-    ) -> ObjectValue {
-        ObjectValue::Extent(ExtentValue::with_checksum(device_offset, checksum, key_id))
     }
     /// Creates an ObjectValue for a deletion of an object extent.
     pub fn deleted_extent() -> ObjectValue {
