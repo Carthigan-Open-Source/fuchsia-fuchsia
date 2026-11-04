@@ -110,7 +110,7 @@
              path="third_party/double-conversion/src"
              remote="https://fuchsia.googlesource.com/third_party/google/double-conversion"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="1dce44c4313a6f356fcfa4b3e8887f037ac0bf23"/>
+             revision="71b329c21e8255643e9c5a23e1013c6eba4f604b"/>
     <project name="third_party/curl"
              path="third_party/curl/src"
              remote="https://fuchsia.googlesource.com/third_party/curl"

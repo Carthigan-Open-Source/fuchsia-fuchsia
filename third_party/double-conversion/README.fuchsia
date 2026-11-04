@@ -1,7 +1,7 @@
 Name: double-conversion
 URL: https://github.com/google/double-conversion
-Version: 3.1.5
-Revision: 1dce44c4313a6f356fcfa4b3e8887f037ac0bf23
+Version: 3.4.0
+Revision: 71b329c21e8255643e9c5a23e1013c6eba4f604b
 Security Critical: no
 License: BSD-3-Clause
 License File: src/LICENSE
