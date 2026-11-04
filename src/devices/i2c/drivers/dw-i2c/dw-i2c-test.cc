@@ -13,11 +13,13 @@
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <initializer_list>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,7 @@ namespace dw_i2c {
 
 class TestDwI2c : public DwI2c {
  public:
+  using DwI2c::health_latch;
   using DwI2c::set_transfer_timeout;
 
   explicit TestDwI2c() : DwI2c() {}
@@ -75,23 +78,26 @@ class FakeDwI2cController {
   static constexpr uint32_t kRxFifoDepth = 8;
 
   // Register offsets.
-  static constexpr size_t kTargetAddress = 0x04;  // TargetAddressReg
-  static constexpr size_t kDataCommand = 0x10;    // DataCommandReg
-  static constexpr size_t kIntrStat = 0x2c;       // InterruptStatusReg
-  static constexpr size_t kIntrMask = 0x30;       // InterruptMaskReg
-  static constexpr size_t kRawIntrStat = 0x34;    // RawInterruptStatusReg
-  static constexpr size_t kRxTl = 0x38;           // RxFifoThresholdReg
-  static constexpr size_t kTxTl = 0x3c;           // TxFifoThresholdReg
-  static constexpr size_t kClrIntr = 0x40;        // ClearInterruptReg
-  static constexpr size_t kClrTxAbrt = 0x54;      // ClearTxAbrtReg
-  static constexpr size_t kClrStopDet = 0x60;     // ClearStopDetReg
-  static constexpr size_t kEnable = 0x6c;         // EnableReg
-  static constexpr size_t kTxFifoLevel = 0x74;    // TxFifoLevelReg
-  static constexpr size_t kRxFifoLevel = 0x78;    // RxFifoLevelReg
-  static constexpr size_t kTxAbrtSource = 0x80;   // TxAbrtSourceReg
-  static constexpr size_t kEnableStatus = 0x9c;   // EnableStatusReg
-  static constexpr size_t kCompParam1 = 0xf4;     // CompParam1Reg
-  static constexpr size_t kCompType = 0xfc;       // CompTypeReg
+  static constexpr size_t kControl = 0x00;               // ControlReg
+  static constexpr size_t kTargetAddress = 0x04;         // TargetAddressReg
+  static constexpr size_t kDataCommand = 0x10;           // DataCommandReg
+  static constexpr size_t kIntrStat = 0x2c;              // InterruptStatusReg
+  static constexpr size_t kIntrMask = 0x30;              // InterruptMaskReg
+  static constexpr size_t kRawIntrStat = 0x34;           // RawInterruptStatusReg
+  static constexpr size_t kRxTl = 0x38;                  // RxFifoThresholdReg
+  static constexpr size_t kTxTl = 0x3c;                  // TxFifoThresholdReg
+  static constexpr size_t kClrIntr = 0x40;               // ClearInterruptReg
+  static constexpr size_t kClrTxAbrt = 0x54;             // ClearTxAbrtReg
+  static constexpr size_t kClrStopDet = 0x60;            // ClearStopDetReg
+  static constexpr size_t kEnable = 0x6c;                // EnableReg
+  static constexpr size_t kTxFifoLevel = 0x74;           // TxFifoLevelReg
+  static constexpr size_t kRxFifoLevel = 0x78;           // RxFifoLevelReg
+  static constexpr size_t kTxAbrtSource = 0x80;          // TxAbrtSourceReg
+  static constexpr size_t kEnableStatus = 0x9c;          // EnableStatusReg
+  static constexpr size_t kSclStuckAtLowTimeout = 0xac;  // SclStuckAtLowTimeoutReg
+  static constexpr size_t kClrSclStuckDet = 0xb4;        // ClearSclStuckDetReg
+  static constexpr size_t kCompParam1 = 0xf4;            // CompParam1Reg
+  static constexpr size_t kCompType = 0xfc;              // CompTypeReg
 
   struct RecordedCommand {
     uint16_t target_addr;
@@ -147,10 +153,19 @@ class FakeDwI2cController {
     // InterruptStatusReg = RawInterruptStatusReg & InterruptMaskReg.
     OnRead(kIntrStat, [this]() {
       const uint32_t status = InterruptStatusLocked();
-      if (status == 0 && irq_.is_valid() && !bus_stalled_ && !IsInterruptTriggered()) {
-        AdvanceBusLocked();
-        if (InterruptStatusLocked() != 0) {
-          TriggerInterruptLocked();
+      if (status == 0 && irq_.is_valid() && !IsInterruptTriggered()) {
+        if (!bus_stalled_) {
+          AdvanceBusLocked();
+          if (InterruptStatusLocked() != 0) {
+            TriggerInterruptLocked();
+          }
+        } else if (scl_held_low_ &&
+                   ControlReg::Get().FromValue(RegLocked(kControl)).bus_clear_feature_ctrl() != 0 &&
+                   RegLocked(kSclStuckAtLowTimeout) != 0 &&
+                   RegLocked(kSclStuckAtLowTimeout) < 0xffffffffu) {
+          auto raw = RawInterruptStatusReg::Get().FromValue(RegLocked(kRawIntrStat));
+          raw.set_scl_stuck_low(1);
+          RegLocked(kRawIntrStat) = raw.reg_value();
         }
       }
       return status;
@@ -166,12 +181,14 @@ class FakeDwI2cController {
       UpdateTxFifoStateLocked();
     });
 
-    // Reading the clear registers clears latched raw interrupt status bits. The fake only latches
-    // TX_ABRT and STOP_DET.
+    // Reading the clear registers clears latched raw interrupt status bits.
     const uint32_t tx_abrt = RawInterruptStatusReg::Get().FromValue(0).set_tx_abrt(1).reg_value();
     const uint32_t stop_det = RawInterruptStatusReg::Get().FromValue(0).set_stop_det(1).reg_value();
-    OnReadClearsRaw(kClrIntr, tx_abrt | stop_det);
+    const uint32_t scl_stuck_low =
+        RawInterruptStatusReg::Get().FromValue(0).set_scl_stuck_low(1).reg_value();
+    OnReadClearsRaw(kClrIntr, tx_abrt | stop_det | scl_stuck_low);
     OnReadClearsRaw(kClrTxAbrt, tx_abrt);
+    OnReadClearsRaw(kClrSclStuckDet, scl_stuck_low);
     OnRead(kClrStopDet, [this, stop_det]() {
       RegLocked(kRawIntrStat) &= ~stop_det;
       if (retrigger_on_stop_det_clear_) {
@@ -181,9 +198,13 @@ class FakeDwI2cController {
       return 0u;
     });
 
-    // EnableReg mirrors enable state into EnableStatusReg and flushes FIFOs when disabled.
+    // EnableReg mirrors enable state into EnableStatusReg and flushes FIFOs when disabled, unless
+    // the controller has been made to ignore disable requests (see `StickEnabled()`).
     OnWrite(kEnable, [this](uint32_t val) {
       RegLocked(kEnable) = val;
+      if ((val & 0x1u) == 0 && stick_enabled_) {
+        return;
+      }
       RegLocked(kEnableStatus) = val & 0x1u;
       if ((val & 0x1u) == 0) {
         FlushFifosLocked();
@@ -215,6 +236,15 @@ class FakeDwI2cController {
     powered_ = powered;
   }
 
+  // Asserts or clears the SCL_STUCK_AT_LOW raw interrupt status bit so tests can simulate a stuck
+  // bus with no transaction in flight.
+  void set_scl_stuck_low(bool stuck) {
+    std::lock_guard lock(lock_);
+    auto raw = RawInterruptStatusReg::Get().FromValue(RegLocked(kRawIntrStat));
+    raw.set_scl_stuck_low(stuck ? 1 : 0);
+    RegLocked(kRawIntrStat) = raw.reg_value();
+  }
+
   // Enables modelling of the bus and the level-triggered interrupt line. `irq` must be a duplicate
   // of the virtual interrupt given to the driver, and must be set before the driver starts.
   void set_interrupt(zx::interrupt irq) {
@@ -222,10 +252,30 @@ class FakeDwI2cController {
     irq_ = std::move(irq);
   }
 
-  // Prevents the bus from making progress, so queued transfers never complete.
-  void StallBus() {
+  // Prevents the bus from making progress, so queued transfers never complete. When
+  // `scl_stuck_low` is true and Bus Clear is enabled with a finite SCL timeout, asserts
+  // `SCL_STUCK_AT_LOW` in `RawInterruptStatusReg` while stalled.
+  void StallBus(bool scl_stuck_low = false) {
     std::lock_guard lock(lock_);
     bus_stalled_ = true;
+    scl_held_low_ = scl_stuck_low;
+  }
+
+  // Lets a previously stalled bus make progress again.
+  void UnstallBus() {
+    std::lock_guard lock(lock_);
+    bus_stalled_ = false;
+    scl_held_low_ = false;
+  }
+
+  // Makes the controller ignore disable requests: IC_ENABLE_STATUS keeps reporting enabled after
+  // the driver writes IC_ENABLE = 0, so the driver's disable wait times out.
+  void StickEnabled(bool stick) {
+    std::lock_guard lock(lock_);
+    stick_enabled_ = stick;
+    if (!stick) {
+      RegLocked(kEnableStatus) = RegLocked(kEnable) & 0x1u;
+    }
   }
 
   // Makes the next transfer on the bus fail with TX_ABRT, latching `abort_source` in
@@ -342,6 +392,9 @@ class FakeDwI2cController {
     pending_wire_rx_.clear();
     stop_pending_ = false;
     rx_fifo_.clear();
+    auto raw = RawInterruptStatusReg::Get().FromValue(RegLocked(kRawIntrStat));
+    raw.set_scl_stuck_low(0);
+    RegLocked(kRawIntrStat) = raw.reg_value();
     UpdateRxFifoStateLocked();
   }
 
@@ -374,6 +427,8 @@ class FakeDwI2cController {
   std::deque<uint8_t> rx_fifo_;
   zx::interrupt irq_;
   bool bus_stalled_ = false;
+  bool scl_held_low_ = false;
+  bool stick_enabled_ = false;
   std::optional<uint32_t> abort_source_;
   bool retrigger_on_stop_det_clear_ = false;
   uint32_t irq_trigger_count_ = 0;
@@ -805,6 +860,7 @@ TEST(DwI2cTest, SuspendAndResume) {
   EXPECT_NE(controller.ReadReg(0x1c), 0u);  // FastSpeedSclHighCountReg
   EXPECT_NE(controller.ReadReg(0x3c), 0u);  // TxFifoThresholdReg
   EXPECT_NE(controller.ReadReg(0x7c), 0u);  // SdaHoldReg
+  EXPECT_NE(controller.ReadReg(0xac), 0u);  // SclStuckAtLowTimeoutReg
 
   zx::result<> suspend_result = zx::error(ZX_ERR_INTERNAL);
   driver_test.RunInDriverContext([&](TestDwI2c& driver) {
@@ -834,6 +890,7 @@ TEST(DwI2cTest, SuspendAndResume) {
   EXPECT_EQ(controller.ReadReg(0x1c), 0u);
   EXPECT_EQ(controller.ReadReg(0x3c), 0u);
   EXPECT_EQ(controller.ReadReg(0x7c), 0u);
+  EXPECT_EQ(controller.ReadReg(0xac), 0u);
 
   zx::result<> resume_result = zx::error(ZX_ERR_INTERNAL);
   driver_test.RunInDriverContext([&](TestDwI2c& driver) {
@@ -854,6 +911,7 @@ TEST(DwI2cTest, SuspendAndResume) {
   EXPECT_NE(controller.ReadReg(0x1c), 0u);  // FastSpeedSclHighCountReg
   EXPECT_NE(controller.ReadReg(0x3c), 0u);  // TxFifoThresholdReg
   EXPECT_NE(controller.ReadReg(0x7c), 0u);  // SdaHoldReg
+  EXPECT_NE(controller.ReadReg(0xac), 0u);  // SclStuckAtLowTimeoutReg
 
   ASSERT_OK(driver_test.StopDriver());
 }
@@ -1048,6 +1106,17 @@ TEST_F(DwI2cTransactTest, WakesOnLevelIrqWithoutSpuriousRetrigger) {
   EXPECT_TRUE(cmds[8].stop);
 }
 
+using HealthCheckResult = fit::result<fuchsia_driver_framework::HealthCheckError,
+                                      fuchsia_driver_framework::HealthCheckResponse>;
+
+// Runs a synchronous HealthCheck on `driver` (must be called in driver context).
+HealthCheckResult RunHealthCheck(TestDwI2c& driver,
+                                 fuchsia_driver_framework::HealthCheckRequest level) {
+  HealthCheckResult result = fit::error(fuchsia_driver_framework::HealthCheckError::kInternalError);
+  driver.HealthCheck(level, [&](HealthCheckResult res) { result = std::move(res); });
+  return result;
+}
+
 TEST_F(DwI2cTransactTest, TxAbortMasksBeforeAck) {
   // Use a transfer longer than the TX FIFO so TX_EMPTY is still unmasked when the abort is handled.
   // The abort flushes the TX FIFO, asserting TX_EMPTY, so acknowledging the interrupt before
@@ -1061,6 +1130,23 @@ TEST_F(DwI2cTransactTest, TxAbortMasksBeforeAck) {
   ExpectIdle();
   // Nothing is transmitted after the abort.
   EXPECT_EQ(controller_.TakeTxCommands().size(), 8u);
+
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    EXPECT_TRUE(!ping_res->conditions().has_value() || ping_res->conditions()->empty());
+    ASSERT_TRUE(ping_res->diagnostics().has_value());
+
+    bool found = false;
+    for (const auto& item : *ping_res->diagnostics()) {
+      if (item.key() == DwI2c::kDiagTxAbortCount) {
+        EXPECT_EQ(item.value().uint_value().value(), 1u);
+        found = true;
+      }
+    }
+    EXPECT_TRUE(found);
+  });
 }
 
 TEST_F(DwI2cTransactTest, TimeoutMasksAndDisables) {
@@ -1116,6 +1202,353 @@ TEST_F(DwI2cTransactTest, DrainsRetriggeredInterruptOnAck) {
   ASSERT_OK(Transact({WriteOp({0x33, 0x44}, /*stop=*/true)}));
   EXPECT_EQ(controller_.irq_trigger_count(), 3u);
   ExpectIdle();
+}
+
+TEST(DwI2cTest, HealthCheckHealthyPingFastAndDeep) {
+  FakeDwI2cController controller;
+  TestDwI2c::set_mmio(controller.GetMmioBuffer());
+
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+
+  zx::interrupt interrupt;
+  ASSERT_EQ(ZX_OK, zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+
+  driver_test.RunInEnvironmentTypeContext([&](auto& env) { env.Init(std::move(interrupt)); });
+
+  ASSERT_OK(driver_test.StartDriver());
+
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    EXPECT_TRUE(!ping_res->conditions().has_value() || ping_res->conditions()->empty());
+    ASSERT_TRUE(ping_res->diagnostics().has_value());
+    EXPECT_FALSE(ping_res->diagnostics()->empty());
+
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    EXPECT_TRUE(!fast_res->conditions().has_value() || fast_res->conditions()->empty());
+    ASSERT_TRUE(fast_res->diagnostics().has_value());
+    EXPECT_FALSE(fast_res->diagnostics()->empty());
+
+    HealthCheckResult deep_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kDeep);
+    ASSERT_TRUE(deep_res.is_error());
+    EXPECT_EQ(deep_res.error_value(), fuchsia_driver_framework::HealthCheckError::kNotSupported);
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+
+TEST(DwI2cTest, FastRaisesOnceAndClearsUnclockedMmioRead) {
+  FakeDwI2cController controller;
+  TestDwI2c::set_mmio(controller.GetMmioBuffer());
+
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+
+  zx::interrupt interrupt;
+  ASSERT_EQ(ZX_OK, zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+
+  driver_test.RunInEnvironmentTypeContext([&](auto& env) { env.Init(std::move(interrupt)); });
+
+  ASSERT_OK(driver_test.StartDriver());
+
+  // Simulate unclocked MMIO read (CompTypeReg returning 0x0 while resources_enabled_ is true).
+  controller.set_powered(false);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(fast_res->conditions()->at(0).reason_code(), DwI2c::kReasonUnclockedMmioRead);
+    EXPECT_EQ(fast_res->conditions()->at(0).status(),
+              fuchsia_driver_framework::HealthStatus::kUnhealthy);
+    EXPECT_EQ(fast_res->conditions()->at(0).occurrence_count(), 1u);
+
+    // Status registers must not be read when CompTypeReg indicates an unclocked APB window.
+    ASSERT_TRUE(fast_res->diagnostics().has_value());
+    for (const auto& item : *fast_res->diagnostics()) {
+      EXPECT_NE(item.key(), DwI2c::kDiagEnableStatus);
+      EXPECT_NE(item.key(), DwI2c::kDiagStatus);
+      EXPECT_NE(item.key(), DwI2c::kDiagRawIntrStat);
+      EXPECT_NE(item.key(), DwI2c::kDiagTxAbrtSource);
+    }
+
+    // Repeated kFast polls in the same unclocked episode increment unclocked_read_count without
+    // re-raising the latched condition or inflating occurrence_count.
+    HealthCheckResult second_fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(second_fast_res.is_ok());
+    ASSERT_TRUE(second_fast_res->conditions().has_value());
+    ASSERT_EQ(second_fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(second_fast_res->conditions()->at(0).occurrence_count(), 1u);
+    bool found_unclocked_count = false;
+    for (const auto& item : *second_fast_res->diagnostics()) {
+      if (item.key() == DwI2c::kDiagUnclockedReadCount) {
+        EXPECT_EQ(item.value().uint_value().value(), 2u);
+        found_unclocked_count = true;
+      }
+    }
+    EXPECT_TRUE(found_unclocked_count);
+
+    // Ping must also report the active I2C_UNCLOCKED_MMIO_READ condition.
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    ASSERT_TRUE(ping_res->conditions().has_value());
+    ASSERT_EQ(ping_res->conditions()->size(), 1u);
+    EXPECT_EQ(ping_res->conditions()->at(0).reason_code(), DwI2c::kReasonUnclockedMmioRead);
+    EXPECT_EQ(ping_res->conditions()->at(0).status(),
+              fuchsia_driver_framework::HealthStatus::kUnhealthy);
+  });
+
+  // Restore power and verify Fast clears I2C_UNCLOCKED_MMIO_READ.
+  controller.set_powered(true);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    EXPECT_TRUE(!fast_res->conditions().has_value() || fast_res->conditions()->empty());
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+
+TEST(DwI2cTest, FastSclStuckLowStaysLatchedUntilTransfer) {
+  FakeDwI2cController controller;
+  TestDwI2c::set_mmio(controller.GetMmioBuffer());
+
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+
+  zx::interrupt interrupt;
+  ASSERT_EQ(ZX_OK, zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+
+  driver_test.RunInEnvironmentTypeContext([&](auto& env) { env.Init(std::move(interrupt)); });
+
+  ASSERT_OK(driver_test.StartDriver());
+
+  controller.set_scl_stuck_low(true);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(fast_res->conditions()->at(0).reason_code(), DwI2c::kReasonSclStuckLow);
+    EXPECT_EQ(fast_res->conditions()->at(0).occurrence_count(), 1u);
+
+    // A second kFast poll while the bit remains set does not inflate occurrence_count.
+    HealthCheckResult second_fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(second_fast_res.is_ok());
+    ASSERT_TRUE(second_fast_res->conditions().has_value());
+    ASSERT_EQ(second_fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(second_fast_res->conditions()->at(0).occurrence_count(), 1u);
+  });
+
+  // The sticky status bit reading clear again is not evidence of recovery (the driver wipes it
+  // after every transfer attempt), so Fast keeps I2C_SCL_STUCK_LOW latched without re-raising it.
+  // Only a completed transfer clears it (see SuccessfulTransactClearsLatchedFaults).
+  controller.set_scl_stuck_low(false);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(fast_res->conditions()->size(), 1u);
+    EXPECT_EQ(fast_res->conditions()->at(0).reason_code(), DwI2c::kReasonSclStuckLow);
+    EXPECT_EQ(fast_res->conditions()->at(0).occurrence_count(), 1u);
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+
+TEST(DwI2cTest, HealthCheckWhileSuspendedAndAfterResumeFailure) {
+  FakeDwI2cController controller;
+  TestDwI2c::set_mmio(controller.GetMmioBuffer());
+
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+
+  zx::interrupt interrupt;
+  ASSERT_EQ(ZX_OK, zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+
+  driver_test.RunInEnvironmentTypeContext([&](auto& env) { env.Init(std::move(interrupt)); });
+
+  ASSERT_OK(driver_test.StartDriver());
+
+  zx::result<> suspend_result = zx::error(ZX_ERR_INTERNAL);
+  driver_test.RunInDriverContext([&](TestDwI2c& driver) {
+    driver.SystemSuspend(
+        fdf::SuspendCompleter([&](zx::result<> result) { suspend_result = result; }));
+  });
+  ASSERT_OK(suspend_result);
+
+  // Ping while cleanly suspended returns OK with resources_enabled == false; Fast returns
+  // kUnavailable.
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    EXPECT_TRUE(!ping_res->conditions().has_value() || ping_res->conditions()->empty());
+    ASSERT_TRUE(ping_res->diagnostics().has_value());
+    bool found_resources_enabled = false;
+    for (const auto& item : *ping_res->diagnostics()) {
+      if (item.key() == DwI2c::kDiagResourcesEnabled) {
+        EXPECT_FALSE(item.value().bool_value().value());
+        found_resources_enabled = true;
+      }
+    }
+    EXPECT_TRUE(found_resources_enabled);
+
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_error());
+    EXPECT_EQ(fast_res.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
+  });
+
+  // Fail SystemResume. Ping reports I2C_RESUME_FAILED (kUnhealthy); Fast also returns the latched
+  // fault (not kUnavailable) even though the controller is unpowered.
+  driver_test.RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.clock_regs().set_enable_result(zx::error(ZX_ERR_IO)); });
+  zx::result<> resume_result = zx::ok();
+  driver_test.RunInDriverContext([&](TestDwI2c& driver) {
+    driver.SystemResume(std::nullopt,
+                        fdf::ResumeCompleter([&](zx::result<> result) { resume_result = result; }));
+  });
+  EXPECT_STATUS(resume_result, ZX_ERR_IO);
+
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    EXPECT_EQ(fuchsia_driver_framework::HealthStatus::kUnhealthy, driver.health_latch().status());
+
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    ASSERT_TRUE(ping_res->conditions().has_value());
+    ASSERT_EQ(1u, ping_res->conditions()->size());
+    EXPECT_EQ(DwI2c::kReasonResumeFailed, ping_res->conditions()->at(0).reason_code());
+    EXPECT_EQ(fuchsia_driver_framework::HealthStatus::kUnhealthy,
+              ping_res->conditions()->at(0).status());
+
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    ASSERT_EQ(1u, fast_res->conditions()->size());
+    EXPECT_EQ(DwI2c::kReasonResumeFailed, fast_res->conditions()->at(0).reason_code());
+    ASSERT_TRUE(fast_res->diagnostics().has_value());
+    bool found = false;
+    for (const auto& item : *fast_res->diagnostics()) {
+      if (item.key() == DwI2c::kDiagResourcesEnabled) {
+        EXPECT_FALSE(item.value().bool_value().value());
+        found = true;
+      }
+    }
+    EXPECT_TRUE(found);
+  });
+
+  // A second resume failure doesn't add a new condition but increments occurrence_count.
+  driver_test.RunInDriverContext([&](TestDwI2c& driver) {
+    driver.SystemResume(std::nullopt,
+                        fdf::ResumeCompleter([&](zx::result<> result) { resume_result = result; }));
+  });
+  EXPECT_STATUS(resume_result, ZX_ERR_IO);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    std::vector<fuchsia_driver_framework::HealthCondition> snap = driver.health_latch().Snapshot();
+    ASSERT_EQ(1u, snap.size());
+    EXPECT_EQ(2u, snap[0].occurrence_count());
+  });
+
+  // A successful resume sends a single recovery alert and clears the latch.
+  driver_test.RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.clock_regs().set_enable_result(zx::ok()); });
+  driver_test.RunInDriverContext([&](TestDwI2c& driver) {
+    driver.SystemResume(std::nullopt,
+                        fdf::ResumeCompleter([&](zx::result<> result) { resume_result = result; }));
+  });
+  EXPECT_OK(resume_result);
+  driver_test.RunInDriverContext([](TestDwI2c& driver) {
+    EXPECT_EQ(fuchsia_driver_framework::HealthStatus::kOk, driver.health_latch().status());
+    EXPECT_TRUE(driver.health_latch().Snapshot().empty());
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+}
+
+// A completed transfer is the recovery proof for every fault the driver raises: with two faults
+// latched (a transaction timeout and SCL stuck low observed by Fast), one successful Transact
+// clears the whole set at once.
+TEST_F(DwI2cTransactTest, SuccessfulTransactClearsLatchedFaults) {
+  controller_.StallBus(/*scl_stuck_low=*/true);
+  driver_test_.RunInDriverContext(
+      [](TestDwI2c& driver) { driver.set_transfer_timeout(zx::msec(5)); });
+  EXPECT_STATUS(Transact({WriteOp({0x01}, /*stop=*/true)}), ZX_ERR_TIMED_OUT);
+  controller_.UnstallBus();
+
+  // Post-transfer cleanup already wiped SCL_STUCK_AT_LOW in RawInterruptStatusReg, yet both
+  // conditions were latched in WaitForInterrupt() and stay latched across HealthCheck(kFast).
+  EXPECT_EQ(controller_.ReadReg(FakeDwI2cController::kRawIntrStat), 0u);
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult fast_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
+    ASSERT_TRUE(fast_res.is_ok());
+    ASSERT_TRUE(fast_res->conditions().has_value());
+    EXPECT_EQ(fast_res->conditions()->size(), 2u);
+
+    std::vector<std::string> codes;
+    for (const auto& cond : driver.health_latch().Snapshot()) {
+      codes.push_back(cond.reason_code().value_or(""));
+    }
+    std::sort(codes.begin(), codes.end());
+    EXPECT_EQ(codes, (std::vector<std::string>{std::string(DwI2c::kReasonSclStuckLow),
+                                               std::string(DwI2c::kReasonTransactionTimeout)}));
+  });
+
+  ASSERT_OK(Transact({WriteOp({0x02}, /*stop=*/true)}));
+  ExpectIdle();
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    EXPECT_TRUE(driver.health_latch().Snapshot().empty());
+    EXPECT_EQ(fuchsia_driver_framework::HealthStatus::kOk, driver.health_latch().status());
+  });
+}
+
+// A controller that completes the transfer but then refuses to disable still returns the
+// transfer's data, latches I2C_DISABLE_TIMEOUT (which the transfer did not disprove), and clears
+// it on the next transfer that disables cleanly.
+TEST_F(DwI2cTransactTest, DisableTimeoutIsLatchedAndClearedByCleanTransfer) {
+  controller_.StickEnabled(true);
+  ASSERT_OK(Transact({WriteOp({0x11}, /*stop=*/true)}));
+  EXPECT_EQ(controller_.ReadReg(FakeDwI2cController::kEnable), 0u);
+  EXPECT_EQ(controller_.ReadReg(FakeDwI2cController::kEnableStatus), 1u);
+
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    std::vector<fuchsia_driver_framework::HealthCondition> snap = driver.health_latch().Snapshot();
+    ASSERT_EQ(snap.size(), 1u);
+    EXPECT_EQ(snap[0].reason_code(), DwI2c::kReasonDisableTimeout);
+    EXPECT_EQ(snap[0].status(), fuchsia_driver_framework::HealthStatus::kDegraded);
+
+    HealthCheckResult ping_res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(ping_res.is_ok());
+    ASSERT_TRUE(ping_res->conditions().has_value());
+    ASSERT_EQ(ping_res->conditions()->size(), 1u);
+    EXPECT_EQ(ping_res->conditions()->at(0).reason_code(), DwI2c::kReasonDisableTimeout);
+    bool found = false;
+    for (const auto& item : *ping_res->diagnostics()) {
+      if (item.key() == DwI2c::kDiagTimeoutCount) {
+        EXPECT_EQ(item.value().uint_value().value(), 1u);
+        found = true;
+      }
+    }
+    EXPECT_TRUE(found);
+  });
+
+  controller_.StickEnabled(false);
+  ASSERT_OK(Transact({WriteOp({0x12}, /*stop=*/true)}));
+  ExpectIdle();
+  driver_test_.RunInDriverContext(
+      [](TestDwI2c& driver) { EXPECT_TRUE(driver.health_latch().Snapshot().empty()); });
 }
 
 }  // namespace dw_i2c
