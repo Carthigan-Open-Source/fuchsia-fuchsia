@@ -44,7 +44,10 @@ source_set("processing") {
     "sinc_sampler.h",
   ]
 
-  public_deps = [ "//src/media/audio/lib/format2" ]
+  public_deps = [
+    "//src/lib/fxl",
+    "//src/media/audio/lib/format2",
+  ]
 
   deps = [
     ":coefficient_table",

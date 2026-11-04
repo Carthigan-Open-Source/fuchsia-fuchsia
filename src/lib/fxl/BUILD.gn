@@ -184,7 +184,10 @@ source_set("strings") {
 }
 
 source_set("fxl") {
-  public = [ "observer_list.h" ]
+  public = [
+    "observer_list.h",
+    "synchronization/thread_annotations.h",
+  ]
   public_deps = [
     ":common",
     ":functional",
