@@ -17,7 +17,6 @@
         {
             "paths": [
                 "build/secondary/third_party/alacritty",
-                "build/secondary/third_party/double-conversion",
                 "build/secondary/third_party/glog",
                 "build/secondary/third_party/mesa",
                 "build/secondary/third_party/ogg"
