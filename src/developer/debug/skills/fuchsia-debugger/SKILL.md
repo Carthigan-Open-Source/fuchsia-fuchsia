@@ -279,9 +279,10 @@ All commands are sent as serialized JSON payloads to `fx debug cli --json
 | Action | Command Input Payload |
 |---|---|
 | **Wait for Event** | `{"command": "wait-for-event", "last_seen_seq": <seq>, "timeout": <secs>}` |
-| **Get State** | `{"command": "get-state"}` *(Returns active threads, processes, and breakpoints)* |
+| **Get State** | `{"command": "get-state"}` *(Returns active threads, processes, breakpoints, and tracepoints)* |
 | **List Threads** | `{"command": "threads"}` |
 | **Set/Delete Breakpoint** | `{"command": "break", "file": "<workspace_root_path>", "line": <line_num>, "condition": "<optional_expr>", "delete": <optional_bool>}` or `{"command": "break", "function": "<symbol>", "condition": "<optional_expr>", "delete": <optional_bool>}` *(CLI: `break <file>:<line>` or `break --file <file> --line <line>` or `break -f <symbol> [-c <expr>]`)* |
+| **Set/Manage Tracepoint** | `{"command": "tracepoint", "file": "<workspace_root_path>", "line": <line_num>, ...}` or `{"command": "tracepoint", "function": "<symbol>", ...}` or `{"command": "tracepoint", "watch": "<expr_or_hex_addr>", "thread_id": <optional_tid>, "frame_index": <optional_idx>, "size": <optional_bytes>, "access_type": "write" \| "readWrite", ...}` with optional `"condition": "<expr>"`, `"expressions": ["<expr>"]`, `"capture": ["frame", "backtrace", "locals", "registers"]`, `"raw_backtrace": <bool>`, `"max_matching_frames": <int>`, `"max_hits": <int>`. For management, pass `{"command": "tracepoint", "list_all": true}`, `{"command": "tracepoint", "clear": true}`, or `{"command": "tracepoint", "tracepoint_id": <id>, "enabled": <bool> \| "delete": true}` *(CLI: `tracepoint (<file>:<line> \| -f <sym> \| -w <expr> [-t <id>]) [-c <expr>] [-e <expr>] [--locals] [--registers] [--backtrace] [-r] [--max-frames <n>] [--max-hits <n>]` or `tracepoint (--list \| --clear \| --enable <id> \| --disable <id> \| <id> -d)`. Aliases: `tp`, `trace`)* |
 | **Attach Process / Driver** | `{"command": "attach", "filter": "<name_or_pid>", "weak": <optional_bool>, "exact": <optional_bool>, "recursive": <optional_bool>, "job_only": <optional_bool>}` or `{"command": "attach", "driver": "<driver_name_or_url>", "weak": <optional_bool>, "wait": <optional_bool>}` or `{"command": "attach", "node": "<moniker>", "weak": <optional_bool>, "wait": <optional_bool>}` *(CLI: `attach (<filter> | --driver <drv> | --node <moniker>)`)* |
 | **List Driver Hosts** | `{"command": "driver-list", "filter": "<optional_substr>"}` *(CLI: `driver-list [<filter>]` or `driver-list -f <filter>`)* |
 | **List Modules** | `{"command": "modules", "pid": <optional_pid>, "filter": "<optional_substr>", "force_reload": <optional_bool>}` *(CLI: `modules [-p <pid>] [-f <filter>] [-r]`)* |
@@ -346,6 +347,8 @@ pause commands to prevent severing host `ffx` communication. Instead:
 * Prefer weak attach (`--weak`) to catch crashes without stopping threads.
 * Use non-stopping inspection commands (`modules`, `aspace`, `handles`,
   `mem-read`) to examine process state safely.
+* Use non-stopping tracepoints (`tracepoint`) instead of breakpoints to sample
+  variables or expressions without pausing threads.
 
 ```bash
 # Attach weakly for crash-only catch on transport-sensitive driver hosts
@@ -394,4 +397,71 @@ fx debug cli break --function usb_xhci::UsbXhci::Init --condition "status != 0"
 # If an unwind stops early, retry on the target or force a specific unwinder
 fx debug cli stack-trace -p <pid> --force-remote-unwind
 fx debug cli stack-trace -t <tid> --unwinder fp
+```
+
+### 4. Tracepoints (`tracepoint`)
+
+A tracepoint (`tracepoint`, `tp`, or `trace`) captures state when a thread hits
+a code location or hardware watchpoint, then resumes the thread immediately. The
+backend emits a `zxdb.Tracepoint` event to `wait-for-event` and disables the
+tracepoint after `max_hits` events (20 by default).
+
+```bash
+# Capture an expression and local variables on a function (aliases: tp, trace)
+fx debug cli tracepoint usb_xhci::UsbXhci::HandleEvent -e status --locals --max-hits 10
+
+# Capture a backtrace on a source line when a condition holds
+fx debug cli tp src/devices/usb/drivers/xhci/usb-xhci.cc:142 -c "ring != nullptr" --backtrace
+
+# Set a watchpoint tracepoint on an expression (requires -t) or hex address
+fx debug cli tp -w my_var -t 1 -a readWrite --size 4
+
+# List, disable, re-enable (resets hit_count), delete, or clear tracepoints
+fx debug cli tp --list
+fx debug cli tp --disable 1
+fx debug cli tp --enable 1
+fx debug cli tp 1 -d
+fx debug cli tp --clear
+```
+
+Poll `wait-for-event` to read `zxdb.Tracepoint` hit events:
+
+```json
+{
+  "success": true,
+  "events": [
+    {
+      "seq": 2,
+      "event": "zxdb.Tracepoint",
+      "body": {
+        "tracepointId": 1,
+        "location": "usb_xhci::UsbXhci::HandleEvent",
+        "hitCount": 1,
+        "maxHits": 10,
+        "autoDisabled": false,
+        "truncated": false,
+        "threadKoid": 34567,
+        "dwellMs": 1.4,
+        "capture": {
+          "matched": true,
+          "frame": {
+            "name": "usb_xhci::UsbXhci::HandleEvent()",
+            "file": "src/devices/usb/drivers/xhci/usb-xhci.cc",
+            "line": 98,
+            "ip": 4398046515200,
+            "sp": 140732920758272,
+            "trust": "CFI"
+          },
+          "locals": {
+            "ring": { "value": "0x20004000", "type": "usb_xhci::EventRing*" }
+          },
+          "evaluations": {
+            "status": { "result": "0", "type": "zx_status_t", "error": null }
+          },
+          "errors": []
+        }
+      }
+    }
+  ]
+}
 ```
