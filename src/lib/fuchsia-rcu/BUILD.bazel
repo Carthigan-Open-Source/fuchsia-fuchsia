@@ -28,11 +28,9 @@ _COMMON_SRCS = [
 
 # @bazel2gn:transformer=deps
 _COMMON_DEPS = [
+    ":fuchsia-rcu-traits",
     "//sdk/rust/zx",
-    "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
-    "//src/lib/trace/rust:trace",
-    "//third_party/rust_crates/vendor:bstr",
 ]
 
 rustc_proc_macro(
@@ -50,6 +48,7 @@ rustc_proc_macro(
 rustc_library(
     name = "fuchsia-rcu-traits",
     srcs = ["traits/src/lib.rs"],
+    crate_features = ["std"],
     crate_root = "traits/src/lib.rs",
     edition = "2024",
     proc_macro_deps = [
@@ -58,8 +57,12 @@ rustc_library(
     version = "0.1.0",
     with_unit_tests = True,
     deps = [
+        "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:lock_api",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
+        "//conditions:default": [],
+    }),
 )
 
 rustc_library(
@@ -67,9 +70,6 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_features = ["rseq_backend"],
     edition = "2024",
-    proc_macro_deps = [
-        ":fuchsia-rcu-derive",
-    ],
     version = "0.1.0",
     with_unit_tests = True,
     deps = _COMMON_DEPS + [
@@ -83,9 +83,6 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_name = "fuchsia_rcu",
     edition = "2024",
-    proc_macro_deps = [
-        ":fuchsia-rcu-derive",
-    ],
     version = "0.1.0",
     deps = _COMMON_DEPS,
 )
@@ -94,9 +91,6 @@ rustc_test(
     name = "fuchsia-rcu-atomic-tests",
     srcs = _COMMON_SRCS,
     edition = "2024",
-    proc_macro_deps = [
-        ":fuchsia-rcu-derive",
-    ],
     version = "0.1.0",
     deps = _COMMON_DEPS,
 )

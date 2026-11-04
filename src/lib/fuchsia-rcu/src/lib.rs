@@ -16,10 +16,9 @@ mod rcu_weak;
 mod read_counters;
 mod state_machine;
 
-pub use fuchsia_rcu_derive::RcuDroppable;
+pub use fuchsia_rcu_traits::RcuDroppable;
 pub use rcu_arc::RcuArc;
 pub use rcu_box::RcuBox;
-pub use rcu_droppable::RcuDroppable;
 pub use rcu_droppable_arc::RcuDroppableArc;
 pub use rcu_option_arc::RcuOptionArc;
 pub use rcu_option_box::RcuOptionBox;
