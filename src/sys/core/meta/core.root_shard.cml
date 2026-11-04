@@ -87,6 +87,7 @@
                 "fuchsia.bluetooth.VendorId",
                 "fuchsia.bluetooth.Version",
                 "fuchsia.bluetooth.WideBandSpeech",
+                "fuchsia.connectivity.RedactNetworkIdentifiers",
                 "fuchsia.diagnostics.persist.EnableShutdownSnapshot",
                 "fuchsia.diagnostics.persist.LowBatteryThresholdPercent",
                 "fuchsia.diagnostics.persist.PersistencePeriodSeconds",
