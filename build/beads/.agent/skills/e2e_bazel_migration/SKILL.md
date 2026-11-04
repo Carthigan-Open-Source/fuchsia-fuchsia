@@ -19,8 +19,44 @@ description: >
   different table in the prompt, use that one instead and do not resolve the
   link.
 
-* **migration branch** : The branch used for the Bazel migration. If the user
-  does not specify a branch, it defaults to `migration_branch_default`.
+* **execution mode** : Where this skill runs the migrations. The [Pre-Migration
+  Checks](#pre-migration-checks) decide it, in this order:
+  * **in-container mode**: The skill itself runs inside a workbox (`WORKBOX` is
+    set). The migrations run in `/workspace`, the checkout of that workbox, one
+    **migration group** after another.
+  * **host mode**: The user asks for it in the prompt (e.g., "run without
+    workbox", "without workbox", "use host mode"), or
+    `E2E_BAZEL_MIGRATION_HOST_MODE=1` is set. The migrations run on the host: in
+    the current Fuchsia checkout, or with the Planter fleet in worktree slots
+    when there are several **migration groups**. It is also the fallback when
+    Workbox cannot be set up (see the **Workbox fallback warning**).
+  * **workbox mode** (the default): Otherwise. Planter migrates each **migration
+    group** in a workbox (a container with its own Fuchsia checkout, managed
+    with `planter workbox`), and the host checkout is only read.
+
+  The **execution mode** changes in one case only: if a Workbox step of the
+  Pre-Migration Checks fails, the skill shows the **Workbox fallback warning**
+  and continues in host mode. After the Pre-Migration Checks, it never changes.
+
+* **Workbox fallback warning** : The warning shown to the user when a Workbox
+  step of the Pre-Migration Checks fails and the skill falls back to host mode,
+  with `<reason>` replaced by the reason of the failure:
+
+  > ⚠️ Failed to set up Workbox: `<reason>`. Falling back to host mode (using
+  > `fx-worktree`).
+
+* **host-mode rerun hint** : The text added to the message of a workbox mode
+  **STOP** condition that is caused by Workbox after the Pre-Migration Checks,
+  with `<reason>` replaced by the reason of the failure:
+
+  > Workbox could not be used: `<reason>`. To migrate without Workbox, rerun
+  > the skill with "run without workbox" in the prompt, or with
+  > `E2E_BAZEL_MIGRATION_HOST_MODE=1`.
+
+* **migration branch** : The branch used for the Bazel migration in host and
+  in-container modes. If the user does not specify a branch, it defaults to
+  `migration_branch_default`. Workbox mode does not use it: the host checkout is
+  not changed, and each workbox migrates from the latest `origin/main`.
 
 * **batching by default** : The policy of grouping as many cohesive
   packages/targets as make sense into a single CL (typically up to 5 packages
@@ -73,9 +109,10 @@ description: >
   the same area and target type and adds at most roughly 500 new lines of code.
   The **migration packages** are split into as few **migration groups** as
   possible that satisfy the grouping rules (forming a single **migration group**
-  when 5 or fewer packages already satisfy the grouping rules together), and are
-  migrated in parallel by the Planter fleet, one CL for each **migration
-  group**.
+  when 5 or fewer packages already satisfy the grouping rules together), one CL
+  for each **migration group**. They are migrated in parallel in workboxes in
+  workbox mode, or by the Planter fleet in host mode, and one after another in
+  in-container mode (see **execution mode**).
 
 * **commit message guidelines** : The guidelines in this
   [migration_commit_message_guidelines.md](../../../references/migration/commit_message/guidelines.md)
@@ -93,10 +130,15 @@ description: >
 * **status timestamp** : The current time in UTC, formatted as `YYYY-MM-DD HH:MM
   UTC` (e.g., `2026-10-16 04:31 UTC`).
 
-* **auth check command** : The command in the "Command" section of the document
-  at go/auth_check. It exits non-zero if the user's credentials expire within
+* **auth check command** : The command in the "Auth Check" section of the
+  **helper document**. It exits non-zero if the user's credentials expire within
   one hour. If the user specifies a different command in the prompt, use that
   one instead.
+
+* **workbox helper command** : The command in the "Command" section of the
+  **helper document**. It checks and reports the Workbox setup of this machine
+  for the workbox mode steps of this skill. If the user specifies a different
+  command in the prompt, use that one instead. It is used only in workbox mode.
 
 * **assign reviewer** : Whether Planter assigns a human reviewer to each created
   CL with `--assign-reviewer`, once a CQ dry run of the CL passes. Planter picks
@@ -111,14 +153,26 @@ description: >
   the user specifies it in the prompt, use that number. Otherwise, it defaults
   to 1.
 
-* **Planter check script** : The script in the "Script" section of the document
-  at go/planter_check_and_update. It checks whether the installed Planter is up
-  to date and updates it if it is not. If the user specifies a different script
-  in the prompt, use that one instead.
+* **Planter check script** : The script in the "Script" section of the **helper
+  document**. It checks whether the installed Planter is up to date and updates
+  it if it is not. If the user specifies a different script in the prompt, use
+  that one instead.
 
 * **Planter installation guide** : The document with the steps to install
   Planter, at go/planter_installation_guide. If the user specifies a different
   guide in the prompt, use that one instead.
+
+* **helper document** : `e2e_bazel_migration_planter_workbox_helper.md` in the
+  directory that holds the **Planter installation guide**, read through the
+  read-only head source tree. It holds the **auth check command**, the **Planter
+  check script** and the **workbox helper command**. If the user specifies a
+  different helper document in the prompt, use that one instead.
+
+* **workbox setup script** : `workbox-setup.sh` in the directory that holds the
+  **Planter installation guide**, read through the read-only head source tree.
+  It sets up Workbox on this machine. If the user specifies a different setup
+  script in the prompt, use that one instead. It is used only in workbox mode,
+  and only when Workbox is not set up yet.
 
 * **Planter tag** : The `TAG: planter planter-<freshness>` footer that Planter
   writes into the commit message of every CL it creates (e.g., `TAG: planter
@@ -157,13 +211,21 @@ re-uploading).
 1.  **Preserve the Planter tag. Never invent one.**
     * Planter generates the commit message of every migration CL. Commit and
       upload migration CLs with Planter (`scripts/planter_task_add_run.sh`,
-      `planter run --gerrit` or `planter fleet --gerrit`); do not create the
-      commits of new migration CLs yourself.
+      `scripts/planter_workbox_run.sh`, `planter run --gerrit` or `planter fleet
+      --gerrit`); do not create the commits of new migration CLs yourself.
     * When you amend a commit message of a migration CL, keep the **Planter
       tag** exactly as Planter wrote it: copy the line verbatim from the current
       commit message (`git log -1 --format=%B`) or from the CL on Gerrit. Do not
       remove it, move it out of the footer block, or change any character of it.
       It goes right before the `Change-Id:` line.
+    * In workbox mode, the migration CLs are not in the host checkout. Edit
+      their commit messages on Gerrit with `scripts/gerrit_commit_message.sh`,
+      and edit only the body: never change the subject (the first line) or the
+      footers (the last paragraph, e.g., `Test:`, `Bug:`, `Fixed:`, the
+      **Planter tag** and `Change-Id:`). Planter reverts a changed subject and
+      regenerates the `Test:` lines when it uploads the CL again, and the script
+      refuses an edit that changes them. If the subject has an error, do not
+      edit it; report it in the notification instead.
     * Never write a `TAG:` line yourself: do not make up a `<freshness>` value,
       copy one from another CL, or add a `TAG:` line to get past a check. If a
       migration CL has no **Planter tag**, leave it without one and tell the
@@ -178,6 +240,16 @@ re-uploading).
       list them in the "Planter Warnings" section of the notifications (see the
       [Notification Templates](assets/notification_templates.md)). Relay each
       distinct warning once; do not drop a warning because it looks unimportant.
+    * In workbox mode, Planter runs inside the workboxes, so its **Planter
+      warnings** are in the workbox logs (`planter workbox logs <box>`).
+      `build/beads/.agent/skills/e2e_bazel_migration/scripts/planter_workbox_run.sh`
+      collects them from the workboxes of this run and prints them in its
+      warnings block, together with the warnings of its cleanup (e.g., a workbox
+      that could not be destroyed, or the report of its orphan sweep). The
+      Workbox setup
+      (`build/beads/.agent/skills/e2e_bazel_migration/scripts/workbox_preflight.sh
+      setup`) prints the warnings of the **workbox setup script** as `WARN`
+      lines. Relay all of them as **Planter warnings**, in the same way.
     * Do not run the suggested commands yourself unless this skill or the user
       tells you to: they rewrite the user's checkouts (e.g., `jiri update`, `git
       rebase`) or upload machinery for review (`planter upload-machinery`).
@@ -223,14 +295,26 @@ error condition.
 ### Pre-Migration Checks
 
 Refer to `references/pre_migration_checks.md` to verify if the required criteria
-for the Bazel migration are fulfilled.
+for the Bazel migration are fulfilled. It also decides the **execution mode**,
+and in workbox mode checks Workbox and sets it up with the user's consent.
 
   * If this step fails, it's a **STOP** condition.
+  * In workbox mode, if a Workbox step fails (e.g., the **workbox helper
+    command** cannot be found or started, commands cannot run outside the
+    terminal sandbox, Workbox is blocked, a credential for the setup is missing,
+    the **workbox setup script** cannot be found or read or changed after
+    consent, the user declines the setup, the setup fails, or the Gerrit
+    credentials cannot be staged for Workbox), the skill does not stop: it shows
+    the **Workbox fallback warning** and continues in host mode. An out-of-date
+    Planter is a **STOP** condition in every **execution mode**.
 
 ### Workspace Branching
 
-Refer to `references/workspace_branching.md` to ensure you are on the
-**migration branch**.
+Refer to `references/workspace_branching.md` to prepare the Fuchsia checkout for
+the **execution mode**: in host and in-container modes, to ensure you are on the
+**migration branch**; in workbox mode, to check the host checkout without
+changing it (Host Checkout Readiness), because the migrations run in the
+checkouts of the workboxes.
 
   * If this step fails, it's a **STOP** condition.
 
@@ -244,14 +328,27 @@ packages** and split them into **migration groups**.
 ### Bazel Migration and CL Creation
 
 Refer to `references/bazel_migration_planter.md` to migrate the targets within
-the **migration packages**, one CL for each **migration group**.
+the **migration packages**, one CL for each **migration group**, in the
+**execution mode** decided by the Pre-Migration Checks.
 
   * If this step fails because it failed to get the generated CL number, because
     no CL is created for any of several **migration groups**, or because Planter
     is out of date by more than the **Planter freshness limit**, it's a **STOP**
     condition.
+  * In workbox mode, if this step fails because every **migration group** failed
+    to queue or was dropped, it's a **STOP** condition. If it fails because no
+    workbox can be used, because no Planter runner can be started in any
+    workbox, or because another run of this skill holds the Workbox lock for too
+    long, it's a **STOP** condition with the **host-mode rerun hint**.
   * If this step fails because of other reasons, it's a **PLANTER ERROR**
     condition.
+  * In every **execution mode**, if Planter refuses to queue a **migration
+    group** because one of its packages is already claimed by another Planter
+    task (its output contains `is already claimed by task`), drop that
+    **migration group**, probably claimed by another run of this skill. Never
+    change the rows of its packages in the **control table**, in this step or in
+    any later error handling, because they may belong to that other run. List
+    the dropped **migration groups** in the notification.
 
 ## CL Review
 
