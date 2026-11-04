@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "main.h"
+
 #include <lib/abr/abr.h>
 #include <lib/boot-options/boot-options.h>
 #include <stdarg.h>

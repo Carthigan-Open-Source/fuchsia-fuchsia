@@ -27,8 +27,9 @@
 #include <efi/system-table.h>
 #include <efi/types.h>
 #include <fbl/vector.h>
-#include <phys/efi/main.h>
-#include <phys/efi/protocol.h>
+
+#include "main.h"
+#include "protocol.h"
 
 template <>
 inline constexpr const efi_guid& kEfiProtocolGuid<efi_loaded_image_protocol> = LoadedImageProtocol;

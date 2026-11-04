@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_PROTOCOL_H_
-#define ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_PROTOCOL_H_
+#ifndef SRC_FIRMWARE_GIGABOOT_CPP_PROTOCOL_H_
+#define SRC_FIRMWARE_GIGABOOT_CPP_PROTOCOL_H_
 
 #include <lib/fit/result.h>
 
@@ -69,4 +69,4 @@ inline bool EfiHasProtocol(efi_handle handle) {
   return EfiHasProtocol(handle, kEfiProtocolGuid<Protocol>);
 }
 
-#endif  // ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_PROTOCOL_H_
+#endif  // SRC_FIRMWARE_GIGABOOT_CPP_PROTOCOL_H_

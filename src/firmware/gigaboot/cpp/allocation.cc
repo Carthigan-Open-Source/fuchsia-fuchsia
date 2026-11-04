@@ -13,14 +13,17 @@
 
 #include <efi/boot-services.h>
 #include <fbl/algorithm.h>
-#include <phys/efi/main.h>
-#include <phys/efi/page-size.h>
+
+#include "main.h"
+#include "utils.h"
 
 // The phys Allocation type is supported in EFI via AllocatePages/FreePages.
 
 namespace {
 
-constexpr size_t EfiPageCount(size_t bytes) { return (bytes + kEfiPageSize - 1) / kEfiPageSize; }
+using gigaboot::kUefiPageSize;
+
+constexpr size_t EfiPageCount(size_t bytes) { return (bytes + kUefiPageSize - 1) / kUefiPageSize; }
 
 }  // namespace
 
@@ -42,8 +45,8 @@ Allocation Allocation::New(fbl::AllocChecker& ac, memalloc::Type type, size_t si
   alloc.type_ = type;
 
   // If we need larger alignment, allocate extra pages to ensure we can get it.
-  size_t alloc_size = fbl::round_up(size, kEfiPageSize);
-  if (alignment > kEfiPageSize) {
+  size_t alloc_size = fbl::round_up(size, kUefiPageSize);
+  if (alignment > kUefiPageSize) {
     alloc_size += 2 * alignment;
   }
 
@@ -66,7 +69,7 @@ Allocation Allocation::New(fbl::AllocChecker& ac, memalloc::Type type, size_t si
     }
 
     // Trim excess pages after the aligned block.
-    uintptr_t after = aligned_addr + fbl::round_up(size, kEfiPageSize);
+    uintptr_t after = aligned_addr + fbl::round_up(size, kUefiPageSize);
     const size_t pages_after = EfiPageCount(addr + alloc_size - after);
     if (pages_after > 0) {
       status = gEfiSystemTable->BootServices->FreePages(after, pages_after);
@@ -88,7 +91,7 @@ void Allocation::Resize(fbl::AllocChecker& ac, size_t new_size) {
   if (new_pages <= old_pages) {
     if (new_pages < old_pages) {
       const efi_physical_addr addr =
-          reinterpret_cast<uintptr_t>(get()) + (old_pages * kEfiPageSize);
+          reinterpret_cast<uintptr_t>(get()) + (old_pages * kUefiPageSize);
       const size_t free_pages = old_pages - new_pages;
       efi_status status = gEfiSystemTable->BootServices->FreePages(addr, free_pages);
       ZX_ASSERT_MSG(status == EFI_SUCCESS, "FreePages(%#" PRIx64 ", %#zx) -> %#zx", addr,
@@ -124,7 +127,7 @@ void Allocation::Extend(fbl::AllocChecker& ac, size_t new_size) {
   ZX_ASSERT(new_size > size_bytes());
   ZX_DEBUG_ASSERT(type_ != memalloc::Type::kMaxAllocated);
   size_t base_addr = reinterpret_cast<size_t>(data_.data());
-  size_t page_addr = base_addr & ~(kEfiPageSize - 1);
+  size_t page_addr = base_addr & ~(kUefiPageSize - 1);
   size_t extra_bytes = base_addr - page_addr;
 
   size_t new_pages = EfiPageCount(new_size + extra_bytes);
@@ -152,13 +155,13 @@ void Allocation::Extend(fbl::AllocChecker& ac, size_t new_size) {
   ac.arm(size_bytes(), false);
 }
 
-size_t Allocation::PageSize() { return kEfiPageSize; }
+size_t Allocation::PageSize() { return kUefiPageSize; }
 
 // This is where actual deallocation happens.  The destructor just calls this.
 void Allocation::reset() {
   if (!data_.empty()) {
     size_t page_addr = reinterpret_cast<size_t>(data_.data());
-    efi_physical_addr aligned_addr = page_addr & ~(kEfiPageSize - 1);
+    efi_physical_addr aligned_addr = page_addr & ~(kUefiPageSize - 1);
     size_t bytes = size_bytes() + page_addr - aligned_addr;
     efi_status status = gEfiSystemTable->BootServices->FreePages(aligned_addr, EfiPageCount(bytes));
     ZX_ASSERT_MSG(status == EFI_SUCCESS, "FreePages(%#" PRIx64 ", %#zx) -> %#zx", aligned_addr,

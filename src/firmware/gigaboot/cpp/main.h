@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_MAIN_H_
-#define ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_MAIN_H_
+#ifndef SRC_FIRMWARE_GIGABOOT_CPP_MAIN_H_
+#define SRC_FIRMWARE_GIGABOOT_CPP_MAIN_H_
 
 #include <efi/protocol/loaded-image.h>
 #include <efi/system-table.h>
@@ -23,4 +23,4 @@ extern efi_handle gEfiImageHandle;
 extern efi_loaded_image_protocol* gEfiLoadedImage;
 extern efi_system_table* gEfiSystemTable;
 
-#endif  // ZIRCON_KERNEL_PHYS_EFI_INCLUDE_PHYS_EFI_MAIN_H_
+#endif  // SRC_FIRMWARE_GIGABOOT_CPP_MAIN_H_

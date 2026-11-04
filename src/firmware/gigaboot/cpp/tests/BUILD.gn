@@ -23,6 +23,7 @@ test("gigaboot_unittests") {
     # bug is fixed.
     # "network_test.cc",
 
+    "protocol_test.cc",
     "tss2_uefi_tests.cc",
     "utils_test.cc",
   ]

@@ -4,4 +4,4 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-efi_toolchain = "//zircon/kernel/phys/efi:kernel.efi_$current_cpu"
+efi_toolchain = "//src/firmware/gigaboot/cpp:kernel.efi_$current_cpu"

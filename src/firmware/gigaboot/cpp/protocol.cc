@@ -4,11 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include "protocol.h"
+
 #include <stdio.h>
 #include <zircon/assert.h>
 
-#include <phys/efi/main.h>
-#include <phys/efi/protocol.h>
+#include "main.h"
 
 fit::result<efi_status, efi_handle> EfiOpenProtocol(efi_handle handle, const efi_guid& guid) {
   void* ptr = nullptr;

@@ -12,7 +12,8 @@
 #include <efi/protocol/simple-text-output.h>
 #include <efi/system-table.h>
 #include <ktl/span.h>
-#include <phys/efi/main.h>
+
+#include "main.h"
 
 #include <ktl/enforce.h>
 

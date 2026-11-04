@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 import("//src/developer/ffx/build/ffx_action.gni")
-import("//zircon/kernel/phys/efi/toolchain.gni")
+import("//src/firmware/gigaboot/cpp/efi_toolchain.gni")
 
 # Build an "EFI System Partition" target for EFI targets.
 #
