@@ -235,6 +235,36 @@ class IPerfServerLocalTest(unittest.TestCase):
             self.assertEqual(server.port, 5201)
             self.assertEqual(mock_job.call_count, 2)
 
+    @mock.patch("builtins.open")
+    @mock.patch("subprocess.Popen")
+    @mock.patch("libs.proc.job.run")
+    def test_start_decodes_ss_stdout_and_parses_port(
+        self, mock_job: mock.Mock, mock_popen: mock.Mock, _mock_open: mock.Mock
+    ) -> None:
+        mock_proc = mock.Mock()
+        mock_proc.pid = 1234
+        mock_popen.return_value = mock_proc
+        mock_job.return_value.stdout = (
+            b"tcp LISTEN  0 5 127.0.0.1:5202  *:*"
+            b' users:(("iperf3",pid=1234,fd=3))\n'
+        )
+
+        server = IPerfServer(5201)
+        with (
+            mock.patch.object(
+                iperf_server,
+                "_get_port_from_ss_output",
+                wraps=_get_port_from_ss_output,
+            ),
+            mock.patch.object(
+                server, "_get_full_file_path", return_value=MOCK_LOGFILE_PATH
+            ),
+        ):
+            server.start()
+            self.assertTrue(server.started)
+            self.assertEqual(server.port, 5202)
+            server.stop()
+
 
 class IPerfServerOverSshTest(unittest.TestCase):
     """Tests remote IPerfServerOverSsh execution on both Raspi and OpenWrt-One."""

@@ -4,9 +4,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Blanket ignores to enable mypy in Antlion
-# mypy: disable-error-code="no-untyped-def"
-
 import json
 import logging
 import math
@@ -16,7 +13,7 @@ import shlex
 import subprocess
 import threading
 import time
-from typing import IO
+from typing import IO, Any
 
 from libs import ip_utils
 from libs.commands import nmcli
@@ -96,7 +93,9 @@ def get_info(
 
 
 class IPerfResult(object):
-    def __init__(self, result_path, reporting_speed_units="Mbytes"):
+    def __init__(
+        self, result_path: str, reporting_speed_units: str = "Mbytes"
+    ) -> None:
         """Loads iperf result from file.
 
         Loads iperf result from JSON formatted server log. File can be accessed
@@ -126,7 +125,7 @@ class IPerfResult(object):
                     lines = f.readlines()[1:]
                     self.result = json.loads("".join(lines))
 
-    def _has_data(self):
+    def _has_data(self) -> bool:
         """Checks if the iperf result has valid throughput data.
 
         Returns:
@@ -164,16 +163,16 @@ class IPerfResult(object):
             speed_divisor = speed_divisor * GIGABITS
         return network_speed_in_bits_per_second / speed_divisor
 
-    def get_json(self):
+    def get_json(self) -> dict[str, Any]:
         """Returns the raw json output from iPerf."""
         return self.result
 
     @property
-    def error(self):
+    def error(self) -> str | None:
         return self.result.get("error", None)
 
     @property
-    def avg_rate(self):
+    def avg_rate(self) -> float | None:
         """Average UDP rate in MB/s over the entire run.
 
         This is the average UDP rate observed at the terminal the iperf result
@@ -188,7 +187,7 @@ class IPerfResult(object):
         return self._get_reporting_speed(bps)
 
     @property
-    def avg_receive_rate(self):
+    def avg_receive_rate(self) -> float | None:
         """Average receiving rate in MB/s over the entire run.
 
         This data may not exist if iperf was interrupted. If the result is not
@@ -200,7 +199,7 @@ class IPerfResult(object):
         return self._get_reporting_speed(bps)
 
     @property
-    def avg_send_rate(self):
+    def avg_send_rate(self) -> float | None:
         """Average sending rate in MB/s over the entire run.
 
         This data may not exist if iperf was interrupted. If the result is not
@@ -212,7 +211,7 @@ class IPerfResult(object):
         return self._get_reporting_speed(bps)
 
     @property
-    def instantaneous_rates(self):
+    def instantaneous_rates(self) -> list[float] | None:
         """Instantaneous received rate in MB/s over entire run.
 
         This data may not exist if iperf was interrupted. If the result is not
@@ -227,7 +226,7 @@ class IPerfResult(object):
         return intervals
 
     @property
-    def std_deviation(self):
+    def std_deviation(self) -> float | None:
         """Standard deviation of rates in MB/s over entire run.
 
         This data may not exist if iperf was interrupted. If the result is not
@@ -235,7 +234,7 @@ class IPerfResult(object):
         """
         return self.get_std_deviation(0)
 
-    def get_std_deviation(self, iperf_ignored_interval):
+    def get_std_deviation(self, iperf_ignored_interval: int) -> float | None:
         """Standard deviation of rates in MB/s over entire run.
 
         This data may not exist if iperf was interrupted. If the result is not
@@ -251,11 +250,10 @@ class IPerfResult(object):
         Returns:
             The standard deviation.
         """
-        if not self._has_data():
+        rates = self.instantaneous_rates
+        if rates is None:
             return None
-        instantaneous_rates = self.instantaneous_rates[
-            iperf_ignored_interval:-1
-        ]
+        instantaneous_rates = rates[iperf_ignored_interval:-1]
         avg_rate = math.fsum(instantaneous_rates) / len(instantaneous_rates)
         sqd_deviations = [
             (rate - avg_rate) ** 2 for rate in instantaneous_rates
@@ -273,7 +271,7 @@ class IPerfServerBase(object):
 
     __log_file_lock = threading.Lock()
 
-    def __init__(self, port: int):
+    def __init__(self, port: int) -> None:
         self._port = port
         # TODO(markdr): We shouldn't be storing the log files in an array like
         # this. Nobody should be reading this property either. Instead, the
@@ -343,11 +341,11 @@ class IPerfServerBase(object):
         return full_out_dir
 
 
-def _get_port_from_ss_output(ss_output, pid):
-    pid = str(pid)
+def _get_port_from_ss_output(ss_output: str, pid: int) -> str:
+    pid_str = str(pid)
     lines = ss_output.split("\n")
     for line in lines:
-        if pid in line:
+        if f"pid={pid_str}" in line:
             # Expected format:
             # tcp LISTEN  0 5 *:<PORT>  *:* users:(("cmd",pid=<PID>,fd=3))
             return line.split()[4].split(":")[-1]
@@ -455,7 +453,9 @@ class IPerfServer(IPerfServerBase):
             try:
                 self._port = int(
                     _get_port_from_ss_output(
-                        job.run("ss -l -p -n | grep iperf").stdout,
+                        job.run("ss -l -p -n | grep iperf").stdout.decode(
+                            "utf-8", errors="replace"
+                        ),
                         self._iperf_process.pid,
                     )
                 )
@@ -499,7 +499,7 @@ class IPerfServerOverSsh(IPerfServerBase):
         test_interface: str,
         use_killall: bool = False,
         ssh_session: connection.SshConnection | None = None,
-    ):
+    ) -> None:
         super().__init__(port)
         self.test_interface = test_interface
         self.hostname = ssh_settings.hostname
