@@ -514,7 +514,7 @@
              path="third_party/openthread"
              remote="https://fuchsia.googlesource.com/third_party/openthread"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="7263f34278be47d561ac805885e76956db1ec7bd"/>
+             revision="dffd417212cd30fe0ba665bab8618559a5c086b8"/>
     <project name="third_party/openweave-core"
              path="third_party/openweave-core"
              remote="https://fuchsia.googlesource.com/third_party/openweave-core"
