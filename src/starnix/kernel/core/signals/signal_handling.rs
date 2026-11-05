@@ -197,7 +197,7 @@ fn send_signal_prio(
     // a `SignalPriority::First` forced signal that skipped `prepare_forced_signal` above) and its
     // delivery action requires interrupting the task.
     let can_deliver = !is_masked || signal_info.as_ref().is_some_and(|info| info.force);
-    let must_interrupt = action.map_or_else(|| true, |action| action.must_interrupt(sigaction));
+    let must_interrupt = action.is_none_or(|action| action.must_interrupt(sigaction));
     if is_queued && can_deliver && must_interrupt {
         // Note that any potential signal handler will be executed before the task returns from the
         // suspend (from the perspective of user space).

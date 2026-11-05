@@ -175,9 +175,8 @@ fn register_cpu_domains(
 pub fn cooling_device_init(kernel: &Kernel, devices: Vec<String>) -> Result<(), Error> {
     let mut registrar = CoolingDeviceRegistrar::new();
     for device_spec in devices.into_iter() {
-        let (device_type, device_param) = device_spec
-            .split_once('=')
-            .map_or_else(|| (device_spec.as_str(), None), |(t, p)| (t, Some(p)));
+        let (device_type, device_param) =
+            device_spec.split_once('=').map_or((device_spec.as_str(), None), |(t, p)| (t, Some(p)));
         match device_type {
             "fcc" => {
                 // TODO(b/460321934): Return errors rather than logging them.
