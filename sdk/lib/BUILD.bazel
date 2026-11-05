@@ -25,6 +25,7 @@ test_suite(
         "//sdk/lib/fidl/cpp/tests/natural_ostream:fidl_cpp_natural_ostream_tests",
         "//sdk/lib/fidl/cpp/tests/natural_types:fidl_cpp_natural_type_api_tests",
         "//sdk/lib/fuchsia-mem-ext/tests:fuchsia-mem-ext-test-package",
+        "//sdk/lib/inspect/contrib/cpp:tests",
         "//sdk/lib/power/state_recorder/rust:power_state_recorder_rust_unittests",
     ],
 )
