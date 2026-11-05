@@ -35,7 +35,7 @@ per-file cmc.fx = file: /tools/cmc/OWNERS
 
 per-file create.fx = file: /tools/create/OWNERS
 
-per-file tests/subcommands/fx_format_code_test = olivernewman@google.com
+per-file tests/subcommands/fx_format_code_test = jcecil@google.com, olivernewman@google.com
 
 per-file tests/subcommands/fx_lint_test = jcecil@google.com
 
