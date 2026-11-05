@@ -2504,6 +2504,8 @@ def collect_non_dep_ast_node_ids(tree):
         "args",
         "cmd",
         "cmd_bash",
+        # bazel2gn copies public_configs to GN; its labels need no Bazel package.
+        "public_configs",
     )
     node_ids = set()
     for call_node in ast.walk(tree):
