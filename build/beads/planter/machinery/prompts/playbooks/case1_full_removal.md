@@ -3,7 +3,9 @@
 Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_package` /
 `fuchsia_package_with_single_component` directory with no GN callers).
 - Convert every GN target to its Bazel equivalent (`fx_package`, `fx_component`,
-  `fx_component_manifest`, `fx_packaged_binary`, `resource`, or library/binary rules) and delete
+  `fx_component_manifest`, `fx_packaged_binary`, `resource`, or library/binary rules; set
+  `package_repository_name = "fuchsia.com"` on any `fx_package` in `//bundles/assembly`
+  `cache_packages`/`flexible_packages`/`on_demand_packages`/`drivers`) and delete
   `BUILD.gn` (`git rm <dir>/BUILD.gn`).
 - With no GN copy left to avoid colliding with, name `fx_package`/`fx_unittest_package` targets
   after the package and omit `package_name` (it defaults to `name`).

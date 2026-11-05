@@ -145,6 +145,15 @@ emit findings to re-litigate rules owned by passing checks:
 
 ## 4. Fuchsia Package, Component & Test Migration Semantics
 1. **`fx_package` & Component Parity**:
+   - **Assembly Package Repository Name (`package_repository_name`)**: Unlike GN `fuchsia_package`
+     (which defaults `repository = "fuchsia.com"`) and `prebuilt_package` (which extracts with
+     `--repository fuchsia.com`), Bazel `fx_package` leaves `package_repository_name` unset by
+     default. When an `fx_package` target is referenced by an `assembly_input_bundle` in
+     `//bundles/assembly/BUILD.bazel` under `cache_packages`, `flexible_packages`,
+     `on_demand_packages`, or `drivers` (or translates a GN `fuchsia_package` with an explicit
+     `repository`), it MUST set `package_repository_name = "fuchsia.com"` (or the GN `repository`
+     value); otherwise product assembly fails with `Unable to create package url: empty repository
+     field`.
    - Verify `fx_component_manifest` sets `component_name` matching GN (`<n>` for
      `fuchsia_component("<n>")`, or `package_name` for `fuchsia_package_with_single_component`),
      `fx_component` / `fx_test_component` do not set `component_name`, and `fx_component_manifest`

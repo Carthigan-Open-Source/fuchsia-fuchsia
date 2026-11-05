@@ -8580,11 +8580,43 @@ _GN_TO_BAZEL_ATTR_EQUIVS = {
 }
 
 
-# Verify fx_package max_severity, @bazel2gn raw attributes/overwrites, or companion manifest attrs
+# Standard Fuchsia GN-to-Bazel rule mappings flagged as unusual by review_diff.
+_VALID_GN_TO_BAZEL_RULE_MAPPINGS = {
+    ("cc_test_executable", "fx_cc_test_binary"),
+    ("cm", "fx_compiled_manifest"),
+    ("cm", "fx_component_manifest"),
+    ("executable", "fx_cc_test_binary"),
+    ("fuchsia_component", "fx_test_component"),
+    ("fuchsia_package_with_single_component", "fx_package"),
+    ("fuchsia_test_component", "fx_component"),
+    ("fuchsia_test_package", "fx_package"),
+    ("rustc_test", "host_rustc_test"),
+    ("test", "fx_cc_test_binary"),
+    ("test", "host_rustc_test"),
+    ("test", "rustc_test"),
+}
+
+
+# Verify fx_package max_severity, unusual rule mappings, @bazel2gn raw attributes/overwrites,
+# or companion manifest attrs.
 def _verify_attr_alignment_waiver(tname, msg, cur_map):
     tinfo = cur_map.get(tname)
     if not tinfo:
         return ""
+    m_unusual_rule = re.search(
+        r"\(Rule & Directives\):\s*Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)",
+        msg,
+    )
+    if m_unusual_rule:
+        gn_rule, bz_rule = m_unusual_rule.group(1), m_unusual_rule.group(2)
+        if (
+            tinfo["rule"] == bz_rule
+            and (gn_rule, bz_rule) in _VALID_GN_TO_BAZEL_RULE_MAPPINGS
+        ):
+            return (
+                f"Verified standard Fuchsia GN-to-Bazel rule mapping on target "
+                f"'{tname}': GN `{gn_rule}` maps to Bazel `{bz_rule}`."
+            )
     m_raw_attr = re.search(
         r"\(Target Attributes\):\s*([A-Za-z_]\w*)\s+in GN not carried over to Bazel",
         msg,
