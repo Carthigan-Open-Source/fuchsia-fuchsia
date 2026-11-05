@@ -62,6 +62,10 @@ if os.path.isfile(bazel_file):
         pass
 
 orig_gn_vis_map = rl.get_orig_gn_visibility_scopes(workdir, target_pkg)
+orig_gn_unrestricted_targets = rl.get_orig_gn_unrestricted_targets(workdir, target_pkg)
+for _a_name, _a_actual in alias_map.items():
+    if _a_actual in orig_gn_unrestricted_targets and _a_name not in orig_gn_vis_map:
+        orig_gn_unrestricted_targets.add(_a_name)
 excluded_gn_only_references = set()
 env_target_dir = pcl.normalize_target_dir(os.environ.get("PLANTER_TARGET_DIR", ""), workdir)
 
@@ -99,6 +103,8 @@ def rec_vis(rset, is_test_support=False, target_name=None):
         gn_only_pkgs=gn_only_ref_packages,
         non_gn_synced_targets=non_gn_synced_targets,
         workdir=workdir,
+        orig_gn_unrestricted_targets=orig_gn_unrestricted_targets,
+        idk_targets=idk_targets,
     )
 
 print(json.dumps({
@@ -109,7 +115,9 @@ print(json.dumps({
     "recommended_visibility": rec_vis(
         true_rdep_packages,
         is_test_support=is_test_pkg or any(t in testonly_targets for t in bazel_targets),
-        target_name=default_target if default_target in orig_gn_vis_map else None,
+        target_name=default_target
+        if (default_target in orig_gn_vis_map or default_target in orig_gn_unrestricted_targets)
+        else None,
     ),
     "per_target_rdeps": {
         t: sorted({f"//{rl.sanitize_rdep_pkg(p)}" for p in rset})

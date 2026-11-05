@@ -1042,6 +1042,9 @@ for rel_path in sorted(candidate_files):
         workdir, rel_path, change_base
     )
     orig_gn_vis_map = rl.get_orig_gn_visibility_scopes(workdir, pkg_path, change_base)
+    orig_gn_unrestricted_targets = rl.get_orig_gn_unrestricted_targets(
+        workdir, pkg_path, change_base
+    )
     parsed = rl.parse_package_bazel_targets(tree, src_lines)
     var_table = parsed["var_table"]
     exports_files_vis_scopes = collect_exports_files_vis_scopes(tree, var_table, pkg_path)
@@ -1052,6 +1055,9 @@ for rel_path in sorted(candidate_files):
     idk_targets = parsed["idk_targets"]
     bazel2gn_skipped_targets = parsed["bazel2gn_skipped_targets"]
     alias_map = parsed["alias_map"]
+    for _a_name, _a_actual in alias_map.items():
+        if _a_actual in orig_gn_unrestricted_targets and _a_name not in orig_gn_vis_map:
+            orig_gn_unrestricted_targets.add(_a_name)
 
     sym_macro_caller_pkgs = rl.compute_symbolic_macro_caller_pkgs(
         workdir, tree, var_table, pkg_path, bzl_cache=bzl_macro_cache
@@ -1215,10 +1221,46 @@ for rel_path in sorted(candidate_files):
             and len(distinct_areas) >= 2
         ) or is_shard_rule
 
+        is_public_lib_rule = (
+            func_name.startswith("idk_")
+            or func_name.endswith(("_library", "_library_zx", "_headers"))
+            or func_name == "alias"
+        )
+        is_unrestricted_public_lib = (
+            not is_test_rule
+            and target_name not in test_rule_targets
+            and target_name not in package_targets
+            and target_name not in non_gn_synced_targets
+            and target_name not in orig_gn_vis_map
+            and target_name in orig_gn_unrestricted_targets
+            and is_public_lib_rule
+            and (func_name.startswith("idk_") or rl.is_public_sdk_or_ulib_pkg(pkg_path))
+        )
+        allow_unrestricted_gn_subpkgs = (
+            is_unrestricted_public_lib
+            or (
+                not is_test_rule
+                and target_name not in test_rule_targets
+                and target_name not in package_targets
+                and target_name not in orig_gn_vis_map
+                and target_name in orig_gn_unrestricted_targets
+                and len(target_rdeps) > 0
+            )
+        )
         narrow_vis = rl.recommend_narrow_visibility(target_rdeps, pkg_path)
         area_rollup_vis = rl.recommend_area_rollup_visibility(target_rdeps, pkg_path)
         rec_target_vis = rl.recommend_visibility(
-            target_rdeps, pkg_path, is_test_support=allow_broad_test_vis
+            target_rdeps,
+            pkg_path,
+            is_test_support=allow_broad_test_vis,
+            target_name=target_name,
+            orig_gn_vis_map=orig_gn_vis_map,
+            vis_only_pkgs=vis_only_pkgs,
+            gn_only_pkgs=gn_only_pkgs,
+            non_gn_synced_targets=non_gn_synced_targets,
+            workdir=workdir,
+            orig_gn_unrestricted_targets=orig_gn_unrestricted_targets,
+            idk_targets=idk_targets,
         )
         is_globally_used = rl.is_globally_used_target(target_rdeps, pkg_path)
         preserved_gn_vis = (
@@ -1264,6 +1306,28 @@ for rel_path in sorted(candidate_files):
                         "(defaulting to private in Bazel and unrestricted in bazel2gn)."
                     ),
                     f"Add visibility = {json.dumps(rec_target_vis)} to '{target_name}'.",
+                )
+            elif (
+                not preexisting_pkg_default_vis
+                and is_unrestricted_public_lib
+                and target_name not in preexisting_no_vis_targets
+                and target_name not in preexisting_narrow_vis_targets
+            ):
+                emit_finding(
+                    "visibility_tightened_from_gn",
+                    "error",
+                    rel_path,
+                    node.lineno,
+                    (
+                        f"Target '{target_name}' omits 'visibility' (defaulting to package-private), "
+                        f"but its pre-migration target in `{pkg_path}/BUILD.gn` had unrestricted "
+                        "visibility. Do not restrict visibility on SDK or Zircon ulib libraries "
+                        "during migration."
+                    ),
+                    (
+                        f"Set visibility = {json.dumps(['//:__subpackages__'])} on '{target_name}' "
+                        "and re-run fx bazel2gn."
+                    ),
                 )
             elif (
                 not preexisting_pkg_default_vis
@@ -1410,6 +1474,30 @@ for rel_path in sorted(candidate_files):
         has_preexisting_narrow_vis = (
             target_name in preexisting_narrow_vis_targets and len(new_entries) <= 10
         )
+        if (
+            is_unrestricted_public_lib
+            and not has_preexisting_narrow_vis
+            and new_entries
+            and "//:__subpackages__" not in vis_vals
+            and "//visibility:public" not in vis_vals
+        ):
+            emit_finding(
+                "visibility_tightened_from_gn",
+                "error",
+                rel_path,
+                vis_kw.lineno,
+                (
+                    f"Target '{target_name}' narrows visibility to {json.dumps(vis_vals)}, "
+                    f"but its pre-migration target in `{pkg_path}/BUILD.gn` had unrestricted "
+                    "visibility. Do not restrict visibility on SDK or Zircon ulib libraries "
+                    "during migration."
+                ),
+                (
+                    f"Replace visibility on '{target_name}' with {json.dumps(['//:__subpackages__'])} "
+                    "and re-run fx bazel2gn."
+                ),
+            )
+            continue
         sprawling_vis = (
             bool(new_entries)
             and not has_preexisting_narrow_vis
@@ -1611,7 +1699,12 @@ for rel_path in sorted(candidate_files):
                     ),
                 )
             elif val == "//:__subpackages__":
-                if not is_globally_used and not has_macro_injected_rdeps and not allow_broad_test_vis:
+                if (
+                    not is_globally_used
+                    and not has_macro_injected_rdeps
+                    and not allow_broad_test_vis
+                    and not allow_unrestricted_gn_subpkgs
+                ):
                     emit_finding(
                         "disguised_public_visibility",
                         "error",

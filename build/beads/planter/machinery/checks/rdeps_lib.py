@@ -447,7 +447,7 @@ def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
             return None
         scopes = []
         for pat in pats:
-            if pat == "//*":
+            if pat in ("*", "//*"):
                 return None
             if pat.startswith(":"):
                 scopes.append((pkg_norm, "pkg"))
@@ -529,6 +529,118 @@ def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
                 if not unrestricted_fwd:
                     out[tname] = list(scopes)
     return out
+
+
+_GN_NON_LIBRARY_VIS_RULES = frozenset(
+    {
+        "test",
+        "cc_test_executable",
+        "rustc_test",
+        "go_test",
+        "python_host_test",
+        "host_test",
+        "host_test_data",
+        "fuchsia_unittest_package",
+        "fuchsia_test_package",
+        "fuchsia_unittest_component",
+        "fuchsia_test_component",
+        "fuchsia_package",
+        "fuchsia_component",
+        "fuchsia_component_manifest",
+        "fuchsia_package_with_single_component",
+        "resource",
+    }
+)
+
+
+def is_public_sdk_or_ulib_pkg(pkg_path):
+    """Returns True for SDK and Zircon ulib library packages intended for tree-wide callers."""
+    p = (pkg_path or "").strip("/")
+    return p.startswith(("sdk/lib/", "zircon/system/ulib/"))
+
+
+def get_orig_gn_unrestricted_targets(workdir, pkg_path, change_base=None):
+    """Returns set of target names in pre-migration BUILD.gn (above BAZEL2GN SENTINEL)
+    that had unrestricted GN visibility (omitted visibility, `["*"]`/`["//*"]`, or re-exported
+    by an unrestricted group), excluding test/package/component leaf rules.
+    """
+    pkg_norm = (pkg_path or "").strip("/")
+    gn_rel = f"{pkg_norm}/BUILD.gn" if pkg_norm else "BUILD.gn"
+    eff_base = (
+        change_base
+        or os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+        or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+        or "HEAD"
+    )
+    restricted_map = get_orig_gn_visibility_scopes(
+        workdir, pkg_norm, change_base=change_base
+    )
+    unrestricted = set()
+    target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
+    for ref in dict.fromkeys(["origin/main", "HEAD~1", eff_base, "HEAD"]):
+        if not ref:
+            continue
+        try:
+            gn_src = subprocess.check_output(
+                ["git", "-C", workdir, "show", f"{ref}:{gn_rel}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception:
+            continue
+        raw_above, _ = pcl.split_sentinel(gn_src)
+        above_sentinel = re.sub(r"#[^\n]*", "", raw_above)
+        tmpl_restricted = set()
+        target_blocks = []
+        for m in target_re.finditer(above_sentinel):
+            tmpl_kind, tname = m.group(1), m.group(2)
+            close_idx = pcl.find_closing_delim(
+                above_sentinel, m.end() - 1, "{", "}"
+            )
+            tbody = above_sentinel[m.end() : close_idx]
+            if tmpl_kind == "template":
+                if not re.search(r"\bvisibility\s*\+=", tbody):
+                    vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
+                    if vm:
+                        pats = re.findall(r'"([^"]+)"', vm.group(1))
+                        if (
+                            pats
+                            and "*" not in pats
+                            and "//*" not in pats
+                            and "$" not in vm.group(1)
+                        ):
+                            tmpl_restricted.add(tname)
+                continue
+            target_blocks.append((tmpl_kind, tname, tbody))
+        for tmpl_kind, tname, tbody in target_blocks:
+            if tmpl_kind in _GN_NON_LIBRARY_VIS_RULES:
+                continue
+            if tmpl_kind == "group" and tname in (
+                "tests",
+                "benchmarks",
+                "hermetic_tests",
+            ):
+                continue
+            if tname in restricted_map:
+                continue
+            has_plus_eq = bool(re.search(r"\bvisibility\s*\+=", tbody))
+            vm = re.search(r"\bvisibility\s*=\s*\[([^\]]*)\]", tbody)
+            is_unrestricted = False
+            if has_plus_eq:
+                is_unrestricted = True
+            elif vm:
+                pats = re.findall(r'"([^"]+)"', vm.group(1))
+                if "*" in pats or "//*" in pats:
+                    is_unrestricted = True
+            elif tmpl_kind not in tmpl_restricted:
+                is_unrestricted = True
+            if is_unrestricted:
+                unrestricted.add(tname)
+                if tmpl_kind == "zx_library" and tname == "lib" and pkg_norm:
+                    pkg_leaf = os.path.basename(pkg_norm)
+                    if pkg_leaf not in restricted_map:
+                        unrestricted.add(pkg_leaf)
+    return unrestricted - set(restricted_map.keys())
 
 
 def get_preserved_gn_visibility(
@@ -632,6 +744,8 @@ def recommend_visibility(
     gn_only_pkgs=(),
     non_gn_synced_targets=(),
     workdir=None,
+    orig_gn_unrestricted_targets=None,
+    idk_targets=(),
 ):
     pkg_norm = (pkg_path or "").strip("/")
     pkgs = sorted(
@@ -643,6 +757,14 @@ def recommend_visibility(
     )
     narrow = recommend_narrow_visibility(pkgs, pkg_norm)
     globally_used = is_globally_used_target(pkgs, pkg_norm)
+    if (
+        target_name
+        and target_name not in non_gn_synced_targets
+        and orig_gn_unrestricted_targets
+        and target_name in orig_gn_unrestricted_targets
+        and (target_name in idk_targets or is_public_sdk_or_ulib_pkg(pkg_norm))
+    ):
+        return ["//:__subpackages__"]
     if target_name and not globally_used and orig_gn_vis_map and workdir:
         preserved = get_preserved_gn_visibility(
             workdir,
