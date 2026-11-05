@@ -231,14 +231,8 @@ pub struct HostRealm {
 }
 
 impl HostRealm {
-    pub async fn create(test_component: String) -> Result<Self, Error> {
-        Self::create_with_candidates([test_component]).await
-    }
-
     /// Creates a [`HostRealm`] containing `bt-hci-virtual` and a `bt-host` collection.
-    pub async fn create_with_candidates(
-        _test_components: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Result<Self, Error> {
+    pub async fn create() -> Result<Self, Error> {
         let builder = RealmBuilder::new().await?;
 
         let bt_hci_virtual = builder

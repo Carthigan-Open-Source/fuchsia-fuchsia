@@ -57,7 +57,7 @@ pub struct CoreRealm {
 }
 
 impl CoreRealm {
-    pub async fn create(_test_component: String) -> Result<Self, Error> {
+    pub async fn create() -> Result<Self, Error> {
         let builder = RealmBuilder::new().await?;
 
         // Create the components within CoreRealm
