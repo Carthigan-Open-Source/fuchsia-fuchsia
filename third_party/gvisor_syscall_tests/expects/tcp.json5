@@ -110,6 +110,9 @@
 
                 // Fuchsia does not implement IP_MTU_DISCOVER socket option.
                 "AllInetTests/SimpleTcpSocketTest.SetUnsupportedPMTUDISC/*",
+
+                // TODO(https://fxbug.dev/507936011): Support TCP_CORK, TCP_DEFER_ACCEPT, and TCP_WINDOW_CLAMP.
+                "AllInetTests/TcpSocketTest.IntegerOptGetsockoptSmallBuffer/*",
             ],
         },
     ],
