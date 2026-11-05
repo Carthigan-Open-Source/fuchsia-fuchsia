@@ -3560,6 +3560,11 @@ async fn main() {
     )
     .expect("Failed to initialize wlanix logs");
     let config = wlanix_config::Config::take_from_startup_handle();
+    // Enable redaction of BSSIDs/MAC addresses/SSIDs in logs and Inspect before anything
+    // else can log them. `enable()` installs masking synchronously; the returned future
+    // fetches the per-boot salt and is driven alongside the other futures in `main_fut`.
+    let redactor_fut =
+        future::OptionFuture::from(config.redact_network_identifiers.then(redactor_client::enable));
     info!("Starting Wlanix (power_framework_enabled: {})", config.power_framework_enabled);
 
     // Register for suspend/resume events
@@ -3691,7 +3696,8 @@ async fn main() {
                     Arc::clone(&log_throttler),
                     Arc::clone(&scheduled_scan_controller),
                 ),
-                serve_phy_events(phy_events_proxy, wifi_state)
+                serve_phy_events(phy_events_proxy, wifi_state),
+                redactor_fut.map(Ok),
             )
             .map(|_| ())
         }

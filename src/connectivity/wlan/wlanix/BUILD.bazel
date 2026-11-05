@@ -103,6 +103,7 @@ rustc_binary(
         "//src/connectivity/wlan/lib/ieee80211",
         "//src/connectivity/wlan/lib/power_manager",
         "//src/connectivity/wlan/lib/telemetry:wlan-telemetry",
+        "//src/diagnostics/lib/redactor_client",
         "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/diagnostics/log/rust",
