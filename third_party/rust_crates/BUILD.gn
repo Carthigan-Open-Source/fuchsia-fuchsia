@@ -11848,7 +11848,7 @@ rustc_library("icu_collections-v2_3_0") {
   deps += [ ":utf8_iter-v1_0_4" ]
   deps += [ ":yoke-v0_8_4" ]
   deps += [ ":zerofrom-v0_1_8" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -11884,7 +11884,7 @@ rustc_library("icu_locale_core-v2_3_0") {
   deps += [ ":litemap-v0_8_3" ]
   deps += [ ":tinystr-v0_8_4" ]
   deps += [ ":writeable-v0_6_4" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -11922,7 +11922,7 @@ rustc_library("icu_normalizer-v2_3_0") {
   deps += [ ":icu_properties-v2_3_0" ]
   deps += [ ":icu_provider-v2_3_1" ]
   deps += [ ":smallvec-v1_16_3" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -11992,7 +11992,7 @@ rustc_library("icu_properties-v2_3_0") {
   deps += [ ":icu_properties_data-v2_3_0" ]
   deps += [ ":icu_provider-v2_3_1" ]
   deps += [ ":zerotrie-v0_2_5" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -12061,7 +12061,7 @@ rustc_library("icu_provider-v2_3_1") {
   deps += [ ":yoke-v0_8_4" ]
   deps += [ ":zerofrom-v0_1_8" ]
   deps += [ ":zerotrie-v0_2_5" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -16535,7 +16535,7 @@ rustc_library("potential_utf-v0_1_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -23131,7 +23131,7 @@ rustc_library("tinystr-v0_8_4") {
 
   deps = []
   deps += [ ":displaydoc-v0_2_7($host_toolchain)" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -26519,7 +26519,7 @@ rustc_library("zerotrie-v0_2_5") {
   deps += [ ":displaydoc-v0_2_7($host_toolchain)" ]
   deps += [ ":yoke-v0_8_4" ]
   deps += [ ":zerofrom-v0_1_8" ]
-  deps += [ ":zerovec-v0_11_8" ]
+  deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
 
@@ -26538,15 +26538,15 @@ rustc_library("zerotrie-v0_2_5") {
   applicable_licenses = [ ":zerotrie-v0_2_5.license" ]
 }
 
-license("zerovec-v0_11_8.license") {
+license("zerovec-v0_11_9.license") {
   public_package_name = "zerovec"
-  license_files = [ "//third_party/rust_crates/vendor/zerovec-0.11.8/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/zerovec-0.11.9/LICENSE" ]
 }
 
-rustc_library("zerovec-v0_11_8") {
+rustc_library("zerovec-v0_11_9") {
   crate_name = "zerovec"
-  source_root = "//third_party/rust_crates/vendor/zerovec-0.11.8/src/lib.rs"
-  output_name = "zerovec-27f5328ac35f1024"
+  source_root = "//third_party/rust_crates/vendor/zerovec-0.11.9/src/lib.rs"
+  output_name = "zerovec-f20eb210f98b0ecb"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26556,14 +26556,14 @@ rustc_library("zerovec-v0_11_8") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":yoke-v0_8_4" ]
   deps += [ ":zerofrom-v0_1_8" ]
-  deps += [ ":zerovec-derive-v0_11_6($host_toolchain)" ]
+  deps += [ ":zerovec-derive-v0_11_7($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=27f5328ac35f1024",
-    "-Cextra-filename=-27f5328ac35f1024",
+    "-Cmetadata=f20eb210f98b0ecb",
+    "-Cextra-filename=-f20eb210f98b0ecb",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"yoke\"",
@@ -26571,20 +26571,20 @@ rustc_library("zerovec-v0_11_8") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerovec-v0_11_8.license" ]
+  applicable_licenses = [ ":zerovec-v0_11_9.license" ]
 }
 
-license("zerovec-derive-v0_11_6.license") {
+license("zerovec-derive-v0_11_7.license") {
   public_package_name = "zerovec_derive"
   license_files =
-      [ "//third_party/rust_crates/vendor/zerovec-derive-0.11.6/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/zerovec-derive-0.11.7/LICENSE" ]
 }
 
-rustc_macro("zerovec-derive-v0_11_6") {
+rustc_macro("zerovec-derive-v0_11_7") {
   crate_name = "zerovec_derive"
   source_root =
-      "//third_party/rust_crates/vendor/zerovec-derive-0.11.6/src/lib.rs"
-  output_name = "zerovec_derive-c38cf52f7d4edd8a"
+      "//third_party/rust_crates/vendor/zerovec-derive-0.11.7/src/lib.rs"
+  output_name = "zerovec_derive-a6b7ffc0456141f"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26599,13 +26599,13 @@ rustc_macro("zerovec-derive-v0_11_6") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c38cf52f7d4edd8a",
-    "-Cextra-filename=-c38cf52f7d4edd8a",
+    "-Cmetadata=a6b7ffc0456141f",
+    "-Cextra-filename=-a6b7ffc0456141f",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerovec-derive-v0_11_6.license" ]
+  applicable_licenses = [ ":zerovec-derive-v0_11_7.license" ]
 }
 
 license("zip-v9_0_5.license") {

@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "zerovec",
     package_url = "https://github.com/unicode-org/icu4x",
-    package_version = "0.11.8",
+    package_version = "0.11.9",
 )
 
 license(
@@ -56,7 +56,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2021",
     proc_macro_deps = [
-        "//third_party/rust_crates/vendor/zerovec-derive-0.11.6:zerovec_derive",
+        "//third_party/rust_crates/vendor/zerovec-derive-0.11.7:zerovec_derive",
     ],
     rustc_flags = [
         "--cap-lints=allow",
@@ -76,7 +76,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.11.8",
+    version = "0.11.9",
     deps = [
         "//third_party/rust_crates/vendor/yoke-0.8.4:yoke",
         "//third_party/rust_crates/vendor/zerofrom-0.1.8:zerofrom",
