@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <fidl/fuchsia.kernel/cpp/fidl.h>
 #include <fidl/fuchsia.process.lifecycle/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
@@ -198,7 +197,7 @@ int main() {
   component.AddPublicService(
       main_service->GetHandler<fuchsia_feedback::CrashReportingProductRegister>());
   component.AddPublicService(main_service->GetHandler<fuchsia_feedback::ComponentDataRegister>());
-  component.AddPublicService(main_service->GetHandler<fuchsia::feedback::DataProvider>());
+  component.AddPublicService(main_service->GetHandler<fuchsia_feedback::DataProvider>());
 
   component.RunLoop();
   return EXIT_SUCCESS;

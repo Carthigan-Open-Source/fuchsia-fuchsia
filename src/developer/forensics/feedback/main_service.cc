@@ -198,9 +198,10 @@ MainService::GetHandler<fuchsia_feedback::ComponentDataRegister>() {
 }
 
 template <>
-::fidl::InterfaceRequestHandler<fuchsia::feedback::DataProvider> MainService::GetHandler() {
-  return [this](::fidl::InterfaceRequest<fuchsia::feedback::DataProvider> request) {
-    data_provider_bindings_.AddBinding(std::move(request));
+::fidl::ProtocolHandler<fuchsia_feedback::DataProvider>
+MainService::GetHandler<fuchsia_feedback::DataProvider>() {
+  return [this](::fidl::ServerEnd<fuchsia_feedback::DataProvider> server_end) {
+    data_provider_bindings_.AddBinding(std::move(server_end));
   };
 }
 

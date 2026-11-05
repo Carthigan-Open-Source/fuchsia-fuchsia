@@ -417,7 +417,6 @@ cc_test_executable("main_service_unittest_exe") {
 
   deps = [
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
     "//src/developer/forensics/feedback:main_service",
     "//src/developer/forensics/feedback/reboot_log",
     "//src/developer/forensics/testing:gtest_with_syslog_main",

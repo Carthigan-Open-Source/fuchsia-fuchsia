@@ -5,7 +5,6 @@
 #include "src/developer/forensics/feedback/main_service.h"
 
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -67,7 +66,7 @@ class MainServiceTest : public UnitTestFixture {
     AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReporter>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReportingProductRegister>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::ComponentDataRegister>());
-    AddHandler(main_service_.GetHandler<fuchsia::feedback::DataProvider>());
+    AddHandler(main_service_.GetHandler<fuchsia_feedback::DataProvider>());
   }
 
  private:
@@ -201,8 +200,11 @@ TEST_F(MainServiceTest, FeedbackData) {
                       endpoints->server.TakeChannel());
   fidl::Client component_data_client(std::move(endpoints->client), dispatcher());
 
-  fuchsia::feedback::DataProviderPtr data_provider_ptr_;
-  services()->Connect(data_provider_ptr_.NewRequest(dispatcher()));
+  zx::result data_provider_endpoints = fidl::CreateEndpoints<fuchsia_feedback::DataProvider>();
+  ASSERT_TRUE(data_provider_endpoints.is_ok());
+  services()->Connect(fidl::DiscoverableProtocolName<fuchsia_feedback::DataProvider>,
+                      data_provider_endpoints->server.TakeChannel());
+  fidl::Client data_provider_client(std::move(data_provider_endpoints->client), dispatcher());
 
   bool component_data_called = false;
   component_data_client->Upsert(fuchsia_feedback::ComponentData{})
@@ -212,12 +214,13 @@ TEST_F(MainServiceTest, FeedbackData) {
         component_data_called = true;
       });
 
-  fuchsia::feedback::GetSnapshotParameters snapshot_params;
-  snapshot_params.set_collection_timeout_per_data(0u);
+  fuchsia_feedback::GetSnapshotParameters snapshot_params;
+  snapshot_params.collection_timeout_per_data(0);
   bool data_provider_called = false;
-  data_provider_ptr_->GetSnapshot(
-      std::move(snapshot_params),
-      [&data_provider_called](fuchsia::feedback::Snapshot) { data_provider_called = true; });
+  data_provider_client->GetSnapshot(std::move(snapshot_params))
+      .Then([&data_provider_called](fidl::Result<fuchsia_feedback::DataProvider::GetSnapshot>&) {
+        data_provider_called = true;
+      });
 
   RunLoopUntilIdle();
   EXPECT_TRUE(component_data_called);
@@ -234,7 +237,7 @@ TEST_F(MainServiceTest, FeedbackData) {
                              })));
 
   component_data_client = {};
-  data_provider_ptr_.Unbind();
+  data_provider_client = {};
 
   RunLoopUntilIdle();
   EXPECT_THAT(InspectTree(), ChildrenMatch(IsSupersetOf({
