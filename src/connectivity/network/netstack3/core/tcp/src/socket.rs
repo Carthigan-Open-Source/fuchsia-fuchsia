@@ -4562,10 +4562,10 @@ where
                     }
                     TcpSocketStateInner::Bound(BoundState { addr, .. }) => {
                         let BoundInfo { addr, port, device } = I::get_bound_info(addr);
-                        let local = addr.map_or_else(
-                            || ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS),
-                            |addr| maybe_zoned(addr.addr(), &device).into(),
-                        );
+                        let local = addr
+                            .map_or(ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS), |addr| {
+                                maybe_zoned(addr.addr(), &device).into()
+                            });
                         node.record_local_socket_addr::<N, _, _, _>(Some((local, port)));
                         node.record_remote_socket_addr::<N, I::Addr, _, NonZeroU16>(None);
                     }
@@ -4573,10 +4573,10 @@ where
                         addr, accept_queue, backlog, ..
                     }) => {
                         let BoundInfo { addr, port, device } = I::get_bound_info(addr);
-                        let local = addr.map_or_else(
-                            || ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS),
-                            |addr| maybe_zoned(addr.addr(), &device).into(),
-                        );
+                        let local = addr
+                            .map_or(ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS), |addr| {
+                                maybe_zoned(addr.addr(), &device).into()
+                            });
                         node.record_local_socket_addr::<N, _, _, _>(Some((local, port)));
                         node.record_remote_socket_addr::<N, I::Addr, _, NonZeroU16>(None);
                         node.record_child("AcceptQueue", |node| {

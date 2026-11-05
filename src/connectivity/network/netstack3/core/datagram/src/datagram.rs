@@ -317,10 +317,9 @@ impl<I: IpExt, D: WeakDeviceIdentifier, S: DatagramSocketSpec> SocketState<I, D,
             SocketInfo::Unbound => (None, None),
             SocketInfo::Listener(ListenerInfo { local_ip, local_identifier }) => (
                 Some((
-                    local_ip.map_or_else(
-                        || ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS),
-                        |addr| addr.into_inner_without_witness(),
-                    ),
+                    local_ip.map_or(ZonedAddr::Unzoned(I::UNSPECIFIED_ADDRESS), |addr| {
+                        addr.into_inner_without_witness()
+                    }),
                     local_identifier,
                 )),
                 None,
