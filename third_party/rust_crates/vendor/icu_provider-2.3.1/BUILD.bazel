@@ -79,7 +79,7 @@ rust_library(
     deps = [
         "//third_party/rust_crates/vendor/icu_locale_core-2.3.0:icu_locale_core",
         "//third_party/rust_crates/vendor/writeable-0.6.4:writeable",
-        "//third_party/rust_crates/vendor/yoke-0.8.3:yoke",
+        "//third_party/rust_crates/vendor/yoke-0.8.4:yoke",
         "//third_party/rust_crates/vendor/zerofrom-0.1.8:zerofrom",
         "//third_party/rust_crates/vendor/zerotrie-0.2.5:zerotrie",
         "//third_party/rust_crates/vendor/zerovec-0.11.8:zerovec",
