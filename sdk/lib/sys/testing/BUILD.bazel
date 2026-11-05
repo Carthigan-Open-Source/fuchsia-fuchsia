@@ -34,6 +34,12 @@ exports_files(
 )
 
 cml_shard(
+    name = "gtest_runner.shard",
+    shard = "gtest_runner.shard.cml",
+    visibility = ["//src/devices/block/tests/rpmb-integration-test:__pkg__"],
+)
+
+cml_shard(
     name = "rust_test_runner.shard",
     shard = "rust_test_runner.shard.cml",
     visibility = ["//src/media/haptics:__pkg__"],
