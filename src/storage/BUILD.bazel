@@ -14,6 +14,7 @@ test_suite(
     tests = [
         "//src/storage/benchmarks:storage-benchmarks-framework-tests",
         "//src/storage/conformance:tests",
+        "//src/storage/erofs/serializer:tests",
         "//src/storage/fxfs/remote_volume:fxfs-remote-volume-tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
         "//src/storage/lib/key-bag:key-bag-tests",
