@@ -74,10 +74,8 @@ fuchsia_package("vtc-test") {
 
 fuchsia_test_package("agis-test") {
   test_components = [ ":test" ]
-  deps = [
-    ":agis-cmp",
-    "//src/connectivity/network/netstack3:component-debug",
-  ]
+  deps = [ ":agis-cmp" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
 }
 
 fuchsia_package("agis") {
