@@ -59,6 +59,7 @@ if (is_host) {
       ":*",
       "//scripts/lib/fx_cmd:*",
       "//scripts/lib/package_server:*",
+      "//tools/devshell/python/status:*",
     ]
   }
 }

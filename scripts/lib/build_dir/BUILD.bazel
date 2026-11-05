@@ -20,5 +20,6 @@ py_library(
     visibility = [
         "//scripts/lib/fx_cmd:__pkg__",
         "//scripts/lib/package_server:__pkg__",
+        "//tools/devshell/python/status:__pkg__",
     ],
 )
