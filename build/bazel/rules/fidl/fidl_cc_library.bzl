@@ -293,7 +293,7 @@ def fidl_cpp_family(
         _testing_headers_wrapper(
             name = cpp_testing_headers_name,
             generated_fidl_cc_bindings = ":%s" % cpp_codegen_name,
-            testonly = testonly,
+            testonly = True,
         )
 
         testing_suffix = "testing"
@@ -308,7 +308,7 @@ def fidl_cpp_family(
             additional_deps = [":%s" % cpp_lib_name],
             extra_dep_suffix = testing_suffix,
             target_compatible_with = ["@platforms//os:fuchsia"],
-            testonly = testonly,
+            testonly = True,
             visibility = visibility,
         )
 
