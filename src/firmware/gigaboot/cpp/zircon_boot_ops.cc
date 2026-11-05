@@ -6,7 +6,7 @@
 #include <lib/zircon_boot/zircon_boot.h>
 #include <stdio.h>
 
-#include <phys/boot-zbi.h>
+#include <phys/boot-zbi/boot-zbi.h>
 
 #include "backends.h"
 #include "boot_zbi_items.h"
