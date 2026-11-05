@@ -28,6 +28,7 @@ test_suite(
         "//src/connectivity/bluetooth/lib/bt-map:tests",
         "//src/connectivity/bluetooth/lib/bt-obex:tests",
         "//src/connectivity/bluetooth/lib/bt-obex/objects:tests",
+        "//src/connectivity/bluetooth/lib/bt-repl:tests",
         "//src/connectivity/bluetooth/lib/bt-rfcomm:tests",
         "//src/connectivity/bluetooth/lib/fuchsia-audio-device:tests",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth:tests",
