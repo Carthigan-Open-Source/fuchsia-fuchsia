@@ -116,6 +116,7 @@ test_suite(
         "//src/developer/ffx/plugins/profile/cpu/load:ffx_cpu_load_test",
         "//src/developer/ffx/plugins/profile/gpu/usage:ffx_gpu_usage_args_test",
         "//src/developer/ffx/plugins/profile/gpu/usage:ffx_gpu_usage_test",
+        "//src/developer/ffx/plugins/profile/memory:ffx_profile_memory_test",
         "//src/developer/ffx/plugins/profile/memory/components:ffx_profile_memory_components_test",
         "//src/developer/ffx/plugins/profile/memory/signal:ffx_profile_memory_signal_args_test",
         "//src/developer/ffx/plugins/profile/network/activity:ffx_network_activity_args_test",

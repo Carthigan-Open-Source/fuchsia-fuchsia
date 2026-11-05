@@ -95,6 +95,7 @@ package_group(
         "//src/developer/ffx/plugins/platform/preflight",
         "//src/developer/ffx/plugins/profile/cpu/load",
         "//src/developer/ffx/plugins/profile/gpu/usage",
+        "//src/developer/ffx/plugins/profile/memory",
         "//src/developer/ffx/plugins/profile/network/activity",
         "//src/developer/ffx/plugins/profile/temperature/logger",
         "//src/developer/ffx/plugins/sdk",
