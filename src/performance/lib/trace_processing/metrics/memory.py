@@ -31,8 +31,9 @@ _MEMORY_MANAGEMENT_THREAD_NAMES = frozenset(
     )
 )
 
+_KERNEL_EVENT_BASIC = "kmem_stats_a"
 _KERNEL_EVENT_NAMES = (
-    "kmem_stats_a",
+    _KERNEL_EVENT_BASIC,
     "kmem_stats_b",
     "kmem_stats_compression",
     "memory_stall",
@@ -104,6 +105,17 @@ _STRUCTURED_METRIC_NAMES = {
 
 _MANAGEMENT_STRUCTURED_METRIC_NAME = _StructuredMetricName(
     "Memory/System/ManagementTime", metrics.Unit.milliseconds
+)
+
+# Fields from `zx_info_kmem_stats` composing the total kernel private memory.
+_KERNEL_PRIVATE_MEMORY_FIELDS = (
+    "wired_bytes",
+    "total_heap_bytes",
+    "mmu_overhead_bytes",
+    "ipc_bytes",
+    "cache_bytes",
+    "slab_bytes",
+    "other_bytes",
 )
 
 
@@ -269,6 +281,7 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
         series_by_name = collections.defaultdict(list)
         read_durations: list[int | float] = []
         dirty_durations: list[int | float] = []
+        private_memory_series = []
 
         for process in model.processes:
             for thread in process.threads:
@@ -282,6 +295,19 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
                                 series_by_name[name].append(
                                     (event.start, value)
                                 )
+                        if event.name == _KERNEL_EVENT_BASIC and all(
+                            field in event.args
+                            for field in _KERNEL_PRIVATE_MEMORY_FIELDS
+                        ):
+                            private_memory_series.append(
+                                (
+                                    event.start,
+                                    sum(
+                                        event.args[field]
+                                        for field in _KERNEL_PRIVATE_MEMORY_FIELDS
+                                    ),
+                                )
+                            )
                     elif (
                         isinstance(event, trace_model.DurationEvent)
                         and event.name == "page_request_wait"
@@ -299,6 +325,19 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
                             )
 
         results = []
+        if private_memory_series:
+            results.extend(
+                trace_utils.standard_metrics_set(
+                    values=_gauges_metrics_values(private_memory_series),
+                    label_prefix="Memory/Kernel/TotalPrivate",
+                    unit=metrics.Unit.bytes,
+                    doc_prefix=(
+                        "Total bytes used by Kernel "
+                        f"({', '.join(_KERNEL_PRIVATE_MEMORY_FIELDS)})"
+                    ),
+                )
+            )
+
         for name, series in series_by_name.items():
             if name in _CUMULATIVE_METRIC_NAMES:
                 values = [_cumulative_metrics_value(series)[0]]

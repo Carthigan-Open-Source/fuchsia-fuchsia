@@ -250,6 +250,96 @@ class MemoryTest(unittest.TestCase):
             ],
         )
 
+    def test_process_kernel_private_memory_metrics(self) -> None:
+        events: list[trace_model.Event] = [
+            trace_model.CounterEvent.consume_dict(
+                {
+                    "cat": "memory:kernel",
+                    "name": "kmem_stats_a",
+                    "pid": 1,
+                    "tid": 2,
+                    "ts": 500000 + i,
+                    "args": {
+                        "wired_bytes": 20 + i,
+                        "total_heap_bytes": 30 + i,
+                        "mmu_overhead_bytes": 40 + i,
+                        "ipc_bytes": 50 + i,
+                        "cache_bytes": 60 + i,
+                        "slab_bytes": 70 + i,
+                        "other_bytes": 80 + i,
+                    },
+                }
+            )
+            for i in range(100)
+        ]
+        model = trace_model.Model(
+            [
+                trace_model.Process(
+                    1, "MemoryData", [trace_model.Thread(2, "Fake", events)]
+                )
+            ],
+            {},
+        )
+        metrics = memory.MemoryMetricsProcessor().process_metrics(model)
+        doc_prefix = (
+            "Total bytes used by Kernel "
+            "(wired_bytes, total_heap_bytes, mmu_overhead_bytes, "
+            "ipc_bytes, cache_bytes, slab_bytes, other_bytes)"
+        )
+        self.assertEqual(
+            list(metrics)[:8],
+            [
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateP5",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(384.65,),
+                    doc=f"{doc_prefix}, 5th percentile",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateP25",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(523.25,),
+                    doc=f"{doc_prefix}, 25th percentile",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateP50",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(696.5,),
+                    doc=f"{doc_prefix}, 50th percentile",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateP75",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(869.75,),
+                    doc=f"{doc_prefix}, 75th percentile",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateP95",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(1008.3500000000001,),
+                    doc=f"{doc_prefix}, 95th percentile",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateMin",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(350,),
+                    doc=f"{doc_prefix}, minimum",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateMax",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(1043,),
+                    doc=f"{doc_prefix}, maximum",
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/Kernel/TotalPrivateAverage",
+                    unit=reporting_metrics.Unit.bytes,
+                    values=(696.5,),
+                    doc=f"{doc_prefix}, mean",
+                ),
+            ],
+        )
+
     def test_process_freeform_metrics(self) -> None:
         processor = memory.MemoryMetricsProcessor()
         name, metrics = processor.process_freeform_metrics(
