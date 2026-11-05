@@ -35,6 +35,7 @@ cml_shard(
         "//src/sys/cache_manager:__pkg__",
         "//src/sys/component_manager:__subpackages__",
         "//src/sys/run_test_suite:__subpackages__",
+        "//src/sys/test_manager:__pkg__",
     ],
 )
 
