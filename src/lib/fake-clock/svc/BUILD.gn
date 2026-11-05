@@ -93,6 +93,7 @@ fuchsia_component("svc") {
     "//src/connectivity/*",
     "//src/lib/fake-clock/*",
     "//src/power/*",
+    "//src/recovery/*",
     "//src/sys/*",
     "//src/ui/*",
   ]

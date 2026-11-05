@@ -6,6 +6,7 @@
 
 use bootloader_message::{BootloaderMessage, BootloaderMessageRaw};
 use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServiceMarker as _};
+use fidl_fuchsia_data as fdata;
 use fidl_fuchsia_fshost::{RecoveryMarker, RecoveryRequest, RecoveryRequestStream};
 use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_display as fdisplay;
@@ -18,6 +19,7 @@ use fidl_fuchsia_recovery::{FactoryResetMarker, FactoryResetRequest, FactoryRese
 use fidl_fuchsia_recovery_android as frecovery_android;
 use fidl_fuchsia_storage_block as fstorage_block;
 use fidl_fuchsia_sysmem2 as fsysmem2;
+use fidl_fuchsia_testing as ftesting;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
 use futures::channel::mpsc;
 use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
@@ -32,15 +34,21 @@ const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 
 struct TestEnvBuilder {
     recovery_args: String,
+    use_fake_clock: bool,
 }
 
 impl TestEnvBuilder {
     fn new() -> Self {
-        Self { recovery_args: "".into() }
+        Self { recovery_args: "".into(), use_fake_clock: false }
     }
 
     fn recovery_args(mut self, args: impl Into<String>) -> Self {
         self.recovery_args = args.into();
+        self
+    }
+
+    fn use_fake_clock(mut self) -> Self {
+        self.use_fake_clock = true;
         self
     }
 
@@ -245,6 +253,60 @@ impl TestEnvBuilder {
             .await
             .unwrap();
 
+        if self.use_fake_clock {
+            let mut decl = builder.get_component_decl(&system_recovery).await.unwrap();
+            let entries = decl
+                .program
+                .as_mut()
+                .expect("program")
+                .info
+                .entries
+                .as_mut()
+                .expect("program entries");
+            let binary =
+                entries.iter_mut().find(|entry| entry.key == "binary").expect("binary entry");
+            binary.value = Some(Box::new(fdata::DictionaryValue::Str(
+                "bin/system_recovery_android_fake_time".to_string(),
+            )));
+            let mut uses = Vec::from(std::mem::take(&mut decl.uses));
+            uses.push(cm_rust::UseDecl::Protocol(cm_rust::UseProtocolDecl {
+                source: cm_rust::UseSource::Parent,
+                source_name: ftesting::FakeClockMarker::PROTOCOL_NAME.parse().unwrap(),
+                source_dictionary: Default::default(),
+                target_path: Some(
+                    format!("/svc/{}", ftesting::FakeClockMarker::PROTOCOL_NAME).parse().unwrap(),
+                ),
+                dependency_type: cm_rust::DependencyType::Strong,
+                availability: cm_rust::Availability::Required,
+                numbered_handle: None,
+            }));
+            decl.uses = uses.into_boxed_slice();
+            builder.replace_component_decl(&system_recovery, decl).await.unwrap();
+
+            let fake_clock = builder
+                .add_child("fake_clock", "#meta/fake_clock.cm", ChildOptions::new())
+                .await
+                .unwrap();
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::protocol::<ftesting::FakeClockMarker>())
+                        .from(&fake_clock)
+                        .to(&system_recovery),
+                )
+                .await
+                .unwrap();
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::protocol::<ftesting::FakeClockControlMarker>())
+                        .from(&fake_clock)
+                        .to(Ref::parent()),
+                )
+                .await
+                .unwrap();
+        }
+
         let realm = builder.build().await.unwrap();
         TestEnv {
             realm,
@@ -273,6 +335,10 @@ struct TestEnv {
 impl TestEnv {
     fn updater_proxy(&self) -> frecovery_android::UpdaterProxy {
         self.realm.root.connect_to_protocol_at_exposed_dir().expect("connect to updater")
+    }
+
+    fn fake_clock_control(&self) -> ftesting::FakeClockControlProxy {
+        self.realm.root.connect_to_protocol_at_exposed_dir().expect("connect to fake clock control")
     }
 
     fn mount_called(&self) -> u32 {
@@ -393,6 +459,101 @@ async fn test_sideload_from_menu() {
     assert!(env.reboot_receiver.try_recv().is_err());
 
     // Dismiss the update log screen back to the main menu, then select "Reboot system now".
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+async fn fast_forward_fake_clock(fake_clock: &ftesting::FakeClockControlProxy) {
+    fake_clock.pause().await.expect("pause fake clock");
+    fake_clock
+        .resume_with_increments(
+            zx::MonotonicDuration::from_millis(1).into_nanos(),
+            &ftesting::Increment::Determined(zx::MonotonicDuration::from_seconds(10).into_nanos()),
+        )
+        .await
+        .expect("resume_with_increments fidl")
+        .expect("resume_with_increments");
+}
+
+#[fuchsia::test]
+async fn test_sideload_timeout() {
+    let mut env =
+        TestEnvBuilder::new().recovery_args("--sideload\n").use_fake_clock().build().await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+    let fake_clock = env.fake_clock_control();
+    fake_clock.pause().await.expect("pause fake clock");
+    env.flush_recovery_executor().await;
+
+    fake_clock
+        .advance(&ftesting::Increment::Determined(
+            zx::MonotonicDuration::from_minutes(4).into_nanos(),
+        ))
+        .await
+        .expect("advance fidl")
+        .expect("advance 4 minutes");
+    env.flush_recovery_executor().await;
+    assert!(env.adb_system_type_receiver.try_recv().is_err());
+
+    fast_forward_fake_clock(&fake_clock).await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    fake_clock.pause().await.expect("pause fake clock");
+    env.flush_recovery_executor().await;
+    let err = env
+        .updater_proxy()
+        .update("https://fuchsia.com/ota_manifest")
+        .await
+        .expect_err("update after sideload timeout should be rejected");
+    assert!(err.is_closed(), "unexpected error: {err:?}");
+    assert_eq!(env.mount_called(), 0);
+    env.realm.destroy().await.unwrap();
+    assert!(env.reboot_receiver.try_recv().is_err());
+}
+
+#[fuchsia::test]
+async fn test_sideload_auto_reboot_timeout() {
+    let mut env = TestEnvBuilder::new()
+        .recovery_args("--sideload_auto_reboot\n")
+        .use_fake_clock()
+        .build()
+        .await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    let fake_clock = env.fake_clock_control();
+    fast_forward_fake_clock(&fake_clock).await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+    assert_eq!(env.mount_called(), 0);
+}
+
+#[fuchsia::test]
+async fn test_sideload_timeout_from_menu() {
+    let mut env = TestEnvBuilder::new().use_fake_clock().build().await;
+
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    let fake_clock = env.fake_clock_control();
+    fast_forward_fake_clock(&fake_clock).await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    fake_clock.pause().await.expect("pause fake clock");
+    env.flush_recovery_executor().await;
+    assert_eq!(env.mount_called(), 0);
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Dismiss the timeout screen back to the main menu, then select "Reboot system now".
     env.press_button(finput::ConsumerControlButton::Power).await;
     env.press_button(finput::ConsumerControlButton::Power).await;
 

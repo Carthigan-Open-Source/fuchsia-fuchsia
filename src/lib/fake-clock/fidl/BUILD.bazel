@@ -16,6 +16,7 @@ fidl_library(
         "//src/diagnostics:__subpackages__",
         "//src/lib/fake-clock:__subpackages__",
         "//src/power:__subpackages__",
+        "//src/recovery:__subpackages__",
         "//src/sys:__subpackages__",
     ],
     deps = [

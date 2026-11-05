@@ -26,7 +26,7 @@ use fidl_fuchsia_hardware_power_statecontrol::ShutdownAction;
 use fidl_fuchsia_input::ConsumerControlButton;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_recovery_android::{UpdaterMarker, UpdaterRequest, UpdaterRequestStream};
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::{TryFutureExt as _, TryStreamExt as _};
@@ -50,6 +50,7 @@ const MESSAGE_COLOR: Color = Color { r: 247, g: 0, b: 6, a: 255 };
 const MENU_COLOR: Color = Color { r: 0, g: 106, b: 157, a: 255 };
 const MENU_ACTIVE_BG_COLOR: Color = Color { r: 0, g: 156, b: 100, a: 255 };
 const MENU_SELECTED_COLOR: Color = Color::white();
+const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
 
 struct RecoveryAppAssistant {
     display_rotation: DisplayRotation,
@@ -635,70 +636,23 @@ impl ViewAssistant for RecoveryViewAssistant {
                 let exposed_dir = Arc::clone(&self.exposed_dir);
                 let svc_dir = Arc::clone(&self.svc_dir);
                 fasync::Task::local(async move {
-                    let (sender, receiver) = oneshot::channel();
-                    *sideload_request_sender.lock() = Some(sender);
-                    let result: Result<_, Error> = async {
-                        let state_controller = fuchsia_component::client::connect_to_protocol::<
-                            fadb::StateControllerMarker,
-                        >()
-                        .context("Failed to connect to adb StateController")?;
-                        set_adb_system_type(&state_controller, fadb::SystemType::Sideload).await?;
-                        Ok(state_controller)
+                    if let Err(e) = run_sideload(
+                        auto_reboot,
+                        &view_sender,
+                        &sideload_request_sender,
+                        exposed_dir,
+                        svc_dir,
+                    )
+                    .await
+                    {
+                        log::error!("{e:#}");
+                        view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
                     }
-                    .await;
-                    let state_controller = match result {
-                        Ok(state_controller) => state_controller,
-                        Err(e) => {
-                            log::error!("{e:#}");
-                            view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
-                            view_sender.queue_message(if auto_reboot {
-                                RecoveryMessages::Shutdown { action: ShutdownAction::Reboot }
-                            } else {
-                                RecoveryMessages::TaskDone
-                            });
-                            return;
-                        }
-                    };
-
-                    let Ok(request) = receiver.await else {
-                        log::warn!("Sideload request wait cancelled");
-                        return;
-                    };
-                    let UpdaterRequest::Update { manifest_url, responder } = request;
-
-                    view_sender.queue_message(RecoveryMessages::Log(
-                        match update::apply_update(
-                            &manifest_url,
-                            &view_sender,
-                            exposed_dir,
-                            svc_dir,
-                        )
-                        .await
-                        {
-                            Ok(()) => "Successfully applied update!".into(),
-                            Err(e) => format!("Failed to apply update: {e:#}"),
-                        },
-                    ));
-                    if let Err(e) = responder.send() {
-                        log::error!("Error sending response for Update: {e:?}");
-                    }
-                    if auto_reboot {
-                        view_sender.queue_message(RecoveryMessages::Shutdown {
-                            action: ShutdownAction::Reboot,
-                        });
+                    view_sender.queue_message(if auto_reboot {
+                        RecoveryMessages::Shutdown { action: ShutdownAction::Reboot }
                     } else {
-                        // Give adb sideload sometime to shutdown the server and send the
-                        // "sideload done" message before we set the system type which will
-                        // reset adb.
-                        fasync::Timer::new(std::time::Duration::from_millis(100)).await;
-                        if let Err(e) =
-                            set_adb_system_type(&state_controller, fadb::SystemType::Recovery).await
-                        {
-                            log::error!("{e:#}");
-                            view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
-                        }
-                        view_sender.queue_message(RecoveryMessages::TaskDone);
-                    }
+                        RecoveryMessages::TaskDone
+                    });
                 })
                 .detach();
             }
@@ -778,6 +732,59 @@ enum RecoveryMessages {
     Shutdown { action: ShutdownAction },
     Sideload { auto_reboot: bool },
     WipeData,
+}
+
+async fn run_sideload(
+    auto_reboot: bool,
+    view_sender: &ViewSender,
+    sideload_request_sender: &Mutex<Option<oneshot::Sender<UpdaterRequest>>>,
+    exposed_dir: Arc<vfs::directory::simple::Simple>,
+    svc_dir: Arc<vfs::directory::simple::Simple>,
+) -> Result<(), Error> {
+    let (sender, receiver) = oneshot::channel();
+    *sideload_request_sender.lock() = Some(sender);
+
+    let state_controller =
+        fuchsia_component::client::connect_to_protocol::<fadb::StateControllerMarker>()
+            .context("Failed to connect to adb StateController")?;
+    set_adb_system_type(&state_controller, fadb::SystemType::Sideload).await?;
+
+    let update_result: Result<(), Error> = async {
+        let UpdaterRequest::Update { manifest_url, responder } = receiver
+            .err_into()
+            .on_timeout(SIDELOAD_TIMEOUT, || {
+                anyhow::bail!("Timed out waiting for sideload package.")
+            })
+            .await?;
+
+        let result = update::apply_update(&manifest_url, view_sender, exposed_dir, svc_dir)
+            .await
+            .context("Failed to apply update");
+        if let Err(e) = responder.send() {
+            log::error!("Error sending response for Update: {e:?}");
+        }
+        result
+    }
+    .await;
+
+    match update_result {
+        Ok(()) => {
+            view_sender.queue_message(RecoveryMessages::Log("Successfully applied update!".into()));
+        }
+        Err(e) => {
+            log::error!("{e:#}");
+            view_sender.queue_message(RecoveryMessages::Log(format!("{e:#}")));
+        }
+    }
+
+    if !auto_reboot {
+        // Give adb sideload sometime to shutdown the server and send the
+        // "sideload done" message before we set the system type which will
+        // reset adb.
+        fasync::Timer::new(std::time::Duration::from_millis(100)).await;
+        set_adb_system_type(&state_controller, fadb::SystemType::Recovery).await?;
+    }
+    Ok(())
 }
 
 async fn run_updater_service(

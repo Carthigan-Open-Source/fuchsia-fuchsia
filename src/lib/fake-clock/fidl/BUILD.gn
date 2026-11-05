@@ -37,6 +37,7 @@ fidl("fidl") {
     "//src/diagnostics/*",
     "//src/lib/fake-clock/*",
     "//src/power/*",
+    "//src/recovery/*",
     "//src/sys/*",
   ]
   public_deps = [
