@@ -701,12 +701,11 @@ impl CgroupState {
 
     // Goes through `processes` and remove processes that are no longer alive.
     fn update_processes(&mut self) {
-        self.processes.retain(|thread_group| {
-            let Ok(thread_group) = thread_group.get_thread_group() else {
+        self.processes.retain(|pid| {
+            let Ok(thread_group) = pid.get_thread_group() else {
                 return false;
             };
-            let running = thread_group.read().is_running();
-            running
+            thread_group.is_running()
         });
     }
 

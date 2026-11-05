@@ -1126,7 +1126,7 @@ impl Task {
             if let Some(tracer_tg) = tracer_tg {
                 drop(state);
                 let mut tracer_state = tracer_tg.write();
-                if tracer_state.is_exited() {
+                if tracer_tg.is_exited() {
                     // An exited tracer has already detached its ptracees and cannot accept new
                     // zombies.
                     return;

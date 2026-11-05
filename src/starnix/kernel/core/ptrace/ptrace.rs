@@ -1052,7 +1052,7 @@ fn do_attach(
 ) -> Result<(), Errno> {
     let mut ptracees = thread_group.ptracees.lock();
 
-    if !thread_group.read().is_running() {
+    if !thread_group.is_running() {
         return error!(ESRCH);
     }
 

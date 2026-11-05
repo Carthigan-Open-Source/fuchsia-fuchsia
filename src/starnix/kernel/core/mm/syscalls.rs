@@ -421,7 +421,7 @@ pub fn sys_process_mrelease(
         //
         //   EINVAL The memory of the task cannot be released because the
         //          process is not exiting, or by other reasons.
-        if thread_group_state.is_running() {
+        if thread_group.is_running() {
             return error!(EINVAL);
         }
 
