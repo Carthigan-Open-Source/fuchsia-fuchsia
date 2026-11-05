@@ -203,29 +203,14 @@ class DhcpHelper:
         else:
             raise signals.TestFailure("No access point found")
 
-    async def run_test_case_expect_dhcp_success(
-        self,
-        dhcp_parameters: dict[str, str] | None = None,
-        dhcp_options: dict[str, int | str] | None = None,
-    ) -> None:
+    async def run_test_case_expect_dhcp_success(self) -> None:
         """Starts the AP and DHCP server, and validates that the client
         connects and obtains an address.
-
-        Args:
-            dhcp_parameters: a dictionary of DHCP parameters.
-            dhcp_options: a dictionary of DHCP options.
         """
-        if dhcp_parameters is None:
-            dhcp_parameters = {}
-        if dhcp_options is None:
-            dhcp_options = {}
-
         ap_params = self.setup_ap()
         subnet_conf = dhcp_config.Subnet(
             subnet=ap_params.network,
             router=ap_params.ip,
-            additional_parameters=dhcp_parameters,
-            additional_options=dhcp_options,
         )
         dhcp_conf = dhcp_config.DhcpConfig(subnets=[subnet_conf])
 

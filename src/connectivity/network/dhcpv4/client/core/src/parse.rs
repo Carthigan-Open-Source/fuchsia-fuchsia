@@ -76,7 +76,16 @@ pub(crate) fn serialize_dhcp_message_to_ip_packet(
     dst_ip: impl Into<net_types::ip::Ipv4Addr>,
     dst_port: NonZeroU16,
 ) -> impl AsRef<[u8]> {
-    let message = message.serialize();
+    serialize_dhcp_bytes_to_ip_packet(message.serialize(), src_ip, src_port, dst_ip, dst_port)
+}
+
+pub(crate) fn serialize_dhcp_bytes_to_ip_packet(
+    message: Vec<u8>,
+    src_ip: impl Into<net_types::ip::Ipv4Addr>,
+    src_port: NonZeroU16,
+    dst_ip: impl Into<net_types::ip::Ipv4Addr>,
+    dst_port: NonZeroU16,
+) -> impl AsRef<[u8]> {
     let src_ip = src_ip.into();
     let dst_ip = dst_ip.into();
 

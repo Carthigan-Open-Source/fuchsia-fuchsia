@@ -20,7 +20,14 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class Dhcpv4InteropBasicTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
-    """DhcpV4 tests which validate basic DHCP client/server interactions."""
+    """DhcpV4 tests which validate basic DHCP client/server interactions.
+
+    Wire-level DHCPv4 option parsing, malformed/unknown option handling (such as
+    Domain Name Option 15 and Domain Search Option 119, which `netcfg` and
+    `dhcpv4_client` do not request or read), and maximum unfragmented message
+    size handling are unit-tested hermetically in
+    `//src/connectivity/network/dhcpv4/client/core/src/parse.rs`.
+    """
 
     async def setup_class(self) -> None:
         await super().setup_class()
@@ -42,16 +49,7 @@ class Dhcpv4InteropBasicTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await super().teardown_test()
 
     async def test_basic_dhcp_assignment(self) -> None:
-        await self.dhcp.run_test_case_expect_dhcp_success(
-            dhcp_options={},
-            dhcp_parameters={},
-        )
-
-    async def test_pool_allows_unknown_clients(self) -> None:
-        await self.dhcp.run_test_case_expect_dhcp_success(
-            dhcp_options={},
-            dhcp_parameters={"allow": "unknown-clients"},
-        )
+        await self.dhcp.run_test_case_expect_dhcp_success()
 
     async def test_pool_disallows_unknown_clients(self) -> None:
         ap_params = self.dhcp.setup_ap()

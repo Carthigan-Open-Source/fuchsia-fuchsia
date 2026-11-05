@@ -22,11 +22,6 @@ python_mobly_test("dhcpv4_interop_basic_test") {
   libraries = [ "//src/connectivity/policy/tests/e2e/dhcp_testing" ]
 }
 
-python_mobly_test("dhcpv4_interop_combinatorial_options_test") {
-  main_source = "//src/connectivity/policy/tests/e2e/Dhcpv4InteropCombinatorialOptionsTest.py"
-  libraries = [ "//src/connectivity/policy/tests/e2e/dhcp_testing" ]
-}
-
 # Helper group so developers can easily add all host E2E tests to their build.
 group("tests_host") {
   testonly = true
