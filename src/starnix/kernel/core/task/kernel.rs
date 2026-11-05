@@ -10,7 +10,6 @@ use crate::mm::{FutexTable, MappingSummary, MlockPinFlavor};
 use crate::power::{SuspendResumeManagerHandle, create_watcher_for_wake_events};
 use crate::ptrace::StopState;
 use crate::security::{self, AuditLogger};
-use crate::signals::SignalInfo;
 use crate::task::container_namespace::ContainerNamespace;
 use crate::task::limits::SystemLimits;
 use crate::task::memory_attribution::MemoryAttributionManager;
@@ -924,7 +923,7 @@ impl Kernel {
                 .collect::<Vec<_>>()
         };
         for tg in created {
-            tg.kill(ExitStatus::Kill(SignalInfo::kernel(SIGKILL)), None);
+            tg.kill(ExitStatus::Kill(SIGKILL), None);
         }
     }
 

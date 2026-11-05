@@ -239,9 +239,9 @@ impl PtraceState {
     }
 
     // Gets the last signal, and optionally clears the wait state of the ptrace.
-    pub fn get_last_signal(&mut self, keep_signal_waitable: bool) -> Option<SignalInfo> {
+    pub fn get_last_signal(&mut self, keep_signal_waitable: bool) -> Option<Signal> {
         self.last_signal_waitable = keep_signal_waitable;
-        self.last_signal.clone()
+        self.last_signal.as_ref().map(|siginfo| siginfo.signal)
     }
 
     pub fn has_option(&self, option: PtraceOptions) -> bool {

@@ -55,9 +55,6 @@ atomic_bitflags! {
         const EXITED                   = 1 << 0;
         const SIGNALS_AVAILABLE        = 1 << 1;
         const TEMPORARY_SIGNAL_MASK    = 1 << 2;
-        /// Whether the executor should dump the stack of this task when it exits.
-        /// Currently used to implement ExitStatus::CoreDump.
-        const DUMP_ON_EXIT             = 1 << 3;
         const KERNEL_SIGNALS_AVAILABLE = 1 << 4;
         /// Whether the executor has successfully spawned a thread for this task.
         const SPAWNED                  = 1 << 5;
@@ -181,6 +178,13 @@ pub struct TaskMutableState {
     // TODO(https://fxbug.dev/297440106): Move into TaskLifecycleState.
     /// The exit status that this task exited with.
     exit_status: Option<ExitStatus>,
+
+    /// The signal that caused this task to dump core, if any.
+    ///
+    /// If set when the task exits with [`ExitStatus::CoreDump`], the executor dumps the stack of
+    /// this task and files a crash report. Stored separately from `exit_status` to allow
+    /// ExitStatus to be RcuDroppable.
+    pub core_dump_signal: Option<SignalInfo>,
 
     /// The UTS namespace assigned to this thread.
     ///
@@ -1242,6 +1246,7 @@ impl Task {
                     run_state: RunState::default(),
                     kernel_signals,
                     exit_status: None,
+                    core_dump_signal: None,
                     uts_ns,
                     no_new_privs,
                     oom_score_adj: Default::default(),

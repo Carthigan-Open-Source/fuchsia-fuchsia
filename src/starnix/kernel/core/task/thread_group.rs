@@ -1824,34 +1824,32 @@ impl ThreadGroup {
                         fn_type = ExitType::Stop;
                     }
                     if fn_type != ExitType::None {
-                        let siginfo = if options.keep_waitable_state {
-                            process_state.last_signal.clone()
+                        let signal = if options.keep_waitable_state {
+                            process_state.last_signal.as_ref().map(|siginfo| siginfo.signal)
                         } else {
-                            process_state.last_signal.take()
+                            process_state.last_signal.take().map(|siginfo| siginfo.signal)
                         };
-                        if let Some(mut siginfo) = siginfo {
+                        if let Some(signal) = signal {
                             if task_ref.thread_group().load_stopped() == StopState::GroupStopped
                                 && ptrace.as_ref().is_some_and(|ptrace| ptrace.is_seized())
+                                && event == PtraceEvent::None
                             {
-                                if event == PtraceEvent::None {
-                                    event = PtraceEvent::Stop;
-                                }
-                                siginfo.code |= (PtraceEvent::Stop as i32) << 8;
+                                event = PtraceEvent::Stop;
                             }
-                            if siginfo.signal == SIGKILL {
+                            if signal == SIGKILL {
                                 fn_type = ExitType::Kill;
                             }
                             exit_status = match fn_type {
                                 ExitType::Stop => Some((
-                                    ExitStatus::Stop(siginfo, event),
+                                    ExitStatus::Stop(signal, event),
                                     process_state.base.leader.clone(),
                                 )),
                                 ExitType::Cont => Some((
-                                    ExitStatus::Continue(siginfo, event),
+                                    ExitStatus::Continue(signal, event),
                                     process_state.base.leader.clone(),
                                 )),
                                 ExitType::Kill => Some((
-                                    ExitStatus::Kill(siginfo),
+                                    ExitStatus::Kill(signal),
                                     process_state.base.leader.clone(),
                                 )),
                                 _ => None,
@@ -1881,23 +1879,23 @@ impl ThreadGroup {
                             fn_type = ExitType::Stop;
                         }
                         if fn_type != ExitType::None {
-                            if let Some(siginfo) =
+                            if let Some(signal) =
                                 ptrace.get_last_signal(options.keep_waitable_state)
                             {
-                                if siginfo.signal == SIGKILL {
+                                if signal == SIGKILL {
                                     fn_type = ExitType::Kill;
                                 }
                                 exit_status = match fn_type {
                                     ExitType::Stop => Some((
-                                        ExitStatus::Stop(siginfo, event),
+                                        ExitStatus::Stop(signal, event),
                                         task_ref.tid.clone(),
                                     )),
                                     ExitType::Cont => Some((
-                                        ExitStatus::Continue(siginfo, event),
+                                        ExitStatus::Continue(signal, event),
                                         task_ref.tid.clone(),
                                     )),
                                     ExitType::Kill => {
-                                        Some((ExitStatus::Kill(siginfo), task_ref.tid.clone()))
+                                        Some((ExitStatus::Kill(signal), task_ref.tid.clone()))
                                     }
                                     _ => None,
                                 };
@@ -2405,18 +2403,18 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             let child = child.write();
             if child.last_signal.is_some() {
                 let build_wait_result = |mut child: ThreadGroupWriteGuard<'_>,
-                                         exit_status: &dyn Fn(SignalInfo) -> ExitStatus|
+                                         exit_status: &dyn Fn(Signal) -> ExitStatus|
                  -> WaitResult {
-                    let siginfo = if options.keep_waitable_state {
-                        child.last_signal.clone().unwrap()
+                    let signal = if options.keep_waitable_state {
+                        child.last_signal.as_ref().unwrap().signal
                     } else {
-                        child.last_signal.take().unwrap()
+                        child.last_signal.take().unwrap().signal
                     };
-                    let exit_status = if siginfo.signal == SIGKILL {
+                    let exit_status = if signal == SIGKILL {
                         // This overrides the stop/continue choice.
-                        ExitStatus::Kill(siginfo)
+                        ExitStatus::Kill(signal)
                     } else {
-                        exit_status(siginfo)
+                        exit_status(signal)
                     };
                     let info = child.tasks.iter().next().unwrap();
                     let uid = info.real_creds().uid;
@@ -2434,13 +2432,13 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
                 if child_stopped == StopState::Awake && options.wait_for_continued {
                     return WaitableChildResult::ReadyNow(Box::new(build_wait_result(
                         child,
-                        &|siginfo| ExitStatus::Continue(siginfo, PtraceEvent::None),
+                        &|signal| ExitStatus::Continue(signal, PtraceEvent::None),
                     )));
                 }
                 if child_stopped == StopState::GroupStopped && options.wait_for_stopped {
                     return WaitableChildResult::ReadyNow(Box::new(build_wait_result(
                         child,
-                        &|siginfo| ExitStatus::Stop(siginfo, PtraceEvent::None),
+                        &|signal| ExitStatus::Stop(signal, PtraceEvent::None),
                     )));
                 }
             }
@@ -2627,7 +2625,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
 
     #[allow(unused_mut, reason = "needed for some but not all macro outputs")]
     pub(crate) fn force_exit_for_sigkill(mut self, signal_info: SignalInfo) {
-        let exit_status = ExitStatus::Kill(signal_info.clone());
+        let exit_status = ExitStatus::Kill(signal_info.signal);
         self.terminate_tasks(exit_status, signal_info, /* excluded_tid = */ None);
     }
 

@@ -403,10 +403,15 @@ fn deliver_signal(
                 // Release the signals lock. [`ThreadGroup::exit`] sends signals to threads which
                 // will include this one and cause a deadlock re-acquiring the signals lock.
                 drop(task_state);
-                return Some(ExitStatus::Kill(siginfo));
+                return Some(ExitStatus::Kill(siginfo.signal));
             }
             DeliveryAction::CoreDump => {
-                task_state.set_flags(TaskFlags::DUMP_ON_EXIT, true);
+                let signal = siginfo.signal;
+                let fault_addr = match siginfo.detail {
+                    SignalDetail::SigFault { addr } => Some(addr),
+                    _ => None,
+                };
+                task_state.core_dump_signal = Some(siginfo);
                 drop(task_state);
                 if let Some(exception) = restricted_exception {
                     log_info!(
@@ -416,13 +421,13 @@ fn deliver_signal(
                         "Restricted mode exception caused core dump",
                         // LINT.ThenChange(//tools/testing/tefmocheck/string_in_log_check.go:restricted_mode_core_dump_tefmo)
                     );
-                    if let SignalDetail::SigFault { addr } = siginfo.detail {
+                    if let Some(addr) = fault_addr {
                         if let Ok(mm) = task.mm() {
                             mm.log_memory_map(task, UserAddress::from(addr));
                         }
                     }
                 }
-                return Some(ExitStatus::CoreDump(siginfo));
+                return Some(ExitStatus::CoreDump(signal));
             }
             DeliveryAction::Stop => {
                 drop(task_state);

@@ -5,7 +5,7 @@
 use crate::mm::MemoryAccessorExt;
 use crate::signals::{SignalDetail, SignalInfo, send_standard_signal};
 use crate::task::{
-    CurrentTask, EventHandler, ExitStatus, Kernel, Task, TaskFlags, WaitCanceler, WaitQueue, Waiter,
+    CurrentTask, EventHandler, ExitStatus, Kernel, Task, WaitCanceler, WaitQueue, Waiter,
 };
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::{
@@ -640,21 +640,19 @@ impl SeccompState {
             SeccompAction::Allow => None,
             SeccompAction::Errno(code) => Some(Err(errno_from_code!(code as i16))),
             SeccompAction::KillThread => {
-                let siginfo = SignalInfo::kernel(SIGSYS);
-
                 let is_last_thread = current_task.thread_group().read().tasks_count() == 1;
                 let mut task_state = current_task.write();
 
                 if is_last_thread {
-                    task_state.set_flags(TaskFlags::DUMP_ON_EXIT, true);
-                    task_state.set_exit_status_if_not_already(ExitStatus::CoreDump(siginfo));
+                    task_state.set_exit_status_if_not_already(ExitStatus::CoreDump(SIGSYS));
+                    task_state.core_dump_signal = Some(SignalInfo::kernel(SIGSYS));
                 } else {
-                    task_state.set_exit_status_if_not_already(ExitStatus::Kill(siginfo));
+                    task_state.set_exit_status_if_not_already(ExitStatus::Kill(SIGSYS));
                 }
                 Some(Err(errno_from_code!(0)))
             }
             SeccompAction::KillProcess => {
-                current_task.kill_thread_group(ExitStatus::CoreDump(SignalInfo::kernel(SIGSYS)));
+                current_task.kill_thread_group(ExitStatus::CoreDump(SIGSYS));
                 Some(Err(errno_from_code!(0)))
             }
             SeccompAction::Log => {

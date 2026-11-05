@@ -37,13 +37,13 @@ pub fn enter(current_task: &mut CurrentTask) -> ExitStatus {
                 Ok(ok) => ok,
                 Err(error) => {
                     log_warn!("Died unexpectedly from {error:?}! treating as SIGKILL");
-                    ExitStatus::Kill(SignalInfo::kernel(SIGKILL))
+                    ExitStatus::Kill(SIGKILL)
                 }
             }
         }
         Err(error) => {
             log_error!("failed to map mode state vmo, {error:?}! treating as SIGKILL");
-            ExitStatus::Kill(SignalInfo::kernel(SIGKILL))
+            ExitStatus::Kill(SIGKILL)
         }
     }
 }
@@ -491,8 +491,9 @@ pub fn process_completed_restricted_exit(
         }
     }
 
-    if let Some(ExitStatus::CoreDump(signal_info)) = &result {
-        if current_task.flags().contains(TaskFlags::DUMP_ON_EXIT) {
+    if let Some(ExitStatus::CoreDump(_)) = &result {
+        let core_dump_signal = current_task.write().core_dump_signal.take();
+        if let Some(signal_info) = core_dump_signal {
             // Avoid taking a backtrace if the signal was sent by the same task.
             if !signal_info.is_sent_by(&current_task.weak_task()) {
                 // Request a backtrace before reporting the crash to increase chance of a backtrace
@@ -507,7 +508,7 @@ pub fn process_completed_restricted_exit(
             {
                 current_task.kernel().crash_reporter.handle_core_dump(
                     &current_task,
-                    signal_info,
+                    &signal_info,
                     pending_report,
                 );
             }
