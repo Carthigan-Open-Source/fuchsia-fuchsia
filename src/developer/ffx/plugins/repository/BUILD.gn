@@ -70,6 +70,7 @@ group("tests") {
     "create:tests",
     "default:tests",
     "publish:tests",
+    "serve-archive:tests",
     "server/list:tests",
     "server/stop:tests",
   ]
