@@ -1889,7 +1889,7 @@ class Xhci64SlotMmioHarness : public XhciHarness {
   void TearDown() override { ASSERT_TRUE(driver_test().StopDriver().is_ok()); }
 };
 
-TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots) {
+TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDisablesSlotBeforeUnpinningDma) {
   UsbXhci* xhci = driver_test().driver();
   ASSERT_EQ(GetMaxDeviceCount(), 66UL);
 
@@ -1904,6 +1904,8 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots)
 
   uint64_t hw_enabled_slots = 0;
   size_t disable_slot_count = 0;
+  std::atomic<bool> expect_inflight_dma{false};
+  std::atomic<bool> saw_disable_before_unpin{false};
   libsync::Completion inflight_req_completed;
 
   SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
@@ -1917,6 +1919,11 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots)
           EXPECT_LE(disabled_slot, 64u);
           const uint64_t slot_bit = uint64_t{1} << (disabled_slot - 1u);
           EXPECT_NE(hw_enabled_slots & slot_bit, 0u);
+          if (expect_inflight_dma.load(std::memory_order_acquire)) {
+            EXPECT_FALSE(inflight_req_completed.signaled());
+            saw_disable_before_unpin.store(!inflight_req_completed.signaled(),
+                                           std::memory_order_release);
+          }
           hw_enabled_slots &= ~slot_bit;
           FreeSlot(disabled_slot);
           ++disable_slot_count;
@@ -1988,6 +1995,7 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots)
     xhci->RunUntilIdle();
 
     inflight_req_completed.Reset();
+    saw_disable_before_unpin.store(false, std::memory_order_release);
     zx_status_t completion_status = ZX_OK;
 
     std::optional<usb::Request<void>> req;
@@ -2019,6 +2027,7 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots)
     xhci->UsbHciRequestQueue(req->take(), &complete_cb);
     ASSERT_FALSE(inflight_req_completed.signaled());
 
+    expect_inflight_dma.store(true, std::memory_order_release);
     if (!via_hub) {
       RunDeviceOffline(slot);
       EXPECT_EQ(xhci->GetPortState(1).slot_id, 0u);
@@ -2026,6 +2035,10 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDoesNotLeakSlots)
       EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
           [&] { EXPECT_OK(xhci->UsbHciHubDeviceRemoved(hub_id, 1)); }));
     }
+    expect_inflight_dma.store(false, std::memory_order_release);
+
+    EXPECT_TRUE(saw_disable_before_unpin.load(std::memory_order_acquire))
+        << "Slot was not disabled prior to unpinning in-flight DMA on cycle " << cycle;
     EXPECT_OK(inflight_req_completed.Wait(zx::sec(5)));
     EXPECT_EQ(completion_status, ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(hw_enabled_slots & slot_bit, 0u);

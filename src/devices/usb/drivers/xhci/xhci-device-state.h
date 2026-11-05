@@ -6,7 +6,7 @@
 #define SRC_DEVICES_USB_DRIVERS_XHCI_XHCI_DEVICE_STATE_H_
 
 #include <lib/inspect/cpp/vmo/types.h>
-#include <lib/sync/completion.h>
+#include <lib/sync/cpp/completion.h>
 
 #include <optional>
 #include <utility>
@@ -119,6 +119,9 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   void CreateInspectNode(inspect::Node node, uint16_t vendor_id, uint16_t product_id);
 
   uint32_t device_id() const { return device_id_; }
+
+  // Signaled when the Disable Slot command issued for this slot has completed.
+  libsync::Completion slot_disabled_;
 
  private:
   zx_status_t InitializeSlotBuffer(const UsbXhci& hci, uint8_t slot_id, uint8_t port_id,
