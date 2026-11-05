@@ -288,3 +288,12 @@ filegroup(
     ],
     visibility = ["//src/starnix/kernel/vdso:__pkg__"],
 )
+
+# PCI ID database used by //src/devices/pci/bin/lspci.
+# third_party/pciids has no BUILD.bazel file, so this target gives Bazel
+# packages a root package label without a slash.
+filegroup(
+    name = "pci_ids",
+    srcs = ["third_party/pciids/pci.ids"],
+    visibility = ["//src/devices/pci/bin/lspci:__pkg__"],
+)
