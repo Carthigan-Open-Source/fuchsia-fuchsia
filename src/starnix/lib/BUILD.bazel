@@ -15,6 +15,7 @@ test_suite(
     tests = [
         "//src/starnix/lib/crash_throttling:crash-throttling-tests",
         "//src/starnix/lib/ebpf:starnix-ebpf-tests",
+        "//src/starnix/lib/expando:starnix-expando-tests",
         "//src/starnix/lib/page_buf:page_buf_tests",
         "//src/starnix/lib/paged_ring_buffer:starnix-paged-ring-buffer-tests",
         "//src/starnix/lib/range_map:range_map_unittests",
@@ -22,6 +23,8 @@ test_suite(
         "//src/starnix/lib/seq_lock:seq_lock_tests",
         "//src/starnix/lib/split_enum_storage:split_enum_storage_unittests",
         "//src/starnix/lib/starnix_registers:starnix_registers_tests",
+        "//src/starnix/lib/starnix_stack:starnix_stack-unittests",
+        "//src/starnix/lib/starnix_task_command:starnix_task_command_tests",
     ],
     visibility = ["//src/starnix:__pkg__"],
 )
