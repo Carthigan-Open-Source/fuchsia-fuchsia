@@ -6,6 +6,14 @@ load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "sync-manager.cml",
+        "sync-test.cml",
+    ],
+    visibility = ["//src/connectivity/network/testing/netemul/sync-manager:__pkg__"],
+)
+
 cml_shard(
     name = "client.shard",
     shard = "client.shard.cml",
