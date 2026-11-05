@@ -80,6 +80,7 @@ group("tests") {
     "//src/developer/ffx/plugins/coverage",
     "//src/developer/ffx/plugins/fuzz",
     "efi",
+    "triage",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {
     deps += [ "$tool:tests" ]
