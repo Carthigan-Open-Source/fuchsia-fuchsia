@@ -12,7 +12,7 @@ fidl_library(
         "control.test.fidl",
     ],
     visibility = [
-        "//src/power/battery-manager/tests:__pkg__",
+        "//src/power/battery-manager/tests:__subpackages__",
         "//src/power/testing/fake-battery:__subpackages__",
     ],
     deps = [

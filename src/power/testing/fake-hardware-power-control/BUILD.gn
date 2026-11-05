@@ -31,7 +31,7 @@ fidl("test.hardwarepowercontrol") {
   sources = [ "control.test.fidl" ]
   visibility = [
     ":*",
-    "//src/power/battery-manager/tests:*",
+    "//src/power/battery-manager/tests/*",
     "//src/power/testing/fake-battery/*",
   ]
   public_deps = [ "//sdk/fidl/fuchsia.hardware.power.battery" ]
