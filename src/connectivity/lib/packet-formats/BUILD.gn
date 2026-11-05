@@ -7,7 +7,7 @@ import("//build/fuzz.gni")
 import("//build/rust/rustc_fuzzer.gni")
 
 bazel_test_suite("packet-formats-test-package") {
-  target_tests = [ "//src/connectivity/lib/packet-formats:packet-formats-test" ]
+  target_tests = [ "//src/connectivity/lib/packet-formats:target_tests" ]
   host_tests =
       [ "//src/connectivity/lib/packet-formats:packet-formats_host_test" ]
 }

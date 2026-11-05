@@ -244,6 +244,10 @@ config("netstack3_configs") {
       "//build/config:optimize_speed",
     ]
   }
+  visibility = [
+    "//src/connectivity/lib/packet-formats/benchmarks:*",
+    "//src/connectivity/network/*",
+  ]
 }
 
 # LINT.ThenChange(BUILD.bazel:netstack3_configs)
