@@ -833,37 +833,40 @@ static void brcmf_notify_escan_complete(struct brcmf_cfg80211_info* cfg, struct 
   fuchsia_wlan_fullmac_wire::WlanScanResult scan_result =
       fuchsia_wlan_fullmac_wire::WlanScanResult::kSuccess;
 
-  if (!ndev) {
-    BRCMF_WARN("Device does not exist, skipping escan complete notify.");
-    return;
-  }
-
   // Canceling if it's inactive is OK. Checking if it's active just invites race conditions.
   cfg->escan_timer->Stop();
-  brcmf_scan_config_mpc(ifp, 1);
+  // `ifp` is null if the interface the scan ran on has already been removed.
+  if (ifp) {
+    brcmf_scan_config_mpc(ifp, 1);
+  }
 
-  if (cfg->scan_in_progress) {
-    BRCMF_IFDBG(WLANIF, ndev, "ESCAN Completed scan: %s",
-                status == BRCMF_E_STATUS_SUCCESS ? "Done"
-                : status == BRCMF_E_STATUS_ABORT ? "Aborted"
-                                                 : "Errored");
-    cfg->scan_in_progress = false;
+  // Only one caller gets to report the end of a scan, even if a scan completion and an abort race.
+  if (cfg->scan_in_progress.exchange(false)) {
+    if (!ndev) {
+      // Still clear the scan state below so that the next scan isn't rejected as busy.
+      BRCMF_WARN("Device does not exist, skipping escan complete notify.");
+    } else {
+      BRCMF_IFDBG(WLANIF, ndev, "ESCAN Completed scan: %s",
+                  status == BRCMF_E_STATUS_SUCCESS ? "Done"
+                  : status == BRCMF_E_STATUS_ABORT ? "Aborted"
+                                                   : "Errored");
 
-    switch (status) {
-      case BRCMF_E_STATUS_SUCCESS:
-        scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kSuccess;
-        break;
-      case BRCMF_E_STATUS_NEWASSOC:
-        // In this case, the scan process has been interrupted by an assoc inside the firwmare.
-      case BRCMF_E_STATUS_ABORT:
-        BRCMF_INFO("Sending notification of aborted scan: %d", status);
-        scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kCanceledByDriverOrFirmware;
-        break;
-      default:
-        BRCMF_WARN("Sending notification of failed scan: %d", status);
-        scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kInternalError;
+      switch (status) {
+        case BRCMF_E_STATUS_SUCCESS:
+          scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kSuccess;
+          break;
+        case BRCMF_E_STATUS_NEWASSOC:
+          // In this case, the scan process has been interrupted by an assoc inside the firwmare.
+        case BRCMF_E_STATUS_ABORT:
+          BRCMF_INFO("Sending notification of aborted scan: %d", status);
+          scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kCanceledByDriverOrFirmware;
+          break;
+        default:
+          BRCMF_WARN("Sending notification of failed scan: %d", status);
+          scan_result = fuchsia_wlan_fullmac_wire::WlanScanResult::kInternalError;
+      }
+      brcmf_signal_scan_end(ndev, ndev->scan_txn_id, scan_result);
     }
-    brcmf_signal_scan_end(ndev, ndev->scan_txn_id, scan_result);
   }
 
   if (!brcmf_test_and_clear_bit(brcmf_scan_status_bit_t::BUSY, &cfg->scan_status)) {
@@ -3366,7 +3369,11 @@ static zx_status_t brcmf_abort_scanning(struct brcmf_cfg80211_info* cfg) {
 
   if (cfg->scan_in_progress) {
     escan->escan_state = WL_ESCAN_STATE_IDLE;
-    if ((err = brcmf_abort_escan(escan->ifp)) != ZX_OK) {
+    // `escan->ifp` is cleared when its interface is freed. There is then nothing to abort in
+    // firmware.
+    if (escan->ifp == nullptr) {
+      BRCMF_INFO("Scan interface already removed, skipping firmware scan abort");
+    } else if ((err = brcmf_abort_escan(escan->ifp)) != ZX_OK) {
       BRCMF_ERR("Abort scan failed -- error: %s", zx_status_get_string(err));
     }
   }
@@ -6636,6 +6643,18 @@ void brcmf_free_vif(struct brcmf_cfg80211_vif* vif) {
 
 void brcmf_free_net_device_vif(struct net_device* ndev) {
   struct brcmf_if* ifp = ndev_to_if(ndev);
+  // `ifp` is about to be freed. Drop the cached escan pointer to it and abort any scan in progress.
+  if (ifp && ifp->drvr && ifp->drvr->config) {
+    struct brcmf_cfg80211_info* cfg = ifp->drvr->config;
+    if (cfg->escan_info.ifp == ifp) {
+      cfg->escan_info.ifp = nullptr;
+      cfg->escan_info.escan_state = WL_ESCAN_STATE_IDLE;
+      if (cfg->scan_in_progress) {
+        BRCMF_WARN("Aborting scan, interface %d is being freed", ifp->bsscfgidx);
+        brcmf_notify_escan_complete(cfg, nullptr, BRCMF_E_STATUS_ABORT);
+      }
+    }
+  }
   if (ifp && ifp->vif) {
     brcmf_free_vif(ifp->vif);
     ifp->vif = nullptr;

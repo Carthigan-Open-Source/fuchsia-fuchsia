@@ -470,7 +470,7 @@ struct brcmf_cfg80211_info {
   bool ibss_starter;
   bool dongle_up;
   bool scan_tried;
-  bool scan_in_progress;
+  std::atomic<bool> scan_in_progress;
   uint8_t* dcmd_buf;
   uint8_t* extra_buf;
   zx_handle_t debugfsdir;

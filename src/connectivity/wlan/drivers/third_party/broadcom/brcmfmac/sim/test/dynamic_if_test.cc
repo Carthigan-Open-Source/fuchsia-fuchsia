@@ -370,6 +370,53 @@ TEST_F(DynamicIfTest, EventHandlingOnSoftAPDel) {
   });
 }
 
+// Firmware can delete an interface on its own (an unsolicited BRCMF_E_IF_DEL event) while a scan
+// is running on it. The driver must drop its cached scan interface pointer and end the scan before
+// freeing the interface, so that the scan timeout does not later use the freed interface and SME
+// is told the scan was canceled.
+TEST_F(DynamicIfTest, UnsolicitedIfDelDuringScan) {
+  constexpr uint64_t kScanTxnId = 0x4a7c;
+  Init();
+  ASSERT_EQ(ZX_OK, StartInterface(wlan_common::WlanMacRole::kClient, &client_ifc_));
+
+  // Have firmware accept the scan request but never report results, so the scan stays in
+  // progress until the escan timer fires.
+  WithSimDevice([this](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->err_inj_.AddErrInjIovar("escan", ZX_OK, BCME_OK,
+                                                      client_ifc_.iface_id_);
+  });
+  client_ifc_.StartScan(kScanTxnId);
+
+  WithSimDevice([this](brcmfmac::SimDevice* device) {
+    brcmf_pub* drvr = device->GetSim()->drvr;
+    brcmf_cfg80211_info* cfg = drvr->config;
+    brcmf_if* ifp = brcmf_get_ifp(drvr, client_ifc_.iface_id_);
+    ASSERT_NE(ifp, nullptr);
+    ASSERT_TRUE(cfg->scan_in_progress.load());
+    ASSERT_EQ(cfg->escan_info.ifp, ifp);
+
+    // No vif event is armed, so the driver treats the resulting BRCMF_E_IF_DEL as unsolicited and
+    // frees `ifp` right away.
+    EXPECT_EQ(ZX_OK, brcmf_fil_bsscfg_data_set(ifp, "interface_remove", nullptr, 0));
+    EXPECT_NULL(brcmf_get_ifp(drvr, client_ifc_.iface_id_));
+
+    EXPECT_NULL(cfg->escan_info.ifp);
+    EXPECT_FALSE(cfg->scan_in_progress.load());
+    EXPECT_FALSE(brcmf_test_bit(brcmf_scan_status_bit_t::BUSY, &cfg->scan_status));
+  });
+
+  // SME must hear that the scan was aborted.
+  auto result = client_ifc_.ScanResultCode(kScanTxnId);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(*result, wlan_fullmac_wire::WlanScanResult::kCanceledByDriverOrFirmware);
+
+  // Run past the escan timeout. It must not fire on the removed interface.
+  env_->Run(zx::msec(BRCMF_ESCAN_TIMER_INTERVAL_MS) + zx::sec(1));
+
+  client_ifc_.Reset();
+  ifaces_.erase(client_ifc_.iface_id_);
+}
+
 // Verify if all iovars in metadata were set.
 static void verify_metadata_iovars(brcmf_simdev* sim, brcmf_if* ifp) {
   // Get the meta data to check if all iovars were set
