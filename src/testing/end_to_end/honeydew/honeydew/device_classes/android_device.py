@@ -691,12 +691,18 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     def _disable_background_dexopt(self) -> None:
         """Disables background dexopt jobs (`pm bg-dexopt-job --disable`).
 
-        Best-effort optimization helper: `AdbError` is intentionally
-        suppressed when `adb root` or `pm bg-dexopt-job` is unavailable on
-        unrooted builds.
+        Uses `use_su_root` rather than `use_adb_root` to set
+        `pm.dexopt.disable_bg_dexopt` without restarting `adbd` or resetting
+        composite USB, then disables `bg-dexopt-job` in a separate `try` block.
+        Best-effort optimization helper: `AdbError` is intentionally suppressed
+        when `su` or `pm bg-dexopt-job` is unavailable on unrooted builds.
         """
         try:
-            with self.adb.use_adb_root(timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS):
+            # TODO(b/564946370): ADB.root()/unroot() needs more changes to
+            # handle USB stack reset. Until then use ADB.use_su_root(), and
+            # replace with use_adb_root() once 'adb root' is stable on USB
+            # connections.
+            with self.adb.use_su_root(timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS):
                 self.adb.setprop(
                     "pm.dexopt.disable_bg_dexopt",
                     "true",
