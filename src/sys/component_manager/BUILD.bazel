@@ -580,3 +580,10 @@ test_suite(
         "//src/sys/component_manager/tests/storage:storage_integration_test",
     ],
 )
+
+# Retained in GN (`BUILD.gn`): `bootfs` and `bootfs_with_tracing` remain
+# `bootfs_files_for_assembly` targets in GN because `:bin` and
+# `:bin_with_tracing` link the dual-built `//src/storage/lib/vfs/rust:vfs_dylib`
+# and shared C/C++ libraries (`libcrypto.so`, `libfdio.so`, `libtrace-engine.so`,
+# `libasync-default.so`), which collide in BootFS with GN-built
+# `bootfs_files_package` targets.
