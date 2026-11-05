@@ -175,7 +175,11 @@ if head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")) and not 
     base_sha = (
         git_lines(["rev-parse", "--verify", "--quiet", f"{change_base}^{{commit}}"]) or [""]
     )[0]
-    head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"]) if parent_sha else []
+    head_files = (
+        git_lines(["diff", "--ignore-submodules=none", "--name-only", "HEAD~1", "HEAD"])
+        if parent_sha
+        else []
+    )
     head_pkgs = {
         os.path.dirname(f)
         for f in head_files
@@ -214,7 +218,16 @@ if head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")) and not 
         if rc == 0:
             change_base = "HEAD~1"
 # Pass --no-renames so moved files deterministically appear in both added and deleted sets.
+# Fuchsia .gitmodules sets `ignore = all`, which hides 160000 submodule gitlink changes from
+# default `git diff`. Query `--cached --ignore-submodules=none` against `change_base` as well
+# so staged or committed gitlink edits/deletions are caught without flagging unupdated working-tree
+# submodule checkouts.
 changed.update(git_lines(["diff", "--no-renames", "--name-only", change_base]))
+changed.update(
+    git_lines(
+        ["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--name-only", change_base]
+    )
+)
 
 
 # Skip untracked agent report files at the checkout root.
@@ -250,9 +263,35 @@ def is_build_file(path: str) -> bool:
 added = set(
     git_lines(["diff", "--no-renames", "--name-only", "--diff-filter=A", change_base])
 )
+added.update(
+    git_lines(
+        [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--name-only",
+            "--diff-filter=A",
+            change_base,
+        ]
+    )
+)
 added.update(untracked_files)
 deleted = set(
     git_lines(["diff", "--no-renames", "--name-only", "--diff-filter=D", change_base])
+)
+deleted.update(
+    git_lines(
+        [
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--name-only",
+            "--diff-filter=D",
+            change_base,
+        ]
+    )
 )
 deleted.update(p for p in changed if not os.path.exists(os.path.join(workdir, p)))
 
@@ -1017,8 +1056,10 @@ for path in sorted(changed):
     )
     rem_text = (
         "Revert this path to its pre-migration contents (`git checkout HEAD~1 -- <file>` "
-        "and `git commit --amend --no-edit` if committed in HEAD, or `git checkout "
-        "$PLANTER_CHANGE_BASE -- <file>`). Never stage or commit worktree symlinks that "
+        "and `git commit --amend --no-edit` if committed in HEAD, `git checkout "
+        "$PLANTER_CHANGE_BASE -- <file>` for unstaged files, or `git reset origin/main -- "
+        "<submodule>` and `git commit --amend --no-edit` when restoring a 160000 submodule "
+        "gitlink). Never stage or commit worktree symlinks that "
         "replace third-party submodule gitlinks during rebase or `git commit -a`, as "
         "replacing a gitlink with a symlink causes CQ `checkout.jiri update` to fail with "
         "`could not create work tree dir ...: File exists`. If the Bazel build surfaces "
