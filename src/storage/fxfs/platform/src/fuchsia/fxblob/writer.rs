@@ -13,8 +13,8 @@ use crate::fuchsia::volume::FxVolume;
 use anyhow::{Context as _, Error};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use delivery_blob::compression::{
-    ChunkInfo, ChunkedArchiveOptions, ChunkedDecompressor, CompressionAlgorithm, CompressionInfo,
-    Compressor, decode_archive,
+    ChunkInfo, ChunkedArchiveOptions, ChunkedDecompressor, CompressionAlgorithm, Compressor,
+    RAW_CHUNK_ALIGNMENT, decode_archive,
 };
 use delivery_blob::{DeliveryBlob, MINIMUM_HEADER_SIZE};
 use fidl::endpoints::RequestStream as _;
@@ -136,6 +136,9 @@ pub struct DeliveryBlobWriter {
     /// Streaming decompressor used to calculate the Merkle tree of compressed delivery blobs.
     /// Initialized once the seek table has been decoded and verified.
     decompressor: Option<ChunkedDecompressor>,
+    /// Validated seek table metadata for compressed passthrough writes, cached during
+    /// [`Self::decode_archive_header`] so [`Self::generate_metadata`] doesn't re-parse it.
+    parsed_seek_table: Option<ParsedSeekTable>,
     /// State for re-compressing a blob into a different compressed format. Only set when
     /// `storage_format` requires re-compression.
     recompressor: Option<Recompressor>,
@@ -183,6 +186,7 @@ impl DeliveryBlobWriter {
             header: None,
             tree_builder: BufferedMerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()),
             decompressor: None,
+            parsed_seek_table: None,
             recompressor: None,
             write_buffer: Vec::new(),
             payload_persisted: 0,
@@ -372,25 +376,26 @@ impl DeliveryBlobWriter {
             }
             BlobStorageFormat::Lz4 => {
                 let recompressor = self.recompressor.take().unwrap();
-                BlobFormat::ChunkedLz4 {
+                BlobFormat::ChunkedLz4WithRawChunks {
                     uncompressed_size: recompressor.uncompressed_size,
                     chunk_size: ChunkedArchiveOptions::V3_CHUNK_SIZE as u64,
                     compressed_offsets: recompressor.compressed_offsets,
                 }
             }
             BlobStorageFormat::DeliveryBlob => {
-                let (uncompressed_size, chunk_size, compressed_offsets) =
-                    parse_seek_table(decompressor.seek_table())
-                        .context("Failed to parse seek table.")?;
+                let ParsedSeekTable { uncompressed_size, chunk_size, compressed_offsets } =
+                    self.parsed_seek_table.take().unwrap();
                 match decompressor.algorithm() {
                     CompressionAlgorithm::Zstd => BlobFormat::ChunkedZstd {
                         uncompressed_size,
                         chunk_size,
                         compressed_offsets,
                     },
-                    CompressionAlgorithm::Lz4 => {
-                        BlobFormat::ChunkedLz4 { uncompressed_size, chunk_size, compressed_offsets }
-                    }
+                    CompressionAlgorithm::Lz4 => BlobFormat::ChunkedLz4WithRawChunks {
+                        uncompressed_size,
+                        chunk_size,
+                        compressed_offsets,
+                    },
                 }
             }
         };
@@ -485,25 +490,7 @@ impl DeliveryBlobWriter {
                     None
                 } else {
                     let compressed_size = self.payload_persisted;
-                    let compression_info = match &metadata.format {
-                        BlobFormat::Uncompressed => None,
-                        BlobFormat::ChunkedZstd { chunk_size, compressed_offsets, .. } => {
-                            Some(CompressionInfo::new(
-                                *chunk_size,
-                                compressed_size,
-                                &compressed_offsets,
-                                CompressionAlgorithm::Zstd,
-                            )?)
-                        }
-                        BlobFormat::ChunkedLz4 { chunk_size, compressed_offsets, .. } => {
-                            Some(CompressionInfo::new(
-                                *chunk_size,
-                                compressed_size,
-                                &compressed_offsets,
-                                CompressionAlgorithm::Lz4,
-                            )?)
-                        }
-                    };
+                    let compression_info = metadata.format.compression_info(compressed_size)?;
                     let merkle_verifier = metadata.into_merkle_verifier(root)?;
                     Some((merkle_verifier, compression_info))
                 };
@@ -593,18 +580,39 @@ impl DeliveryBlobWriter {
             return Ok(false); // Not enough data to decode archive header/seek table.
         };
         if decoded_archive.version() == 3
+            && !self.parent.store().filesystem().options().allow_type3_blobs
+        {
+            return Err(FxfsError::IntegrityError).context("Type 3 blobs are not enabled");
+        }
+        let matches_storage_format = decoded_archive.version() == 3
             && ((self.storage_format == BlobStorageFormat::Lz4
                 && decoded_archive.compression_algorithm() == CompressionAlgorithm::Lz4)
                 || (self.storage_format == BlobStorageFormat::Zstd
-                    && decoded_archive.compression_algorithm() == CompressionAlgorithm::Zstd))
-        {
+                    && decoded_archive.compression_algorithm() == CompressionAlgorithm::Zstd));
+        if self.storage_format == BlobStorageFormat::DeliveryBlob || matches_storage_format {
+            if !decoded_archive.seek_table().is_empty() {
+                self.parsed_seek_table = Some(
+                    parse_seek_table(
+                        decoded_archive.seek_table(),
+                        decoded_archive.compression_algorithm(),
+                        decoded_archive.version(),
+                    )
+                    .context("Failed to parse seek table.")?,
+                );
+            }
             // Short-circuit recompression for V3 archives whose algorithm already matches
-            // storage_format.
+            // `storage_format`.
             self.storage_format = BlobStorageFormat::DeliveryBlob;
         }
         if self.storage_format != BlobStorageFormat::DeliveryBlob {
-            self.write_buffer
-                .reserve(PAYLOAD_BUFFER_FLUSH_THRESHOLD + ChunkedArchiveOptions::V3_CHUNK_SIZE);
+            // PAYLOAD_BUFFER_FLUSH_THRESHOLD is a multiple of RAW_CHUNK_ALIGNMENT, so adding
+            // V3_CHUNK_SIZE + RAW_CHUNK_ALIGNMENT reserves space for one more chunk plus alignment
+            // padding or compressor scratch headroom.
+            self.write_buffer.reserve(
+                PAYLOAD_BUFFER_FLUSH_THRESHOLD
+                    + ChunkedArchiveOptions::V3_CHUNK_SIZE
+                    + RAW_CHUNK_ALIGNMENT,
+            );
         }
         if self.storage_format == BlobStorageFormat::Zstd
             || self.storage_format == BlobStorageFormat::Lz4
@@ -758,43 +766,95 @@ impl DeliveryBlobWriter {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct ParsedSeekTable {
+    uncompressed_size: u64,
+    chunk_size: u64,
+    compressed_offsets: Vec<u64>,
+}
+
 fn parse_seek_table(
     seek_table: &[ChunkInfo],
-) -> Result<(/*uncompressed_size*/ u64, /*chunk_size*/ u64, /*compressed_offsets*/ Vec<u64>), Error>
-{
-    let uncompressed_size = seek_table.last().unwrap().decompressed_range.end;
-    let chunk_size = seek_table.first().unwrap().decompressed_range.len();
-    // fxblob only supports archives with equally sized chunks.
-    if seek_table.len() > 1
-        && seek_table[1..seek_table.len() - 1]
-            .iter()
-            .any(|entry| entry.decompressed_range.len() != chunk_size)
-    {
-        return Err(FxfsError::NotSupported)
-            .context("Unsupported archive: compressed length of each chunk must be the same");
-    }
-    let compressed_offsets = seek_table
-        .iter()
-        .map(|entry| TryInto::<u64>::try_into(entry.compressed_range.start))
-        .collect::<Result<Vec<_>, _>>()?;
+    compression_algorithm: CompressionAlgorithm,
+    version: u16,
+) -> Result<ParsedSeekTable, Error> {
+    let (Some(first), Some(last)) = (seek_table.first(), seek_table.last()) else {
+        return Err(FxfsError::IntegrityError).context("Empty seek table");
+    };
+    let uncompressed_size = last.decompressed_range.end;
 
-    // TODO(https://fxbug.dev/42078146): The pager assumes chunk_size alignment is at least the size of a
-    // Merkle tree block. We should allow arbitrary chunk sizes. For now, we reject archives with
-    // multiple chunks that don't meet this requirement (since we control archive generation), and
-    // round up the chunk size for archives with a single chunk, as we won't read past the file end.
-    let chunk_size: u64 = chunk_size.try_into()?;
-    let alignment: u64 = fuchsia_merkle::BLOCK_SIZE.try_into()?;
-    let aligned_chunk_size = if seek_table.len() > 1 {
-        if chunk_size < alignment || chunk_size % alignment != 0 {
-            return Err(FxfsError::NotSupported)
-                .context("Unsupported archive: chunk size must be multiple of Merkle tree block");
+    // Each offset is where the previous chunk ends. Chunks must be contiguous, except that raw LZ4
+    // chunks are aligned. LZ4 chunks can't be larger than their uncompressed data.
+    let is_lz4 = compression_algorithm == CompressionAlgorithm::Lz4;
+    let mut compressed_offsets = Vec::with_capacity(seek_table.len());
+    let mut prev_end: usize = 0;
+    for entry in seek_table {
+        let (compressed_len, decompressed_len) =
+            (entry.compressed_range.len(), entry.decompressed_range.len());
+        let start = if is_lz4 && compressed_len == decompressed_len {
+            prev_end.checked_next_multiple_of(RAW_CHUNK_ALIGNMENT)
+        } else {
+            Some(prev_end)
+        };
+        if start != Some(entry.compressed_range.start)
+            || (is_lz4 && compressed_len > decompressed_len)
+        {
+            return Err(FxfsError::IntegrityError).context("Unsupported archive chunk layout");
         }
-        chunk_size
+        compressed_offsets.push(prev_end.try_into()?);
+        prev_end = entry.compressed_range.end;
+    }
+
+    let aligned_chunk_size = if version == 3 {
+        let v3_chunk_size = ChunkedArchiveOptions::V3_CHUNK_SIZE;
+        if seek_table[..seek_table.len() - 1]
+            .iter()
+            .any(|entry| entry.decompressed_range.len() != v3_chunk_size)
+            || last.decompressed_range.len() > v3_chunk_size
+        {
+            return Err(FxfsError::NotSupported).context(
+                "Unsupported archive: V3 chunk uncompressed lengths must be V3_CHUNK_SIZE",
+            );
+        }
+        v3_chunk_size as u64
     } else {
-        round_up(chunk_size, alignment).unwrap()
+        let chunk_size = first.decompressed_range.len();
+        // fxblob only supports archives with equally sized chunks.
+        if seek_table.len() > 1
+            && (seek_table[1..seek_table.len() - 1]
+                .iter()
+                .any(|entry| entry.decompressed_range.len() != chunk_size)
+                || last.decompressed_range.len() > chunk_size)
+        {
+            return Err(FxfsError::NotSupported).context(
+                "Unsupported archive: uncompressed length of each chunk must be the same",
+            );
+        }
+
+        // TODO(https://fxbug.dev/42078146): The pager assumes chunk_size alignment is at least the
+        // size of a Merkle tree block. We should allow arbitrary chunk sizes. For now, we reject
+        // archives with multiple chunks that don't meet this requirement (since we control archive
+        // generation), and round up the chunk size for archives with a single chunk, as we won't
+        // read past the file end.
+        let chunk_size: u64 = chunk_size.try_into()?;
+        let alignment: u64 = fuchsia_merkle::BLOCK_SIZE.try_into()?;
+        if seek_table.len() > 1 {
+            if chunk_size < alignment || chunk_size % alignment != 0 {
+                return Err(FxfsError::NotSupported).context(
+                    "Unsupported archive: chunk size must be multiple of Merkle tree block",
+                );
+            }
+            chunk_size
+        } else {
+            round_up(chunk_size, alignment).unwrap()
+        }
     };
 
-    Ok((uncompressed_size.try_into()?, aligned_chunk_size, compressed_offsets))
+    Ok(ParsedSeekTable {
+        uncompressed_size: uncompressed_size.try_into()?,
+        chunk_size: aligned_chunk_size,
+        compressed_offsets,
+    })
 }
 
 /// Manages the ring buffer used for the fuchsia.fxfs/BlobWriter protocol.
@@ -879,15 +939,18 @@ impl RingBuffer {
 
 /// Manages state for re-compressing a blob into a different compressed format.
 struct Recompressor {
+    /// Algorithm used to compress chunks.
+    compression_algorithm: CompressionAlgorithm,
     /// Compressor used for writing compressed chunks.
     compressor: Compressor,
     /// Buffer holding uncompressed bytes waiting to be compressed into V3 chunks.
     uncompressed_buffer: Vec<u8>,
     /// Total uncompressed size of the blob.
     uncompressed_size: u64,
-    /// Compressed chunk start offsets for the seek table / metadata.
+    /// Where each chunk's predecessor ends (before any padding) for the metadata. See
+    /// `BlobFormat::ChunkedLz4WithRawChunks`.
     compressed_offsets: Vec<u64>,
-    /// Current compressed offset on disk (sum of lengths of all compressed chunks).
+    /// Current compressed offset on disk (sum of lengths of all compressed chunks and padding).
     compressed_data_size: u64,
 }
 
@@ -904,6 +967,7 @@ impl Recompressor {
             .try_reserve(num_chunks)
             .context("Failed to reserve compressed offsets")?;
         Ok(Self {
+            compression_algorithm,
             compressor,
             uncompressed_buffer,
             uncompressed_size: 0,
@@ -918,12 +982,26 @@ impl Recompressor {
         chunk: &[u8],
         write_buffer: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        let prev_len = write_buffer.len();
         let written = self
             .compressor
             .compress_into(chunk, write_buffer, self.compressed_offsets.len())
             .context("Failed to compress chunk")?;
         self.compressed_offsets.push(self.compressed_data_size);
-        self.compressed_data_size += written as u64;
+        if self.compression_algorithm == CompressionAlgorithm::Lz4 && written >= chunk.len() {
+            // Store LZ4 chunks that don't compress raw, which requires alignment.
+            let aligned = self
+                .compressed_data_size
+                .checked_next_multiple_of(RAW_CHUNK_ALIGNMENT as u64)
+                .ok_or(Status::OUT_OF_RANGE)?;
+            let padding = (aligned - self.compressed_data_size) as usize;
+            write_buffer.truncate(prev_len);
+            write_buffer.resize(prev_len + padding, 0);
+            write_buffer.extend_from_slice(chunk);
+            self.compressed_data_size = aligned + chunk.len() as u64;
+        } else {
+            self.compressed_data_size += written as u64;
+        }
         Ok(())
     }
 
@@ -1786,7 +1864,9 @@ mod tests {
                     *chunk_size = BLOB_SIZE as u64;
                     compressed_offsets.truncate(1);
                 }
-                BlobFormat::ChunkedLz4 { .. } => panic!("Expected Zstd"),
+                BlobFormat::ChunkedLz4 { .. } | BlobFormat::ChunkedLz4WithRawChunks { .. } => {
+                    panic!("Expected Zstd")
+                }
             }
             metadata.write_to(&blob_object).await.expect("Failed to write blob metadata");
         };
@@ -1930,7 +2010,7 @@ mod tests {
     async fn test_delivery_blob_to_lz4() {
         let fixture = new_blob_fixture().await;
         let mut data = vec![0x3c; 128 * 1024];
-        rand::fill(&mut data[..]);
+        rand::fill(&mut data[ChunkedArchiveOptions::V3_CHUNK_SIZE..]);
         let hash = fuchsia_merkle::root_from_slice(&data);
         // Type 1 blob is compressed with Zstd.
         let delivery_data = Type1Blob::generate(&data, CompressionMode::Always);
@@ -1947,7 +2027,10 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
@@ -2033,7 +2116,10 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
@@ -2061,7 +2147,10 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
@@ -2110,7 +2199,7 @@ mod tests {
         )
         .await;
         let mut data = vec![0x6c; 128 * 1024];
-        rand::fill(&mut data[..]);
+        rand::fill(&mut data[ChunkedArchiveOptions::V3_CHUNK_SIZE..]);
         let hash = fuchsia_merkle::root_from_slice(&data);
         // Type 3 delivery blob is compressed with LZ4.
         let delivery_data = Type3Blob::generate(&data, CompressionMode::Always);
@@ -2165,7 +2254,10 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
@@ -2214,7 +2306,7 @@ mod tests {
         )
         .await;
         let mut data = vec![0x5d; 150 * 1024];
-        rand::fill(&mut data[..]);
+        rand::fill(&mut data[ChunkedArchiveOptions::V3_CHUNK_SIZE..]);
         let hash = fuchsia_merkle::root_from_slice(&data);
         let delivery_data = Type3Blob::generate(&data, CompressionMode::Always);
 
@@ -2232,7 +2324,10 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
@@ -2330,7 +2425,7 @@ mod tests {
         )
         .await;
         let mut data = vec![0x42; 150 * 1024];
-        rand::fill(&mut data[..]);
+        rand::fill(&mut data[ChunkedArchiveOptions::V3_CHUNK_SIZE..]);
         let hash = fuchsia_merkle::root_from_slice(&data);
         let delivery_data = Type3Blob::generate(&data, CompressionMode::Always);
 
@@ -2349,10 +2444,140 @@ mod tests {
 
         let handle = fixture.get_blob_handle(&format!("{}", hash)).await;
         let metadata = BlobMetadata::read_from(&handle).await.unwrap();
-        assert_matches::assert_matches!(metadata.format, BlobFormat::ChunkedLz4 { .. });
+        assert_matches::assert_matches!(
+            metadata.format,
+            BlobFormat::ChunkedLz4WithRawChunks { .. }
+        );
         std::mem::drop(handle);
 
         assert_eq!(fixture.read_blob(hash).await, data);
         fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    fn test_parse_seek_table() {
+        const CHUNK: usize = ChunkedArchiveOptions::V3_CHUNK_SIZE;
+        let chunk = |decompressed_range, compressed_range| ChunkInfo {
+            decompressed_range,
+            compressed_range,
+        };
+        let lz4 = CompressionAlgorithm::Lz4;
+        let zstd = CompressionAlgorithm::Zstd;
+
+        // Empty seek tables are rejected cleanly without panicking.
+        assert!(parse_seek_table(&[], lz4, 3).is_err());
+
+        // A compressed chunk followed by an aligned raw chunk, and a raw final chunk. Offsets are
+        // where the previous chunk ends.
+        let seek_table = [
+            chunk(0..CHUNK, 0..100),
+            chunk(CHUNK..CHUNK * 2, RAW_CHUNK_ALIGNMENT..RAW_CHUNK_ALIGNMENT + CHUNK),
+            chunk(
+                CHUNK * 2..CHUNK * 2 + 5000,
+                RAW_CHUNK_ALIGNMENT + CHUNK..RAW_CHUNK_ALIGNMENT + CHUNK + 5000,
+            ),
+        ];
+        assert_eq!(
+            parse_seek_table(&seek_table, lz4, 3).unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: (CHUNK * 2 + 5000) as u64,
+                chunk_size: CHUNK as u64,
+                compressed_offsets: vec![0, 100, (RAW_CHUNK_ALIGNMENT + CHUNK) as u64],
+            }
+        );
+
+        // Single-chunk V3 blobs always use V3_CHUNK_SIZE as the metadata chunk_size.
+        assert_eq!(
+            parse_seek_table(&[chunk(0..5000, 0..5000)], lz4, 3).unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: 5000,
+                chunk_size: CHUNK as u64,
+                compressed_offsets: vec![0],
+            }
+        );
+        assert_eq!(
+            parse_seek_table(&[chunk(0..5000, 0..100)], zstd, 3).unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: 5000,
+                chunk_size: CHUNK as u64,
+                compressed_offsets: vec![0],
+            }
+        );
+
+        // V3 archives with a single chunk larger than V3_CHUNK_SIZE are rejected.
+        assert!(parse_seek_table(&[chunk(0..CHUNK + 1, 0..CHUNK + 1)], lz4, 3).is_err());
+        assert!(parse_seek_table(&[chunk(0..CHUNK + 1, 0..100)], zstd, 3).is_err());
+
+        // V2 archives preserve rounding single-chunk blobs up to a Merkle block multiple.
+        assert_eq!(
+            parse_seek_table(&[chunk(0..5000, 0..100)], zstd, 2).unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: 5000,
+                chunk_size: fuchsia_merkle::BLOCK_SIZE as u64,
+                compressed_offsets: vec![0],
+            }
+        );
+        assert_eq!(
+            parse_seek_table(&[chunk(0..65536, 0..100), chunk(65536..70536, 100..200)], zstd, 2)
+                .unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: 70536,
+                chunk_size: 65536,
+                compressed_offsets: vec![0, 100],
+            }
+        );
+
+        // Zstd chunks are never aligned as raw and must always be contiguous.
+        assert_eq!(
+            parse_seek_table(
+                &[chunk(0..CHUNK, 0..100), chunk(CHUNK..CHUNK * 2, 100..100 + CHUNK)],
+                zstd,
+                3
+            )
+            .unwrap(),
+            ParsedSeekTable {
+                uncompressed_size: (CHUNK * 2) as u64,
+                chunk_size: CHUNK as u64,
+                compressed_offsets: vec![0, 100],
+            }
+        );
+        assert!(
+            parse_seek_table(
+                &[
+                    chunk(0..CHUNK, 0..100),
+                    chunk(CHUNK..CHUNK * 2, RAW_CHUNK_ALIGNMENT..RAW_CHUNK_ALIGNMENT + CHUNK)
+                ],
+                zstd,
+                3
+            )
+            .is_err()
+        );
+
+        // Raw LZ4 chunks must be aligned, other chunks must be contiguous, and LZ4 chunks can't be
+        // larger than their uncompressed data.
+        assert!(
+            parse_seek_table(
+                &[chunk(0..CHUNK, 0..100), chunk(CHUNK..CHUNK * 2, 100..100 + CHUNK)],
+                lz4,
+                3
+            )
+            .is_err()
+        );
+        assert!(
+            parse_seek_table(&[chunk(0..CHUNK, 0..100), chunk(CHUNK..CHUNK * 2, 200..300)], lz4, 3)
+                .is_err()
+        );
+        assert!(parse_seek_table(&[chunk(0..CHUNK, 0..CHUNK + 1)], lz4, 3).is_err());
+        assert!(
+            parse_seek_table(
+                &[
+                    chunk(0..CHUNK, 0..100),
+                    chunk(CHUNK..CHUNK * 3, RAW_CHUNK_ALIGNMENT..RAW_CHUNK_ALIGNMENT + CHUNK * 2)
+                ],
+                lz4,
+                3
+            )
+            .is_err()
+        );
     }
 }

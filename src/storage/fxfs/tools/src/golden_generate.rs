@@ -173,6 +173,18 @@ pub async fn install_blobs(builder: &FxBlobBuilder) -> Result<Vec<[u8; 32]>, Err
         blob_names.push(blob_info.hash().as_array::<32>().unwrap().clone());
     }
 
+    // An LZ4 blob where only the first chunk compresses, so the other chunks are stored raw.
+    {
+        let mut rng = SmallRng::seed_from_u64(43);
+        let mut data = vec![42; 32768];
+        data.extend((0..32768 + 5000).map(|_| rng.random::<u8>()));
+        let blob_info = builder
+            .generate_blob(data, Some(CompressionAlgorithm::Lz4))
+            .context("Generate LZ4 blob")?;
+        builder.install_blob(&blob_info).await.context("Install LZ4 blob")?;
+        blob_names.push(blob_info.hash().as_array::<32>().unwrap().clone());
+    }
+
     Ok(blob_names)
 }
 

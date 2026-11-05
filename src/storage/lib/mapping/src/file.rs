@@ -10,11 +10,9 @@ use crate::{
     RawMappingCommand,
 };
 use anyhow::{Error, anyhow, bail};
-use blob_metadata::{BlobFormat, BlobMetadata, MerkleLeaves};
+use blob_metadata::{BlobMetadata, BlobMetadataV53, MerkleLeaves};
 use byteorder::{LittleEndian, ReadBytesExt};
-use delivery_blob::compression::{
-    CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
-};
+use delivery_blob::compression::{CompressionInfo, DataBuffer, StreamingDecompressor};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
@@ -180,10 +178,22 @@ impl File {
         original_range: Range<u64>,
         window_alignment: u64,
     ) -> Option<Range<u64>> {
+        self.aligned_read_range_for_page_size(
+            original_range,
+            window_alignment,
+            zx::system_get_page_size() as u64,
+        )
+    }
+
+    fn aligned_read_range_for_page_size(
+        &self,
+        original_range: Range<u64>,
+        window_alignment: u64,
+        page_size: u64,
+    ) -> Option<Range<u64>> {
         if original_range.is_empty() {
             return None;
         }
-        let page_size = zx::system_get_page_size() as u64;
         let page_aligned_size = self.uncompressed_size.next_multiple_of(page_size);
         if original_range.start >= page_aligned_size {
             return None;
@@ -215,6 +225,9 @@ impl File {
         service: &(impl BlockService + ?Sized),
         page_request: impl PageRequest,
     ) {
+        let verification_alignment = self.verification_alignment();
+        let window_alignment = std::cmp::max(window_alignment, verification_alignment)
+            .next_multiple_of(verification_alignment);
         self.read_range_with_recording(window_alignment, service, page_request, |_| {});
     }
 
@@ -243,11 +256,31 @@ impl File {
         self: &Arc<Self>,
         window_alignment: u64,
         service: &(impl BlockService + ?Sized),
+        page_request: impl PageRequest,
+        record_offset: &impl Fn(u64),
+    ) {
+        self.read_single_window_for_page_size(
+            window_alignment,
+            zx::system_get_page_size() as u64,
+            service,
+            page_request,
+            record_offset,
+        );
+    }
+
+    fn read_single_window_for_page_size(
+        self: &Arc<Self>,
+        window_alignment: u64,
+        page_size: u64,
+        service: &(impl BlockService + ?Sized),
         mut page_request: impl PageRequest,
         record_offset: &impl Fn(u64),
     ) {
-        let Some(read_range) = self.aligned_read_range(page_request.range(), window_alignment)
-        else {
+        let Some(read_range) = self.aligned_read_range_for_page_size(
+            page_request.range(),
+            window_alignment,
+            page_size,
+        ) else {
             return;
         };
 
@@ -260,19 +293,46 @@ impl File {
             record_offset(offset);
         }
 
+        if read_range.start >= self.uncompressed_size {
+            let len = (read_range.end - read_range.start) as usize;
+            page_request.mut_ptr_slice().subslice_mut(0..len).fill(0);
+            let _ = page_request.commit(len);
+            return;
+        }
+
         // Obtain the deferred VMAR pre-commit handle before moving `page_request` into the
         // completion closure. `read_aligned_range_with_precommit` executes `precommit.run()` on
         // this thread right after the first asynchronous block read is submitted to overlap
         // `zx::VmarOp::COMMIT` with storage DMA.
         let precommit = page_request.precommit();
-        match &self.transform {
-            Transform::None => {
-                let mut current_offset = read_range.start;
+        enum ReadMode<'a> {
+            Raw(u64),
+            Decompress,
+            Decrypt(&'a Arc<dyn Cipher>),
+        }
+        let mode = match &self.transform {
+            Transform::None => ReadMode::Raw(read_range.start),
+            Transform::Compressed(info) => {
+                match info.raw_offset_for_uncompressed_range(&read_range, BLOCK_SIZE) {
+                    Some(offset) => ReadMode::Raw(offset),
+                    None => ReadMode::Decompress,
+                }
+            }
+            Transform::Encrypted(cipher) => ReadMode::Decrypt(cipher),
+        };
+        match mode {
+            ReadMode::Raw(raw_offset) => {
                 let uncompressed_size = self.uncompressed_size;
+                let stored_len = min(read_range.end, uncompressed_size)
+                    .saturating_sub(read_range.start)
+                    .next_multiple_of(BLOCK_SIZE);
+                let mut current_offset = read_range.start;
+                let stored_end_offset = read_range.start + stored_len;
+                let stored_range = raw_offset..raw_offset + stored_len;
 
                 read_aligned_range_with_precommit(
                     &self.extents,
-                    read_range,
+                    stored_range,
                     service,
                     precommit,
                     move |res| {
@@ -289,19 +349,29 @@ impl File {
                             buffer.len() as u64,
                             uncompressed_size.saturating_sub(current_offset),
                         ) as usize;
-                        let dest = page_request.mut_ptr_slice().subslice_mut(0..buffer.len());
+                        current_offset += buffer.len() as u64;
+                        let commit_len = if current_offset == stored_end_offset
+                            && current_offset < read_range.end
+                        {
+                            let total_len =
+                                buffer.len() + (read_range.end - current_offset) as usize;
+                            current_offset = read_range.end;
+                            total_len
+                        } else {
+                            buffer.len()
+                        };
+                        let dest = page_request.mut_ptr_slice().subslice_mut(0..commit_len);
                         let (mut head, mut tail) = dest.split_at_mut(valid_len);
                         head.copy_from_ptr_slice(buffer.as_ptr_slice().subslice(0..valid_len));
                         tail.fill(0);
-                        if page_request.commit(buffer.len()).is_err() {
+                        if page_request.commit(commit_len).is_err() {
                             return ControlFlow::Break(());
                         }
-                        current_offset += buffer.len() as u64;
                         ControlFlow::Continue(())
                     },
                 );
             }
-            Transform::Compressed(_) => {
+            ReadMode::Decompress => {
                 let Ok((mut decompressor, aligned_range)) = StreamingDecompressor::new(
                     FileCompression(self.clone()),
                     self.uncompressed_size,
@@ -337,7 +407,7 @@ impl File {
                     },
                 );
             }
-            Transform::Encrypted(cipher) => {
+            ReadMode::Decrypt(cipher) => {
                 let mut current_offset = read_range.start;
                 let uncompressed_size = self.uncompressed_size;
                 let cipher = cipher.clone();
@@ -954,27 +1024,33 @@ impl<S: BlockService + ?Sized + 'static> Files<S, NoopDeliveryHandler> {
     }
 }
 
-/// The version where `BlobMetadata` was introduced in Fxfs.
+const MIN_BLOB_METADATA_VERSION: u32 = 53;
+
+/// The latest version of `BlobMetadata` in Fxfs.
 /// Eventually, we'll need to integrate Fxfs's code for upgrading data structures.
-pub(crate) const BLOB_METADATA_VERSION: u32 = 53;
+pub(crate) const BLOB_METADATA_VERSION: u32 = 64;
 
 /// Deserializes versioned `BlobMetadata` from the raw on-disk bytes.
 fn deserialize_blob_metadata(mut bytes: &[u8]) -> Result<BlobMetadata, anyhow::Error> {
     use bincode::Options;
     let options = bincode::DefaultOptions::new().allow_trailing_bytes();
 
-    let version = bytes.read_u32::<LittleEndian>()?;
-    if version < BLOB_METADATA_VERSION {
-        bail!(
-            "Unsupported blob metadata version: {} (expected >= {})",
-            version,
-            BLOB_METADATA_VERSION
-        );
-    }
+    // Fxfs versions are a 24-bit major version followed by an 8-bit minor version.
+    let version = bytes.read_u24::<LittleEndian>()?;
+    let _minor_version = bytes.read_u8()?;
 
-    options
-        .deserialize::<BlobMetadata>(bytes)
-        .map_err(|e| anyhow!("Failed to deserialize BlobMetadata: {e:?}"))
+    // Unlike Fxfs, newer versions aren't rejected so that this doesn't need updating every time the
+    // Fxfs version changes. Fxfs won't mount a filesystem that is newer than it.
+    match version {
+        MIN_BLOB_METADATA_VERSION..BLOB_METADATA_VERSION => {
+            options.deserialize::<BlobMetadataV53>(bytes).map(Into::into)
+        }
+        BLOB_METADATA_VERSION.. => options.deserialize::<BlobMetadata>(bytes),
+        _ => bail!(
+            "Unsupported blob metadata version: {version} (expected >= {MIN_BLOB_METADATA_VERSION})"
+        ),
+    }
+    .map_err(|e| anyhow!("Failed to deserialize BlobMetadata: {e:?}"))
 }
 
 /// Metadata decoded from on-disk storage describing a blob's uncompressed size, compression info,
@@ -1044,51 +1120,18 @@ pub fn read_blob_metadata(
             }
         };
 
-        let merkle_leaves = metadata.merkle_leaves;
-        let res = match metadata.format {
-            BlobFormat::Uncompressed => DecodedBlobMetadata {
-                uncompressed_size: stored_data_size,
-                compression_info: None,
-                merkle_leaves,
-            },
-            BlobFormat::ChunkedZstd { uncompressed_size, chunk_size, compressed_offsets } => {
-                match CompressionInfo::new(
-                    chunk_size,
-                    stored_data_size,
-                    &compressed_offsets,
-                    CompressionAlgorithm::Zstd,
-                ) {
-                    Ok(compression_info) => DecodedBlobMetadata {
-                        uncompressed_size,
-                        compression_info: Some(compression_info),
-                        merkle_leaves,
-                    },
-                    Err(error) => {
-                        log::error!(error:?; "Failed to parse Zstd CompressionInfo");
-                        return ControlFlow::Break(());
-                    }
-                }
-            }
-            BlobFormat::ChunkedLz4 { uncompressed_size, chunk_size, compressed_offsets } => {
-                match CompressionInfo::new(
-                    chunk_size,
-                    stored_data_size,
-                    &compressed_offsets,
-                    CompressionAlgorithm::Lz4,
-                ) {
-                    Ok(compression_info) => DecodedBlobMetadata {
-                        uncompressed_size,
-                        compression_info: Some(compression_info),
-                        merkle_leaves,
-                    },
-                    Err(error) => {
-                        log::error!(error:?; "Failed to parse Lz4 CompressionInfo");
-                        return ControlFlow::Break(());
-                    }
-                }
+        let compression_info = match metadata.format.compression_info(stored_data_size) {
+            Ok(compression_info) => compression_info,
+            Err(error) => {
+                log::error!(error:?; "Failed to parse CompressionInfo");
+                return ControlFlow::Break(());
             }
         };
-        cb(res);
+        cb(DecodedBlobMetadata {
+            uncompressed_size: metadata.format.uncompressed_size().unwrap_or(stored_data_size),
+            compression_info,
+            merkle_leaves: metadata.merkle_leaves,
+        });
         ControlFlow::Break(())
     });
 }
@@ -1229,8 +1272,9 @@ mod tests {
     use crate::{BLOCK_SIZE, Extent};
     use anyhow::Error;
     use bincode::Options;
+    use blob_metadata::BlobFormat;
     use byteorder::WriteBytesExt;
-    use delivery_blob::compression::{ChunkedArchiveOptions, CompressionAlgorithm};
+    use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions, CompressionAlgorithm};
     use fuchsia_async as fasync;
     use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
     use std::sync::Arc;
@@ -2422,7 +2466,7 @@ mod tests {
         let metadata =
             BlobMetadata { merkle_leaves: MerkleLeaves::new(), format: BlobFormat::Uncompressed };
 
-        // Valid metadata with version 53.
+        // Valid metadata with version 64.
         let bytes = serialize_metadata(&metadata);
         let deserialized = deserialize_blob_metadata(&bytes).unwrap();
         assert_eq!(deserialized, metadata);
@@ -2431,9 +2475,37 @@ mod tests {
         assert!(deserialize_blob_metadata(&[1, 2, 3]).is_err());
 
         // Unsupported version (< 53).
-        let mut old_version_bytes = bytes.clone();
-        (&mut old_version_bytes[..4]).write_u32::<LittleEndian>(52).unwrap();
-        assert!(deserialize_blob_metadata(&old_version_bytes).is_err());
+        let with_version = |bytes: &[u8], version: u32| {
+            let mut bytes = bytes.to_vec();
+            (&mut bytes[..4]).write_u32::<LittleEndian>(version).unwrap();
+            bytes
+        };
+        assert!(deserialize_blob_metadata(&with_version(&bytes, 52)).is_err());
+
+        // Versions before 64 are decoded with the old format and can't contain raw chunks.
+        let lz4 = |format| BlobMetadata { merkle_leaves: MerkleLeaves::new(), format };
+        let old = lz4(BlobFormat::ChunkedLz4 {
+            uncompressed_size: 65536,
+            chunk_size: 32768,
+            compressed_offsets: vec![0, 100],
+        });
+        assert_eq!(
+            deserialize_blob_metadata(&with_version(&serialize_metadata(&old), 63)).unwrap(),
+            old
+        );
+        let raw = lz4(BlobFormat::ChunkedLz4WithRawChunks {
+            uncompressed_size: 65536,
+            chunk_size: 32768,
+            compressed_offsets: vec![0, 100],
+        });
+        let raw_bytes = serialize_metadata(&raw);
+        assert_eq!(deserialize_blob_metadata(&raw_bytes).unwrap(), raw);
+        assert_eq!(
+            deserialize_blob_metadata(&with_version(&raw_bytes, BLOB_METADATA_VERSION | (1 << 24)))
+                .unwrap(),
+            raw
+        );
+        assert!(deserialize_blob_metadata(&with_version(&raw_bytes, 63)).is_err());
     }
 
     #[fuchsia::test]
@@ -3452,5 +3524,179 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[fuchsia::test]
+    fn test_lz4_raw_chunks_direct_read() {
+        const CHUNK_SIZE: usize = 32768;
+        const WINDOW: usize = TARGET_READ_AHEAD_SIZE as usize;
+        const BLOB_LEN: usize = WINDOW * 2 + 5000;
+
+        // Only chunk 0 is compressible, so windows 1 and 2 are made up of raw chunks.
+        let mut data = vec![0xAAu8; CHUNK_SIZE];
+        // Generate pseudo-random incompressible bytes with a linear congruential generator.
+        let mut rng_state = 1u64;
+        data.extend((CHUNK_SIZE..BLOB_LEN).map(|_| {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng_state >> 32) as u8
+        }));
+
+        let options =
+            ChunkedArchiveOptions::V3 { compression_algorithm: CompressionAlgorithm::Lz4 };
+        let archive = ChunkedArchive::new(&data, options).unwrap();
+
+        let mut compressed_offsets = Vec::new();
+        let mut compressed_data = Vec::new();
+        for (padding, chunk) in archive.chunks_with_padding() {
+            compressed_offsets.push(compressed_data.len() as u64);
+            compressed_data.extend_from_slice(padding);
+            compressed_data.extend_from_slice(&chunk.compressed_data);
+        }
+        assert_eq!(compressed_offsets, archive.compressed_offsets());
+
+        let stored_size = compressed_data.len() as u64;
+        let stored_aligned = stored_size.next_multiple_of(BLOCK_SIZE);
+        compressed_data.resize(stored_aligned as usize, 0);
+
+        let extents = Extents::try_new([Extent::new(0..stored_aligned, Some(0))], 0).unwrap();
+        let compression_info = CompressionInfo::new_lz4_with_raw_chunks(
+            CHUNK_SIZE as u64,
+            BLOB_LEN as u64,
+            stored_size,
+            &compressed_offsets,
+        )
+        .unwrap();
+        let file = Arc::new(File::new(extents, BLOB_LEN as u64, compression_info.into()));
+        let service = FakeBlockService::new(compressed_data);
+
+        let read_window = |window: usize| {
+            let start = (window * WINDOW) as u64;
+            let (req, rx) = TestVecBuffer::new_with_range(start..start + 4096);
+            file.read_range(&service, req);
+            rx
+        };
+
+        // Window 0 has a compressed chunk so it's decompressed a chunk at a time.
+        let rx = read_window(0);
+        assert_eq!(&rx.output()[..], &data[..WINDOW]);
+        assert_eq!(rx.commits().len(), 4);
+
+        // Window 1 only has raw chunks so it's read directly.
+        let rx = read_window(1);
+        assert_eq!(&rx.output()[..], &data[WINDOW..WINDOW * 2]);
+        assert_eq!(rx.commits(), vec![(WINDOW as u64, WINDOW)]);
+
+        // Window 2 is a raw partial chunk, which is read directly and zero filled to a page.
+        let rx = read_window(2);
+        let mut expected = data[WINDOW * 2..].to_vec();
+        expected.resize(8192, 0);
+        assert_eq!(rx.output(), expected);
+        assert_eq!(rx.commits(), vec![((WINDOW * 2) as u64, 8192)]);
+
+        // When page_size > BLOCK_SIZE (e.g. 16 KiB pages), read_range.end exceeds the
+        // BLOCK_SIZE-padded EOF extents (8 KiB), so ReadMode::Raw clamps disk reads to the
+        // block-padded extents and zero-fills the remaining tail pages in a single commit.
+        let (req, rx) =
+            TestVecBuffer::new_with_range((WINDOW * 2) as u64..(WINDOW * 2 + 4096) as u64);
+        file.read_single_window_for_page_size(WINDOW as u64, 16384, &service, req, &|_| {});
+        let mut expected = data[WINDOW * 2..].to_vec();
+        expected.resize(16384, 0);
+        assert_eq!(rx.output(), expected);
+        assert_eq!(rx.commits(), vec![((WINDOW * 2) as u64, 16384)]);
+
+        // Also test ReadMode::Raw extent clamping with an uncompressed file.
+        let uncompressed_len = 5000usize;
+        let uncompressed_bytes: Vec<u8> = (0..uncompressed_len).map(|i| (i % 251) as u8).collect();
+        let stored_blocks_len = (uncompressed_len as u64).next_multiple_of(BLOCK_SIZE);
+        let mut raw_device_data = vec![0xFFu8; stored_blocks_len as usize];
+        raw_device_data[..uncompressed_len].copy_from_slice(&uncompressed_bytes);
+        let raw_extents =
+            Extents::try_new([Extent::new(0..stored_blocks_len, Some(0))], 0).unwrap();
+        let raw_file = Arc::new(File::new(raw_extents, uncompressed_len as u64, Transform::None));
+        let raw_service = FakeBlockService::new(raw_device_data);
+        let (req, rx) = TestVecBuffer::new_with_range(0..4096);
+        raw_file.read_single_window_for_page_size(16384, 16384, &raw_service, req, &|_| {});
+        let mut expected_raw = uncompressed_bytes;
+        expected_raw.resize(16384, 0);
+        assert_eq!(rx.output(), expected_raw);
+        assert_eq!(rx.commits(), vec![(0, 16384)]);
+    }
+
+    #[fuchsia::test]
+    fn test_read_single_window_decompress_16k_page_size_with_8k_chunks() {
+        const PAGE_SIZE: u64 = 16384;
+        const CHUNK_SIZE: usize = 8192;
+        const UNCOMPRESSED_LEN: usize = 12000;
+        let data: Vec<u8> = (0..UNCOMPRESSED_LEN).map(|i| (i % 251) as u8).collect();
+        let options = ChunkedArchiveOptions::V2 {
+            minimum_chunk_size: CHUNK_SIZE,
+            chunk_alignment: CHUNK_SIZE,
+            compression_level: 1,
+        };
+        let archive = ChunkedArchive::new(&data, options).unwrap();
+
+        let mut compressed_offsets = vec![0];
+        let mut compressed_data = Vec::new();
+        for chunk in archive.chunks() {
+            compressed_data.extend_from_slice(&chunk.compressed_data);
+            compressed_offsets.push(compressed_data.len() as u64);
+        }
+        compressed_offsets.pop();
+
+        let stored_size = compressed_data.len() as u64;
+        let stored_aligned = stored_size.next_multiple_of(BLOCK_SIZE);
+        compressed_data.resize(stored_aligned as usize, 0);
+
+        let extents = Extents::try_new([Extent::new(0..stored_aligned, Some(0))], 0).unwrap();
+        let compression_info = CompressionInfo::new(
+            CHUNK_SIZE as u64,
+            stored_size,
+            &compressed_offsets,
+            CompressionAlgorithm::Zstd,
+        )
+        .unwrap();
+        let file = Arc::new(File::new(extents, UNCOMPRESSED_LEN as u64, compression_info.into()));
+        let service = FakeBlockService::new(compressed_data.clone());
+
+        let (req, rx) = TestVecBuffer::new_with_range(0..4096);
+        file.read_single_window_for_page_size(PAGE_SIZE, PAGE_SIZE, &service, req, &|_| {});
+        let mut expected = data;
+        expected.resize(PAGE_SIZE as usize, 0);
+        assert_eq!(rx.output(), expected);
+        assert_eq!(rx.commits(), vec![(0, CHUNK_SIZE), (CHUNK_SIZE as u64, CHUNK_SIZE)]);
+
+        // When a window starts at or past `uncompressed_size` (e.g. a 16 KiB page tail on a
+        // 24 KiB window alignment), `read_single_window_for_page_size` zero-fills and commits the
+        // tail pages instead of dropping `page_request`.
+        let exact_chunk_data = vec![0x42u8; CHUNK_SIZE];
+        let single_archive = ChunkedArchive::new(&exact_chunk_data, options).unwrap();
+        let single_compressed = single_archive.chunks()[0].compressed_data.clone();
+        let single_stored_size = single_compressed.len() as u64;
+        let single_stored_aligned = single_stored_size.next_multiple_of(BLOCK_SIZE);
+        let mut single_device_data = single_compressed;
+        single_device_data.resize(single_stored_aligned as usize, 0);
+
+        let single_extents =
+            Extents::try_new([Extent::new(0..single_stored_aligned, Some(0))], 0).unwrap();
+        let single_info = CompressionInfo::new(
+            CHUNK_SIZE as u64,
+            single_stored_size,
+            &[0],
+            CompressionAlgorithm::Zstd,
+        )
+        .unwrap();
+        let single_file =
+            Arc::new(File::new(single_extents, CHUNK_SIZE as u64, single_info.into()));
+        let single_service = FakeBlockService::new(single_device_data);
+        let (req, rx) = TestVecBuffer::new_with_range(CHUNK_SIZE as u64..PAGE_SIZE);
+        single_file.read_single_window_for_page_size(
+            CHUNK_SIZE as u64,
+            PAGE_SIZE,
+            &single_service,
+            req,
+            &|_| {},
+        );
+        assert_eq!(rx.output(), vec![0u8; CHUNK_SIZE]);
+        assert_eq!(rx.commits(), vec![(CHUNK_SIZE as u64, CHUNK_SIZE)]);
     }
 }

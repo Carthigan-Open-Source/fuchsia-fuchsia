@@ -473,6 +473,7 @@ rustc_macro("fxfs_macros") {
   visibility = [
     ":*",
     "//src/storage/fxfs/*",
+    "//src/storage/lib/blob_metadata:*",
   ]
   deps = [
     "//third_party/rust_crates:proc-macro2",

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::blob_metadata::{BlobMetadata, BlobMetadataV53};
+use crate::blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64};
 use crate::lsm_tree::{
     PersistentLayerHeader, PersistentLayerHeaderV39, PersistentLayerInfo, PersistentLayerInfoV39,
 };
@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 ///
 /// IMPORTANT: When changing this (major or minor), update the list of possible versions at
 /// https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/cobalt_config/fuchsia/local_storage/versions.txt.
-pub const LATEST_VERSION: Version = Version { major: 63, minor: 0 };
+pub const LATEST_VERSION: Version = Version { major: 64, minor: 0 };
 
 /// The last version of the filesystem where keys in layer files used the old serialization format
 /// (prior to SerializeKey and delta encoding).
@@ -185,7 +185,10 @@ versioned_types! {
         59.. => SuperBlockRecordV59,
         56.. => SuperBlockRecordV56,
     }
+    // Blobs are immutable and their metadata attribute is never rewritten during compaction, so
+    // older BlobMetadata versions must not be removed when EARLIEST_SUPPORTED_VERSION is bumped.
     BlobMetadata {
+        64.. => BlobMetadataV64,
         53.. => BlobMetadataV53,
     }
 }
