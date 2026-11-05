@@ -173,19 +173,9 @@ fuchsia_structured_config_cpp_elf_lib("dtr_support_config") {
   cm_label = ":dtr_support_manifest"
 }
 
-fuchsia_structured_config_values("driver_test_realm_config_default") {
-  cm_label = ":manifest"
-  values = {
-    tunnel_boot_items = false
-  }
-}
-
 fuchsia_component("driver_test_realm_component") {
   cm_label = ":manifest"
-  deps = [
-    ":bin",
-    ":driver_test_realm_config_default",
-  ]
+  deps = [ ":bin" ]
 }
 
 fuchsia_component("dtr_support_component") {
