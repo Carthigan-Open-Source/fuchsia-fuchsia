@@ -2,38 +2,155 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(b/572590277): `ddk`, `ddk-deprecated-binding-headers`,
-# `ddk-device-headers`, `ddk_metadata_only` and the GN `ddk_metadata`
-# remain hand-written in BUILD.gn. `ddk` and `ddk-device-headers` depend on
-# //sdk/lib/driver/runtime, which is not built by Bazel yet.
-
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
 )
 
-# Library that exports the metadata.h file  to support the transition
+# This needs to be static_library rather than source_set, as we need
+# Unix linking rules to apply. This is so that only the object files
+# corresponding to the used functions will be linked to the final binary.
+# buildifier: leave-alone - Do not sort `deps`.
+fx_cc_library(
+    name = "ddk",
+    srcs = select({
+        "@platforms//os:fuchsia": [
+            "io-buffer.c",
+            "macros.h",
+        ],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "include/lib/ddk/binding_driver.h",
+        "include/lib/ddk/binding_priv.h",
+        "include/lib/ddk/debug.h",
+        "include/lib/ddk/device.h",
+        "include/lib/ddk/driver.h",
+        "include/lib/ddk/hw/arch_ops.h",
+        "include/lib/ddk/hw/inout.h",
+        "include/lib/ddk/io-buffer.h",
+        "include/lib/ddk/metadata.h",
+        "include/lib/ddk/protodefs.h",
+        "include/lib/ddk/trace/event.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/sync"],
+        "//conditions:default": [],
+    }),
+    includes = ["include"],
+    public_configs = [":include"],
+    #  ________  _________  ________  ________
+    # |\   ____\|\___   ___\\   __  \|\   __  \
+    # \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+    #  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+    #   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+    #     ____\_\  \   \ \__\ \ \_______\ \__\
+    #    |\_________\   \|__|  \|_______|\|__|
+    #    \|_________|
+    #
+    # New drivers should be written for DFv2. If you need to target a board stuck
+    # on DFv1, it is acceptable to add an entry to this list.
+    #
+    # To remove items from the allowlist, please send a change to one of the
+    # OWNERS of this file to remove an element from the visibility list below.
+    #
+    # Please allowlist entire directories rather than individual targets as it
+    # requires less allowlist churn over time.
+    visibility = ["//:__subpackages__"],
+    deps = [
+        # <ddk/io-buffer.h> has #include <zircon/syscalls.h>.
+        "//sdk/lib/async",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/zbi-format",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//zircon/system/ulib/trace",
+            "//zircon/system/ulib/trace-engine",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_library_headers(
+    name = "ddk-deprecated-binding-headers",
+    hdrs = ["include/lib/ddk/binding.h"],
+    visibility = [
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/qemu-arm64:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/board/drivers/x86:__subpackages__",
+        "//src/devices/board/lib/acpi:__subpackages__",
+        "//src/devices/bus/drivers/platform:__subpackages__",
+        "//src/lib/ddk/tests:__pkg__",
+    ],
+    deps = [":ddk"],
+)
+
+fx_cc_library_headers(
+    name = "ddk-device-headers",
+    hdrs = ["include/lib/ddk/device.h"],
+    visibility = [],
+    deps = ["//sdk/lib/driver/runtime:driver_runtime"],
+)
+
+# DFv2 drivers that link the DFv1 io-buffer library must define a weak
+# __zircon_driver_rec__ for it to link. They need the zx_driver_rec declaration
+# but none of the DDK implementation, so they take this instead of ":ddk".
+fx_cc_library_headers(
+    name = "ddk-driver-headers",
+    # driver.h x-macro-includes protodefs.h to build the protocol id enum.
+    hdrs = [
+        "include/lib/ddk/driver.h",
+        "include/lib/ddk/protodefs.h",
+    ],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/third_party/igc:__pkg__",
+        "//zircon/third_party/dev/ethernet/e1000:__pkg__",
+    ],
+    deps = ["//sdk/lib/async"],
+)
+
+# Adds the metadata.h file to the SDK to be used with the driver compat
+# library.
+fx_cc_library_headers(
+    name = "ddk_metadata_only",
+    hdrs = ["include/lib/ddk/metadata.h"],
+    visibility = [
+        "//src/devices/clock/drivers/clock:__pkg__",
+        "//src/devices/usb/drivers/dwc2:__pkg__",
+        "//src/graphics/display/drivers/amlogic-display:__pkg__",
+    ],
+    deps = ["//sdk/lib/zbi-format"],
+)
+
+# Exports the metadata.h file to the SDK to support the transition
 # to DFv2.
-#
-# This target is not synchronized to BUILD.gn: the GN `ddk_metadata`
-# target is hand-written because it depends on the GN-only
-# `ddk_metadata_only` target.
-# @bazel2gn:skip
-cc_library(
+fx_cc_library(
     name = "ddk_metadata",
     hdrs = [
         "include/lib/ddk/metadata.h",
     ],
+    implementation_deps = [":ddk_metadata_only"],
     includes = [
         "include",
     ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        "@fuchsia_sdk//pkg/zbi-format",
+    public_configs = [":include"],
+    visibility = [
+        "//sdk/lib/driver/devicetree/visitors:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/ui:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],
+    deps = [
+        "//sdk/lib/zbi-format",
+    ],
+    alwayslink = True,
 )
 
 fx_cc_library_headers(
