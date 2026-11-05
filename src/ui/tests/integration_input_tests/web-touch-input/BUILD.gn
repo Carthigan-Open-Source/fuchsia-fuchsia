@@ -65,7 +65,6 @@ fuchsia_test_package("web-touch-input-test") {
   test_components = [ ":web-touch-input-test-component" ]
   deps = [
     "//src/cobalt/bin/testing/fake_cobalt",
-    "//src/connectivity/network/netstack3:component-for-tests",
     "//src/developer/build_info/testing:fake-build-info-component",
     "//src/fonts:font_provider_hermetic_for_test",
     "//src/memory/pressure_signaler:component",
@@ -78,6 +77,7 @@ fuchsia_test_package("web-touch-input-test") {
     "//src/ui/testing/test_ui_stack:test-ui-stack-component",
     "//src/ui/tests/integration_input_tests/web-touch-input/web-touch-input-chromium:component",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {
     log_settings = {
       # TODO(https://fxbug.dev/42174827): Investigate flakes and remove allowing ERROR severity.

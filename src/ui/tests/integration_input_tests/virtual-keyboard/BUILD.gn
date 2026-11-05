@@ -74,7 +74,6 @@ fuchsia_test_package("virtual-keyboard-test") {
   test_components = [ ":virtual-keyboard-test-component" ]
   deps = [
     "//src/cobalt/bin/testing/fake_cobalt",
-    "//src/connectivity/network/netstack3:component-for-tests",
     "//src/developer/build_info/testing:fake-build-info-component",
     "//src/fonts:font_provider_hermetic_for_test",
     "//src/memory/pressure_signaler:component",
@@ -86,6 +85,7 @@ fuchsia_test_package("virtual-keyboard-test") {
     "//src/ui/testing/test_ui_stack:flatland_scene_manager_config",
     "//src/ui/testing/test_ui_stack:test-ui-stack-component",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {
     log_settings = {
       # Do not fail the test if a message with level ERROR is logged.  Several
