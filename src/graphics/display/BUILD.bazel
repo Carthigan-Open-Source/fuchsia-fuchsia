@@ -9,5 +9,6 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/graphics/display/lib/driver-utils:tests",
+        "//src/graphics/display/testing/globally-ordered-mock-mmio:globally-ordered-mock-mmio-unittests",
     ],
 )
