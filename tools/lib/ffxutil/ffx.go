@@ -80,6 +80,8 @@ type ffxCmdBuilder interface {
 	env() []string
 	// Return whether this builder is strict
 	isStrict() bool
+	// Return a copy of this builder with its own copy of the configuration map
+	clone() ffxCmdBuilder
 }
 
 // legacyFfxCmdBuilder is a builder for ffx commands using the "legacy" approach:
@@ -158,6 +160,10 @@ func (b *legacyFfxCmdBuilder) env() []string {
 
 func (f *legacyFfxCmdBuilder) isStrict() bool {
 	return false
+}
+
+func (b *legacyFfxCmdBuilder) clone() ffxCmdBuilder {
+	return newLegacyFfxCmdBuilder(b.isolateDir, b.configDir)
 }
 
 // strictFfxCmdBuilder is a builder for ffx commands using the 'strict"
@@ -253,6 +259,41 @@ func (b *strictFfxCmdBuilder) env() []string {
 
 func (f *strictFfxCmdBuilder) isStrict() bool {
 	return true
+}
+
+func (b *strictFfxCmdBuilder) clone() ffxCmdBuilder {
+	cloned := newStrictFfxCmdBuilder(b.outputFile)
+	b.configs.Range(func(k, v any) bool {
+		cloned.configs.Store(k, cloneConfigValue(v))
+		return true
+	})
+	return cloned
+}
+
+// cloneConfigValue returns a deep copy of common slice and map config values.
+// Other config value types (typically strings, bools, and numbers) are expected
+// to be immutable.
+func cloneConfigValue(v any) any {
+	switch val := v.(type) {
+	case []string:
+		return slices.Clone(val)
+	case []any:
+		cloned := slices.Clone(val)
+		for i, elem := range cloned {
+			cloned[i] = cloneConfigValue(elem)
+		}
+		return cloned
+	case map[string]string:
+		return maps.Clone(val)
+	case map[string]any:
+		cloned := maps.Clone(val)
+		for k, elem := range cloned {
+			cloned[k] = cloneConfigValue(elem)
+		}
+		return cloned
+	default:
+		return v
+	}
 }
 
 // FFXInstance takes in a path to the ffx tool and runs ffx commands with the provided config.
@@ -375,11 +416,15 @@ type ProductImagePath struct {
 // FFXWithTarget returns a copy of the provided ffx instance associated with
 // the provided target. This copy will run commands with the new target.
 func FFXWithTarget(ffx *FFXInstance, target string) *FFXInstance {
+	var cmdBuilder ffxCmdBuilder
+	if ffx.cmdBuilder != nil {
+		cmdBuilder = ffx.cmdBuilder.clone()
+	}
 	return &FFXInstance{
 		ctx:            ffx.ctx,
 		ffxPath:        ffx.ffxPath,
 		runner:         ffx.runner,
-		cmdBuilder:     ffx.cmdBuilder,
+		cmdBuilder:     cmdBuilder,
 		stdout:         ffx.stdout,
 		stderr:         ffx.stderr,
 		target:         target,

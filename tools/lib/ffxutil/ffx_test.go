@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -111,6 +112,191 @@ func TestFFXInstance(t *testing.T) {
 	fPubKey := ffx.GetSshAuthorizedKeys()
 	if sshPub != fPubKey {
 		t.Errorf("got wrong private key: %s (expected %s)", fPubKey, sshPub)
+	}
+}
+
+func TestFFXWithTargetStrictConfigIsolation(t *testing.T) {
+	tmpDir := t.TempDir()
+	ffxPath := filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte("#!/bin/bash\necho $@"), os.ModePerm); err != nil {
+		t.Fatal("failed to write mock ffx tool")
+	}
+	ctx := context.Background()
+	sshPriv := filepath.Join(tmpDir, "privKey")
+	sshPub := filepath.Join(tmpDir, "pubKey")
+	sshKeys := SSHInfo{SshPriv: sshPriv, SshPub: sshPub}
+	ffx, err := NewFFXInstance(ctx, ffxPath, tmpDir, []string{}, "target1", &sshKeys, filepath.Join(tmpDir, "out"), UseFFXStrict)
+	if err != nil {
+		t.Fatalf("NewFFXInstance failed: %s", err)
+	}
+	if err := ffx.ConfigSet(ctx, "parent.key", "parent.val"); err != nil {
+		t.Fatalf("ConfigSet failed: %s", err)
+	}
+
+	ffxCopy := FFXWithTarget(ffx, "target2")
+	if err := ffxCopy.ConfigSet(ctx, "ssh.controlmaster.mode", "explicit"); err != nil {
+		t.Fatalf("ConfigSet on copy failed: %s", err)
+	}
+	if err := ffxCopy.ConfigSet(ctx, "ssh.controlmaster.path", "/tmp/cm.sock"); err != nil {
+		t.Fatalf("ConfigSet on copy failed: %s", err)
+	}
+	if err := ffx.ConfigSet(ctx, "after.copy.key", "after.copy.val"); err != nil {
+		t.Fatalf("ConfigSet on original failed: %s", err)
+	}
+
+	origArgs := strings.Join(ffx.Command("monitor", "start").Args, " ")
+	copyArgs := strings.Join(ffxCopy.Command("test", "run").Args, " ")
+
+	if !strings.Contains(origArgs, "-c parent.key=parent.val") {
+		t.Errorf("expected original ffx args to contain -c parent.key=parent.val, got %q", origArgs)
+	}
+	if !strings.Contains(origArgs, "-c after.copy.key=after.copy.val") {
+		t.Errorf("expected original ffx args to contain -c after.copy.key=after.copy.val, got %q", origArgs)
+	}
+	if strings.Contains(origArgs, "ssh.controlmaster.mode=explicit") {
+		t.Errorf("expected original ffx args not to contain ssh.controlmaster.mode=explicit, got %q", origArgs)
+	}
+	if strings.Contains(origArgs, "ssh.controlmaster.path=/tmp/cm.sock") {
+		t.Errorf("expected original ffx args not to contain ssh.controlmaster.path=/tmp/cm.sock, got %q", origArgs)
+	}
+
+	if !strings.Contains(copyArgs, "-c parent.key=parent.val") {
+		t.Errorf("expected copied ffx args to inherit -c parent.key=parent.val, got %q", copyArgs)
+	}
+	if !strings.Contains(copyArgs, "-c ssh.controlmaster.mode=explicit") {
+		t.Errorf("expected copied ffx args to contain -c ssh.controlmaster.mode=explicit, got %q", copyArgs)
+	}
+	if !strings.Contains(copyArgs, "-c ssh.controlmaster.path=/tmp/cm.sock") {
+		t.Errorf("expected copied ffx args to contain -c ssh.controlmaster.path=/tmp/cm.sock, got %q", copyArgs)
+	}
+	if strings.Contains(copyArgs, "after.copy.key=after.copy.val") {
+		t.Errorf("expected copied ffx args not to contain after.copy.key=after.copy.val, got %q", copyArgs)
+	}
+}
+
+func TestLegacyFfxCmdBuilderClone(t *testing.T) {
+	tmpDir := t.TempDir()
+	isolateDir := filepath.Join(tmpDir, "isolate")
+	configDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", configDir, err)
+	}
+
+	orig := newLegacyFfxCmdBuilder(isolateDir, configDir)
+	clonedBuilder := orig.clone()
+	cloned, ok := clonedBuilder.(*legacyFfxCmdBuilder)
+	if !ok {
+		t.Fatalf("clone() returned %T, want *legacyFfxCmdBuilder", clonedBuilder)
+	}
+	if cloned == orig {
+		t.Fatal("clone() returned the same *legacyFfxCmdBuilder pointer, want a distinct copy")
+	}
+	if cloned.isStrict() {
+		t.Error("cloned.isStrict() = true, want false")
+	}
+	wantEnv := []string{fmt.Sprintf("%s=%s", FFXIsolateDirEnvKey, isolateDir)}
+	if gotEnv := cloned.env(); !slices.Equal(gotEnv, wantEnv) {
+		t.Errorf("cloned.env() = %v, want %v", gotEnv, wantEnv)
+	}
+	wantCmd := []string{"/bin/ffx", "--isolate-dir", isolateDir, "-c", "k=v", "target", "list"}
+	if gotCmd := cloned.commandWithConfigs("/bin/ffx", []string{"target", "list"}, map[string]any{"k": "v"}); !slices.Equal(gotCmd, wantCmd) {
+		t.Errorf("cloned.commandWithConfigs() = %v, want %v", gotCmd, wantCmd)
+	}
+	if err := cloned.setConfigMap(map[string]any{"user.key": "uval"}, map[string]any{"global.key": "gval"}); err != nil {
+		t.Fatalf("cloned.setConfigMap() failed: %v", err)
+	}
+	for _, name := range []string{ffxEnvFilename, "user_config.json", "global_config.json"} {
+		path := filepath.Join(configDir, name)
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("expected cloned.setConfigMap() to write %q: %v", path, err)
+		}
+	}
+
+	ffxPath := filepath.Join(tmpDir, "ffx")
+	if err := os.WriteFile(ffxPath, []byte("#!/bin/bash\necho $@"), 0o755); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", ffxPath, err)
+	}
+	sshKeys := SSHInfo{
+		SshPriv: filepath.Join(tmpDir, "privKey"),
+		SshPub:  filepath.Join(tmpDir, "pubKey"),
+	}
+	ffx, err := NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, "target1", &sshKeys, filepath.Join(tmpDir, "out"), UseFFXLegacy)
+	if err != nil {
+		t.Fatalf("NewFFXInstance() failed: %v", err)
+	}
+	ffxCopy := FFXWithTarget(ffx, "target2")
+	if ffxCopy.cmdBuilder == ffx.cmdBuilder {
+		t.Error("FFXWithTarget() shared legacyFfxCmdBuilder pointer, want distinct clone")
+	}
+	if ffxCopy.isStrict() {
+		t.Error("ffxCopy.isStrict() = true, want false")
+	}
+	if !slices.Equal(ffxCopy.Command("target", "list").Args, ffx.Command("target", "list").Args) {
+		t.Errorf("ffxCopy.Command() args = %v, want %v", ffxCopy.Command("target", "list").Args, ffx.Command("target", "list").Args)
+	}
+}
+
+func TestStrictFfxCmdBuilderCloneDefensiveCopy(t *testing.T) {
+	orig := newStrictFfxCmdBuilder("/tmp/ffx.log")
+	if err := orig.setConfigMap(
+		map[string]any{
+			"scalar":    "v1",
+			"str_slice": []string{"a", "b"},
+			"nil_slice": []string(nil),
+		},
+		map[string]any{
+			"str_map": map[string]string{"k": "v"},
+			"nil_map": map[string]any(nil),
+			"nested": map[string]any{
+				"items": []any{"x", map[string]any{"inner": "orig"}},
+			},
+		},
+	); err != nil {
+		t.Fatalf("setConfigMap() failed: %v", err)
+	}
+
+	clonedBuilder := orig.clone()
+	cloned, ok := clonedBuilder.(*strictFfxCmdBuilder)
+	if !ok {
+		t.Fatalf("clone() returned %T, want *strictFfxCmdBuilder", clonedBuilder)
+	}
+	if cloned == orig {
+		t.Fatal("clone() returned the same *strictFfxCmdBuilder pointer, want a distinct copy")
+	}
+	if cloned.outputFile != orig.outputFile {
+		t.Errorf("cloned.outputFile = %q, want %q", cloned.outputFile, orig.outputFile)
+	}
+
+	// Mutate slices and maps stored in orig and verify cloned is unaffected.
+	origCfg := orig.getConfigMap()
+	origCfg["str_slice"].([]string)[0] = "mutated"
+	origCfg["str_map"].(map[string]string)["k"] = "mutated"
+	origItems := origCfg["nested"].(map[string]any)["items"].([]any)
+	origItems[0] = "mutated"
+	origItems[1].(map[string]any)["inner"] = "mutated"
+
+	clonedCfg := cloned.getConfigMap()
+	if got := clonedCfg["scalar"]; got != "v1" {
+		t.Errorf("cloned scalar = %v, want %q", got, "v1")
+	}
+	if got := clonedCfg["str_slice"].([]string); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("cloned str_slice = %v, want [a b]", got)
+	}
+	if got := clonedCfg["nil_slice"].([]string); got != nil {
+		t.Errorf("cloned nil_slice = %#v, want nil", got)
+	}
+	if got := clonedCfg["str_map"].(map[string]string); !maps.Equal(got, map[string]string{"k": "v"}) {
+		t.Errorf("cloned str_map = %v, want map[k:v]", got)
+	}
+	if got := clonedCfg["nil_map"].(map[string]any); got != nil {
+		t.Errorf("cloned nil_map = %#v, want nil", got)
+	}
+	clonedItems := clonedCfg["nested"].(map[string]any)["items"].([]any)
+	if clonedItems[0] != "x" {
+		t.Errorf("cloned nested items[0] = %v, want %q", clonedItems[0], "x")
+	}
+	if gotInner := clonedItems[1].(map[string]any)["inner"]; gotInner != "orig" {
+		t.Errorf("cloned nested inner = %v, want %q", gotInner, "orig")
 	}
 }
 
