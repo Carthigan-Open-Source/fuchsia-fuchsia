@@ -61,9 +61,9 @@ rustc_binary("render_html_for_goldens") {
   sources = [ source_root ]
   deps = [
     "//src/lib/fuchsia",
+    "//src/memory/tools/dupefinder:lib",
     "//third_party/rust_crates:argh",
     "//third_party/rust_crates:camino",
     "//third_party/rust_crates:serde_json",
-    "//tools/dupefinder:lib",
   ]
 }

@@ -21,7 +21,6 @@ if (is_host) {
       "//tools/create",
       "//tools/debroot",
       "//tools/doc_checker",
-      "//tools/dupefinder",
       "//tools/fidl",
       "//tools/fidlcat:fidlcat_host",
       "//tools/funnel:host",
@@ -76,7 +75,7 @@ group("e2e_tests") {
 group("host_tests") {
   testonly = true
 
-  deps = [ "//tools/dupefinder:host_tests($host_toolchain)" ]
+  deps = []
 }
 
 group("tests_no_e2e") {

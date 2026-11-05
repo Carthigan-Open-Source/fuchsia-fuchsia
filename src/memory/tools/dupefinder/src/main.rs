@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use argh::FromArgs;
 use camino::Utf8PathBuf;
 use chrono::{DateTime, Local};
-use dupefinder::{read_heap_contents_dir, DupesReport, Sample};
+use dupefinder::{DupesReport, Sample, read_heap_contents_dir};
 use log::debug;
 use std::fs::File;
 use std::io::BufWriter;

@@ -12,5 +12,5 @@ group("tests") {
 
 group("host_tests") {
   testonly = true
-  deps = []
+  deps = [ "tools/dupefinder:host_tests($host_toolchain)" ]
 }

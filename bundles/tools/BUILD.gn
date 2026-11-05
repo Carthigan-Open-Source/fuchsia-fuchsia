@@ -43,6 +43,7 @@ _host_tools = [
   "//src/diagnostics/triage:install",
   "//src/lib/chunked-compression:chunked-compress",
   "//src/lib/icu/tools/extractor:host",
+  "//src/memory/tools/dupefinder",
   "//src/performance/lib/trace_processing:run_cpu_breakdown",
   "//src/performance/lib/trace_processing:run_graphics_metrics",
   "//src/performance/fxtdump",

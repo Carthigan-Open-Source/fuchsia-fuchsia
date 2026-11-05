@@ -130,8 +130,8 @@ idk_cc_shared_library(
     version_script = ":exported_symbols.ld",
     visibility = [
         "//build/sdk:__pkg__",
+        "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
         "//src/performance/memory/heapdump:__subpackages__",
-        "//tools/dupefinder/tests/e2e:__pkg__",
     ],
     runtime_deps = ["//sdk/lib/fdio"],
 )

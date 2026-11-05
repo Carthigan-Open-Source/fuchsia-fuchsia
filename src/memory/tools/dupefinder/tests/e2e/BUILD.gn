@@ -24,7 +24,7 @@ if (is_host) {
 
   host_test_data("verify_dupefinder_data") {
     sources = [ _dupefinder_path ]
-    deps = [ "//tools/dupefinder:bin" ]
+    deps = [ "//src/memory/tools/dupefinder:bin" ]
   }
 
   ffx_e2e_test("verify_dupefinder_e2e") {
@@ -35,9 +35,9 @@ if (is_host) {
     deps = [
       "//src/developer/ffx/lib/e2e_emu",
       "//src/lib/fuchsia",
+      "//src/memory/tools/dupefinder:lib",
       "//third_party/rust_crates:log",
       "//third_party/rust_crates:serde_json",
-      "//tools/dupefinder:lib",
     ]
 
     data_deps = [ ":verify_dupefinder_data" ]

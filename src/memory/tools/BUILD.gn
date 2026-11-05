@@ -62,5 +62,6 @@ group("tests") {
     ":bazel_tests",
     ":mem_digest_test($host_toolchain)",
     ":treemap_test($host_toolchain)",
+    "dupefinder:tests",
   ]
 }

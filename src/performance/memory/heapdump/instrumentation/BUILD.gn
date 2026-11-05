@@ -189,8 +189,8 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//build/sdk:*",
+      "//src/memory/tools/dupefinder/tests/e2e:*",
       "//src/performance/memory/heapdump/*",
-      "//tools/dupefinder/tests/e2e:*",
     ]
     runtime_deps = [ "//sdk/lib/fdio" ]
     deps += [ ":exported_symbols.ld" ]
