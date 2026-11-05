@@ -40,7 +40,8 @@ target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 candidate_files = {
     rel_bazel
     for rel_bazel in sorted(target_bazel_files)
-    if os.path.isfile(os.path.join(workdir, rel_bazel))
+    if not rel_bazel.startswith(rl.EXCLUDED_GLOBAL_VIS_PREFIXES)
+    and os.path.isfile(os.path.join(workdir, rel_bazel))
 }
 
 # Check whether a changed BUILD.bazel outside target_dirs is a @bazel2gn:skip bridge stub.
@@ -833,6 +834,8 @@ _NON_LABEL_ATTRS = frozenset({
     "name",
     "visibility",
     "default_visibility",
+    "packages",
+    "includes",
     "applicable_licenses",
     "default_applicable_licenses",
     "tags",
@@ -1141,6 +1144,8 @@ for rel_path in sorted(candidate_files):
         if func_name == "package":
             if check_pkg_default_visibility(node):
                 has_pkg_default_vis = True
+            continue
+        if func_name == "package_group":
             continue
 
         target_name = None

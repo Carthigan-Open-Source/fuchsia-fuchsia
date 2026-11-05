@@ -2471,6 +2471,8 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
 def is_non_dependency_bazel_label(val):
     if (
         not val.startswith("//")
+        or val == "//..."
+        or val.startswith("-//")
         or val.startswith(
             (
                 "//build",
@@ -2480,17 +2482,20 @@ def is_non_dependency_bazel_label(val):
                 "//command_line_option:",
             )
         )
-        or val.endswith((":__pkg__", ":__subpackages__"))
+        or val.endswith((":__pkg__", ":__subpackages__", "/..."))
         or bool(re.search(r"\s", val))
     ):
         return True
     return False
 
 
+# Collect AST node IDs belonging to non-dependency attributes or package_group specifications.
 def collect_non_dep_ast_node_ids(tree):
     non_dep_attrs = (
         "visibility",
         "default_visibility",
+        "packages",
+        "includes",
         "copts",
         "cxxopts",
         "conlyopts",
@@ -2503,6 +2508,13 @@ def collect_non_dep_ast_node_ids(tree):
     node_ids = set()
     for call_node in ast.walk(tree):
         if isinstance(call_node, ast.Call):
+            if (
+                isinstance(call_node.func, ast.Name)
+                and call_node.func.id == "package_group"
+            ):
+                for sub in ast.walk(call_node):
+                    node_ids.add(id(sub))
+                continue
             for kw in call_node.keywords:
                 if kw.arg in non_dep_attrs:
                     for sub in ast.walk(kw.value):
@@ -2872,6 +2884,8 @@ def iter_pkg_dep_labels(cur_tree):
                     var_defs[t.id] = stmt.value
     for node in ast.walk(cur_tree):
         if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id == "package_group":
             continue
         if (
             isinstance(node.func, ast.Name)
