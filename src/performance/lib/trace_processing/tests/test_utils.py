@@ -5,7 +5,7 @@
 """Utilities for trace model tests."""
 
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import trace_processing.trace_model as trace_model
 import trace_processing.trace_time as trace_time
@@ -726,6 +726,29 @@ def assertSchedulingRecordEqual(
         test.assertEqual(a.outgoing_state, b.outgoing_state)
 
 
+def assertSchedulingRecordsEqual(
+    test: unittest.TestCase,
+    a_records: Mapping[int, Sequence[trace_model.SchedulingRecord]],
+    b_records: Mapping[int, Sequence[trace_model.SchedulingRecord]],
+) -> None:
+    test.assertEqual(
+        set(a_records.keys()),
+        set(b_records.keys()),
+        f"Error, scheduling record CPUs did not match: "
+        f"{set(a_records.keys())} vs {set(b_records.keys())}",
+    )
+
+    for cpu in sorted(a_records.keys()):
+        test.assertEqual(
+            len(a_records[cpu]),
+            len(b_records[cpu]),
+            f"Error, scheduling record counts on CPU {cpu} did not match: "
+            f"{len(a_records[cpu])} vs {len(b_records[cpu])}",
+        )
+        for a_record, b_record in zip(a_records[cpu], b_records[cpu]):
+            assertSchedulingRecordEqual(test, a_record, b_record)
+
+
 def assertModelsEqual(
     test: unittest.TestCase, a: trace_model.Model, b: trace_model.Model
 ) -> None:
@@ -746,21 +769,6 @@ def assertModelsEqual(
     for a_process, b_process in zip(a_processes, b_processes):
         assertProcessesEqual(test, a_process, b_process)
 
-    test.assertEqual(
-        set(a.scheduling_records.keys()),
-        set(b.scheduling_records.keys()),
-        f"Error, model scheduling record CPUs did not match: "
-        f"{set(a.scheduling_records.keys())} vs {set(b.scheduling_records.keys())}",
+    assertSchedulingRecordsEqual(
+        test, a.scheduling_records, b.scheduling_records
     )
-
-    for cpu in a.scheduling_records:
-        test.assertEqual(
-            len(a.scheduling_records[cpu]),
-            len(b.scheduling_records[cpu]),
-            f"Error, model scheduling record counts on CPU {cpu} did not match: "
-            f"{len(a.scheduling_records[cpu])} vs {len(b.scheduling_records[cpu])}",
-        )
-        for a_record, b_record in zip(
-            a.scheduling_records[cpu], b.scheduling_records[cpu]
-        ):
-            assertSchedulingRecordEqual(test, a_record, b_record)

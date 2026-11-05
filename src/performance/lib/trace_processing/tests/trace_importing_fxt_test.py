@@ -9,7 +9,7 @@ import json
 import pathlib
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from unittest import mock
 
@@ -20,6 +20,14 @@ from trace_processing import (
     trace_model,
     trace_time,
 )
+
+# Shorthands for building expected scheduling records.
+_IDLE = trace_model.INT32_MIN  # Priority of the idle thread.
+_RUNNING = trace_model.ThreadState.ZX_THREAD_STATE_RUNNING
+_BLOCKED = trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED
+_SUSPENDED = trace_model.ThreadState.ZX_THREAD_STATE_SUSPENDED
+_DYING = trace_model.ThreadState.ZX_THREAD_STATE_DYING
+_DEAD = trace_model.ThreadState.ZX_THREAD_STATE_DEAD
 
 
 class QueriesTest(unittest.TestCase):
@@ -230,283 +238,204 @@ class QueriesTest(unittest.TestCase):
         ]
         self.assertEqual(len(sched_calls), len(cpus))
 
-    def test_get_scheduling_records_end_states(self) -> None:
-        mock_rows = [
-            trace_importing_fxt._CpuSchedRow(
-                1000, 100, "R", 3122, 101, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(
-                1100, 100, "S", 3122, 102, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(
-                1200, 100, "D", 3122, 103, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(
-                1300, 100, "T", 3122, 104, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(
-                1400, 100, "Z", 3122, 105, "Running"
-            ),
-            # Gap from 1500 to 1600 exercises outgoing_state across an idle gap.
-            trace_importing_fxt._CpuSchedRow(
-                1600, 100, "X", 3122, 106, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(
-                1700, 100, "R", 3122, 107, "Running"
-            ),
-        ]
+    def _run_get_scheduling_records(
+        self,
+        rows_by_cpu: Mapping[int, Sequence[trace_importing_fxt._CpuSchedRow]],
+    ) -> dict[int, list[trace_model.SchedulingRecord]]:
+        cpus = sorted(rows_by_cpu.keys())
 
         def fake_query_as(row_type: Any, sql: str) -> Any:
             if row_type is trace_importing_fxt._CpuRow:
-                return iter([trace_importing_fxt._CpuRow(0)])
-            return iter(mock_rows)
+                return iter(trace_importing_fxt._CpuRow(cpu) for cpu in cpus)
+            if row_type is trace_importing_fxt._CpuSchedRow:
+                for cpu in cpus:
+                    if (
+                        f"COALESCE(s.cpu, 0) = {cpu}\n" in sql
+                        and f"COALESCE(ts.cpu, ts.ucpu, 0) = {cpu}\n" in sql
+                    ):
+                        return iter(rows_by_cpu[cpu])
+            raise AssertionError(f"Unexpected query ({row_type}): {sql}")
 
         with mock.patch.object(
             self.importer, "_query_as", side_effect=fake_query_as
         ):
-            scheduling = self.importer.get_scheduling_records()
+            return self.importer.get_scheduling_records().records
 
-        switches = [
-            r
-            for r in scheduling.records[0]
-            if isinstance(r, trace_model.ContextSwitch)
-        ]
-        outgoing = [(r.outgoing_tid, r.outgoing_state) for r in switches]
-        self.assertEqual(
-            outgoing,
-            [
-                (0, trace_model.ThreadState.ZX_THREAD_STATE_RUNNING),
-                (101, trace_model.ThreadState.ZX_THREAD_STATE_RUNNING),
-                (102, trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED),
-                (103, trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED),
-                (104, trace_model.ThreadState.ZX_THREAD_STATE_SUSPENDED),
-                (105, trace_model.ThreadState.ZX_THREAD_STATE_DYING),
-                (0, trace_model.ThreadState.ZX_THREAD_STATE_RUNNING),
-                (106, trace_model.ThreadState.ZX_THREAD_STATE_DEAD),
-                (107, trace_model.ThreadState.ZX_THREAD_STATE_RUNNING),
-            ],
+    @staticmethod
+    def _make_sched_row(
+        ts: int,
+        dur: int,
+        end_state: str,
+        tid: int,
+        prio: int = 3122,
+        state: str = "Running",
+    ) -> trace_importing_fxt._CpuSchedRow:
+        return trace_importing_fxt._CpuSchedRow(
+            ts=ts,
+            dur=dur,
+            end_state=end_state,
+            priority=prio,
+            tid=tid,
+            state=state,
+        )
+
+    @staticmethod
+    def _make_switch(
+        start_ns: int,
+        in_tid: int,
+        out_tid: int,
+        in_prio: int = 3122,
+        out_prio: int | None = 3122,
+        out_state: trace_model.ThreadState = _RUNNING,
+    ) -> trace_model.ContextSwitch:
+        return trace_model.ContextSwitch(
+            start=trace_time.TimePoint.from_epoch_delta(
+                trace_time.TimeDelta.from_nanoseconds(start_ns)
+            ),
+            incoming_tid=in_tid,
+            outgoing_tid=out_tid,
+            incoming_prio=in_prio,
+            outgoing_prio=out_prio,
+            outgoing_state=out_state,
+            args={},
+        )
+
+    @staticmethod
+    def _make_waking(start_ns: int, tid: int) -> trace_model.Waking:
+        return trace_model.Waking(
+            start=trace_time.TimePoint.from_epoch_delta(
+                trace_time.TimeDelta.from_nanoseconds(start_ns)
+            ),
+            tid=tid,
+            prio=0,
+            args={},
+        )
+
+    def test_get_scheduling_records_end_states(self) -> None:
+        # Exercise every end_state code mapped by get_scheduling_records(),
+        # plus an idle gap from 1500ns to 1600ns.
+        records = self._run_get_scheduling_records(
+            {
+                0: [
+                    self._make_sched_row(1000, 100, "R", 101),
+                    self._make_sched_row(1100, 100, "S", 102),
+                    self._make_sched_row(1200, 100, "D", 103),
+                    self._make_sched_row(1300, 100, "T", 104),
+                    self._make_sched_row(1400, 100, "Z", 105),
+                    # Idle gap from 1500 to 1600.
+                    self._make_sched_row(1600, 100, "X", 106),
+                    self._make_sched_row(1700, 100, "R", 107),
+                ]
+            }
+        )
+
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            records,
+            {
+                0: [
+                    self._make_switch(1000, 101, 0, out_prio=None),
+                    self._make_switch(1100, 102, 101),
+                    self._make_switch(1200, 103, 102, out_state=_BLOCKED),
+                    self._make_switch(1300, 104, 103, out_state=_BLOCKED),
+                    self._make_switch(1400, 105, 104, out_state=_SUSPENDED),
+                    self._make_switch(
+                        1500, 0, 105, in_prio=_IDLE, out_state=_DYING
+                    ),
+                    self._make_switch(1600, 106, 0, out_prio=_IDLE),
+                    self._make_switch(1700, 107, 106, out_state=_DEAD),
+                    self._make_switch(1800, 0, 107, in_prio=_IDLE),
+                ]
+            },
         )
 
     def test_get_scheduling_records_waking_during_idle_gap(self) -> None:
-        mock_rows = [
-            trace_importing_fxt._CpuSchedRow(
-                1000, 500, "S", 3122, 101, "Running"
-            ),
-            trace_importing_fxt._CpuSchedRow(2000, 0, "", 0, 102, "W"),
-            trace_importing_fxt._CpuSchedRow(
-                2500, 500, "R", 3122, 102, "Running"
-            ),
-        ]
-
-        def fake_query_as(row_type: Any, sql: str) -> Any:
-            if row_type is trace_importing_fxt._CpuRow:
-                return iter([trace_importing_fxt._CpuRow(0)])
-            return iter(mock_rows)
-
-        with mock.patch.object(
-            self.importer, "_query_as", side_effect=fake_query_as
-        ):
-            scheduling = self.importer.get_scheduling_records()
-
-        records = scheduling.records[0]
-        self.assertEqual(len(records), 5)
-
-        self.assertIsInstance(records[0], trace_model.ContextSwitch)
-        assert isinstance(records[0], trace_model.ContextSwitch)
-        self.assertEqual(
-            records[0].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(1000.0)
-            ),
-        )
-        self.assertEqual(records[0].tid, 101)
-        self.assertEqual(records[0].outgoing_tid, 0)
-        self.assertEqual(records[0].prio, 3122)
-        self.assertIsNone(records[0].outgoing_prio)
-        self.assertEqual(
-            records[0].outgoing_state,
-            trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
+        # Thread 101 blocks at 1500ns, thread 102 wakes during the idle gap at
+        # 2000ns, and thread 102 runs from 2500ns to 3000ns. The importer must
+        # synthesize an idle switch at 1500ns before the waking event and a
+        # trailing idle switch at 3000ns.
+        records = self._run_get_scheduling_records(
+            {
+                0: [
+                    self._make_sched_row(1000, 500, "S", 101),
+                    self._make_sched_row(2000, 0, "", 102, prio=0, state="W"),
+                    self._make_sched_row(2500, 500, "R", 102),
+                ]
+            }
         )
 
-        self.assertIsInstance(records[1], trace_model.ContextSwitch)
-        assert isinstance(records[1], trace_model.ContextSwitch)
-        self.assertEqual(
-            records[1].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(1500.0)
-            ),
-        )
-        self.assertEqual(records[1].tid, 0)
-        self.assertEqual(records[1].outgoing_tid, 101)
-        self.assertEqual(records[1].prio, trace_model.INT32_MIN)
-        self.assertEqual(records[1].outgoing_prio, 3122)
-        self.assertEqual(
-            records[1].outgoing_state,
-            trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
-        )
-
-        self.assertIsInstance(records[2], trace_model.Waking)
-        self.assertEqual(
-            records[2].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(2000.0)
-            ),
-        )
-        self.assertEqual(records[2].tid, 102)
-        self.assertEqual(records[2].prio, 0)
-
-        self.assertIsInstance(records[3], trace_model.ContextSwitch)
-        assert isinstance(records[3], trace_model.ContextSwitch)
-        self.assertEqual(
-            records[3].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(2500.0)
-            ),
-        )
-        self.assertEqual(records[3].tid, 102)
-        self.assertEqual(records[3].outgoing_tid, 0)
-        self.assertEqual(records[3].prio, 3122)
-        self.assertEqual(records[3].outgoing_prio, trace_model.INT32_MIN)
-        self.assertEqual(
-            records[3].outgoing_state,
-            trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
-        )
-
-        self.assertIsInstance(records[4], trace_model.ContextSwitch)
-        assert isinstance(records[4], trace_model.ContextSwitch)
-        self.assertEqual(
-            records[4].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(3000.0)
-            ),
-        )
-        self.assertEqual(records[4].tid, 0)
-        self.assertEqual(records[4].outgoing_tid, 102)
-        self.assertEqual(records[4].prio, trace_model.INT32_MIN)
-        self.assertEqual(records[4].outgoing_prio, 3122)
-        self.assertEqual(
-            records[4].outgoing_state,
-            trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            records,
+            {
+                0: [
+                    self._make_switch(1000, 101, 0, out_prio=None),
+                    self._make_switch(
+                        1500, 0, 101, in_prio=_IDLE, out_state=_BLOCKED
+                    ),
+                    self._make_waking(2000, tid=102),
+                    self._make_switch(2500, 102, 0, out_prio=_IDLE),
+                    self._make_switch(3000, 0, 102, in_prio=_IDLE),
+                ]
+            },
         )
 
     def test_get_scheduling_records_final_outgoing_switch(self) -> None:
-        def fake_query_as(row_type: Any, sql: str) -> Any:
-            if row_type is trace_importing_fxt._CpuRow:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuRow(0),
-                        trace_importing_fxt._CpuRow(1),
-                    ]
-                )
-            if "COALESCE(s.cpu, 0) = 0" in sql:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuSchedRow(
-                            1000, 500, "S", 3122, 101, "Running"
-                        )
-                    ]
-                )
-            else:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuSchedRow(
-                            1000, -1, "", 3122, 201, "Running"
-                        )
-                    ]
-                )
-
-        with mock.patch.object(
-            self.importer, "_query_as", side_effect=fake_query_as
-        ):
-            scheduling = self.importer.get_scheduling_records()
-
-        cpu0_records = scheduling.records[0]
-        self.assertEqual(len(cpu0_records), 2)
-        self.assertIsInstance(cpu0_records[1], trace_model.ContextSwitch)
-        assert isinstance(cpu0_records[1], trace_model.ContextSwitch)
-        self.assertEqual(
-            cpu0_records[1].start,
-            trace_time.TimePoint.from_epoch_delta(
-                trace_time.TimeDelta.from_nanoseconds(1500.0)
-            ),
-        )
-        self.assertEqual(cpu0_records[1].tid, 0)
-        self.assertEqual(cpu0_records[1].outgoing_tid, 101)
-        self.assertEqual(cpu0_records[1].prio, trace_model.INT32_MIN)
-        self.assertEqual(cpu0_records[1].outgoing_prio, 3122)
-        self.assertEqual(
-            cpu0_records[1].outgoing_state,
-            trace_model.ThreadState.ZX_THREAD_STATE_BLOCKED,
+        # CPU 0's final slice has a known duration (500ns) and must emit a
+        # trailing switch to idle at 1500ns; CPU 1's final slice is open-ended
+        # (dur=-1) and must not emit a trailing idle switch.
+        records = self._run_get_scheduling_records(
+            {
+                0: [self._make_sched_row(1000, 500, "S", 101)],
+                1: [self._make_sched_row(1000, -1, "", 201)],
+            }
         )
 
-        cpu1_records = scheduling.records[1]
-        self.assertEqual(len(cpu1_records), 1)
-        self.assertIsInstance(cpu1_records[0], trace_model.ContextSwitch)
-        assert isinstance(cpu1_records[0], trace_model.ContextSwitch)
-        self.assertEqual(cpu1_records[0].tid, 201)
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            records,
+            {
+                0: [
+                    self._make_switch(1000, 101, 0, out_prio=None),
+                    self._make_switch(
+                        1500, 0, 101, in_prio=_IDLE, out_state=_BLOCKED
+                    ),
+                ],
+                1: [self._make_switch(1000, 201, 0, out_prio=None)],
+            },
+        )
 
     def test_get_scheduling_records_sparse_cpus(self) -> None:
-        def fake_query_as(row_type: Any, sql: str) -> Any:
-            if row_type is trace_importing_fxt._CpuRow:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuRow(0),
-                        trace_importing_fxt._CpuRow(4),
-                    ]
-                )
-            if "COALESCE(s.cpu, 0) = 0" in sql:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuSchedRow(
-                            1000, -1, "", 3122, 101, "Running"
-                        )
-                    ]
-                )
-            if "COALESCE(s.cpu, 0) = 4" in sql:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuSchedRow(
-                            2000, -1, "", 3122, 102, "Running"
-                        )
-                    ]
-                )
-            return iter([])
+        # Non-contiguous CPU IDs (0 and 4) must be preserved without populating
+        # empty intermediate CPUs.
+        records = self._run_get_scheduling_records(
+            {
+                0: [self._make_sched_row(1000, -1, "", 101)],
+                4: [self._make_sched_row(2000, -1, "", 102)],
+            }
+        )
 
-        with mock.patch.object(
-            self.importer, "_query_as", side_effect=fake_query_as
-        ):
-            scheduling = self.importer.get_scheduling_records()
-
-        self.assertEqual(sorted(scheduling.records.keys()), [0, 4])
-        self.assertEqual(len(scheduling.records[0]), 1)
-        self.assertEqual(scheduling.records[0][0].tid, 101)
-        self.assertEqual(len(scheduling.records[4]), 1)
-        self.assertEqual(scheduling.records[4][0].tid, 102)
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            records,
+            {
+                0: [self._make_switch(1000, 101, 0, out_prio=None)],
+                4: [self._make_switch(2000, 102, 0, out_prio=None)],
+            },
+        )
 
     def test_get_scheduling_records_waking_only_cpu(self) -> None:
-        def fake_query_as(row_type: Any, sql: str) -> Any:
-            if row_type is trace_importing_fxt._CpuRow:
-                return iter([trace_importing_fxt._CpuRow(2)])
-            if "COALESCE(s.cpu, 0) = 2" in sql:
-                return iter(
-                    [
-                        trace_importing_fxt._CpuSchedRow(
-                            5000, 0, "", trace_model.INT32_MIN, 301, "W"
-                        )
-                    ]
-                )
-            return iter([])
+        # A CPU that only has thread_state waking events (no sched slices) is
+        # still discovered and populated with Waking records at prio=0.
+        records = self._run_get_scheduling_records(
+            {2: [self._make_sched_row(5000, 0, "", 301, prio=_IDLE, state="W")]}
+        )
 
-        with mock.patch.object(
-            self.importer, "_query_as", side_effect=fake_query_as
-        ):
-            scheduling = self.importer.get_scheduling_records()
-
-        self.assertEqual(sorted(scheduling.records.keys()), [2])
-        cpu2_records = scheduling.records[2]
-        self.assertEqual(len(cpu2_records), 1)
-        self.assertIsInstance(cpu2_records[0], trace_model.Waking)
-        self.assertEqual(cpu2_records[0].tid, 301)
+        test_utils.assertSchedulingRecordsEqual(
+            self,
+            records,
+            {2: [self._make_waking(5000, tid=301)]},
+        )
 
     def test_get_flow_events(self) -> None:
         (
