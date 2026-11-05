@@ -57,10 +57,6 @@ class MainService {
   ~MainService();
 
   template <typename Protocol>
-    requires(!fidl::IsProtocolV<Protocol>)
-  fidl::InterfaceRequestHandler<Protocol> GetHandler();
-
-  template <typename Protocol>
     requires(fidl::IsProtocolV<Protocol>)
   fidl::ProtocolHandler<Protocol> GetHandler();
 
