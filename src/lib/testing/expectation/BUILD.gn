@@ -8,6 +8,17 @@ import("//build/rust/rustc_test.gni")
 import(
     "//src/lib/testing/expectation/fuchsia_test_with_expectations_package.gni")
 import("//src/lib/testing/expectation/generated_expectations_file.gni")
+import("//tools/cmc/build/expect_includes.gni")
+
+expect_includes("expected_includes_common") {
+  includes = [ "meta/common.shard.cml" ]
+  visibility = [
+    ":*",
+    "//src/*",
+    "//third_party/gvisor_syscall_tests/*",
+    "//vendor/*",
+  ]
+}
 
 rustc_binary("bin") {
   edition = "2024"

@@ -12,6 +12,11 @@
 #     Type: list of paths
 template("generated_expectations_file") {
   generated_file(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "testonly",
+                             "visibility",
+                           ])
     output_file = "${target_gen_dir}/${target_name}.json5"
     outputs = [ output_file ]
     output_conversion = "json"
