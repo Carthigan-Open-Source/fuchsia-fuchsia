@@ -1108,14 +1108,14 @@ impl FxVolume {
         // At least one of them needs to be around to return anything.
         ensure!(limit.is_some() || usage.is_some(), FxfsError::NotFound);
         Ok((
-            limit.map_or_else(
-                || BytesAndNodes { bytes: u64::MAX, nodes: u64::MAX },
-                |v| BytesAndNodes { bytes: v.0, nodes: v.1 },
-            ),
-            usage.map_or_else(
-                || BytesAndNodes { bytes: 0, nodes: 0 },
-                |v| BytesAndNodes { bytes: v.0, nodes: v.1 },
-            ),
+            limit.map_or(BytesAndNodes { bytes: u64::MAX, nodes: u64::MAX }, |v| BytesAndNodes {
+                bytes: v.0,
+                nodes: v.1,
+            }),
+            usage.map_or(BytesAndNodes { bytes: 0, nodes: 0 }, |v| BytesAndNodes {
+                bytes: v.0,
+                nodes: v.1,
+            }),
         ))
     }
 }
