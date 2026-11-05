@@ -2026,12 +2026,13 @@ mod test {
 
         // `BPF_PSEUDO_MAP_IDX_VALUE` on a non-array map must return `ProgramLinkError` before
         // calling `MapReference::get_data_ptr()` (which asserts `BPF_MAP_TYPE_ARRAY`).
-        let map_val_non_array = vec![
-            EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0),
-            EbpfInstruction::new(0, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
-            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
+        let map_val_non_array = parse_asm(
+            r#"
+            lddw %r1, map_val[0]
+            mov %r0, 0
+            exit
+            "#,
+        );
         assert!(matches!(
             try_link(map_val_non_array, vec![hash_schema], vec![TestMap(hash_schema)]),
             Err(EbpfError::ProgramLinkError(_))
@@ -2039,15 +2040,20 @@ mod test {
 
         // `BPF_PSEUDO_MAP_IDX_VALUE` with out-of-bounds value offset must return
         // `ProgramLinkError`.
-        for bad_offset in [-4, 8] {
-            let map_val_oob = vec![
-                EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0),
-                EbpfInstruction::new(0, 0, 0, 0, bad_offset),
-                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ];
+        for map_val_oob in [
+            r#"
+            lddw %r1, map_val[0]-4
+            mov %r0, 0
+            exit
+            "#,
+            r#"
+            lddw %r1, map_val[0]+8
+            mov %r0, 0
+            exit
+            "#,
+        ] {
             assert!(matches!(
-                try_link(map_val_oob, vec![array_schema], vec![TestMap(array_schema)]),
+                try_link(parse_asm(map_val_oob), vec![array_schema], vec![TestMap(array_schema)]),
                 Err(EbpfError::ProgramLinkError(_))
             ));
         }
@@ -2174,10 +2180,12 @@ mod test {
     fn test_link_instructions_errors() {
         let mem_id = MemoryId::new();
         let program = VerifiedEbpfProgram::from_verified_code(
-            vec![
-                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 1, 0, 0),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ],
+            parse_asm(
+                r#"
+                ldxw %r0, [%r1]
+                exit
+                "#,
+            ),
             vec![],
             vec![StructAccess {
                 pc: 0,
@@ -2213,7 +2221,11 @@ mod test {
 
         // Out-of-bounds `sa.pc` must return `PcOutOfBounds` instead of panicking.
         let oob_pc_prog = VerifiedEbpfProgram::from_verified_code(
-            vec![EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)],
+            parse_asm(
+                r#"
+                exit
+                "#,
+            ),
             vec![],
             vec![StructAccess {
                 pc: 5,
@@ -2267,10 +2279,12 @@ mod test {
 
         // `instruction.offset() + offset_diff` overflowing `i16` must return `OffsetOverflow`.
         let insn_offset_overflow_prog = VerifiedEbpfProgram::from_verified_code(
-            vec![
-                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 1, i16::MAX, 0),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ],
+            parse_asm(
+                r#"
+                ldxw %r0, [%r1+0x7fff]
+                exit
+                "#,
+            ),
             vec![],
             vec![StructAccess {
                 pc: 0,
@@ -2297,10 +2311,12 @@ mod test {
 
         // Unmapped 32-bit pointer load must return `Unmapped32BitField`.
         let unmapped_ptr_prog = VerifiedEbpfProgram::from_verified_code(
-            vec![
-                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 1, 0, 0),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ],
+            parse_asm(
+                r#"
+                ldxw %r0, [%r1]
+                exit
+                "#,
+            ),
             vec![],
             vec![StructAccess {
                 pc: 0,
@@ -2317,10 +2333,12 @@ mod test {
 
         // Missing helper must return LinkError::MissingHelper.
         let helper_prog = VerifiedEbpfProgram::from_verified_code(
-            vec![
-                EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 42),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ],
+            parse_asm(
+                r#"
+                call 42
+                exit
+                "#,
+            ),
             vec![],
             vec![],
             vec![],
@@ -2330,12 +2348,15 @@ mod test {
             Err(LinkError::MissingHelper(42))
         );
 
-        // Packet load instruction without packet_load_fn_addr must return LinkError::MissingPacketLoadFn.
+        // Packet load instruction without packet_load_fn_addr must return
+        // LinkError::MissingPacketLoadFn.
         let pkt_prog = VerifiedEbpfProgram::from_verified_code(
-            vec![
-                EbpfInstruction::new(BPF_LD | BPF_ABS | BPF_W, 0, 0, 0, 0),
-                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-            ],
+            parse_asm(
+                r#"
+                ldpw
+                exit
+                "#,
+            ),
             vec![],
             vec![],
             vec![],

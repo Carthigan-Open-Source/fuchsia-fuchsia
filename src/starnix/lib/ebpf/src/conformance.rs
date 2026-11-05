@@ -75,10 +75,12 @@ LOAD_OP = @{ "ldxb" | "ldxh" | "ldxw" | "ldxdw" }
 LOAD_PACKET_OP = @{ "ldpb" | "ldph" | "ldpw" | "ldpdw" }
 LDDW_OP = @{ "lddw" }
 MAP_INDEX = { "map" ~ "[" ~ IMM ~ "]" }
+MAP_VALUE = { "map_val" ~ "[" ~ IMM ~ "]" ~ OFFSET? }
 
 MEM_INSTRUCTION = { ( STORE_REG_OP ~ DEREF ~ "," ~ REG ) |
                     ( STORE_IMM_OP ~ DEREF ~ "," ~ IMM ) |
                     ( LOAD_OP ~ REG ~ "," ~ DEREF ) |
+                    ( LDDW_OP ~ REG ~ "," ~ MAP_VALUE ) |
                     ( LDDW_OP ~ REG ~ "," ~ MAP_INDEX ) |
                     ( LDDW_OP ~ REG ~ "," ~ IMM ) |
                     ( LOAD_PACKET_OP ~ REG? ~ OFFSET? ) }
@@ -261,6 +263,23 @@ RAW = { "-- raw" ~ EOL ~
                                     imm,
                                 ),
                                 EbpfInstruction::new(0, 0, 0, 0, 0),
+                            ]
+                        }
+                        Rule::MAP_VALUE => {
+                            let mut map_inner = next.into_inner();
+                            let map_idx = Self::parse_value(map_inner.next().unwrap()).as_i32();
+                            let offset =
+                                map_inner.next().map_or(0, |pair| Self::parse_value(pair).as_i32());
+                            let code = BPF_IMM | BPF_LD | BPF_DW;
+                            vec![
+                                EbpfInstruction::new(
+                                    code,
+                                    dst_reg,
+                                    crate::api::BPF_PSEUDO_MAP_IDX_VALUE,
+                                    0,
+                                    map_idx,
+                                ),
+                                EbpfInstruction::new(0, 0, 0, 0, offset),
                             ]
                         }
                         Rule::IMM => {
