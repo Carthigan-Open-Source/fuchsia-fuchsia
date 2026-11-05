@@ -18,7 +18,7 @@ emit findings to re-litigate rules owned by passing checks:
   checks on `rust_lint_config` wrapper detection, exported `.bzl` dict reuse, and `LINT.ThenChange`
   pairing.
 - **CQ & `tests.json` plumbing** (`cq_reachability`, `tests_json_parity`): Defer to checks on
-  ancestor `test_suite` vs. `bazel_test_suite` wiring and `tests.json` reachability.
+  aggregation `test_suite()` vs. `bazel_test_suite` wiring and `tests.json` reachability.
 - **Test component template parity** (`gn_target_type_parity`, `migration_sanity`): When these
   checks pass, do not reject `fuchsia_test_component` below `## BAZEL2GN SENTINEL` replacing an
   original `testonly` `fuchsia_component` for a component listed in `fx_package(test_components = [...])`
@@ -74,8 +74,9 @@ emit findings to re-litigate rules owned by passing checks:
      * A target using a local GN-only construct that no `@bazel2gn` annotation can express
        (explained in a comment and the coder summary/`disputed_findings`).
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
-   - **Case 1**: When all non-test targets have no remaining GN consumers and all tests wire into
-     an ancestor `BUILD.bazel` `test_suite`, `BUILD.gn` is deleted (`git rm`) and callers updated.
+   - **Case 1**: When all non-test targets have no remaining GN consumers and all tests are exposed
+     via a package `test_suite(name = "tests" | "host_tests")` wired into an area's aggregation
+     `test_suite()`, `BUILD.gn` is deleted (`git rm`) and callers updated.
    - **Case 2 (`## BAZEL2GN SENTINEL`)**: When `BUILD.gn` is kept for GN consumers or GN-only
      targets, `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` separates hand-written
      GN-only constructs above from `fx bazel2gn`-generated targets below, with zero hand-edited
@@ -83,8 +84,11 @@ emit findings to re-litigate rules owned by passing checks:
    - **Package-Only `BUILD.bazel` Exception**: `bazel2gn` does not translate non-test `fx_package`,
      `fx_unittest_component` outside a test `fx_package`, or `resource`. If `BUILD.bazel` defines
      only Bazel-only `fx_package`/test targets with no GN consumers while `BUILD.gn` retains only
-     GN-only targets (`bazel_test_suite` or `group("tests")`),
-     `BUILD.gn` must NOT have `## BAZEL2GN SENTINEL`.
+     GN-only targets (`group("tests")` or a GN-blocked test/library), `BUILD.gn` must NOT have
+     `## BAZEL2GN SENTINEL`. (Never require or suggest a per-package `bazel_test_suite()` in an
+     individual package's `BUILD.gn`; if no aggregation `test_suite()` is found for the area, the
+     human reviewer or Build team determines which aggregation `test_suite()` -- or new one -- the
+     package's `test_suite()`(s) should be added to.)
 
 ## 2. Source, Attribute, Flag & Condition Equivalence
 1. **Sources & Go `*_test.go` Split**:

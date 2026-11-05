@@ -40,10 +40,10 @@ This checklist defines the review criteria and standards for code changes migrat
   - `lint_config` in GN -> `lint_config` in Bazel (or configs preserved where multiple lints configs are required).
 * [ ] **Third-Party Dependencies:** Third-party crate references use the Bazel vendor path (e.g., `//third_party/rust_crates/vendor:anyhow` or `ask2patch`/`fork`/`intree`).
 * [ ] **Crate Root:** If multiple `srcs` exist and the entry point is non-default (not `src/lib.rs` or `src/main.rs`), `crate_root` is explicitly set.
-* [ ] **Target Shape Integrity:** Standalone GN `rustc_test` targets are not merged into `with_unit_tests`/`with_host_unit_tests`, and `rustc_library` with unit tests is not split into separate targets.
+* [ ] **Target Shape Integrity:** Unit tests are defined as standalone `host_rustc_test` or `rustc_test` targets with `crate = ":<lib>"` (`with_unit_tests` and `with_host_unit_tests` on `rustc_*` are allowlist-restricted in `//build/bazel/rules/rust`), and all tests in the package are included in the package's `test_suite()`.
 
 ### Host-Specific Rust Rules
-* [ ] **Host Unit Tests:** Unit tests for host targets use `with_host_unit_tests = True` on `rustc_binary` or `rustc_library` (use `with_unit_tests = True` for Fuchsia targets).
+* [ ] **Host Unit Tests:** Unit tests for host targets use standalone `host_rustc_test(name = "<name>_test", crate = ":<name>")` (or `rustc_test` + `fx_unittest_package` for Fuchsia targets) and remain package-private (omit `visibility`).
 * [ ] **`ffx` Tools and Plugins:** Specialized Starlark macros `ffx_tool` and `ffx_plugin` (from `//src/developer/ffx/build/`) are used for subtools/plugins in `//src/developer/ffx/`.
 
 ---
@@ -84,8 +84,7 @@ This checklist defines the review criteria and standards for code changes migrat
 
 ## 7. Host Test Suite Integration & Test Parity
 
-* [ ] **Go Host Tests:** Individual `host_go_test` targets are added directly to parent/ancestor `//tools:host_tests` (or `//build/tools:host_tests`) with `visibility = ["//tools:__pkg__"]` (no intermediate package `test_suite(name = "tests")`).
-* [ ] **Rust Host Tests:** Migrated test targets are grouped under a package-level `"tests"` `test_suite()` target with visibility restricted to parent/ancestor package, and added to the parent `"host_tests"` `test_suite()`.
+* [ ] **Go & Rust Host Tests:** Individual `host_go_test` / `host_rustc_test` targets omit `visibility` (package-private), a package `test_suite(name = "host_tests", tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, visibility = ["//tools:__pkg__"])` (or the aggregation package's `:__pkg__`, annotated with `# @bazel2gn:skip` when `BUILD.gn` has a sentinel) is defined as the first target in `BUILD.bazel`, and `"//<pkg>:host_tests"` is added to the area's `"host_tests"` aggregation `test_suite()` (e.g. `//tools:host_tests` or `//build/tools:host_tests`).
 * [ ] **No GN Test Duplication:** Migrated host tests are removed from GN test groups (`group("tests_no_e2e")` in `//tools/BUILD.gn` or `group("tests")` in `//build/tools/BUILD.gn`), unless the library still has GN users: then the `bazel2gn`-generated GN copy of the test stays listed (tests of a library in both build systems run in both; see [Testing libraries in both build systems](../../../../../../../docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems)).
 * [ ] **Test Parity Check:** All tests removed from `BUILD.gn` have matching definitions in `BUILD.bazel` included in a Bazel test suite; unmigrated GN tests remain in GN.
 

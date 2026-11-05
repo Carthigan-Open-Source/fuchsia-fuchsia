@@ -5,18 +5,18 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
 
 ## Migration Modes
 1. **Case 1 (Full `BUILD.gn` Removal)**: Convert all non-dead GN targets to `BUILD.bazel`, wire
-   callers (`//bundles/assembly/BUILD.bazel`, ancestor `test_suite`, or verification `.gni` lists),
-   and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`) once no GN target references it.
+   callers (`//bundles/assembly/BUILD.bazel`, aggregation `test_suite()`, or verification `.gni`
+   lists), and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`) once no GN target references it.
 2. **Case 2 (Dual-Build with `bazel2gn`)**: `BUILD.bazel` is the source of truth. Migrate all
    non-dead targets in `BUILD.gn` together: author all `bazel2gn`-convertible targets (libraries,
    binaries, FIDL, structured configs, components, and tests) in `BUILD.bazel` without
    `# @bazel2gn:skip`, delete their manual definitions above
    `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` in `BUILD.gn`, and run
    `fx bazel2gn -d <dir>`. Keep only GN-only constructs above the sentinel (`.gni` imports, `config()`,
-   `bazel_test_suite`, `group("tests")`, or Rust `public_deps` forwarding groups that still have
-   callers; delete an uncalled forwarding group, since its default public visibility re-exposes the
-   migrated target, and name it in `summary`; report any unavoidable local exception in
-   `disputed_findings` in `CoderReport`).
+   `group("tests")`, or Rust `public_deps` forwarding groups that still have callers; delete an
+   uncalled forwarding group, since its default public visibility re-exposes the migrated target, and
+   name it in `summary`; report any unavoidable local exception in `disputed_findings` in
+   `CoderReport`).
 
 ## Workflow & Build-Only Scope
 1. Check `BUILD.gn` direct `//...` deps across all non-dead targets and tests for `BUILD.bazel` on
@@ -99,13 +99,13 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
     `install_host_tool = true` only if GN installed it) in `if (is_host)` above the sentinel,
     marking the Bazel binary `# @bazel2gn:skip` rather than syncing a duplicate GN binary.
   - **Standalone unit tests**: `with_unit_tests`/`with_host_unit_tests` on `rustc_*` are
-    allowlist-restricted. Decompose GN `rustc_*(with_unit_tests = true)` into standalone
-    `rustc_test` or `host_rustc_test` (`name = "<name>_test"`, `crate = ":<name>"`,
+    allowlist-restricted in `//build/bazel/rules/rust`. Decompose GN `rustc_*(with_unit_tests = true)`
+    into standalone `rustc_test` or `host_rustc_test` (`name = "<name>_test"`, `crate = ":<name>"`,
     `deps = [<CrateInfo GN test_deps>]`; package non-crate GN `fuchsia_package`/`fuchsia_component`/`resource`
     ones with the Bazel test via `fx_unittest_component` + `fx_package` + `fx_test`, not a GN test
-    package above the sentinel). On device `rustc_test` targets with Fuchsia-only
-    deps, set `target_compatible_with = ["@platforms//os:fuchsia"]` (`tags = ["manual"]` is no
-    substitute). For
+    package above the sentinel), and include all tests (whether standalone or macro-generated) in the
+    package's `test_suite()`. On device `rustc_test` targets with Fuchsia-only deps, set
+    `target_compatible_with = ["@platforms//os:fuchsia"]` (`tags = ["manual"]` is no substitute). For
     generic names (`lib_test`/`bin_test`), use `name = "<crate>_lib_test"` (or commented
     `crate_name = "<gn_output_name>"`).
   - **Lint parity**: Area `rust_lint_config` targets load `CLIPPY_WARN_PRODUCTION`,
@@ -218,20 +218,32 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `dest_dir = "..."`) in `test_data` (never `data`) on `host_rustc_test` and `host_cc_test` (`data`
   on `host_test`). bazel2gn cannot translate `test_data`, so in dual builds mark a `host_rustc_test`
   itself `# @bazel2gn:skip` (condition 3; never skip `test_data` alone; bazel2gn already ignores
-  `host_cc_test` and `host_test`), export via the ancestor `test_suite`, drop unused GN
+  `host_cc_test` and `host_test`), export via the aggregation `test_suite()`, drop unused GN
   `host_test_data`, and update `#[cfg(test)]`/test-file `../../<dir>/...` or `current_exe()` paths
   to one `<dest_dir>/...` path (no `.exists()` fallback).
-- **Exporting to CQ**: Wire tests into the nearest ancestor `BUILD.bazel` `test_suite`
-  (`target_tests` or `host_tests`; skip this when a check reports the test external-repo blocked
-  (`external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or a `gn_build`
-  failure in `third_party/` repos): then still migrate the Bazel test and keep the package
-  dual-built with it synced below the sentinel, unexported; such a repository does not block
-  migrating the directory), setting `visibility = ["//<ancestor_dir>:__pkg__"]`
-  (otherwise omit `visibility` on test entry points), and delete `BUILD.gn` if no GN consumers
-  remain (Case 1). Only when no ancestor `test_suite` exists, declare
-  `bazel_test_suite("bazel_tests")` above the sentinel in `BUILD.gn` and list it in `group("tests")`.
-  Never wrap `test_suite`, `bazel_test_suite`, or `group("tests")` lists in `LINT.IfChange`: Bazel
-  and GN test lists diverge by design as more packages migrate.
+- **Exporting to CQ**: In every `BUILD.bazel` that defines test targets, define a package
+  `test_suite(name = "tests" | "host_tests", tests = [], visibility = ["//<aggregation_dir>:__pkg__"])`
+  as the **first** target in `BUILD.bazel` (add `target_compatible_with = HOST_OS_CONSTRAINTS` on
+  `"host_tests"`; list explicit `tests = [":..."]` when the package defines both `"tests"` and
+  `"host_tests"`; annotate the `test_suite` with `# @bazel2gn:skip` when `BUILD.gn` has
+  `## BAZEL2GN SENTINEL`). Keep individual `*_test` targets (and any optional local sub-suites
+  ending in `_tests` included in `"tests"` or `"host_tests"`) package-private (omit `visibility`).
+  Add `"//<dir>:tests"` or `"//<dir>:host_tests"` to the area's aggregation `test_suite()` (skip
+  wiring into the aggregation `test_suite()` when a check reports the test external-repo blocked via
+  `external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or a `gn_build`
+  failure in `third_party/` repos: then still migrate the Bazel test and keep the package dual-built
+  with it synced below the sentinel, unexported; such a repository does not block migrating the
+  directory), and delete `BUILD.gn` if no GN consumers remain (Case 1). Never declare a per-package
+  `bazel_test_suite("bazel_tests")` in an individual package's `BUILD.gn`; if no existing
+  aggregation `test_suite()` can be found for the package's area, define the package `test_suite()`
+  in `BUILD.bazel` (omitting `visibility` until the aggregation package is known), do NOT guess or
+  invent an aggregation directory, and report the unresolved finding(s) in
+  `CoderReport.disputed_findings` (`source`, `category`, `file`, and `reason`) and `summary`
+  asking the human reviewer which aggregation `test_suite()` (or where a new one, with a
+  matching `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
+  `test_suite()`(s) should be added to (suggesting asking the Build team if they do not know). Never
+  wrap `test_suite`, `bazel_test_suite`, or `group("tests")` lists in `LINT.IfChange`: Bazel and
+  GN test lists diverge by design as more packages migrate.
 - **Dual-build test copies & `# @bazel2gn:skip`**: While a library has GN users, `bazel2gn`
   generates GN test copies below the sentinel (`<package_name>-gn` for test packages), listed in
   `group("tests")` (host copies as `":<name>($host_toolchain)"`). Skip a test rule or attribute
@@ -271,14 +283,17 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    `refs/planter/composite/<task>` when it exists and `HEAD` is not already on it (dropping duplicate
    prerequisite targets), else run `git fetch origin main && git rebase origin/main`.
 2. Finish with **one** full `run_checks.sh` (no flags); do not edit after. Set `disputed_findings: []`
-   if it exits 0 (unless a post-turn finding absent from it repeats on clean rounds), any non-`review_diff`
-   check fails, an unverified `ERROR` remains, `--skip-build`/`--only` ran, in a per-leaf pass, or budget
-   expires (never dispute `INFO`/`Waiver:` notes, `outside_changes`, or `task_prompt`). Only when zero
-   other blocking findings remain, dispute check contradictions, runner skew, or active verified
-   `review_diff` false positives that still block (even if a check printed a waiver): one entry per
-   `(source, category, file)` covering every affected finding, dropping stale prior-round entries, each
-   with a concise technical `reason` for the human Gerrit reviewer (no agent notes or
-   `$PLANTER_PROJECT_DIR` refs).
+   if it exits 0 (unless a post-turn finding absent from it repeats on clean rounds), any other
+   non-`review_diff` check fails, an unverified `ERROR` remains, `--skip-build`/`--only` ran, in a
+   per-leaf pass, or budget expires (never dispute `INFO`/`Waiver:` notes, `outside_changes`, or
+   `task_prompt`). Only when zero other blocking findings remain, dispute check contradictions, runner
+   skew, unresolved missing-aggregation-`test_suite()` findings requiring human target selection
+   (including `cq_reachability/unexported_bazel_test` and any paired
+   `tests_json_parity/test_dropped_from_tests_json`),
+   or active verified `review_diff` false positives that still block (even if a check printed a
+   waiver): one entry per `(source, category, file)` covering every affected finding, dropping stale
+   prior-round entries, each with a concise technical `reason` for the human Gerrit reviewer (no
+   agent notes or `$PLANTER_PROJECT_DIR` refs).
 3. **`test_footers` / `Test:`**: Use `["fx host-tool shac check"]` if `<dir>` is unmigrated
    (`modified_files: []`) or the mount is unwritable. Else follow Task Note `Test:` overrides, or
    `fx test //<dir>:<test>` only if `fx test --dry` finds it; else `fx bazel test --config=host @//<dir>:<test>`

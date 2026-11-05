@@ -1156,10 +1156,36 @@ for rel_path in sorted(candidate_files):
 
         check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path)
 
-        is_test_rule = (
+        is_test_suite_rule = func_name == "test_suite"
+        suite_has_cross_pkg_member = False
+        if is_test_suite_rule:
+            for kw in node.keywords:
+                if kw.arg == "tests":
+                    suite_tests = (
+                        rl.extract_list_entries(
+                            kw.value, var_table, getattr(kw, "lineno", 1)
+                        )
+                        or []
+                    )
+                    for st_val, _ in suite_tests:
+                        st_s = st_val.lstrip("@")
+                        if st_s.startswith("//"):
+                            st_pkg = st_s[2:].split(":", 1)[0].strip("/")
+                            if st_pkg != pkg_path:
+                                suite_has_cross_pkg_member = True
+                                break
+                        elif st_val.startswith("@"):
+                            suite_has_cross_pkg_member = True
+                            break
+        is_exposable_test_suite = is_test_suite_rule and (
+            target_name in ("tests", "host_tests")
+            or suite_has_cross_pkg_member
+        )
+        is_individual_test_rule = (
             func_name in (
                 "host_rustc_test", "host_test", "wrap_host_rust_test",
                 "fx_test", "fx_unittest_package", "fx_test_package",
+                "fx_test_component", "fx_unittest_component",
                 "rustc_test", "rust_test", "cc_test", "fx_cc_test_binary", "go_test",
             )
             or func_name.startswith("wrap_host_")
@@ -1167,9 +1193,14 @@ for rel_path in sorted(candidate_files):
             or (func_name == "fx_package" and any(k.arg == "test_components" for k in getattr(node, "keywords", [])))
             or (func_name == "fx_component_manifest" and is_testonly)
         )
+        is_test_rule = is_individual_test_rule or is_test_suite_rule
         is_test_support_pkg = rl.is_test_support_package(rel_path)
         is_shard_rule = func_name in ("cml_shard", "expect_includes")
-        target_rdeps = set(per_target_rdeps.get(target_name, true_rdeps))
+        target_rdeps = set(
+            per_target_rdeps.get(target_name, set())
+            if (is_test_rule or target_name in test_rule_targets)
+            else per_target_rdeps.get(target_name, true_rdeps)
+        )
         if func_name == "cml_shard":
             target_rdeps |= discover_cml_shard_rdeps(node, target_name, pkg_path)
         distinct_areas = rl.get_distinct_areas(target_rdeps, pkg_path)
@@ -1179,7 +1210,8 @@ for rel_path in sorted(candidate_files):
             and rl.has_only_test_or_bench_rdeps(target_rdeps, pkg_path)
         )
         allow_broad_test_vis = (
-            (is_testonly or is_test_support_pkg or is_test_rule or is_multi_area_test_bench_lib)
+            (is_testonly or is_test_support_pkg or is_multi_area_test_bench_lib)
+            and not is_test_rule
             and len(distinct_areas) >= 2
         ) or is_shard_rule
 
@@ -1463,25 +1495,27 @@ for rel_path in sorted(candidate_files):
             if val == "//visibility:public":
                 if rel_path.startswith("build/bazel_sdk/"):
                     continue
-                if is_test_rule:
+                if is_test_suite_rule:
                     if target_rdeps and narrow_vis:
                         rem = (
-                            f"Replace '//visibility:public' on test target '{target_name}' with only the "
-                            f"packages whose Bazel test_suite() aggregates it: {json.dumps(narrow_vis)}, and "
-                            "re-run fx bazel2gn."
-                        )
-                    elif has_macro_injected_rdeps:
-                        rem = (
-                            f"Replace '//visibility:public' on test target '{target_name}' with the specific "
-                            'packages that aggregate it (e.g. ["//<parent>:__pkg__"]), and re-run fx bazel2gn.'
+                            f"Replace '//visibility:public' on test_suite '{target_name}' with package-specific "
+                            f"visibility for the aggregation package that includes it: {json.dumps(narrow_vis)}."
                         )
                     else:
                         rem = (
-                            f"Omit 'visibility' on test target '{target_name}' (default private) and re-run fx "
-                            "bazel2gn. The GN bazel_test_suite() bridge and fx test build it as a top-level "
-                            "Bazel target, which Bazel does not visibility-check, and no other Bazel package "
-                            "depends on it."
+                            f"Replace '//visibility:public' on test_suite '{target_name}' with package-specific "
+                            "visibility for the aggregation package that includes it (e.g. "
+                            '["//<aggregation_dir>:__pkg__"] once an aggregation test_suite() exists in '
+                            "//<aggregation_dir>, or omit 'visibility' until the aggregation package is known "
+                            "or if it is a top-level aggregation test_suite() / package-private sub-suite)."
                         )
+                elif is_individual_test_rule:
+                    rem = (
+                        f"Omit 'visibility' on individual test target '{target_name}' (default package-private) and "
+                        "expose the package's tests via a package `test_suite(name = \"tests\" | \"host_tests\")` "
+                        "(granting `visibility = [\"//<aggregation_dir>:__pkg__\"]` once wired into an existing "
+                        "aggregation `test_suite()`) instead."
+                    )
                 elif allow_broad_test_vis:
                     rem = (
                         "Never use '//visibility:public' when migrating GN targets to Bazel (per "
@@ -1559,11 +1593,22 @@ for rel_path in sorted(candidate_files):
                     rel_path,
                     lineno,
                     (
-                        f"Test target '{target_name}' uses '//:__subpackages__' in visibility, but no Bazel "
-                        "package depends on it. Test entry points are built as top-level targets by the GN "
-                        "bazel_test_suite() bridge and fx test, which Bazel does not visibility-check."
+                        f"Test target '{target_name}' ({func_name}) uses '//:__subpackages__' in visibility; "
+                        "individual test targets must omit 'visibility' (package-private), and package "
+                        "test_suite() targets must use package-specific visibility (e.g. "
+                        '["//<aggregation_dir>:__pkg__"]), never \':__subpackages__\'.'
                     ),
-                    f"Omit 'visibility' on '{target_name}' (default private) and re-run fx bazel2gn.",
+                    (
+                        f"Replace '//:__subpackages__' on '{target_name}' with {json.dumps(narrow_vis)}."
+                        if is_exposable_test_suite and narrow_vis
+                        else (
+                            f"Replace '//:__subpackages__' on '{target_name}' with package-specific "
+                            'visibility for the aggregation package (or omit \'visibility\' until the '
+                            "aggregation package is known)."
+                            if is_exposable_test_suite
+                            else f"Omit 'visibility' on '{target_name}' (default package-private) and expose a package `test_suite(name = \"tests\" | \"host_tests\")` instead."
+                        )
+                    ),
                 )
             elif val == "//:__subpackages__":
                 if not is_globally_used and not has_macro_injected_rdeps and not allow_broad_test_vis:
@@ -1752,12 +1797,35 @@ for rel_path in sorted(candidate_files):
                         workdir,
                         caller_pkg,
                         pkg_path,
-                        is_test_rule,
+                        is_exposable_test_suite,
                         per_target_direct_rdeps.get(target_name, {}),
                         cache=ancestor_suite_cache,
                     ):
                         continue
-                    if caller_pkg in vis_only_pkgs:
+                    if caller_pkg in target_rdeps:
+                        continue
+                    if is_individual_test_rule or (
+                        is_test_suite_rule and not is_exposable_test_suite
+                    ):
+                        emit_finding(
+                            "false_positive_rdep_visibility",
+                            "error",
+                            rel_path,
+                            lineno,
+                            (
+                                f"Test target '{target_name}' ({func_name}) grants visibility to "
+                                f"'{val}', but individual test targets and sub-suites within a package "
+                                "must remain package-private (omit 'visibility') and be exposed via a "
+                                "package test_suite(name = \"tests\" | \"host_tests\") instead."
+                            ),
+                            (
+                                f"Omit 'visibility' on '{target_name}' in '{rel_path}', define a package "
+                                f"`test_suite(name = \"tests\" | \"host_tests\", visibility = [\"{val}\"])` "
+                                f"as the first target in '{rel_path}', and reference `//{pkg_path}:tests` "
+                                f"(or `//{pkg_path}:host_tests`) in '//{caller_pkg}/BUILD.bazel'."
+                            ),
+                        )
+                    elif caller_pkg in vis_only_pkgs:
                         emit_finding(
                             "visibility_allowlist_false_rdep",
                             "error",
@@ -1818,7 +1886,7 @@ for rel_path in sorted(candidate_files):
                         workdir,
                         sp,
                         pkg_path,
-                        is_test_rule,
+                        is_exposable_test_suite,
                         per_target_direct_rdeps.get(target_name, {}),
                         cache=ancestor_suite_cache,
                     ):

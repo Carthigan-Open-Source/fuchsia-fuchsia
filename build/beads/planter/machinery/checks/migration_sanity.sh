@@ -3026,10 +3026,10 @@ for pkg_dir in sorted(candidate_dirs):
                             + f" of '{bazel_rel}', and bazel2gn generates the GN copy of that test below the sentinel."
                         ), (
                             f"Delete `{gtmpl}(\"{gname}\")` from '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}`, list the generated GN "
-                            "test in `group(\"tests\")` and export the Bazel test through the nearest ancestor `test_suite` or a "
-                            "hand-written `bazel_test_suite` (see \"Testing libraries in both build systems\" in "
-                            "docs/development/build/bazel_concepts/tests.md). If the test is blocked by an out-of-scope external "
-                            f"dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) to leave "
+                            "test in `group(\"tests\")` and export the Bazel test through a package `test_suite()` wired into the "
+                            "nearest ancestor aggregation `test_suite()` (never add a per-package `bazel_test_suite()` in `BUILD.gn`; "
+                            "see \"Testing libraries in both build systems\" in docs/development/build/bazel_concepts/tests.md). "
+                            f"If the test is blocked by an out-of-scope external dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) to leave "
                             f"'{pkg_dir}' unmigrated (`modified_files: []`), or report unavoidable local exceptions via "
                             "`disputed_findings` in `CoderReport`."
                         ))
@@ -3078,10 +3078,9 @@ for pkg_dir in sorted(candidate_dirs):
                             f"hand-written `{gtmpl}(\"{gname}\")` above `## BAZEL2GN SENTINEL` "
                             f"in '{gn_rel}', re-run `fx bazel2gn -d {pkg_dir}` so `bazel2gn` "
                             f"generates the GN copy below the sentinel, keep `:{gname}` in "
-                            "`group(\"tests\")`, and export the Bazel test via the nearest ancestor "
-                            "`test_suite` or `bazel_test_suite(\"bazel_tests\")` "
-                            f"(`host_tests = [ \"//{pkg_dir}:{gname}\" ]` for host tests) "
-                            "wired into `group(\"tests\")`. Do not partially migrate "
+                            "`group(\"tests\")`, and export the Bazel test through a package `test_suite()` "
+                            "(`tests` or `host_tests`) wired into the nearest ancestor aggregation `test_suite()` "
+                            f"(never add a per-package `bazel_test_suite` in '{gn_rel}'). Do not partially migrate "
                             f"'{pkg_dir}': if `{gname}` is blocked by an out-of-scope external "
                             f"dependency, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "
                             f"to leave '{pkg_dir}' completely unmigrated (`modified_files: []`), "
@@ -3797,8 +3796,8 @@ for pkg_dir in sorted(candidate_dirs):
                         f"`fx_package` in '{bazel_rel}' also builds; both would publish the same test package."
                     ), (
                         f"Delete `{gtmpl}(\"{gname}\")` (and test executables only it used) from '{gn_rel}' and "
-                        f"export the Bazel `fx_test` with `bazel_test_suite(\"{gname}\") {{ target_tests = [ ... ] }}` "
-                        "listed in `group(\"tests\")`."
+                        f"expose the Bazel test in '{bazel_rel}' via a package `test_suite()` (`tests` or `host_tests`) "
+                        f"wired into the area's aggregation `test_suite()` (never add a per-package `bazel_test_suite` in '{gn_rel}')."
                     ))
                 continue
             if gn_pkg_name.endswith("-gn") and gn_pkg_name[: -len("-gn")] in bazel_test_pkg_names:
@@ -3982,9 +3981,9 @@ for pkg_dir in sorted(candidate_dirs):
                         )
                         + " "
                         if ext_test_blockers
-                        else "Export the Bazel test with the nearest ancestor `test_suite` or a hand-written "
-                        f"`bazel_test_suite(\"bazel_tests\") {{ target_tests = [ \"//{pkg_dir}:{gname}\" ] }}` and list it and "
-                        "the GN copy in `group(\"tests\")`. "
+                        else "Export the Bazel test through a package `test_suite()` (`tests`) wired into the nearest "
+                        f"ancestor aggregation `test_suite()` (never add a per-package `bazel_test_suite` in '{gn_rel}') "
+                        "and keep the GN copy in `group(\"tests\")`. "
                     )
                     + f"Do not partially migrate '{pkg_dir}': if a test dependency is "
                     f"blocked by an out-of-scope external package, revert the directory migration (`rm -f {bazel_rel} && git checkout -- {gn_rel}`) "

@@ -124,8 +124,8 @@ description: >
   `fxbug.dev/`, `issues/`), and split on commas, semicolons, and whitespace
   (e.g., "http://b/1234567" gives "1234567"). Drop 571374004, the former parent
   tracking bug that earlier runs wrote when ticket creation failed. A package
-  may have none. This skill never creates Buganizer tickets and never writes
-  the "Buganizer Ticket" column.
+  may have none. This skill never creates Buganizer tickets and never writes the
+  "Buganizer Ticket" column.
 
 * **status timestamp** : The current time in UTC, formatted as `YYYY-MM-DD HH:MM
   UTC` (e.g., `2026-10-16 04:31 UTC`).
@@ -286,6 +286,25 @@ re-uploading).
       unwrapped line in its own paragraph above a blank line before the
       contiguous footer block (`Bug:`, `Test:`, `Bazel-Migration-Target:`,
       `TAG:`, `Change-Id:`).
+
+5.  **Wire package `test_suite()` targets into an aggregation `test_suite()`
+    (never add per-package `bazel_test_suite()`).**
+    * Every package that defines Bazel test targets exposes them via a package
+      `test_suite(name = "tests" | "host_tests", ...)` as the first target in
+      `BUILD.bazel` (with `# @bazel2gn:skip` in dual-build packages and
+      package-private individual `*_test` targets) and wires `"//<pkg>:tests"`
+      or `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`.
+    * Never add a per-package `bazel_test_suite("bazel_tests")` in an individual
+      package's `BUILD.gn`. If no existing aggregation `test_suite()` can be
+      found for the package's area, define the package `test_suite()` in
+      `BUILD.bazel` (omitting `visibility` until the aggregation package is
+      known; never guess an aggregation directory). In interactive sessions, ask
+      the user which aggregation `test_suite()` (or where a new one, with a
+      matching `bazel_test_suite()` in `BUILD.gn`, should be added if none
+      exists) the package's `test_suite()`(s) should be added to, and suggest
+      asking the Build team if they do not know; in unattended Planter runs,
+      report the unresolved finding in `CoderReport.disputed_findings` and
+      `summary` for the reviewer.
 
 ## End-to-End Bazel Migration
 

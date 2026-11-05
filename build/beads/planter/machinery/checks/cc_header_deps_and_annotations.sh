@@ -272,10 +272,12 @@ def check_directives(d, rel, text, shared_documented_keys=None):
             # Directives that redundant_builtin_label_directive, bazel_minimality
             # (cc_binary_/rustc_test_raw_output_name_annotation) or migration_sanity
             # (redundant_bazel2gn_skip) require removing must not also be asked to
-            # gain a justifying comment.
+            # gain a justifying comment. Also exempt `# @bazel2gn:skip` above
+            # Bazel `test_suite()` targets, which routinely omit comments.
             _redundant_builtin_label_hit(lines, i, BUILTIN_LABEL_MAP)
             or _raw_output_name_on_native_rule(lines, i)
             or _skip_on_no_gn_equiv_rule(lines, i)
+            or _skip_on_bazel_test_suite(lines, i)
         ):
             pending.append((i, m.group(1), key))
     has_gn_file = os.path.isfile(os.path.join(workdir, d, "BUILD.gn"))
@@ -1074,6 +1076,17 @@ def _skip_on_no_gn_equiv_rule(lines, i):
         return False
     rm = re.match(r"^\s*([A-Za-z_]\w*)\(", lines[j])
     return bool(rm and rm.group(1) in NO_GN_EQUIV_BAZEL_RULES)
+
+
+# True when `lines[i]` is a `# @bazel2gn:skip` directly above a Bazel `test_suite()`
+# target (which is always skipped from bazel2gn in dual-build packages and does
+# not need an extra justifying comment).
+def _skip_on_bazel_test_suite(lines, i):
+    m = DIRECTIVE_RE.search(lines[i])
+    if not m or m.group(1) != "skip" or not lines[i].strip().startswith("#"):
+        return False
+    j = next_code_line(lines, i)
+    return j is not None and bool(re.match(r"^\s*test_suite\(", lines[j]))
 
 
 # Check for undocumented or unskipped `copts = ["-I."]` on fx_cc_* targets.

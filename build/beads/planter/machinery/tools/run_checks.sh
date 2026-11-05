@@ -2407,7 +2407,7 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                 "`host_rustc_test` (forwarded to its `host_test()` wrapper). `bazel2gn` cannot "
                 "translate `test_data` on `host_rustc_test`, so mark the test "
                 "`# @bazel2gn:skip` (migration_sanity T3) with a comment, run it from Bazel via "
-                "the nearest ancestor `test_suite` (`host_tests`), and remove the GN "
+                "the area's aggregation `test_suite()` (`host_tests`), and remove the GN "
                 "`host_test_data` targets above the sentinel if no GN consumers remain. Do NOT "
                 "dispute this finding."
             )
@@ -2838,10 +2838,65 @@ if others:
         print()
 
 print()
+def _missing_agg_disputable_dirs(findings_list):
+    return {
+        os.path.dirname(f["file"]).strip("/")
+        for f in findings_list
+        if f.get("source") == "cq_reachability"
+        and f.get("category") == "unexported_bazel_test"
+        and "`CoderReport.disputed_findings`" in (f.get("remediation") or "")
+        and f.get("file")
+    }
+
+
+def _dir_in_any_subtree(sub_dir, parent_dirs):
+    return any(
+        pd == "" or sub_dir == pd or sub_dir.startswith(pd + "/")
+        for pd in parent_dirs
+    )
+
+
+def _is_missing_agg_disputable_finding(f, findings_list):
+    rem = f.get("remediation") or ""
+    if (
+        f.get("source") == "cq_reachability"
+        and f.get("category") == "unexported_bazel_test"
+        and "`CoderReport.disputed_findings`" in rem
+    ):
+        return True
+    missing_dirs = _missing_agg_disputable_dirs(findings_list)
+    if (
+        missing_dirs
+        and f.get("source") == "tests_json_parity"
+        and f.get("category") == "test_dropped_from_tests_json"
+    ):
+        f_path = f.get("file") or ""
+        if f_path:
+            return _dir_in_any_subtree(
+                os.path.dirname(f_path).strip("/"), missing_dirs
+            )
+        other_dropped_dirs = {
+            os.path.dirname(g["file"]).strip("/")
+            for g in findings_list
+            if g.get("source") == "tests_json_parity"
+            and g.get("category") == "test_dropped_from_tests_json"
+            and g.get("file")
+            and not _dir_in_any_subtree(
+                os.path.dirname(g["file"]).strip("/"), missing_dirs
+            )
+        }
+        return not other_dropped_dirs
+    return False
+
+
 # Format deterministic check script blocking items for the run_checks.sh summary footer.
 def _format_script_blocking_summary(findings_list):
     script_blocking = [
-        f for f in findings_list if f.get("source") and f.get("source") != "review_diff"
+        f
+        for f in findings_list
+        if f.get("source")
+        and f.get("source") != "review_diff"
+        and not _is_missing_agg_disputable_finding(f, findings_list)
     ]
     if not script_blocking:
         return None
@@ -2853,12 +2908,19 @@ def _format_script_blocking_summary(findings_list):
             for f in script_blocking
         }
     )
+    extra = ""
+    if any(_is_missing_agg_disputable_finding(f, findings_list) for f in findings_list):
+        extra = (
+            " Once those fixable findings pass, report any remaining "
+            "missing-aggregation-suite finding(s) in "
+            "`CoderReport.disputed_findings` and `summary`."
+        )
     return (
         f"ACTION REQUIRED: fix all {len(script_blocking)} deterministic check "
         f"finding(s) ({', '.join(item_labels)}) in the workspace and re-run "
         "`run_checks.sh` BEFORE submitting `CoderReport` (including on rebased or "
         "follow-up patchsets). Do NOT stop early or submit `disputed_findings` "
-        "while any deterministic check script reports ERROR/WARNING."
+        f"while any fixable deterministic check script reports ERROR/WARNING.{extra}"
     )
 
 
@@ -2868,46 +2930,64 @@ if blocking_findings:
     script_action_note = _format_script_blocking_summary(blocking_findings)
     if script_action_note:
         print(script_action_note)
-    # Guide CoderReport.disputed_findings when all check scripts passed and only
-    # review_diff WARNINGs or verified review_diff false positives remain.
-    if all(
-        f["source"] == "review_diff"
-        and (f["severity"] == "WARNING" or id(f) in verified_diff_fp_ids)
-        for f in blocking_findings
+    missing_agg_findings = [
+        f for f in blocking_findings if _is_missing_agg_disputable_finding(f, blocking_findings)
+    ]
+    # Guide CoderReport.disputed_findings when all fixable check scripts passed
+    # and only missing-aggregation test findings and/or review_diff WARNINGs or
+    # verified review_diff false positives remain.
+    if not script_action_note and (
+        missing_agg_findings
+        or all(
+            f["source"] == "review_diff"
+            and (f["severity"] == "WARNING" or id(f) in verified_diff_fp_ids)
+            for f in blocking_findings
+        )
     ):
+        dispute_parts = []
+        if missing_agg_findings:
+            agg_labels = ", ".join(
+                sorted(
+                    {
+                        f"`{f['source']}/{f['category']}` (`{f['file']}`)"
+                        if f.get("file")
+                        else f"`{f['source']}/{f['category']}`"
+                        for f in missing_agg_findings
+                    }
+                )
+            )
+            dispute_parts.append(
+                f"missing-aggregation-suite test finding(s) ({agg_labels})"
+            )
         if macro_dispute_items:
             items_str = ", ".join(
                 f"`review_diff/{cat}` (`{p}`)" for cat, p in macro_dispute_items
             )
-            print(
-                "NOTE: all deterministic check scripts passed; only `review_diff` "
-                "finding(s) remain (including verified macro/forwarding-group/label "
-                "false positive(s)). Undisputed blocking `review_diff` findings "
-                "still reject the round: fix any genuine parity gap in `BUILD.bazel`, "
-                f"or list the active verified false positive(s) ({items_str}) in "
-                "`CoderReport.disputed_findings` instead of `[]` (dropping stale "
-                "dispute entries for check scripts that now pass, EXCEPT when the "
-                "exact same post-turn check finding absent from `run_checks.sh` "
-                "repeats across consecutive rounds due to host/container check-runner "
-                "skew, in which case also include a `disputed_findings` entry for "
-                "that repeating post-turn check finding). "
-                "Each `reason` in `disputed_findings` is posted directly to the human "
-                "reviewer as a Gerrit review thread, so write a short, factual "
-                "justification addressed to a human (never put instructions or notes "
-                "to other agents in `reason`)."
+            dispute_parts.append(
+                f"verified macro/forwarding-group/label false positive(s) ({items_str})"
             )
-        else:
-            print(
-                "NOTE: all deterministic check scripts passed; only `review_diff` "
-                "WARNING finding(s) remain. Undisputed `review_diff` WARNINGs block "
-                "upload: fix genuine parity gaps in `BUILD.bazel`, or dispute "
-                "active verified `review_diff` false positives in "
-                "`CoderReport.disputed_findings` (plus any post-turn check finding "
-                "absent from `run_checks.sh` that repeats across consecutive rounds "
-                "due to check-runner skew) using short, factual justifications "
-                "addressed to the human reviewer (never put instructions to other "
-                "agents in `reason`)."
-            )
+        elif any(f["source"] == "review_diff" for f in blocking_findings):
+            dispute_parts.append("`review_diff` WARNING / verified false positive(s)")
+        print(
+            "NOTE: all fixable deterministic check scripts passed; only "
+            + " and ".join(dispute_parts)
+            + " remain. Ensure the package `test_suite()` is defined (omitting "
+            "`visibility` until the aggregation package is known; never add a "
+            "per-package `bazel_test_suite` or guess an aggregation directory) "
+            "and list each remaining item in `CoderReport.disputed_findings` "
+            "(plus `summary` when asking the reviewer which aggregation "
+            "`test_suite()` -- or where a new one, with a matching "
+            "`bazel_test_suite` in `BUILD.gn`, should be added if none exists -- "
+            "the package's `test_suite()`(s) should be added to, suggesting asking "
+            "the Build team if they do not know). Drop stale `disputed_findings` "
+            "entries for checks that now pass (except any post-turn check finding "
+            "absent from `run_checks.sh` repeating across consecutive rounds due to "
+            "host/container check-runner skew). Each `reason` in "
+            "`disputed_findings` is posted directly to the human reviewer as a "
+            "Gerrit review thread, so write a short, factual justification "
+            "addressed to a human (never put instructions or notes to other "
+            "agents in `reason`)."
+        )
 else:
     # Distinguish one-turn mid-turn pin lag from persistent host/container check skew.
     print(

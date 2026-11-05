@@ -8,6 +8,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1073,6 +1074,272 @@ rustc_library(
                 wt_errors[0]["category"], "overly_narrow_global_visibility"
             )
             self.assertIn("shared_new", wt_errors[0]["message"])
+
+    def test_two_tier_test_suite_check_fixes(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        tools_dir = os.path.abspath(os.path.join(checks_dir, "..", "tools"))
+        ann_sh = os.path.join(checks_dir, "cc_header_deps_and_annotations.sh")
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+        cq_reach_sh = os.path.join(checks_dir, "cq_reachability.sh")
+        run_checks_sh = os.path.join(tools_dir, "run_checks.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            def write(rel, content):
+                p = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(textwrap.dedent(content))
+
+            # Set up origin/main commit and ancestor aggregation structure.
+            write(
+                "build/bazel/rules/testing/fx_test.bzl",
+                "def fx_test(**kw): pass\n",
+            )
+            write(
+                "src/area/BUILD.bazel",
+                """
+                # @bazel2gn:skip
+                test_suite(
+                    name = "area_tests",
+                    tests = ["//src/area/sub:sub_tests"],
+                )
+                """,
+            )
+            write(
+                "src/area/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                }
+                """,
+            )
+            write(
+                "src/area/sub/pkg/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                rustc_library("pkg") {}
+                """,
+            )
+            write(
+                "src/dual_anc/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//src/dual_anc:target_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                rustc_library("dual_anc") {}
+                """,
+            )
+            write(
+                "src/dual_anc/child/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":child_test($host_toolchain)" ]
+                }
+                rustc_library("child") {}
+                rustc_test("child_test") {}
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    "HEAD",
+                ],
+                check=True,
+            )
+
+            # 1. # @bazel2gn:skip above test_suite() does not require a comment,
+            # while an undocumented # @bazel2gn:skip on rustc_library does.
+            write(
+                "src/area/sub/pkg/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
+
+                # @bazel2gn:skip
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                # @bazel2gn:skip
+                rustc_library(
+                    name = "pkg",
+                    srcs = ["lib.rs"],
+                )
+
+                rustc_test(
+                    name = "pkg_test",
+                    deps = [":pkg"],
+                )
+                """,
+            )
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/area/sub/pkg"
+            env["PLANTER_TARGET_DIRS"] = "src/area/sub/pkg"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            ann_findings = json.loads(
+                subprocess.check_output([ann_sh], env=env, text=True)
+            )
+            undoc_lines = [
+                f["line"]
+                for f in ann_findings
+                if f.get("category") == "undocumented_bazel2gn_directive"
+            ]
+            self.assertEqual(undoc_lines, [11])
+
+            # 2. visibility_audit allows ancestor visibility on exposed package
+            # test_suite("tests") and intermediate aggregation test_suite("sub_tests"),
+            # but flags individual tests and private local sub-suites.
+            write(
+                "src/area/sub/pkg/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                # @bazel2gn:skip
+                test_suite(
+                    name = "tests",
+                    tests = [":pkg_test"],
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                # @bazel2gn:skip
+                test_suite(
+                    name = "sub_tests",
+                    tests = ["//src/area/sub/other:tests"],
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                # @bazel2gn:skip
+                test_suite(
+                    name = "local_helper_suite",
+                    tests = [":pkg_test"],
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                rustc_test(
+                    name = "pkg_test",
+                    visibility = ["//src/area:__pkg__"],
+                )
+                """,
+            )
+            va_findings = json.loads(
+                subprocess.check_output([vis_audit_sh], env=env, text=True)
+            )
+            fp_msgs = [
+                f["message"]
+                for f in va_findings
+                if f.get("category") == "false_positive_rdep_visibility"
+            ]
+            self.assertEqual(len(fp_msgs), 2)
+            self.assertTrue(any("local_helper_suite" in m for m in fp_msgs))
+            self.assertTrue(any("pkg_test" in m for m in fp_msgs))
+
+            # 3. cq_reachability prefixes ancestor test_suite remediation with
+            # `# @bazel2gn:skip` when ancestor BUILD.gn has a BAZEL2GN SENTINEL.
+            write(
+                "src/dual_anc/child/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_library")
+
+                rustc_library(
+                    name = "child",
+                    srcs = ["lib.rs"],
+                )
+
+                host_rustc_test(
+                    name = "child_test",
+                    deps = [":child"],
+                )
+                """,
+            )
+            env_dual = dict(env)
+            env_dual["PLANTER_TARGET_DIR"] = "src/dual_anc/child"
+            env_dual["PLANTER_TARGET_DIRS"] = "src/dual_anc/child"
+            cq_findings = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_dual, text=True)
+            )
+            unexp = [
+                f
+                for f in cq_findings
+                if f.get("category") == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1)
+            self.assertIn(
+                '`# @bazel2gn:skip test_suite(name = "host_tests"',
+                unexp[0]["remediation"],
+            )
+
+            # 4. run_checks._is_missing_agg_disputable_finding matches child
+            # subpackages and overflow summary findings.
+            with open(run_checks_sh, "r", encoding="utf-8") as rcf:
+                rc_src = rcf.read()
+            m_fn = re.search(
+                r"(def _missing_agg_disputable_dirs.*?\n(?=def _format_script_blocking_summary))",
+                rc_src,
+                re.S,
+            )
+            self.assertIsNotNone(m_fn)
+            ns = {"os": os}
+            exec(m_fn.group(1), ns)
+            is_disp = ns["_is_missing_agg_disputable_finding"]
+            sample_findings = [
+                {
+                    "source": "cq_reachability",
+                    "category": "unexported_bazel_test",
+                    "file": "src/foo/BUILD.bazel",
+                    "remediation": "report in `CoderReport.disputed_findings`",
+                },
+                {
+                    "source": "tests_json_parity",
+                    "category": "test_dropped_from_tests_json",
+                    "file": "src/foo/sub/BUILD.gn",
+                },
+                {
+                    "source": "tests_json_parity",
+                    "category": "test_dropped_from_tests_json",
+                    "file": "",
+                },
+            ]
+            self.assertTrue(is_disp(sample_findings[1], sample_findings))
+            self.assertTrue(is_disp(sample_findings[2], sample_findings))
+            sample_with_unrelated = sample_findings + [
+                {
+                    "source": "tests_json_parity",
+                    "category": "test_dropped_from_tests_json",
+                    "file": "src/other/BUILD.gn",
+                }
+            ]
+            self.assertFalse(is_disp(sample_findings[2], sample_with_unrelated))
 
 
 if __name__ == "__main__":

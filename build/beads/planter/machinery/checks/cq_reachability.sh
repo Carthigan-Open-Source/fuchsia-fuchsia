@@ -646,37 +646,6 @@ def foreign_suite_tests(label, pkg, td, seen):
     return out
 
 
-# Check whether sibling packages under td's parent or intermediate subsystem directories already
-# export tests via a per-package bazel_test_suite in BUILD.gn instead of an ancestor test_suite.
-# Directories already represented in member_pkgs of the ancestor test_suite are covered by that
-# suite even if an older sibling still has a local bazel_test_suite in BUILD.gn.
-def has_sibling_local_bazel_test_suite(td, anc_pkg="", member_pkgs=()):
-    cur = td
-    while True:
-        parent_dir = os.path.dirname(cur)
-        if not parent_dir or parent_dir == anc_pkg or (anc_pkg and not parent_dir.startswith(anc_pkg + "/")):
-            break
-        if any(p == parent_dir or p.startswith(parent_dir + "/") for p in member_pkgs):
-            cur = parent_dir
-            continue
-        parent_abs = os.path.join(workdir, parent_dir)
-        cur_base = os.path.basename(cur)
-        if os.path.isdir(parent_abs):
-            try:
-                entries = sorted(os.listdir(parent_abs))
-            except OSError:
-                entries = []
-            for name in entries:
-                if name == cur_base or name.startswith("."):
-                    continue
-                sib_gn_rel = os.path.join(parent_dir, name, "BUILD.gn")
-                if os.path.isfile(os.path.join(workdir, sib_gn_rel)):
-                    if SUITE_RE.search(read_gn(sib_gn_rel)):
-                        return True
-        cur = parent_dir
-    return False
-
-
 # Read the base version of a package's BUILD.bazel to check pre-existing test_suite entries.
 _base_bazel_src_cache = {}
 
@@ -734,11 +703,13 @@ def base_bazel_suites_of(pkg):
     return _base_bazel_suites_cache[pkg]
 
 
-# Check whether any directory strictly between anc_pkg and td defines its own test suite.
+# Check whether any directory strictly between anc_pkg and td defines its own aggregation test suite.
 def has_intermediate_test_suite_package(td, anc_pkg):
     cur = os.path.dirname(td)
     while cur and cur != anc_pkg and (not anc_pkg or cur.startswith(anc_pkg + "/")):
-        if bazel_suites_of(cur) or SUITE_RE.search(read_gn(os.path.join(cur, "BUILD.gn"))):
+        if any(
+            is_cross_pkg_bazel_suite(cur, s) for s in bazel_suites_of(cur)
+        ) or SUITE_RE.search(read_gn(os.path.join(cur, "BUILD.gn"))):
             return True
         cur = os.path.dirname(cur)
     return False
@@ -757,7 +728,7 @@ def is_cross_pkg_bazel_suite(pkg, suite_name):
     return False
 
 
-# Check whether an ancestor BUILD.bazel test_suite already aggregates tests from td's
+# Check whether an aggregation BUILD.bazel test_suite already aggregates tests from td's
 # child subtree under anc_pkg (or td is a direct child of anc_pkg).
 def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
     in_scope_pkgs = set(target_dirs) | {td}
@@ -779,7 +750,7 @@ def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
                 continue
             m_pkg, m_name = sp
             # Ignore newly added references to target_dirs packages when deciding whether
-            # an ancestor suite already covered td's subtree at the change base.
+            # an aggregation suite already covered td's subtree at the change base.
             if m_pkg in in_scope_pkgs and f"//{m_pkg}:" not in cur_base_src:
                 continue
             member_pkgs.add(m_pkg)
@@ -793,8 +764,6 @@ def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
                 has_direct_leaf_member = True
     if td in member_pkgs:
         return True
-    if has_sibling_local_bazel_test_suite(td, anc_pkg, member_pkgs):
-        return False
     if os.path.dirname(td) == anc_pkg:
         if anc_pkg not in _BROAD_UMBRELLA_ANCESTORS:
             return True
@@ -804,8 +773,6 @@ def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
     sub_root = os.path.join(anc_pkg, first_seg) if anc_pkg else first_seg
     if any(p == sub_root or p.startswith(sub_root + "/") for p in member_pkgs):
         return True
-    if has_sibling_local_bazel_test_suite(td, anc_pkg):
-        return False
     if suite_is_new_at_base or not member_pkgs:
         if any(
             ancestor_suite_covers_subtree(anc_pkg, other_s, td)
@@ -826,55 +793,15 @@ def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
     ):
         return True
     # For flat area test suites (outside multi-subsystem top-level roots like src/sdk/zircon)
-    # that directly list leaf test targets, cover all subdirectories unless an intermediate
-    # ancestor between anc_pkg and td defines its own test_suite or bazel_test_suite.
+    # that directly list leaf test targets or package test_suites, cover all subdirectories unless
+    # an intermediate ancestor between anc_pkg and td defines its own aggregation test_suite or bazel_test_suite.
     if anc_pkg not in ("src", "sdk", "zircon") and has_direct_leaf_member:
-        cur_mid = os.path.dirname(td)
-        has_intermediate_suite = False
-        while cur_mid and cur_mid != anc_pkg and cur_mid.startswith(anc_pkg + "/"):
-            if bazel_suites_of(cur_mid) or SUITE_RE.search(
-                read_gn(os.path.join(cur_mid, "BUILD.gn"))
-            ):
-                has_intermediate_suite = True
-                break
-            cur_mid = os.path.dirname(cur_mid)
-        if not has_intermediate_suite:
+        if not has_intermediate_test_suite_package(td, anc_pkg):
             return True
     return False
 
 
-# Find any ancestor BUILD.bazel test_suite that newly hooks up //<td>:<t_name> directly.
-def find_direct_ancestor_suite_hookup(td, t_name):
-    parts = [p for p in td.split("/") if p]
-    ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
-    target_lbl = f"//{td}:{t_name}"
-    for anc in reversed(ancestors):
-        anc_suites = bazel_suites_of(anc)
-        if not anc_suites:
-            continue
-        base_src = base_bazel_src_of(anc)
-        if target_lbl in base_src:
-            continue
-        for s_name, s_members in anc_suites.items():
-            for lbl in s_members or []:
-                if split_label(lbl, anc) == (td, t_name):
-                    anc_bz_rel = os.path.join(anc, "BUILD.bazel")
-                    line_no = 1
-                    try:
-                        with open(
-                            os.path.join(workdir, anc_bz_rel), "r", encoding="utf-8"
-                        ) as af:
-                            for idx, raw_l in enumerate(af, 1):
-                                if target_lbl in raw_l:
-                                    line_no = idx
-                                    break
-                    except OSError:
-                        pass
-                    return (anc, s_name, anc_bz_rel, line_no)
-    return None
-
-
-# Find all wired ancestor BUILD.bazel test_suite targets covering td's subtree.
+# Find all wired aggregation BUILD.bazel test_suite targets covering td's subtree.
 def wired_ancestor_test_suites(td, param):
     parts = [p for p in td.split("/") if p]
     ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
@@ -979,22 +906,20 @@ def existing_wired_gn_suite_name(anc_pkg):
     return None
 
 
-# Find the canonical ancestor area directory where a flat BUILD.bazel test_suite and BUILD.gn
-# bazel_test_suite should be created when no ancestor suite for `param` exists yet.
-# Never invents a brand-new ancestor area BUILD.bazel when no ancestor suite exists yet.
+# Find the canonical area directory where an aggregation BUILD.bazel test_suite and BUILD.gn
+# bazel_test_suite should be created when no aggregation suite for `param` exists yet.
+# Never invents a brand-new area BUILD.bazel when no aggregation suite exists yet.
 def preferred_ancestor_area_suite(td, param):
     parts = [p for p in td.split("/") if p]
     ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
     if not ancestors:
         return None
-    # Prefer the nearest ancestor area that already defines a wired bazel_test_suite (e.g. for
-    # the other test environment) or test_suite covering td's subtree.
+    # Prefer the nearest area directory that already defines a wired bazel_test_suite (e.g. for
+    # the other test environment) or aggregation test_suite covering td's subtree.
     for anc in reversed(ancestors):
         if anc in _BROAD_UMBRELLA_ANCESTORS:
             continue
-        if has_sibling_local_bazel_test_suite(td, anc) or has_intermediate_test_suite_package(
-            td, anc
-        ):
+        if has_intermediate_test_suite_package(td, anc):
             continue
         if os.path.dirname(td) != anc and not any(
             ancestor_suite_covers_subtree(anc, s_name, td)
@@ -4051,8 +3976,10 @@ for td in target_dirs:
             seen.add(name)
             if name not in local_suites:
                 return {name}
+            if not local_suites[name]:
+                return {t_name}
             out = set()
-            for m in local_suites[name] or []:
+            for m in local_suites[name]:
                 ln = local_name(m, pkg_dir)
                 if ln is not None:
                     out |= expand(ln, seen)
@@ -4302,10 +4229,18 @@ for td in target_dirs:
                 or preferred_ancestor_area_suite(td, "host_tests")
             )
             suite_guidance = (
-                f"wire the migrated Bazel test targets into the ancestor `test_suite` "
-                f"`//{anc_info[0]}:{anc_info[1]}` in '{anc_info[0]}/BUILD.bazel'"
+                f"wire the package's `test_suite()` (`//{td}:tests` or `//{td}:host_tests`) into "
+                f"the aggregation `test_suite()` `//{anc_info[0]}:{anc_info[1]}` in '{anc_info[0]}/BUILD.bazel'"
                 if anc_info
-                else f"wire the migrated Bazel test targets into `bazel_test_suite(\"bazel_tests\")` in '{gn_rel}'"
+                else (
+                    f"define a package `test_suite()` (`tests` or `host_tests`) in '{bazel_rel}' "
+                    "(omitting `visibility` until the aggregation package is known; do not guess an "
+                    "aggregation directory) and report any resulting unexported-test finding in "
+                    "`CoderReport.disputed_findings` and `summary` asking the reviewer which aggregation "
+                    "`test_suite()` (or where a new one, with a matching `bazel_test_suite` in "
+                    "`BUILD.gn`, should be added if none exists) the package's `test_suite()`(s) should "
+                    "be added to, suggesting asking the Build team if they do not know"
+                )
             )
             msg_text = (
                 f"'{gn_rel}' defined `group(\"tests\")` in base GN, "
@@ -4355,8 +4290,11 @@ for td in target_dirs:
                     f"Migrate `:{ut_name}` to '{bazel_rel}' (`rustc_test(name = "
                     f"\"{ut_name}\", crate = \":{lib_name}\")`, plus "
                     "`fx_unittest_package` for target tests and `wrap_host_rust_test` "
-                    "when GN ran it on `$host_toolchain`) and export the Bazel test "
-                    f"targets via `bazel_test_suite(\"bazel_tests\")` in '{gn_rel}'."
+                    "when GN ran it on `$host_toolchain`), expose a package "
+                    f"`test_suite(name = \"tests\" | \"host_tests\", tests = [])` as the "
+                    f"first target in '{bazel_rel}' (with `# @bazel2gn:skip` when "
+                    f"'{gn_rel}' has a sentinel), and wire `//{td}:tests` (or "
+                    f"`//{td}:host_tests`) into the aggregation `test_suite()`."
                 )
                 findings.append({
                     "source": "cq_reachability",
@@ -4378,11 +4316,11 @@ for td in target_dirs:
                 )
                 rem_text = (
                     f"Add `wrap_host_rust_test(name = \"{lib_name}_host_test\", "
-                    f"binary_name = \"{ut_name}\")` in '{bazel_rel}', export "
-                    f"`\"//{td}:{lib_name}_host_test\"` in "
-                    f"`bazel_test_suite(\"bazel_tests\") {{ host_tests = [...] }}` "
-                    f"in '{gn_rel}', and keep '\":{ut_name}($host_toolchain)\"' in "
-                    "`group(\"tests\")`."
+                    f"binary_name = \"{ut_name}\")` in '{bazel_rel}', expose "
+                    f"`test_suite(name = \"host_tests\", tests = [\":"
+                    f"{lib_name}_host_test\"], target_compatible_with = HOST_OS_CONSTRAINTS)` "
+                    f"in '{bazel_rel}' wired into the aggregation `host_tests` `test_suite()`, "
+                    f"and keep '\":{ut_name}($host_toolchain)\"' in `group(\"tests\")`."
                 )
                 findings.append({
                     "source": "cq_reachability",
@@ -4490,12 +4428,29 @@ for td in target_dirs:
                             break
                     if not has_rust_tests:
                         continue
-                    anc_s = nearest_ancestor_test_suite(td, "host_tests")
+                    anc_s = (
+                        nearest_ancestor_test_suite(td, "host_tests")
+                        or preferred_ancestor_area_suite(td, "host_tests")
+                    )
                     suite_hint = (
-                        f"add `\"//{td}:{ut_nm}\"` to "
-                        f"`//{anc_s[0]}:{anc_s[1]}` in '{anc_s[0]}/BUILD.bazel'"
+                        f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
+                        f"tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, "
+                        f"visibility = [\"//{anc_s[0]}:__pkg__\"])` as the first "
+                        f"target in '{bazel_rel}' and add `\"//{td}:host_tests\"` to "
+                        f"the aggregation `test_suite()` `//{anc_s[0]}:{anc_s[1]}` in '{anc_s[0]}/BUILD.bazel'"
                         if anc_s
-                        else f"export `\"//{td}:{ut_nm}\"` via `bazel_test_suite`"
+                        else (
+                            f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
+                            f"tests = [], target_compatible_with = HOST_OS_CONSTRAINTS)` as "
+                            f"the first target in '{bazel_rel}' (omitting `visibility` until "
+                            f"the aggregation package is known; do not guess an aggregation "
+                            f"directory) and report the resulting unexported-test finding in "
+                            f"`CoderReport.disputed_findings` and `summary` asking the "
+                            f"reviewer which aggregation `test_suite()` (or where a new one, "
+                            f"with a matching `bazel_test_suite` in `BUILD.gn`, should be added "
+                            f"if none exists) the package's `test_suite()`(s) should be added to, "
+                            f"suggesting asking the Build team if they do not know"
+                        )
                     )
                     msg_text = (
                         f"`ffx_plugin(\"{p_name}\")` in '{gn_rel}' had "
@@ -4897,7 +4852,7 @@ for td in target_dirs:
         if suite in seen:
             return set()
         seen.add(suite)
-        listed = suites[suite] if suites[suite] is not None else all_tests
+        listed = suites[suite] if suites[suite] else all_tests
         out = set()
         for m in listed:
             if m is None:
@@ -5078,6 +5033,46 @@ for td in target_dirs:
                 continue
         gn_test_callers = direct_gn_test_callers(td, t_name)
         local_gn_tests_referenced = gn_tests_group_is_referenced(td)
+        pkg_suite_name = "tests" if kind == "target" else "host_tests"
+        has_gn_sentinel = bool(SENTINEL_RE.search(gn_src))
+        skip_prefix = "# @bazel2gn:skip " if has_gn_sentinel else ""
+        has_mixed_exportable = len({k for _, k, _, _, _ in exportable}) > 1
+        same_kind_tests = sorted(
+            {n for n, k, _, _, _ in exportable if k == kind}
+        )
+        pkg_suite_tests_attr = (
+            "tests = [" + ", ".join(f'":{n}"' for n in same_kind_tests) + "]"
+            if has_mixed_exportable
+            else "tests = []"
+        )
+        pkg_suite_attrs = [f'name = "{pkg_suite_name}"', pkg_suite_tests_attr]
+        if kind == "host":
+            pkg_suite_attrs.append(
+                "target_compatible_with = HOST_OS_CONSTRAINTS"
+            )
+        pkg_suite_decl_no_vis = ", ".join(pkg_suite_attrs)
+
+        def _pkg_suite_decl(vis_pkgs):
+            return ", ".join(
+                pkg_suite_attrs + [f"visibility = {json.dumps(vis_pkgs)}"]
+            )
+
+        def _anc_skip_prefix(ap):
+            anc_gn_abs = os.path.join(workdir, ap, "BUILD.gn")
+            if not os.path.isfile(anc_gn_abs):
+                return ""
+            try:
+                with open(
+                    anc_gn_abs, "r", encoding="utf-8", errors="replace"
+                ) as agf:
+                    return (
+                        "# @bazel2gn:skip "
+                        if SENTINEL_RE.search(agf.read())
+                        else ""
+                    )
+            except OSError:
+                return ""
+
         if not entries:
             if (
                 not gn_test_callers
@@ -5094,30 +5089,33 @@ for td in target_dirs:
                     f"wrap `:{t_name}` with `wrap_host_rust_test(name = "
                     f"\"{stem}_host_test\", binary_name = \"{t_name}\")` (or use "
                     f"`host_rustc_test` when `BUILD.gn` has no unguarded "
-                    "`assert(is_host)` unit test) and export the wrapper target."
+                    "`assert(is_host)` unit test) and include the wrapper in "
+                    f"`test_suite(name = \"{pkg_suite_name}\")`."
                 )
             if anc_suite_info is not None:
                 anc_pkg, anc_suite = anc_suite_info
                 req_vis = ancestor_suite_visibility(anc_pkg)
                 msg_text = (
                     f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not wired "
-                    f"into the existing ancestor `test_suite` `//{anc_pkg}:{anc_suite}` in "
+                    f"into the existing aggregation `test_suite()` `//{anc_pkg}:{anc_suite}` in "
                     f"'{anc_pkg}/BUILD.bazel' (exported via `bazel_test_suite` in "
                     "`BUILD.gn`), so it is missing from tests.json and neither `fx test` "
                     "nor infra runs it."
                 )
                 rem_text = (
-                    f"Add `\"//{td}:{t_name}\"` (in sorted order) to "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"as the first target in '{bazel_rel}', keep `:{t_name}` "
+                    f"package-private (omit `visibility`), and add "
+                    f"`\"//{td}:{pkg_suite_name}\"` (in sorted order) to "
                     f"`test_suite(name = \"{anc_suite}\", tests = [...])` in "
-                    f"'{anc_pkg}/BUILD.bazel' and set "
-                    f"`visibility = {json.dumps(req_vis)}` on `:{t_name}` in "
-                    f"'{bazel_rel}' (do not add a per-package `bazel_test_suite` in "
-                    f"'{gn_rel}').{wrap_hint}"
+                    f"'{anc_pkg}/BUILD.bazel' (do not add a per-package "
+                    f"`bazel_test_suite` in '{gn_rel}').{wrap_hint}"
                 )
             elif missing_anc_area is not None:
                 anc_pkg, anc_suite = missing_anc_area
                 anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
                 req_vis = ancestor_suite_visibility(anc_pkg)
+                anc_skip_prefix = _anc_skip_prefix(anc_pkg)
                 compat_load_note = (
                     ' (loading `HOST_OS_CONSTRAINTS` from '
                     '`//build/bazel/platforms:constraints.bzl`)'
@@ -5126,35 +5124,46 @@ for td in target_dirs:
                 )
                 msg_text = (
                     f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not exported "
-                    f"through an ancestor `test_suite` in '{anc_pkg}/BUILD.bazel' and "
+                    f"through an aggregation `test_suite()` in '{anc_pkg}/BUILD.bazel' and "
                     f"`bazel_test_suite` in '{anc_pkg}/BUILD.gn', so it is missing from "
                     "tests.json and neither `fx test` nor infra runs it."
                 )
                 rem_text = (
-                    f"Create or update a flat `test_suite(name = \"{anc_suite}\", "
-                    f"target_compatible_with = {compat_expr}, tests = [\"//{td}:{t_name}\"])` "
-                    f"in '{anc_pkg}/BUILD.bazel'{compat_load_note}, wire "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
+                    f"package-private), create or update "
+                    f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
+                    f"target_compatible_with = {compat_expr}, "
+                    f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
+                    f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, and wire "
                     f"`\"//{anc_pkg}:{anc_suite}\"` into "
                     f"`bazel_test_suite(\"{anc_gn_suite}\") {{ {param} = "
                     f"[ \"//{anc_pkg}:{anc_suite}\" ] }}` (and `\":{anc_gn_suite}\"` into "
-                    f"`group(\"tests\")`) in '{anc_pkg}/BUILD.gn', and set "
-                    f"`visibility = {json.dumps(req_vis)}` on `:{t_name}` in '{bazel_rel}' "
+                    f"`group(\"tests\")`) in '{anc_pkg}/BUILD.gn' "
                     f"(do not add a per-package `bazel_test_suite` in '{gn_rel}').{wrap_hint}"
                 )
             else:
                 msg_text = (
-                    f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not listed in any GN "
-                    f"`bazel_test_suite({param} = [...])`, so it is missing from tests.json: neither "
-                    "`fx test` nor infra runs it, and defining it (or running it with `fx bazel test`) "
-                    "does not change that."
+                    f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not wired "
+                    f"into any aggregation `test_suite()` (exported via `bazel_test_suite({param} = [...])`), "
+                    "so it is missing from tests.json: neither `fx test` nor infra runs it, and defining it "
+                    "(or running it with `fx bazel test`) does not change that."
                 )
                 rem_text = (
-                    f"Export `\"//{td}:{t_name}\"` through `bazel_test_suite(\"<name>\") {{ {param} = "
-                    f"[ \"//{td}:{t_name}\" ] }}` at the nearest `group(\"tests\")` boundary: in "
-                    f"'{gn_rel}' (above any BAZEL2GN SENTINEL) when '{gn_rel}' is kept or itself "
-                    f"owns the `group(\"tests\")` boundary, or in the parent/ancestor `BUILD.gn` "
-                    f"that lists `{td}:tests` when nothing else remains in '{gn_rel}' (deleting "
-                    f"'{gn_rel}' in Case 1).{wrap_hint}"
+                    f"Define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` "
+                    f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
+                    f"package-private, omitting `visibility` until the aggregation "
+                    f"package is known, and never adding a per-package `bazel_test_suite` "
+                    f"in '{gn_rel}'). Because no existing aggregation `test_suite()` "
+                    f"was found automatically for `//{td}`, do not guess or invent an "
+                    f"aggregation directory: report this finding in "
+                    f"`CoderReport.disputed_findings` (`source: \"cq_reachability\"`, "
+                    f"`category: \"unexported_bazel_test\"`, `file: \"{bazel_rel}\"`) and "
+                    f"`summary` asking the reviewer which aggregation `test_suite()` (or "
+                    f"where a new one, with a matching `bazel_test_suite` in that "
+                    f"directory's `BUILD.gn`, should be added if none exists) the "
+                    f"package's `test_suite()`(s) should be added to, and suggesting "
+                    f"asking the Build team if they do not know.{wrap_hint}"
                 )
             findings.append({
                 "source": "cq_reachability",
@@ -5166,7 +5175,7 @@ for td in target_dirs:
                 "remediation": rem_text,
             })
             continue
-        # Enforce wiring into an existing or newly created ancestor BUILD.bazel test_suite
+        # Enforce wiring into an existing or newly created aggregation BUILD.bazel test_suite()
         # instead of a new per-package bazel_test_suite in BUILD.gn.
         handled_local_ancestor_suite = False
         if anc_suite_info is not None and not had_base_local_suite:
@@ -5194,38 +5203,47 @@ for td in target_dirs:
                     "(and unused `//build/bazel/bazel_test_suite.gni` import)"
                 )
             )
-            matched_anc = next(
-                (
-                    (ap, as_name)
-                    for ap, as_name in reversed(wired_ancestor_test_suites(td, param))
-                    if t_name in foreign_suite_tests(
-                        f"//{ap}:{as_name}", ap, td, set()
+            def _expanded_foreign_tests(ap, as_name):
+                raw_found = foreign_suite_tests(
+                    f"//{ap}:{as_name}", ap, td, set()
+                )
+                expanded = set()
+                for f_name in raw_found:
+                    expanded |= (
+                        members(f_name, set()) if f_name in suites else {f_name}
                     )
-                ),
-                None,
-            )
+                return raw_found, expanded
+
+            matched_anc = None
+            for ap, as_name in reversed(wired_ancestor_test_suites(td, param)):
+                raw_f, exp_f = _expanded_foreign_tests(ap, as_name)
+                if t_name in exp_f:
+                    matched_anc = (ap, as_name, raw_f, exp_f)
+                    break
             if matched_anc is not None:
-                anc_pkg, anc_suite = matched_anc
+                anc_pkg, anc_suite, anc_raw_found, anc_expanded = matched_anc
                 in_anc_suite = True
             else:
-                in_anc_suite = t_name in foreign_suite_tests(
-                    f"//{anc_pkg}:{anc_suite}", anc_pkg, td, set()
+                anc_raw_found, anc_expanded = _expanded_foreign_tests(
+                    anc_pkg, anc_suite
                 )
+                in_anc_suite = t_name in anc_expanded
             local_entries = [e for e in entries if e[0] == gn_rel]
             if not in_anc_suite:
                 handled_local_ancestor_suite = True
                 msg_text = (
                     f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is exported "
                     f"via a per-package `bazel_test_suite` in '{gn_rel}' instead of "
-                    f"being wired into the existing ancestor `test_suite` "
+                    f"being wired into the existing aggregation `test_suite()` "
                     f"`//{anc_pkg}:{anc_suite}` in '{anc_pkg}/BUILD.bazel'."
                 )
                 rem_text = (
-                    f"Wire `\"//{td}:{t_name}\"` (in sorted order) into "
-                    f"`test_suite(name = \"{anc_suite}\", tests = [...])` in "
-                    f"'{anc_pkg}/BUILD.bazel', set "
-                    f"`visibility = {json.dumps(req_vis)}` on `:{t_name}` in "
-                    f"'{bazel_rel}', and {rm_local_desc} in '{gn_rel}'."
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"as the first target in '{bazel_rel}', omit `visibility` on "
+                    f"`:{t_name}`, wire `\"//{td}:{pkg_suite_name}\"` "
+                    f"(in sorted order) into `test_suite(name = \"{anc_suite}\", "
+                    f"tests = [...])` in '{anc_pkg}/BUILD.bazel', and "
+                    f"{rm_local_desc} in '{gn_rel}'."
                 )
                 findings.append({
                     "source": "cq_reachability",
@@ -5242,7 +5260,7 @@ for td in target_dirs:
                 msg_text = (
                     f"`bazel_test_suite(\"{local_name_s}\")` in '{local_rel}' "
                     f"redundantly exports ':{t_name}', which is already wired into the "
-                    f"ancestor `test_suite` `//{anc_pkg}:{anc_suite}` in "
+                    f"aggregation `test_suite()` `//{anc_pkg}:{anc_suite}` in "
                     f"'{anc_pkg}/BUILD.bazel'."
                 )
                 rem_text = (
@@ -5270,6 +5288,7 @@ for td in target_dirs:
             anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
             local_suite_name = next(e[1] for e in entries if e[0] == gn_rel)
             req_vis = ancestor_suite_visibility(anc_pkg)
+            anc_skip_prefix = _anc_skip_prefix(anc_pkg)
             compat_load_note = (
                 ' (loading `HOST_OS_CONSTRAINTS` from '
                 '`//build/bazel/platforms:constraints.bzl`)'
@@ -5279,20 +5298,23 @@ for td in target_dirs:
             msg_text = (
                 f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is exported "
                 f"via a per-package `bazel_test_suite` in '{gn_rel}' instead of "
-                f"a flat `test_suite(name = \"{anc_suite}\")` in '{anc_pkg}/BUILD.bazel' "
-                f"wired through `bazel_test_suite(\"{anc_gn_suite}\")` in "
-                f"'{anc_pkg}/BUILD.gn'."
+                f"an aggregation `test_suite(name = \"{anc_suite}\")` in "
+                f"'{anc_pkg}/BUILD.bazel' wired through "
+                f"`bazel_test_suite(\"{anc_gn_suite}\")` in '{anc_pkg}/BUILD.gn'."
             )
             rem_text = (
-                f"Create or update a flat `test_suite(name = \"{anc_suite}\", "
-                f"target_compatible_with = {compat_expr}, tests = [\"//{td}:{t_name}\"])` "
-                f"in '{anc_pkg}/BUILD.bazel'{compat_load_note}, wire "
+                f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                f"as the first target in '{bazel_rel}' (omitting `visibility` on "
+                f"`:{t_name}`), create or update "
+                f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
+                f"target_compatible_with = {compat_expr}, "
+                f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
+                f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, wire "
                 f"`\"//{anc_pkg}:{anc_suite}\"` into "
                 f"`bazel_test_suite(\"{anc_gn_suite}\") {{ {param} = "
                 f"[ \"//{anc_pkg}:{anc_suite}\" ] }}` (and `\":{anc_gn_suite}\"` into "
-                f"`group(\"tests\")`) in '{anc_pkg}/BUILD.gn', set "
-                f"`visibility = {json.dumps(req_vis)}` on `:{t_name}` in '{bazel_rel}', "
-                f"and remove `bazel_test_suite(\"{local_suite_name}\")` (plus "
+                f"`group(\"tests\")`) in '{anc_pkg}/BUILD.gn', and remove "
+                f"`bazel_test_suite(\"{local_suite_name}\")` (plus "
                 f"`\":{local_suite_name}\"` from `group(\"tests\")` and any unused "
                 f"`//build/bazel/bazel_test_suite.gni` import) from '{gn_rel}'."
             )
@@ -5305,44 +5327,6 @@ for td in target_dirs:
                 "message": msg_text,
                 "remediation": rem_text,
             })
-        elif anc_suite_info is None and missing_anc_area is None:
-            # Reject newly hooking //<td>:<t_name> into an ancestor BUILD.bazel test_suite
-            # when sibling packages in td's subtree use per-package bazel_test_suite in
-            # BUILD.gn or the ancestor test_suite does not aggregate td's subtree yet.
-            hookup = find_direct_ancestor_suite_hookup(td, t_name)
-            if hookup is not None:
-                h_anc, h_suite, h_bz_rel, h_line = hookup
-                sib_reason = (
-                    "sibling packages in this subtree export their Bazel tests via a "
-                    "per-package `bazel_test_suite` in `BUILD.gn`"
-                    if has_sibling_local_bazel_test_suite(td, h_anc)
-                    else f"`//{h_anc}:{h_suite}` does not aggregate tests from `{td}`'s "
-                    "subtree yet"
-                )
-                msg_text = (
-                    f"`test_suite(name = \"{h_suite}\")` in '{h_bz_rel}' hooks up "
-                    f"`\"//{td}:{t_name}\"`, but {sib_reason}; keep this package's "
-                    f"Bazel test export as a local `bazel_test_suite` in '{gn_rel}' "
-                    "for now."
-                )
-                rem_text = (
-                    f"Remove `\"//{td}:{t_name}\"` from `test_suite(name = \"{h_suite}\")` "
-                    f"in '{h_bz_rel}' (revert '{h_bz_rel}' if no other changes remain), "
-                    f"omit `visibility = [\"//{h_anc}:__pkg__\"]` on `:{t_name}` in "
-                    f"'{bazel_rel}', and export `\"//{td}:{t_name}\"` via "
-                    f"`bazel_test_suite(\"bazel_tests\") {{ {param} = [ \"//{td}:{t_name}\" ] }}` "
-                    f"(wired into `group(\"tests\")` above `## BAZEL2GN SENTINEL`) in "
-                    f"'{gn_rel}'."
-                )
-                findings.append({
-                    "source": "cq_reachability",
-                    "category": "unwanted_ancestor_test_suite_hookup",
-                    "severity": "error",
-                    "file": h_bz_rel,
-                    "line": h_line,
-                    "message": msg_text,
-                    "remediation": rem_text,
-                })
         for s_rel, s_name, s_param, s_line in entries:
             if s_param != param:
                 findings.append({
@@ -5386,7 +5370,7 @@ for td in target_dirs:
                     "suite, so it is not reachable from the test roots and stays out of tests.json."
                 ),
                 "remediation": (
-                    f"Wire `//{td}:{t_name}` into an existing ancestor `test_suite` exported to GN "
+                    f"Wire `//{td}:{pkg_suite_name}` into the area's aggregation `test_suite()` exported to GN "
                     f"(or reference `//{os.path.dirname(s_rel)}:tests` / `//{os.path.dirname(s_rel)}:{s_name}` "
                     "from the parent directory's `tests` group)."
                     if local_suite_unwired_via_tests

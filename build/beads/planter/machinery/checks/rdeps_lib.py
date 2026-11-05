@@ -2834,9 +2834,18 @@ def compute_package_rdeps(
             else:
                 gni_importers = set()
 
+            has_non_test_bazel_targets = any(
+                t not in test_rule_targets for t in bazel_targets
+            )
+            is_test_only_owner = (
+                owner is not None
+                and owner in test_rule_targets
+                and has_non_test_bazel_targets
+            )
             if rel.endswith(".gni") and not caller_pkg.startswith("build/"):
                 if gni_importers and norm_caller and norm_caller != pkg_norm:
-                    true_rdep_packages.add(norm_caller)
+                    if not is_test_only_owner:
+                        true_rdep_packages.add(norm_caller)
                     if owner is not None:
                         per_target_rdeps[owner].add(norm_caller)
                 callers = sorted(gni_importers - {pkg_norm})
@@ -2849,7 +2858,8 @@ def compute_package_rdeps(
                     else [norm_caller]
                 )
             for caller in callers:
-                true_rdep_packages.add(caller)
+                if not is_test_only_owner:
+                    true_rdep_packages.add(caller)
                 if owner is None:
                     continue
                 per_target_rdeps[owner].add(caller)
@@ -2872,7 +2882,10 @@ def compute_package_rdeps(
             if not orig_gn_vis_map or actual_name not in orig_gn_vis_map:
                 per_target_rdeps[actual_name] = set(combined)
 
-    visibility_only_packages -= true_rdep_packages
+    all_target_rdeps = set(true_rdep_packages)
+    for t_set in per_target_rdeps.values():
+        all_target_rdeps.update(t_set)
+    visibility_only_packages -= all_target_rdeps
     gn_only_ref_packages -= true_rdep_packages
     return (
         true_rdep_packages,

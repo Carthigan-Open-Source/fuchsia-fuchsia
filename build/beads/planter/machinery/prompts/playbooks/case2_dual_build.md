@@ -21,9 +21,18 @@ Use when the package retains `BUILD.gn`.
   conditions in `prompts/coder.md` holds (Condition 5 `# Needs reviewer attention (bazel2gn skip):`
   may be proposed directly for Gerrit review without prior human sign-off, including when
   dual-running device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
-- **Wiring tests**: Wire Bazel tests into an ancestor `BUILD.bazel` `test_suite` when one exists
-  (else `bazel_test_suite("bazel_tests")` above the sentinel), and list generated GN test copies
-  in `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`).
+- **Wiring tests**: Define `# @bazel2gn:skip` `test_suite(name = "tests" | "host_tests", tests = [],
+  visibility = ["//<aggregation_dir>:__pkg__"])` as the first target in `BUILD.bazel` (with explicit
+  `tests = [":..."]` when defining both `"tests"` and `"host_tests"`, and keeping individual test
+  targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the area's aggregation
+  `test_suite()` (never declare a per-package `bazel_test_suite("bazel_tests")` in `BUILD.gn`; if
+  no existing aggregation `test_suite()` can be found, define the package `test_suite()` (omitting
+  `visibility` until the aggregation package is known) without guessing an aggregation directory,
+  and report the unresolved finding(s) in `CoderReport.disputed_findings` and `summary` asking the
+  reviewer which aggregation `test_suite()` (or where a new one, with a matching
+  `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
+  `test_suite()`(s) should be added to, suggesting asking the Build team if they do not know), and list generated GN
+  test copies in `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`).
 - **Starnix unit tests** (`test_type = "starnix"` or `.cml` including `starnix/unit_test.shard.cml`):
   Migrate to `fx_packaged_binary` + `fx_component_manifest` (`component_name` = old GN package name)
   + `fx_test_component(test_type = "starnix", deps = [...])` + `fx_package` + `fx_test` (adding

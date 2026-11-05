@@ -10,9 +10,17 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Tests never force Case 2: every test (C++ or Rust, device or host) migrates to Bazel per
   "Tests" in the coder prompt, using `fx_unittest_package` / `fx_unittest_component`
   (for unit tests without custom manifests) or explicit `meta/<component>.cml` and
-  `fx_test`, wired into the nearest ancestor `BUILD.bazel` `test_suite`. Only when no ancestor
-  `test_suite` exists does the package keep a BUILD.gn holding just `bazel_test_suite` and
-  `group("tests")` (no sentinel, no bazel2gn run).
+  `fx_test`. Expose them via a package `test_suite(name = "tests" | "host_tests", tests = [],
+  visibility = ["//<aggregation_dir>:__pkg__"])` as the first target in `BUILD.bazel` (keeping
+  individual test targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the
+  area's aggregation `test_suite()`, and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`). Never keep a
+  per-package `BUILD.gn` solely for `bazel_test_suite` and `group("tests")`; if no existing
+  aggregation `test_suite()` can be found for `<dir>`, define the package `test_suite()` (omitting
+  `visibility` until the aggregation package is known) without guessing an aggregation directory,
+  and report the unresolved finding(s) in `CoderReport.disputed_findings` and `summary` asking the
+  reviewer which aggregation `test_suite()` (or where a new one, with a matching
+  `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
+  `test_suite()`(s) should be added to (suggesting asking the Build team if they do not know).
 - For assembly packages bridged via `//bundles/assembly/bazel_inputs/<dir>`, switch
   `//bundles/assembly/BUILD.bazel` to `//<dir>:<pkg>`, remove the entry from
   `//bundles/assembly/bazel_inputs/BUILD.gn`, and delete

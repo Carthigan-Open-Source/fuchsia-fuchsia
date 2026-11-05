@@ -1016,12 +1016,20 @@ dropped = [t for t in before if not kept(t, after_sets)]
 added = [t for t in after if not kept(t, before_sets)]
 
 REMEDIATION = (
-    "Keep every test that ran before the migration. Export each Bazel device test (`fx_test`, "
-    "`fx_unittest_package`) through `target_tests` and each Bazel host test through `host_tests` of a "
-    "GN `bazel_test_suite` listed in the package's `group(\"tests\")`, keep GN test targets in "
+    "Keep every test that ran before the migration. Expose each Bazel test in a package "
+    "`test_suite(name = \"tests\" | \"host_tests\", ...)` wired into the area's aggregation "
+    "`test_suite()` (which is exported via GN `bazel_test_suite`; never add a per-package "
+    "`bazel_test_suite()` in an individual package's `BUILD.gn`), keep GN test targets in "
     "`group(\"tests\")`, and keep the package and component names of device tests (they are the test "
-    "names infra and test history use). If the test was renamed or removed on purpose, say why in "
-    "`disputed_findings`."
+    "names infra and test history use). If no existing aggregation `test_suite()` exists for the "
+    "area, define the package `test_suite()` in `BUILD.bazel` (omitting `visibility` until the "
+    "aggregation package is known; never guess an aggregation directory) and report any resulting "
+    "`cq_reachability/unexported_bazel_test` and `tests_json_parity/test_dropped_from_tests_json` "
+    "findings in `CoderReport.disputed_findings` and `summary` asking the reviewer which "
+    "aggregation `test_suite()` (or where a new one, with a matching `bazel_test_suite()` in "
+    "that directory's `BUILD.gn`, should be added if none exists) the package's `test_suite()`(s) "
+    "should be added to (and suggesting asking the Build team if they do not know). If the test was "
+    "renamed or removed on purpose, say why in `disputed_findings`."
 )
 
 for t in dropped[:MAX_DROPPED_FINDINGS]:

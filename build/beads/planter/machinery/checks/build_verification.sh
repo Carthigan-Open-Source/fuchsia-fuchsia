@@ -533,11 +533,12 @@ def _bazel_pkg_test_suites(pkg_d):
             if tests_kw is None:
                 suites[nm.value] = None
             else:
-                suites[nm.value] = [
+                member_list = [
                     c.value
                     for c in ast.walk(tests_kw)
                     if isinstance(c, ast.Constant) and isinstance(c.value, str)
                 ]
+                suites[nm.value] = member_list if member_list else None
     except Exception:
         pass
     _pkg_suites_cache[pkg_d] = suites
