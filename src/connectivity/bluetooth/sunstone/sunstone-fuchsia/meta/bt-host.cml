@@ -156,12 +156,13 @@
             availability: "optional",
             default: 0,
         },
-    ],
-    config: {
-        device_path: {
+        {
+            config: "fuchsia.bluetooth.DevicePath",
+            key: "device_path",
             type: "string",
             max_size: 512,
-            mutability: [ "parent" ],
+            availability: "transitional",
+            default: "/svc/fuchsia.hardware.bluetooth.Service/default/vendor",
         },
-    },
+    ],
 }
