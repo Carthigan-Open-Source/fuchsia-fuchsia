@@ -53,6 +53,7 @@ if (is_host) {
     sources = [
       "__init__.py",
       "lib.py",
+      "main_pb.py",
     ]
     visibility = [
       ":*",

@@ -95,7 +95,16 @@ function __fx_env_main() {
       (
         source "${tree_root}/tools/devshell/lib/vars.sh"
         if fx-build-dir-if-present; then
-          echo "${FUCHSIA_BUILD_DIR##*/}"
+          main_pb=""
+          main_pb_script="${FUCHSIA_DIR}/scripts/lib/build_dir/main_pb.py"
+          if [[ -f "${FUCHSIA_BUILD_DIR}/args.json" && -f "${main_pb_script}" ]]; then
+            if command -v python3 >/dev/null 2>&1; then
+              main_pb="$(python3 -IBS "${main_pb_script}" --build-dir "${FUCHSIA_BUILD_DIR}" 2>/dev/null || true)"
+            elif [[ -x "${FUCHSIA_DIR}/scripts/fuchsia-vendored-python" ]]; then
+              main_pb="$("${FUCHSIA_DIR}/scripts/fuchsia-vendored-python" -BS "${main_pb_script}" --build-dir "${FUCHSIA_BUILD_DIR}" 2>/dev/null || true)"
+            fi
+          fi
+          echo "${main_pb:-${FUCHSIA_BUILD_DIR##*/}}"
         else
           echo "???"
         fi
