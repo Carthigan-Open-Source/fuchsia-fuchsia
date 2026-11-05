@@ -48,6 +48,8 @@ class FakeProviderV2 : public fidl::Server<fuchsia_tracing_provider::ProviderV2>
   void MarkResponsive();
 
   void SendOnSaveBuffer(uint32_t wrapped_count, uint64_t durable_data_end);
+  void SendOnAlert(const std::string& alert_name);
+  void SendLateStopReply();
   void SetBinding(fidl::ServerBindingRef<fuchsia_tracing_provider::ProviderV2> binding) {
     binding_ = std::move(binding);
   }

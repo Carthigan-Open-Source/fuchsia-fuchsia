@@ -85,6 +85,8 @@ class FakeProvider : public fidl::Server<fuchsia_tracing_provider::Provider> {
   int terminate_count() const { return terminate_count_; }
 
   void SendAlert(const char* alert_name);
+  void SendSaveBuffer(uint32_t wrapped_count, uint64_t durable_data_end);
+  void SendStoppedPacket();
   const std::vector<std::string>& GetEnabledCategories() const { return enabled_categories_; }
 
   void SetKnownCategories(std::vector<fuchsia_tracing::KnownCategory> known_categories) {

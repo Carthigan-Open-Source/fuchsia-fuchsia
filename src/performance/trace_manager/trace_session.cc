@@ -152,11 +152,6 @@ void TraceSession::AddProvider(ProviderConnection* provider) {
   FX_LOGS(DEBUG) << std::format("Adding provider {}, buffer size {} MB", *provider,
                                 buffer_size_megabytes);
 
-  provider->RegisterForAlerts([weak = weak_ptr_factory_.GetWeakPtr()](std::string_view alert_name) {
-    if (weak && weak->alert_callback_) {
-      weak->alert_callback_(std::string(alert_name));
-    }
-  });
   tracees_.emplace_back(std::make_unique<TraceeV2>(executor_, buffer_forwarder_, provider));
   std::unique_ptr<TraceeV2>& tracee = std::get<std::unique_ptr<TraceeV2>>(tracees_.back());
 
@@ -165,6 +160,12 @@ void TraceSession::AddProvider(ProviderConnection* provider) {
   if (!tracee->Initialize(std::move(categories_clone), buffer_size, buffering_mode_)) {
     tracees_.pop_back();
   } else {
+    provider->RegisterForAlerts([weak_session = weak_ptr_factory_.GetWeakPtr(),
+                                 weak_tracee = tracee->GetWeakPtr()](std::string_view alert_name) {
+      if (weak_tracee && weak_session && weak_session->alert_callback_) {
+        weak_session->alert_callback_(std::string(alert_name));
+      }
+    });
     // Register the tracee to receive buffer save requests.
     provider->RegisterForBufferSave([weak_session = weak_ptr_factory_.GetWeakPtr(),
                                      weak_tracee = tracee->GetWeakPtr(),
@@ -711,22 +712,28 @@ void TraceSession::SessionStopTimeout(async_dispatcher_t* dispatcher, async::Tas
   if (state_ == State::kStopping) {
     FX_LOGS(DEBUG) << "Marking session as stopped, timed out waiting for tracee(s)";
     TransitionToState(State::kStopped);
-    for (auto& tracee_variant : tracees_) {
-      std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
-                              if (tracee->state() != Tracee::State::kStopped) {
-                                FX_LOGS(WARNING) << "Timed out waiting for trace provider "
-                                                 << *tracee->bundle() << " to stop";
-                              }
-                            },
-                            [](const std::unique_ptr<TraceeV2>& tracee) {
-                              if (tracee->state() != Tracee::State::kStopped) {
-                                FX_LOGS(WARNING) << std::format(
-                                    "Timed out waiting for trace provider {} to stop",
-                                    *(tracee->connection()));
-                              }
-                            }},
-                 tracee_variant);
-    }
+    std::erase_if(tracees_, [](auto& tracee_variant) {
+      return std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
+                                     if (tracee->state() != Tracee::State::kStopped) {
+                                       FX_LOGS(WARNING) << "Timed out waiting for trace provider "
+                                                        << *tracee->bundle() << " to stop";
+                                       tracee->Terminate();
+                                       return true;
+                                     }
+                                     return false;
+                                   },
+                                   [](const std::unique_ptr<TraceeV2>& tracee) {
+                                     if (tracee->state() != Tracee::State::kStopped) {
+                                       FX_LOGS(WARNING) << std::format(
+                                           "Timed out waiting for trace provider {} to stop",
+                                           *(tracee->connection()));
+                                       tracee->Terminate([] {});
+                                       return true;
+                                     }
+                                     return false;
+                                   }},
+                        tracee_variant);
+    });
 
     FX_LOGS(INFO) << "Flushing to socket";
     buffer_forwarder_->Flush();

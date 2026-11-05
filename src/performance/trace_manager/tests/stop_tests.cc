@@ -4,10 +4,32 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <string>
+#include <vector>
+
+#include <gmock/gmock.h>
+#include <trace-reader/records.h>
+
 #include "src/performance/trace_manager/tests/trace_manager_test.h"
 
 namespace tracing {
 namespace test {
+namespace {
+
+using ::testing::ElementsAre;
+
+std::vector<std::string> ProviderNamesInRecords(const std::vector<trace::Record>& records) {
+  std::vector<std::string> names;
+  for (const auto& record : records) {
+    if (record.type() == trace::RecordType::kMetadata &&
+        record.GetMetadata().type() == trace::MetadataType::kProviderInfo) {
+      names.push_back(record.GetMetadata().content.GetProviderInfo().name);
+    }
+  }
+  return names;
+}
+
+}  // namespace
 
 using SessionState = TraceManagerTest::SessionState;
 
@@ -151,6 +173,353 @@ TEST_F(TraceManagerTest, StopWhileStopping) {
 
   MarkAllProvidersStopped();
   RunLoopUntilIdle();
+}
+
+// Regression test for https://fxbug.dev/486261552 (V1 provider):
+// When a provider times out during Stop, SessionStopTimeout must terminate and evict it from the
+// session so that subsequent session termination does not stall for another 60s stop timeout and a
+// new InitializeTracing request succeeds immediately.
+TEST_F(TraceManagerTest, StopTimeoutEvictsUnresponsiveProviderAndAllowsImmediateTerminate) {
+  ConnectToProvisionerService();
+
+  FakeProvider* provider1 = nullptr;
+  FakeProvider* provider2 = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &provider1));
+  ASSERT_TRUE(AddFakeProvider(kProvider2Pid, kProvider2Name, &provider2));
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(InitializeSession());
+  ASSERT_TRUE(StartSession());
+
+  bool stop_completed = false;
+  fuchsia_tracing_controller::StopResult stop_result;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce([&stop_completed, &stop_result](
+                           fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& result) {
+        ASSERT_TRUE(result.is_ok());
+        stop_result = std::move(result.value());
+        stop_completed = true;
+      });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  // provider1 stops normally; provider2 hangs and never acknowledges Stop (nor Terminate).
+  provider1->MarkStopped();
+  RunLoopUntilIdle();
+  EXPECT_FALSE(stop_completed);
+  EXPECT_EQ(GetSessionState(), SessionState::kStopping);
+
+  RunLoopFor(zx::sec(60));
+  ASSERT_TRUE(stop_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStopped);
+
+  // The hung provider received Terminate, while the healthy provider remains stopped.
+  EXPECT_EQ(provider1->terminate_count(), 0);
+  EXPECT_EQ(provider2->terminate_count(), 1);
+
+  // Healthy provider's stats and trace records were delivered; hung provider is excluded.
+  ASSERT_TRUE(stop_result.provider_stats().has_value());
+  ASSERT_EQ(stop_result.provider_stats()->size(), 1u);
+  EXPECT_EQ(stop_result.provider_stats()->at(0).name(), kProvider1Name);
+  EXPECT_EQ(stop_result.provider_stats()->at(0).pid(), kProvider1Pid);
+  EXPECT_GT(stop_result.provider_stats()->at(0).non_durable_bytes_written().value_or(0), 0u);
+
+  std::vector<trace::Record> records = ReadRecordsFromSocket();
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+
+  // Disconnecting the controller must terminate the session immediately once healthy provider1
+  // terminates, without stalling another 60s waiting on already-timed-out provider2.
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kNonexistent);
+
+  // A new InitializeTracing request succeeds immediately because the previous session did not
+  // stall in kTerminating (FakeProvider::Initialize drops the new FIFO while in kTerminating,
+  // matching a provider whose engine has not yet terminated).
+  zx::socket our_socket, their_socket;
+  ASSERT_EQ(zx::socket::create(0u, &our_socket, &their_socket), ZX_OK);
+  auto endpoints = fidl::Endpoints<fuchsia_tracing_controller::Session>::Create();
+  session_client() = fidl::Client(std::move(endpoints.client), dispatcher(), this);
+  auto init_res = provisioner_client()->InitializeTracing(
+      {{std::move(endpoints.server), GetDefaultTraceConfig(), std::move(their_socket)}});
+  ASSERT_TRUE(init_res.is_ok());
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kInitialized);
+
+  // Eviction only removes provider2 from the stopped session; its registration stays with
+  // TraceManager, so the new session adds it again and sends it Initialize.
+  EXPECT_EQ(provider1->initialize_count(), 2);
+  EXPECT_EQ(provider2->initialize_count(), 2);
+
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Regression test for https://fxbug.dev/486261552 (V2 provider):
+// Same scenario with ProviderV2, also verifying clean teardown while two-way Stop() and
+// Terminate() FIDL calls remain pending on the wedged provider.
+TEST_F(TraceManagerTest, StopTimeoutEvictsUnresponsiveV2ProviderAndAllowsImmediateTerminate) {
+  ConnectToProvisionerService();
+
+  FakeProviderV2* provider1 = nullptr;
+  FakeProviderV2* provider2 = nullptr;
+  ASSERT_TRUE(AddFakeProviderV2(kProvider1Pid, kProvider1Name, &provider1));
+  ASSERT_TRUE(AddFakeProviderV2(kProvider2Pid, kProvider2Name, &provider2));
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(InitializeSession());
+  ASSERT_TRUE(StartSession());
+
+  bool stop_completed = false;
+  fuchsia_tracing_controller::StopResult stop_result;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce([&stop_completed, &stop_result](
+                           fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& result) {
+        ASSERT_TRUE(result.is_ok());
+        stop_result = std::move(result.value());
+        stop_completed = true;
+      });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  // provider1 stops normally; provider2 hangs and never replies to Stop() or Terminate().
+  provider1->MarkStopped();
+  RunLoopUntilIdle();
+  EXPECT_FALSE(stop_completed);
+  EXPECT_EQ(GetSessionState(), SessionState::kStopping);
+
+  RunLoopFor(zx::sec(60));
+  ASSERT_TRUE(stop_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStopped);
+
+  EXPECT_EQ(provider1->terminate_count(), 0);
+  EXPECT_EQ(provider2->terminate_count(), 1);
+
+  ASSERT_TRUE(stop_result.provider_stats().has_value());
+  ASSERT_EQ(stop_result.provider_stats()->size(), 1u);
+  EXPECT_EQ(stop_result.provider_stats()->at(0).name(), kProvider1Name);
+  EXPECT_EQ(stop_result.provider_stats()->at(0).pid(), kProvider1Pid);
+  EXPECT_GT(stop_result.provider_stats()->at(0).non_durable_bytes_written().value_or(0), 0u);
+
+  std::vector<trace::Record> records = ReadRecordsFromSocket();
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+
+  // Disconnecting the controller terminates immediately once provider1 replies to Terminate().
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kNonexistent);
+
+  // A new InitializeTracing request succeeds immediately because the previous session did not
+  // stall in kTerminating.
+  zx::socket our_socket, their_socket;
+  ASSERT_EQ(zx::socket::create(0u, &our_socket, &their_socket), ZX_OK);
+  auto endpoints = fidl::Endpoints<fuchsia_tracing_controller::Session>::Create();
+  session_client() = fidl::Client(std::move(endpoints.client), dispatcher(), this);
+  auto init_res = provisioner_client()->InitializeTracing(
+      {{std::move(endpoints.server), GetDefaultTraceConfig(), std::move(their_socket)}});
+  ASSERT_TRUE(init_res.is_ok());
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kInitialized);
+
+  // Eviction only removes provider2 from the stopped session; its ProviderConnection stays
+  // registered with TraceManager, so the new session adds it again and sends it Initialize. Like
+  // TraceProviderImpl, the still-terminating provider2 has no engine session for it but stays
+  // connected (FakeProviderV2::Initialize does not close the channel while kTerminating).
+  EXPECT_EQ(provider1->initialize_count(), 2);
+  EXPECT_EQ(provider2->initialize_count(), 2);
+
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  // provider2 is a member of the new session: it receives the new session's Terminate and, having
+  // no engine session, replies immediately.
+  EXPECT_EQ(provider2->terminate_count(), 2);
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify that after SessionStopTimeout evicts a hung V1 provider, late FIFO packets (SAVE_BUFFER,
+// ALERT, STOPPED) from the evicted provider are ignored and calling StartTracing again on the
+// kStopped session succeeds cleanly with the remaining healthy provider.
+TEST_F(TraceManagerTest, StopTimeoutIgnoresLateEventsAndAllowsRestart) {
+  ConnectToProvisionerService();
+
+  FakeProvider* provider1 = nullptr;
+  FakeProvider* provider2 = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &provider1));
+  ASSERT_TRUE(AddFakeProvider(kProvider2Pid, kProvider2Name, &provider2));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.buffering_mode(fuchsia_tracing::BufferingMode::kStreaming);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  bool stop_completed = false;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_completed](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_ok());
+            stop_completed = true;
+          });
+  RunLoopUntilIdle();
+  provider1->MarkStopped();
+  RunLoopUntilIdle();
+
+  RunLoopFor(zx::sec(60));
+  ASSERT_TRUE(stop_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStopped);
+  EXPECT_EQ(provider2->terminate_count(), 1);
+
+  // Drain records written during Stop.
+  EXPECT_THAT(ProviderNamesInRecords(ReadRecordsFromSocket()), ElementsAre(kProvider1Name));
+
+  // Late SAVE_BUFFER and ALERT from evicted provider2 must be ignored.
+  provider2->SendSaveBuffer(/*wrapped_count=*/0, /*durable_data_end=*/16);
+  provider2->SendAlert("late-v1-alert");
+  RunLoopUntilIdle();
+  provider1->SendAlert("valid-v1-alert");
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(IsSocketEmpty());
+
+  std::string received_alert;
+  session_client()->WatchAlert().ThenExactlyOnce([&received_alert](auto& result) {
+    ASSERT_TRUE(result.is_ok());
+    received_alert = result.value().alert_name();
+  });
+  RunLoopUntilIdle();
+  EXPECT_EQ(received_alert, "valid-v1-alert");
+
+  // Restarting the kStopped session must succeed with provider1 without hitting FX_DCHECK on
+  // evicted provider2.
+  bool restart_completed = false;
+  session_client()
+      ->StartTracing({{GetDefaultStartOptions()}})
+      .ThenExactlyOnce(
+          [&restart_completed](
+              fidl::Result<fuchsia_tracing_controller::Session::StartTracing>& result) {
+            ASSERT_TRUE(result.is_ok());
+            restart_completed = true;
+          });
+  RunLoopUntilIdle();
+  EXPECT_EQ(provider1->start_count(), 2);
+  EXPECT_EQ(provider2->start_count(), 1);
+
+  provider1->MarkStarted();
+  RunLoopUntilIdle();
+  ASSERT_TRUE(restart_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStarted);
+
+  // Even a super-late STOPPED packet from provider2 is ignored.
+  provider2->SendStoppedPacket();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kStarted);
+  EXPECT_TRUE(IsSocketEmpty());
+
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify that after SessionStopTimeout evicts a hung V2 provider, late FIDL events/replies
+// (OnSaveBuffer, OnAlert, Stop reply) from the evicted provider are ignored and calling
+// StartTracing again on the kStopped session succeeds cleanly with the remaining healthy provider.
+TEST_F(TraceManagerTest, StopTimeoutIgnoresLateV2EventsAndAllowsRestart) {
+  ConnectToProvisionerService();
+
+  FakeProviderV2* provider1 = nullptr;
+  FakeProviderV2* provider2 = nullptr;
+  ASSERT_TRUE(AddFakeProviderV2(kProvider1Pid, kProvider1Name, &provider1));
+  ASSERT_TRUE(AddFakeProviderV2(kProvider2Pid, kProvider2Name, &provider2));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.buffering_mode(fuchsia_tracing::BufferingMode::kStreaming);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  bool stop_completed = false;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_completed](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_ok());
+            stop_completed = true;
+          });
+  RunLoopUntilIdle();
+  provider1->MarkStopped();
+  RunLoopUntilIdle();
+
+  RunLoopFor(zx::sec(60));
+  ASSERT_TRUE(stop_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStopped);
+  EXPECT_EQ(provider2->terminate_count(), 1);
+
+  // Drain records written during Stop.
+  EXPECT_THAT(ProviderNamesInRecords(ReadRecordsFromSocket()), ElementsAre(kProvider1Name));
+
+  // Late OnSaveBuffer and OnAlert from evicted provider2 must be ignored.
+  provider2->SendOnSaveBuffer(/*wrapped_count=*/0, /*durable_data_end=*/16);
+  provider2->SendOnAlert("late-v2-alert");
+  RunLoopUntilIdle();
+  provider1->SendOnAlert("valid-v2-alert");
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(provider2->notify_buffer_saved_count(), 0);
+  EXPECT_TRUE(IsSocketEmpty());
+
+  std::string received_alert;
+  session_client()->WatchAlert().ThenExactlyOnce([&received_alert](auto& result) {
+    ASSERT_TRUE(result.is_ok());
+    received_alert = result.value().alert_name();
+  });
+  RunLoopUntilIdle();
+  EXPECT_EQ(received_alert, "valid-v2-alert");
+
+  // Restarting the kStopped session must succeed with provider1 without hitting FX_DCHECK on
+  // evicted provider2.
+  bool restart_completed = false;
+  session_client()
+      ->StartTracing({{GetDefaultStartOptions()}})
+      .ThenExactlyOnce(
+          [&restart_completed](
+              fidl::Result<fuchsia_tracing_controller::Session::StartTracing>& result) {
+            ASSERT_TRUE(result.is_ok());
+            restart_completed = true;
+          });
+  RunLoopUntilIdle();
+  EXPECT_EQ(provider1->start_count(), 2);
+  EXPECT_EQ(provider2->start_count(), 1);
+
+  provider1->MarkStarted();
+  RunLoopUntilIdle();
+  ASSERT_TRUE(restart_completed);
+  ASSERT_EQ(GetSessionState(), SessionState::kStarted);
+
+  // Even a late Stop() reply from provider2 is ignored.
+  provider2->SendLateStopReply();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kStarted);
+  EXPECT_TRUE(IsSocketEmpty());
+
+  DisconnectFromControllerService();
+  RunLoopUntilIdle();
+  provider1->MarkTerminated();
+  RunLoopUntilIdle();
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
 }
 
 }  // namespace test
