@@ -40,7 +40,6 @@ enum DiskFormat {
 };
 
 std::string_view DiskFormatString(DiskFormat fs_type);
-DiskFormat DiskFormatFromString(std::string_view str);
 
 // Get the component url for the disk format, if it's known. If it's not known (i.e. the format
 // doesn't run as a component), this returns an empty string.

@@ -92,24 +92,6 @@ __EXPORT std::string_view DiskFormatString(DiskFormat fs_type) {
   return format->name().c_str();
 }
 
-__EXPORT DiskFormat DiskFormatFromString(std::string_view str) {
-  static auto* formats = [] {
-    auto* formats = new std::unordered_map<std::string_view, DiskFormat>();
-    for (auto format :
-         {kDiskFormatGpt, kDiskFormatMbr, kDiskFormatMinfs, kDiskFormatFat, kDiskFormatBlobfs,
-          kDiskFormatFvm, kDiskFormatZxcrypt, kDiskFormatFactoryfs, kDiskFormatBlockVerity,
-          kDiskFormatVbmeta, kDiskFormatFxfs, kDiskFormatF2fs, kDiskFormatNandBroker}) {
-      formats->emplace(DiskFormatString(format), format);
-    }
-    return formats;
-  }();
-  auto iter = formats->find(str);
-  if (iter == formats->end()) {
-    return kDiskFormatUnknown;
-  }
-  return iter->second;
-}
-
 __EXPORT std::string_view DiskFormatComponentUrl(DiskFormat fs_type) {
   switch (fs_type) {
     case kDiskFormatBlobfs:

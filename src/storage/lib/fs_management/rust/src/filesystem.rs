@@ -130,10 +130,6 @@ impl Filesystem {
         self.config.as_ref()
     }
 
-    pub fn into_config(self) -> Box<dyn FSConfig> {
-        self.config
-    }
-
     /// Creates a new `Filesystem`.
     pub fn new<B: BlockConnector + 'static, FSC: FSConfig>(
         block_connector: B,
