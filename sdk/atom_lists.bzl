@@ -21,6 +21,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/component/cpp:cpp_idk",
     "//sdk/lib/driver/component/cpp:node_idk",
     "//sdk/lib/driver/devfs/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-bti/cpp:cpp_idk",
     "//sdk/lib/driver/fake-object/cpp:cpp_idk",
     "//sdk/lib/driver/incoming/cpp:cpp_idk",
     "//sdk/lib/driver/logging/cpp:cpp_idk",
@@ -70,6 +71,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
 
 UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     # buildifier: keep sorted
+    "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
     "//sdk/lib/memory_barriers:memory_barriers_idk",
 ]
 
