@@ -68,7 +68,7 @@ group("tests") {
   testonly = true
   deps = [
     "common:ffx_component_test",
-    "destroy:ffx_component_destroy_tests",
+    "destroy:tests",
     "doctor:ffx_component_doctor_tests",
     "graph:ffx_component_graph_tests",
     "list:ffx_component_list_tests",

@@ -76,6 +76,7 @@ test_suite(
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_args_test",
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_test",
         "//src/developer/ffx/plugins/component/common:ffx_component_test",
+        "//src/developer/ffx/plugins/component/destroy:host_tests",
         "//src/developer/ffx/plugins/component/stop:host_tests",
         "//src/developer/ffx/plugins/component/storage:host_tests",
         "//src/developer/ffx/plugins/config:ffx_config_plugin_args_test",
