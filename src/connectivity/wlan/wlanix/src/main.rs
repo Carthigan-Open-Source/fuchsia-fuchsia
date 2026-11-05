@@ -2437,6 +2437,14 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
             info!("Nl80211Cmd::StartSchedScan");
             match get_client_iface_and_id(&message.payload.attrs[..], &iface_manager).await {
                 Ok((client_iface, iface_id)) => {
+                    // A start replaces any scheduled scan that is already running: dropping the
+                    // old transaction makes SME stop that scan, while the new one starts. Keep the
+                    // system awake until the new scan is running. Otherwise the system can suspend
+                    // after the stop got through but before the start did, and the driver may only
+                    // see the start after the next resume, with no scheduled scan running while
+                    // the system sleeps.
+                    let _wake_lease =
+                        power_manager.take_wake_lease("wlanix-start-sched-scan").await;
                     let mut request = fidl_common::ScheduledScanRequest::default();
                     let mut default_interval = None;
 
@@ -6716,6 +6724,69 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn restart_sched_scan_holds_wake_lease_until_started() {
+        let mut exec = fasync::TestExecutor::new();
+        let iface_manager = TestIfaceManager::new_with_client();
+        let client_iface = iface_manager.client_iface.lock().clone().unwrap();
+        let mut test_values = setup_nl80211_test_with_iface_manager(&mut exec, iface_manager);
+        let power_manager = Arc::clone(&test_values.power_manager);
+        let leases_taken = || {
+            power_manager.calls.lock().iter().filter(|c| *c == "wlanix-start-sched-scan").count()
+        };
+
+        let start_sched_scan_message = build_nl80211_message(
+            Nl80211Cmd::StartSchedScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(vec![b"TestSSID".to_vec()]),
+                Nl80211Attr::SchedScanInterval(40000),
+            ],
+        );
+
+        // Start a first scheduled scan.
+        let first_start_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
+        let mut first_start_fut = pin!(first_start_fut);
+        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut first_start_fut), Poll::Ready(Ok(Ok(_))));
+        assert_matches!(
+            test_values.scheduled_scan_controller.states.lock().get(&1),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
+        );
+        assert_eq!(leases_taken(), 1);
+        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+
+        // Start a second one, which replaces the first, and keep its start pending.
+        let (mut yield_sender, yielding_rx) = mpsc::channel(1);
+        *client_iface.start_sched_scan_yielding_rx.lock() = Some(yielding_rx);
+        let second_start_fut = test_values.nl80211_proxy.message_v2(&start_sched_scan_message);
+        let mut second_start_fut = pin!(second_start_fut);
+        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
+        assert_matches!(exec.run_until_stalled(&mut second_start_fut), Poll::Pending);
+
+        // The first scan is already gone, and the wake lease covers the pending start.
+        assert_matches!(
+            test_values.scheduled_scan_controller.states.lock().get(&1),
+            Some(ScheduledScanState::Starting)
+        );
+        assert_eq!(leases_taken(), 2);
+        assert!(!test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+
+        // Once the start completes, the wake lease is dropped.
+        yield_sender.try_send(()).expect("Failed to resume start_sched_scan");
+        assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
+        let responses = deserialize(assert_matches!(
+            exec.run_until_stalled(&mut second_start_fut),
+            Poll::Ready(Ok(Ok(r))) => r));
+        assert_eq!(responses.len(), 1);
+        assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
+        assert_matches!(
+            test_values.scheduled_scan_controller.states.lock().get(&1),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
+        );
+        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
+    }
+
+    #[fuchsia::test]
     fn test_start_sched_scan_fallback_to_software_scheduled_scan() {
         let mut exec = fasync::TestExecutor::new();
         let iface_manager = TestIfaceManager::new_with_client();
@@ -6747,6 +6818,12 @@ mod tests {
             test_values.scheduled_scan_controller.states.lock().get(&1),
             Some(ScheduledScanState::SoftwareScansActive { .. })
         );
+
+        // The failed firmware start still took a wake lease, and dropped it once it was done.
+        assert!(
+            test_values.power_manager.calls.lock().contains(&"wlanix-start-sched-scan".to_string())
+        );
+        assert!(test_values.power_manager.is_lease_dropped("wlanix-start-sched-scan"));
     }
 
     #[fuchsia::test]
