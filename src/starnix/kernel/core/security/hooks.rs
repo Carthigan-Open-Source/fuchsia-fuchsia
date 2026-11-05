@@ -64,7 +64,7 @@ use linux_uapi::{
 use selinux::{FileSystemMountOptions, InitialSid, SecurityPermission, SecurityServer, TaskAttrs};
 use starnix_logging::{CATEGORY_STARNIX_SECURITY, log_debug};
 use starnix_uapi::arc_key::WeakKey;
-use starnix_uapi::auth::{CAP_SETUID, Credentials, PtraceAccessMode};
+use starnix_uapi::auth::{CAP_SETUID, Capabilities, Credentials, PtraceAccessMode};
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{Access, FileMode};
@@ -1802,29 +1802,43 @@ pub fn check_task_getsid(source: &CurrentTask, target: &Task) -> Result<(), Errn
     })
 }
 
-/// Called when the current task queries the Linux capabilities of the `target` task.
+/// Retrieves the `(effective, inheritable, permitted)` capability sets of `target` if `source`
+/// has permission to query them.
+///
 /// Corresponds to the `capget()` LSM hook.
-pub fn check_getcap_access(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
-    track_hook_duration!("security.hooks.check_getcap_access");
+pub fn capget(
+    source: &CurrentTask,
+    target: &Task,
+) -> Result<(Capabilities, Capabilities, Capabilities), Errno> {
+    track_hook_duration!("security.hooks.capget");
+    let caps = common_cap::capget(target)?;
     if_selinux_else_default_ok(source, |security_server| {
-        selinux_hooks::task::check_getcap_access(
+        selinux_hooks::task::capget(
             &selinux_hooks::build_permission_check(source, security_server),
-            &source,
-            &target,
+            source,
+            target,
         )
-    })
+    })?;
+    Ok(caps)
 }
 
-/// Called when the current task attempts to set the Linux capabilities of the `target`
-/// task.
+/// Validates and applies proposed capability changes to `new_creds` if `source` has permission
+/// to set its capabilities.
+///
 /// Corresponds to the `capset()` LSM hook.
-pub fn check_setcap_access(source: &CurrentTask, target: &Task) -> Result<(), Errno> {
-    track_hook_duration!("security.hooks.check_setcap_access");
+pub fn capset(
+    source: &CurrentTask,
+    new_creds: &mut Credentials,
+    effective: Capabilities,
+    inheritable: Capabilities,
+    permitted: Capabilities,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.capset");
+    common_cap::capset(source, new_creds, effective, inheritable, permitted)?;
     if_selinux_else_default_ok(source, |security_server| {
-        selinux_hooks::task::check_setcap_access(
+        selinux_hooks::task::capset(
             &selinux_hooks::build_permission_check(source, security_server),
-            &source,
-            &target,
+            source,
         )
     })
 }
@@ -2542,8 +2556,8 @@ mod tests {
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
-        CAP_SYS_ADMIN, CAP_SYS_PTRACE, PTRACE_MODE_ATTACH, PTRACE_MODE_ATTACH_REALCREDS,
-        PTRACE_MODE_NOAUDIT, PTRACE_MODE_READ_FSCREDS,
+        CAP_NET_RAW, CAP_SETPCAP, CAP_SYS_ADMIN, CAP_SYS_PTRACE, PTRACE_MODE_ATTACH,
+        PTRACE_MODE_ATTACH_REALCREDS, PTRACE_MODE_NOAUDIT, PTRACE_MODE_READ_FSCREDS,
     };
     use starnix_uapi::signals::SIGTERM;
     use std::ffi::CString;
@@ -2837,6 +2851,44 @@ mod tests {
             assert_eq!(check_task_getsid(current_task, &another_task), error!(EACCES));
             security_server.set_enforcing(false);
             assert_eq!(check_task_getsid(current_task, &another_task), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn capset_checks_common_cap_setpcap_without_selinux_capable() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            // In the test policy, neither `process { getcap setcap }` nor `capability { setpcap }`
+            // are granted (`handle_unknown deny`).
+            let mut caller_creds = Credentials::clone(&current_task.current_creds());
+            caller_creds.cap_permitted = CAP_SETPCAP;
+            caller_creds.cap_effective = CAP_SETPCAP;
+            caller_creds.cap_inheritable = Capabilities::empty();
+            caller_creds.cap_bounding = CAP_SETPCAP | CAP_NET_RAW;
+            current_task.set_creds(caller_creds.clone());
+
+            // When expanding `inheritable` from the bounding set in enforcing mode, `capset`
+            // checks `CAP_SETPCAP` directly in `common_cap` rather than via `check_task_capable`
+            // (which would fail with `EPERM` on `capability { setpcap }`), so it reaches
+            // `selinux_hooks::task::capset` and fails with `EACCES` on
+            // `process { setcap }`.
+            let initial_denials = current_task.kernel().security_state.access_denial_count();
+            let mut new_creds = caller_creds.clone();
+            assert_eq!(
+                capset(current_task, &mut new_creds, CAP_SETPCAP, CAP_NET_RAW, CAP_SETPCAP),
+                error!(EACCES)
+            );
+            assert_eq!(
+                current_task.kernel().security_state.access_denial_count(),
+                initial_denials + 1
+            );
+
+            security_server.set_enforcing(false);
+            let mut new_creds = caller_creds;
+            assert_eq!(
+                capset(current_task, &mut new_creds, CAP_SETPCAP, CAP_NET_RAW, CAP_SETPCAP),
+                Ok(())
+            );
         })
         .await;
     }

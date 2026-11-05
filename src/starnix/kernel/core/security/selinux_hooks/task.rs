@@ -599,7 +599,8 @@ pub(in crate::security) fn check_syslog_access(
 }
 
 /// Checks if the `current_task` is allowed to query the Linux capabilities of the `target` task.
-pub(in crate::security) fn check_getcap_access(
+/// Corresponds to the `capget()` LSM hook.
+pub(in crate::security) fn capget(
     permission_check: &PermissionCheck<'_>,
     current_task: &CurrentTask,
     target: &Task,
@@ -617,20 +618,18 @@ pub(in crate::security) fn check_getcap_access(
     )
 }
 
-/// Checks if the `current_task` is allowed to set the Linux capabilities of the `target` task.
-pub(in crate::security) fn check_setcap_access(
+/// Checks if the `current_task` is allowed to set its Linux capabilities.
+/// Corresponds to the `capset()` LSM hook.
+pub(in crate::security) fn capset(
     permission_check: &PermissionCheck<'_>,
     current_task: &CurrentTask,
-    target: &Task,
 ) -> Result<(), Errno> {
     let audit_context = current_task.into();
-    let source_sid = current_task_state(current_task).current_sid;
-    let target_sid = target.real_creds().security_state.current_sid;
-    check_permission(
+    let sid = current_task_state(current_task).current_sid;
+    check_self_permission(
         permission_check,
         current_task,
-        source_sid,
-        target_sid,
+        sid,
         ProcessPermission::SetCap,
         audit_context,
     )
