@@ -506,6 +506,17 @@ open protocol Capabilities {
         key_iterator server_end:DictionaryKeyIterator;
     }) -> () error CapabilitiesError;
 
+    /// Associates a legacy `fuchsia.component.sandbox.Dictionary` channel
+    /// server end with the dictionary referenced by `dictionary_handle`.
+    ///
+    /// This is a legacy API to support backward compatibility with frozen CTF
+    /// tests that pass a `fuchsia.component.sandbox.Dictionary` channel to
+    /// `fuchsia.component.Namespace/Create`.
+    flexible DictionaryLegacyExport(resource struct {
+        dictionary_handle zx.Handle:EVENTPAIR;
+        server_end zx.Handle:CHANNEL;
+    }) -> () error CapabilitiesError;
+
     /// Returns the `Data` value that was provided to the `DataCreate` call used
     /// with `data_handle`.
     flexible DataGet(resource struct {

@@ -807,6 +807,19 @@ mod everything {
                 .expect("failed to clone onto handle, does it have sufficient rights?");
         }
 
+        pub async fn legacy_export(&self, chan: zx::Channel) {
+            self.capabilities_proxy
+                .dictionary_legacy_export(
+                    self.handle.duplicate_handle(zx::Rights::SAME_RIGHTS).expect(
+                        "failed to duplicate handle, please only use handles with the duplicate right",
+                    ),
+                    chan,
+                )
+                .await
+                .expect("failed to use fuchsia.component.runtime.Capabilities")
+                .expect("failed to legacy export a dictionary, dictionary handle must be invalid");
+        }
+
         pub async fn insert(&self, key: &str, value: impl Into<Capability>) {
             let capability: Capability = value.into();
             let dictionary = self.handle.duplicate_handle(zx::Rights::SAME_RIGHTS).expect(

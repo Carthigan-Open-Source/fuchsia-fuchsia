@@ -63,79 +63,94 @@ pub fn serve(
     .boxed()
 }
 
-/// Capabilities which have had event pair handles assigned to them, allowing normal components to
+/// Capabilities which have had handles assigned to them, allowing normal components to
 /// reference and interact with them.
 pub struct RemotedRuntimeCapabilities {
     pub(super) remote_capabilities: Arc<Mutex<HashMap<zx::Koid, Capability>>>,
-    event_pair_sender: mpsc::UnboundedSender<zx::EventPair>,
+    handle_sender: mpsc::UnboundedSender<zx::NullableHandle>,
     _garbage_collector_task: fasync::Task<()>,
 }
 
 impl RemotedRuntimeCapabilities {
     pub fn new() -> Self {
-        let (event_pair_sender, mut receiver) = mpsc::unbounded();
+        let (handle_sender, mut receiver) = mpsc::unbounded();
         let remote_capabilities = Arc::new(Mutex::new(HashMap::new()));
         let remote_capabilities_hashmap_clone = remote_capabilities.clone();
         let _garbage_collector_task = fasync::Task::spawn(async move {
-            let mut event_pair_watchers = FuturesUnordered::new();
+            let mut handle_watchers = FuturesUnordered::new();
             loop {
-                let event_pair = if event_pair_watchers.is_empty() {
-                    let Some(event_pair) = receiver.next().await else {
+                let handle = if handle_watchers.is_empty() {
+                    let Some(handle) = receiver.next().await else {
                         return;
                     };
-                    event_pair
+                    handle
                 } else {
-                    let mut event_pair_close_fut = event_pair_watchers.next();
-                    let mut new_event_pair = receiver.next();
+                    let mut handle_close_fut = handle_watchers.next();
+                    let mut new_handle = receiver.next();
                     select! {
-                        closed_event_pair = event_pair_close_fut => {
-                            let closed_event_pair: zx::EventPair = closed_event_pair
-                                .expect("we checked if event_pair_watchers is empty above");
+                        closed_handle = handle_close_fut => {
+                            let closed_handle: zx::NullableHandle = closed_handle
+                                .expect("we checked if handle_watchers is empty above");
                             remote_capabilities_hashmap_clone
                                 .lock()
-                                .remove(&closed_event_pair.basic_info().unwrap().koid)
+                                .remove(&closed_handle.basic_info().unwrap().koid)
                                 .expect("this should be the only point things get removed, and thus this should never fail");
                             continue;
                         }
-                        maybe_event_pair = new_event_pair => {
-                            let Some(event_pair) = maybe_event_pair else {
+                        maybe_handle = new_handle => {
+                            let Some(handle) = maybe_handle else {
                                 return;
                             };
-                            event_pair
+                            handle
                         }
                     }
                 };
-                event_pair_watchers.push(async move {
-                    let _ = fasync::OnSignals::new(&event_pair, zx::Signals::EVENTPAIR_PEER_CLOSED)
-                        .await;
-                    event_pair
+                handle_watchers.push(async move {
+                    let _ = fasync::OnSignals::new(&handle, zx::Signals::OBJECT_PEER_CLOSED).await;
+                    handle
                 });
             }
         });
-        Self { remote_capabilities, event_pair_sender, _garbage_collector_task }
+        Self { remote_capabilities, handle_sender, _garbage_collector_task }
     }
 
     pub fn store(
         &self,
-        event_pair: zx::EventPair,
+        handle: impl Into<zx::NullableHandle>,
         capability: impl Into<Capability>,
     ) -> Result<(), fruntime::CapabilitiesError> {
+        let handle = handle.into();
         let koid =
-            event_pair.basic_info().map_err(|_| fruntime::CapabilitiesError::InvalidHandle)?.koid;
+            handle.basic_info().map_err(|_| fruntime::CapabilitiesError::InvalidHandle)?.koid;
         let mut guard = self.remote_capabilities.lock();
         if guard.contains_key(&koid) {
             return Err(fruntime::CapabilitiesError::HandleAlreadyRegistered);
         }
         guard.insert(koid, capability.into());
-        self.event_pair_sender.unbounded_send(event_pair).expect("the receiver should never be dropped as long as this RemoteRuntimeCapabilities is live");
+        self.handle_sender.unbounded_send(handle).expect("the receiver should never be dropped as long as this RemoteRuntimeCapabilities is live");
         Ok(())
     }
 
-    pub fn get<C>(&self, handle: zx::EventPair) -> Result<Arc<C>, fruntime::CapabilitiesError>
+    pub fn get<C>(
+        &self,
+        handle: impl Into<zx::NullableHandle>,
+    ) -> Result<Arc<C>, fruntime::CapabilitiesError>
+    where
+        Arc<C>: TryFrom<Capability>,
+    {
+        self.get_by_ref(&handle.into())
+    }
+
+    /// Identical to `get` but borrows `handle` instead of consuming it.
+    pub fn get_by_ref<C>(
+        &self,
+        handle: &impl zx::AsHandleRef,
+    ) -> Result<Arc<C>, fruntime::CapabilitiesError>
     where
         Arc<C>: TryFrom<Capability>,
     {
         let koid = handle
+            .as_handle_ref()
             .basic_info()
             .map_err(|_| fruntime::CapabilitiesError::InvalidHandle)?
             .related_koid;
@@ -152,8 +167,9 @@ impl RemotedRuntimeCapabilities {
     /// Identical to `get` but returns a generic Capability
     pub fn get_capability(
         &self,
-        handle: zx::EventPair,
+        handle: impl Into<zx::NullableHandle>,
     ) -> Result<Capability, fruntime::CapabilitiesError> {
+        let handle = handle.into();
         let koid = handle
             .basic_info()
             .map_err(|_| fruntime::CapabilitiesError::InvalidHandle)?
@@ -393,6 +409,19 @@ impl Capabilities {
                     self.weak_scope
                         .spawn(handle_key_iterator_stream(dictionary, key_iterator.into_stream()));
                     Ok(())
+                })();
+                let _ = responder.send(res);
+            }
+            fruntime::CapabilitiesRequest::DictionaryLegacyExport {
+                dictionary_handle,
+                server_end,
+                responder,
+                ..
+            } => {
+                let res = (|| {
+                    let dictionary =
+                        self.remote_capabilities.get::<Dictionary>(dictionary_handle)?;
+                    self.remote_capabilities.store(server_end, dictionary)
                 })();
                 let _ = responder.send(res);
             }
