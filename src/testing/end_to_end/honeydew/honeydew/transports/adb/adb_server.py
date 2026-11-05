@@ -280,6 +280,58 @@ class AdbServer:
         except OSError:
             return []
 
+    @staticmethod
+    def _get_process_attribution(pid: int) -> str:
+        """Returns 'ppid=<ppid>, uid=<uid>, etime=<elapsed>' for pid, or ''."""
+        if Path("/proc/uptime").exists():
+            try:
+                stat_content = Path(f"/proc/{pid}/stat").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                close_paren = stat_content.rfind(")")
+                if close_paren == -1:
+                    return ""
+                after_comm = stat_content[close_paren + 1 :].split()
+                if len(after_comm) <= 19:
+                    return ""
+                ppid = int(after_comm[1])
+                starttime_ticks = int(after_comm[19])
+                uptime_sec = float(
+                    Path("/proc/uptime").read_text(encoding="utf-8").split()[0]
+                )
+                clk_tck = os.sysconf("SC_CLK_TCK")
+                if clk_tck <= 0:
+                    return ""
+                uid = os.stat(f"/proc/{pid}").st_uid
+                elapsed = max(0.0, uptime_sec - (starttime_ticks / clk_tck))
+                return f"ppid={ppid}, uid={uid}, etime={elapsed:.1f}s"
+            except (OSError, ValueError, IndexError):
+                return ""
+        try:
+            res = subprocess.run(
+                [
+                    "ps",
+                    "-o",
+                    "ppid=",
+                    "-o",
+                    "uid=",
+                    "-o",
+                    "etime=",
+                    "-p",
+                    str(pid),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                parts = res.stdout.split()
+                if len(parts) >= 3:
+                    return f"ppid={parts[0]}, uid={parts[1]}, etime={parts[2]}"
+        except (OSError, UnicodeDecodeError):
+            pass
+        return ""
+
     def _check_for_conflicting_adb_servers(self) -> None:
         """Checks for and terminates conflicting adb server processes.
 
@@ -356,25 +408,30 @@ class AdbServer:
             if "server" not in cmd_args and "fork-server" not in cmd_args:
                 continue
 
-            is_conflicting = False
+            conflict_tag: str | None = None
             if "--one-device" not in cmd_args:
-                is_conflicting = True
-            elif self._serial_id:
-                try:
-                    idx = cmd_args.index("--one-device")
-                    if (
-                        idx + 1 < len(cmd_args)
-                        and cmd_args[idx + 1] == self._serial_id
-                    ):
-                        is_conflicting = True
-                except ValueError:
-                    pass
+                conflict_tag = "[UNSCOPED]"
+            else:
+                idx = cmd_args.index("--one-device")
+                if idx + 1 < len(cmd_args):
+                    other_serial = cmd_args[idx + 1]
+                    if self._serial_id and other_serial == self._serial_id:
+                        conflict_tag = "[ACTIVE DUT]"
+                    else:
+                        attr = self._get_process_attribution(pid)
+                        attr_suffix = f", {attr}" if attr else ""
+                        _LOGGER.info(
+                            "[PEER DEVICE - IGNORED] ADB server process "
+                            f"(PID: {pid}{attr_suffix}): {cmd}"
+                        )
 
-            if is_conflicting:
-                error_msg = (
-                    f"Found conflicting ADB server process (PID: {pid}): {cmd}"
+            if conflict_tag:
+                attr = self._get_process_attribution(pid)
+                attr_suffix = f", {attr}" if attr else ""
+                _LOGGER.error(
+                    f"{conflict_tag} Found conflicting ADB server process "
+                    f"(PID: {pid}{attr_suffix}): {cmd}"
                 )
-                _LOGGER.error(error_msg)
                 try:
                     _LOGGER.info(
                         f"Killing conflicting ADB server process (PID: {pid})..."

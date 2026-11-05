@@ -40,6 +40,17 @@ class AdbServerTests(unittest.TestCase):
         )
         self.mock_read_proc_cmdline = self._proc_cmdline_patcher.start()
 
+        self._real_get_process_attribution = (
+            adb_server.AdbServer._get_process_attribution
+        )
+        self._proc_attr_patcher = mock.patch.object(
+            adb_server.AdbServer,
+            "_get_process_attribution",
+            autospec=True,
+            return_value="",
+        )
+        self.mock_get_process_attribution = self._proc_attr_patcher.start()
+
         self._temp_dir = tempfile.TemporaryDirectory()
         self.output_dir = Path(self._temp_dir.name)
 
@@ -350,7 +361,9 @@ class AdbServerTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(len(cm.output), 2)
+        self.assertIn("[UNSCOPED]", cm.output[0])
         self.assertIn("PID: 1001", cm.output[0])
+        self.assertIn("[UNSCOPED]", cm.output[1])
         self.assertIn("PID: 1002", cm.output[1])
         self.assertEqual(
             mock_kill.call_args_list,
@@ -383,6 +396,7 @@ class AdbServerTests(unittest.TestCase):
             self.server._check_for_conflicting_adb_servers()
 
         self.assertEqual(len(cm.output), 1)
+        self.assertIn("[ACTIVE DUT]", cm.output[0])
         self.assertIn("PID: 2001", cm.output[0])
         self.assertIn(_SERIAL_ID, cm.output[0])
         self.assertEqual(
@@ -681,6 +695,171 @@ class AdbServerTests(unittest.TestCase):
                 and "2001" in msg
                 for msg in cm.output
             )
+        )
+
+    @mock.patch("subprocess.run", autospec=True)
+    @mock.patch("os.stat", autospec=True)
+    @mock.patch("os.sysconf", autospec=True)
+    def test_get_process_attribution_from_proc(
+        self,
+        mock_sysconf: mock.Mock,
+        mock_stat: mock.Mock,
+        mock_run: mock.Mock,
+    ) -> None:
+        """Test _get_process_attribution parses ppid, uid, and etime from /proc on Linux."""
+        self.mock_get_process_attribution.side_effect = (
+            self._real_get_process_attribution
+        )
+        mock_sysconf.return_value = 100
+        mock_stat.return_value = mock.Mock(st_uid=1000)
+
+        # 20 fields after ')': index 0 is state ('S'), index 1 is ppid ('555'),
+        # indices 2..18 are 17 intermediate fields, index 19 is starttime ('1000').
+        stat_fields_after_comm = ["S", "555"] + ["0"] * 17 + ["1000", "0"]
+        proc_stat = f"2001 (adb (server)) {' '.join(stat_fields_after_comm)}\n"
+
+        def read_text_side_effect(
+            path_self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+        ) -> str:
+            del encoding, errors
+            if str(path_self) == "/proc/2001/stat":
+                return proc_stat
+            if str(path_self) == "/proc/uptime":
+                return "125.00 400.00\n"
+            raise FileNotFoundError(str(path_self))
+
+        with (
+            mock.patch.object(Path, "exists", autospec=True, return_value=True),
+            mock.patch.object(
+                Path,
+                "read_text",
+                autospec=True,
+                side_effect=read_text_side_effect,
+            ),
+        ):
+            self.assertEqual(
+                adb_server.AdbServer._get_process_attribution(2001),
+                "ppid=555, uid=1000, etime=115.0s",
+            )
+            self.assertEqual(
+                adb_server.AdbServer._get_process_attribution(9999),
+                "",
+            )
+        mock_run.assert_not_called()
+
+    @mock.patch("subprocess.run", autospec=True)
+    def test_get_process_attribution_ps_fallback(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Test _get_process_attribution falls back to ps when /proc is unavailable."""
+        self.mock_get_process_attribution.side_effect = (
+            self._real_get_process_attribution
+        )
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="  444  501    02:15\n",
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout="",
+                stderr="",
+            ),
+            OSError("ps failed"),
+        ]
+
+        with mock.patch.object(
+            Path, "exists", autospec=True, return_value=False
+        ):
+            self.assertEqual(
+                adb_server.AdbServer._get_process_attribution(2001),
+                "ppid=444, uid=501, etime=02:15",
+            )
+            self.assertEqual(
+                adb_server.AdbServer._get_process_attribution(2001),
+                "",
+            )
+            self.assertEqual(
+                adb_server.AdbServer._get_process_attribution(2001),
+                "",
+            )
+
+        mock_run.assert_any_call(
+            ["ps", "-o", "ppid=", "-o", "uid=", "-o", "etime=", "-p", "2001"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_logs_attribution_and_peer_info(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test conflict logs include attribution tags and peer-DUT servers log INFO without killing."""
+        self.mock_get_process_attribution.side_effect = (
+            lambda pid: f"ppid={pid - 10}, uid=1000, etime=42.0s"
+        )
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout=(
+                "1001 /custom/adb -P 5037 server nodaemon\n"
+                f"1002 /custom/adb -P 51000 --one-device {_SERIAL_ID} server nodaemon\n"
+                f"1003 /custom/adb -P 51001 --one-device {_OTHER_SERIAL_ID} server nodaemon\n"
+            ),
+            stderr="",
+        )
+        mock_kill.side_effect = [
+            None,
+            None,
+            ProcessLookupError,
+            ProcessLookupError,
+        ]
+
+        with self.assertLogs(adb_server._LOGGER, level="INFO") as cm:
+            self.server._check_for_conflicting_adb_servers()
+
+        self.assertTrue(
+            any(
+                record.levelname == "ERROR"
+                and "[UNSCOPED]" in record.getMessage()
+                and "PID: 1001, ppid=991, uid=1000, etime=42.0s"
+                in record.getMessage()
+                for record in cm.records
+            )
+        )
+        self.assertTrue(
+            any(
+                record.levelname == "ERROR"
+                and "[ACTIVE DUT]" in record.getMessage()
+                and "PID: 1002, ppid=992, uid=1000, etime=42.0s"
+                in record.getMessage()
+                for record in cm.records
+            )
+        )
+        peer_records = [
+            record for record in cm.records if "1003" in record.getMessage()
+        ]
+        self.assertEqual(len(peer_records), 1)
+        self.assertEqual(peer_records[0].levelname, "INFO")
+        self.assertIn(
+            "[PEER DEVICE - IGNORED] ADB server process (PID: 1003, ppid=993, uid=1000, etime=42.0s)",
+            peer_records[0].getMessage(),
+        )
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(1001, signal.SIGKILL),
+                mock.call(1002, signal.SIGKILL),
+                mock.call(1001, 0),
+                mock.call(1002, 0),
+            ],
         )
 
     @mock.patch("os.getppid", autospec=True)
