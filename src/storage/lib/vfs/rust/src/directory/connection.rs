@@ -155,14 +155,6 @@ impl<DirectoryType: Directory> BaseConnection<DirectoryType> {
                 trace::duration!("storage", "Directory::SetFlags");
                 responder.send(Err(Status::NOT_SUPPORTED.into_raw()))?;
             }
-            fio::DirectoryRequest::DeprecatedGetFlags { responder } => {
-                trace::duration!("storage", "Directory::DeprecatedGetFlags");
-                responder.send(zx_status::sys::ZX_OK, self.options.to_io1())?;
-            }
-            fio::DirectoryRequest::DeprecatedSetFlags { flags: _, responder } => {
-                trace::duration!("storage", "Directory::DeprecatedSetFlags");
-                responder.send(Status::NOT_SUPPORTED.into_raw())?;
-            }
             #[cfg(any(
                 fuchsia_api_level_at_least = "PLATFORM",
                 not(fuchsia_api_level_at_least = "32")

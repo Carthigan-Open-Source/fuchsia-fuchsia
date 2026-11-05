@@ -233,16 +233,6 @@ type FscryptPolicy = struct {
     flags FscryptPolicyFlags;
 };
 
-type ConnectionInfo = resource table {
-    /// The rights possessed by the current connection. Note: `rights` limits
-    /// the set of operations allowed on the connection, but does not guarantee
-    /// their availability. For example, one may have the [`Rights.EXECUTE`]
-    /// right on a file connection, but the file itself does not have the
-    /// `EXECUTE` ability, and hence cannot be executed. See
-    /// [`ConnectionOptions.rights`].
-    1: rights Rights;
-};
-
 type NodeAttributes2 = struct {
     // TODO(https://fxbug.dev/42124231): fostr does not escape C++ keywords.
     // Drop the `_attributes` suffixes when fostr is fixed or retired.
@@ -379,52 +369,6 @@ open protocol Node {
                 target SymlinkTarget;
             };
         }:optional;
-    });
-
-    /// Acquires the `Directory.Open` rights and flags used to access this file.
-    ///
-    /// This method does not require any rights.
-    @available(replaced=27, renamed="DeprecatedGetFlags")
-    @selector("fuchsia.io1/Node.NodeGetFlags")
-    strict GetFlags() -> (struct {
-        s zx.Result;
-        flags OpenFlags;
-    });
-
-    /// [DEPRECATED - Use new GetFlags method instead.]
-    // TODO(https://fxbug.dev/376509077): Remove this when all out-of-tree servers support the new
-    // GetFlags method. We can't gracefully remove this method since changing it to flexible breaks
-    // wire compatibility with older clients.
-    @available(added=27, deprecated=HEAD)
-    @selector("fuchsia.io1/Node.NodeGetFlags")
-    strict DeprecatedGetFlags() -> (struct {
-        s zx.Result;
-        flags OpenFlags;
-    });
-
-    /// Changes the `Directory.Open` flags used to access the file.
-    /// Supported flags which can be turned on / off:
-    /// - `OpenFlags.APPEND`
-    ///
-    /// This method does not require any rights.
-    @available(replaced=27, renamed="DeprecatedSetFlags")
-    @selector("fuchsia.io1/Node.NodeSetFlags")
-    strict SetFlags(struct {
-        flags OpenFlags;
-    }) -> (struct {
-        s zx.Result;
-    });
-
-    /// [DEPRECATED - Use new SetFlags method instead.]
-    // TODO(https://fxbug.dev/376509077): Remove this when all out-of-tree servers support the new
-    // GetFlags method. We can't gracefully remove this method since changing it to flexible breaks
-    // wire compatibility with older clients.
-    @available(added=27, deprecated=HEAD)
-    @selector("fuchsia.io1/Node.NodeSetFlags")
-    strict DeprecatedSetFlags(struct {
-        flags OpenFlags;
-    }) -> (struct {
-        s zx.Result;
     });
 
     /// Queries the flags that apply to this node after it has been opened/created. This method does

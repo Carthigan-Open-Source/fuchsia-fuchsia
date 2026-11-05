@@ -267,14 +267,6 @@ impl<N: Node> Connection<N> {
                 trace::duration!("storage", "Node::SetFlags");
                 responder.send(Err(Status::NOT_SUPPORTED.into_raw()))?;
             }
-            fio::NodeRequest::DeprecatedGetFlags { responder } => {
-                trace::duration!("storage", "Node::GetFlags");
-                responder.send(zx_status::sys::ZX_OK, fio::OpenFlags::NODE_REFERENCE)?;
-            }
-            fio::NodeRequest::DeprecatedSetFlags { flags: _, responder } => {
-                trace::duration!("storage", "Node::SetFlags");
-                responder.send(Status::BAD_HANDLE.into_raw())?;
-            }
             fio::NodeRequest::Query { responder } => {
                 trace::duration!("storage", "Node::Query");
                 responder.send(fio::NodeMarker::PROTOCOL_NAME.as_bytes())?;

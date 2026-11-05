@@ -99,15 +99,6 @@ void NodeConnection::SetFlags(SetFlagsRequestView, SetFlagsCompleter::Sync& comp
   completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
 }
 
-void NodeConnection::DeprecatedGetFlags(DeprecatedGetFlagsCompleter::Sync& completer) {
-  completer.Reply(ZX_OK, fio::OpenFlags::kNodeReference);
-}
-
-void NodeConnection::DeprecatedSetFlags(DeprecatedSetFlagsRequestView,
-                                        DeprecatedSetFlagsCompleter::Sync& completer) {
-  completer.Reply(ZX_ERR_BAD_HANDLE);
-}
-
 void NodeConnection::QueryFilesystem(QueryFilesystemCompleter::Sync& completer) {
   zx::result result = Connection::NodeQueryFilesystem();
   completer.Reply(result.status_value(),

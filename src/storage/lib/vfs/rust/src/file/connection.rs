@@ -752,19 +752,6 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
                     responder.send(Err(Status::INVALID_ARGS.into_raw()))?;
                 }
             }
-            fio::FileRequest::DeprecatedGetFlags { responder } => {
-                trace::duration!("storage", "File::DeprecatedGetFlags");
-                responder.send(zx_status::sys::ZX_OK, this.options.to_io1())?;
-            }
-            fio::FileRequest::DeprecatedSetFlags { flags, responder } => {
-                trace::duration!("storage", "File::DeprecatedSetFlags");
-                // The only supported flag is APPEND.
-                let is_append = flags.contains(fio::OpenFlags::APPEND);
-                let this = this.as_mut().get_mut();
-                this.options.is_append = is_append;
-                let flags = if is_append { fio::Flags::FILE_APPEND } else { fio::Flags::empty() };
-                responder.send(Status::result_into_raw(this.file.set_flags(flags)))?;
-            }
             #[cfg(target_os = "fuchsia")]
             fio::FileRequest::GetBackingMemory { flags, responder } => {
                 async move {

@@ -170,29 +170,6 @@ void FileConnection::UpdateAttributes(fio::wire::MutableNodeAttributes* request,
   completer.Reply(Connection::NodeUpdateAttributes(update));
 }
 
-void FileConnection::DeprecatedGetFlags(DeprecatedGetFlagsCompleter::Sync& completer) {
-  fio::OpenFlags flags = {};
-  if (rights() & fio::Rights::kReadBytes) {
-    flags |= fio::OpenFlags::kRightReadable;
-  }
-  if (rights() & fio::Rights::kWriteBytes) {
-    flags |= fio::OpenFlags::kRightWritable;
-  }
-  if (rights() & fio::Rights::kExecute) {
-    flags |= fio::OpenFlags::kRightExecutable;
-  }
-  if (GetAppend()) {
-    flags |= fio::OpenFlags::kAppend;
-  }
-  completer.Reply(ZX_OK, flags);
-}
-
-void FileConnection::DeprecatedSetFlags(DeprecatedSetFlagsRequestView request,
-                                        DeprecatedSetFlagsCompleter::Sync& completer) {
-  const bool append = static_cast<bool>(request->flags & fio::OpenFlags::kAppend);
-  completer.Reply(SetAppend(append).status_value());
-}
-
 void FileConnection::GetFlags(GetFlagsCompleter::Sync& completer) {
   fio::Flags flags = fio::Flags::kProtocolFile | RightsToFlags(rights());
   if (GetAppend()) {

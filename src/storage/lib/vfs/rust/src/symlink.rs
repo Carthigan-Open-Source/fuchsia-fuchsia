@@ -172,12 +172,6 @@ impl<T: Symlink> Connection<T> {
                 trace::duration!("storage", "Symlink::SetFlags");
                 responder.send(Err(Status::NOT_SUPPORTED.into_raw()))?;
             }
-            fio::SymlinkRequest::DeprecatedGetFlags { responder } => {
-                responder.send(Status::NOT_SUPPORTED.into_raw(), fio::OpenFlags::empty())?;
-            }
-            fio::SymlinkRequest::DeprecatedSetFlags { responder, .. } => {
-                responder.send(Status::ACCESS_DENIED.into_raw())?;
-            }
             fio::SymlinkRequest::Query { responder } => {
                 trace::duration!("storage", "Symlink::Query");
                 responder.send(fio::SymlinkMarker::PROTOCOL_NAME.as_bytes())?;

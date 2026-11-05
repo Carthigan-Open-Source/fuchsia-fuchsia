@@ -189,15 +189,6 @@ void DirectoryConnection::SetFlags(SetFlagsRequestView, SetFlagsCompleter::Sync&
   completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
 }
 
-void DirectoryConnection::DeprecatedGetFlags(DeprecatedGetFlagsCompleter::Sync& completer) {
-  completer.Reply(ZX_OK, RightsToOpenFlags(rights()));
-}
-
-void DirectoryConnection::DeprecatedSetFlags(DeprecatedSetFlagsRequestView,
-                                             DeprecatedSetFlagsCompleter::Sync& completer) {
-  completer.Reply(ZX_ERR_NOT_SUPPORTED);
-}
-
 #if FUCHSIA_API_LEVEL_LESS_THAN(32) || FUCHSIA_API_LEVEL_AT_LEAST(PLATFORM)
 void DirectoryConnection::DeprecatedOpen(DeprecatedOpenRequestView request,
                                          DeprecatedOpenCompleter::Sync& completer) {

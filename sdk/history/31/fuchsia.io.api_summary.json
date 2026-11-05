@@ -96,17 +96,6 @@
         "name": "fuchsia.io/AdvisoryLockingAdvisoryLockRequest"
     },
     {
-        "kind": "table/member",
-        "name": "fuchsia.io/ConnectionInfo.rights",
-        "ordinal": "1",
-        "type": "fuchsia.io/Operations"
-    },
-    {
-        "kind": "table",
-        "name": "fuchsia.io/ConnectionInfo",
-        "resourceness": "resource"
-    },
-    {
         "kind": "protocol/member",
         "name": "fuchsia.io/Directory.AdvisoryLock",
         "strictness": "strict",
@@ -145,28 +134,11 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.io/Directory.DeprecatedGetFlags",
-        "strictness": "strict",
-        "ordinal": "6595803110182632097",
-        "direction": "two_way",
-        "response": "fuchsia.io/NodeDeprecatedGetFlagsResponse"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.io/Directory.DeprecatedOpen",
         "strictness": "flexible",
         "ordinal": "3193127272456937152",
         "direction": "one_way",
         "request": "fuchsia.io/DirectoryDeprecatedOpenRequest"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/Directory.DeprecatedSetFlags",
-        "strictness": "strict",
-        "ordinal": "5950864159036794675",
-        "direction": "two_way",
-        "request": "fuchsia.io/NodeDeprecatedSetFlagsRequest",
-        "response": "fuchsia.io/NodeDeprecatedSetFlagsResponse"
     },
     {
         "kind": "protocol/member",
@@ -709,23 +681,6 @@
         "direction": "two_way",
         "response": "fuchsia.unknown/Closeable_Close_Response",
         "error": "int32"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/File.DeprecatedGetFlags",
-        "strictness": "strict",
-        "ordinal": "6595803110182632097",
-        "direction": "two_way",
-        "response": "fuchsia.io/NodeDeprecatedGetFlagsResponse"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/File.DeprecatedSetFlags",
-        "strictness": "strict",
-        "ordinal": "5950864159036794675",
-        "direction": "two_way",
-        "request": "fuchsia.io/NodeDeprecatedSetFlagsRequest",
-        "response": "fuchsia.io/NodeDeprecatedSetFlagsResponse"
     },
     {
         "kind": "protocol/member",
@@ -1546,23 +1501,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.io/Node.DeprecatedGetFlags",
-        "strictness": "strict",
-        "ordinal": "6595803110182632097",
-        "direction": "two_way",
-        "response": "fuchsia.io/NodeDeprecatedGetFlagsResponse"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/Node.DeprecatedSetFlags",
-        "strictness": "strict",
-        "ordinal": "5950864159036794675",
-        "direction": "two_way",
-        "request": "fuchsia.io/NodeDeprecatedSetFlagsRequest",
-        "response": "fuchsia.io/NodeDeprecatedSetFlagsResponse"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.io/Node.GetAttributes",
         "strictness": "strict",
         "ordinal": "4414537700416816443",
@@ -1776,42 +1714,6 @@
         "name": "fuchsia.io/NodeAttributesQuery",
         "strictness": "flexible",
         "type": "uint64"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.io/NodeDeprecatedGetFlagsResponse.flags",
-        "ordinal": "2",
-        "type": "fuchsia.io/OpenFlags"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.io/NodeDeprecatedGetFlagsResponse.s",
-        "ordinal": "1",
-        "type": "int32"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.io/NodeDeprecatedGetFlagsResponse"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.io/NodeDeprecatedSetFlagsRequest.flags",
-        "ordinal": "1",
-        "type": "fuchsia.io/OpenFlags"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.io/NodeDeprecatedSetFlagsRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.io/NodeDeprecatedSetFlagsResponse.s",
-        "ordinal": "1",
-        "type": "int32"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.io/NodeDeprecatedSetFlagsResponse"
     },
     {
         "kind": "struct/member",
@@ -2368,23 +2270,6 @@
         "direction": "two_way",
         "response": "fuchsia.unknown/Closeable_Close_Response",
         "error": "int32"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/Symlink.DeprecatedGetFlags",
-        "strictness": "strict",
-        "ordinal": "6595803110182632097",
-        "direction": "two_way",
-        "response": "fuchsia.io/NodeDeprecatedGetFlagsResponse"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.io/Symlink.DeprecatedSetFlags",
-        "strictness": "strict",
-        "ordinal": "5950864159036794675",
-        "direction": "two_way",
-        "request": "fuchsia.io/NodeDeprecatedSetFlagsRequest",
-        "response": "fuchsia.io/NodeDeprecatedSetFlagsResponse"
     },
     {
         "kind": "protocol/member",

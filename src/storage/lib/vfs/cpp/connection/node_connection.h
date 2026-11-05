@@ -60,9 +60,6 @@ class NodeConnection final : public Connection, public fidl::WireServer<fuchsia_
   void Sync(SyncCompleter::Sync& completer) final;
   void GetFlags(GetFlagsCompleter::Sync& completer) final;
   void SetFlags(SetFlagsRequestView, SetFlagsCompleter::Sync& completer) final;
-  void DeprecatedGetFlags(DeprecatedGetFlagsCompleter::Sync& completer) final;
-  void DeprecatedSetFlags(DeprecatedSetFlagsRequestView,
-                          DeprecatedSetFlagsCompleter::Sync& completer) final;
   void QueryFilesystem(QueryFilesystemCompleter::Sync& completer) final;
   void GetAttributes(fuchsia_io::wire::NodeGetAttributesRequest* request,
                      GetAttributesCompleter::Sync& completer) final;
