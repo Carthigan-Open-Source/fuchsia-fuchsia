@@ -2,10 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""A cc_library backed by a FIDL library."""
+"""An fx_cc_library backed by a FIDL library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 visibility("private")
 
@@ -21,7 +21,7 @@ _FidlCcCodegenInfo = provider(
 )
 
 def _get_deps_with_suffix(deps, dep_suffix):
-    """Converts a list of FIDL library labels to cc_library() labels with a suffix appended.
+    """Converts a list of FIDL library labels to fx_cc_library() labels with a suffix appended.
 
     Args:
       deps: List of `Label`s, each representing a FIDL library target.
@@ -29,7 +29,7 @@ def _get_deps_with_suffix(deps, dep_suffix):
 
     Returns:
       List of `Label`s, where each original FIDL library label is transformed
-      into the corresponding cc_library() label with the suffix appended.
+      into the corresponding fx_cc_library() label with the suffix appended.
     """
     result = []
     for dep in deps:
@@ -43,14 +43,14 @@ def _get_deps_with_suffix(deps, dep_suffix):
     return result
 
 def _get_fidl_cc_lib_name(fidl_target_name, bindings_flavor):
-    """Returns the cc_library() name for a FIDL library and binding flavor.
+    """Returns the fx_cc_library() name for a FIDL library and binding flavor.
 
     Args:
       fidl_target_name: String name of the FIDL library target.
       bindings_flavor: String indicating the binding flavor (e.g., "cpp").
 
     Returns:
-      String name of the cc_library() target.
+      String name of the fx_cc_library() target.
     """
     return _get_name_with_suffix(fidl_target_name, bindings_flavor)
 
@@ -90,10 +90,10 @@ def fidl_cpp_family(
         define_idk_atom_aliases,
         testonly,
         visibility):
-    """Generates instances of `cc_library()` providing the generated C++ bindings for a given FIDL library.
+    """Generates instances of `fx_cc_library()` providing the generated C++ bindings for a given FIDL library.
 
     Args:
-      name: String base name of the `cc_library()` targets.
+      name: String base name of the `fx_cc_library()` targets.
       fidl_library_name: String name of the FIDL library for which bindings are generated.
       fidl_ir_json: `Label` pointing to a single file containing the FIDL IR
         representation of the `fidl_library_name` library.
@@ -259,7 +259,7 @@ def fidl_cpp_family(
         # library, which already provides the driver headers.
         cpp_driver_headers_lib_name = _get_name_with_suffix(cpp_lib_name, "driver_headers")
         if contains_drivers:
-            cc_library(
+            fx_cc_library(
                 name = cpp_driver_headers_lib_name,
                 deps = [":%s" % cpp_lib_name],
                 testonly = testonly,
@@ -422,10 +422,10 @@ def _fidl_cc_library(
         visibility,
         extra_dep_suffix = "",
         target_compatible_with = []):
-    """Generate a `cc_library()` providing the generated C++ bindings for a given FIDL library.
+    """Generate an `fx_cc_library()` providing the generated C++ bindings for a given FIDL library.
 
     Args:
-      name: String name of the `cc_library()` target.
+      name: String name of the `fx_cc_library()` target.
       fidl_library_name: String name of the FIDL library for which bindings are generated.
       fidl_deps: List of `Label`s for FIDL libraries that the
         `fidl_library_name` library depends on.
@@ -444,7 +444,7 @@ def _fidl_cc_library(
         # Create an empty library.
         if fidl_deps != []:
             fail("zx FIDL library should not have any dependencies.")
-        cc_library(
+        fx_cc_library(
             name = name,
             testonly = testonly,
             visibility = visibility,
@@ -454,7 +454,7 @@ def _fidl_cc_library(
             dep_suffix = _get_name_with_suffix(bindings_flavor, extra_dep_suffix)
         else:
             dep_suffix = bindings_flavor
-        cc_library(
+        fx_cc_library(
             name = name,
             hdrs = hdrs,
             srcs = srcs,
@@ -527,7 +527,7 @@ def _generate_fidl_cc_bindings_impl(ctx):
 _generate_fidl_cc_bindings = rule(
     doc = "Runs fidlgen to produce both the header files and source files. " +
           "Only exposes the header files in `DefaultInfo`, as the two files need to be " +
-          "consumed by `cc_library()` as two separate rules.",
+          "consumed by `fx_cc_library()` as two separate rules.",
     implementation = _generate_fidl_cc_bindings_impl,
     attrs = {
         "fidl_library_name": attr.string(

@@ -4,11 +4,11 @@
 
 """Tests for FIDL C++ bindings."""
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_binary(
+fx_cc_binary(
     name = "test_executable_using_fidl_cc",
     testonly = True,
     srcs = ["fidl_test.cc"],

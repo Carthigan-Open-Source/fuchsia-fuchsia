@@ -53,17 +53,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/rules/fidl/fidl_cc_library.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/fidl/tests/cc/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "test_executable_using_fidl_cc"
-            ]
-        },
-        {
             "path": "build/bazel/rules/host/defs.bzl",
             "bug": "https://fxbug.dev/570203009"
         },
