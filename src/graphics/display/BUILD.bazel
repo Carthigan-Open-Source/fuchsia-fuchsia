@@ -10,5 +10,6 @@ test_suite(
     tests = [
         "//src/graphics/display/lib/driver-utils:tests",
         "//src/graphics/display/testing/globally-ordered-mock-mmio:globally-ordered-mock-mmio-unittests",
+        "//src/graphics/display/testing/software-compositor:tests",
     ],
 )
