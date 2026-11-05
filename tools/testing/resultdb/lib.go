@@ -587,7 +587,7 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 			}
 		}
 		if !foundCached {
-			properties, testCaseTags = testCaseProperties(testCase.Format, testCase.Tags, testDetail.Metadata.Owners, tags)
+			properties, testCaseTags = testCaseProperties(testCase.Format, testCase.Tags, testDetail, tags)
 			if len(propCache) < maxCachedPropsEntries {
 				propCache = append(propCache, cachedPropsAndTags{
 					format:     testCase.Format,
@@ -872,24 +872,36 @@ func testDetailProperties(testDetail *runtests.TestDetails, buildTags []*resultp
 }
 
 // testCaseProperties returns the properties and the legacy tags of a test case
-// result. Accepting only format and customTags (rather than the full
+// result. Accepting only format and caseTags (rather than the full
 // TestCaseResult) ensures callers can safely cache results by (format,
-// customTags) within a TestDetails.
+// caseTags) within a TestDetails.
 //
 // buildTags is the build and environment metadata that applies to every test
 // result, such as the builder and the board.
-func testCaseProperties(format string, customTags []build.TestTag, owners []string, buildTags []*resultpb.StringPair) (*structpb.Struct, []*resultpb.StringPair) {
+func testCaseProperties(format string, caseTags []build.TestTag, testDetail *runtests.TestDetails, buildTags []*resultpb.StringPair) (*structpb.Struct, []*resultpb.StringPair) {
 	fields := map[string]any{
-		"format": format,
+		"gn_label": testDetail.GNLabel,
+		// Most consumers should use `source_label` rather than `gn_label`
+		// since it better corresponds to the location of the test's source
+		// code for Bazel tests.
+		"source_label": testDetail.SourceLabel,
+		"affected":     testDetail.Affected,
+		"format":       format,
 	}
 
 	// See the comment on is_top_level_test in testDetailProperties.
 	tags := []*resultpb.StringPair{
 		{Key: "is_test_case", Value: "true"},
-		{Key: "format", Value: format},
+	}
+	for key, value := range fields {
+		tags = append(tags, &resultpb.StringPair{Key: key, Value: fmt.Sprint(value)})
 	}
 
-	addCommonProperties(fields, &tags, owners, customTags, buildTags)
+	customTags := make([]build.TestTag, 0, len(testDetail.Tags)+len(caseTags))
+	customTags = append(customTags, testDetail.Tags...)
+	customTags = append(customTags, caseTags...)
+
+	addCommonProperties(fields, &tags, testDetail.Metadata.Owners, customTags, buildTags)
 	return newProperties(fields), tags
 }
 

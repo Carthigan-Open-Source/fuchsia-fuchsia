@@ -272,10 +272,13 @@ func TestSetTestCaseToResultSink(t *testing.T) {
 			tags[tag.Key] = tag.Value
 		}
 		expectedTags := map[string]string{
+			"affected":     "false",
 			"format":       detail.Cases[i].Format,
+			"gn_label":     detail.GNLabel,
 			"is_test_case": "true",
 			"key1":         "value1",
 			"owners":       "testgoogler1@google.com,testgoogler2@google.com,testgoogler3@google.com,testgoogler4@google.com,testgoogler5@google.com",
+			"source_label": detail.SourceLabel,
 		}
 		if diff := cmp.Diff(tags, expectedTags); diff != "" {
 			t.Errorf("tags differ (-got +want):\n%s", diff)
@@ -579,8 +582,16 @@ func TestTestDetailProperties(t *testing.T) {
 
 func TestTestCaseProperties(t *testing.T) {
 	detail := &runtests.TestDetails{
-		Name:     "foo",
-		Metadata: metadata.TestMetadata{Owners: []string{"testgoogler1@google.com"}},
+		Name:        "foo",
+		GNLabel:     "//src/foo:foo_test(//build/toolchain:x64)",
+		SourceLabel: "//src/foo:foo_test",
+		Affected:    true,
+		Metadata:    metadata.TestMetadata{Owners: []string{"testgoogler1@google.com"}},
+		Tags: []build.TestTag{
+			{Key: "cpu", Value: "x64"},
+			{Key: "scope", Value: "hermetic"},
+			{Key: "key1", Value: "suite_value"},
+		},
 	}
 	testCase := runtests.TestCaseResult{
 		DisplayName: "foo/bar_0",
@@ -591,16 +602,42 @@ func TestTestCaseProperties(t *testing.T) {
 	}
 	buildTags := []*resultpb.StringPair{{Key: "builder", Value: "core.x64-release"}}
 
-	got, _ := testCaseProperties(testCase.Format, testCase.Tags, detail.Metadata.Owners, buildTags)
+	got, gotTags := testCaseProperties(testCase.Format, testCase.Tags, detail, buildTags)
 
 	want := mustParseProperties(t, `{
+		"gn_label": "//src/foo:foo_test(//build/toolchain:x64)",
+		"source_label": "//src/foo:foo_test",
+		"affected": true,
 		"format": "Rust",
 		"owners": ["testgoogler1@google.com"],
-		"tags": {"key1": "value1"},
+		"tags": {"cpu": "x64", "scope": "hermetic", "key1": "value1"},
 		"build": {"builder": "core.x64-release"}
 	}`)
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("Properties differ (-want +got):\n%s", diff)
+	}
+
+	wantTags := []*resultpb.StringPair{
+		{Key: "is_test_case", Value: "true"},
+		{Key: "gn_label", Value: "//src/foo:foo_test(//build/toolchain:x64)"},
+		{Key: "source_label", Value: "//src/foo:foo_test"},
+		{Key: "affected", Value: "true"},
+		{Key: "format", Value: "Rust"},
+		{Key: "owners", Value: "testgoogler1@google.com"},
+		{Key: "builder", Value: "core.x64-release"},
+		{Key: "cpu", Value: "x64"},
+		{Key: "scope", Value: "hermetic"},
+		{Key: "key1", Value: "suite_value"},
+		{Key: "key1", Value: "value1"},
+	}
+	sortTags := cmpopts.SortSlices(func(a, b *resultpb.StringPair) bool {
+		if a.Key != b.Key {
+			return a.Key < b.Key
+		}
+		return a.Value < b.Value
+	})
+	if diff := cmp.Diff(wantTags, gotTags, protocmp.Transform(), sortTags); diff != "" {
+		t.Errorf("Tags differ (-want +got):\n%s", diff)
 	}
 }
 
@@ -2543,7 +2580,7 @@ func TestCasePropertyCacheWithTags(t *testing.T) {
 		return a.Value < b.Value
 	})
 	for i, tc := range detail.Cases {
-		wantProps, wantTags := testCaseProperties(tc.Format, tc.Tags, detail.Metadata.Owners, buildTags)
+		wantProps, wantTags := testCaseProperties(tc.Format, tc.Tags, detail, buildTags)
 		if diff := cmp.Diff(wantProps, results[i].Properties, protocmp.Transform()); diff != "" {
 			t.Errorf("case %d properties differ (-want +got):\n%s", i, diff)
 		}
