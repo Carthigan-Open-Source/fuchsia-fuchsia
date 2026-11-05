@@ -42,8 +42,8 @@ if (is_host) {
       "//tools/component_manager_config:*",
     ]
     deps = [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-      "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+      "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
       "//src/lib/fidl/rust/fidl",
       "//src/sys/lib/cm_config",
       "//src/sys/lib/cm_types",
@@ -63,8 +63,8 @@ if (is_host) {
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-             "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+             "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+             "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
              "//src/lib/fidl/rust/fidl",
              "//src/sys/lib/cm_config",
              "//src/sys/lib/cm_types",
@@ -75,7 +75,7 @@ if (is_host) {
              "//tools/lib/cml",
            ] +
            [
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
              "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:tempfile",
            ]

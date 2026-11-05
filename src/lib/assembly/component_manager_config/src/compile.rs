@@ -9,8 +9,8 @@ use cml::translate::CompileOptions;
 use cml::types::capability::{Capability, span_capability};
 use cml::types::capability_id::CapabilityId;
 use fidl::persist;
-use fidl_fuchsia_component_decl as fdecl;
-use fidl_fuchsia_component_internal as component_internal;
+use fidl_fuchsia_component_decl_common as fdecl;
+use fidl_fuchsia_component_internal_common as component_internal;
 use itertools::Itertools;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -888,8 +888,8 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use fidl::unpersist;
-    use fidl_fuchsia_component_decl as fdecl;
-    use fidl_fuchsia_io as fio;
+    use fidl_fuchsia_component_decl_common as fdecl;
+    use fidl_fuchsia_io_common as fio;
     use std::io::Read;
     use tempfile::TempDir;
 
