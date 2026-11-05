@@ -5,6 +5,7 @@
     include: [
         "//src/ui/lib/debug_telemetry/meta/gpu.shard.cml",
         "//src/ui/lib/debug_telemetry/meta/kernel.shard.cml",
+        "//src/ui/lib/debug_telemetry/meta/power.shard.cml",
         "//src/ui/lib/debug_telemetry/meta/scenic.shard.cml",
     ],
 }

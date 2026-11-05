@@ -14,6 +14,10 @@ expect_includes("kernel_includes") {
   includes = [ "meta/kernel.shard.cml" ]
 }
 
+expect_includes("power_includes") {
+  includes = [ "meta/power.shard.cml" ]
+}
+
 expect_includes("scenic_includes") {
   includes = [ "meta/scenic.shard.cml" ]
 }
@@ -29,7 +33,9 @@ rustc_library("debug_telemetry") {
   deps = [
     "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_rust",
+    "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_rust",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+    "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
     "//sdk/rust/zx",
     "//src/lib/diagnostics/hierarchy/rust",
     "//src/lib/diagnostics/reader/rust",
@@ -53,6 +59,7 @@ rustc_library("debug_telemetry") {
     "src/gpu.rs",
     "src/lib.rs",
     "src/memory.rs",
+    "src/power.rs",
     "src/scenic.rs",
   ]
 }
@@ -65,6 +72,11 @@ group("gpu") {
 group("kernel") {
   public_deps = [ ":debug_telemetry" ]
   deps = [ ":kernel_includes" ]
+}
+
+group("power") {
+  public_deps = [ ":debug_telemetry" ]
+  deps = [ ":power_includes" ]
 }
 
 group("scenic") {
