@@ -135,10 +135,8 @@ fuchsia_test_component("lib_test-component") {
 
 fuchsia_test_package("remote-control-lib-tests") {
   test_components = [ ":lib_test-component" ]
-  deps = [
-    ":lib_test-test-driver",
-    "//src/connectivity/network/netstack3:component-for-tests",
-  ]
+  deps = [ ":lib_test-test-driver" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
