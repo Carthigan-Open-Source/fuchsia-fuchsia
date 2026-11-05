@@ -51,5 +51,6 @@ test_suite(
         "//src/connectivity/bluetooth/testing/test-call-manager:tests",
         "//src/connectivity/bluetooth/testing/test-harness-tests:tests",
         "//src/connectivity/bluetooth/tools/bt-hfp-hf-tool:tests",
+        "//src/connectivity/bluetooth/tools/bt-snoop:bt-snoop-unittests",
     ],
 )
