@@ -20,7 +20,6 @@ use crate::{ObjectRequestRef, ProtocolsExt};
 use anyhow::Error;
 use flex_client::fidl::{DiscoverableProtocolMarker as _, ServerEnd};
 use flex_fuchsia_io as fio;
-use static_assertions::assert_eq_size;
 use std::convert::TryInto as _;
 use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
@@ -224,24 +223,19 @@ impl<T: 'static + File + FileIo> IoOpHandler for FidlIoConnection<T> {
     }
 
     async fn seek(&mut self, offset: i64, origin: fio::SeekOrigin) -> Result<u64, Status> {
-        // TODO(https://fxbug.dev/42061200) Use mixed_integer_ops when available.
-        let new_seek = match origin {
-            fio::SeekOrigin::Start => offset as i128,
-            fio::SeekOrigin::Current => {
-                assert_eq_size!(usize, i64);
-                self.seek as i128 + offset as i128
-            }
-            fio::SeekOrigin::End => {
-                let size = self.file.get_size().await?;
-                assert_eq_size!(usize, i64, u64);
-                size as i128 + offset as i128
-            }
-        };
-
         // TODO(https://fxbug.dev/42051503): There is an undocumented constraint that the seek offset can
         // never exceed 63 bits, but this is not currently enforced. For now we just ensure that
         // the values remain consistent internally with a 64-bit unsigned seek offset.
-        if let Ok(new_seek) = u64::try_from(new_seek) {
+        let new_seek = match origin {
+            fio::SeekOrigin::Start => u64::try_from(offset).ok(),
+            fio::SeekOrigin::Current => self.seek.checked_add_signed(offset),
+            fio::SeekOrigin::End => {
+                let size = self.file.get_size().await?;
+                size.checked_add_signed(offset)
+            }
+        };
+
+        if let Some(new_seek) = new_seek {
             self.seek = new_seek;
             Ok(self.seek)
         } else {
