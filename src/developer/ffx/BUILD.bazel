@@ -126,6 +126,7 @@ test_suite(
         "//src/developer/ffx/plugins/repository/packages:ffx_repository_packages_test",
         "//src/developer/ffx/plugins/repository/publish:ffx_repository_publish_test",
         "//src/developer/ffx/plugins/repository/server/list:ffx_repository_server_list_test",
+        "//src/developer/ffx/plugins/repository/server/start:ffx_repository_server_start_test",
         "//src/developer/ffx/plugins/repository/server/stop:ffx_repository_server_stop_test",
         "//src/developer/ffx/plugins/sdk:ffx_sdk_test",
         "//src/developer/ffx/plugins/self-test:ffx_selftest_test",
