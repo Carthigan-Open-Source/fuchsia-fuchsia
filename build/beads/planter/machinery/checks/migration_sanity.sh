@@ -6647,10 +6647,10 @@ def gn_construct_recipe(key):
     kind = key[0]
     if kind == "exclude_toolchain_tags":
         return (
-            f'`# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "{key[1]}" ]` above the target '
-            f"(or the `exclude_toolchain_tags={key[1]}` tag where the checkout's bazel2gn supports it"
-            + ("; `disable_instrumentation = True` on `fx_cc_binary`" if key[1] == "instrumented" else "")
-            + ")"
+            f'`tags = ["exclude_toolchain_tags={key[1]}"]`'
+            + (" (or `disable_instrumentation = True` on `fx_cc_binary`)" if key[1] == "instrumented" else "")
+            + "; never `# @bazel2gn:raw_attribute:exclude_toolchain_tags`, which "
+            "`raw_attribute_for_supported_bazel2gn_tag` rejects"
         )
     if kind == "configs -=":
         return (
