@@ -14,9 +14,8 @@ executable("instrumentation_data_processor_bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/syslog/cpp",
+    "//zircon/system/ulib/debugdata",
   ]
-
-  public_deps = [ "//zircon/system/ulib/debugdata" ]
 }
 
 # TODO: https://fxbug.dev/42068707 - This component is under construction.
@@ -39,10 +38,9 @@ test("instrumentation_data_processor_test") {
   sources = [ "instrumentation_data_processor_test.cc" ]
   deps = [
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/debugdata",
     "//zircon/system/ulib/fbl",
   ]
-
-  public_deps = [ "//zircon/system/ulib/debugdata" ]
 }
 
 fuchsia_unittest_package("instrumentation_data_processor_tests") {

@@ -27,7 +27,7 @@ test("gigaboot_unittests") {
     "tss2_uefi_tests.cc",
     "utils_test.cc",
   ]
-  public_deps = [
+  deps = [
     "..:lib",
     "//sdk/lib/fit",
     "//src/firmware/gigaboot/lib:shared",

@@ -23,7 +23,7 @@ cc_test_executable("unittests") {
     "stack_utils_test.cc",
   ]
 
-  public_deps = [
+  deps = [
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/sys/cpp/testing:unit",

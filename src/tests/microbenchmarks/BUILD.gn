@@ -167,7 +167,6 @@ executable("no_op_executable") {
   testonly = true
   sources = [ "no_op_executable.cc" ]
   deps = []
-  public_deps = []
   emit_tool_path = false
 }
 

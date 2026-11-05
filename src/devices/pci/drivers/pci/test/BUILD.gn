@@ -60,6 +60,7 @@ test("pci-unit") {
     "//sdk/lib/driver/mmio/testing/cpp",
     "//src/devices/testing/fake-bti",
     "//src/devices/testing/fake-msi",
+    "//src/devices/testing/fake-resource",
     "//src/devices/testing/mock-ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
@@ -67,8 +68,6 @@ test("pci-unit") {
     "//src/sys/test_runners/gtest:death_test",
     "//third_party/googletest:gtest",
   ]
-
-  public_deps = [ "//src/devices/testing/fake-resource" ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]

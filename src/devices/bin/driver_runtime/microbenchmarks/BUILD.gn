@@ -40,11 +40,11 @@ executable("bin") {
     "//src/devices/bin/driver_runtime",
     "//src/devices/bin/driver_runtime:driver_runtime_impl",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/perftest",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
-  public_deps = [ "//zircon/system/ulib/perftest" ]
 }
 
 fuchsia_unittest_package("driver_runtime_microbenchmarks") {
