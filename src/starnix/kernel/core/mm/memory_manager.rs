@@ -4484,12 +4484,17 @@ impl MemoryManager {
         current_task: &CurrentTask,
         op: impl FnOnce(&[zx::MapInfo]) -> R,
     ) -> R {
-        MapInfoCache::get_or_init(current_task)
-            .expect("must be able to retrieve map info cache")
-            .with_map_infos(&self.mapping_context.user_vmar, |infos| match infos {
+        if let Ok(Some(cache)) = MapInfoCache::get_or_init(current_task) {
+            cache.with_map_infos(&self.mapping_context.user_vmar, |infos| match infos {
                 Ok(infos) => op(infos),
                 Err(_) => op(&[]),
             })
+        } else {
+            match self.mapping_context.user_vmar.maps_vec() {
+                Ok(infos) => op(&infos),
+                Err(_) => op(&[]),
+            }
+        }
     }
 
     pub fn total_locked_bytes(&self) -> u64 {
@@ -9753,6 +9758,34 @@ mod tests {
                 assert!(post_release_stats.vm_rss + 5 * page_size <= refreshed_stats.vm_rss);
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_stats_without_map_info_cache() {
+        use crate::task::KernelFeatures;
+        use crate::testing::spawn_kernel_with_features_and_run;
+
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let mm = current_task.mm().unwrap();
+                let page_size = *PAGE_SIZE as usize;
+                let _addr = mm
+                    .map_anonymous(
+                        DesiredAddress::Any,
+                        page_size,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        MappingOptions::ANONYMOUS | MappingOptions::POPULATE,
+                        MappingName::None,
+                    )
+                    .unwrap();
+
+                let stats = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                assert!(stats.vm_size >= page_size);
+                assert!(stats.vm_rss >= page_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 0, ..Default::default() },
         )
         .await;
     }
