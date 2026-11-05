@@ -214,6 +214,15 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         if ip_version is IPVersion.V4:
             await self.dut.netstack.wait_for_ipv4_addr(netstack_iface.id_)
 
+    def _restart_iperf_server(self) -> None:
+        logger.info("Restarting iPerf server")
+        self.iperf_server.stop()
+        self.iperf_server.start()
+
+    @staticmethod
+    def _is_server_busy_error(error: Exception) -> bool:
+        return "the server is busy running a test" in str(error).lower()
+
     async def run_rvr(
         self,
         ssid: str,
@@ -458,6 +467,7 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                         # test.
                         await iface.disconnect()
                         return 0
+                    self._restart_iperf_server()
                 except HoneydewWlanError:
                     logger.info(
                         f"Association failed. Marking a 0 {REPORTING_SPEED_UNITS} "
@@ -515,22 +525,30 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         cmd = f"iperf3 {' '.join(args)}"
         iperf_timeout = float(self.dwell_time_in_secs * 2)
-        try:
-            output = await asyncio.to_thread(
-                self.dut.ffx.run,
-                cmd=["target", "ssh", cmd],
-                timeout=iperf_timeout,
-                log_status_on_failure=False,
-                machine=MachineFormat.RAW,
-            )
-        except Exception as e:
-            self.iperf_server.stop()
-            self.iperf_server.start()
-            logger.error(
-                f"Iperf traffic failed or timed out. Marking 0 {REPORTING_SPEED_UNITS} "
-                f"for throughput: {e}"
-            )
-            return 0
+        max_attempts = 2
+        output = None
+        for attempt in range(max_attempts):
+            try:
+                output = await asyncio.to_thread(
+                    self.dut.ffx.run,
+                    cmd=["target", "ssh", cmd],
+                    timeout=iperf_timeout,
+                    log_status_on_failure=False,
+                    machine=MachineFormat.RAW,
+                )
+                break
+            except Exception as e:
+                self._restart_iperf_server()
+                if self._is_server_busy_error(e) and attempt < max_attempts - 1:
+                    logger.warning(
+                        "iPerf server was busy; retrying measurement once..."
+                    )
+                    continue
+                logger.error(
+                    f"Iperf traffic failed or timed out. Marking 0 {REPORTING_SPEED_UNITS} "
+                    f"for throughput: {e}"
+                )
+                return 0
 
         if not output:
             return 0
@@ -541,8 +559,7 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 reporting_speed_units=REPORTING_SPEED_UNITS,
             )
             if iperf_results.error:
-                self.iperf_server.stop()
-                self.iperf_server.start()
+                self._restart_iperf_server()
                 logger.error(f"Errors in iperf logs:\n{iperf_results.error}")
             if iperf_results.avg_send_rate:
                 return iperf_results.avg_send_rate
@@ -554,16 +571,14 @@ class WlanRvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
             return 0
         except ValueError as e:
-            self.iperf_server.stop()
-            self.iperf_server.start()
+            self._restart_iperf_server()
             logger.error(
                 f"No data in iPerf3 output. Marking 0 {REPORTING_SPEED_UNITS} "
                 f"for throughput: {e}"
             )
             return 0
         except Exception as e:
-            self.iperf_server.stop()
-            self.iperf_server.start()
+            self._restart_iperf_server()
             logger.error(
                 f"Unknown exception. Marking 0 {REPORTING_SPEED_UNITS} for "
                 f"throughput: {e}"
