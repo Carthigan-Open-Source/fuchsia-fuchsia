@@ -9,5 +9,5 @@ group("tools") {
 group("tests") {
   testonly = true
 
-  deps = [ "//src/session/tools/session_control:session_control_tests" ]
+  deps = [ "//src/session/tools/session_control:session_control_tests_pkg" ]
 }
