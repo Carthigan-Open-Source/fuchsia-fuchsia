@@ -872,10 +872,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         };
         let ucd = &mut request_slot.command_descriptor_io;
         ucd.write(0, request).map_err(io_error)?;
-        // Zero the response UPIU header (padded to 8-byte alignment so `zero` uses 64-bit stores)
-        // so a failed request cannot return a stale response.
-        ucd.zero(layout.response_offset(), std::mem::size_of::<UpiuHeader>().next_multiple_of(8))
-            .map_err(io_error)?;
+        // Zero the whole response UPIU so a failed request cannot return a stale response. The
+        // controller does not write the data segment (sense data) when the device sends none.
+        // Every layout's response length is a multiple of 8, so `zero` uses 64-bit stores.
+        ucd.zero(layout.response_offset(), layout.response_length()).map_err(io_error)?;
         let ucd_address = ucd.phys_address();
         let prdt_len = if let Some(inline_bytes) = prepared.inline_data {
             ucd.write(INLINE_DATA_OFFSET, inline_bytes).map_err(io_error)?;
@@ -2018,6 +2018,56 @@ mod tests {
         assert_eq!(result.err(), Some(UfsError::CheckCondition));
         let utp = hardware.join().unwrap();
         assert_eq!(utp.doorbell(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn test_scsi_reused_slot_ignores_stale_sense() {
+        // The controller writes only the part before the data segment when there is no sense data.
+        let without_sense = |response: &ResponseUpiu| {
+            response.as_bytes()[..std::mem::offset_of!(ResponseUpiu, sense_data_length)].to_vec()
+        };
+
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // Leave UNIT ATTENTION sense data in the response area of the slot.
+        let hardware = std::thread::spawn(move || {
+            let slot = wait_for_any_doorbell(&utp);
+            let response = check_condition(slot, SenseKey::UnitAttention.as_u8());
+            utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+            assert_eq!(wait_for_any_doorbell(&utp), slot);
+            utp.complete(slot, &without_sense(&scsi_response(slot, 0)), OCS_SUCCESS);
+            (utp, slot)
+        });
+        let cdb = ScsiOpcode::build_test_unit_ready_cdb();
+        assert!(processor.send_scsi_command(0, cdb, None).await.is_ok());
+        let (mut utp, first_slot) = hardware.join().unwrap();
+
+        // A CHECK CONDITION without sense data must fail instead of being retried as the stale
+        // UNIT ATTENTION.
+        let stop = Arc::new(AtomicBool::new(false));
+        let hardware = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut completions = 0;
+                while !stop.load(Ordering::Acquire) {
+                    if utp.doorbell() == 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                        continue;
+                    }
+                    let slot = utp.doorbell().trailing_zeros() as u8;
+                    assert_eq!(slot, first_slot);
+                    let response = scsi_response(slot, ScsiStatus::CheckCondition.as_u8());
+                    utp.complete(slot, &without_sense(&response), OCS_SUCCESS);
+                    completions += 1;
+                }
+                completions
+            }
+        });
+        let result = processor.send_scsi_command(0, cdb, None).await;
+        stop.store(true, Ordering::Release);
+        assert_eq!(result.err(), Some(UfsError::CheckCondition));
+        assert_eq!(hardware.join().unwrap(), 1);
     }
 
     #[fuchsia::test]
