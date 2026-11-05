@@ -6005,6 +6005,48 @@ impl SelectedAddress {
     }
 }
 
+/// Caches the most recently resolved file path while formatting `/proc/[pid]/maps` or `smaps`.
+///
+/// Mapped files (such as shared libraries) are typically split into several adjacent mappings
+/// (`r--p`, `r-xp`, `r--p`, `rw-p`) backed by separate `FileMapping` instances that reference the
+/// same `NamespaceNode`. Caching the last resolved path avoids repeating the `DirEntry` parent
+/// walk and `FsString` allocation for each segment.
+///
+/// Entries are keyed by the `Arc` pointers of `NamespaceNode::mount` and `NamespaceNode::entry`.
+/// Comparing raw pointer addresses is sound because the caller holds the `MemoryManagerState`
+/// read lock for the lifetime of the cache, keeping all mappings and their `NamespaceNode` `Arc`s
+/// alive so their addresses cannot be freed or reused.
+#[derive(Default)]
+struct FilePathCache {
+    last: Option<((Option<usize>, usize), FsString)>,
+}
+
+impl FilePathCache {
+    fn key(file: &crate::vfs::FileMapping) -> (Option<usize>, usize) {
+        let name = file.name();
+        (name.mount.as_ref().map(|m| Arc::as_ptr(m) as usize), Arc::as_ptr(&name.entry) as usize)
+    }
+
+    fn get_or_resolve(
+        &mut self,
+        file: &crate::vfs::FileMapping,
+        task: &Task,
+        fs_context: Option<&FsContext>,
+    ) -> Result<&[u8], Errno> {
+        let key = Self::key(file);
+        if self.last.as_ref().is_none_or(|(cached_key, _)| *cached_key != key) {
+            let name = file.name();
+            let path = if let Some(fs_context) = fs_context {
+                name.path(fs_context)
+            } else {
+                name.path(&*task.fs()?)
+            };
+            self.last = Some((key, path));
+        }
+        Ok(self.last.as_ref().unwrap().1.as_slice())
+    }
+}
+
 /// Write one line of the memory map intended for adding to `/proc/self/maps`.
 fn write_map(
     task: &Task,
@@ -6013,6 +6055,7 @@ fn write_map(
     state: &MemoryManagerState,
     range: &Range<UserAddress>,
     map: &Mapping,
+    file_path_cache: &mut FilePathCache,
 ) -> Result<(), Errno> {
     let line_length = write!(
         sink,
@@ -6067,13 +6110,9 @@ fn write_map(
             // File names can have newlines that need to be escaped before printing.
             // According to https://man7.org/linux/man-pages/man5/proc.5.html the only
             // escaping applied to paths is replacing newlines with an octal sequence.
-            let path = if let Some(fs_context) = fs_context {
-                file.name().path(fs_context)
-            } else {
-                file.name().path(&*task.fs()?)
-            };
+            let path = file_path_cache.get_or_resolve(file, task, fs_context)?;
             if !path.contains(&b'\n') {
-                sink.write(&path);
+                sink.write(path);
             } else {
                 sink.write_iter(
                     path.iter()
@@ -6160,7 +6199,15 @@ impl SequenceFileSource for ProcMapsFile {
         let fs_context = task.fs().ok();
         let state = mm.state.read();
         if let Some((range, map)) = state.mappings.find_at_or_after(cursor) {
-            write_map(&task, fs_context.as_deref(), sink, &state, range, map)?;
+            write_map(
+                &task,
+                fs_context.as_deref(),
+                sink,
+                &state,
+                range,
+                map,
+                &mut FilePathCache::default(),
+            )?;
             return Ok(Some(range.end));
         }
         Ok(None)
@@ -6284,11 +6331,20 @@ impl DynamicFileSource for ProcSmapsFile {
         });
 
         let mut share_count_cache: FxHashMap<zx::Koid, u64> = FxHashMap::default();
+        let mut file_path_cache = FilePathCache::default();
 
         for ((mm_range, mm_mapping), committed_bytes) in
             state.mappings.iter().zip(committed_bytes_vec.into_iter())
         {
-            write_map(&task, fs_context_ref, sink, &state, mm_range, mm_mapping)?;
+            write_map(
+                &task,
+                fs_context_ref,
+                sink,
+                &state,
+                mm_range,
+                mm_mapping,
+                &mut file_path_cache,
+            )?;
 
             let size_kb = (mm_range.end.ptr() - mm_range.start.ptr()) / 1024;
             let rss_kb = committed_bytes / 1024;
@@ -6786,9 +6842,11 @@ mod tests {
     use crate::task::KernelFeatures;
     use crate::task::syscalls::sys_prctl;
     use crate::testing::*;
-    use crate::vfs::{FdFlags, FdNumber, fileops_impl_memory, new_memfd};
+    use crate::vfs::{FdFlags, FdNumber, FileMapping, fileops_impl_memory, new_memfd};
     use assert_matches::assert_matches;
     use itertools::assert_equal;
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::{UserCString, UserRef};
@@ -6889,6 +6947,7 @@ mod tests {
                 &state,
                 &range,
                 &mapping_vdso,
+                &mut FilePathCache::default(),
             )
             .expect("write_map");
             let bytes_named: Vec<u8> = sink_named.into();
@@ -6911,6 +6970,7 @@ mod tests {
                 &state,
                 &range,
                 &mapping_anon,
+                &mut FilePathCache::default(),
             )
             .expect("write_map");
             let bytes: Vec<u8> = sink.into();
@@ -6918,6 +6978,173 @@ mod tests {
             assert_eq!(line, "00010000-00020000 r--p 00000000 00:00 0 \n");
             let trimmed = &line[..line.len() - 1];
             assert!(trimmed.len() < 73, "Anonymous mapping line should not be padded to column 73");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_smaps_file_path_caching() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let _ = root
+                .create_node(
+                    &current_task,
+                    "file_a".into(),
+                    FileMode::from_bits(0o777 | FileMode::IFREG.bits()),
+                    DeviceId::NONE,
+                )
+                .expect("create file_a");
+            let file_a =
+                current_task.open_file("file_a".into(), OpenFlags::RDWR).expect("open file_a");
+            let file_mapping_a = FileMapping::new(file_a.clone(), None).expect("file_mapping_a");
+            let file_mapping_a2 = FileMapping::new(file_a, None).expect("file_mapping_a2");
+            assert!(!Arc::ptr_eq(&file_mapping_a, &file_mapping_a2));
+
+            let _ = root
+                .create_node(
+                    &current_task,
+                    "file_b".into(),
+                    FileMode::from_bits(0o777 | FileMode::IFREG.bits()),
+                    DeviceId::NONE,
+                )
+                .expect("create file_b");
+            let file_b =
+                current_task.open_file("file_b".into(), OpenFlags::RDWR).expect("open file_b");
+            let file_mapping_b = FileMapping::new(file_b, None).expect("file_mapping_b");
+
+            let mm = current_task.mm().unwrap();
+            let state = mm.state.read();
+            let fs_context = current_task.fs();
+            let fs_context_ref = Some(&*fs_context);
+
+            let mapping_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::empty(),
+            );
+
+            let mapping_a1 = Mapping::with_name(
+                MappingBacking::PrivateAnonymous,
+                mapping_flags,
+                MappingName::File(file_mapping_a.clone()),
+                MappingMode::Eager,
+            );
+            let mapping_a2 = Mapping::with_name(
+                MappingBacking::PrivateAnonymous,
+                mapping_flags,
+                MappingName::File(file_mapping_a2.clone()),
+                MappingMode::Eager,
+            );
+            let mapping_anon = Mapping::with_name(
+                MappingBacking::PrivateAnonymous,
+                mapping_flags,
+                MappingName::None,
+                MappingMode::Eager,
+            );
+            let mapping_b = Mapping::with_name(
+                MappingBacking::PrivateAnonymous,
+                mapping_flags,
+                MappingName::File(file_mapping_b.clone()),
+                MappingMode::Eager,
+            );
+
+            let mut file_path_cache = FilePathCache::default();
+
+            // 1. Initial mapping with file_A: caches resolved path
+            let range1 = UserAddress::from(0x10000)..UserAddress::from(0x20000);
+            let mut sink1 = DynamicFileBuf::default();
+            write_map(
+                &current_task.task,
+                fs_context_ref,
+                &mut sink1,
+                &state,
+                &range1,
+                &mapping_a1,
+                &mut file_path_cache,
+            )
+            .expect("write_map");
+            let bytes1: Vec<u8> = sink1.into();
+            let line1 = std::str::from_utf8(&bytes1).unwrap();
+            assert!(line1.ends_with("/file_a\n"), "line1: {line1}");
+            let expected_key_a = FilePathCache::key(&file_mapping_a);
+            let (cached_key, cached_path) = file_path_cache.last.as_ref().expect("cached");
+            assert_eq!(*cached_key, expected_key_a);
+            assert_eq!(cached_path.as_slice(), b"/file_a");
+
+            // 2. Adjacent mapping of a distinct FileMapping for the same file: verify cache hit
+            let range2 = UserAddress::from(0x20000)..UserAddress::from(0x30000);
+            let mut sink2 = DynamicFileBuf::default();
+            write_map(
+                &current_task.task,
+                fs_context_ref,
+                &mut sink2,
+                &state,
+                &range2,
+                &mapping_a2,
+                &mut file_path_cache,
+            )
+            .expect("write_map");
+            let bytes2: Vec<u8> = sink2.into();
+            let line2 = std::str::from_utf8(&bytes2).unwrap();
+            assert!(line2.ends_with("/file_a\n"), "line2: {line2}");
+            assert_eq!(file_path_cache.last.as_ref().unwrap().0, expected_key_a);
+
+            // 3. Interleaved mappings (file_A -> anonymous -> file_A):
+            // Anonymous mapping does not touch or invalidate file_path_cache
+            let range_anon = UserAddress::from(0x30000)..UserAddress::from(0x40000);
+            let mut sink_anon = DynamicFileBuf::default();
+            write_map(
+                &current_task.task,
+                fs_context_ref,
+                &mut sink_anon,
+                &state,
+                &range_anon,
+                &mapping_anon,
+                &mut file_path_cache,
+            )
+            .expect("write_map");
+            let bytes_anon: Vec<u8> = sink_anon.into();
+            let line_anon = std::str::from_utf8(&bytes_anon).unwrap();
+            assert!(!line_anon.contains("file_a"), "anonymous line: {line_anon}");
+            // Verify cache properly matches when returning to file_A
+            assert_eq!(file_path_cache.last.as_ref().unwrap().0, expected_key_a);
+
+            let range3 = UserAddress::from(0x40000)..UserAddress::from(0x50000);
+            let mut sink3 = DynamicFileBuf::default();
+            write_map(
+                &current_task.task,
+                fs_context_ref,
+                &mut sink3,
+                &state,
+                &range3,
+                &mapping_a1,
+                &mut file_path_cache,
+            )
+            .expect("write_map");
+            let bytes3: Vec<u8> = sink3.into();
+            let line3 = std::str::from_utf8(&bytes3).unwrap();
+            assert!(line3.ends_with("/file_a\n"), "line3: {line3}");
+            assert_eq!(file_path_cache.last.as_ref().unwrap().0, expected_key_a);
+
+            // 4. Distinct files (file_A -> file_B): verify file_B is resolved and printed correctly without bleeding file_A's path
+            let range_b = UserAddress::from(0x50000)..UserAddress::from(0x60000);
+            let mut sink_b = DynamicFileBuf::default();
+            write_map(
+                &current_task.task,
+                fs_context_ref,
+                &mut sink_b,
+                &state,
+                &range_b,
+                &mapping_b,
+                &mut file_path_cache,
+            )
+            .expect("write_map");
+            let bytes_b: Vec<u8> = sink_b.into();
+            let line_b = std::str::from_utf8(&bytes_b).unwrap();
+            assert!(line_b.ends_with("/file_b\n"), "line_b: {line_b}");
+            assert!(!line_b.contains("file_a"), "line_b should not bleed file_a's path");
+            let expected_key_b = FilePathCache::key(&file_mapping_b);
+            assert_eq!(file_path_cache.last.as_ref().unwrap().0, expected_key_b);
+            assert_eq!(file_path_cache.last.as_ref().unwrap().1.as_slice(), b"/file_b");
         })
         .await;
     }
