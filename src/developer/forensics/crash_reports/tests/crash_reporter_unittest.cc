@@ -41,9 +41,9 @@
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/cobalt/event.h"
 #include "src/developer/forensics/utils/cobalt/metrics.h"
+#include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/files/path.h"
 #include "src/lib/files/scoped_temp_dir.h"
-#include "src/lib/fsl/vmo/strings.h"
 #include "src/lib/fxl/strings/substitute.h"
 #include "src/lib/timekeeper/test_clock.h"
 
@@ -120,12 +120,7 @@ constexpr char kEmptyAttachmentBundleKey[] = "empty.attachment.key";
 constexpr zx::duration kSnapshotSharedRequestWindow = zx::sec(5);
 
 fuchsia_mem::Buffer BuildBuffer(const std::string& value) {
-  fsl::SizedVmo vmo;
-  FX_CHECK(fsl::VmoFromString(value, &vmo));
-  return fuchsia_mem::Buffer({
-      .vmo = std::move(vmo.vmo()),
-      .size = vmo.size(),
-  });
+  return BufferFromString(value).value();
 }
 
 Attachment BuildAttachment(const std::string& key, const std::string& value) {

@@ -8,8 +8,8 @@
 #include <lib/fit/result.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/diagnostics/fidl_log_message_parser/test_support.h"
-#include "src/lib/fsl/vmo/strings.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace forensics {
@@ -31,10 +31,8 @@ std::vector<fuchsia_diagnostics::FormattedContent> ToVmo(const std::vector<std::
   std::vector<fuchsia_diagnostics::FormattedContent> json_batch_vmo;
   json_batch_vmo.reserve(json_batch.size());
   for (const std::string& json_chunk : json_batch) {
-    fsl::SizedVmo vmo;
-    FX_CHECK(fsl::VmoFromString(json_chunk, &vmo));
-    fuchsia_mem::Buffer buffer(std::move(vmo.vmo()), vmo.size());
-    json_batch_vmo.push_back(fuchsia_diagnostics::FormattedContent::WithJson(std::move(buffer)));
+    json_batch_vmo.push_back(
+        fuchsia_diagnostics::FormattedContent::WithJson(BufferFromString(json_chunk).value()));
   }
   return json_batch_vmo;
 }

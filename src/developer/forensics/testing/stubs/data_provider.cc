@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 
+#include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/fsl/vmo/strings.h"
 
 namespace forensics {
@@ -40,14 +41,9 @@ feedback::Annotations BuildFeedbackAnnotations(
 }
 
 Attachment BuildAttachment(const std::string& key) {
-  fsl::SizedVmo sized_vmo;
-  FX_CHECK(fsl::VmoFromString("", &sized_vmo));
   return Attachment{{
       .key = key,
-      .value = fuchsia_mem::Buffer{{
-          .vmo = std::move(sized_vmo.vmo()),
-          .size = sized_vmo.size(),
-      }},
+      .value = BufferFromString("").value(),
   }};
 }
 

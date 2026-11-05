@@ -46,8 +46,8 @@ source_set("reporter") {
     "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/utils:vmo",
     "//src/lib/files",
-    "//src/lib/fsl",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]

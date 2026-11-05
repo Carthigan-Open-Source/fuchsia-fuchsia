@@ -18,8 +18,8 @@
 
 #include "src/developer/forensics/feedback/config.h"
 #include "src/developer/forensics/utils/errors.h"
+#include "src/developer/forensics/utils/vmo.h"
 #include "src/lib/files/file.h"
-#include "src/lib/fsl/vmo/strings.h"
 
 namespace forensics {
 namespace last_reboot {
@@ -81,12 +81,12 @@ fuchsia_feedback::CrashReport CreateCrashReport(
   std::string reboot_log_str = reboot_log.RebootLogStr();
 
   // Build the crash report attachments.
-  fsl::SizedVmo vmo;
-  if (fsl::VmoFromString(redactor->Redact(reboot_log_str), &vmo)) {
+  if (zx::result<fuchsia_mem::Buffer> buffer = BufferFromString(redactor->Redact(reboot_log_str));
+      buffer.is_ok()) {
     std::vector<fuchsia_feedback::Attachment> attachments;
     attachments.emplace_back(fuchsia_feedback::Attachment({
         .key = "reboot_crash_log",
-        .value = fuchsia_mem::Buffer(std::move(vmo.vmo()), vmo.size()),
+        .value = std::move(*buffer),
     }));
     report.attachments(std::move(attachments));
   }
