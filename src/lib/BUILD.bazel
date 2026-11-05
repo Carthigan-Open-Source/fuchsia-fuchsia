@@ -12,6 +12,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/lib/containers/cpp:host_tests",
         "//src/lib/fidl/c/walker_tests:fidl-walker-host-tests_host_test",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_host_test",
         "//src/lib/fuchsia-emulated-handle:fuchsia-emulated-handle-shutdown-test",
@@ -42,6 +43,7 @@ test_suite(
         "//src/lib/backoff:backoff_tests",
         "//src/lib/callback:callback_tests",
         "//src/lib/captive-thread:tests",
+        "//src/lib/containers/cpp:tests",
         "//src/lib/cstringify:cstringify-test",
         "//src/lib/debug/test:backtrace-request-integration-test-pkg",
         "//src/lib/debug/test:backtrace-request-test-pkg",
