@@ -3448,4 +3448,48 @@ TEST(PtraceTest, SigkillAtSyscallEnterAbortsSyscall) {
   EXPECT_EQ(read(read_fd.get(), &buf, 1), 0);
 }
 
+TEST(PtraceTest, SeizeOptionsValidation) {
+  int notify_pipe[2];
+  ASSERT_THAT(pipe(notify_pipe), SyscallSucceeds());
+  fbl::unique_fd read_fd(notify_pipe[0]);
+  fbl::unique_fd write_fd(notify_pipe[1]);
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    write_fd.reset();
+    char c = 0;
+    ASSERT_THAT(read(read_fd.get(), &c, 1), SyscallSucceedsWithValue(1));
+    _exit(0);
+  });
+  read_fd.reset();
+
+  // Option validation precedes the same-thread-group EPERM check.
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, getpid(), 0, ~0UL), SyscallFailsWithErrno(EIO));
+
+  // Unknown option bits must be rejected with EIO before attaching to the tracee.
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0x80000000UL), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, ~0UL), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallFailsWithErrno(ESRCH));
+
+#if defined(__LP64__)
+  // Non-zero high bits must be rejected with EIO rather than truncated away.
+  EXPECT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 1UL << 32), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallFailsWithErrno(ESRCH));
+#endif
+
+  // A subsequent PTRACE_SEIZE with valid options must attach and apply the options.
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, PTRACE_O_TRACEEXIT), SyscallSucceeds());
+  ASSERT_THAT(write(write_fd.get(), "x", 1), SyscallSucceedsWithValue(1));
+
+  int status = 0;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status));
+  EXPECT_EQ(status >> 8, (SIGTRAP | (PTRACE_EVENT_EXIT << 8)));
+
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace

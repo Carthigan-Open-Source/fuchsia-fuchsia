@@ -1153,27 +1153,22 @@ pub fn ptrace_attach(
 ) -> Result<SyscallResult, Errno> {
     let tracee = pid.get_task()?;
 
+    let options = if attach_type == PtraceAttachType::Seize {
+        // When seizing, |data| should be used as the options bitmask.
+        let bits = u32::try_from(data.ptr()).map_err(|_| errno!(EIO))?;
+        PtraceOptions::from_bits(bits).ok_or_else(|| errno!(EIO))?
+    } else {
+        PtraceOptions::empty()
+    };
+
     if tracee.thread_group == current_task.thread_group || tracee.mm().is_err() {
         return error!(EPERM);
     }
-
     current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
     let tracer_task = Arc::downgrade(&current_task.task);
-    do_attach(
-        current_task.thread_group(),
-        tracer_task,
-        &tracee,
-        attach_type,
-        PtraceOptions::empty(),
-    )?;
+    do_attach(current_task.thread_group(), tracer_task, &tracee, attach_type, options)?;
     if attach_type == PtraceAttachType::Attach {
         send_standard_signal(&tracee, SignalInfo::kernel(SIGSTOP));
-    } else if attach_type == PtraceAttachType::Seize {
-        // When seizing, |data| should be used as the options bitmask.
-        let mut state = tracee.write();
-        if let Some(ptrace) = &mut state.ptrace {
-            ptrace.set_options_from_bits(data.ptr() as u32)?;
-        }
     }
     Ok(starnix_syscalls::SUCCESS)
 }
