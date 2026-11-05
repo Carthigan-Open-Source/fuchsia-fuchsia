@@ -236,6 +236,18 @@ def _link_directory_executables(bin_dir: Path, pkg_dir: Path) -> None:
             _force_symlink(bin_dir / entry.name, abs_scan_dir / entry.name)
 
 
+def _file_git_sha1(path: Path) -> str:
+    for attr in ("casfs.hash", "user.casfs.hash"):
+        try:
+            raw = os.getxattr(path, attr).decode("ascii").strip()
+            if len(raw) == 40:
+                return raw
+        except (OSError, UnicodeDecodeError):
+            pass
+    data = path.read_bytes()
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
 def generate_fx_host_tool(
     *,
     entry_point: Path,
@@ -250,6 +262,7 @@ def generate_fx_host_tool(
     fuchsia_dir: Path | None = None,
     always_build: bool = False,
     source_files: Sequence[str] | None = None,
+    source_packages: Sequence[str] | None = None,
 ) -> int:
     execroot = bazel_execroot.resolve()
     effective_fuchsia_dir = _infer_fuchsia_dir(fuchsia_dir, execroot)
@@ -484,33 +497,28 @@ def generate_fx_host_tool(
     launcher_lines.append(f'exec "${{_FX_RUNTIME_DIR}}"/{quoted_entry} "$@"')
 
     manifest_entries: dict[str, str] = {}
-    if not always_build:
-        for item in source_files or []:
-            if "=" in item:
-                rel_path, target = item.split("=", 1)
-            else:
-                rel_path, target = item, item
-            if rel_path.startswith(
-                (
-                    "../",
-                    "out/",
-                    "bazel-out/",
-                    "external/",
-                    "prebuilt/",
-                    "prebuilt_out/",
-                    "third_party/",
-                )
-            ):
-                continue
-            target_path = (
-                Path(target)
-                if Path(target).is_absolute()
-                else execroot / target
+    for item in source_files or []:
+        if "=" in item:
+            rel_path, target = item.split("=", 1)
+        else:
+            rel_path, target = item, item
+        if rel_path.startswith(
+            (
+                "../",
+                "out/",
+                "bazel-out/",
+                "external/",
+                "prebuilt/",
+                "prebuilt_out/",
+                "third_party/",
             )
-            if target_path.is_file() and rel_path not in manifest_entries:
-                manifest_entries[rel_path] = hashlib.sha256(
-                    target_path.read_bytes()
-                ).hexdigest()
+        ):
+            continue
+        target_path = (
+            Path(target) if Path(target).is_absolute() else execroot / target
+        )
+        if target_path.is_file() and rel_path not in manifest_entries:
+            manifest_entries[rel_path] = _file_git_sha1(target_path)
 
     manifest_lines = [
         f"{h}  {path}" for path, h in sorted(manifest_entries.items())
@@ -519,6 +527,19 @@ def generate_fx_host_tool(
         (output_runtime_dir / "sources.manifest").write_text(
             "\n".join(manifest_lines) + "\n", encoding="utf-8"
         )
+
+    if source_packages:
+        pkg_manifest_lines = []
+        for pkg in sorted(set(source_packages)):
+            pkg_clean = pkg.strip("/")
+            if pkg_clean:
+                pkg_manifest_lines.append(f"{pkg_clean}/BUILD.bazel")
+            else:
+                pkg_manifest_lines.append("BUILD.bazel")
+        if pkg_manifest_lines:
+            (output_runtime_dir / "packages.manifest").write_text(
+                "\n".join(pkg_manifest_lines) + "\n", encoding="utf-8"
+            )
 
     output_launcher.parent.mkdir(parents=True, exist_ok=True)
     output_launcher.write_text("\n".join(launcher_lines) + "\n")
@@ -570,6 +591,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         type=str,
         help="Workspace-relative source files to include in sources.manifest (format: [rel_path=]path)",
+    )
+    parser.add_argument(
+        "--source-package",
+        action="append",
+        default=[],
+        dest="source_packages",
+        help="Transitive Bazel package path containing a BUILD.bazel file.",
     )
     args = parser.parse_args(argv)
 
@@ -633,6 +661,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fuchsia_dir=args.fuchsia_dir,
         always_build=args.always_build,
         source_files=args.source_file,
+        source_packages=args.source_packages,
     )
 
 

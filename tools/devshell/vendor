@@ -50,8 +50,13 @@ function main {
   elif [[ ${_v_rc} -eq 0 ]]; then
     local -a _v_fields
     mapfile -t _v_fields <<< "${_v_lines}"
-    _fx_apply_prebuilt_paths "$([[ "${_v_fields[2]:-false}" == "true" ]] && echo 1 || echo 0)"
+    if [[ -n "${_v_fields[0]:-}" ]]; then
+      _fx_registry_log "lookup 'vendor ${vendor_name} ${command_name}': found in vendor '${vendor_name}' registry (mode=target, target=${_v_fields[0]})"
+    else
+      _fx_registry_log "lookup 'vendor ${vendor_name} ${command_name}': found in vendor '${vendor_name}' registry (mode=script, script=${_v_fields[1]:-})"
+    fi
     fx-ensure-registered-host-tool "${command_name}" "${vendor_name}" "${_v_fields[0]:-}" "${_v_fields[1]:-}" || return $?
+    _fx_apply_prebuilt_paths "$([[ "${_v_fields[2]:-false}" == "true" ]] && echo 1 || echo 0)"
     local _v_raw_cmd
     _v_raw_cmd="$(_find_registered_executable_from_entry "${command_name}" "${_v_fields[0]:-}" "${_v_fields[1]:-}" "${vendor_name}")"
     if [[ -n "${_v_raw_cmd}" ]]; then
@@ -62,6 +67,13 @@ function main {
   else
     _fx_apply_prebuilt_paths 1
     command_path="$(commands vendor "${vendor_name}" "${command_name}")"
+    if [[ -n "${command_path}" ]]; then
+      if _fx_registry_log_enabled; then
+        _fx_registry_log "lookup 'vendor ${vendor_name} ${command_name}': not in vendor '${vendor_name}' registry; falling back to legacy vendor path $(_relative "${command_path%%$'\n'*}")"
+      fi
+    else
+      _fx_registry_log "lookup 'vendor ${vendor_name} ${command_name}': not found in vendor '${vendor_name}' registry or legacy paths"
+    fi
     # expand metadata if it's a "*.fx" file
     command_path=( $(find_exec_from_path "${command_path}") )
   fi

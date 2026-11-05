@@ -37,6 +37,7 @@ Global fx options: fx [OPTION] ${cmd} ...
   -x                               Print commands and their arguments as they are executed.
   -xx                              Print extra logging of the fx tool itself (implies -x)
   --no-build                       Skip building registered Bazel/GN host tools; fail if missing.
+  --build                          Force building registered Bazel host tools on invocation.
   --invoker=INVOKER                Override the command invoker for metrics and logging.
 END
   if [[ -n "$(list_optional_features)" ]]; then
@@ -184,7 +185,7 @@ END
 
 function usage {
   cat <<END
-usage: fx [--dir BUILD_DIR] [-t DEVICE_NAME] [-i] [-x] [--no-build] COMMAND [...]
+usage: fx [--dir BUILD_DIR] [-t DEVICE_NAME] [-i] [-x] [--build|--no-build] COMMAND [...]
 END
   shorthelp
 }
@@ -416,6 +417,11 @@ while [[ $# -ne 0 ]]; do
       ;;
     --no-build)
       export FX_NO_BUILD_HOST_TOOL=1
+      unset FX_FORCE_BUILD_HOST_TOOL FX_FORCE_BUILD
+      ;;
+    --build)
+      export FX_FORCE_BUILD_HOST_TOOL=1
+      unset FX_NO_BUILD_HOST_TOOL FX_NO_BUILD
       ;;
     --)
       shift
@@ -495,8 +501,8 @@ elif [[ ${_dispatch_rc} -eq 0 ]]; then
     if [[ ${_ensure_rc} -ne 0 ]]; then
       if [[ "${FX_NO_BUILD_HOST_TOOL:-0}" != "1" ]]; then
         for _sub_arg in "${@:2}"; do
-          if [[ "${_sub_arg}" == "--no-build" ]]; then
-            fx-warn "Note: '--no-build' is a global fx option and must precede '${command_name}': fx --no-build ${command_name} ..."
+          if [[ "${_sub_arg}" == "--no-build" || "${_sub_arg}" == "--build" ]]; then
+            fx-warn "Note: '${_sub_arg}' is a global fx option and must precede '${command_name}': fx ${_sub_arg} ${command_name} ..."
             break
           fi
         done

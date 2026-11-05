@@ -26,6 +26,101 @@ FxHostToolInfo = provider(
     },
 )
 
+_FxHostToolSourcesInfo = provider(
+    doc = "Transitive source files and package paths for an `fx_host_tool` target.",
+    fields = {
+        "source_files": "depset of source File objects in the main workspace.",
+        "packages": "depset of main-workspace package path strings.",
+    },
+)
+
+# Attributes to skip when walking the dependency graph (see //build/bazel/aspects:utils.bzl).
+_IGNORED_ATTR_NAMES = ("disable_build_flags",)
+
+def _is_main_repo_source_file(f):
+    if not f.is_source:
+        return False
+    if f.owner and f.owner.workspace_name != "":
+        return False
+    short = f.short_path
+    if short.startswith("../") or short.startswith("prebuilt/"):
+        return False
+    if short == "third_party" or short.startswith("third_party/"):
+        return False
+    return True
+
+def _is_third_party_or_prebuilt(pkg):
+    return (
+        pkg == "third_party" or
+        pkg.startswith("third_party/") or
+        pkg == "prebuilt" or
+        pkg.startswith("prebuilt/")
+    )
+
+def _fx_host_tool_sources_aspect_impl(target, ctx):
+    # Short-circuit external, prebuilt, and third_party subgraphs.
+    if target.label.workspace_name != "" or _is_third_party_or_prebuilt(target.label.package):
+        return [
+            _FxHostToolSourcesInfo(
+                source_files = depset(),
+                packages = depset(),
+            ),
+        ]
+
+    direct_files = []
+    direct_pkgs = [target.label.package]
+
+    # Collect source files from default outputs if any are direct sources.
+    if DefaultInfo in target:
+        for f in target[DefaultInfo].files.to_list():
+            if _is_main_repo_source_file(f):
+                direct_files.append(f)
+
+    # Collect direct files declared on the rule's public attributes.
+    if hasattr(ctx, "rule") and hasattr(ctx.rule, "files"):
+        for attr_name in dir(ctx.rule.files):
+            if attr_name.startswith("_") or attr_name in _IGNORED_ATTR_NAMES:
+                continue
+            for f in getattr(ctx.rule.files, attr_name):
+                if _is_main_repo_source_file(f):
+                    direct_files.append(f)
+
+    transitive_files = []
+    transitive_pkgs = []
+
+    if hasattr(ctx, "rule") and hasattr(ctx.rule, "attr"):
+        for attr_name in dir(ctx.rule.attr):
+            if attr_name.startswith("_") or attr_name in _IGNORED_ATTR_NAMES:
+                continue
+            val = getattr(ctx.rule.attr, attr_name)
+            if type(val) == "list":
+                deps = val
+            elif type(val) == "Target":
+                deps = [val]
+            elif type(val) == "dict":
+                # In Bazel, only keys in label_keyed_string_dict can be Targets.
+                deps = val.keys()
+            else:
+                deps = []
+            for dep in deps:
+                if type(dep) == "Target" and _FxHostToolSourcesInfo in dep:
+                    info = dep[_FxHostToolSourcesInfo]
+                    transitive_files.append(info.source_files)
+                    transitive_pkgs.append(info.packages)
+
+    return [
+        _FxHostToolSourcesInfo(
+            source_files = depset(direct = direct_files, transitive = transitive_files),
+            packages = depset(direct = direct_pkgs, transitive = transitive_pkgs),
+        ),
+    ]
+
+_fx_host_tool_sources_aspect = aspect(
+    implementation = _fx_host_tool_sources_aspect_impl,
+    attr_aspects = ["*"],
+    doc = "Walks transitive dependencies to collect all main-repo source files and package paths.",
+)
+
 def _fx_host_tool_bundle_impl(ctx):
     tool_name = ctx.attr.tool_name or ctx.attr.name
     out_prefix = (ctx.attr.name + "/") if ctx.attr.name != tool_name else ""
@@ -111,6 +206,19 @@ def _fx_host_tool_bundle_impl(ctx):
                 if not is_raw_source:
                     has_compiled_deps = True
 
+    # Compiled targets (such as cc_binary and rustc_binary) do not expose their
+    # compile-time source inputs (.cc, .h, .rs, .fidl) or transitive BUILD.bazel
+    # packages in DefaultInfo.default_runfiles. Collect them via
+    # _fx_host_tool_sources_aspect so generate_fx_host_tool.py can emit complete
+    # sources.manifest and packages.manifest files for warm-run staleness checks.
+    aspect_source_depsets = []
+    aspect_pkg_depsets = []
+    all_aspect_targets = [ctx.attr.binary] + ctx.attr.data + ctx.attr.runtime_tools
+    for t in all_aspect_targets:
+        if _FxHostToolSourcesInfo in t:
+            aspect_source_depsets.append(t[_FxHostToolSourcesInfo].source_files)
+            aspect_pkg_depsets.append(t[_FxHostToolSourcesInfo].packages)
+
     direct_inputs = list(runtime_tool_files) + list(ctx.files._python_modules) + [entry_point]
     if binary_runfiles_manifest:
         direct_inputs.append(binary_runfiles_manifest)
@@ -118,7 +226,7 @@ def _fx_host_tool_bundle_impl(ctx):
         direct_inputs.append(binary_repo_mapping_manifest)
     inputs = depset(
         direct = direct_inputs,
-        transitive = [binary_info.files, merged_runfiles.files],
+        transitive = [binary_info.files, merged_runfiles.files] + aspect_source_depsets,
     ).to_list()
 
     args = [
@@ -131,6 +239,14 @@ def _fx_host_tool_bundle_impl(ctx):
         args.append("--always-build")
     if binary_runfiles_manifest:
         args.append("--entry-runfiles-manifest=%s" % binary_runfiles_manifest.path)
+
+    all_packages = depset(
+        direct = [ctx.label.package] if ctx.label.workspace_name == "" else [],
+        transitive = aspect_pkg_depsets,
+    ).to_list()
+    for pkg in sorted(all_packages):
+        if not _is_third_party_or_prebuilt(pkg):
+            args.append("--source-package=%s" % pkg)
 
     extra_runfile_depsets = (
         [depset(ctx.files.data)] +
@@ -148,8 +264,9 @@ def _fx_host_tool_bundle_impl(ctx):
         args.append("--data-runfile=%s=%s" % (short_path, exec_path))
     args.extend(runtime_tool_args)
 
+    python_module_files = {f: True for f in ctx.files._python_modules}
     for f in inputs:
-        if f.is_source:
+        if f not in python_module_files and _is_main_repo_source_file(f):
             args.append("--source-file=%s=%s" % (f.short_path, f.path))
 
     generate_python_build_action(
@@ -187,6 +304,7 @@ fx_host_tool_bundle = rule(
         "binary": attr.label(
             mandatory = True,
             allow_files = True,
+            aspects = [_fx_host_tool_sources_aspect],
             doc = "Executable target or single-file script/binary to wrap.",
         ),
         "tool_name": attr.string(
@@ -200,11 +318,13 @@ fx_host_tool_bundle = rule(
         "data": attr.label_list(
             default = [],
             allow_files = True,
+            aspects = [_fx_host_tool_sources_aspect],
             doc = "Additional runtime data files exposed in runfiles.",
         ),
         "runtime_tools": attr.label_list(
             default = [],
             allow_files = True,
+            aspects = [_fx_host_tool_sources_aspect],
             doc = "Executable, `cipd_prebuilt_file`, or `cipd_prebuilt_directory` targets added to `PATH` at launch time.",
         ),
         "_generator_script": attr.label(
@@ -233,7 +353,7 @@ def fx_host_tool(
 
     Produces:
       - `<tool_name>` (executable launcher script)
-      - `<tool_name>.runtime/` (TreeArtifact with staged runtime, runfiles,
+      - `<tool_name>.runtime_dir/` (TreeArtifact with staged runtime, runfiles,
         and `sources.manifest` for fast staleness checks)
 
     For Python (`.py`) or shell (`.sh`) scripts that require Bazel `deps`,
@@ -245,7 +365,7 @@ def fx_host_tool(
         `go_binary`, `py_binary`, `sh_binary`, or `cipd_prebuilt_file`).
       data: Additional runtime data files/targets.
       runtime_tools: Other host tool executable targets required at runtime
-        (staged into `<tool_name>.runtime/bin/` and prepended to `PATH`).
+        (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).
       tool_name: Override output launcher name (defaults to `name`).
       visibility: Standard Bazel visibility.
       testonly: Standard Bazel testonly flag.
@@ -282,7 +402,7 @@ def fx_script_host_tool(
       - Use `fx_script_host_tool` when a Python or shell script needs Bazel
         `deps` (e.g., `py_library`), `data` runfiles, or `runtime_tools`
         (such as CIPD prebuilts or other `fx_host_tool` targets) staged into a
-        hermetic `<tool_name>.runtime/` bundle.
+        hermetic `<tool_name>.runtime_dir/` bundle.
 
     Args:
       name: Target name.
@@ -291,7 +411,7 @@ def fx_script_host_tool(
       deps: Library dependencies when `script` is a `.py` or `.sh` file.
       data: Additional runtime data files/targets.
       runtime_tools: Other host tool executable targets required at runtime
-        (staged into `<tool_name>.runtime/bin/` and prepended to `PATH`).
+        (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).
       tool_name: Override output launcher name (defaults to `name`).
       visibility: Standard Bazel visibility.
       testonly: Standard Bazel testonly flag.

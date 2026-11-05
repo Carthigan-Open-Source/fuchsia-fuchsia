@@ -63,6 +63,27 @@ function fx-ensure-prebuilt {
   return 0
 }
 
+function _relative {
+  local -r cmd="$1"
+  if [[ "${cmd}" == *"${FUCHSIA_DIR}"* ]]; then
+    echo "//${cmd#${FUCHSIA_DIR}/}"
+  else
+    echo "${cmd}"
+  fi
+}
+
+function _fx_registry_log_enabled {
+  [[ -n "${FX_OUTPUT_REGISTRY_ACTIONS:-}" && \
+     "${FX_OUTPUT_REGISTRY_ACTIONS}" != "0" && \
+     "${FX_OUTPUT_REGISTRY_ACTIONS}" != "false" ]]
+}
+
+function _fx_registry_log {
+  if _fx_registry_log_enabled; then
+    printf '[fx-registry] %s\n' "$*" >&2
+  fi
+}
+
 function _fx_all_prebuilt_paths {
   local -r var="PREBUILT_""ALL_PATHS"
   printf '%s' "${!var:-}"
@@ -99,15 +120,6 @@ function is_registered_host_tool {
   local -r cmd_name="$1"
   local -r vendor="${2:-}"
   _get_registered_host_tool_lines "${cmd_name}" "${vendor}" >/dev/null 2>&1
-}
-
-function _registered_host_tool_registry_file {
-  local -r vendor="${1:-}"
-  if [[ -n "${vendor}" ]]; then
-    echo "${FUCHSIA_DIR}/vendor/${vendor}/scripts/devshell/fx_host_tools.json"
-  else
-    echo "${FUCHSIA_DIR}/tools/devshell/fx_host_tools.json"
-  fi
 }
 
 function _get_registered_host_tool_lines {
@@ -202,6 +214,16 @@ function get_registered_host_tool_script {
   return 1
 }
 
+function _registered_host_tool_install_dir {
+  local -r vendor="${1:-}"
+  local -r out_root="${FUCHSIA_OUT_DIR:-${FUCHSIA_DIR}/out}"
+  if [[ -n "${vendor}" ]]; then
+    echo "${out_root}/_fx_host_tools/vendor/${vendor}"
+  else
+    echo "${out_root}/_fx_host_tools"
+  fi
+}
+
 function get_registered_host_tool_install_path {
   local -r cmd_name="$1"
   local -r vendor="${2:-}"
@@ -232,9 +254,8 @@ function get_registered_host_tool_install_path {
     return 0
   fi
   [[ -n "${target}" ]] || return 1
-  fx-build-dir-if-present || return 1
-  [[ -n "${FUCHSIA_BUILD_DIR:-}" && -d "${FUCHSIA_BUILD_DIR}" ]] || return 1
-  echo "${FUCHSIA_BUILD_DIR}/host-tools/${cmd_name}"
+  local -r install_dir="$(_registered_host_tool_install_dir "${vendor}")"
+  echo "${install_dir}/${cmd_name}"
 }
 
 function list_registered_host_tools {
@@ -331,10 +352,13 @@ function resolve_fx_command_dispatch {
   local out_str="" rc=0
   out_str="$(_fx_cli_locator "${args[@]}")" || rc=$?
   if [[ ${rc} -eq 127 ]]; then
-    local legacy_cmd
+    local legacy_cmd is_ht=0
     if [[ -n "${req_vendor}" ]]; then
       legacy_cmd="$(commands vendor "${req_vendor}" "${cmd_name}")"
       if [[ -n "${legacy_cmd}" ]]; then
+        if _fx_registry_log_enabled; then
+          _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy vendor path $(_relative "${legacy_cmd%%$'\n'*}")"
+        fi
         printf 'legacy\n%s\n\n%s\n1\n' "${req_vendor}" "${legacy_cmd%%$'\n'*}"
         return 0
       fi
@@ -342,21 +366,31 @@ function resolve_fx_command_dispatch {
       legacy_cmd="$(commands "${cmd_name}")"
       if [[ -z "${legacy_cmd}" ]]; then
         legacy_cmd="$(find_host_tools "${cmd_name}")"
+        is_ht=1
       fi
       if [[ -n "${legacy_cmd}" ]]; then
+        if _fx_registry_log_enabled; then
+          if [[ ${is_ht} -eq 1 ]]; then
+            _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy host-tools binary $(_relative "${legacy_cmd%%$'\n'*}")"
+          else
+            _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy path $(_relative "${legacy_cmd%%$'\n'*}")"
+          fi
+        fi
         printf 'legacy\n\n\n%s\n1\n' "${legacy_cmd%%$'\n'*}"
         return 0
       fi
     fi
+    _fx_registry_log "lookup '${cmd_name}': not found in registry or legacy paths"
     return 1
   elif [[ ${rc} -eq 2 ]]; then
     return 2
   elif [[ ${rc} -ne 0 || -z "${out_str}" ]]; then
+    _fx_registry_log "lookup '${cmd_name}': not found in registry or legacy paths"
     return 1
   fi
   mapfile -t out_lines <<< "${out_str}"
 
-  local kind="" vendor="" target="" script="" exec_path="" inject="1" category="" summary=""
+  local kind="" vendor="" target="" script="" exec_path="" inject="1" category="" summary="" mode=""
   local line
   for line in "${out_lines[@]}"; do
     case "${line}" in
@@ -368,16 +402,40 @@ function resolve_fx_command_dispatch {
       INJECT_PREBUILT_PATHS=*) inject="${line#INJECT_PREBUILT_PATHS=}" ;;
       CATEGORY=*) category="${line#CATEGORY=}" ;;
       SUMMARY=*) summary="${line#SUMMARY=}" ;;
+      MODE=*) mode="${line#MODE=}" ;;
     esac
   done
 
   if [[ "${kind}" == "not_found" ]]; then
+    _fx_registry_log "lookup '${cmd_name}': not found in registry or legacy paths"
     return 1
   fi
 
   if [[ "${kind}" == "registered_script" || "${kind}" == "registered_target" ]]; then
+    if [[ -n "${vendor}" ]]; then
+      if [[ "${kind}" == "registered_target" ]]; then
+        _fx_registry_log "lookup '${cmd_name}': found in vendor '${vendor}' registry (mode=target, target=${target})"
+      else
+        _fx_registry_log "lookup '${cmd_name}': found in vendor '${vendor}' registry (mode=script, script=${script})"
+      fi
+    else
+      if [[ "${kind}" == "registered_target" ]]; then
+        _fx_registry_log "lookup '${cmd_name}': found in core registry (mode=target, target=${target})"
+      else
+        _fx_registry_log "lookup '${cmd_name}': found in core registry (mode=script, script=${script})"
+      fi
+    fi
     printf 'registered\n%s\n%s\n%s\n%s\n%s\n%s\n' "${vendor}" "${target}" "${script}" "${inject}" "${category}" "${summary}"
   else
+    if _fx_registry_log_enabled; then
+      if [[ -n "${vendor}" ]]; then
+        _fx_registry_log "lookup '${cmd_name}': not in vendor registry; falling back to legacy vendor path $(_relative "${exec_path}")"
+      elif [[ "${kind}" == "legacy_host_tool" || "${mode:-}" == "legacy_host_tool" ]]; then
+        _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy host-tools binary $(_relative "${exec_path}")"
+      else
+        _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy path $(_relative "${exec_path}")"
+      fi
+    fi
     printf 'legacy\n%s\n\n%s\n1\n' "${vendor}" "${exec_path}"
   fi
   return 0
@@ -404,9 +462,7 @@ function _find_registered_executable_from_entry {
     return $?
   fi
   if [[ -n "${target}" ]]; then
-    fx-build-dir-if-present || return 1
-    [[ -n "${FUCHSIA_BUILD_DIR:-}" && -d "${FUCHSIA_BUILD_DIR}" ]] || return 1
-    local registered_path="${FUCHSIA_BUILD_DIR}/host-tools/${cmd_name}"
+    local registered_path="$(_registered_host_tool_install_dir "${vendor}")/${cmd_name}"
     printf '%s\n' "${registered_path}"
     [[ -x "${registered_path}" ]]
     return $?
@@ -414,60 +470,61 @@ function _find_registered_executable_from_entry {
   return 1
 }
 
+function _fx_cli_builder {
+  local -r builder_py="${FUCHSIA_DIR}/tools/devshell/fx_cli/builder.py"
+  [[ -f "${builder_py}" ]] || return 127
+  local py
+  py="$(_fx_ensure_python3_bin)" || return 1
+  "${py}" "${builder_py}" --fuchsia-dir "${FUCHSIA_DIR}" "$@"
+}
+
 function fx-ensure-registered-host-tool {
   local -r cmd_name="$1"
   local -r vendor="${2:-}"
   local target="${3:-}"
-  local script="${4:-}"
-  local kind=""
-
-  if [[ -n "${script}" ]]; then
-    kind="registered_script"
-  elif [[ -n "${target}" ]]; then
-    kind="registered_target"
-  else
-    local -a args=("resolve" "${cmd_name}")
-    if [[ -n "${vendor}" ]]; then
-      args+=("--vendor" "${vendor}")
-    fi
-    local -a out_lines=()
-    local out_str="" rc=0
-    out_str="$(_fx_cli_locator "${args[@]}")" || rc=$?
-    if [[ ${rc} -eq 2 ]]; then
-      return 2
-    elif [[ ${rc} -ne 0 || -z "${out_str}" ]]; then
-      return 1
-    fi
-    mapfile -t out_lines <<< "${out_str}"
-    for line in "${out_lines[@]}"; do
-      case "${line}" in
-        KIND=*) kind="${line#KIND=}" ;;
-        TARGET=*) target="${line#TARGET=}" ;;
-        SCRIPT=*) script="${line#SCRIPT=}" ;;
-      esac
-    done
+  local script_rel="${4:-}"
+  if [[ -z "${target}" && -z "${script_rel}" ]]; then
+    local lines
+    lines="$(_get_registered_host_tool_lines "${cmd_name}" "${vendor}")" || return $?
+    local -a fields
+    mapfile -t fields <<< "${lines}"
+    target="${fields[0]:-}"
+    script_rel="${fields[1]:-}"
   fi
-
-  if [[ "${kind}" == "registered_script" ]]; then
-    local clean_script="${script#@//}"
+  if [[ -n "${script_rel}" ]]; then
+    local clean_script="${script_rel#@//}"
     clean_script="${clean_script#//}"
     local script_path="${FUCHSIA_DIR}/${clean_script}"
     if [[ "${script_path}" == *.py ]]; then
+      if [[ ! -f "${script_path}" ]]; then
+        fx-error "Registered script '${script_rel}' for '${cmd_name}' does not exist at ${script_path}"
+        return 1
+      fi
       _fx_ensure_python3_bin >/dev/null || return $?
-      [[ -f "${script_path}" ]] || return 1
+      _fx_registry_log "skip build '${cmd_name}': script mode, running $(_relative "${script_path}") directly"
       return 0
     fi
-    [[ -x "${script_path}" ]] || return 1
+    if [[ ! -x "${script_path}" ]]; then
+      fx-error "Registered script '${script_rel}' for '${cmd_name}' is missing or not executable at ${script_path}"
+      return 1
+    fi
+    _fx_registry_log "skip build '${cmd_name}': script mode, running $(_relative "${script_path}") directly"
     return 0
   fi
 
-  if [[ "${kind}" == "registered_target" ]]; then
-    if ! fx-build-dir-if-present || [[ -z "${FUCHSIA_BUILD_DIR:-}" || ! -d "${FUCHSIA_BUILD_DIR}" ]]; then
-      fx-error "No build directory found. Run 'fx set' first."
-      return 1
+  if [[ -n "${target}" ]]; then
+    local -a builder_args=(--target "${target}")
+    if fx-build-dir-if-present && [[ -n "${FUCHSIA_BUILD_DIR:-}" ]]; then
+      [[ "${FUCHSIA_BUILD_DIR:0:1}" != "/" ]] && FUCHSIA_BUILD_DIR="${FUCHSIA_DIR}/${FUCHSIA_BUILD_DIR}"
+      builder_args+=(--build-dir "${FUCHSIA_BUILD_DIR}")
     fi
-    return 0
+    if [[ -n "${vendor}" ]]; then
+      builder_args+=(--vendor "${vendor}")
+    fi
+    _fx_cli_builder "${builder_args[@]}" "${cmd_name}" >/dev/null
+    return $?
   fi
+
   return 1
 }
 
@@ -517,15 +574,6 @@ function get_prebuilts_from_metadata {
   [[ -f "${metadata_file}" ]] || return 0
 
   _get_metadata_values PREBUILTS "${metadata_file}" empty | tr -s '[:space:],;' '\n'
-}
-
-function _relative {
-  cmd="$1"
-  if [[ "${cmd}" == *"${FUCHSIA_DIR}"* ]]; then
-    echo "//${cmd#${FUCHSIA_DIR}/}"
-  else
-    echo "${cmd}"
-  fi
 }
 
 function find_executable {

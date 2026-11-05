@@ -12,6 +12,7 @@ filegroup(
     name = "runtime_files",
     srcs = [
         "__init__.py",
+        "builder.py",
         "locator.py",
         "registry.py",
     ],
@@ -54,6 +55,20 @@ host_py_test(
     data = [":registry"],
     imports = ["."],
     main = "locator_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__subpackages__"],
+)
+
+host_py_test(
+    name = "builder_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "builder_test.py",
+        "registry.py",
+    ],
+    imports = ["."],
+    main = "builder_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )

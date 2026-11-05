@@ -332,8 +332,22 @@ def compute_isolated_path(
     return ":".join(result)
 
 
+def _normalize_build_dir(
+    fuchsia_dir: Path, raw_build_dir: str | None
+) -> Path | None:
+    if not raw_build_dir:
+        return None
+    cleaned = raw_build_dir.strip()
+    if cleaned.startswith("//"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return None
+    bpath = Path(cleaned)
+    return bpath if bpath.is_absolute() else (fuchsia_dir / bpath)
+
+
 def _cmd_resolve(args: argparse.Namespace, fuchsia_dir: Path) -> int:
-    build_dir = Path(args.build_dir) if args.build_dir else None
+    build_dir = _normalize_build_dir(fuchsia_dir, args.build_dir)
     res = resolve_command(
         fuchsia_dir,
         args.command,
@@ -368,19 +382,8 @@ def _cmd_resolve(args: argparse.Namespace, fuchsia_dir: Path) -> int:
     return 0
 
 
-def _cmd_compute_path(args: argparse.Namespace) -> int:
-    new_path = compute_isolated_path(
-        inject_prebuilt_paths=args.inject_prebuilt_paths,
-        current_path=args.path,
-        prebuilt_all_paths=args.prebuilt_all_paths or "",
-        saved_prebuilt_all_paths=args.saved_prebuilt_all_paths or "",
-    )
-    print(new_path)
-    return 0
-
-
 def _cmd_help_command(args: argparse.Namespace, fuchsia_dir: Path) -> int:
-    build_dir = Path(args.build_dir) if args.build_dir else None
+    build_dir = _normalize_build_dir(fuchsia_dir, args.build_dir)
     cmd = args.command
     res = resolve_command(
         fuchsia_dir,
@@ -431,26 +434,31 @@ def _cmd_help_command(args: argparse.Namespace, fuchsia_dir: Path) -> int:
         return 0
 
     # Registered target mode
+    out_root = Path(env.get("FUCHSIA_OUT_DIR") or (fuchsia_dir / "out"))
+    vendor_name = args.vendor or res.vendor
+    vendor_sub = f"vendor/{vendor_name}" if vendor_name else ""
+    candidates = [out_root / "_fx_host_tools" / vendor_sub / cmd]
     if build_dir is not None and build_dir.is_dir():
-        candidates = [
-            fuchsia_dir / "out" / "_fx_host_tools" / cmd,
-            build_dir.parent / "_fx_host_tools" / cmd,
-            build_dir / "host-tools" / cmd,
-        ]
-        for cand in candidates:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                proc = subprocess.run(
-                    [str(cand), "--help"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc.stdout:
-                    sys.stdout.write(proc.stdout)
-                if proc.stderr:
-                    sys.stderr.write(proc.stderr)
-                return proc.returncode
+        candidates.extend(
+            [
+                build_dir.parent / "_fx_host_tools" / vendor_sub / cmd,
+                build_dir / "host-tools" / cmd,
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            proc = subprocess.run(
+                [str(cand), "--help"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+            return proc.returncode
 
     print(f"fx {cmd}: {res.summary or f'registered host tool ({res.spec})'}")
     if res.category:
@@ -458,19 +466,6 @@ def _cmd_help_command(args: argparse.Namespace, fuchsia_dir: Path) -> int:
     print(f"  Target: {res.spec}\n")
     print(f"Run fx {cmd} --help to build and view full flag documentation.")
     return 0
-
-
-def _cmd_ensure_target(args: argparse.Namespace, fuchsia_dir: Path) -> int:
-    # In CL 1, target mode execution is a stub. Full build & staging lands in CL 3.
-    res = resolve_command(
-        fuchsia_dir, args.command, vendor_name=getattr(args, "vendor", None)
-    )
-    spec = res.spec or f"//{args.command}:{args.command}"
-    print(
-        f"ERROR: Registered target host tool '{args.command}' ({spec}) requires fx_host_tool support.",
-        file=sys.stderr,
-    )
-    return 1
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -513,33 +508,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Colon-separated _FX_SAVED_PREBUILT_ALL_PATHS.",
     )
 
-    path_parser = subparsers.add_parser(
-        "compute-path",
-        help="Compute isolated or injected PATH.",
-    )
-    path_parser.add_argument(
-        "--inject-prebuilt-paths",
-        type=int,
-        choices=[0, 1],
-        required=True,
-        help="0 for isolated PATH, 1 to restore PREBUILT_ALL_PATHS.",
-    )
-    path_parser.add_argument(
-        "--path",
-        required=True,
-        help="Current PATH value.",
-    )
-    path_parser.add_argument(
-        "--prebuilt-all-paths",
-        default="",
-        help="Colon-separated PREBUILT_ALL_PATHS.",
-    )
-    path_parser.add_argument(
-        "--saved-prebuilt-all-paths",
-        default="",
-        help="Colon-separated _FX_SAVED_PREBUILT_ALL_PATHS.",
-    )
-
     help_parser = subparsers.add_parser(
         "help-command",
         help="Print help metadata for registered command.",
@@ -550,16 +518,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Vendor name if restricted to a specific vendor.",
     )
     help_parser.add_argument(
-        "--build-dir",
-        help="Fuchsia build directory path.",
-    )
-
-    ensure_parser = subparsers.add_parser(
-        "ensure-target",
-        help="Ensure registered target host tool is built and staged.",
-    )
-    ensure_parser.add_argument("command", help="Command name.")
-    ensure_parser.add_argument(
         "--build-dir",
         help="Fuchsia build directory path.",
     )
@@ -579,12 +537,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.subcommand == "resolve":
             return _cmd_resolve(args, fuchsia_dir)
-        if args.subcommand == "compute-path":
-            return _cmd_compute_path(args)
         if args.subcommand == "help-command":
             return _cmd_help_command(args, fuchsia_dir)
-        if args.subcommand == "ensure-target":
-            return _cmd_ensure_target(args, fuchsia_dir)
     except RegistryError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

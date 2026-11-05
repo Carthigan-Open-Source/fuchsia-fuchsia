@@ -21,11 +21,21 @@ if (is_host) {
       "registry.py",
     ]
   }
+
+  python_host_test("builder_test") {
+    main_source = "builder_test.py"
+    sources = [
+      "__init__.py",
+      "builder.py",
+      "registry.py",
+    ]
+  }
 }
 
 group("tests") {
   testonly = true
   deps = [
+    ":builder_test($host_toolchain)",
     ":locator_test($host_toolchain)",
     ":registry_test($host_toolchain)",
   ]

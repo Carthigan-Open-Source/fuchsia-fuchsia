@@ -244,26 +244,50 @@ class LocatorTests(unittest.TestCase):
             )
             self.assertEqual(proc_not_found.returncode, 1)
 
-    def test_ensure_target_cl1_stub(self) -> None:
-        """Verify ensure-target fails cleanly with an informative error before fx_host_tool support lands."""
-        with tempfile.TemporaryDirectory() as td:
-            fuchsia_dir = Path(td)
+            # Target command staged in out/_fx_host_tools runs --help even without .fx-build-dir or --build-dir
             self._write_registry(
                 fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json",
                 {
-                    "target-cmd": {
+                    "staged-bin": {
                         "category": "Build",
-                        "summary": "target tool",
-                        "target": "//tools/devshell/host_tools:target-cmd",
-                    }
+                        "summary": "Staged target binary",
+                        "target": "//tools/devshell:staged_bin",
+                    },
                 },
             )
-
-            proc = self._run_locator(
-                ["ensure-target", "target-cmd"], fuchsia_dir
+            self._write_exec(
+                fuchsia_dir / "out" / "_fx_host_tools" / "staged-bin",
+                "#!/bin/sh\necho 'usage: fx staged-bin [--help]'\n",
             )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("requires fx_host_tool support", proc.stderr)
+            proc_staged = self._run_locator(
+                ["help-command", "staged-bin"], fuchsia_dir
+            )
+            self.assertEqual(proc_staged.returncode, 0, msg=proc_staged.stderr)
+            self.assertIn("usage: fx staged-bin [--help]", proc_staged.stdout)
+
+            # resolve strips leading // from --build-dir when resolving relative to fuchsia_dir
+            self._write_exec(
+                fuchsia_dir
+                / "out"
+                / "slashed"
+                / "host-tools"
+                / "legacy-slashed-bin",
+                "#!/bin/sh\necho ok\n",
+            )
+            proc_slashed = self._run_locator(
+                [
+                    "resolve",
+                    "legacy-slashed-bin",
+                    "--build-dir",
+                    "//out/slashed",
+                ],
+                fuchsia_dir,
+            )
+            self.assertEqual(
+                proc_slashed.returncode, 0, msg=proc_slashed.stderr
+            )
+            self.assertIn("KIND=legacy_fx_host_tool", proc_slashed.stdout)
+            self.assertIn("MODE=legacy_host_tool", proc_slashed.stdout)
 
 
 if __name__ == "__main__":

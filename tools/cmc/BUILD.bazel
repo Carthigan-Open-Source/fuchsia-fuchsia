@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:fx_host_tool.bzl", "fx_host_tool")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_rustc_binary_host_tool")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
@@ -67,10 +69,27 @@ idk_rustc_binary_host_tool(
     ],
 )
 
+fx_host_tool(
+    name = "fx_cmc",
+    binary = ":cmc",
+    tool_name = "cmc",
+    visibility = ["//visibility:private"],
+)
+
+host_py_test(
+    name = "fx_cmc_test",
+    srcs = ["fx_cmc_test.py"],
+    data = [":fx_cmc"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools:__pkg__"],
+)
+
 test_suite(
     name = "host_tests",
     tests = [
         ":cmc_lib_test",
+        ":fx_cmc_test",
     ],
     visibility = ["//tools:__pkg__"],
 )

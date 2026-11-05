@@ -12,6 +12,7 @@ BT_FILE_DEPS=(
   "scripts/fx-help.awk"
   "scripts/hermetic-env"
   "tools/devshell/fx_cli/__init__.py"
+  "tools/devshell/fx_cli/builder.py"
   "tools/devshell/fx_cli/locator.py"
   "tools/devshell/fx_cli/registry.py"
   "tools/devshell/fx_host_tools.json"
@@ -45,10 +46,15 @@ BT_SET_UP() {
   mkdir -p "${BT_TEMP_DIR}/.git" \
     "${BT_TEMP_DIR}/manifests" \
     "${BT_TEMP_DIR}/integration" \
+    "${BT_TEMP_DIR}/tools/devshell/host_tools/cipd" \
+    "${BT_TEMP_DIR}/build/bazel/rules/host" \
     "${BT_TEMP_DIR}/scripts/developer"
   echo "rev-initial-1111" > "${BT_TEMP_DIR}/.git/JIRI_HEAD"
   echo '[{"package":"initial-lock-v1"}]' > "${BT_TEMP_DIR}/manifests/jiri.lock"
   echo '[{"package":"integration-lock-v1"}]' > "${BT_TEMP_DIR}/integration/jiri.lock"
+  echo "# cipd build v1" > "${BT_TEMP_DIR}/tools/devshell/host_tools/cipd/BUILD.bazel"
+  echo "# fx_host_tool.bzl v1" > "${BT_TEMP_DIR}/build/bazel/rules/host/fx_host_tool.bzl"
+  echo "# developer build v1" > "${BT_TEMP_DIR}/scripts/developer/BUILD.bazel"
   cp -f "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json.orig"
 
   source "${BT_TEMP_DIR}/tools/devshell/lib/platform.sh"
@@ -67,6 +73,96 @@ BT_SET_UP() {
   }
 }
 EOF
+
+  _install_mock_bazel_wrapper
+}
+
+_install_mock_bazel_wrapper() {
+  local bazel_bin="${BT_TEMP_DIR}/out/default/gen/build/bazel/bazel"
+  mkdir -p "$(dirname "${bazel_bin}")"
+  cat > "${bazel_bin}" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+STATE_FILE="${BUILD_DIR}/bazel.mock_state"
+printf '%s\n' "$*" >> "${STATE_FILE}"
+
+if [[ -f "${BUILD_DIR}/bazel.mock_side_effects" ]]; then
+  source "${BUILD_DIR}/bazel.mock_side_effects"
+fi
+
+bep_file=""
+target_label=""
+for arg in "$@"; do
+  case "${arg}" in
+    --build_event_json_file=*)
+      bep_file="${arg#--build_event_json_file=}"
+      ;;
+    @//*|//*)
+      target_label="${arg#@}"
+      ;;
+  esac
+done
+
+if [[ -n "${bep_file}" && -n "${target_label}" ]]; then
+  clean_rel="${target_label#//}"
+  if [[ "${clean_rel}" == *:* ]]; then
+    pkg_rel="${clean_rel%%:*}"
+    tname="${clean_rel#*:}"
+  else
+    pkg_rel="${clean_rel}"
+    tname="${pkg_rel##*/}"
+  fi
+  exec_bin_dir="${SCRIPT_DIR}/output_base/execroot/_main/bazel-out/x86_64-opt/bin/${pkg_rel}"
+  out_bin=""
+  for cand in "${exec_bin_dir}/${tname}" "${exec_bin_dir}"/*; do
+    if [[ -f "${cand}" && "${cand}" != *.runtime_dir ]]; then
+      out_bin="${cand}"
+      break
+    fi
+  done
+  if [[ -n "${out_bin}" ]]; then
+    out_name="$(basename "${out_bin}")"
+    encoded_out_bin="${out_bin// /%20}"
+    cat > "${bep_file}" <<JSON
+{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"name":"${pkg_rel}/${out_name}","uri":"file://${encoded_out_bin}"}]}}
+{"id":{"targetCompleted":{"label":"@@//${pkg_rel}:${tname}"}},"completed":{"success":true}}
+JSON
+  fi
+fi
+EOF
+  chmod +x "${bazel_bin}"
+}
+
+_stage_fake_bazel_output() {
+  local pkg_rel="$1"
+  local out_name="$2"
+  local message="$3"
+  local always_build="${4:-0}"
+  # Stage ONLY in output_base/execroot (NO workspace/bazel-bin symlink!)
+  local bazel_pkg_bin="${BT_TEMP_DIR}/out/default/gen/build/bazel/output_base/execroot/_main/bazel-out/x86_64-opt/bin/${pkg_rel}"
+  mkdir -p "${bazel_pkg_bin}/${out_name}.runtime_dir"
+  cat > "${bazel_pkg_bin}/${out_name}.runtime_dir/payload.txt" <<EOF
+${message}
+EOF
+  if [[ "${always_build}" == "1" ]]; then
+    : > "${bazel_pkg_bin}/${out_name}.runtime_dir/.always_build"
+  else
+    rm -f "${bazel_pkg_bin}/${out_name}.runtime_dir/.always_build"
+  fi
+  cat > "${bazel_pkg_bin}/${out_name}" <<EOF
+#!/bin/bash
+set -euo pipefail
+if [[ "\${1:-}" == "--help" || "\${1:-}" == "-h" ]]; then
+  echo "usage: fx ${out_name} [--flag] (${message})"
+  exit 0
+fi
+SCRIPT_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+PAYLOAD="\$(cat "\${SCRIPT_DIR}/${out_name}.runtime_dir/payload.txt")"
+echo "\${PAYLOAD}|cwd=\${PWD}|args=\$*"
+EOF
+  chmod +x "${bazel_pkg_bin}/${out_name}"
 }
 
 TEST_registry_lookup() {
@@ -98,8 +194,8 @@ EOF
   BT_EXPECT_EQ $? 0
   BT_EXPECT_EQ "${target}" "//vendor/acme/tools:acme-tool"
 
-  rm -rf "${BT_TEMP_DIR}/out/default/host-tools"
-  BT_EXPECT_EQ "$(get_registered_host_tool_install_path "my-reg-tool")" "${BT_TEMP_DIR}/out/default/host-tools/my-reg-tool"
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools"
+  BT_EXPECT_EQ "$(get_registered_host_tool_install_path "my-reg-tool")" "${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool"
 }
 
 TEST_fails_cleanly_without_build_dir() {
@@ -164,7 +260,7 @@ EOF
 
 TEST_skips_legacy_path_injection_by_default_and_honors_incremental_opt_in() {
   local fake_clang_bin="${BT_TEMP_DIR}/pre""built/third_party/clang/linux-x64/bin"
-  local fake_rt_bin="${BT_TEMP_DIR}/out/default/host-tools/parent.runtime_dir/.bin"
+  local fake_rt_bin="${BT_TEMP_DIR}/out/_fx_host_tools/parent.runtime_dir/.bin"
   mkdir -p "${fake_clang_bin}" "${fake_rt_bin}"
   touch "${fake_clang_bin}/clang" "${fake_rt_bin}/staged_tool"
   chmod +x "${fake_clang_bin}/clang" "${fake_rt_bin}/staged_tool"
@@ -628,6 +724,8 @@ TEST_hermetic_env_preserves_fx_host_tool_vars() {
     cd "${BT_TEMP_DIR}" && \
     PATH="/usr/bin:/bin" \
     FX_INJECT_PREBUILT_PATHS=0 \
+    FX_NO_BUILD_HOST_TOOL=1 \
+    FX_FORCE_BUILD_HOST_TOOL=1 \
     FX_RUNTIME_TOOLS_DIR="/tmp/rt_tools" \
     RUNFILES_DIR="/tmp/rf_dir" \
     RUNFILES_MANIFEST_FILE="/tmp/rf_manifest" \
@@ -637,6 +735,8 @@ TEST_hermetic_env_preserves_fx_host_tool_vars() {
   )"
   BT_EXPECT_EQ $? 0
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "FX_INJECT_PREBUILT_PATHS=0"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "FX_NO_BUILD_HOST_TOOL=1"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "FX_FORCE_BUILD_HOST_TOOL=1"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "FX_RUNTIME_TOOLS_DIR=/tmp/rt_tools"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "RUNFILES_DIR=/tmp/rf_dir"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${herm_out}" "RUNFILES_MANIFEST_FILE=/tmp/rf_manifest"
@@ -836,6 +936,521 @@ EOF
   out_sh="$(cd "${spaced_dir}" && "${spaced_dir}/scripts/fx" space-sh --arg "val with space" 2>/dev/null)"
   BT_EXPECT_EQ $? 0
   BT_EXPECT_EQ "${out_sh}" "SPACE_SH_OK|--arg val with space"
+}
+
+TEST_builds_and_installs_into_host_tools_on_demand() {
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  cat > "${BT_TEMP_DIR}/out/default/bazel.mock_side_effects" <<'EOF'
+echo "Simulated noisy build stdout that must stay off command stdout"
+EOF
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "v1"
+
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "my-reg-tool": "//scripts/developer:my-reg-tool"
+}
+EOF
+
+  local stdout_file="${BT_TEMP_DIR}/_test_stdout"
+  local stderr_file="${BT_TEMP_DIR}/_test_stderr"
+  local sub_cwd="${BT_TEMP_DIR}/deep/subdir"
+  mkdir -p "${sub_cwd}"
+
+  # Execute tool via `fx my-reg-tool`
+  (cd "${sub_cwd}" && "${fx}" my-reg-tool --foo bar >"${stdout_file}" 2>"${stderr_file}")
+  BT_EXPECT_EQ $? 0
+
+  # Verify Bazel build was invoked for target
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/bazel.mock_state" "@//scripts/developer:my-reg-tool"
+
+  # Verify binary and runtime_dir were copied into out/_fx_host_tools/
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool.runtime_dir/payload.txt"
+
+  # Verify stdout was NOT polluted by build chatter and caller PWD was preserved
+  BT_EXPECT_EQ "$(<"${stdout_file}")" "v1|cwd=$(cd "${sub_cwd}" && pwd)|args=--foo bar"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${stderr_file}" "Building required tool 'my-reg-tool' with Bazel (log: //out/_fx_host_tools/.bazel_logs/my-reg-tool."
+  local log_matches=("${BT_TEMP_DIR}/out/_fx_host_tools/.bazel_logs"/my-reg-tool.*.log)
+  BT_ASSERT_FILE_EXISTS "${log_matches[0]}"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${log_matches[0]}" "Simulated noisy build stdout"
+}
+
+TEST_skips_rebuild_when_stamp_is_fresh_and_rebuilds_on_revision_change() {
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "v1"
+
+  # Also verify git worktree gitfile layout (.git is a file, not a directory).
+  rm -rf "${BT_TEMP_DIR}/.git"
+  echo "gitdir: ${BT_TEMP_DIR}/.fake_worktree_gitdir" > "${BT_TEMP_DIR}/.git"
+
+  local out
+  out="$("${fx}" my-reg-tool first 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "v1|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Remove mock_state; warm invocation at same lockfile/BUILD state should NOT rebuild.
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  out="$("${fx}" my-reg-tool second 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "v1|"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Updating manifests/jiri.lock invalidates the stamp and triggers a rebuild + reinstall.
+  echo '[{"package":"updated-lock-v2"}]' > "${BT_TEMP_DIR}/manifests/jiri.lock"
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "v2"
+  out="$("${fx}" my-reg-tool third 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "v2|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Updating <target_pkg>/BUILD.bazel also invalidates the stamp.
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  echo "# developer build v3" > "${BT_TEMP_DIR}/scripts/developer/BUILD.bazel"
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "v3"
+  out="$("${fx}" my-reg-tool fourth 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "v3|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Removing .runtime_dir on a warm stamp hit triggers recovery rebuild instead of failing.
+  rm -rf "${BT_TEMP_DIR}/out/default/bazel.mock_state" \
+    "${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool.runtime_dir"
+  out="$("${fx}" my-reg-tool fifth 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "v3|"
+}
+
+TEST_global_no_build_flag() {
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "my-reg-tool": "//scripts/developer:my-reg-tool"
+}
+EOF
+
+  # 1. Missing host-tools/my-reg-tool with --no-build fails fast with zero build invocation
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  local err_file="${BT_TEMP_DIR}/_no_build_err"
+  BT_EXPECT_FAIL "${fx}" --no-build my-reg-tool 2>"${err_file}"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${err_file}" "no-build was specified"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # 2. --no-build followed by --build honors last-flag-wins (--build) and builds the tool
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "ran-v1"
+  local out
+  out="$("${fx}" --no-build --build my-reg-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "ran-v1|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool"
+
+  # 3. Once built, --build followed by --no-build honors last-flag-wins (--no-build) and skips rebuild
+  echo "rev-new-9999" > "${BT_TEMP_DIR}/.git/JIRI_HEAD"
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  out="$("${fx}" --build --no-build my-reg-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "ran-v1|"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+}
+
+TEST_always_build_compiled_marker_rebuilds_each_run_and_honors_no_build() {
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "compiled-tool": "//scripts/developer:compiled-tool"
+}
+EOF
+
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "compiled-tool" "compiled-v1" 1
+
+  # Run 1 builds and runs
+  local out1
+  out1="$("${fx}" compiled-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out1}" "compiled-v1|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Run 2 on same tree revision rebuilds because .always_build is present
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "compiled-tool" "compiled-v2" 1
+  local out2
+  out2="$("${fx}" compiled-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out2}" "compiled-v2|"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # --no-build skips rebuild and runs existing staged binary
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "compiled-tool" "compiled-v3" 1
+  local out3
+  out3="$("${fx}" --no-build compiled-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out3}" "compiled-v2|"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+}
+
+TEST_materialize_preserves_internal_symlinks_and_aborts_on_staging_failure() {
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # 1. Stage a tool with:
+  #    (a) an internal relative symlink (.bin/helper.runfiles -> ../my-reg-tool.runfiles)
+  #    (b) an ephemeral bazel-out directory symlink containing multicall relative symlinks
+  #        (bin/clang++ -> clang -> llvm) plus an external ephemeral file symlink.
+  local bazel_pkg_bin="${BT_TEMP_DIR}/out/default/gen/build/bazel/output_base/execroot/_main/bazel-out/x86_64-opt/bin/scripts/developer"
+  local eph_tc="${bazel_pkg_bin}/_ephemeral_tc"
+  local eph_ext_file="${bazel_pkg_bin}/_ephemeral_ext.txt"
+  mkdir -p "${bazel_pkg_bin}/my-reg-tool.runtime_dir/.bin" \
+    "${bazel_pkg_bin}/my-reg-tool.runtime_dir/my-reg-tool.runfiles/_main" \
+    "${eph_tc}/bin"
+  echo "RUNFILE_OK" > "${bazel_pkg_bin}/my-reg-tool.runtime_dir/my-reg-tool.runfiles/_main/data.txt"
+  ln -snf "../my-reg-tool.runfiles" "${bazel_pkg_bin}/my-reg-tool.runtime_dir/.bin/helper.runfiles"
+
+  echo "EXT_FILE_OK" > "${eph_ext_file}"
+  cat > "${eph_tc}/bin/llvm" <<'EOF'
+#!/bin/bash
+echo "mc:$(basename "$0")"
+EOF
+  chmod +x "${eph_tc}/bin/llvm"
+  ln -snf "llvm" "${eph_tc}/bin/clang"
+  ln -snf "clang" "${eph_tc}/bin/clang++"
+  ln -snf "${eph_ext_file}" "${eph_tc}/ext_cfg.txt"
+  ln -snf "${eph_tc}" "${bazel_pkg_bin}/my-reg-tool.runtime_dir/ephemeral_tc"
+
+  cat > "${bazel_pkg_bin}/my-reg-tool" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RT_DIR="${SCRIPT_DIR}/my-reg-tool.runtime_dir"
+echo "$(cat "${RT_DIR}/.bin/helper.runfiles/_main/data.txt")|$("${RT_DIR}/ephemeral_tc/bin/clang++")|$(cat "${RT_DIR}/ephemeral_tc/ext_cfg.txt")"
+EOF
+  chmod +x "${bazel_pkg_bin}/my-reg-tool"
+
+  local out
+  out="$("${fx}" my-reg-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out}" "RUNFILE_OK|mc:clang++|EXT_FILE_OK"
+
+  local staged_rt="${BT_TEMP_DIR}/out/_fx_host_tools/my-reg-tool.runtime_dir"
+  # Internal relative symlink MUST stay a symlink (never duplicated via cp -RL).
+  if [[ ! -L "${staged_rt}/.bin/helper.runfiles" ]]; then
+    BT_FAIL "Expected .bin/helper.runfiles to remain a relative symlink"
+  fi
+  BT_EXPECT_EQ "$(readlink "${staged_rt}/.bin/helper.runfiles")" "../my-reg-tool.runfiles"
+
+  # Ephemeral directory MUST be materialized as a directory, while preserving its internal
+  # multicall relative symlinks (clang++ -> clang -> llvm) and materializing external ephemeral links.
+  if [[ -L "${staged_rt}/ephemeral_tc" || ! -d "${staged_rt}/ephemeral_tc" ]]; then
+    BT_FAIL "Expected ephemeral_tc directory symlink to be materialized as a real directory"
+  fi
+  if [[ ! -L "${staged_rt}/ephemeral_tc/bin/clang" || ! -L "${staged_rt}/ephemeral_tc/bin/clang++" ]]; then
+    BT_FAIL "Expected multicall symlinks clang and clang++ inside ephemeral_tc to remain relative symlinks"
+  fi
+  BT_EXPECT_EQ "$(readlink "${staged_rt}/ephemeral_tc/bin/clang")" "llvm"
+  BT_EXPECT_EQ "$(readlink "${staged_rt}/ephemeral_tc/bin/clang++")" "clang"
+  if [[ -L "${staged_rt}/ephemeral_tc/ext_cfg.txt" ]]; then
+    BT_FAIL "Expected external ephemeral file symlink inside ephemeral_tc to be materialized"
+  fi
+
+  # Wipe output_base (simulating `fx bazel clean`) and verify staged tool still runs.
+  rm -rf "${BT_TEMP_DIR}/out/default/gen/build/bazel/output_base"
+  out="$("${fx}" my-reg-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out}" "RUNFILE_OK|mc:clang++|EXT_FILE_OK"
+
+  # 2. Simulate a copy failure during staging (e.g. unreadable file / ENOSPC):
+  #    fx MUST fail closed without installing a corrupted binary or writing a .stamp file!
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "other-tool": "//tools/other:other_bin"
+}
+EOF
+  local bad_pkg_bin="${BT_TEMP_DIR}/out/default/gen/build/bazel/output_base/execroot/_main/bazel-out/x86_64-opt/bin/tools/other"
+  mkdir -p "${bad_pkg_bin}/other_bin.runtime_dir"
+  echo "secret" > "${bad_pkg_bin}/other_bin.runtime_dir/unreadable.bin"
+  chmod 000 "${bad_pkg_bin}/other_bin.runtime_dir/unreadable.bin"
+  cat > "${bad_pkg_bin}/other_bin" <<'EOF'
+#!/bin/bash
+echo "SHOULD_NEVER_RUN"
+EOF
+  chmod +x "${bad_pkg_bin}/other_bin"
+
+  local fail_out
+  fail_out="$("${fx}" other-tool 2>&1)"
+  local fail_rc=$?
+  chmod 644 "${bad_pkg_bin}/other_bin.runtime_dir/unreadable.bin"
+
+  if [[ "${fail_rc}" -eq 0 ]]; then
+    BT_FAIL "Expected staging copy failure to return non-zero, got 0 (output: ${fail_out})"
+  fi
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/_fx_host_tools/.stamps/other-tool.stamp"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/_fx_host_tools/other-tool"
+}
+
+_git_blob_sha1() {
+  "${_TEST_PY3}" -c 'import hashlib, pathlib, sys; d = pathlib.Path(sys.argv[1]).read_bytes(); print(hashlib.sha1(f"blob {len(d)}\0".encode() + d).hexdigest())' "$1"
+}
+
+TEST_sources_manifest_and_force_build_flag() {
+  # Simulate LUCI Swarming test shard environment where git is not installed.
+  git() { return 127; }
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  local src_pkg="${BT_TEMP_DIR}/tools/sample_tool"
+  mkdir -p "${src_pkg}"
+  echo 'print("hello-v1")' > "${src_pkg}/sample.py"
+
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "manifest-tool": "//tools/sample_tool:manifest-tool"
+}
+EOF
+
+  local bazel_pkg_bin="${BT_TEMP_DIR}/out/default/gen/build/bazel/output_base/execroot/_main/bazel-out/x86_64-opt/bin/tools/sample_tool"
+  mkdir -p "${bazel_pkg_bin}/manifest-tool.runtime_dir"
+  : > "${bazel_pkg_bin}/manifest-tool.runtime_dir/.always_build"
+
+  cat > "${bazel_pkg_bin}/manifest-tool" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+echo "RUNNING:$(python3 "${SCRIPT_DIR}/manifest-tool.runtime_dir/tools/sample_tool/sample.py")"
+EOF
+  chmod +x "${bazel_pkg_bin}/manifest-tool"
+
+  mkdir -p "${bazel_pkg_bin}/manifest-tool.runtime_dir/tools/sample_tool"
+  cp -f "${src_pkg}/sample.py" "${bazel_pkg_bin}/manifest-tool.runtime_dir/tools/sample_tool/sample.py"
+
+  # Write sources.manifest matching current source file
+  local sha
+  sha="$(_git_blob_sha1 "${src_pkg}/sample.py")"
+  printf '%s  tools/sample_tool/sample.py
+' "${sha}" > "${bazel_pkg_bin}/manifest-tool.runtime_dir/sources.manifest"
+
+  # First run builds and installs
+  local out1
+  out1="$("${fx}" manifest-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out1}" "RUNNING:hello-v1"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Warm run with matching sources.manifest skips Bazel (even with .always_build present!)
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  local out_warm
+  out_warm="$("${fx}" manifest-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_warm}" "RUNNING:hello-v1"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Modifying the source file invalidates sources.manifest and triggers Bazel rebuild
+  echo 'print("hello-v2")' > "${src_pkg}/sample.py"
+  cp -f "${src_pkg}/sample.py" "${bazel_pkg_bin}/manifest-tool.runtime_dir/tools/sample_tool/sample.py"
+  sha="$(_git_blob_sha1 "${src_pkg}/sample.py")"
+  printf '%s  tools/sample_tool/sample.py
+' "${sha}" > "${bazel_pkg_bin}/manifest-tool.runtime_dir/sources.manifest"
+
+  local out_edit
+  out_edit="$("${fx}" manifest-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_edit}" "RUNNING:hello-v2"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # fx --build forces Bazel rebuild even when sources.manifest is fresh
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  local out_force
+  out_force="$("${fx}" --build manifest-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_force}" "RUNNING:hello-v2"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Multi-file sources.manifest validation: when all listed files match their
+  # git blob SHA-1, _sources_manifest_check succeeds without rebuilding.
+  echo 'HELPER = 1' > "${src_pkg}/helper.py"
+  local sha2
+  sha2="$(_git_blob_sha1 "${src_pkg}/helper.py")"
+  printf '%s  tools/sample_tool/sample.py\n%s  tools/sample_tool/helper.py\n' "${sha}" "${sha2}" \
+    > "${BT_TEMP_DIR}/out/_fx_host_tools/manifest-tool.runtime_dir/sources.manifest"
+
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  local out_mixed
+  out_mixed="$("${fx}" manifest-tool 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_mixed}" "RUNNING:hello-v2"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+}
+
+TEST_concurrent_build_lock_runs_existing_binary_with_warning_and_waits_when_unbuilt() {
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "locked-v1" "1"
+  "${fx}" my-reg-tool warmup >/dev/null 2>&1
+  BT_EXPECT_EQ $? 0
+  rm -f "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Stage v2 in Bazel, then hold out/default.build_lock with a live background sleep PID.
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "locked-v2" "1"
+  sleep 30 &
+  local holder_pid=$!
+  printf '%s\n' "${holder_pid}" > "${BT_TEMP_DIR}/out/default.build_lock"
+
+  local out_existing="${BT_TEMP_DIR}/_lock_out"
+  local err_existing="${BT_TEMP_DIR}/_lock_err"
+  "${fx}" my-reg-tool during-build >"${out_existing}" 2>"${err_existing}"
+  local rc_existing=$?
+  kill "${holder_pid}" 2>/dev/null || true
+  wait "${holder_pid}" 2>/dev/null || true
+  rm -f "${BT_TEMP_DIR}/out/default.build_lock"
+
+  BT_EXPECT_EQ "${rc_existing}" 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(<"${out_existing}")" "locked-v1|"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${err_existing}" "active fx build"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # When host-tools/<cmd> does NOT exist yet and .build_lock is held briefly,
+  # fx prints a waiting notice to stderr, waits for the lock holder to exit, and builds!
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  (
+    sleep 1
+    rm -f "${BT_TEMP_DIR}/out/default.build_lock"
+  ) &
+  local short_pid=$!
+  printf '%s\n' "${short_pid}" > "${BT_TEMP_DIR}/out/default.build_lock"
+
+  local out_wait="${BT_TEMP_DIR}/_wait_out"
+  local err_wait="${BT_TEMP_DIR}/_wait_err"
+  "${fx}" my-reg-tool after-lock >"${out_wait}" 2>"${err_wait}"
+  local rc_wait=$?
+  wait "${short_pid}" 2>/dev/null || true
+  rm -f "${BT_TEMP_DIR}/out/default.build_lock"
+
+  BT_EXPECT_EQ "${rc_wait}" 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(<"${out_wait}")" "locked-v2|"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${err_wait}" "Waiting for active fx build"
+  BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+
+  # Missing fx.config during clean-build:
+  # Existing staged tool runs via fast path without triggering fx-gen even if fx.config was wiped.
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "locked-v2" "0"
+  "${fx}" my-reg-tool warmup >/dev/null 2>&1
+  rm -f "${BT_TEMP_DIR}/out/default/fx.config" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  local out_nocfg="${BT_TEMP_DIR}/_nocfg_out"
+  local err_nocfg="${BT_TEMP_DIR}/_nocfg_err"
+  "${fx}" my-reg-tool warm-nocfg >"${out_nocfg}" 2>"${err_nocfg}"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(<"${out_nocfg}")" "locked-v2|"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+}
+
+TEST_fx_output_registry_actions_logs_lookup_fallback_build_and_skip() {
+  rm -rf "${BT_TEMP_DIR}/out/_fx_host_tools" "${BT_TEMP_DIR}/out/default/bazel.mock_state"
+  _stage_fake_bazel_output "scripts/developer" "my-reg-tool" "v1"
+
+  mkdir -p "${BT_TEMP_DIR}/tools/devshell/host_tools/mock_sh"
+  cat > "${BT_TEMP_DIR}/tools/devshell/host_tools/mock_sh/mock_sh.sh" <<'EOF'
+#!/bin/bash
+echo "SCRIPT_OUTPUT"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/host_tools/mock_sh/mock_sh.sh"
+
+  cat > "${BT_TEMP_DIR}/tools/devshell/legacy-unregistered-cmd" <<'EOF'
+#!/bin/bash
+echo "LEGACY_OUTPUT"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/legacy-unregistered-cmd"
+
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "my-reg-tool": "//scripts/developer:my-reg-tool",
+  "my-script-tool": {
+    "script": "//tools/devshell/host_tools/mock_sh/mock_sh.sh"
+  }
+}
+EOF
+
+  # 1. When FX_OUTPUT_REGISTRY_ACTIONS is unset or 0, stderr must NOT contain [fx-registry].
+  local out_quiet
+  out_quiet="$("${fx}" my-script-tool 2>"${BT_TEMP_DIR}/_quiet_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_quiet}" "SCRIPT_OUTPUT"
+  if grep -q "\[fx-registry\]" "${BT_TEMP_DIR}/_quiet_err"; then
+    BT_FAIL "Expected no [fx-registry] logs when FX_OUTPUT_REGISTRY_ACTIONS is unset, got: $(<"${BT_TEMP_DIR}/_quiet_err")"
+  fi
+
+  out_quiet="$(FX_OUTPUT_REGISTRY_ACTIONS=0 "${fx}" my-script-tool 2>"${BT_TEMP_DIR}/_quiet_err_0")"
+  BT_EXPECT_EQ $? 0
+  if grep -q "\[fx-registry\]" "${BT_TEMP_DIR}/_quiet_err_0"; then
+    BT_FAIL "Expected no [fx-registry] logs when FX_OUTPUT_REGISTRY_ACTIONS=0, got: $(<"${BT_TEMP_DIR}/_quiet_err_0")"
+  fi
+
+  # 2. Cold target run with FX_OUTPUT_REGISTRY_ACTIONS=1 logs lookup, build trigger, and staging.
+  local out_cold err_cold
+  out_cold="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" my-reg-tool cold 2>"${BT_TEMP_DIR}/_cold_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out_cold}" "v1|"
+  err_cold="$(<"${BT_TEMP_DIR}/_cold_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_cold}" "\[fx-registry\] lookup 'my-reg-tool': found in core registry (mode=target, target=//scripts/developer:my-reg-tool)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_cold}" "\[fx-registry\] build 'my-reg-tool' (//scripts/developer:my-reg-tool): building @//scripts/developer:my-reg-tool with Bazel (reason: staged binary missing"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_cold}" "\[fx-registry\] build 'my-reg-tool' (//scripts/developer:my-reg-tool): staged binary to //out/_fx_host_tools/my-reg-tool"
+
+  # 3. Warm target run logs lookup and skip build (up-to-date).
+  local out_warm err_warm
+  out_warm="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" my-reg-tool warm 2>"${BT_TEMP_DIR}/_warm_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out_warm}" "v1|"
+  err_warm="$(<"${BT_TEMP_DIR}/_warm_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_warm}" "\[fx-registry\] lookup 'my-reg-tool': found in core registry (mode=target, target=//scripts/developer:my-reg-tool)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_warm}" "\[fx-registry\] skip build 'my-reg-tool' (//scripts/developer:my-reg-tool): up-to-date (stamp and sources.manifest valid), using //out/_fx_host_tools/my-reg-tool"
+
+  # 4. fx --no-build logs lookup and skip build (--no-build specified).
+  local out_nobuild err_nobuild
+  out_nobuild="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" --no-build my-reg-tool nobuild 2>"${BT_TEMP_DIR}/_nobuild_err")"
+  BT_EXPECT_EQ $? 0
+  err_nobuild="$(<"${BT_TEMP_DIR}/_nobuild_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_nobuild}" "\[fx-registry\] skip build 'my-reg-tool' (//scripts/developer:my-reg-tool): --no-build specified, using existing //out/_fx_host_tools/my-reg-tool"
+
+  # 5. fx --build logs lookup and forced rebuild (even when FX_NO_BUILD=1 is in the environment).
+  local out_force err_force
+  out_force="$(FX_NO_BUILD=1 FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" --build my-reg-tool force 2>"${BT_TEMP_DIR}/_force_err")"
+  BT_EXPECT_EQ $? 0
+  err_force="$(<"${BT_TEMP_DIR}/_force_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_force}" "\[fx-registry\] build 'my-reg-tool' (//scripts/developer:my-reg-tool): building @//scripts/developer:my-reg-tool with Bazel (reason: --build forced rebuild)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_force}" "\[fx-registry\] build 'my-reg-tool' (//scripts/developer:my-reg-tool): staged binary to //out/_fx_host_tools/my-reg-tool"
+
+  # 6. Script mode logs lookup and skip build (script mode).
+  local out_script err_script
+  out_script="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" my-script-tool 2>"${BT_TEMP_DIR}/_script_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_script}" "SCRIPT_OUTPUT"
+  err_script="$(<"${BT_TEMP_DIR}/_script_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_script}" "\[fx-registry\] lookup 'my-script-tool': found in core registry (mode=script, script=//tools/devshell/host_tools/mock_sh/mock_sh.sh)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_script}" "\[fx-registry\] skip build 'my-script-tool': script mode, running //tools/devshell/host_tools/mock_sh/mock_sh.sh directly"
+
+  # 7. Legacy unregistered command logs lookup and fallback.
+  local out_legacy err_legacy
+  out_legacy="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" legacy-unregistered-cmd 2>"${BT_TEMP_DIR}/_legacy_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_legacy}" "LEGACY_OUTPUT"
+  err_legacy="$(<"${BT_TEMP_DIR}/_legacy_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_legacy}" "\[fx-registry\] lookup 'legacy-unregistered-cmd': not in registry; falling back to legacy path //tools/devshell/legacy-unregistered-cmd"
+
+  # 8. Legacy host-tools binary logs lookup and fallback to legacy host-tools binary.
+  mkdir -p "${BT_TEMP_DIR}/out/default/host-tools"
+  cat > "${BT_TEMP_DIR}/out/default/host-tools/legacy-ht-bin" <<'EOF'
+#!/bin/bash
+echo "LEGACY_HT_BIN_OUTPUT"
+EOF
+  chmod +x "${BT_TEMP_DIR}/out/default/host-tools/legacy-ht-bin"
+  local out_legacy_ht err_legacy_ht
+  out_legacy_ht="$(FX_OUTPUT_REGISTRY_ACTIONS=1 "${fx}" legacy-ht-bin 2>"${BT_TEMP_DIR}/_legacy_ht_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_legacy_ht}" "LEGACY_HT_BIN_OUTPUT"
+  err_legacy_ht="$(<"${BT_TEMP_DIR}/_legacy_ht_err")"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${err_legacy_ht}" "\[fx-registry\] lookup 'legacy-ht-bin': not in registry; falling back to legacy host-tools binary //out/default/host-tools/legacy-ht-bin"
+
+  # 9. Staged host tool works with fx --no-build and fx help even when .fx-build-dir is absent.
+  rm -f "${BT_TEMP_DIR}/.fx-build-dir"
+  local out_no_bdir_nobuild
+  out_no_bdir_nobuild="$("${fx}" --no-build my-reg-tool after-rm-bdir 2>"${BT_TEMP_DIR}/_no_bdir_err")"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out_no_bdir_nobuild}" "v1|"
 }
 
 BT_RUN_TESTS "$@"

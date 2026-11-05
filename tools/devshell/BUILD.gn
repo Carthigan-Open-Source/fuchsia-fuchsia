@@ -240,6 +240,7 @@ host_script_test_data("fx_bash_tests") {
         "//tools/devshell/format-code",
         "//tools/devshell/format_code.py",
         "//tools/devshell/fx_cli/__init__.py",
+        "//tools/devshell/fx_cli/builder.py",
         "//tools/devshell/fx_cli/locator.py",
         "//tools/devshell/fx_cli/registry.py",
         "//tools/devshell/fx_host_tools.json",

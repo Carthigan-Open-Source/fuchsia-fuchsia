@@ -11,7 +11,6 @@ if (is_host) {
   bazel_host_tool("cmc") {
     bazel_target = ":cmc"
     bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/cmc"
-    install_host_tool = true
   }
 
   # TODO(https://fxbug.dev/438572714): Remove once the IDK uses the Bazel atom.

@@ -3,6 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -354,6 +355,7 @@ class GenerateFxHostToolTest(unittest.TestCase):
             child_entry.write_text(
                 "#!/bin/bash\n"
                 "set -euo pipefail\n"
+                'echo "child_fx_tools_dir_has_inner=$([[ -x "${FX_RUNTIME_TOOLS_DIR}/inner-cipd-bin" ]] && echo yes || echo no)"\n'
                 'echo "child_helper=$(inner-cipd-bin)"\n'
                 'echo "child_data=$(cat "${RUNFILES_DIR}/_main/child_pkg/config.txt")"\n'
                 'echo "child_args=$*"\n'
@@ -435,6 +437,7 @@ class GenerateFxHostToolTest(unittest.TestCase):
                 proc.stdout.strip().splitlines(),
                 [
                     "fx_tools_dir_has_child=yes",
+                    "child_fx_tools_dir_has_inner=yes",
                     "child_helper=inner-cipd-ok",
                     "child_data=child-runfile-ok",
                     "child_args=--via-parent",
@@ -929,7 +932,10 @@ class GenerateFxHostToolTest(unittest.TestCase):
             manifest = out_runtime / "sources.manifest"
             self.assertTrue(manifest.is_file())
             content = manifest.read_text(encoding="utf-8")
-            self.assertIn("  tools/tool.py\n", content)
+            expected_git_sha = hashlib.sha1(
+                b"blob 15\0print('hello')\n"
+            ).hexdigest()
+            self.assertIn(f"{expected_git_sha}  tools/tool.py\n", content)
             self.assertIn("  build/prebuilt/cipd/shac_runner.sh\n", content)
             self.assertNotIn("  build/prebuilt/cipd/shac\n", content)
             self.assertNotIn(str(prebuilt_rel), content)
@@ -1021,6 +1027,39 @@ class GenerateFxHostToolTest(unittest.TestCase):
             self.assertEqual(lines[0], f"cwd={work_dir.resolve()}")
             self.assertEqual(lines[1], "bwd=UNSET")
             self.assertEqual(lines[2], "args=hello world")
+
+    def test_packages_manifest_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            execroot = tmp_path / "execroot"
+            bin_dir = execroot / "bazel-out" / "k8-fastbuild" / "bin" / "pkg"
+            bin_dir.mkdir(parents=True)
+
+            entry_point = bin_dir / "compiled_bin"
+            entry_point.write_text("#!/bin/bash\nexit 0\n")
+            entry_point.chmod(0o755)
+
+            out_launcher = bin_dir / "my-tool"
+            out_runtime = bin_dir / "my-tool.runtime_dir"
+            rc = generate_fx_host_tool.main(
+                [
+                    f"--entry-point={entry_point.relative_to(execroot)}",
+                    f"--output-launcher={out_launcher}",
+                    f"--output-runtime-dir={out_runtime}",
+                    f"--bazel-execroot={execroot}",
+                    "--source-package=tools/cmc",
+                    "--source-package=tools/lib/cml",
+                    "--source-package=",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            pkg_manifest = out_runtime / "packages.manifest"
+            self.assertTrue(pkg_manifest.is_file())
+            content = pkg_manifest.read_text(encoding="utf-8")
+            self.assertEqual(
+                content,
+                "BUILD.bazel\ntools/cmc/BUILD.bazel\ntools/lib/cml/BUILD.bazel\n",
+            )
 
 
 if __name__ == "__main__":
