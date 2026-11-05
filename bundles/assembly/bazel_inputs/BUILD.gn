@@ -858,10 +858,10 @@ group("common_standard") {
     ":global_metrics_registry_pb",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
-    "//bundles/assembly/bazel_inputs/src/developer/memory/pressure_signaler",
     "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
     "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
+    "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
     "//bundles/assembly/bazel_inputs/src/sys/pkg/bin/system-updater",
   ]
 }
@@ -894,12 +894,12 @@ group("standard_userdebug_and_eng") {
 }
 
 group("memory_monitor") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/developer/memory/monitor:monitor_without_memory_sampler" ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/memory/legacy/monitor:monitor_without_memory_sampler" ]
 }
 
 group("memory_monitor_with_memory_sampler") {
   deps = [
-    "//bundles/assembly/bazel_inputs/src/developer/memory/monitor:monitor_with_memory_sampler",
+    "//bundles/assembly/bazel_inputs/src/memory/legacy/monitor:monitor_with_memory_sampler",
     "//bundles/assembly/bazel_inputs/src/performance/memory/sampler:memory_sampler",
   ]
 }

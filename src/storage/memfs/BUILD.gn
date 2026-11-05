@@ -119,7 +119,7 @@ fuchsia_component("memfs_component") {
   visibility = [
     ":*",
     "//src/connectivity/wlan/*",
-    "//src/developer/memory/monitor/tests:*",
+    "//src/memory/legacy/monitor/tests:*",
     "//src/storage/*",
     "//src/sys/*",
     "//vendor/google/*",

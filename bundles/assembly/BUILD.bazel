@@ -2300,7 +2300,7 @@ assembly_input_bundle(
     auto_include_in = [
         "standard",
     ],
-    memory_buckets = ["//src/developer/memory/buckets:buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:buckets.json5"],
     bootfs_files_package = "//src/sys/core:bootfs",
     base_packages = [
         # The SWD stack artifacts that enable OTAs
@@ -2316,7 +2316,7 @@ assembly_input_bundle(
         # Activity
         "//src/sys/activity:activity",
         # Memory pressure monitoring
-        "//bundles/assembly/bazel_inputs/src/developer/memory/pressure_signaler",
+        "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
         # Security
         "//src/security/bin/root_ssl_certificates",
         "//src/security/bin/google_root_ssl_certificates",
@@ -2393,7 +2393,7 @@ assembly_input_bundle(
         "//src/connectivity/network:meta/persistence.core_shard.cml",
         "//src/intl/tzdata_provider:meta/tzdata_provider.core_shard.cml",
         "//src/sys/pkg/bin/system-updater:meta/system_updater.core_shard.cml",
-        "//src/developer/memory/pressure_signaler:meta/memory_pressure_signaler.core_shard.cml",
+        "//src/memory/pressure_signaler:meta/memory_pressure_signaler.core_shard.cml",
     ],
     compiled_packages = [
         {
@@ -2528,10 +2528,10 @@ assembly_input_bundle(
     name = "memory_monitor",
     base_packages = [
         # memory_monitor with profiling disabled.
-        "//bundles/assembly/bazel_inputs/src/developer/memory/monitor:monitor_without_memory_sampler",
+        "//bundles/assembly/bazel_inputs/src/memory/legacy/monitor:monitor_without_memory_sampler",
     ],
     core_shards = [
-        "//src/developer/memory/monitor:meta/memory_monitor.core_shard.cml",
+        "//src/memory/legacy/monitor:meta/memory_monitor.core_shard.cml",
     ],
 )
 
@@ -2545,12 +2545,12 @@ assembly_input_bundle(
     ],
     base_packages = [
         # memory_monitor with profiling enabled.
-        "//bundles/assembly/bazel_inputs/src/developer/memory/monitor:monitor_with_memory_sampler",
+        "//bundles/assembly/bazel_inputs/src/memory/legacy/monitor:monitor_with_memory_sampler",
         "//bundles/assembly/bazel_inputs/src/performance/memory/sampler:memory_sampler",
     ],
     core_shards = [
-        "//src/developer/memory/monitor:meta/memory_monitor.core_shard.cml",
-        "//src/developer/memory/monitor:meta/memory_monitor_with_memory_sampler.core_shard.cml",
+        "//src/memory/legacy/monitor:meta/memory_monitor.core_shard.cml",
+        "//src/memory/legacy/monitor:meta/memory_monitor_with_memory_sampler.core_shard.cml",
         "//src/performance/memory/sampler:meta/memory_sampler.core_shard.cml",
     ],
 )
@@ -2567,7 +2567,7 @@ assembly_input_bundle(
             "package_name": "memory_monitor",
             "files": [
                 {
-                    "source": "//src/developer/memory/monitor/config:send_critical_pressure_crash_reports",
+                    "source": "//src/memory/legacy/monitor/config:send_critical_pressure_crash_reports",
                     "destination": "send_critical_pressure_crash_reports",
                 },
             ],
@@ -2915,7 +2915,7 @@ assembly_input_bundle(
         "//src/starnix/runner:meta/starnix_runner.core_shard.cml",
     ],
     bootfs_files_package = "//src/starnix/config:starnix_support.bootfs_files_package",
-    memory_buckets = ["//src/developer/memory/buckets:starnix.json5"],
+    memory_buckets = ["//src/memory/buckets:starnix.json5"],
 )
 
 # EROFS support for Starnix.
@@ -3158,7 +3158,7 @@ assembly_input_bundle(
     core_shards = [
         "//src/camera:meta/camera.core_shard.cml",
     ],
-    memory_buckets = ["//src/developer/memory/buckets:camera_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:camera_buckets.json5"],
 )
 
 # buildifier: leave-alone
@@ -3405,7 +3405,7 @@ assembly_input_bundle(
             ],
         },
     ],
-    memory_buckets = ["//src/developer/memory/buckets:fxfs_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:fxfs_buckets.json5"],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
         "//bundles/assembly/bazel_inputs/src/storage/fxfs:package",
@@ -3434,8 +3434,8 @@ assembly_input_bundle(
         },
     ],
     memory_buckets = [
-        "//src/developer/memory/buckets:blobfs_buckets.json5",
-        "//src/developer/memory/buckets:minfs_buckets.json5",
+        "//src/memory/buckets:blobfs_buckets.json5",
+        "//src/memory/buckets:minfs_buckets.json5",
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
@@ -3466,7 +3466,7 @@ assembly_input_bundle(
             ],
         },
     ],
-    memory_buckets = ["//src/developer/memory/buckets:blobfs_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:blobfs_buckets.json5"],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
@@ -3519,8 +3519,8 @@ assembly_input_bundle(
         },
     ],
     memory_buckets = [
-        "//src/developer/memory/buckets:minfs_buckets.json5",
-        "//src/developer/memory/buckets:blobfs_buckets.json5",
+        "//src/memory/buckets:minfs_buckets.json5",
+        "//src/memory/buckets:blobfs_buckets.json5",
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
@@ -3836,7 +3836,7 @@ assembly_input_bundle(
         "//src/connectivity/lowpan/service:meta/lowpanservice.core_shard.cml",
         "//src/connectivity/lowpan/drivers/lowpan-ot-driver:meta/lowpan-ot-driver.core_shard.cml",
     ],
-    memory_buckets = ["//src/developer/memory/buckets:thread_lowpan_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:thread_lowpan_buckets.json5"],
 )
 
 # WLAN policy component
@@ -4793,7 +4793,7 @@ icu_assembly_input_bundle(
     core_shards = [
         "//src/settings/service:meta/setui_service.core_shard.cml",
     ],
-    memory_buckets = ["//src/developer/memory/buckets:setui_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:setui_buckets.json5"],
 )
 
 # buildifier: leave-alone
@@ -4805,7 +4805,7 @@ icu_assembly_input_bundle(
     core_shards = [
         "//src/settings/service:meta/setui_service_with_camera.core_shard.cml",
     ],
-    memory_buckets = ["//src/developer/memory/buckets:setui_buckets.json5"],
+    memory_buckets = ["//src/memory/buckets:setui_buckets.json5"],
 )
 
 # Legacy fonts setup: fonts sourced from config-data.

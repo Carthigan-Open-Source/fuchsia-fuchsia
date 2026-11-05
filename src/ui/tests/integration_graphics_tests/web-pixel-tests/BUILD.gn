@@ -60,8 +60,8 @@ fuchsia_test_component("web_runner_pixel_test_component") {
     "//src/cobalt/bin/testing/fake_cobalt",
     "//src/connectivity/network/netstack3:component-for-tests",
     "//src/developer/build_info/testing:fake-build-info-component",
-    "//src/developer/memory/pressure_signaler:component",
     "//src/fonts:font_provider_hermetic_for_test",
+    "//src/memory/pressure_signaler:component",
     "//src/testing/fidl/intl_property_manager:intl_property_manager_component",
     "//src/ui/bin/text:text_manager_comp",
 

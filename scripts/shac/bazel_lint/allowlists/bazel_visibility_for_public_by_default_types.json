@@ -152,10 +152,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/developer/memory/buckets/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/rtc/drivers/nxp/pcf8563/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -169,6 +165,10 @@
         },
         {
             "path": "src/firmware/avb_keys/vim3/vim3-dev-key/BUILD.bazel",
+            "bug": "https://fxbug.dev/570203009"
+        },
+        {
+            "path": "src/memory/buckets/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {

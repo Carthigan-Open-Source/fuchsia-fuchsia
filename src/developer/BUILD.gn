@@ -33,7 +33,6 @@ group("tests") {
     "fuchsia-controller:tests",
     "fuchsia-criterion:tests",
     "lib:tests",
-    "memory:tests",
     "process_explorer:tests",
     "remote-control:tests",
     "sshd-host:tests",

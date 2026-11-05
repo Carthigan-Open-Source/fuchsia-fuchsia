@@ -121,7 +121,7 @@ fx_component(
     compiled_manifest = ":memfs_component_manifest",
     visibility = [
         "//src/connectivity/wlan:__subpackages__",
-        "//src/developer/memory/monitor/tests:__pkg__",
+        "//src/memory/legacy/monitor/tests:__pkg__",
         "//src/storage:__subpackages__",
         "//src/sys:__subpackages__",
         "//vendor/google:__subpackages__",

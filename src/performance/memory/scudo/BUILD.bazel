@@ -16,7 +16,7 @@ fx_cc_library(
     visibility = [
         # Please discuss with the owners before adding a dependency.
         "//src/developer/forensics/utils:__pkg__",
-        "//src/developer/memory/metrics:__pkg__",
+        "//src/memory/legacy/metrics:__pkg__",
     ],
     alwayslink = True,
 )
