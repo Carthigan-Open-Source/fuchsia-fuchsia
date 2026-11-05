@@ -589,18 +589,6 @@ func TestExecute(t *testing.T) {
 				MaxShardsPerEnv: 1,
 			},
 		},
-		{
-			name: "randomize test order",
-			flags: testsharderFlags{
-				randomOrderInShardsSeed: 12345,
-			},
-			testSpecs: []build.TestSpec{
-				fuchsiaTestSpec("test1"),
-				fuchsiaTestSpec("test2"),
-				fuchsiaTestSpec("test3"),
-				fuchsiaTestSpec("test4"),
-			},
-		},
 	}
 
 	for _, tc := range testCases {
@@ -764,6 +752,62 @@ func TestPreserveTestOrder(t *testing.T) {
 	const expectedTimeoutSecs = 604
 	if got := shards[0].TimeoutSecs; got != expectedTimeoutSecs {
 		t.Errorf("shards[0].TimeoutSecs = %d, want %d", got, expectedTimeoutSecs)
+	}
+}
+
+func TestRandomizeTestOrder(t *testing.T) {
+	runWithSeed := func(seed uint64) []string {
+		tc := testCase{
+			flags: testsharderFlags{
+				randomOrderInShardsSeed: seed,
+			},
+			testSpecs: []build.TestSpec{
+				fuchsiaTestSpec("test1"),
+				fuchsiaTestSpec("test2"),
+				fuchsiaTestSpec("test3"),
+				fuchsiaTestSpec("test4"),
+			},
+		}
+		shards, _ := runTestsharder(t, tc)
+		if len(shards) != 1 {
+			t.Fatalf("expected 1 shard, got %d", len(shards))
+		}
+		var names []string
+		for _, test := range shards[0].Tests {
+			names = append(names, test.Name)
+		}
+		return names
+	}
+
+	const seed1 = 12345
+	const seed2 = 54321
+
+	order1 := runWithSeed(seed1)
+	order2 := runWithSeed(seed2)
+
+	if diff := cmp.Diff(order1, order2); diff == "" {
+		t.Fatalf("expected seeds %d and %d to produce different orderings, but both produced: %v", seed1, seed2, order1)
+	}
+
+	// Assert the specific orderings produced by each seed.
+	expectedOrder1 := []string{
+		packageURL("test4"),
+		packageURL("test2"),
+		packageURL("test1"),
+		packageURL("test3"),
+	}
+	if diff := cmp.Diff(expectedOrder1, order1); diff != "" {
+		t.Errorf("order for seed %d mismatch (-want +got):\n%s", seed1, diff)
+	}
+
+	expectedOrder2 := []string{
+		packageURL("test2"),
+		packageURL("test3"),
+		packageURL("test4"),
+		packageURL("test1"),
+	}
+	if diff := cmp.Diff(expectedOrder2, order2); diff != "" {
+		t.Errorf("order for seed %d mismatch (-want +got):\n%s", seed2, diff)
 	}
 }
 
