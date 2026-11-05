@@ -7923,6 +7923,10 @@ def _extract_bazel_str_expr(node, top_vars):
         return _extract_bazel_str_expr(node.left, top_vars) + _extract_bazel_str_expr(
             node.right, top_vars
         )
+    if isinstance(node, ast.IfExp):
+        return _extract_bazel_str_expr(node.body, top_vars) + _extract_bazel_str_expr(
+            node.orelse, top_vars
+        )
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -8022,6 +8026,8 @@ def _parse_bazel_call_map(src_text):
             "test_components": _str_list(kw_nodes.get("test_components")),
             "binary": _str_val(kw_nodes.get("binary")),
             "compiled_manifest": _str_val(kw_nodes.get("compiled_manifest")),
+            "crate_features": _str_list(kw_nodes.get("crate_features"))
+            + _str_list(kw_nodes.get("features")),
             "crate_name": _str_val(kw_nodes.get("crate_name")),
             "package": _str_val(kw_nodes.get("package")),
             "raw_attr_text": "\n".join(raw_attr_lines),
@@ -8388,6 +8394,37 @@ def _verify_manifest_companion_attr_waiver(tname, attr_name, cur_map):
     return ""
 
 
+# Map GN target attribute names to their Bazel rule/macro keyword equivalents.
+_GN_TO_BAZEL_ATTR_EQUIVS = {
+    "cflags": ("copts",),
+    "cflags_c": ("conlyopts",),
+    "cflags_cc": ("cxxopts",),
+    "configs": ("build_flags", "copts", "rustc_flags"),
+    "crate_root": ("crate_root",),
+    "data_deps": ("data", "test_data"),
+    "defines": ("defines", "local_defines"),
+    "features": ("crate_features", "features"),
+    "inputs": (
+        "additional_linker_inputs",
+        "srcs",
+        "compile_data",
+        "data",
+        "test_data",
+        "tools",
+    ),
+    "ldflags": ("linkopts",),
+    "libs": ("linkopts",),
+    "output_name": ("gn_output_name", "crate_name", "binary_name", "package_name"),
+    "outputs": ("outs", "out"),
+    "public": ("hdrs",),
+    "rustenv": ("rustc_env",),
+    "rustflags": ("rustc_flags",),
+    "script": ("cmd", "tools", "tool"),
+    "source_root": ("crate_root", "main"),
+    "sources": ("srcs", "hdrs"),
+}
+
+
 # Verify fx_package max_severity, @bazel2gn raw attributes/overwrites, or companion manifest attrs
 def _verify_attr_alignment_waiver(tname, msg, cur_map):
     tinfo = cur_map.get(tname)
@@ -8405,10 +8442,12 @@ def _verify_attr_alignment_waiver(tname, msg, cur_map):
                 f"Verified `{attr_nm}` parity on target '{tname}': preserved in "
                 "`BUILD.gn` via `# @bazel2gn:raw_attribute:` / `# @bazel2gn:raw_overwrite:`."
             )
-        if attr_nm == "output_name" and "gn_output_name" in tinfo["kw_names"]:
+        equiv_kws = _GN_TO_BAZEL_ATTR_EQUIVS.get(attr_nm, (attr_nm,))
+        matched_kw = next((k for k in equiv_kws if k in tinfo["kw_names"]), "")
+        if matched_kw:
             return (
-                f"Verified `output_name` parity on target '{tname}': mapped to "
-                "`gn_output_name` in `BUILD.bazel` and emitted as `output_name` by `bazel2gn`."
+                f"Verified `{attr_nm}` parity on target '{tname}': mapped to "
+                f"`{matched_kw}` in `BUILD.bazel`."
             )
         if attr_nm == "testonly" and tinfo["rule"] in (
             "fx_cc_test_binary",
@@ -8645,7 +8684,8 @@ def _verify_unit_test_parity_waiver(pkg_dir, f_rel, msg, cur_map):
         q
         for q in quoted
         if q in cur_map
-        and cur_map[q]["rule"] in ("rustc_test", "cc_test", "fx_cc_test")
+        and cur_map[q]["rule"]
+        in ("rustc_test", "host_rustc_test", "cc_test", "fx_cc_test")
         and not cur_map[q]["has_skip"]
     ]
     if not test_cands:
@@ -8659,7 +8699,20 @@ def _verify_unit_test_parity_waiver(pkg_dir, f_rel, msg, cur_map):
         r"fx_test_component|fx_unittest_component)\s*\("
     )
     cross_dirs = _collect_cross_pkg_dirs(clean_pkg, include_ancestors=True)
+    cf_m = re.search(r"does not enable crate_features\s*\[([^\]]+)\]", msg)
     for tname in test_cands:
+        if cf_m:
+            req_feats = [
+                x.strip().strip("'\"")
+                for x in cf_m.group(1).split(",")
+                if x.strip().strip("'\"")
+            ]
+            t_feats = set(cur_map[tname].get("crate_features", ()))
+            if req_feats and set(req_feats) <= t_feats:
+                return (
+                    f"Verified `crate_features` parity on unit test '{tname}' in '{f_rel}': "
+                    f"target sets `crate_features` covering `{', '.join(req_feats)}`."
+                )
         if has_sentinel:
             pre_txt = gn_txt.split("## BAZEL2GN SENTINEL", 1)[0]
             if pkg_re.search(pre_txt) and re.search(

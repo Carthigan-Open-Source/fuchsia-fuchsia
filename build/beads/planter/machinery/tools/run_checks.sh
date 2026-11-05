@@ -267,6 +267,9 @@ UNIT_TEST_PARITY_MSG_RE = re.compile(
     r'^Unit tests of "([^"]+)": GN test_deps \[([^\]]+)\] '
     r'are not dependencies of "([^"]+)"\.?\s*$'
 )
+UNIT_TEST_CRATE_FEATURES_MSG_RE = re.compile(
+    r'^Unit tests of "([^"]+)": "([^"]+)" does not enable crate_features \[([^\]]+)\]'
+)
 MISSING_SOURCES_MSG_RE = re.compile(
     r'^Target "([^"]+)" is missing source file\(s\) from BUILD\.gn:\s*(.+?)\s*$'
 )
@@ -1509,7 +1512,30 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
     rel_bz = finding.get("file", "")
     if not rel_bz.endswith("BUILD.bazel") or not wdir:
         return None
-    m = UNIT_TEST_PARITY_MSG_RE.match(finding.get("message", ""))
+    msg = finding.get("message", "")
+    m_cf = UNIT_TEST_CRATE_FEATURES_MSG_RE.match(msg)
+    if m_cf:
+        _, test_name, raw_feats = m_cf.group(1), m_cf.group(2), m_cf.group(3)
+        req_feats = [s.strip().strip("'\"") for s in raw_feats.split(",") if s.strip().strip("'\"")]
+        bz_path = os.path.join(wdir, rel_bz)
+        if not req_feats or not os.path.isfile(bz_path):
+            return None
+        try:
+            bz_text = open(bz_path, encoding="utf-8").read()
+        except OSError:
+            return None
+        for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+            if bt["name"] == test_name and "crate_features" in bt.get("attrs", ()):
+                cf_node = bt.get("keywords", {}).get("crate_features")
+                found_feats = {
+                    sub.value
+                    for sub in ast.walk(cf_node)
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                } if cf_node is not None else set()
+                if set(req_feats) <= found_feats:
+                    return (test_name, "crate_features_expr")
+        return None
+    m = UNIT_TEST_PARITY_MSG_RE.match(msg)
     if not m:
         return None
     lib_name, raw_list, test_name = m.group(1), m.group(2), m.group(3)
