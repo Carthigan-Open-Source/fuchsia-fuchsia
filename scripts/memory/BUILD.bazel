@@ -11,7 +11,10 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//scripts/memory/dataclasses_json_lite:dataclasses_json_lite_test",
+        "//scripts/memory/debug_json:debug_json_test",
+        "//scripts/memory/images_json:images_json_test",
         "//scripts/memory/multidict:multidict_test",
         "//scripts/memory/smaps:smaps_test",
+        "//scripts/memory/snapshots:snapshots_test",
     ],
 )
