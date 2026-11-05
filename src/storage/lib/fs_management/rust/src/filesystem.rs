@@ -400,9 +400,6 @@ impl Drop for NamespaceBinding {
     }
 }
 
-// TODO(https://fxbug.dev/42174810): Soft migration; remove this after completion
-pub type ServingFilesystem = ServingSingleVolumeFilesystem;
-
 /// Asynchronously manages a serving filesystem. Created from [`Filesystem::serve()`].
 pub struct ServingSingleVolumeFilesystem {
     component: Option<Arc<DynamicComponentInstance>>,
