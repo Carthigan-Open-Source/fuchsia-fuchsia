@@ -47,6 +47,12 @@ if (is_host) {
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
     output_name = "expectation_file_preprocessor"
     edition = "2024"
+    visibility = [
+      ":*",
+      "//src/*",
+      "//third_party/gvisor_syscall_tests/*",
+      "//vendor/*",
+    ]
     deps = [
       "//src/lib/testing/expectation/ser",
       "//third_party/rust_crates:argh",

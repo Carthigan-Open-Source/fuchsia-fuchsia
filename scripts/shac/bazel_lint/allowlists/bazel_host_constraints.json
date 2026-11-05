@@ -268,10 +268,6 @@
             "bug": "https://fxbug.dev/567965595"
         },
         {
-            "path": "src/lib/testing/expectation/tool/BUILD.bazel",
-            "bug": "https://fxbug.dev/567965595"
-        },
-        {
             "path": "src/lib/usb_rs/BUILD.bazel",
             "bug": "https://fxbug.dev/567965595"
         },

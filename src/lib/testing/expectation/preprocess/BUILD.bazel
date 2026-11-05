@@ -15,6 +15,11 @@ rustc_binary(
     crate_name = "expectation_file_preprocessor",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src:__subpackages__",
+        "//third_party/gvisor_syscall_tests:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
     deps = [
         "//src/lib/testing/expectation/ser",
         "//third_party/rust_crates/vendor:argh",

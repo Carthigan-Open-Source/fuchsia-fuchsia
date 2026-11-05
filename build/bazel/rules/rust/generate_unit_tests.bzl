@@ -165,7 +165,6 @@ _ALLOWED_PACKAGES = {
     "src/lib/tempfile-ext": True,
     "src/lib/test_util": True,
     "src/lib/testing/expectation/ser": True,
-    "src/lib/testing/expectation/tool": True,
     "src/lib/trace/rust": True,
     "src/lib/usb_rs": True,
     "src/lib/utf8_path": True,

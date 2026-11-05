@@ -53,6 +53,8 @@ template("preprocess_expectations") {
       rebase_path(invoker.expectations, root_build_dir),
       "--preprocessed-expectations-file",
       rebase_path(_preprocessed_expectations, root_build_dir),
+      "--fuchsia-dir",
+      rebase_path("//", root_build_dir),
       "--depfile",
       rebase_path(depfile, root_build_dir),
     ]
