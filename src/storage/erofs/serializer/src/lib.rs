@@ -391,9 +391,8 @@ mod tests {
         actual_dir: &erofs::DirectoryNode,
         expected_parent_nid: u64,
     ) {
-        let mut actual_entries_buf = vec![erofs::DirectoryEntry::default(); 512];
-        let filled = fs.read_directory(actual_dir, 0, &mut actual_entries_buf).unwrap();
-        let mut actual_entries = actual_entries_buf[..filled].to_vec();
+        let mut actual_entries: Vec<erofs::DirectoryEntry> =
+            fs.read_directory(actual_dir).collect::<Result<Vec<_>, _>>().unwrap();
 
         // Verify '.' and '..' entries before filtering them out.
         let dot_entry =
@@ -629,24 +628,24 @@ mod tests {
         let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image))).unwrap();
         let root = fs.root_node();
 
-        let mut root_entries = vec![erofs::DirectoryEntry::default(); 16];
-        let count = fs.read_directory(&root, 0, &mut root_entries).unwrap();
+        let root_entries: Vec<erofs::DirectoryEntry> =
+            fs.read_directory(&root).collect::<Result<Vec<_>, _>>().unwrap();
         let find_child = |entries: &[erofs::DirectoryEntry], name: &str| {
             entries.iter().find(|e| e.name == name).unwrap().nid
         };
 
-        let a_dir = match fs.node(find_child(&root_entries[..count], "a_dir")).unwrap() {
+        let a_dir = match fs.node(find_child(&root_entries, "a_dir")).unwrap() {
             Node::Directory(d) => d,
             _ => panic!("expected directory"),
         };
-        let z_dir = match fs.node(find_child(&root_entries[..count], "z_dir")).unwrap() {
+        let z_dir = match fs.node(find_child(&root_entries, "z_dir")).unwrap() {
             Node::Directory(d) => d,
             _ => panic!("expected directory"),
         };
 
-        let mut a_entries = vec![erofs::DirectoryEntry::default(); 16];
-        let a_count = fs.read_directory(&a_dir, 0, &mut a_entries).unwrap();
-        let first_file = match fs.node(find_child(&a_entries[..a_count], "first_file")).unwrap() {
+        let a_entries: Vec<erofs::DirectoryEntry> =
+            fs.read_directory(&a_dir).collect::<Result<Vec<_>, _>>().unwrap();
+        let first_file = match fs.node(find_child(&a_entries, "first_file")).unwrap() {
             Node::File(f) => f,
             _ => panic!("expected file"),
         };
