@@ -113,6 +113,54 @@ TEST_F(RequestTracepointTest, ReconciliationAndIdPreservation) {
   EXPECT_EQ(context().dap_tracepoints().find(10), context().dap_tracepoints().end());
 }
 
+TEST_F(RequestTracepointTest, UpsertResetsOmittedMaxHitsAndEnabledTransitions) {
+  InitializeDebugging();
+
+  dap::ZxdbTracepointSpec spec;
+  spec.id = 10;
+  spec.function = "FuncA";
+  spec.max_hits = 5;
+  spec.enabled = false;
+
+  auto got1 = SendSetTracepoints({spec});
+  ASSERT_FALSE(got1.error);
+  ASSERT_EQ(got1.response.tracepoints.size(), 1u);
+  EXPECT_EQ(got1.response.tracepoints[0].max_hits, 5);
+  EXPECT_FALSE(got1.response.tracepoints[0].enabled);
+
+  // Omitting maxHits and enabled resets maxHits to default (20) and enables client-disabled tp.
+  dap::ZxdbTracepointSpec omitted_spec;
+  omitted_spec.id = 10;
+  omitted_spec.function = "FuncA";
+  auto got2 = SendSetTracepoints({omitted_spec});
+  ASSERT_FALSE(got2.error);
+  ASSERT_EQ(got2.response.tracepoints.size(), 1u);
+  EXPECT_EQ(got2.response.tracepoints[0].max_hits, Tracepoint::kDefaultMaxHits);
+  EXPECT_TRUE(got2.response.tracepoints[0].enabled);
+
+  // Auto-disabled tracepoints stay disabled when enabled is omitted, and clear autoDisabled when
+  // explicitly set to enabled = false.
+  auto tp_it = context().dap_tracepoints().find(10);
+  ASSERT_NE(tp_it, context().dap_tracepoints().end());
+  Tracepoint* tp = tp_it->second.get();
+  ASSERT_NE(tp, nullptr);
+  tp->SetEnabled(false);
+  tp->set_auto_disabled(true);
+
+  auto got3 = SendSetTracepoints({omitted_spec});
+  ASSERT_FALSE(got3.error);
+  ASSERT_EQ(got3.response.tracepoints.size(), 1u);
+  EXPECT_FALSE(got3.response.tracepoints[0].enabled);
+  EXPECT_TRUE(got3.response.tracepoints[0].auto_disabled);
+
+  omitted_spec.enabled = false;
+  auto got4 = SendSetTracepoints({omitted_spec});
+  ASSERT_FALSE(got4.error);
+  ASSERT_EQ(got4.response.tracepoints.size(), 1u);
+  EXPECT_FALSE(got4.response.tracepoints[0].enabled);
+  EXPECT_FALSE(got4.response.tracepoints[0].auto_disabled);
+}
+
 TEST_F(RequestTracepointTest, WatchpointResolutionAndTargetScoping) {
   InitializeDebugging();
   Process* process = InjectProcess(1234);

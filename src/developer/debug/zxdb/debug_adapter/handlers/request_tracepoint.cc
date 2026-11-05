@@ -342,12 +342,24 @@ dap::ZxdbTracepointInfo UpsertTracepoint(DebugAdapterContext* ctx, int64_t clien
     existing[client_id] = tp->GetWeakPtr();
   }
 
-  if (dap_spec.max_hits.has_value()) {
-    tp->set_max_hits(static_cast<uint32_t>(*dap_spec.max_hits));
+  const uint32_t target_max_hits = dap_spec.max_hits.has_value()
+                                       ? static_cast<uint32_t>(*dap_spec.max_hits)
+                                       : Tracepoint::kDefaultMaxHits;
+  tp->set_max_hits(target_max_hits);
+
+  if (dap_spec.enabled.has_value()) {
+    if (*dap_spec.enabled) {
+      if (!tp->enabled()) {
+        tp->SetEnabled(true);
+      }
+    } else {
+      tp->SetEnabled(false);
+      tp->set_auto_disabled(false);
+    }
+  } else if (!tp->auto_disabled() && !tp->enabled()) {
+    tp->SetEnabled(true);
   }
-  if (dap_spec.enabled.has_value() && *dap_spec.enabled != tp->enabled()) {
-    tp->SetEnabled(*dap_spec.enabled);
-  }
+
   tp->SetScope(built.scope);
   if (is_new || !(tp->spec() == built.spec)) {
     tp->SetSpec(built.spec);
