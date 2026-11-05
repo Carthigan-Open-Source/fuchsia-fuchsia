@@ -4,7 +4,7 @@
 
 use super::{
     NonPrivateFsNode, PolicyCapSupport, build_permission_check, check_permission,
-    current_task_state, policycap_support, set_cached_sid, superblock,
+    current_task_state, fs_node_ensure_class, policycap_support, set_cached_sid, superblock,
 };
 
 use crate::task::CurrentTask;
@@ -23,6 +23,7 @@ pub(in crate::security) fn selinuxfs_init_null(
     // Apply the "devnull" initial SID to the node.
     let null_node = NonPrivateFsNode::new(null_file_handle.node())
         .expect("selinuxfs null file must not be kernel-private");
+    fs_node_ensure_class(null_node).unwrap();
     set_cached_sid(null_node, InitialSid::Devnull.into());
 
     let kernel_state = current_task

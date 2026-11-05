@@ -65,6 +65,9 @@ pub(in crate::security) fn fs_node_notify_security_context(
     let sid = security_server
         .security_context_to_sid(security_context.into())
         .unwrap_or_else(|_| InitialSid::Unlabeled.into());
+    let Ok(_) = fs_node_ensure_class(fs_node) else {
+        return;
+    };
     set_cached_sid(fs_node, sid);
 }
 

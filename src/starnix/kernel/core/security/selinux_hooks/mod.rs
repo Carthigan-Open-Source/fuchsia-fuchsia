@@ -609,6 +609,7 @@ impl FsNodeState {
     pub(super) fn update_label(&self, new_label: FsNodeLabel) {
         let _lock = self.update_lock.lock();
         let class = self.label.read().class;
+        assert!(class.is_some(), "Class must be set before updating FsNode label");
         self.label.update(FsNodeLabelAndClass { label: new_label, class });
     }
 
