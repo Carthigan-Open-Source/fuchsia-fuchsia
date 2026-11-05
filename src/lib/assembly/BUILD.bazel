@@ -12,6 +12,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/lib/assembly/android_config:android_config_test",
         "//src/lib/assembly/artifact_cache:artifact_cache_test",
         "//src/lib/assembly/assembled_system:assembled_system_test",
         "//src/lib/assembly/base_package:base_package_test",

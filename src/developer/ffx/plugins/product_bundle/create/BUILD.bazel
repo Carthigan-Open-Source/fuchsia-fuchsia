@@ -30,6 +30,7 @@ ffx_plugin(
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/pbms:lib",
         "//src/developer/ffx/lib/writer:lib",
+        "//src/lib/assembly/android_config",
         "//src/lib/assembly/api",
         "//src/lib/assembly/artifact_cache",
         "//src/lib/assembly/assembled_system",
