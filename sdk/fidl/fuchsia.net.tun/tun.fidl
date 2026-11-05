@@ -275,7 +275,7 @@ closed protocol Device {
     /// + request `port` grants control over the port. Closed with an epitaph if
     /// `config` is not valid.
     strict AddPort(resource struct {
-        config @generated_name("DevicePortConfig") table {
+        config @generated_name("DevicePortConfig") resource table {
             /// Base port configuration.
             ///
             /// Required.
