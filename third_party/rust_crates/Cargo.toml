@@ -214,7 +214,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-pemfile = "2"
 rustls-webpki = { version = "0.103.16", features = ["ring", "std"] }
 rustyline = "19.0.0"
-rutabaga_gfx = { version = "0.1.75", features = ["gfxstream"] }
+rutabaga_gfx = { version = "0.1.85", features = ["gfxstream"] }
 sapphire-async = { version = "0.1.0", features = ["std", "testing"] }
 sapphire-buffer = { version = "0.1.0", features = ["std"] }
 sapphire-collections = { version = "0.1.0", features = ["std"] }
@@ -1173,7 +1173,7 @@ rustflags = [
 [gn.package.rustls."0.23.46"]
 rustflags = []
 
-[gn.package.rutabaga_gfx."0.1.75"]
+[gn.package.rutabaga_gfx."0.1.85"]
 # Has build script but no config needed.
 
 
