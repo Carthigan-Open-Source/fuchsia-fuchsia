@@ -18,6 +18,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/devices/block/bin/ufsutil:tests",
         "//src/devices/block/tests/rpmb-integration-test:tests",
         "//src/devices/clock/lib/clocktree/tests:clocktree_test",
         "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",
