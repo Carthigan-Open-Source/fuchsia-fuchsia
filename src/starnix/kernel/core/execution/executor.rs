@@ -229,7 +229,7 @@ where
             std::mem::drop(task_complete);
         } else {
             let exit_status = enter_syscall_loop(&mut current_task);
-            current_task.write().set_exit_status(exit_status.clone());
+            current_task.write().set_exiting(exit_status.clone());
             task_complete(Ok(exit_status));
         }
 

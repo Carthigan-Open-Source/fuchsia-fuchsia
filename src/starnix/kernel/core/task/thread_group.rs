@@ -26,7 +26,7 @@ use fuchsia_rcu_collections::rcu_intrusive_list::{Link, RcuListAdapter, rcu_list
 use itertools::Itertools;
 use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
-use starnix_logging::{log_debug, log_error, log_info, log_warn, track_stub};
+use starnix_logging::{log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepRwLock, LockGuarded, ThreadGroupLimits, ThreadGroupMutableStateLock,
     ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock, allow_subclass,
@@ -791,7 +791,7 @@ impl ThreadGroup {
         let state = self.write();
         if !self.is_running() {
             if let Some(current_task) = current_task {
-                current_task.write().set_exit_status_if_not_already(exit_status);
+                current_task.write().set_exiting(exit_status);
             }
             return;
         }
@@ -825,7 +825,7 @@ impl ThreadGroup {
                 .ptrace()
                 .on_event(PtraceOptions::TRACEEXIT, exit_status.signal_info_status() as u64);
             let mut task_state = current_task.write();
-            task_state.set_exit_status(exit_status);
+            task_state.set_exiting(exit_status);
             task_state.force_wake_for_exit();
         }
     }
@@ -871,18 +871,7 @@ impl ThreadGroup {
             pids.detach_pgid(&pgid, self);
             pids.detach_sid(&sid, self);
 
-            let exit_status = match &*self.lifecycle_state() {
-                ThreadGroupLifecycleState::Running => {
-                    let status = task.exit_status().unwrap_or_else(|| {
-                        log_error!("Exiting without an exit code.");
-                        ExitStatus::Exit(u8::MAX)
-                    });
-                    state.set_exiting(status.clone());
-                    status
-                }
-                ThreadGroupLifecycleState::Exiting(status) => status.clone(),
-                ThreadGroupLifecycleState::Exited(_) => panic!("Invalid transition"),
-            };
+            let exit_status = state.set_exiting_empty(task);
 
             // Detach from any ptraced zombie tasks.
             let zombie_notifications = state.zombie_ptracees.detach_all(&mut pids);
@@ -2329,6 +2318,29 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             .update(ThreadGroupLifecycleState::Exiting(exit_status));
     }
 
+    /// Transitions the thread group to [`ThreadGroupLifecycleState::Exiting`] as a result of its
+    /// last task exiting.
+    ///
+    /// When a thread group is forced to exit, by `SYS_exit_group()` or `SIGKILL`, it receives an
+    /// exit status, calls [`Self::set_exiting()`], and is already in `Exiting` when its last task
+    /// exits. Otherwise, [`Self::set_exiting_empty()`] is called when the last task exits and the
+    /// exit status is taken from that task.
+    ///
+    /// Returns the canonical exit status.
+    fn set_exiting_empty(&mut self, last_task: &Task) -> ExitStatus {
+        // Use nested RCU read locks for reading both the thread group and task lifecycle states.
+        let _scope = RcuReadScope::new();
+        match &*self.base.lifecycle_state() {
+            ThreadGroupLifecycleState::Running => {
+                let exit_status = last_task.exit_status().unwrap_or_default();
+                self.set_exiting(exit_status.clone());
+                exit_status
+            }
+            ThreadGroupLifecycleState::Exiting(exit_status) => exit_status.clone(),
+            ThreadGroupLifecycleState::Exited(_) => panic!("Invalid transition"),
+        }
+    }
+
     /// Transitions the thread group to [`ThreadGroupLifecycleState::Exited`], marking the process
     /// as exited.
     fn set_exited(&mut self) {
@@ -2685,7 +2697,10 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             .collect();
         for task in &tasks {
             let mut task_state = task.write();
-            task_state.set_exit_status_if_not_already(exit_status.clone());
+            if !task.is_running() {
+                continue;
+            }
+            task_state.set_exiting(exit_status.clone());
             task_state.force_wake_for_exit();
         }
 
@@ -2929,6 +2944,29 @@ mod test {
                 current_task.thread_group().read().zombie_children[0].state.exit_status,
                 ExitStatus::Exit(42)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_task_exit_status_while_thread_group_exiting() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_task = child.task.clone();
+
+            // Simulate the thread group transitioning to `Exiting(42)` while the task is still
+            // unexited, as `current_task` is while stopped in `PTRACE_EVENT_EXIT`.
+            child.thread_group().write().set_exiting(ExitStatus::Exit(42));
+            assert!(!child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), None);
+
+            // A task that exits without an individual exit status takes the thread group's.
+            std::mem::drop(child);
+            assert_eq!(
+                child_task.zombie_state().map(|state| state.exit_status),
+                Some(ExitStatus::Exit(42))
+            );
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
         })
         .await;
     }
@@ -3312,7 +3350,7 @@ mod test {
             assert!(current_task.thread_group().read().children.contains(&child_pid));
 
             // Exit the leader thread first so `child_thread` is the last task in the thread group.
-            child_leader.write().set_exit_status(ExitStatus::Exit(0));
+            child_leader.write().set_exiting(ExitStatus::Exit(0));
             std::mem::drop(child_leader);
             assert!(current_task.thread_group().read().children.contains(&child_pid));
 
