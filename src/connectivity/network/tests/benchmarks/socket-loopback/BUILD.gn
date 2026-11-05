@@ -91,7 +91,8 @@ benchmark_test_configs = [
 if (target_cpu != "riscv64" && !is_asan) {
   # Remove the netstack package so each test package can provide its own.
   _starnix_base_subpackages =
-      starnix_test_subpackages - [ "//src/starnix/tests:netstack_package" ] +
+      starnix_test_subpackages -
+      [ "//src/connectivity/network/netstack3:package-for-tests" ] +
       [ "//src/starnix/containers/debian:debian_package" ]
 
   starnix_toolchain_test_component(
