@@ -129,10 +129,10 @@ zx_status_t Bus::Initialize() {
     return result.status_value();
   }
 
-  if (zx::result<PciFidl::BoardConfiguration> result =
-          ddk::GetMetadata<PciFidl::BoardConfiguration>(parent_);
-      result.is_ok()) {
-    board_config_ = std::move(result.value());
+  if (zx::result<std::optional<PciFidl::BoardConfiguration>> result =
+          ddk::GetMetadataIfExists<PciFidl::BoardConfiguration>(parent_);
+      result.is_ok() && result.value().has_value()) {
+    board_config_ = std::move(result.value().value());
   }
 
   // Pass the root client to the allocators provided by Pci(e)Root. The initial root is
