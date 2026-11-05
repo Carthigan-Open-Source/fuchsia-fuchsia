@@ -5,9 +5,8 @@
 """Defines an IDK C/C++ source library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
-load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//build/bazel/rules:zx_library.bzl", "apply_common_zx_library_modifications")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     ":cc_verification.bzl",
     "create_verify_no_duplicate_files_target",
@@ -170,7 +169,7 @@ def _idk_cc_source_library_impl(
     # `default_common_binary_configs` using the `copts` attribute.
     # TODO(https://fxbug.dev/421888626): Add "//build/config:sdk_extra_warnings"
     # using the `copts` attribute.
-    cc_library(
+    fx_cc_library(
         name = name,
         srcs = srcs_for_bazel_library,
         hdrs = hdrs_for_bazel_library,
@@ -300,7 +299,7 @@ The values of all deps args must be iterable. That means they cannot contain
 `select()` statements. Instead, use `fuchsia_deps` for public dependencies
 that only apply to Fuchsia.""",
     implementation = _idk_cc_source_library_impl,
-    inherit_attrs = _cc_library_for_inherit_attrs,
+    inherit_attrs = fx_cc_library,
     attrs = {
         "idk_name": attr.string(
             doc = """Name of the library in the IDK. Usually matches `name`.
@@ -467,7 +466,8 @@ GN equivalent: `api`""",
         ),
         # Rumtime dependencies are not supported for source libraries. Do not inherit.
         "data": None,
-        # Do not inherit as this attribute is specified to `cc_library()` in the implementation.
+        # Do not inherit as this attribute is specified to `fx_cc_library()` in
+        # the implementation.
         "includes": None,
     },
 )

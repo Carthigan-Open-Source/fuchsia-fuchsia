@@ -90,10 +90,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/rules/idk/private/idk_cc_source_library.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/rules/zx_library.bzl",
             "bug": "https://fxbug.dev/570203009"
         },

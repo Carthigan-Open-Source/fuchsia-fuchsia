@@ -5,12 +5,12 @@
 """Defines an IDK C/C++ prebuilt library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
-load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
-load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library", "cc_shared_library")
+load("@rules_cc//cc:defs.bzl", "cc_import", "cc_shared_library")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//build/bazel/rules:zx_library.bzl", "apply_common_zx_library_modifications")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "generate_companion_files_for_shared_library",
@@ -243,21 +243,23 @@ def _idk_cc_prebuilt_library_impl(
         fail("`libcxx_linkage` ('%s') must be 'none' or 'static'." % libcxx_linkage)
 
     if prebuilt_library_type == "shared":
-        # In-tree code should depend on the imported `cc_shared_library` rather
-        # than the `cc_library()`, which will not be a shared library.
-        # Give the `cc_library()` a different name to make the base name
+        # In-tree code should depend on the `cc_import` target, which exposes
+        # the exported `cc_shared_library`, rather than the `fx_cc_library()`,
+        # which will not be a shared library.
+        # Give the `fx_cc_library()` a different name to make the base name
         # available for the imported library.
-        cc_library_name = "%s_impl" % name
+        fx_cc_library_name = "%s_impl" % name
 
-        # The `cc_library()` is not a shared object. Prevent use.
-        cc_library_visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"]
+        # The `fx_cc_library()` is not a shared object. Prevent use.
+        fx_cc_library_visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"]
     elif prebuilt_library_type == "static":
-        # In-tree code should depend on the `cc_library` rather than importing
-        # the `cc_static_library`, which is meant to be self-contained.
-        cc_library_name = name
+        # In-tree code should depend on the `fx_cc_library` rather than
+        # importing the `cc_static_library`, which is meant to be
+        # self-contained.
+        fx_cc_library_name = name
 
-        # In-tree code should depend on the `cc_library()`.
-        cc_library_visibility = visibility
+        # In-tree code should depend on the `fx_cc_library()`.
+        fx_cc_library_visibility = visibility
     else:
         fail("Unrecognized `prebuilt_library_type` '%s'." % prebuilt_library_type)
 
@@ -270,15 +272,15 @@ def _idk_cc_prebuilt_library_impl(
     # shared library toolchain (without variants for the "shared" case). For
     # the "static" case, this will allow the static library shipped in the IDK
     # to be linked into shared libraries See https://fxbug.dev/404169865.
-    cc_library(
-        name = cc_library_name,
+    fx_cc_library(
+        name = fx_cc_library_name,
         srcs = srcs_for_bazel_library,
         hdrs = hdrs_for_bazel_library,
         deps = deps_for_bazel_library,
         implementation_deps = implementation_deps,
         includes = [include_base],
         testonly = testonly,
-        visibility = cc_library_visibility,
+        visibility = fx_cc_library_visibility,
         **kwargs
     )
 
@@ -297,10 +299,12 @@ def _idk_cc_prebuilt_library_impl(
             user_link_flags.append("-Wl,--version-script=$(location %s)" % version_script)
             additional_linker_inputs.append(version_script)
 
+        # TODO(https://fxbug.dev/421888626): Determine whether to use
+        # `fx_cc_shared_library()` here.
         cc_shared_library(
             name = exported_target_name,
             shared_lib_name = "lib%s.so" % output_name,
-            deps = [":%s" % cc_library_name],
+            deps = [":%s" % fx_cc_library_name],
             user_link_flags = user_link_flags,
             additional_linker_inputs = additional_linker_inputs,
             testonly = testonly,
@@ -357,9 +361,11 @@ def _idk_cc_prebuilt_library_impl(
         # that will be included in the IDK.
         exported_target_name = name + ".export/" + name
 
+        # TODO(https://fxbug.dev/421888626): Determine whether we need an
+        # `fx_cc_static_library()`.
         cc_static_library(
             name = exported_target_name,
-            deps = [":%s" % cc_library_name],
+            deps = [":%s" % fx_cc_library_name],
             testonly = testonly,
             # Only the IDK atom target should depend on this target.
             visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"],
@@ -515,7 +521,7 @@ The values of all deps args must be iterable. That means they cannot contain
 that only apply to Fuchsia.
 """,
     implementation = _idk_cc_prebuilt_library_impl,
-    inherit_attrs = _cc_library_for_inherit_attrs,
+    inherit_attrs = fx_cc_library,
     attrs = {
         "prebuilt_library_type": attr.string(
             doc = """The type of the library - either "shared" or "static".""",
@@ -701,7 +707,8 @@ not have a stable ABI. Can be either "none" or "static".""",
 
         # Require use of `runtime_deps` for atoms that are runtime dependencies. Do not inherit.
         "data": None,
-        # Do not inherit as this attribute is specified to `cc_library()` in the implementation.
+        # Do not inherit as this attribute is specified to `fx_cc_library()` in
+        # the implementation.
         "includes": None,
     },
 )
