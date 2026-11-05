@@ -7,13 +7,13 @@ import("//build/python/python_host_test.gni")
 if (is_host) {
   python_host_test("profile_test") {
     main_source = "profile_test.py"
-    libraries = [ "//src/performance/lib/memory" ]
+    libraries = [ "//src/memory/lib/performance" ]
   }
 
   python_host_test("resource_usage_test") {
     main_source = "resource_usage_test.py"
     libraries = [
-      "//src/performance/lib/memory",
+      "//src/memory/lib/performance",
       "//third_party/parameterized",
     ]
   }
