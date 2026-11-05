@@ -455,16 +455,7 @@ impl HealthAlertLatch {
     /// (`Unhealthy > Degraded > Ok`).
     pub fn status(&self) -> HealthStatus {
         let state = self.inner.state.lock();
-        let mut overall = HealthStatus::Ok;
-        for condition in &state.conditions {
-            let status = condition.status.unwrap_or(HealthStatus::Unhealthy);
-            if status == HealthStatus::Degraded {
-                overall = HealthStatus::Degraded;
-            } else if status != HealthStatus::Ok {
-                return HealthStatus::Unhealthy;
-            }
-        }
-        overall
+        overall_status(&state.conditions)
     }
 
     fn emit_locked(&self, state: &LatchState) {
@@ -478,6 +469,48 @@ impl HealthAlertLatch {
         }
         self.inner.reporter.report_health_alert(alert);
     }
+}
+
+/// Derives the overall [`HealthStatus`] (`Unhealthy > Degraded > Ok`) from `conditions`.
+///
+/// Any condition with [`HealthStatus::Unhealthy`] (or an omitted `status`) makes the overall
+/// status [`HealthStatus::Unhealthy`]; otherwise any [`HealthStatus::Degraded`] condition makes it
+/// [`HealthStatus::Degraded`]. Returns [`HealthStatus::Ok`] when `conditions` is empty.
+pub fn overall_status(conditions: &[HealthCondition]) -> HealthStatus {
+    let mut overall = HealthStatus::Ok;
+    for condition in conditions {
+        match condition.status.unwrap_or(HealthStatus::Unhealthy) {
+            HealthStatus::Ok => {}
+            HealthStatus::Degraded => overall = HealthStatus::Degraded,
+            HealthStatus::Unhealthy => return HealthStatus::Unhealthy,
+        }
+    }
+    overall
+}
+
+/// Constructs a string [`HealthDiagnosticItem`].
+pub fn diag_str(key: impl Into<String>, val: impl Into<String>) -> HealthDiagnosticItem {
+    HealthDiagnosticItem { key: key.into(), value: HealthDiagnosticValue::StringValue(val.into()) }
+}
+
+/// Constructs an unsigned 64-bit integer [`HealthDiagnosticItem`].
+pub fn diag_uint(key: impl Into<String>, val: u64) -> HealthDiagnosticItem {
+    HealthDiagnosticItem { key: key.into(), value: HealthDiagnosticValue::UintValue(val) }
+}
+
+/// Constructs a signed 64-bit integer [`HealthDiagnosticItem`].
+pub fn diag_int(key: impl Into<String>, val: i64) -> HealthDiagnosticItem {
+    HealthDiagnosticItem { key: key.into(), value: HealthDiagnosticValue::IntValue(val) }
+}
+
+/// Constructs a boolean [`HealthDiagnosticItem`].
+pub fn diag_bool(key: impl Into<String>, val: bool) -> HealthDiagnosticItem {
+    HealthDiagnosticItem { key: key.into(), value: HealthDiagnosticValue::BoolValue(val) }
+}
+
+/// Constructs a boot-timeline timestamp [`HealthDiagnosticItem`] (in nanoseconds).
+pub fn diag_timestamp(key: impl Into<String>, val: i64) -> HealthDiagnosticItem {
+    HealthDiagnosticItem { key: key.into(), value: HealthDiagnosticValue::Timestamp(val) }
 }
 
 /// Name of the Inspect node that holds the most recent health check result or self-reported
@@ -588,17 +621,7 @@ impl HealthCheckInspect {
 /// condition makes the whole response `UNHEALTHY`; otherwise any `DEGRADED` condition makes it
 /// `DEGRADED`.
 fn derive_health_status(response: &HealthCheckResponse) -> HealthStatus {
-    let mut overall = HealthStatus::Ok;
-    if let Some(conditions) = &response.conditions {
-        for condition in conditions {
-            match condition.status.unwrap_or(HealthStatus::Unhealthy) {
-                HealthStatus::Ok => {}
-                HealthStatus::Degraded => overall = HealthStatus::Degraded,
-                HealthStatus::Unhealthy => return HealthStatus::Unhealthy,
-            }
-        }
-    }
-    overall
+    response.conditions.as_deref().map_or(HealthStatus::Ok, overall_status)
 }
 
 fn health_status_str(status: HealthStatus) -> &'static str {

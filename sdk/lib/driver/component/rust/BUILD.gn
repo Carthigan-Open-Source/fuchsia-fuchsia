@@ -73,6 +73,7 @@ rustc_library("rust") {
     "src/testing.rs",
     "src/testing/dut.rs",
     "src/testing/harness.rs",
+    "src/testing/health.rs",
     "src/testing/node.rs",
   ]
 }
