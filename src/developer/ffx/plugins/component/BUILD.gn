@@ -77,7 +77,10 @@ group("tests") {
     "route:ffx_component_route_tests",
     "show:ffx_component_show_tests",
     "start:ffx_component_start_tests",
-    "stop:ffx_component_stop_tests",
+
+    # Bazel-migrated plugins
+    "stop:tests",
+    "storage:tests",
   ]
   if (is_host) {
     deps += [ ":ffx_component_tests($host_toolchain)" ]
