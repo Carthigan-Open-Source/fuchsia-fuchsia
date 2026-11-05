@@ -36,6 +36,9 @@ from honeydew.affordances.android_session import (
 )
 from honeydew.affordances.input import input as input_affordance
 from honeydew.affordances.ui.user_input import types as ui_types
+from honeydew.affordances.ui_navigation import (
+    ui_navigation as ui_navigation_affordance,
+)
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
 from honeydew.transports.adb import errors as adb_errors
@@ -136,6 +139,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     standardize_screenshots: bool = False
     idled_after_boot_prop: str = ""
     after_boot_duration: timedelta | None = None
+    enable_black_screen_mitigation: bool = False
 
     _default_screen_size: ui_types.Size | None = None
     _default_after_boot: timedelta = timedelta(seconds=0)
@@ -641,6 +645,16 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 ) from err
         _LOGGER.info("Reached Android boot complete on %s.", self.device_name)
 
+    def _close_uiautomator(self) -> None:
+        """Closes any active UiAutomator service and clears the cached device."""
+        if "ui_navigation" in self.__dict__:
+            self.ui_navigation.close()
+
+    async def close(self) -> None:
+        """Clean up method."""
+        self._close_uiautomator()
+        await super().close()
+
     async def on_device_boot(self) -> None:
         """Take actions after the device is rebooted.
 
@@ -648,9 +662,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             adb_errors.AdbError: If ADB fails to reconnect or post-boot setup
                 fails.
             errors.HealthCheckError: If post-boot transport health check fails.
-            errors.HoneydewError: On Fuchsia Controller communications failure
-                or if recording the post-boot Android session fails.
+            errors.HoneydewError: On Fuchsia Controller communications failure.
         """
+        self._close_uiautomator()
         adb_enabled: bool = True
         try:
             self.adb.on_device_boot()
@@ -665,6 +679,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         self._screen_size_cache = None
         self.__dict__.pop("gestures", None)
         self.__dict__.pop("buttons", None)
+        self.__dict__.pop("ui_navigation", None)
 
         if adb_enabled:
             self._on_boot_complete()
@@ -975,8 +990,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         """Hook invoked on device boot once Android has booted.
 
         Applies post-boot Android settings (unless `configure_on_boot` is set
-        to False in Honeydew config), records the new Android session, and
-        populates the cached screen size if it is not already known.
+        to False in Honeydew config), records the new Android session,
+        populates the cached screen size if it is not already known, and
+        dismisses blocking dialogs.
         """
         configure_on_boot: bool = (
             self._config.get("configure_on_boot", True)
@@ -986,8 +1002,30 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         if configure_on_boot:
             self._disable_background_dexopt()
             self._enable_stay_on_while_plugged_in()
-        self.android_session.record_session()
+        try:
+            self.android_session.record_session()
+        except (
+            errors.NotSupportedError,
+            errors.NotEnabledError,
+            errors.HoneydewError,
+        ) as err:
+            _LOGGER.warning(
+                "Failed to record Android session on %s: %s",
+                self.device_name,
+                err,
+            )
+        self._screen_size_cache = None
         self._refresh_screen_size()
+        if not self.sysui_package:
+            return
+        self._product_setup()
+        try:
+            self.dismiss_blocking_dialogs()
+        except errors.NotEnabledError:
+            _LOGGER.info(
+                "ADB is not enabled on %s, so skipping dismiss_blocking_dialogs.",
+                self.device_name,
+            )
 
     def screen_size(self) -> ui_types.Size:
         """Returns the screen size for this device.
@@ -1022,7 +1060,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 self._screen_size_cache = new_size
                 self._on_screen_size_changed()
                 return new_size
-        except adb_errors.AdbError as e:
+        except errors.NotEnabledError:
+            raise
+        except (adb_errors.AdbError, errors.HoneydewError) as e:
             _LOGGER.warning(f"Failed to query screen size via wm size: {e}")
 
         if self._default_screen_size is not None:
@@ -1040,7 +1080,64 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         """Returns the configured or default post-boot idle sysprop."""
         return self.idled_after_boot_prop
 
+    # --- UI Navigation Hooks ---
+
+    def _prepare_for_idle_screen(self) -> None:
+        """Hook run before entering the idle screen wait loop."""
+
+    def _handle_unexpected_screen(self, ui: Any) -> bool:
+        """Handles unexpected intermediate screens during idle navigation.
+
+        Returns:
+            True if recognized and acted upon (prompting a retry), else False.
+        """
+        return False
+
+    def _mitigate_stuck_ui(self, count: int) -> None:
+        """Mitigates stuck UI when consecutive black screens occur."""
+        if self.setup_wizard_package:
+            _LOGGER.info(
+                f"Force-stopping {self.setup_wizard_package} to mitigate stuck UI..."
+            )
+            try:
+                self.adb.run(
+                    ["shell", "am", "force-stop", self.setup_wizard_package]
+                )
+            except errors.HoneydewError as e:
+                _LOGGER.warning(f"Failed to force-stop setup wizard: {e}")
+
+    def dismiss_blocking_dialogs(self) -> bool:
+        """Dismisses any active blocking dialogs such as ADB auth prompt.
+
+        Returns:
+            True if an active blocking dialog was detected and dismissed,
+            False otherwise.
+
+        Raises:
+            errors.HoneydewError: If querying or dismissing dialogs via ADB
+                fails.
+        """
+        return self.ui_navigation.dismiss_blocking_dialogs()
+
     # --- Affordances ---
+
+    @properties.Affordance
+    def ui_navigation(self) -> ui_navigation_affordance.UiNavigation:
+        """Returns UiNavigation affordance object.
+
+        Returns:
+            ui_navigation_affordance.UiNavigation object
+
+        Raises:
+            errors.NotEnabledError: If adb is not enabled on this device.
+            errors.NotSupportedError: If UiNavigation affordance is not
+                supported.
+        """
+        if "ui_navigation" not in self.__dict__:
+            self.__dict__[
+                "ui_navigation"
+            ] = ui_navigation_affordance.UiNavigation(self.adb, self)
+        return self.__dict__["ui_navigation"]
 
     @properties.Affordance
     def gestures(self) -> input_affordance.Gestures:

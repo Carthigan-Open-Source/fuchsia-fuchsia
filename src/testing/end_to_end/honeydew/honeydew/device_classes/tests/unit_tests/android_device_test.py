@@ -34,6 +34,9 @@ from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.affordances.ui.user_input import (
     user_input as user_input_affordance,
 )
+from honeydew.affordances.ui_navigation import (
+    ui_navigation as ui_navigation_affordance,
+)
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -47,6 +50,7 @@ from honeydew.transports.fuchsia_controller import (
 from honeydew.typing import custom_types
 from honeydew.utils import common, host_shell
 from mobly import signals
+from mobly.controllers import android_device as mobly_android_device
 
 # pylint: disable=protected-access
 
@@ -2195,12 +2199,20 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(
                 self.device, "screen_size", autospec=True
             ) as mock_screen_size,
+            mock.patch.object(
+                self.device, "_product_setup", autospec=True
+            ) as mock_product_setup,
+            mock.patch.object(
+                self.device, "dismiss_blocking_dialogs", autospec=True
+            ) as mock_dismiss,
         ):
             self.device._on_boot_complete()
         mock_disable_dexopt.assert_called_once_with()
         mock_enable_stay_on.assert_called_once_with()
         mock_session.record_session.assert_called_once_with()
         mock_screen_size.assert_called_once_with()
+        mock_product_setup.assert_called_once_with()
+        mock_dismiss.assert_called_once_with()
 
         # Verify configure_on_boot=False skips _disable_background_dexopt and _enable_stay_on_while_plugged_in
         orig_config = self.device._config
@@ -2221,12 +2233,20 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(
                     self.device, "screen_size", autospec=True
                 ) as mock_screen_size,
+                mock.patch.object(
+                    self.device, "_product_setup", autospec=True
+                ) as mock_product_setup,
+                mock.patch.object(
+                    self.device, "dismiss_blocking_dialogs", autospec=True
+                ) as mock_dismiss,
             ):
                 self.device._on_boot_complete()
             mock_disable_dexopt.assert_not_called()
             mock_enable_stay_on.assert_not_called()
             mock_session.record_session.assert_called_once_with()
             mock_screen_size.assert_called_once_with()
+            mock_product_setup.assert_called_once_with()
+            mock_dismiss.assert_called_once_with()
         finally:
             self.device._config = orig_config
 
@@ -2252,6 +2272,10 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                     "screen_size",
                     side_effect=exc,
                     autospec=True,
+                ),
+                mock.patch.object(self.device, "_product_setup", autospec=True),
+                mock.patch.object(
+                    self.device, "dismiss_blocking_dialogs", autospec=True
                 ),
                 self.assertLogs(level="DEBUG") as log,
             ):
@@ -2724,13 +2748,22 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
                     "_on_boot_complete",
                     autospec=True,
                 ) as mock_boot_complete,
+                mock.patch.object(
+                    self.device,
+                    "_close_uiautomator",
+                    autospec=True,
+                ) as mock_close_ui,
             ):
+                self.mock_adb.run.return_value = ""
                 self.device._screen_size_cache = ui_types.Size(480, 960)
+                self.device.__dict__["ui_navigation"] = mock.MagicMock()
                 asyncio.run(self.device.on_device_boot())
                 mock_boot_complete.assert_called_once_with()
+                mock_close_ui.assert_called_once_with()
             self.assertIsNone(self.device._screen_size_cache)
             self.assertNotIn("gestures", self.device.__dict__)
             self.assertNotIn("buttons", self.device.__dict__)
+            self.assertNotIn("ui_navigation", self.device.__dict__)
 
     def test_gestures_and_buttons_affordances_not_enabled(self) -> None:
         """Verifies gestures and buttons behavior when dependencies are disabled."""
@@ -2765,6 +2798,42 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             buttons = self.device.buttons
             self.assertIsInstance(buttons, input_affordance.Buttons)
             self.assertIsNone(buttons._user_input)
+
+    async def test_ui_navigation_affordance_and_close_cleanup(self) -> None:
+        """Verifies ui_navigation affordance and UiAutomator cleanup on close/boot."""
+        nav = self.device.ui_navigation
+        self.assertIsInstance(nav, ui_navigation_affordance.UiNavigation)
+        self.assertIs(self.device.ui_navigation, nav)
+
+        mock_ui_dev = mock.create_autospec(
+            mobly_android_device.AndroidDevice, instance=True
+        )
+        mock_ui_dev.services = mock.MagicMock()
+        nav._uiautomator_device = mock_ui_dev
+        with mock.patch.object(
+            fuchsia_device.FuchsiaDevice,
+            "close",
+            new_callable=mock.AsyncMock,
+        ):
+            await self.device.close()
+        mock_ui_dev.services.stop_all.assert_called_once_with()
+        self.assertIsNone(nav._uiautomator_device)
+
+    async def test_ui_navigation_device_delegation_methods(self) -> None:
+        """Verifies AndroidDevice UI navigation customization hooks."""
+        mock_nav = mock.create_autospec(
+            ui_navigation_affordance.UiNavigation, instance=True
+        )
+        mock_nav.dismiss_blocking_dialogs.return_value = True
+
+        with mock.patch.object(
+            android_device.AndroidDevice,
+            "ui_navigation",
+            new_callable=mock.PropertyMock,
+            return_value=mock_nav,
+        ):
+            self.assertTrue(self.device.dismiss_blocking_dialogs())
+            mock_nav.dismiss_blocking_dialogs.assert_called_once_with()
 
 
 if __name__ == "__main__":
