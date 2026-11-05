@@ -107,6 +107,7 @@ if (is_host) {
     library_deps = [
       # For packages/generate_package_debug_symbols_manifest.py.
       "//build/api:debug_symbols",
+      "//build/sdk/generate_version_history",
     ]
     source_root = "//build"
     sources = [
@@ -193,6 +194,7 @@ if (is_host) {
       "sdk/filter_host_tools_from_sdk_api.py",
       "sdk/generate_prebuild_idk/generate_prebuild_idk_validation.py",
       "sdk/generate_sysroot_idk_atom.py",
+      "sdk/generate_version_history/generate_version_history_unittest.py",
       "sdk/verify_final_manifest.py",
       "subbuild.py",
       "testing/boot_tests/create_efi_partition_config.py",
