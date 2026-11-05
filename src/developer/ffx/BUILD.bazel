@@ -75,6 +75,7 @@ test_suite(
         "//src/developer/ffx/plugins/audio/common:ffx_audio_common_test",
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_args_test",
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_test",
+        "//src/developer/ffx/plugins/component/common:ffx_component_test",
         "//src/developer/ffx/plugins/config:ffx_config_plugin_args_test",
         "//src/developer/ffx/plugins/config:ffx_config_plugin_test",
         "//src/developer/ffx/plugins/coverage:ffx_coverage_test",
