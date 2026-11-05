@@ -499,6 +499,10 @@ impl<'a> BinderThreadGuard<'a> {
     /// `BinderThreadGuard`, so dropping the guard immediately afterward observes the waiting state
     /// and registers the thread in `available_threads` if eligible.
     ///
+    /// `available` is cleared first, so that dropping the guard queues the thread at the top of
+    /// `available_threads` even if `available` is still set, e.g. if its previous wait ended
+    /// without its state being locked since.
+    ///
     /// Calls to [`BinderThread::try_assign_owner`] during this wait are rejected, preserving any
     /// known PI owner passed to `block_until`.
     ///
@@ -508,7 +512,8 @@ impl<'a> BinderThreadGuard<'a> {
     /// yet been dropped. In production, at most one wait is active per `BinderThread` because
     /// `BinderThread` instances are keyed by the calling task's `tid` and only that task calls
     /// `handle_thread_read`.
-    pub fn begin_wait(&self) -> EventWaitGuard<'a> {
+    pub fn begin_wait(&mut self) -> EventWaitGuard<'a> {
+        self.guard.available = false;
         self.thread.command_event.begin_wait()
     }
 

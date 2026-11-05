@@ -1954,6 +1954,15 @@ impl BinderDriver {
                 target_thread.as_deref(),
                 zx::MonotonicInstant::INFINITE,
             ) {
+                // The wait failed (e.g. the thread was interrupted), so this thread no longer
+                // waits, but may still be queued in `available_threads`. Remove its entry, so that
+                // it does not stay queued below the threads that keep becoming available (see
+                // `AvailableThreads::is_empty`), and clear `available`, so that it is queued again
+                // when it next waits.
+                let mut thread_state = context.binder_thread.lock();
+                thread_state.available = false;
+                context.binder_thread.available_threads.remove(&context.binder_thread.weak_self);
+                drop(thread_state);
                 return if bytes_read > 0 { Ok(bytes_read) } else { Err(err) };
             }
         }

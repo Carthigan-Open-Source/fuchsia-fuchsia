@@ -8065,12 +8065,17 @@ pub mod tests {
                 assert_eq!(proc_state.auxiliary_threads_count, 1);
                 assert!(!proc_state.should_request_thread(&proc_fixture.thread));
             }
+            // The auxiliary thread waits for work, which queues it in `available_threads`, then
+            // stops waiting without being popped (e.g. when it is kicked) before exiting.
+            let aux_wait = aux_thread.lock().begin_wait();
+            drop(aux_wait);
             let first_weak = WeakRef::<BinderThread>::from(&aux_thread);
             aux_thread.release(current_task.kernel());
 
-            // Exiting the auxiliary thread must decrement `auxiliary_threads_count` so a new
-            // auxiliary thread can be requested, and re-registering the same task must allocate a
-            // fresh `BinderThread` in `Unregistered` state.
+            // Exiting the auxiliary thread must decrement `auxiliary_threads_count` and remove its
+            // entry from `available_threads` so a new auxiliary thread can be requested, and
+            // re-registering the same task must allocate a fresh `BinderThread` in `Unregistered`
+            // state.
             proc_fixture.proc.unregister_thread(current_task.kernel(), &aux_task.tid);
             assert!(first_weak.upgrade().is_none());
             {
@@ -8457,17 +8462,18 @@ pub mod tests {
             let device = BinderDevice::default();
             let receiver = BinderProcessFixture::new(current_task, &device);
 
-            // Queue an entry for a thread that is then unregistered, leaving a dead WeakRef.
-            let dead_task = create_task(kernel, "dead");
-            let dead = receiver.proc.find_or_register_thread(&dead_task.task).expect("register");
-            receiver.proc.available_threads.push(dead.weak_self.clone());
-            dead.release(kernel);
-            receiver.proc.unregister_thread(kernel, &dead_task.tid);
-
-            // Make the receiver thread available; dropping the guard queues it behind the dead
-            // entry.
+            // Make the receiver thread available; dropping the guard queues it.
             receiver.thread.lock().registration = RegistrationState::Main;
             let reader_guard = receiver.thread.lock().begin_wait();
+
+            // Queue a dead WeakRef on top of the receiver thread. `unregister_thread` removes the
+            // entry of the thread that it releases, so queue it once the thread is released.
+            let dead_task = create_task(kernel, "dead");
+            let dead = receiver.proc.find_or_register_thread(&dead_task.task).expect("register");
+            let dead_weak = dead.weak_self.clone();
+            dead.release(kernel);
+            receiver.proc.unregister_thread(kernel, &dead_task.tid);
+            receiver.proc.available_threads.push(dead_weak);
 
             // The command must skip the dead entry and be delivered to the live thread.
             let target =
@@ -8486,6 +8492,73 @@ pub mod tests {
             assert_eq!(receiver.proc.lock().command_queue.len(), 1);
 
             dead_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn enqueue_command_prefers_most_recently_available_thread() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let device = BinderDevice::default();
+            let receiver = BinderProcessFixture::new(current_task, &device);
+            // Enqueues a command, and returns the thread that it is delivered to.
+            let deliver = |cookie| {
+                let thread = receiver.proc.enqueue_command(Command::DeadBinder(cookie).into());
+                TempRef::as_ptr(&thread.expect("thread"))
+            };
+
+            // The receiver thread becomes available first, then a second thread, which gets the
+            // first command.
+            receiver.thread.lock().registration = RegistrationState::Main;
+            let first_guard = receiver.thread.lock().begin_wait();
+            let second_task = create_task(kernel, "second");
+            let second =
+                receiver.proc.find_or_register_thread(&second_task.task).expect("register");
+            second.lock().registration = RegistrationState::Main;
+            let second_guard = second.lock().begin_wait();
+            assert_eq!(deliver(1), OwnedRef::as_ptr(&second));
+            assert_eq!(second_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+
+            // The second thread reads its command and waits again, on top of the receiver thread.
+            // Then the receiver thread stops waiting without being popped and without its state
+            // being locked, as when its wait is interrupted, and waits again. This queues it on
+            // top, once, rather than leaving it below the second thread.
+            assert!(second.lock().command_queue.pop_front().is_some());
+            let second_guard = second.lock().begin_wait();
+            drop(first_guard);
+            let first_guard = receiver.thread.lock().begin_wait();
+            assert_eq!(deliver(2), OwnedRef::as_ptr(&receiver.thread));
+            assert_eq!(deliver(3), OwnedRef::as_ptr(&second));
+            assert!(receiver.proc.available_threads.is_empty());
+            assert_eq!(first_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            assert_eq!(second_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+
+            second.release(kernel);
+            receiver.proc.unregister_thread(kernel, &second_task.tid);
+            second_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn interrupted_wait_removes_available_thread_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let receiver = BinderProcessFixture::new(current_task, &device);
+            receiver.thread.lock().registration = RegistrationState::Main;
+
+            // The receiver thread is queued when it starts waiting for work, and its wait is then
+            // interrupted by a pending signal. It must not stay queued, which would make the
+            // process look like it has an idle thread.
+            send_standard_signal(&receiver.task().task, SignalInfo::kernel(SIGUSR1));
+            let address = map_memory(receiver.task(), UserAddress::default(), *PAGE_SIZE);
+            let read_buf = UserBuffer { address, length: *PAGE_SIZE as usize };
+            assert_eq!(
+                device.handle_thread_read(&receiver.context(current_task), &read_buf),
+                Err(errno!(EINTR))
+            );
+            assert!(receiver.proc.available_threads.is_empty());
         })
         .await;
     }

@@ -472,10 +472,15 @@ pub enum RequestType {
     RequestResponse,
 }
 
-/// A thread-safe queue of available threads for a [`BinderProcess`].
+/// A thread-safe stack of available threads for a [`BinderProcess`].
 ///
-/// Threads register themselves here when they become available to process commands.
-/// This queue is backed by [`LockDepMutex`] with [`BinderAvailableThreadsLock`], a terminal
+/// Threads register themselves here when they become available to process commands. Work is handed
+/// to the most recently available thread first, as Linux does (a thread is added at the head of
+/// `proc->waiting_threads` when it starts waiting, and `binder_select_thread_ilocked` picks the
+/// head), so that a few threads with warm caches handle most of the work instead of rotating it
+/// through the whole thread pool.
+///
+/// This stack is backed by [`LockDepMutex`] with [`BinderAvailableThreadsLock`], a terminal
 /// lock level acquired after [`BinderProcessStateLevel`] and `BinderThreadStateLock`;
 /// nothing may be acquired while it is held, and it must not be taken while holding another
 /// terminal lock.
@@ -485,7 +490,7 @@ pub enum RequestType {
 /// (see https://fxbug.dev/577150201).
 #[derive(Debug)]
 pub struct AvailableThreads {
-    inner: LockDepMutex<VecDeque<WeakRef<BinderThread>>, BinderAvailableThreadsLock>,
+    inner: LockDepMutex<Vec<WeakRef<BinderThread>>, BinderAvailableThreadsLock>,
 }
 
 impl Default for AvailableThreads {
@@ -495,29 +500,43 @@ impl Default for AvailableThreads {
 }
 
 impl AvailableThreads {
-    /// Creates a new empty `AvailableThreads` queue.
+    /// Creates a new empty `AvailableThreads` stack.
     pub fn new() -> Self {
-        Self { inner: LockDepMutex::new(VecDeque::new()) }
+        Self { inner: LockDepMutex::new(Vec::new()) }
     }
 
-    /// Pops a thread from the front of the queue, releasing the lock immediately before returning.
+    /// Pops the most recently pushed thread, releasing the lock immediately before returning.
     ///
     /// May briefly block while acquiring the inner lock.
-    /// Returns `None` if the queue is empty.
+    /// Returns `None` if the stack is empty.
     #[inline]
     pub fn pop(&self) -> Option<WeakRef<BinderThread>> {
-        self.inner.lock().pop_front()
+        self.inner.lock().pop()
     }
 
-    /// Pushes `thread` to the back of the queue.
+    /// Pushes `thread` as the most recently available thread.
+    ///
+    /// A thread can stop waiting without being popped, e.g. when it is kicked, which leaves its
+    /// entry behind until it waits again. Any entry for `thread` is removed first, so that each
+    /// thread is queued at most once, at the top of the stack.
     ///
     /// May briefly block while acquiring the inner lock.
     #[inline]
     pub fn push(&self, thread: WeakRef<BinderThread>) {
-        self.inner.lock().push_back(thread);
+        let mut inner = self.inner.lock();
+        inner.retain(|queued| !WeakRef::ptr_eq(queued, &thread));
+        inner.push(thread);
     }
 
-    /// Returns `true` if the queue is empty.
+    /// Removes the entry of `thread`, if any.
+    ///
+    /// May briefly block while acquiring the inner lock.
+    #[inline]
+    pub fn remove(&self, thread: &WeakRef<BinderThread>) {
+        self.inner.lock().retain(|queued| !WeakRef::ptr_eq(queued, thread));
+    }
+
+    /// Returns `true` if the stack is empty.
     ///
     /// May briefly block while acquiring the inner lock.
     ///
@@ -529,9 +548,16 @@ impl AvailableThreads {
     ///   `BinderDriver::handle_thread_read` drops `thread_state` (which calls [`push`](Self::push))
     ///   before dropping `proc_state`, any `push` ordered before `BinderProcess::state` is
     ///   acquired is guaranteed to be visible to this check.
-    /// - A `false` return indicates entries are present in the queue, but queued entries may be
+    /// - A `false` return indicates entries are present in the stack, but queued entries may be
     ///   dead [`WeakRef`]s (if the target thread has exited) or live threads that are no longer
     ///   available.
+    /// - Entries at the bottom of the stack are only popped after all the newer entries, so a
+    ///   thread removes its entry when its wait fails (e.g. when it is interrupted, see
+    ///   `BinderDriver::handle_thread_read`) or when it exits (see
+    ///   [`BinderProcess::unregister_thread`]). Otherwise, its stale entry could stay queued below
+    ///   the threads that keep becoming available, and make
+    ///   [`BinderProcessGuard::should_request_thread_locked`] assume that the process has an idle
+    ///   thread when all its threads are busy.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.lock().is_empty()
@@ -682,6 +708,10 @@ impl BinderProcess {
                     state.releasing_threads_with_pending_transactions += 1;
                     thread_state.releasing_with_pending_transactions = true;
                 }
+                // The thread may still be queued in `available_threads` if it stopped waiting
+                // without being popped. Remove its entry, which would otherwise stay queued as a
+                // dead `WeakRef` once the thread is released (see `AvailableThreads::is_empty`).
+                self.available_threads.remove(&thread.weak_self);
             }
             removed
         };
