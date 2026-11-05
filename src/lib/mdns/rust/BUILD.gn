@@ -56,7 +56,6 @@ rustc_library("mdns") {
     "//src/connectivity/lib/packet-formats:*",
     "//src/connectivity/lib/packet-formats-dhcp:*",
     "//src/developer/ffx/lib/mdns_discovery:*",
-    "//src/testing/end_to_end/antlion/runner:*",
   ]
   deps = [
     "//src/lib/network/packet",

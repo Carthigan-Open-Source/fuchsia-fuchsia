@@ -37,7 +37,6 @@ attenuators, etc.
 1.  **Analyze Test Code:** Verify the relevant Python test file to see what
     specific hardware arguments the test requires (e.g., `ap-ip`,
     `ap-ssh-port`). Common locations include:
-    * `//src/testing/end_to_end/antlion/tests/`
     * `//src/connectivity/wlan/tests/`
 2.  **Verify Presence:** Look in the user's prompt or local environment for
     evidence that the needed equipment is present. This hardware can be local or
@@ -164,8 +163,6 @@ production components (like `cast_agent`) that could interfere with the tests.
   test based on the directory that contains the test, where `<board name>` is
   `astro`, `nelson`, `sherlock`, or `sorrel`. This list is not exhaustive, so
   consider asking the user for confirmation:
-    * `//src/testing/end_to_end/antlion` -> `for-testing-wlan-platform.<board
-      name>`
     * `//src/connectivity/wlan/tests/core` -> `for-testing-wlan-core.<board
       name>`
     * `//src/connectivity/wlan/tests/wlancfg` ->
@@ -186,8 +183,8 @@ re-running the test framework is sufficient.
 
 * **Test Code Changes:** Changes exclusively to the Python E2E test files do NOT
   require flashing or rebooting the device. Simply rebuild (e.g. `fx build`) and
-  re-run the test command (`fx test ...`). The Antlion runner will execute the
-  updated test logic against the existing device state.
+  re-run the test command (`fx test ...`). The Lacewing Mobly runner will
+  execute the updated test logic against the existing device state.
 * **Source Code Changes:** Changes to Fuchsia source code, WLAN drivers, or
   components in the WLAN stack MUST be deployed to the device before re-running
   tests. Building the code locally does not automatically update the device.

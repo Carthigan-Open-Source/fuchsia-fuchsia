@@ -214,7 +214,6 @@
     "src/sys/fuzzing/libfuzzer/testing/BUILD.gn": 1,
     "src/sys/pkg/tests/system-tests/BUILD.gn": 2,
     "src/sys/pkg/tests/system-tests/bin/create-emu": 2,
-    "src/testing/end_to_end/antlion/antlion_host_test.gni": 1,
     "src/testing/end_to_end/honeydew/BUILD.gn": 1,
     "src/testing/host-target-testing/cli/archive.go": 2,
     "src/tests/benchmarks/fidl/fidlc/regen.sh": 1,
