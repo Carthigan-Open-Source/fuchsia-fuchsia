@@ -248,12 +248,12 @@ enum PowerConfiguration {
 
 impl From<&fdata::Dictionary> for PowerConfiguration {
     fn from(program: &fdata::Dictionary) -> Self {
-        let power_aware = get_program_string(program, "suspend_enabled")
-            .map_or_else(|_| false, |val| matches!(val, "true"));
+        let power_aware =
+            get_program_string(program, "suspend_enabled").is_ok_and(|val| matches!(val, "true"));
 
         let power_managed_dispatchers_enabled =
             get_program_string(program, "power_managed_dispatchers_enabled")
-                .map_or_else(|_| false, |val| matches!(val, "true"));
+                .is_ok_and(|val| matches!(val, "true"));
 
         match (power_aware, power_managed_dispatchers_enabled) {
             (_, true) => PowerConfiguration::RuntimeControlled,
