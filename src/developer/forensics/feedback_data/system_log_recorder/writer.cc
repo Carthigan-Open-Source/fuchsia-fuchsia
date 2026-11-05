@@ -165,9 +165,8 @@ SystemLogWriter::FlushAndReadLogsResult SystemLogWriter::FlushAndReadLogs(
     };
   }
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> uncompressed_log =
-      Concatenate(logs_dir_, total_log_size_, decoder_.get(), &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> uncompressed_log =
+      Concatenate(logs_dir_, total_log_size_, decoder_.get());
 
   if (uncompressed_log.is_error()) {
     switch (uncompressed_log.error_value()) {
@@ -184,9 +183,7 @@ SystemLogWriter::FlushAndReadLogsResult SystemLogWriter::FlushAndReadLogs(
     }
   }
 
-  const std::string& log_str = *uncompressed_log;
-
-  zx::result<zx::vmo> vmo = VmoFromString(log_str);
+  zx::result<zx::vmo> vmo = VmoFromString(uncompressed_log->logs);
   if (vmo.is_error()) {
     return {
         .logs = fit::error(WriterError::kVmoError),

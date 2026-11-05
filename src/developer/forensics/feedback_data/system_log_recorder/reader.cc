@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <cmath>
 #include <functional>
 #include <string>
 #include <vector>
@@ -194,12 +193,9 @@ std::string PostProcess(const std::string_view log) {
 
 }  // namespace
 
-fit::result<ReaderError, std::string> Concatenate(const std::string& logs_dir,
-                                                  const StorageSize max_decompressed_size,
-                                                  Decoder* decoder, float* compression_ratio) {
-  // Set the default compression to NAN in case Concatenate() fails.
-  *compression_ratio = NAN;
-
+fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_dir,
+                                                        const StorageSize max_decompressed_size,
+                                                        Decoder* decoder) {
   if (!files::IsDirectory(logs_dir)) {
     FX_LOGS(WARNING) << "No logs directory found: " << logs_dir;
     return fit::error(ReaderError::kIoError);
@@ -256,11 +252,13 @@ fit::result<ReaderError, std::string> Concatenate(const std::string& logs_dir,
   }
 
   // Compression ratio rounded up to the next decimal, e.g., 2.54x compression -> 2.6x.
-  uint32_t decimal_ratio =
+  const uint32_t decimal_ratio =
       (static_cast<uint32_t>(uncompressed_log.size()) * 10 - 1) / total_compressed_log_size + 1;
-  *compression_ratio = (static_cast<float>(decimal_ratio)) / 10.0f;
 
-  return fit::ok(uncompressed_log);
+  return fit::ok(ConcatenateResult{
+      .logs = std::move(uncompressed_log),
+      .compression_ratio = static_cast<float>(decimal_ratio) / 10.0f,
+  });
 }
 
 }  // namespace system_log_recorder

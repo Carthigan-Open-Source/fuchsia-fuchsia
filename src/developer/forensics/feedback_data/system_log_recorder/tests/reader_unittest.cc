@@ -75,15 +75,14 @@ TEST(ReaderTest, MergeRepeatedMessages) {
 !!! MESSAGE REPEATED 2 MORE TIMES !!!
 )"));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
 
   // Verify output, expect: msg_0 x124 msg_1 x7.
-  EXPECT_EQ(*result, R"([00001.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([00001.000][07559][07687][] INFO: line 0
 !!! MESSAGE REPEATED 124 MORE TIMES !!!
 [00001.000][07559][07687][] INFO: line 1
 !!! MESSAGE REPEATED 7 MORE TIMES !!!
@@ -101,13 +100,12 @@ TEST(ReaderTest, SortsMessagesNoTimeTagOnly) {
 
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, message);
+  EXPECT_EQ(result->logs, message);
 }
 
 TEST(ReaderTest, SortsMessagesMixed) {
@@ -125,13 +123,12 @@ TEST(ReaderTest, SortsMessagesMixed) {
 
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, output_message);
+  EXPECT_EQ(result->logs, output_message);
 }
 
 TEST(ReaderTest, SortsMessages) {
@@ -156,12 +153,11 @@ TEST(ReaderTest, SortsMessages) {
 
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->compression_ratio, 1.0);
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.001][07559][07687][] INFO: line 1
 [15604.001][07559][07687][] INFO: line 1.1
 [15604.002][07559][07687][] INFO: line 2
@@ -193,13 +189,12 @@ TEST(ReaderTest, SortsMessagesDifferentTimestampLength) {
 
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, output_message);
+  EXPECT_EQ(result->logs, output_message);
 }
 
 TEST(ReaderTest, SortsMessagesUnpaddedTimestamps) {
@@ -215,13 +210,12 @@ TEST(ReaderTest, SortsMessagesUnpaddedTimestamps) {
 
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, output_message);
+  EXPECT_EQ(result->logs, output_message);
 }
 
 TEST(ReaderTest, TreatsInvalidHeadersAsContinuationLines) {
@@ -241,13 +235,12 @@ TEST(ReaderTest, TreatsInvalidHeadersAsContinuationLines) {
 
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), input_message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, output_message);
+  EXPECT_EQ(result->logs, output_message);
 }
 
 TEST(ReaderTest, SortsMessagesMultipleFiles) {
@@ -275,12 +268,11 @@ TEST(ReaderTest, SortsMessagesMultipleFiles) {
 
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->compression_ratio, 1.0);
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.001][07559][07687][] INFO: line 1
 [15604.001][07559][07687][] INFO: line11
 [15604.002][07559][07687][] INFO: line 2
@@ -298,13 +290,12 @@ TEST(ReaderTest, PreservesSingleLineLog) {
   const std::string message = "[15604.000][07559][07687][] INFO: line 0\n";
   EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 0u), message));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, message);
+  EXPECT_EQ(result->logs, message);
 }
 
 TEST(ReaderTest, IgnoresNonNumericFiles) {
@@ -315,13 +306,12 @@ TEST(ReaderTest, IgnoresNonNumericFiles) {
   EXPECT_TRUE(files::WriteFile(files::JoinPath(temp_dir.path(), "invalid_file.log"),
                                "[99999.000][07559][07687][] INFO: invalid\n"));
 
-  float compression_ratio;
   IdentityDecoder decoder;
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, "[15604.000][07559][07687][] INFO: line 0\n");
+  EXPECT_EQ(result->logs, "[15604.000][07559][07687][] INFO: line 0\n");
 }
 
 }  // namespace

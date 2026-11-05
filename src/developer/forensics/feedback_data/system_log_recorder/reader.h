@@ -21,14 +21,20 @@ enum class ReaderError : std::uint8_t {
   kDecompressionError,
 };
 
+struct ConcatenateResult {
+  std::string logs;
+  float compression_ratio;
+};
+
 // Reads the encoded logs in |logs_dir|, decodes them using |decoder|, sorts log messages
 // chronologically by timestamp, and aggregates consecutive repeated messages. Calculates the
-// resulting |compression_ratio|.
+// resulting compression ratio.
 //
-// Returns the processed log string on success, or a ReaderError on failure.
-fit::result<ReaderError, std::string> Concatenate(const std::string& logs_dir,
-                                                  StorageSize max_decompressed_size,
-                                                  Decoder* decoder, float* compression_ratio);
+// Returns the processed log string and its compression ratio on success, or a ReaderError on
+// failure.
+fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_dir,
+                                                        StorageSize max_decompressed_size,
+                                                        Decoder* decoder);
 
 }  // namespace system_log_recorder
 }  // namespace feedback_data

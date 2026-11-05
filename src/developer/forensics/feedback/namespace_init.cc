@@ -71,26 +71,26 @@ void CreatePreviousLogsFile(cobalt::Logger* cobalt, const StorageSize max_decomp
   // large enough to be serviced by scudo's secondary allocator and the memory can be decommitted
   // immediately after it's freed.
   feedback_data::system_log_recorder::ProductionDecoder decoder(max_decompressed_size.ToBytes());
-  float compression_ratio;
-  const fit::result<feedback_data::system_log_recorder::ReaderError, std::string> concatenated_log =
-      feedback_data::system_log_recorder::Concatenate(dir, max_decompressed_size, &decoder,
-                                                      &compression_ratio);
-  if (concatenated_log.is_error()) {
+  const fit::result<feedback_data::system_log_recorder::ReaderError,
+                    feedback_data::system_log_recorder::ConcatenateResult>
+      result =
+          feedback_data::system_log_recorder::Concatenate(dir, max_decompressed_size, &decoder);
+  if (result.is_error()) {
     FX_LOGS(WARNING) << "Could not concatenate log files";
     return;
   }
 
-  if (!files::WriteFile(write_path, *concatenated_log)) {
+  if (!files::WriteFile(write_path, result->logs)) {
     FX_LOGS(WARNING) << "Could not write the log file: " << write_path;
     return;
   }
 
   FX_LOGS(INFO) << fxl::StringPrintf(
       "Found logs from previous boot cycle (compression ratio %.2f), available at %s\n",
-      compression_ratio, write_path.c_str());
+      result->compression_ratio, write_path.c_str());
 
   cobalt->LogCount(feedback_data::system_log_recorder::ToCobalt(decoder.GetEncodingVersion()),
-                   (uint64_t)(compression_ratio * 100));
+                   (uint64_t)(result->compression_ratio * 100));
 
   // Clean up the /cache files now that they have been concatenated into a single /tmp file.
   files::DeletePath(dir, /*recursive=*/true);

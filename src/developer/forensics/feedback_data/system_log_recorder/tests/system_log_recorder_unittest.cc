@@ -165,12 +165,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 6 MESSAGES !!!
 )");
@@ -179,12 +178,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 6 MESSAGES !!!
 [15604.000][07559][07687][] INFO: line 8
@@ -194,12 +192,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 6 MESSAGES !!!
 [15604.000][07559][07687][] INFO: line 8
@@ -210,12 +207,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 8
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 8
 [15604.000][07559][07687][] INFO: line 9
 [15604.000][07559][07687][] INFO: line A
 [15604.000][07559][07687][] INFO: line B
@@ -225,12 +221,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 8
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 8
 [15604.000][07559][07687][] INFO: line 9
 [15604.000][07559][07687][] INFO: line A
 [15604.000][07559][07687][] INFO: line B
@@ -241,12 +236,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 8
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 8
 [15604.000][07559][07687][] INFO: line 9
 [15604.000][07559][07687][] INFO: line A
 [15604.000][07559][07687][] INFO: line B
@@ -342,12 +336,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SingleThreaded_Flush) {
   IdentityDecoder decoder;
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 6 MESSAGES !!!
 FLUSH
@@ -358,12 +351,11 @@ FLUSH
   RunLoopFor(kWriterPeriod);
 
   {
-    float compression_ratio;
-    const fit::result<ReaderError, std::string> result =
-        Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+    const fit::result<ReaderError, ConcatenateResult> result =
+        Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
     ASSERT_TRUE(result.is_ok());
-    EXPECT_EQ(compression_ratio, 1.0);
-    EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+    EXPECT_EQ(result->compression_ratio, 1.0);
+    EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 6 MESSAGES !!!
 FLUSH
@@ -430,12 +422,11 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, MultipleFlushes) {
 
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->compression_ratio, 1.0);
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 FLUSH 1
 FLUSH 2
@@ -493,11 +484,10 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RecordsLogs) {
 
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 [15604.000][07559][07687][] INFO: line 2
 [15604.000][07559][07687][] INFO: line 3
@@ -843,16 +833,15 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, ResumesPersistingAfterCachePurge) {
   EXPECT_TRUE(files::IsFile(metadata_path));
 
   ProductionDecoder decoder;
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_THAT(*result, ::testing::Not(HasSubstr("line 0")));
-  EXPECT_THAT(*result, ::testing::Not(HasSubstr("line 1")));
-  EXPECT_THAT(*result, ::testing::Not(HasSubstr("line 2")));
-  EXPECT_THAT(*result, HasSubstr("line 3"));
-  EXPECT_THAT(*result, HasSubstr("line 4"));
-  EXPECT_THAT(*result, HasSubstr("line 5"));
+  EXPECT_THAT(result->logs, ::testing::Not(HasSubstr("line 0")));
+  EXPECT_THAT(result->logs, ::testing::Not(HasSubstr("line 1")));
+  EXPECT_THAT(result->logs, ::testing::Not(HasSubstr("line 2")));
+  EXPECT_THAT(result->logs, HasSubstr("line 3"));
+  EXPECT_THAT(result->logs, HasSubstr("line 4"));
+  EXPECT_THAT(result->logs, HasSubstr("line 5"));
 }
 
 TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs) {
@@ -932,11 +921,10 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
   }
 
   ProductionDecoder decoder;
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15605.000][07559][07687][] INFO: line 1
 !!! MESSAGES MAY BE MISSING BECAUSE LOG PERSISTENCE STOPPED !!!
 [15606.000][07559][07687][] INFO: line 2
@@ -1019,11 +1007,10 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCacheP
   RunLoopFor(kWriterPeriod);
 
   ProductionDecoder decoder;
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(logs_dir, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(logs_dir, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: MESSAGES MAY BE MISSING
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: MESSAGES MAY BE MISSING
 [15605.000][07559][07687][] INFO: LOG PERSISTENCE STOPPED
 )");
 }

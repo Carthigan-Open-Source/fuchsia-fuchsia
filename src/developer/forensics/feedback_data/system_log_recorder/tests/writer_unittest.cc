@@ -148,13 +148,12 @@ TEST_F(WriterTest, VerifyFileOrdering) {
   EXPECT_EQ(content, R"([15604.000][07559][07687][] INFO: line 5
 )");
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
+  EXPECT_EQ(result->compression_ratio, 1.0);
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 3
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 3
 [15604.000][07559][07687][] INFO: line 4
 [15604.000][07559][07687][] INFO: line 5
 )");
@@ -217,13 +216,12 @@ TEST_F(WriterTest, WritesMessages) {
   memfs_manager.Create(kReadDirectory);
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
+  EXPECT_EQ(result->compression_ratio, 1.0);
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 !!! DROPPED 1 MESSAGES !!!
 )");
@@ -232,12 +230,12 @@ TEST_F(WriterTest, WritesMessages) {
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 4")));
   writer.Write(store.Consume());
 
-  const fit::result<ReaderError, std::string> result2 =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result2 =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result2.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
+  EXPECT_EQ(result2->compression_ratio, 1.0);
 
-  EXPECT_EQ(*result2, R"([15604.000][07559][07687][] INFO: line 3
+  EXPECT_EQ(result2->logs, R"([15604.000][07559][07687][] INFO: line 3
 [15604.000][07559][07687][] INFO: line 4
 )");
 }
@@ -261,11 +259,10 @@ TEST_F(WriterTest, VerifyCompressionRatio) {
   memfs_manager.Create(kReadDirectory);
   Decoder2x decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 2.0);
+  EXPECT_EQ(result->compression_ratio, 2.0);
 }
 
 TEST_F(WriterTest, VerifyProductionEcoding) {
@@ -290,13 +287,12 @@ TEST_F(WriterTest, VerifyProductionEcoding) {
   memfs_manager.Create(kReadDirectory);
   ProductionDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_FALSE(std::isnan(compression_ratio));
+  EXPECT_FALSE(std::isnan(result->compression_ratio));
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 [15604.000][07559][07687][] INFO: line 2
 [15604.000][07559][07687][] INFO: line 3
@@ -340,13 +336,12 @@ TEST_F(WriterTest, FilesAlreadyPresent) {
   memfs_manager.Create(kReadDirectory);
   ProductionDecoder decoder;
 
-  float compression_ratio;
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_FALSE(std::isnan(compression_ratio));
+  EXPECT_FALSE(std::isnan(result->compression_ratio));
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 0
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 0
 [15604.000][07559][07687][] INFO: line 1
 [15604.000][07559][07687][] INFO: line 2
 [15604.000][07559][07687][] INFO: line 3
@@ -377,20 +372,18 @@ TEST_F(WriterTest, FailCreateDirectory) {
   memfs_manager.Create(kReadDirectory);
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  EXPECT_TRUE(
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio).is_error());
+  EXPECT_TRUE(Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder).is_error());
 
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 3")));
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 4")));
   writer.Write(store.Consume());
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
+  EXPECT_EQ(result->compression_ratio, 1.0);
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 3
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 3
 [15604.000][07559][07687][] INFO: line 4
 )");
 }
@@ -418,20 +411,18 @@ TEST_F(WriterTest, DirectoryDisappears) {
   memfs_manager.Create(kReadDirectory);
   IdentityDecoder decoder;
 
-  float compression_ratio;
-  EXPECT_TRUE(
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio).is_error());
+  EXPECT_TRUE(Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder).is_error());
 
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 3")));
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 4")));
   writer.Write(store.Consume());
 
-  const fit::result<ReaderError, std::string> result =
-      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder, &compression_ratio);
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(kWriteDirectory, kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
-  EXPECT_EQ(compression_ratio, 1.0);
+  EXPECT_EQ(result->compression_ratio, 1.0);
 
-  EXPECT_EQ(*result, R"([15604.000][07559][07687][] INFO: line 3
+  EXPECT_EQ(result->logs, R"([15604.000][07559][07687][] INFO: line 3
 [15604.000][07559][07687][] INFO: line 4
 )");
 }
