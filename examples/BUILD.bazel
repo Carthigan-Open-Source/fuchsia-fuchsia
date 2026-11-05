@@ -21,5 +21,6 @@ test_suite(
         "//examples/testing/tools:stdout-test",
         "//examples/testing/unittests/cpp:reverser_library_unittest",
         "//examples/testing/unittests/rust:reverser_rust_unittest",
+        "//examples/tests/rust:tests",
     ],
 )
