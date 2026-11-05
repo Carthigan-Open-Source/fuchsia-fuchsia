@@ -724,7 +724,11 @@ fuchsia_test_package("linux_syscalls_cpp_tests") {
     _env = basic_envs
     _env += [ gce_env ]
     _env -= [ gce_env ]
-    environments = _env
+    if (_env == []) {
+      build_only = true
+    } else {
+      environments = _env
+    }
 
     log_settings = {
       # Tests exercise failure cases, so ERROR logs are expected.
@@ -811,7 +815,11 @@ fuchsia_test_package("starnix_syscalls_cpp_tests") {
     _env = basic_envs
     _env += [ gce_env ]
     _env -= [ gce_env ]
-    environments = _env
+    if (_env == []) {
+      build_only = true
+    } else {
+      environments = _env
+    }
 
     log_settings = {
       # Tests exercise failure cases, so ERROR logs are expected.
@@ -848,7 +856,11 @@ if (current_cpu == "arm64") {
       _env = arch32_envs
       _env += [ gce_env ]
       _env -= [ gce_env ]
-      environments = _env
+      if (_env == []) {
+        build_only = true
+      } else {
+        environments = _env
+      }
 
       log_settings = {
         # Tests exercise failure cases, so ERROR logs are expected.
@@ -885,7 +897,11 @@ if (current_cpu == "arm64") {
       _env = arch32_envs
       _env += [ gce_env ]
       _env -= [ gce_env ]
-      environments = _env
+      if (_env == []) {
+        build_only = true
+      } else {
+        environments = _env
+      }
 
       log_settings = {
         # Tests exercise failure cases, so ERROR logs are expected.
