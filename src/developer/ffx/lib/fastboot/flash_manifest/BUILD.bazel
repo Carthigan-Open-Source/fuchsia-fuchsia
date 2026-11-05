@@ -8,6 +8,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Note: Host-only target matching platform-only deps via target_compatible_with.
 rustc_library(
     name = "lib",
     srcs = [
@@ -36,14 +37,11 @@ rustc_library(
 host_rustc_test(
     name = "lib_test",
     crate = ":lib",
+    # Needed so bazel2gn emits output_name = "ffx_flash_manifest_lib_test" in BUILD.gn.
     crate_name = "ffx_flash_manifest_lib_test",
-    edition = "2024",
-    visibility = [
-        "//src/developer/ffx:__subpackages__",
-    ],
+    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:serde_json",
     ],
 )

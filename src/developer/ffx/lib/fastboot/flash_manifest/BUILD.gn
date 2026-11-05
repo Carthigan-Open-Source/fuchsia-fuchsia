@@ -84,12 +84,11 @@ if (is_host) {
            [
              "//src/lib/fuchsia",
              "//third_party/rust_crates:anyhow",
-             "//third_party/rust_crates:serde_json",
            ]
     output_name = "ffx_flash_manifest_lib_test"
     visibility = [
       ":*",
-      "//src/developer/ffx/*",
+      "//src/developer/ffx:*",
     ]
   }
 }

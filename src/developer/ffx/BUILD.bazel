@@ -65,6 +65,7 @@ test_suite(
         "//src/developer/ffx/lib/diagnostics/analytics:lib_test",
         "//src/developer/ffx/lib/doctor_utils:lib_test",
         "//src/developer/ffx/lib/errors:lib_test",
+        "//src/developer/ffx/lib/fastboot/flash_manifest:lib_test",
         "//src/developer/ffx/lib/fastboot/interface:lib_test",
         "//src/developer/ffx/lib/futures:lib_test",
         "//src/developer/ffx/lib/isolate:lib_test",
