@@ -775,9 +775,9 @@ rustflags = [
   "--cfg=httparse_simd_neon_intrinsics",
 ]
 
-[gn.package.icu_normalizer_data."2.3.0"]
+[gn.package.icu_normalizer_data."2.4.0"]
 
-[gn.package.icu_properties_data."2.3.0"]
+[gn.package.icu_properties_data."2.4.0"]
 
 [gn.package.indexmap."1.9.3"]
 rustflags = ["--cfg=has_std"]
