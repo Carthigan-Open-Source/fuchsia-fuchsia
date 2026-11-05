@@ -5,7 +5,7 @@
 #![cfg(test)]
 
 use bootloader_message::{BootloaderMessage, BootloaderMessageRaw};
-use fidl::endpoints::DiscoverableProtocolMarker as _;
+use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServiceMarker as _};
 use fidl_fuchsia_fshost::{RecoveryMarker, RecoveryRequest, RecoveryRequestStream};
 use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_display as fdisplay;
@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use vfs::execution_scope::ExecutionScope;
 use vmo_backed_block_server::VmoBackedServer;
 use zerocopy::IntoBytes as _;
+
+const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 
 struct TestEnvBuilder {
     recovery_args: String,
@@ -53,14 +55,15 @@ impl TestEnvBuilder {
             .await
             .unwrap();
 
-        let (reboot_sender, reboot_receiver) = mpsc::channel(1);
+        let (reboot_sender, reboot_receiver) = mpsc::unbounded();
         let reboot_service = Arc::new(MockRebootService::new(Box::new(move |options| {
-            reboot_sender.clone().try_send(options).unwrap();
+            reboot_sender.unbounded_send(options).unwrap();
             Ok(())
         })));
 
         let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
         let (adb_system_type_sender, adb_system_type_receiver) = mpsc::unbounded();
+        let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
 
         let msg: BootloaderMessageRaw =
             BootloaderMessage::with_args(&self.recovery_args).try_into().unwrap();
@@ -122,6 +125,31 @@ impl TestEnvBuilder {
                         }
                     }
                 }),
+                finput::ServiceMarker::SERVICE_NAME => vfs::pseudo_directory! {
+                    "default" => vfs::pseudo_directory! {
+                        "input_device" => vfs::service::host(move |mut stream: finput::InputDeviceRequestStream| {
+                            let input_reader_sender = input_reader_sender.clone();
+                            async move {
+                                while let Some(Ok(request)) = stream.next().await {
+                                    match request {
+                                        finput::InputDeviceRequest::GetDescriptor { responder } => {
+                                            responder.send(&finput::DeviceDescriptor::default()).unwrap();
+                                        }
+                                        finput::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            max_unacknowledged_reports_limit,
+                                            responder,
+                                        } => {
+                                            responder.send(max_unacknowledged_reports_limit).unwrap();
+                                            let _ = input_reader_sender.unbounded_send(reader.into_stream());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }),
+                    },
+                },
             },
         };
 
@@ -153,6 +181,7 @@ impl TestEnvBuilder {
                     .capability(Capability::protocol::<AdminMarker>())
                     .capability(Capability::protocol::<RecoveryMarker>())
                     .capability(Capability::protocol::<fadb::StateControllerMarker>())
+                    .capability(Capability::service::<finput::ServiceMarker>())
                     .from(&service_reflector)
                     .to(&system_recovery),
             )
@@ -185,7 +214,6 @@ impl TestEnvBuilder {
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::service::<finput::ServiceMarker>())
                     .capability(Capability::protocol::<fsysmem2::AllocatorMarker>())
                     .from(Ref::parent())
                     .to(&system_recovery),
@@ -224,6 +252,9 @@ impl TestEnvBuilder {
             reboot_receiver,
             factory_reset_receiver,
             adb_system_type_receiver,
+            input_reader_receiver,
+            input_reader_stream: None,
+            next_report_stamp: 0,
         }
     }
 }
@@ -231,9 +262,12 @@ impl TestEnvBuilder {
 struct TestEnv {
     realm: RealmInstance,
     mount_called: Arc<AtomicU32>,
-    reboot_receiver: mpsc::Receiver<ShutdownOptions>,
+    reboot_receiver: mpsc::UnboundedReceiver<ShutdownOptions>,
     factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
     adb_system_type_receiver: mpsc::UnboundedReceiver<fadb::SystemType>,
+    input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
+    input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
+    next_report_stamp: u64,
 }
 
 impl TestEnv {
@@ -255,6 +289,48 @@ impl TestEnv {
 
     async fn wait_for_adb_system_type(&mut self) -> fadb::SystemType {
         self.adb_system_type_receiver.next().await.expect("wait for adb system type")
+    }
+
+    async fn send_input_reports(&mut self, reports: Vec<finput::InputReport>) {
+        let reader_stream = match &mut self.input_reader_stream {
+            Some(stream) => stream,
+            None => {
+                let stream =
+                    self.input_reader_receiver.next().await.expect("wait for input reader");
+                self.input_reader_stream.insert(stream)
+            }
+        };
+        self.next_report_stamp += 1;
+        reader_stream
+            .control_handle()
+            .send_on_input_reports(reports, self.next_report_stamp)
+            .expect("send input reports");
+        match reader_stream.next().await {
+            Some(Ok(finput::InputReportsReaderV2Request::AcknowledgeReports {
+                last_acknowledged_report_stamp,
+                ..
+            })) => assert_eq!(last_acknowledged_report_stamp, self.next_report_stamp),
+            other => panic!("unexpected input reader request: {other:?}"),
+        }
+    }
+
+    async fn flush_recovery_executor(&mut self) {
+        // Send a non-empty batch so Carnelian forwards a no-op report to its view loop.
+        for _ in 0..EXECUTOR_FLUSH_ROUNDS {
+            self.send_input_reports(vec![finput::InputReport::default()]).await;
+        }
+    }
+
+    async fn press_button(&mut self, button: finput::ConsumerControlButton) {
+        let make_report = |pressed_buttons| finput::InputReport {
+            event_time: Some(0),
+            consumer_control: Some(finput::ConsumerControlInputReport {
+                pressed_buttons: Some(pressed_buttons),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.send_input_reports(vec![make_report(vec![button]), make_report(vec![])]).await;
     }
 }
 
@@ -295,4 +371,32 @@ async fn test_update_rejected_outside_sideload() {
         .expect_err("update outside sideload should be rejected");
     assert!(err.is_closed(), "unexpected error: {err:?}");
     assert_eq!(env.mount_called(), 0);
+}
+
+#[fuchsia::test]
+async fn test_sideload_from_menu() {
+    let mut env = TestEnvBuilder::new().build().await;
+
+    // Move down past "Apply update from ADB" and back up to select it from the main menu.
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeUp).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    let () = env.updater_proxy().update("https://fuchsia.com/ota_manifest").await.unwrap();
+    assert_eq!(env.mount_called(), 1);
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Dismiss the update log screen back to the main menu, then select "Reboot system now".
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
 }
