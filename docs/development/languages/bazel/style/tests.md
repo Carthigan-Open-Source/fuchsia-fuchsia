@@ -192,6 +192,12 @@ test_suite(
 When possible, this is easier to maintain, requires one less step when adding
 tests, and ensures that a test is not missed.
 
+Do NOT use an empty `tests` attribute (`tests = []`) when a package contains
+tests that belong to different `test_suite()` targets (such as both Fuchsia and
+host tests), because `tests = []` includes every test in the package regardless
+of platform. Instead, define each `test_suite()` target (for example, `"tests"`
+and `"host_tests"`) and list each suite's tests explicitly.
+
 Note: In rare cases where a test target depends on another test target, it may
 be necessary to add `tags = ["manual"]` to the inner test target.
 

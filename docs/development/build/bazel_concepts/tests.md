@@ -116,10 +116,14 @@ Defining the `host_xxx_test()` target alone will **NOT** make it visible to
 `fx test` and, more importantly, to infra builders.
 
 To make a Bazel host test visible to `fx test` and infra builders, expose a
-`"host_tests"` `test_suite()` in its package, include that package suite in an
-area [aggregation `test_suite()` target][aggregation_test_suite_targets],
-reference the aggregation suite from a `bazel_test_suite()` in the same
-directory's `BUILD.gn`, and add that target to `group("tests")` in GN. For
+`"host_tests"` [package `test_suite()` target][package_test_suites], include
+that package suite in an area
+[aggregation `test_suite()` target][aggregation_test_suite_targets], reference
+the aggregation suite from a `bazel_test_suite()` in the same directory's
+`BUILD.gn`, and add that target to `group("tests")` in GN. Setting `tests = []`
+on the package `test_suite()` is recommended when every test in the package
+belongs to that suite; if the package has both host and device tests, define
+both `"host_tests"` and `"tests"` and list each suite's tests explicitly. For
 example:
 
 `//src/foo/lib/parser/BUILD.bazel`:
@@ -130,11 +134,7 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 test_suite(
     name = "host_tests",
-    # Include all tests in the package. Only use `tests = []` when every test
-    # in the package belongs to this suite; if the package has both host and
-    # device tests, define both `"host_tests"` and `"tests"` and list each
-    # suite's tests explicitly.
-    tests = [],
+    tests = [],  # Include all tests in the package.
     visibility = ["//src/foo:__pkg__"],
 )
 
@@ -302,7 +302,7 @@ otherwise.
 ## Exporting Bazel device tests to `fx test` and infra builders
 
 Like host tests, expose device tests from their package via a `"tests"`
-`test_suite()`, group those into an area
+[package `test_suite()` target][package_test_suites], group those into an area
 [aggregation `test_suite()` target][aggregation_test_suite_targets], list
 the aggregation suite in `target_tests` on a GN `bazel_test_suite()` in the
 same directory, and add that target to `group("tests")` in GN (see
@@ -387,11 +387,15 @@ mechanism; tests reached this way still need a `bazel_test_suite()`.
 for structuring Bazel tests and `test_suite()` targets. At a high level, test
 suites connect to GN in three layers while GN still drives the build:
 
-- **Expose a package `test_suite()` in each package that has tests.** Name it
-  `"tests"` for device tests or `"host_tests"` for host tests, keep individual
-  `*_test` targets private (default) to the package, and set the suite's
-  `visibility` to the area package that aggregates it (using `:__pkg__`, never
-  `:__subpackages__`). Don't include tests or `test_suite()` targets from
+- **Expose a [package `test_suite()` target][package_test_suites] in each
+  package that has tests.** Name it `"tests"` for device tests or `"host_tests"`
+  for host tests, keep individual `*_test` targets private (default) to the
+  package, and set the suite's `visibility` to the area package that aggregates
+  it (using `:__pkg__`, never `:__subpackages__`). Setting `tests = []` is
+  recommended when every test in the package belongs to that suite, as it
+  automatically includes all tests in the package; if the package has both
+  device and host tests, define both `"tests"` and `"host_tests"` and list each
+  suite's tests explicitly. Don't include tests or `test_suite()` targets from
   subpackages in a package's `test_suite()`.
 
   Note: This is an intentional departure from the structure used in the GN
@@ -414,11 +418,7 @@ suites connect to GN in three layers while GN still drives the build:
   ```bazel
   test_suite(
       name = "tests",
-      # Include all tests in the package. Only use `tests = []` when every test
-      # in the package belongs to this suite; if the package has both device and
-      # host tests, define both `"tests"` and `"host_tests"` and list each
-      # suite's tests explicitly.
-      tests = [],
+      tests = [],  # Include all tests in the package.
       visibility = ["//src/foo:__pkg__"],
   )
 
@@ -775,3 +775,4 @@ the test(s) of interest are reported as `PASSED` (and not `SKIPPED`).
 [aggregation_test_suite_targets]: /docs/development/languages/bazel/style/tests.md#aggregation-test-suite-targets
 [bazel_target_compatible_with]: https://bazel.build/reference/be/common-definitions#common.target_compatible_with
 [bazel_tests_style_guide]: /docs/development/languages/bazel/style/tests.md
+[package_test_suites]: /docs/development/languages/bazel/style/tests.md#packages
