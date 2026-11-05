@@ -21,6 +21,7 @@ test_suite(
         "//src/storage/lib/range/test:range-test-pkg",
         "//src/storage/lib/sparse/rust:sparse-test",
         "//src/storage/lib/super_parser:super_parser_tests",
+        "//src/storage/lib/trace:tests",
         "//src/storage/lib/units:storage-units-tests",
     ],
 )
@@ -31,6 +32,7 @@ test_suite(
     tests = [
         "//src/storage/fxfs/trace:fxfs-trace-host-tests",
         "//src/storage/lib/sparse/rust:lib_test",
+        "//src/storage/lib/trace:host_tests",
         "//src/storage/lib/units:units_host_test",
     ],
 )
