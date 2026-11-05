@@ -63,7 +63,7 @@ class MainServiceTest : public UnitTestFixture {
                               .delete_previous_boot_logs_time = std::nullopt,
                           },
                       }) {
-    AddHandler(main_service_.GetHandler<fuchsia::feedback::LastRebootInfoProvider>());
+    AddHandler(main_service_.GetHandler<fuchsia_feedback::LastRebootInfoProvider>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReporter>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::CrashReportingProductRegister>());
     AddHandler(main_service_.GetHandler<fuchsia_feedback::ComponentDataRegister>());
@@ -87,11 +87,15 @@ auto ProtocolMatcher(const std::string& feedback_protocol, const size_t total_nu
 }
 
 TEST_F(MainServiceTest, LastReboot) {
-  fuchsia::feedback::LastRebootInfoProviderPtr last_reboot_info_provider_ptr_;
-  services()->Connect(last_reboot_info_provider_ptr_.NewRequest(dispatcher()));
+  zx::result endpoints = fidl::CreateEndpoints<fuchsia_feedback::LastRebootInfoProvider>();
+  ASSERT_TRUE(endpoints.is_ok());
+  services()->Connect(fidl::DiscoverableProtocolName<fuchsia_feedback::LastRebootInfoProvider>,
+                      endpoints->server.TakeChannel());
+  fidl::Client last_reboot_info_provider_ptr(std::move(endpoints->client), dispatcher());
 
   bool called = false;
-  last_reboot_info_provider_ptr_->Get([&](fuchsia::feedback::LastReboot) { called = true; });
+  last_reboot_info_provider_ptr->Get().Then(
+      [&](fidl::Result<fuchsia_feedback::LastRebootInfoProvider::Get>&) { called = true; });
 
   RunLoopUntilIdle();
 
@@ -107,7 +111,7 @@ TEST_F(MainServiceTest, LastReboot) {
                                        }))),
                              })));
 
-  last_reboot_info_provider_ptr_.Unbind();
+  last_reboot_info_provider_ptr = {};
   RunLoopUntilIdle();
   EXPECT_THAT(InspectTree(), ChildrenMatch(IsSupersetOf({
                                  AllOf(NodeMatches(NameMatches("fidl")),

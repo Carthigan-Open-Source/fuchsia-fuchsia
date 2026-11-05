@@ -19,7 +19,7 @@ LastReboot::LastReboot(async_dispatcher_t* dispatcher, cobalt::Logger* cobalt,
   }
 }
 
-fuchsia::feedback::LastRebootInfoProvider* LastReboot::LastRebootInfoProvider() {
+fidl::Server<fuchsia_feedback::LastRebootInfoProvider>* LastReboot::LastRebootInfoProvider() {
   return &last_reboot_info_provider_;
 }
 

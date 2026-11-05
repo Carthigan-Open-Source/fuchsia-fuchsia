@@ -5,7 +5,7 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_LAST_REBOOT_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_LAST_REBOOT_H_
 
-#include <fuchsia/feedback/cpp/fidl.h>
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/zx/time.h>
@@ -33,7 +33,7 @@ class LastReboot {
   LastReboot(async_dispatcher_t* dispatcher, cobalt::Logger* cobalt, RedactorBase* redactor,
              crash_reports::CrashReporterInternal* crash_reporter, Options options);
 
-  fuchsia::feedback::LastRebootInfoProvider* LastRebootInfoProvider();
+  fidl::Server<fuchsia_feedback::LastRebootInfoProvider>* LastRebootInfoProvider();
 
  private:
   last_reboot::Reporter reporter_;

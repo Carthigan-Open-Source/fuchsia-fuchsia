@@ -166,10 +166,10 @@ MainService::MainService(async_dispatcher_t* dispatcher,
 MainService::~MainService() { system_time_tracker_loop_.Shutdown(); }
 
 template <>
-::fidl::InterfaceRequestHandler<fuchsia::feedback::LastRebootInfoProvider>
-MainService::GetHandler() {
-  return [this](::fidl::InterfaceRequest<fuchsia::feedback::LastRebootInfoProvider> request) {
-    last_reboot_info_bindings_.AddBinding(std::move(request));
+::fidl::ProtocolHandler<fuchsia_feedback::LastRebootInfoProvider>
+MainService::GetHandler<fuchsia_feedback::LastRebootInfoProvider>() {
+  return [this](::fidl::ServerEnd<fuchsia_feedback::LastRebootInfoProvider> server_end) {
+    last_reboot_info_bindings_.AddBinding(std::move(server_end));
   };
 }
 
