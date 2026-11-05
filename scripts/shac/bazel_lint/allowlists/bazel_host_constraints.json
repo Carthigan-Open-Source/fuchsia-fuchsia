@@ -416,10 +416,6 @@
             "bug": "https://fxbug.dev/567965595"
         },
         {
-            "path": "tools/pkgstats/debugdump/BUILD.bazel",
-            "bug": "https://fxbug.dev/567965595"
-        },
-        {
             "path": "tools/pretty_serial/BUILD.bazel",
             "bug": "https://fxbug.dev/567965595"
         },
