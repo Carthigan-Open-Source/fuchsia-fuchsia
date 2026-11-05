@@ -269,5 +269,13 @@ test_suite(
         "//sdk/ctf/plasa/clang_doc_filter:clang_doc_filter_test",
         "//sdk/ctf/plasa/model:model_test",
         "//sdk/ctf/plasa/plasa_test_coverage_report:plasa_test_coverage_report_test",
+        "//sdk/rust/iob:host_tests",
+    ],
+)
+
+test_suite(
+    name = "target_tests",
+    tests = [
+        "//sdk/rust/iob:tests",
     ],
 )

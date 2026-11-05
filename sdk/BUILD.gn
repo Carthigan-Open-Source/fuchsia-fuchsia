@@ -327,6 +327,7 @@ sdk_molecule("fuchsia_idk_atoms_host_tests") {
 
 bazel_test_suite("bazel_tests") {
   host_tests = [ "//sdk:host_tests" ]
+  target_tests = [ "//sdk:target_tests" ]
 }
 
 group("tests_no_e2e") {
