@@ -42,15 +42,86 @@ pub use pin_init;
 #[macro_export]
 macro_rules! lock {
     (let mut $guard:ident = $lock_init:expr) => {
-        $crate::pin_init::stack_pin_init!(let $guard = $lock_init);
+        $crate::lock!(let $guard = $lock_init);
         let mut $guard = $guard;
     };
     (let $guard:ident = $lock_init:expr) => {
-        $crate::pin_init::stack_pin_init!(let $guard = $lock_init);
+        let lock_init = $lock_init;
+        let $guard = ::core::pin::pin!($crate::GuardSlot::uninit());
+        #[allow(unused_mut)]
+        let mut $guard = $crate::GuardSlot::init($guard, lock_init);
     };
     ($lock_init:expr) => {
-        $crate::pin_init::stack_pin_init!(let _guard = $lock_init);
+        $crate::lock!(let _guard = $lock_init);
     };
+}
+
+/// Pinned stack slot holding the guard of a [`lock!`]. Use [`lock!`] instead of this primitive.
+///
+/// This is `pin_init::stack_pin_init!`'s `StackInit`, except that [`GuardSlot::init`] is always
+/// inlined and keeps the re-initialization path (which [`lock!`] never takes) out of line. Once
+/// inlined, the dead re-initialization path folds away, so the guard's acquisition and release
+/// are inlined into the caller and the guard can be kept in registers. Otherwise the size of the
+/// re-initialization path (which drops a guard, i.e. inlines a release) can keep `init`, and so
+/// the lock acquisition, out of line.
+///
+/// # Invariants
+///
+/// If `self.is_init` is true, then `self.value` is initialized.
+#[doc(hidden)]
+pub struct GuardSlot<T> {
+    value: core::mem::MaybeUninit<T>,
+    is_init: bool,
+}
+
+impl<T> GuardSlot<T> {
+    /// Creates a new, uninitialized `GuardSlot`.
+    #[inline(always)]
+    pub fn uninit() -> Self {
+        Self { value: core::mem::MaybeUninit::uninit(), is_init: false }
+    }
+
+    /// Initializes the contents with `init` and returns them, pinned.
+    #[inline(always)]
+    pub fn init(
+        self: core::pin::Pin<&mut Self>,
+        init: impl pin_init::PinInit<T, core::convert::Infallible>,
+    ) -> core::pin::Pin<&mut T> {
+        // SAFETY: We never move out of `this`.
+        let this = unsafe { core::pin::Pin::into_inner_unchecked(self) };
+        // The value is currently initialized, so it needs to be dropped before the memory can be
+        // reused (this is a safety guarantee of `Pin`).
+        if this.is_init {
+            this.drop_value();
+        }
+        // SAFETY: The memory slot is valid and this type ensures that it will stay pinned.
+        let Ok(()) = unsafe { init.__pinned_init(this.value.as_mut_ptr()) };
+        // INVARIANT: `this.value` is initialized above.
+        this.is_init = true;
+        // SAFETY: The slot is now pinned, since we never give access to `&mut T`.
+        unsafe { core::pin::Pin::new_unchecked(this.value.assume_init_mut()) }
+    }
+
+    /// Drops the initialized contents. Must only be called when `self.is_init` is true.
+    #[cold]
+    #[inline(never)]
+    fn drop_value(&mut self) {
+        debug_assert!(self.is_init);
+        self.is_init = false;
+        // SAFETY: Only called when `self.is_init` was true, so `self.value` is initialized.
+        unsafe { self.value.assume_init_drop() };
+    }
+}
+
+impl<T> Drop for GuardSlot<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.is_init {
+            // SAFETY: As we are being dropped, we only call this once. And since `self.is_init` is
+            // true, `self.value` is initialized.
+            unsafe { self.value.assume_init_drop() };
+        }
+    }
 }
 
 /// A static C-string tag identifying the source location (`"file:line"`) where a lock is acquired.
@@ -157,9 +228,9 @@ pub use raw_lock::{
 };
 pub use singleton::SingletonMutex;
 
-// The kernel's raw lock implementations (`RawMutex`, `RawCriticalMutex`, `RawSpinlock`,
-// `RawMonitoredSpinlock` and `RawBrwLockPi`, which wrap the C++ kernel locks) are not part of this
-// crate: they live in the kernel crate itself (see `//zircon/kernel/lib/ksync`). Generic code using
+// The kernel's raw lock implementations (`TrackedMutex`, `TrackedCriticalMutex`, `RawSpinlock`,
+// `RawMonitoredSpinlock` and `RawBrwLockPi`) are not part of this crate: they live in the kernel
+// crate itself (see `//zircon/kernel/lib/ksync`). Generic code using
 // `ksync` must therefore be parameterized over its `RawLock` type, with the kernel supplying the
 // concrete raw lock. Only userspace implementations are provided here, for host builds and tests.
 #[cfg(not(feature = "kernel"))]

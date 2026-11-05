@@ -349,7 +349,7 @@ unsafe impl<
 // exclusive mutual exclusion on `L`. Requiring the target lock's default policy to match `P`
 // prevents `LockdepTracked<L, P, LOCK_FLAGS>` from bypassing policy restrictions on a
 // `LockdepTracked<L, LP, LOCK_FLAGS>` whose `LP` carries additional invariants (such as
-// `RawCriticalMutex`).
+// `TrackedCriticalMutex`).
 unsafe impl<L: RawLock, P: ExclusiveLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
     ExclusiveLockPolicy<LockdepTracked<L, P, LOCK_FLAGS>> for LockdepTracked<L, P, LOCK_FLAGS>
 {
@@ -370,8 +370,8 @@ pub struct OrderedGuardState<S> {
 /// Wraps a [`LockPolicy`] `P` (where `P::AcquireArgs = ()`) to acquire a [`LockdepTracked`] lock
 /// with an explicit external lockdep order (`usize`).
 ///
-/// `P` is the *inner* policy on the raw lock `L` (e.g. `OrderedLockPolicy<RawCriticalMutexPolicy>`,
-/// aliased as `RawCriticalMutexOrderedPolicy`), not the `LockdepTracked` wrapper itself.
+/// `P` is the *inner* policy on the raw lock `L` (e.g. `OrderedLockPolicy<CriticalMutexPolicy>`,
+/// aliased as `CriticalMutexOrderedPolicy`), not the `LockdepTracked` wrapper itself.
 ///
 /// The lock's class must be registered with [`LOCK_FLAGS_NESTABLE`](crate::LOCK_FLAGS_NESTABLE),
 /// which is checked at compile time against [`LockClass::FLAGS`](lockdep::LockClass::FLAGS) by
@@ -546,7 +546,7 @@ unsafe impl<
 ///   example, acquiring a `CriticalMutex` as a plain `Mutex`).
 ///
 /// This is exported so that raw lock implementations outside of this crate (such as the kernel's
-/// `RawMutex`) can implement their policies for `LockdepTracked`.
+/// `Mutex`) can implement their policies for `LockdepTracked`.
 #[cfg(feature = "kernel")]
 #[macro_export]
 macro_rules! impl_lockdep_tracked_lock_policy {

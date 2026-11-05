@@ -60,7 +60,7 @@ When tasked with implementing or updating a port:
        detect missing inline comments or plain `//` comments above non-`pub` items; conduct a
        side-by-side audit of C++ source and header files (`.cc` and `.h`) against the
        corresponding `.rs` files.
-     - Use token-based locking with `ksync` (`RawCriticalMutex`, `RawSpinlock`) matching C++
+     - Use token-based locking with `ksync` (`TrackedCriticalMutex`, `RawSpinlock`) matching C++
        thread safety annotations, match C++ atomic memory orderings (`Ordering`) with a comment
        justifying any ordering weaker than `SeqCst`, and preserve cache-line alignment and padding
        on cross-CPU data structures to avoid false sharing.

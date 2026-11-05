@@ -1285,11 +1285,11 @@ fn generate_pinned_guard_struct(
 /// # Attributes
 ///
 /// - `#[mutex]` / `#[mutex(flags = ...)]` / `#[mutex(CustomClass)]`: Marks a `KMutex<L>` field,
-///   where `L` is the raw lock type (e.g. the kernel's `RawMutex`, `RawSpinlock`, or
+///   where `L` is the raw lock type (e.g. the kernel's `TrackedMutex`, `RawSpinlock`, or
 ///   `RawMonitoredSpinlock`; there is no default), and generates `lock_<name>()` / `guard_<name>()`
 ///   methods, plus `lock_<name>_policy[_with]()`, `lock_<name>_aliased[_policy[_with]]()`, and
 ///   `lock_<name>_multiple[_policy]()` variants for custom lock policies (e.g.
-///   `RawCriticalMutexOrderedPolicy`), aliased locks, and address-ordered multi-lock acquisition
+///   `CriticalMutexOrderedPolicy`), aliased locks, and address-ordered multi-lock acquisition
 ///   (there is no `lock_<name>_multiple_policy_with()`; see `KMutex::lock_multiple_policy_with`).
 ///   (Monitored spinlock fields have no `*_with` variants: their `lock_<name>_policy(args)` and
 ///   `lock_<name>_aliased_policy(alias, args)` take the policy's arguments directly; `PhantomMutex`
@@ -1315,7 +1315,7 @@ fn generate_pinned_guard_struct(
 ///   `lock_<name>` methods are generated to directly accept a `SourceTag` argument.
 /// - `#[mutex(untracked)]`: Marks a `KMutex` field whose generated lock class is not registered
 ///   with lockdep (`ID` is null); cannot be combined with `flags` or `CustomClass`. Fields of an
-///   untracked storage type (e.g. `KMutex<RawMutexStorage>`) are untracked implicitly.
+///   untracked storage type (e.g. the kernel's `KMutex<Mutex>`) are untracked implicitly.
 /// - `#[brwlock]` / `#[brwlock(flags = ...)]` / `#[brwlock(CustomClass)]`: Marks a `BrwLockPi<L>`
 ///   field, where `L` is the raw reader-writer lock type (e.g. the kernel's `RawBrwLockPi`; there
 ///   is no default), and generates `read_<name>()` / `write_<name>()` / `guard_read_<name>()` /
@@ -1471,8 +1471,9 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
             }
 
             if analysis.is_mutex {
-                // There is no default raw lock type: `ksync` cannot name the kernel's `RawMutex`,
-                // so the lock type must always be given explicitly (e.g. `KMutex<RawMutex>`).
+                // There is no default raw lock type: `ksync` cannot name the kernel's
+                // `TrackedMutex`, so the lock type must always be given explicitly (e.g.
+                // `KMutex<TrackedMutex>` in the kernel, or `KMutex<RawMutex>` outside it).
                 let mut mutex_type = quote! { () };
                 if !is_kmutex_type(&field.ty) {
                     errors.push(syn::Error::new(
@@ -1486,7 +1487,7 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                         Ok(None) => errors.push(syn::Error::new(
                             field.ty.span(),
                             "KMutex fields must specify the raw lock type explicitly, e.g. \
-                             `KMutex<RawMutex>`",
+                             `KMutex<TrackedMutex>` (kernel) or `KMutex<RawMutex>` (host)",
                         )),
                         Err(e) => errors.push(e),
                     }
@@ -3121,13 +3122,24 @@ fn is_monitored_spinlock_type(tokens: &proc_macro2::TokenStream) -> bool {
 
 fn is_untracked_storage_type(tokens: &proc_macro2::TokenStream) -> bool {
     if let Ok(ty) = syn::parse2::<Type>(tokens.clone()) {
-        is_type_named(&ty, "RawMutexStorage")
+        // The kernel's untracked `Mutex` has a generic name, so only match it as the final path
+        // segment (e.g. `Mutex` or `crate::kernel::mutex::Mutex`). Matching is by name only: an
+        // alias of it under another name must be marked `#[mutex(untracked)]` explicitly.
+        is_type_last_named(&ty, "Mutex")
+            || is_type_named(&ty, "RawMutexStorage")
             || is_type_named(&ty, "RawSpinlockStorage")
             || is_type_named(&ty, "RawMonitoredSpinlockStorage")
             || is_type_named(&ty, "RawBrwLockPiStorage")
     } else {
         false
     }
+}
+
+fn is_type_last_named(ty: &Type, name: &str) -> bool {
+    let Type::Path(TypePath { path, .. }) = ty else {
+        return false;
+    };
+    path.segments.last().is_some_and(|seg| seg.ident == name)
 }
 
 fn is_brwlock_type(ty: &Type) -> bool {
@@ -3294,8 +3306,8 @@ impl syn::parse::Parse for SingletonLockInput {
 /// Syntax: `declare_singleton_lock!([#[attrs]] [vis] Name, RawLockType [, placement] [,])`.
 ///
 /// `RawLockType` is required: `ksync` has no default raw lock type, since it cannot name the
-/// kernel's `RawMutex`. The optional `placement` controls the
-/// singleton's static storage, mirroring the C++ kernel's `<align.h>`:
+/// kernel's `TrackedMutex`. The optional `placement` controls the singleton's static storage,
+/// mirroring the C++ kernel's `<align.h>`:
 ///
 /// - `cpu_align`: like C++ `__CPU_ALIGN`, aligns the static to a cache line (64 bytes, the kernel's
 ///   `MAX_CACHE_LINE` on every supported architecture) and pads its size to a multiple of it.
@@ -3310,7 +3322,8 @@ pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
         return syn::Error::new(
             name.span(),
             "declare_singleton_lock! requires an explicit raw lock type, e.g. \
-             `declare_singleton_lock!(Name, RawMutex)`",
+             `declare_singleton_lock!(Name, TrackedMutex)` (kernel) or \
+             `declare_singleton_lock!(Name, RawMutex)` (host)",
         )
         .to_compile_error()
         .into();
@@ -3739,6 +3752,35 @@ mod tests {
         assert!(!out_storage.contains("compile_error"), "unexpected error: {out_storage}");
         assert!(!out_storage.contains("rust_lock_classes"), "unexpected section: {out_storage}");
         assert!(out_storage.contains("null_mut"), "expected null_mut ID: {out_storage}");
+
+        // The kernel's untracked `Mutex`, named directly or by path.
+        for kernel_mutex in [quote! { Mutex }, quote! { crate::kernel::mutex::Mutex }] {
+            let out_mutex = guarded_impl(quote! {
+                struct UntrackedKernelMutexObj {
+                    #[mutex]
+                    mu: KMutex<#kernel_mutex>,
+                    #[guarded_by(mu)]
+                    val: u32,
+                }
+            })
+            .to_string();
+            assert!(!out_mutex.contains("compile_error"), "unexpected error: {out_mutex}");
+            assert!(!out_mutex.contains("rust_lock_classes"), "unexpected section: {out_mutex}");
+            assert!(out_mutex.contains("null_mut"), "expected null_mut ID: {out_mutex}");
+        }
+
+        // A type merely nested in a `Mutex` path segment is not the kernel's untracked `Mutex`.
+        let out_nested = guarded_impl(quote! {
+            struct NestedMutexPathObj {
+                #[mutex]
+                mu: KMutex<Mutex::Tracked>,
+                #[guarded_by(mu)]
+                val: u32,
+            }
+        })
+        .to_string();
+        assert!(!out_nested.contains("compile_error"), "unexpected error: {out_nested}");
+        assert!(out_nested.contains("rust_lock_classes"), "expected section: {out_nested}");
 
         let out_explicit = guarded_impl(quote! {
             struct ExplicitUntrackedObj {

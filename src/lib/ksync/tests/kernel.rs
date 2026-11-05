@@ -22,12 +22,13 @@
 #[unittest::suite]
 /// Tests for Rust ksync bindings
 mod ksync_tests {
+    use crate::kernel::mutex::Mutex;
     use crate::ksync_kernel::{
-        IrqSavePolicy, NoIrqSavePolicy, RawBrwLockPi, RawCriticalMutex,
-        RawCriticalMutexOrderedPolicy, RawCriticalMutexPolicy, RawMonitoredSpinlock,
-        RawMonitoredSpinlockStorage, RawMutex, RawMutexSpinMaxDurationPolicy, RawMutexStorage,
-        RawSpinlock, RawSpinlockStorage, TryAcquireResult, declare_singleton_critical_mutex,
-        declare_singleton_monitored_spinlock, declare_singleton_mutex, declare_singleton_spinlock,
+        CriticalMutexOrderedPolicy, CriticalMutexPolicy, IrqSavePolicy, MutexSpinMaxDurationPolicy,
+        NoIrqSavePolicy, RawBrwLockPi, RawMonitoredSpinlock, RawMonitoredSpinlockStorage,
+        RawSpinlock, RawSpinlockStorage, TrackedCriticalMutex, TrackedMutex, TryAcquireResult,
+        declare_singleton_critical_mutex, declare_singleton_monitored_spinlock,
+        declare_singleton_mutex, declare_singleton_spinlock,
     };
     use kprint::kprintln;
     use pin_init::{pin_data, pin_init, stack_pin_init};
@@ -40,7 +41,7 @@ mod ksync_tests {
     #[repr(C)]
     struct GuardedMutexObj {
         #[mutex]
-        mu: ksync::KMutex<RawMutex>,
+        mu: ksync::KMutex<TrackedMutex>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -72,7 +73,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedCriticalMutexObj {
         #[mutex]
-        mu: ksync::KMutex<RawCriticalMutex>,
+        mu: ksync::KMutex<TrackedCriticalMutex>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -80,7 +81,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedNestableCriticalMutexObj {
         #[mutex(flags = ksync::LOCK_FLAGS_NESTABLE | lockdep::LOCK_FLAGS_RE_ACQUIRE_FATAL)]
-        mu: ksync::KMutex<RawCriticalMutex>,
+        mu: ksync::KMutex<TrackedCriticalMutex>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -88,7 +89,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedNonFatalNestableCriticalMutexObj {
         #[mutex(flags = ksync::LOCK_FLAGS_NESTABLE)]
-        mu: ksync::KMutex<RawCriticalMutex>,
+        mu: ksync::KMutex<TrackedCriticalMutex>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -96,7 +97,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedUntrackedMutexObj {
         #[mutex]
-        mu: ksync::KMutex<RawMutexStorage>,
+        mu: ksync::KMutex<Mutex>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -136,7 +137,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedOnceObj {
         #[mutex]
-        mu: ksync::KMutex<RawMutex>,
+        mu: ksync::KMutex<TrackedMutex>,
         #[guarded_by(mu)]
         once_val: ksync::KOnceCell<u32>,
     }
@@ -156,7 +157,7 @@ mod ksync_tests {
     #[repr(C)]
     struct GuardedGenericObj<T> {
         #[mutex]
-        mu: ksync::KMutex<RawMutex>,
+        mu: ksync::KMutex<TrackedMutex>,
         #[guarded_by(mu)]
         value: T,
     }
@@ -212,25 +213,23 @@ mod ksync_tests {
     #[derive(Debug, Default, Clone, Copy)]
     struct LostOrderPolicy;
 
-    // SAFETY: Every operation delegates to `RawCriticalMutexOrderedPolicy`, which provides mutual
+    // SAFETY: Every operation delegates to `CriticalMutexOrderedPolicy`, which provides mutual
     // exclusion; only the lockdep order passed on reacquire differs.
-    unsafe impl ksync::LockPolicy<RawCriticalMutex> for LostOrderPolicy {
+    unsafe impl ksync::LockPolicy<TrackedCriticalMutex> for LostOrderPolicy {
         type AcquireArgs = usize;
         type GuardState =
-            <RawCriticalMutexOrderedPolicy as ksync::LockPolicy<RawCriticalMutex>>::GuardState;
+            <CriticalMutexOrderedPolicy as ksync::LockPolicy<TrackedCriticalMutex>>::GuardState;
         const EXTERNAL_ORDER: bool = true;
 
-        unsafe fn acquire(lock: &RawCriticalMutex, state: &mut Self::GuardState, order: usize) {
+        unsafe fn acquire(lock: &TrackedCriticalMutex, state: &mut Self::GuardState, order: usize) {
             // SAFETY: The caller upholds `LockPolicy::acquire`'s contract, which is identical for
-            // `RawCriticalMutexOrderedPolicy`.
+            // `CriticalMutexOrderedPolicy`.
             unsafe {
-                <RawCriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::acquire(
-                    lock, state, order,
-                );
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::acquire(lock, state, order);
             }
         }
 
-        unsafe fn reacquire(lock: &RawCriticalMutex, state: &mut Self::GuardState) {
+        unsafe fn reacquire(lock: &TrackedCriticalMutex, state: &mut Self::GuardState) {
             // Reset `state` after the preceding `release` so that it satisfies `acquire`'s
             // precondition of a freshly `Default`-initialized `GuardState` on the same pinned
             // slot. Deliberately reacquiring at order 0 instead of `state.order` is what this
@@ -239,22 +238,22 @@ mod ksync_tests {
             // SAFETY: `state` is freshly `Default`-initialized and remains pinned on the stack
             // until the matching `release` call per `LockPolicy::reacquire`'s contract.
             unsafe {
-                <RawCriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::acquire(lock, state, 0);
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::acquire(lock, state, 0);
             }
         }
 
-        unsafe fn release(lock: &RawCriticalMutex, state: &mut Self::GuardState) {
+        unsafe fn release(lock: &TrackedCriticalMutex, state: &mut Self::GuardState) {
             // SAFETY: The caller upholds `LockPolicy::release`'s contract; `state` came from this
-            // policy's `acquire`/`reacquire`, which produce `RawCriticalMutexOrderedPolicy` state.
+            // policy's `acquire`/`reacquire`, which produce `CriticalMutexOrderedPolicy` state.
             unsafe {
-                <RawCriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::release(lock, state);
+                <CriticalMutexOrderedPolicy as ksync::LockPolicy<_>>::release(lock, state);
             }
         }
     }
 
     // SAFETY: `LostOrderPolicy` delegates lock acquisition and release to
-    // `RawCriticalMutexOrderedPolicy`, which guarantees exclusive mutual exclusion.
-    unsafe impl ksync::ExclusiveLockPolicy<RawCriticalMutex> for LostOrderPolicy {}
+    // `CriticalMutexOrderedPolicy`, which guarantees exclusive mutual exclusion.
+    unsafe impl ksync::ExclusiveLockPolicy<TrackedCriticalMutex> for LostOrderPolicy {}
 
     /// test Rust KMutex ID
     #[test]
@@ -280,7 +279,7 @@ mod ksync_tests {
             mu <- ksync::KMutex::init(),
             value: 0.into(),
         }));
-        // SAFETY: `obj.mu` is an initialized `KMutex<_, RawCriticalMutex>`.
+        // SAFETY: `obj.mu` is an initialized `KMutex<_, TrackedCriticalMutex>`.
         unsafe {
             assert_true!(cpp_verify_critical_mutex_id(
                 (&raw const obj.mu).cast::<core::ffi::c_void>(),
@@ -289,7 +288,7 @@ mod ksync_tests {
         }
     }
 
-    /// test ordered RawCriticalMutex acquisition and call_unlocked reacquire
+    /// test ordered TrackedCriticalMutex acquisition and call_unlocked reacquire
     #[test]
     fn critical_mutex_ordered() {
         stack_pin_init!(let a = pin_init!(GuardedNestableCriticalMutexObj {
@@ -305,10 +304,10 @@ mod ksync_tests {
         // `a`.
         {
             ksync::lock!(
-                let mut ga = a.lock_mu_policy_with::<RawCriticalMutexOrderedPolicy>(0)
+                let mut ga = a.lock_mu_policy_with::<CriticalMutexOrderedPolicy>(0)
             );
             ksync::lock!(
-                let mut gb = b.lock_mu_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                let mut gb = b.lock_mu_policy_with::<CriticalMutexOrderedPolicy>(1)
             );
             let sum = gb.as_mut().call_unlocked(|| *ga.value() + 10);
             *gb.as_mut().value_mut() = sum;
@@ -318,18 +317,18 @@ mod ksync_tests {
         // Acquire in reverse instance order (`b` at order 0, then `a` at order 1).
         {
             ksync::lock!(
-                let gb = b.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(0)
+                let gb = b.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(0)
             );
             ksync::lock!(
-                let ga = a.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                let ga = a.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(1)
             );
             expect_true!(*b.guard_mu_from_guard(&gb).value() == 11);
             expect_true!(*a.guard_mu_from_guard(&ga).value() == 3);
         }
 
-        // Exercise `lock_<mu>_aliased_policy_with` with `RawCriticalMutexOrderedPolicy`.
+        // Exercise `lock_<mu>_aliased_policy_with` with `CriticalMutexOrderedPolicy`.
         {
-            type Ordered = RawCriticalMutexOrderedPolicy;
+            type Ordered = CriticalMutexOrderedPolicy;
             ksync::lock!(let ga = a.lock_mu_aliased_policy_with::<_, _, Ordered>(&a.mu, 0));
             ksync::lock!(let gb = b.lock_mu_policy_with::<Ordered>(1));
             let (t1, _t2) = ga.tokens();
@@ -362,10 +361,10 @@ mod ksync_tests {
 
             {
                 ksync::lock!(
-                    let ga = a.lock_mu_policy_with::<RawCriticalMutexOrderedPolicy>(0)
+                    let ga = a.lock_mu_policy_with::<CriticalMutexOrderedPolicy>(0)
                 );
                 ksync::lock!(
-                    let mut gb = b.lock_mu_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                    let mut gb = b.lock_mu_policy_with::<CriticalMutexOrderedPolicy>(1)
                 );
                 expect_true!(last() == LOCKDEP_RESULT_SUCCESS);
                 gb.as_mut().call_unlocked(|| ());
@@ -415,10 +414,10 @@ mod ksync_tests {
             // Equal orders: the second acquisition is not strictly above the first.
             {
                 ksync::lock!(
-                    let _ga = a.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                    let _ga = a.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(1)
                 );
                 ksync::lock!(
-                    let _gb = b.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                    let _gb = b.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(1)
                 );
                 expect_true!(last() == LOCKDEP_RESULT_INVALID_NESTING);
             }
@@ -426,11 +425,11 @@ mod ksync_tests {
             // Descending orders (`a` at 1, then `b` at 0), as in the C++ lockdep tests.
             {
                 ksync::lock!(
-                    let _ga = a.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(1)
+                    let _ga = a.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(1)
                 );
                 expect_true!(last() == LOCKDEP_RESULT_SUCCESS);
                 ksync::lock!(
-                    let _gb = b.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(0)
+                    let _gb = b.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(0)
                 );
                 expect_true!(last() == LOCKDEP_RESULT_INVALID_NESTING);
             }
@@ -438,7 +437,7 @@ mod ksync_tests {
             // Reacquiring at order 0 instead of the saved order 1 inside `call_unlocked`.
             {
                 ksync::lock!(
-                    let _ga = a.mu.lock_policy_with::<RawCriticalMutexOrderedPolicy>(0)
+                    let _ga = a.mu.lock_policy_with::<CriticalMutexOrderedPolicy>(0)
                 );
                 ksync::lock!(let mut gb = b.mu.lock_policy_with::<LostOrderPolicy>(1));
                 expect_true!(last() == LOCKDEP_RESULT_SUCCESS);
@@ -553,8 +552,8 @@ mod ksync_tests {
         .unwrap();
 
         expect_true!(core::ptr::eq(
-            <RawMutex as ksync::RawLock>::as_mut_ptr(obj.mu.raw_mutex()),
-            <RawMutexStorage as ksync::RawLock>::as_mut_ptr(&**obj.mu.raw_mutex()),
+            <TrackedMutex as ksync::RawLock>::as_mut_ptr(obj.mu.raw_mutex()),
+            <Mutex as ksync::RawLock>::as_mut_ptr(&**obj.mu.raw_mutex()),
         ));
 
         {
@@ -569,7 +568,7 @@ mod ksync_tests {
         }
     }
 
-    /// test untracked RawMutexStorage directly with both standard and critical policies
+    /// test untracked Mutex directly with both standard and critical policies
     #[test]
     fn untracked_mutex() {
         stack_pin_init!(let obj = pin_init!(GuardedUntrackedMutexObj {
@@ -588,7 +587,7 @@ mod ksync_tests {
         }
 
         {
-            ksync::lock!(let mut guard = obj.lock_mu_policy::<RawCriticalMutexPolicy>());
+            ksync::lock!(let mut guard = obj.lock_mu_policy::<CriticalMutexPolicy>());
             expect_eq!(*guard.value(), 20);
             *guard.as_mut().value_mut() = 30;
         }
@@ -599,7 +598,7 @@ mod ksync_tests {
         }
     }
 
-    /// test RawMutexSpinMaxDurationPolicy acquire, call_unlocked, and call_untracked
+    /// test MutexSpinMaxDurationPolicy acquire, call_unlocked, and call_untracked
     #[test]
     fn mutex_spin_max_duration() {
         // 1us monotonic duration, in nanoseconds.
@@ -622,7 +621,7 @@ mod ksync_tests {
         {
             ksync::lock!(
                 let mut guard =
-                    obj.lock_mu_policy_with::<RawMutexSpinMaxDurationPolicy>(
+                    obj.lock_mu_policy_with::<MutexSpinMaxDurationPolicy>(
                         SPIN_MAX_DURATION
                     )
             );
@@ -656,7 +655,7 @@ mod ksync_tests {
         {
             ksync::lock!(
                 let mut guard =
-                    obj.mu.lock_policy_with::<RawMutexSpinMaxDurationPolicy>(0)
+                    obj.mu.lock_policy_with::<MutexSpinMaxDurationPolicy>(0)
             );
             if lock_validation_enabled {
                 expect_true!(last() == LOCKDEP_RESULT_SUCCESS);
@@ -688,7 +687,7 @@ mod ksync_tests {
         {
             ksync::lock!(
                 let mut guard =
-                    flagged.lock_seek_lock_policy_with::<RawMutexSpinMaxDurationPolicy>(
+                    flagged.lock_seek_lock_policy_with::<MutexSpinMaxDurationPolicy>(
                         SPIN_MAX_DURATION
                     )
             );
@@ -701,19 +700,16 @@ mod ksync_tests {
         }
         expect_true!(!flagged.seek_lock.raw_mutex().is_held());
 
-        type FlaggedRawMutex = ksync::LockdepTracked<
-            RawMutexStorage,
-            RawMutexStorage,
-            { lockdep::LOCK_FLAGS_ACTIVE_LIST_DISABLED },
-        >;
+        type FlaggedTrackedMutex =
+            ksync::LockdepTracked<Mutex, Mutex, { lockdep::LOCK_FLAGS_ACTIVE_LIST_DISABLED }>;
         stack_pin_init!(
             let const_flagged_mu =
-                ksync::KMutex::<GuardedFlaggedMutexObjSeekLockClass, FlaggedRawMutex>::init()
+                ksync::KMutex::<GuardedFlaggedMutexObjSeekLockClass, FlaggedTrackedMutex>::init()
         );
         {
             ksync::lock!(
                 let _guard = const_flagged_mu
-                    .lock_policy_with::<RawMutexSpinMaxDurationPolicy>(SPIN_MAX_DURATION)
+                    .lock_policy_with::<MutexSpinMaxDurationPolicy>(SPIN_MAX_DURATION)
             );
             if lock_validation_enabled {
                 expect_true!(last() == LOCKDEP_RESULT_SUCCESS);
@@ -730,7 +726,7 @@ mod ksync_tests {
         {
             ksync::lock!(
                 let mut guard =
-                    untracked.lock_mu_policy_with::<RawMutexSpinMaxDurationPolicy>(
+                    untracked.lock_mu_policy_with::<MutexSpinMaxDurationPolicy>(
                         SPIN_MAX_DURATION
                     )
             );
@@ -1069,7 +1065,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedFlaggedMutexObj {
         #[mutex(flags = lockdep::LOCK_FLAGS_ACTIVE_LIST_DISABLED)]
-        seek_lock: ksync::KMutex<RawMutex>,
+        seek_lock: ksync::KMutex<TrackedMutex>,
         #[guarded_by(seek_lock)]
         seek: u64,
     }
@@ -1100,6 +1096,7 @@ mod ksync_tests {
         expect_true!(core::ptr::eq(lock1, lock2));
 
         // SAFETY: All singleton locks and C++ test helper pointers/sizes are valid static objects.
+        // The singleton locks are not acquired or released while their raw storage is compared.
         unsafe {
             expect_true!(cpp_verify_mutex_id(
                 (&raw const *lock1).cast::<core::ffi::c_void>(),
@@ -1332,9 +1329,9 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedMultiLockObj {
         #[mutex]
-        mu1: ksync::KMutex<RawMutex>,
+        mu1: ksync::KMutex<TrackedMutex>,
         #[mutex]
-        mu2: ksync::KMutex<RawMutex>,
+        mu2: ksync::KMutex<TrackedMutex>,
         #[guarded_by(mu1)]
         val1: u32,
         #[guarded_by(mu2)]
@@ -1401,11 +1398,11 @@ mod ksync_tests {
     /// test #[ksync::guarded] with generic lock types
     #[test]
     fn generic_lock_guarded_test() {
-        stack_pin_init!(let mutex_obj = pin_init!(GuardedGenericLockObj::<RawMutex> {
+        stack_pin_init!(let mutex_obj = pin_init!(GuardedGenericLockObj::<TrackedMutex> {
             mu <- ksync::KMutex::init(),
             value: 10.into(),
         }));
-        stack_pin_init!(let crit_obj = pin_init!(GuardedGenericLockObj::<RawCriticalMutex> {
+        stack_pin_init!(let crit_obj = pin_init!(GuardedGenericLockObj::<TrackedCriticalMutex> {
             mu <- ksync::KMutex::init(),
             value: 20.into(),
         }));
@@ -1425,11 +1422,11 @@ mod ksync_tests {
         unsafe {
             assert_true!(cpp_verify_mutex_id(
                 core::ptr::from_ref(&mutex_obj.mu).cast::<core::ffi::c_void>(),
-                <GuardedGenericLockObjMuClass<RawMutex> as ksync::LockClass>::ID,
+                <GuardedGenericLockObjMuClass<TrackedMutex> as ksync::LockClass>::ID,
             ));
             assert_true!(cpp_verify_critical_mutex_id(
                 core::ptr::from_ref(&crit_obj.mu).cast::<core::ffi::c_void>(),
-                <GuardedGenericLockObjMuClass<RawCriticalMutex> as ksync::LockClass>::ID,
+                <GuardedGenericLockObjMuClass<TrackedCriticalMutex> as ksync::LockClass>::ID,
             ));
             assert_true!(cpp_verify_spinlock_id(
                 core::ptr::from_ref(&spin_obj.mu).cast::<core::ffi::c_void>(),
@@ -1443,9 +1440,9 @@ mod ksync_tests {
 
         // Verify that IRQ-safe and non-IRQ-safe instantiations select distinct LockClass IDs
         // when lockdep metadata/validation is enabled.
-        if !<GuardedGenericLockObjMuClass<RawMutex> as ksync::LockClass>::ID.is_null() {
+        if !<GuardedGenericLockObjMuClass<TrackedMutex> as ksync::LockClass>::ID.is_null() {
             expect_true!(
-                <GuardedGenericLockObjMuClass<RawMutex> as ksync::LockClass>::ID
+                <GuardedGenericLockObjMuClass<TrackedMutex> as ksync::LockClass>::ID
                     != <GuardedGenericLockObjMuClass<RawSpinlock> as ksync::LockClass>::ID
             );
         } else {

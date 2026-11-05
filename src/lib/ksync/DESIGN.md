@@ -37,7 +37,7 @@ separates the lock state (`KMutex`, `BrwLockPi`) from the actual data storage
 2.  **`KMutex<Class, M>`**: The mutual exclusion lock state representation,
     wrapping a raw lock `M: RawLock`. Locking it acquires the raw lock and
     returns a `KMutexGuard` holding the `LockToken`. There is no default `M`:
-    the kernel's `RawMutex` is not part of this crate (see
+    the kernel's `TrackedMutex` is not part of this crate (see
     [Raw lock implementations](#raw-lock-implementations)).
 3.  **`BrwLockPi<Class, L>`**: The priority-inheriting reader-writer lock state
     representation, wrapping a raw reader-writer lock `L: RawSharedLock` (again
@@ -69,21 +69,23 @@ mixing.
     (`RawLock`, `RawSharedLock`, `LockPolicy`, ...), the generic lock types
     (`KMutex`, `BrwLockPi`, `KCell`, ...), the macros, and the userspace raw
     locks used for host builds and tests.
-*   The kernel's raw locks, which wrap the C++ kernel locks (`RawMutex`,
-    `RawCriticalMutex`, `RawSpinlock`, `RawMonitoredSpinlock`,
-    `RawBrwLockPi`), their policies, the `KSpinlock` / `KMonitoredSpinlock`
-    aliases, and the `declare_singleton_mutex!`,
-    `declare_singleton_critical_mutex!`, `declare_singleton_spinlock!` and
-    `declare_singleton_monitored_spinlock!` macros live in
-    `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that is compiled
-    directly into the kernel crate and mounted at `crate::ksync_kernel`.
+*   The kernel's raw locks (`TrackedMutex`, `TrackedCriticalMutex`,
+    `RawSpinlock`, `RawMonitoredSpinlock`, `RawBrwLockPi`), their policies, the
+    `KSpinlock` / `KMonitoredSpinlock` aliases, and the
+    `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
+    `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
+    macros live in `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that
+    is compiled directly into the kernel crate and mounted at
+    `crate::ksync_kernel`. The mutexes are implemented directly on the Rust
+    kernel `Mutex` in `//zircon/kernel/kernel/mutex.rs` and re-exported from
+    `crate::ksync_kernel`; the others wrap the C++ kernel locks.
 
 As a result, neither the `ksync` crate nor any other non-kernel crate (such as
 `fbl` or `region_alloc`) can name the kernel's raw locks. Generic code is
 instead parameterized over its raw lock type (`M: RawLock`), and the final
 usage site in the kernel crate supplies the concrete raw lock (e.g.
-`crate::ksync_kernel::RawMutex`). For the same reason there is no default raw
-lock type: `KMutex` and `BrwLockPi` fields in a `#[guarded]` struct (e.g.
+`crate::ksync_kernel::TrackedMutex`). For the same reason there is no default
+raw lock type: `KMutex` and `BrwLockPi` fields in a `#[guarded]` struct (e.g.
 `KMutex<RawSpinlock>` or `BrwLockPi<RawBrwLockPi>`) and
 `declare_singleton_lock!` must always name their raw lock type explicitly.
 
@@ -111,7 +113,7 @@ fields, and generates the lock acquisition methods.
 #[guarded]
 pub struct MyStruct {
     #[mutex]
-    pub mu: KMutex<RawMutex>,
+    pub mu: KMutex<TrackedMutex>,
 
     #[brwlock]
     pub lock: BrwLockPi<RawBrwLockPi>,
@@ -133,7 +135,7 @@ pub struct MyStructLockClass;
 
 // 2. Struct fields rewritten to KMutex/BrwLockPi and KCell
 pub struct MyStruct {
-    pub mu: ::ksync::KMutex<MyStructMuClass, RawMutex>,
+    pub mu: ::ksync::KMutex<MyStructMuClass, TrackedMutex>,
     pub lock: ::ksync::BrwLockPi<MyStructLockClass, RawBrwLockPi>,
     pub data1: ::ksync::KCell<u32, MyStructMuClass>,
     pub data2: ::ksync::KCell<i32, MyStructLockClass>,
@@ -144,7 +146,7 @@ pub struct MyStruct {
 pub struct MyStructMuGuard<'a> {
     parent: &'a MyStruct,
     #[pin]
-    inner: ::ksync::KMutexGuard<'a, MyStructMuClass, RawMutex>,
+    inner: ::ksync::KMutexGuard<'a, MyStructMuClass, TrackedMutex>,
 }
 
 #[pin_data(PinnedDrop)]
