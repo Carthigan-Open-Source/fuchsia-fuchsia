@@ -476,6 +476,7 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//build/config/clang/clang.gni:clang_ml_inliner)
+
   # BEGIN sanitizer_default_options.gni
   # LINT.IfChange(sanitizer_default_options)
   declaration = "//build/config/sanitizers/sanitizer_default_options.gni"
@@ -559,6 +560,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.gni:sanitizer_default_options)
   # END sanitizer_default_options.gni
+
+  # LINT.IfChange(exclude_testonly_syscalls)
+  declaration = "//zircon/vdso/vdso.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "exclude_testonly_syscalls"
+      value = exclude_testonly_syscalls
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//zircon/vdso/vdso.gni:exclude_testonly_syscalls)
 }
 
 if (current_toolchain == default_toolchain) {
