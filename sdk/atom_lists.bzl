@@ -128,6 +128,7 @@ ALL_HOST_TOOL_ATOMS = BUILD_HOST_TOOLS_ATOMS + NON_BUILD_HOST_TOOLS_ATOMS
 
 BUILD_FFX_TOOLS_ATOMS = [
     # buildifier: keep sorted
+    "//src/developer/ffx/plugins/package:ffx_package_tool_idk",
 ]
 
 _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK = [
