@@ -22,7 +22,6 @@ group("tests") {
     "fuzzing:tests",
     "host-target-testing:tests",
     "loadbench:tests",
-    "perfcompare:tests($host_toolchain)",
     "realm_client:tests",
     "sl4f:tests",
     "trf_codegen/bin:tests",
@@ -45,5 +44,6 @@ group("e2e_tests") {
 }
 
 bazel_test_suite("bazel_tests") {
+  host_tests = [ "//src/testing:host_tests" ]
   target_tests = [ "//src/testing:target_tests" ]
 }
