@@ -36,8 +36,28 @@ rustc_binary("bin") {
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
 }
 
+fuchsia_component("component") {
+  testonly = true
+  visibility = [ ":*" ]
+  component_name = "configurable-netstack"
+  manifest = "meta/configurable-netstack.cml"
+  deps = [ ":bin" ]
+}
+
+fuchsia_package("configurable-netstack") {
+  testonly = true
+  deps = [ ":component" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
+}
+
+# TODO(https://fxbug.dev/581840882): Remove once vendor/google consumers
+# migrate to :configurable-netstack.
 fuchsia_component("netstack3") {
   testonly = true
+  visibility = [
+    ":*",
+    "//vendor/google/*",
+  ]
   component_name = "configurable-netstack-netstack3"
   manifest = "meta/configurable-netstack-netstack3.cml"
   deps = [

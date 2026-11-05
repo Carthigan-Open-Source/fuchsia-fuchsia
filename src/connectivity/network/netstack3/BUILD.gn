@@ -284,6 +284,7 @@ rustc_binary("bin-instrumented") {
 fuchsia_component_manifest("component_manifest") {
   component_name = "netstack3"
   manifest = "meta/netstack3_prod.cml"
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("component") {
@@ -293,9 +294,19 @@ fuchsia_component("component") {
   visibility = [
     ":*",
 
-    # Only available to top level network for bubbling up into assembly. Use the
-    # test components everywhere else.
-    "//src/connectivity/network:*",
+    # TODO(https://fxbug.dev/581840882): Remove once vendor/google and
+    # third_party/crashpad migrate to Netstack3 subpackages.
+    "//third_party/crashpad/*",
+    "//vendor/google/*",
+  ]
+}
+
+fuchsia_package("netstack3") {
+  package_name = "netstack3"
+  deps = [ ":component" ]
+  visibility = [
+    ":*",
+    "//bundles/assembly/*",
   ]
 }
 
@@ -320,6 +331,29 @@ template("ns3_test_component") {
     forward_variables_from(invoker, [ "deps" ])
     cm_label = ":${_manifest_target}"
     testonly = true
+    visibility = [
+      ":*",
+
+      # TODO(https://fxbug.dev/581840882): Remove once all callers migrate to
+      # Netstack3 subpackages.
+      "//src/chromium/web_runner_tests:*",
+      "//src/connectivity/network/testing/netemul/configurable-netstack:*",
+      "//src/developer/remote-control:*",
+      "//src/graphics/bin/agis:*",
+      "//src/lib/fuchsia-async:*",
+      "//src/lib/testing/fuchsia-hyper-test-support:*",
+      "//src/microfuchsia/tee/tests/rpc/inet:*",
+      "//src/security/*",
+      "//src/starnix/tests:*",
+      "//src/sys/pkg/tests/pkg-resolver:*",
+      "//src/sys/pkg/tests/pkgctl:*",
+      "//src/sys/time/timekeeper:*",
+      "//src/testing/sl4f/proxy:*",
+      "//src/ui/*",
+      "//third_party/boringssl:*",
+      "//third_party/crashpad/*",
+      "//vendor/google/*",
+    ]
   }
 }
 
@@ -330,12 +364,27 @@ ns3_test_component("component-for-tests") {
   deps = [ ":bin" ]
 }
 
+# A stand-in for :netstack3 to use as a subpackage in tests.
+fuchsia_package("package-for-tests") {
+  testonly = true
+  package_name = "netstack"
+  deps = [ ":component-for-tests" ]
+}
+
 # Component with debugging instrumentation enabled. This should be used for
 # tests but not benchmarks.
 ns3_test_component("component-debug") {
   component_name = "netstack3-debug"
   manifest = "meta/netstack3_debug.cml"
   deps = [ ":bin-instrumented" ]
+}
+
+# Package with debugging instrumentation enabled. This should be used as a
+# subpackage in tests, not benchmarks.
+fuchsia_package("package-debug") {
+  testonly = true
+  package_name = "netstack-debug"
+  deps = [ ":component-debug" ]
 }
 
 # A stand-in for :component-debug to use for tests that need to avoid logging as
@@ -346,12 +395,27 @@ ns3_test_component("component-debug-less-logs") {
   deps = [ ":bin-instrumented" ]
 }
 
+# A stand-in for :package-debug for tests that need reduced logging verbosity.
+fuchsia_package("package-debug-less-logs") {
+  testonly = true
+  package_name = "netstack-debug"
+  deps = [ ":component-debug-less-logs" ]
+}
+
 # Component with debugging instrumentation enabled and opaque IIDs disabled for
 # convenience in conformance testing.
 ns3_test_component("component-conformance") {
   component_name = "netstack3-conformance"
   manifest = "meta/netstack3_conformance.cml"
   deps = [ ":bin-instrumented" ]
+}
+
+# Package with debugging instrumentation enabled and opaque IIDs disabled for
+# convenience in conformance testing.
+fuchsia_package("package-conformance") {
+  testonly = true
+  package_name = "netstack-conformance"
+  deps = [ ":component-conformance" ]
 }
 
 fuchsia_unittest_package("netstack3-bin_test") {

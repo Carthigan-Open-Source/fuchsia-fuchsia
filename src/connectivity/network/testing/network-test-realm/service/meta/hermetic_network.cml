@@ -12,7 +12,7 @@
     children: [
         {
             name: "netstack",
-            url: "#meta/netstack3-conformance.cm",
+            url: "netstack-conformance#meta/netstack3-conformance.cm",
         },
         {
             name: "dhcp-client",

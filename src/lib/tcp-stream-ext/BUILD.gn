@@ -14,10 +14,7 @@ fuchsia_unittest_component("stub-netstack-test-component") {
 
 fuchsia_unittest_component("tcp-stream-ext_test-component") {
   component_name = "tcp-stream-ext_test"
-  deps = [
-    ":tcp-stream-ext_test",
-    "//src/connectivity/network/netstack3:component-debug",
-  ]
+  deps = [ ":tcp-stream-ext_test" ]
   manifest = "meta/tcp_stream_ext_lib_test.cml"
 }
 
@@ -26,6 +23,7 @@ fuchsia_test_package("tcp-stream-ext-tests") {
     ":stub-netstack-test-component",
     ":tcp-stream-ext_test-component",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
 }
 
 group("tests") {

@@ -19,7 +19,6 @@ fuchsia_test_package("isolated-ota-integration-tests") {
   test_components = [ ":isolated-ota-integration-test" ]
   deps = [
     "//src/connectivity/network/dns:component",
-    "//src/connectivity/network/netstack3:component-for-tests",
     "//src/connectivity/policy/http-client:component",
     "//src/storage/testing:storage_driver_test_realm",
     "//src/storage/tools/blobfs-compression",
@@ -31,6 +30,7 @@ fuchsia_test_package("isolated-ota-integration-tests") {
     "//src/sys/pkg/testing:fake-ssl-certs",
     "//src/sys/pkg/tests/pkg-resolver:empty-repo",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"

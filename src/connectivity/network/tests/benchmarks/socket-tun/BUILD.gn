@@ -52,16 +52,13 @@ common_deps = [
   "//src/sys/stash:stash_secure_v2",
 ]
 
-netstack3_deps =
-    common_deps + [ "//src/connectivity/network/netstack3:component-for-tests" ]
-
 fuchsia_test_component("tun-socket-benchmarks-netstack3") {
-  deps = netstack3_deps
+  deps = common_deps
   manifest = "meta/tun-socket-benchmarks-ns3.cml"
 }
 
 fuchsia_test_component("tun-socket-benchmarks-netstack3-with-tracing") {
-  deps = netstack3_deps
+  deps = common_deps
   manifest = "meta/tun-socket-benchmarks-ns3-with-tracing.cml"
   test_type = "system"
 }
@@ -71,6 +68,7 @@ fuchsia_test_package("tun-socket-benchmarks-tests-netstack3") {
     ":tun-socket-benchmarks-netstack3",
     ":tun-socket-benchmarks-netstack3-with-tracing",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
 }
 
 fuchsia_component_perf_test("tun_socket_benchmarks_with_netstack3") {

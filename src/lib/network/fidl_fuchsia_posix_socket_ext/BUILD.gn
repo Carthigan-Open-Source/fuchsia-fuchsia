@@ -8,8 +8,8 @@ import("//build/rust/rustc_test.gni")
 # The library is defined in BUILD.bazel. The unit and integration tests stay in
 # GN because they depend on
 # //src/connectivity/network/testing/netemul/rust:lib and
-# //src/connectivity/network/tests/integration/common:netstack_testing_common
-# and package //src/connectivity/network/netstack3:component-debug and
+# //src/connectivity/network/tests/integration/common:netstack_testing_common,
+# subpackage //src/connectivity/network/netstack3:package-debug, and package
 # //src/connectivity/network/testing/netemul/service:netemul-sandbox, which are
 # not built by Bazel yet.
 rustc_test("fidl_fuchsia_posix_socket_ext_test") {
@@ -47,13 +47,13 @@ fuchsia_test_component("fidl-fuchsia-posix-socket-ext-test") {
   manifest = "meta/fidl-fuchsia-posix-socket-ext-test.cml"
   deps = [
     ":fidl_fuchsia_posix_socket_ext_test",
-    "//src/connectivity/network/netstack3:component-debug",
     "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
   ]
 }
 
 fuchsia_test_package("fidl-fuchsia-posix-socket-ext-tests") {
   test_components = [ ":fidl-fuchsia-posix-socket-ext-test" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
 }
 
 group("tests") {

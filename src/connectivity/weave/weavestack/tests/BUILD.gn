@@ -65,10 +65,8 @@ fuchsia_test_component("weavestack-unittests") {
 fuchsia_test_package("package-test") {
   package_name = "weavestack-unittests"
   test_components = [ ":weavestack-unittests" ]
-  deps = [
-    "//src/connectivity/network/netstack3:component-debug",
-    "//src/connectivity/network/tun/network-tun:component",
-  ]
+  deps = [ "//src/connectivity/network/tun/network-tun:component" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"

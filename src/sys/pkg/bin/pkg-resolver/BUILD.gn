@@ -14,9 +14,9 @@ fuchsia_package("pkg-resolver") {
   deps = [ ":component" ]
 }
 
-# Kept in GN because `unit-tests-package` packages
+# Kept in GN because `unit-tests-package` uses
 # `//src/connectivity/network/dns:component`,
-# `//src/connectivity/network/netstack3:component-for-tests`, and
+# `//src/connectivity/network/netstack3:package-for-tests`, and
 # `//src/connectivity/policy/http-client:component`, which remain in GN, and
 # `lib_test` depends on `//src/storage/lib/vfs/rust:vfs`
 # (`rustc_dylib("vfs_dylib")`).
@@ -150,12 +150,12 @@ fuchsia_test_package("unit-tests-package") {
     ":component",
     ":unit-tests-driver",
     "//src/connectivity/network/dns:component",
-    "//src/connectivity/network/netstack3:component-for-tests",
     "//src/connectivity/policy/http-client:component",
     "//src/sys/pkg/lib/fuchsia-pkg-testing/certs",
     "//src/sys/pkg/testing:fake-ssl-certs",
     "//src/sys/pkg/tests/pkg-resolver:empty-repo",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_components = [ ":unit-tests-root" ]
 }
 

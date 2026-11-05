@@ -64,6 +64,9 @@
             url: "#meta/test.cm",
         },
         {
+            // TODO(https://fxbug.dev/581840882): Switch to
+            // "configurable-netstack#meta/configurable-netstack.cm" once
+            // vendor/google consumers subpackage configurable-netstack.
             name: "client-netstack",
             url: "#meta/configurable-netstack-netstack3.cm",
         },

@@ -59,8 +59,8 @@ impl NetstackVersion {
     /// Gets the Fuchsia URL for this Netstack component.
     pub fn get_url(&self) -> &'static str {
         match self {
-            NetstackVersion::Netstack3 => "#meta/netstack3-debug.cm",
-            NetstackVersion::ProdNetstack3 => "#meta/netstack3.cm",
+            NetstackVersion::Netstack3 => "netstack-debug#meta/netstack3-debug.cm",
+            NetstackVersion::ProdNetstack3 => "netstack#meta/netstack3.cm",
         }
     }
 

@@ -13,15 +13,15 @@ fuchsia_test_component("fuchsia-hyper-lib-test") {
   test_type = "system"
 }
 
-# Kept in GN because `//src/connectivity/network/netstack3:component-for-tests`
+# Kept in GN because `//src/connectivity/network/netstack3:package-for-tests`
 # has no Bazel build yet.
 fuchsia_test_package("fuchsia-hyper-tests") {
   package_name = "fuchsia-hyper-tests-gn"
   test_components = [ ":fuchsia-hyper-lib-test" ]
 
-  # `//src/connectivity/network/netstack3:component-for-tests` has not been
+  # `//src/connectivity/network/netstack3:package-for-tests` has not been
   # migrated to Bazel yet.
-  deps = [ "//src/connectivity/network/netstack3:component-for-tests" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
 }
 
 bazel_test_suite("bazel_tests") {

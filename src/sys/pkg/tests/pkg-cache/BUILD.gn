@@ -30,7 +30,6 @@ fuchsia_test_package("pkg-cache-integration-tests") {
   deps = [
     ":ca.cert-resource",
     "//src/connectivity/network/dns:component",
-    "//src/connectivity/network/netstack3:component-for-tests",
     "//src/connectivity/policy/http-client:component",
     "//src/sys/pkg/bin/pkg-cache:component",
     "//src/sys/pkg/bin/system-update-committer:component",
@@ -38,6 +37,7 @@ fuchsia_test_package("pkg-cache-integration-tests") {
     # TODO(https://fxbug.dev/540501441): Serve the blobs without the rest of the TUF repo.
     "//src/sys/pkg/tests/pkg-resolver:empty-repo",
   ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
 }
 
 group("hermetic_tests") {

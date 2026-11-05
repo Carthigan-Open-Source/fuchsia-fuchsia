@@ -3,17 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/components.gni")
-
-fuchsia_package("netstack3") {
-  package_name = "netstack3"
-  deps = [ "netstack3:component" ]
-
-  visibility = [
-    ":*",
-    "//bundles/assembly/*",
-  ]
-}
 
 # LINT.IfChange(performance_critical_rust_crate)
 config("performance_critical_rust_crate") {
