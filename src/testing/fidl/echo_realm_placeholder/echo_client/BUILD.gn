@@ -38,6 +38,7 @@ source_set("lib") {
 
 executable("bin") {
   sources = [ "echo_client.cc" ]
+  output_name = "echo_client_placeholder"
   visibility = [
     ":*",
     "//src/testing/fidl/echo_realm_placeholder:*",
@@ -51,5 +52,4 @@ executable("bin") {
     "//sdk/lib/sys/cpp",
     "//src/testing/fidl:placeholders_hlcpp",
   ]
-  output_name = "echo_client_placeholder"
 }

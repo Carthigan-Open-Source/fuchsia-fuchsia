@@ -38,6 +38,7 @@ source_set("lib") {
 
 executable("bin") {
   sources = [ "echo_server.cc" ]
+  output_name = "echo_server_placeholder"
   visibility = [
     ":*",
     "//src/testing/fidl/echo_realm_placeholder:*",
@@ -48,5 +49,4 @@ executable("bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
   ]
-  output_name = "echo_server_placeholder"
 }
