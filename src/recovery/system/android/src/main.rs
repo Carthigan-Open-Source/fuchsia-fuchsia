@@ -30,6 +30,8 @@ use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::{TryFutureExt as _, TryStreamExt as _};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 mod bootloader;
@@ -51,6 +53,13 @@ const MENU_COLOR: Color = Color { r: 0, g: 106, b: 157, a: 255 };
 const MENU_ACTIVE_BG_COLOR: Color = Color { r: 0, g: 156, b: 100, a: 255 };
 const MENU_SELECTED_COLOR: Color = Color::white();
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
+const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: u8 = 7;
+
+#[derive(Clone, Copy)]
+enum PowerKeyRebootState {
+    Enabled { consecutive_power_keys: u8 },
+    Disabled,
+}
 
 struct RecoveryAppAssistant {
     display_rotation: DisplayRotation,
@@ -132,6 +141,8 @@ struct RecoveryViewAssistant {
     main_menu_items: &'static [menu::MenuItem],
     main_menu_message: Option<String>,
     show_text: bool,
+    power_key_reboot_state: Rc<Cell<PowerKeyRebootState>>,
+    sideload_task: Option<fasync::Task<()>>,
 }
 
 impl RecoveryViewAssistant {
@@ -182,6 +193,10 @@ impl RecoveryViewAssistant {
             main_menu_items: menu::MAIN_MENU,
             main_menu_message: None,
             show_text: true,
+            power_key_reboot_state: Rc::new(Cell::new(PowerKeyRebootState::Enabled {
+                consecutive_power_keys: 0,
+            })),
+            sideload_task: None,
         };
 
         // *NOTE*: Handling recovery actions may trigger immediate action without user intervention
@@ -206,19 +221,33 @@ impl RecoveryViewAssistant {
         self.view_sender.request_render();
     }
 
+    fn disable_power_key_reboot(&self) {
+        self.power_key_reboot_state.set(PowerKeyRebootState::Disabled);
+    }
+
+    fn reset_power_key_count(&self) {
+        if matches!(self.power_key_reboot_state.get(), PowerKeyRebootState::Enabled { .. }) {
+            self.power_key_reboot_state
+                .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
+        }
+    }
+
     fn on_menu_select(&mut self) {
         match self.menu.current_item() {
             menu::MenuItem::Reboot => {
+                self.disable_power_key_reboot();
                 self.log("Rebooting...");
                 let action = ShutdownAction::Reboot;
                 self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
             }
             menu::MenuItem::RebootBootloader => {
+                self.disable_power_key_reboot();
                 self.log("Rebooting to bootloader...");
                 let action = ShutdownAction::RebootToBootloader;
                 self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
             }
             menu::MenuItem::PowerOff => {
+                self.disable_power_key_reboot();
                 self.log("Powering off...");
                 let action = ShutdownAction::Poweroff;
                 self.view_sender.queue_message(RecoveryMessages::Shutdown { action });
@@ -477,6 +506,9 @@ impl ViewAssistant for RecoveryViewAssistant {
         _event: &input::Event,
         mouse_event: &input::mouse::Event,
     ) -> Result<(), Error> {
+        if matches!(mouse_event.phase, input::mouse::Phase::Wheel(_)) {
+            self.reset_power_key_count();
+        }
         if self.logs.is_some() || !self.show_text {
             return Ok(());
         }
@@ -502,7 +534,13 @@ impl ViewAssistant for RecoveryViewAssistant {
         _event: &input::Event,
         touch_event: &input::touch::Event,
     ) -> Result<(), Error> {
-        if !self.touch_screen_enabled || self.logs.is_some() || !self.show_text {
+        if !self.touch_screen_enabled {
+            return Ok(());
+        }
+        if !touch_event.contacts.is_empty() {
+            self.reset_power_key_count();
+        }
+        if self.logs.is_some() || !self.show_text {
             return Ok(());
         }
         match *touch_event.contacts {
@@ -566,6 +604,32 @@ impl ViewAssistant for RecoveryViewAssistant {
         _event: &input::Event,
         consumer_control_event: &input::consumer_control::Event,
     ) -> Result<(), Error> {
+        if consumer_control_event.phase == input::consumer_control::Phase::Up {
+            if consumer_control_event.button == ConsumerControlButton::Power {
+                if let PowerKeyRebootState::Enabled { consecutive_power_keys } =
+                    self.power_key_reboot_state.get()
+                {
+                    let consecutive_power_keys = consecutive_power_keys + 1;
+                    if consecutive_power_keys >= CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
+                        self.disable_power_key_reboot();
+                        self.waiting_for_confirmation = false;
+                        self.sideload_task = None;
+                        self.log("Rebooting...");
+                        self.view_sender.queue_message(RecoveryMessages::Shutdown {
+                            action: ShutdownAction::Reboot,
+                        });
+                        return Ok(());
+                    }
+                    self.power_key_reboot_state
+                        .set(PowerKeyRebootState::Enabled { consecutive_power_keys });
+                }
+            } else {
+                self.reset_power_key_count();
+            }
+        } else if consumer_control_event.button != ConsumerControlButton::Power {
+            self.reset_power_key_count();
+        }
+
         if !self.show_text {
             return Ok(());
         }
@@ -629,19 +693,23 @@ impl ViewAssistant for RecoveryViewAssistant {
             }
             RecoveryMessages::TaskDone => {
                 self.waiting_for_confirmation = true;
+                self.power_key_reboot_state
+                    .set(PowerKeyRebootState::Enabled { consecutive_power_keys: 0 });
             }
             RecoveryMessages::Sideload { auto_reboot } => {
                 let view_sender = self.view_sender.clone();
                 let sideload_request_sender = Arc::clone(&self.sideload_request_sender);
                 let exposed_dir = Arc::clone(&self.exposed_dir);
                 let svc_dir = Arc::clone(&self.svc_dir);
-                fasync::Task::local(async move {
+                let power_key_reboot_state = Rc::clone(&self.power_key_reboot_state);
+                self.sideload_task = Some(fasync::Task::local(async move {
                     if let Err(e) = run_sideload(
                         auto_reboot,
                         &view_sender,
                         &sideload_request_sender,
                         exposed_dir,
                         svc_dir,
+                        &power_key_reboot_state,
                     )
                     .await
                     {
@@ -653,22 +721,25 @@ impl ViewAssistant for RecoveryViewAssistant {
                     } else {
                         RecoveryMessages::TaskDone
                     });
-                })
-                .detach();
+                }));
             }
             RecoveryMessages::Shutdown { action } => {
+                self.disable_power_key_reboot();
+                self.waiting_for_confirmation = false;
+                self.sideload_task = None;
                 let view_sender = self.view_sender.clone();
                 fasync::Task::local(async move {
                     if let Err(e) = power::shutdown(action).await {
                         view_sender.queue_message(RecoveryMessages::Log(format!(
                             "Failed to send shutdown message: {e:#}"
                         )));
+                        view_sender.queue_message(RecoveryMessages::TaskDone);
                     }
-                    view_sender.queue_message(RecoveryMessages::TaskDone);
                 })
                 .detach();
             }
             RecoveryMessages::WipeData => {
+                self.waiting_for_confirmation = false;
                 self.log("Wiping data...");
                 let view_sender = self.view_sender.clone();
                 fasync::Task::local(async move {
@@ -676,8 +747,8 @@ impl ViewAssistant for RecoveryViewAssistant {
                         view_sender.queue_message(RecoveryMessages::Log(format!(
                             "Failed to factory data reset: {e:#}"
                         )));
+                        view_sender.queue_message(RecoveryMessages::TaskDone);
                     }
-                    view_sender.queue_message(RecoveryMessages::TaskDone);
                 })
                 .detach();
             }
@@ -740,6 +811,7 @@ async fn run_sideload(
     sideload_request_sender: &Mutex<Option<oneshot::Sender<UpdaterRequest>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
+    power_key_reboot_state: &Cell<PowerKeyRebootState>,
 ) -> Result<(), Error> {
     let (sender, receiver) = oneshot::channel();
     *sideload_request_sender.lock() = Some(sender);
@@ -756,6 +828,7 @@ async fn run_sideload(
                 anyhow::bail!("Timed out waiting for sideload package.")
             })
             .await?;
+        power_key_reboot_state.set(PowerKeyRebootState::Disabled);
 
         let result = update::apply_update(&manifest_url, view_sender, exposed_dir, svc_dir)
             .await

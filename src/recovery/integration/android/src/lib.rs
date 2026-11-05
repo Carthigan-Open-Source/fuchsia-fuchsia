@@ -7,7 +7,9 @@
 use bootloader_message::{BootloaderMessage, BootloaderMessageRaw};
 use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServiceMarker as _};
 use fidl_fuchsia_data as fdata;
-use fidl_fuchsia_fshost::{RecoveryMarker, RecoveryRequest, RecoveryRequestStream};
+use fidl_fuchsia_fshost::{
+    RecoveryMarker, RecoveryMountSystemBlobVolumeResponder, RecoveryRequest, RecoveryRequestStream,
+};
 use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_display as fdisplay;
 use fidl_fuchsia_hardware_power_statecontrol::{
@@ -31,15 +33,17 @@ use vmo_backed_block_server::VmoBackedServer;
 use zerocopy::IntoBytes as _;
 
 const EXECUTOR_FLUSH_ROUNDS: usize = 4;
+const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: usize = 7;
 
 struct TestEnvBuilder {
     recovery_args: String,
     use_fake_clock: bool,
+    hold_blob_mount: bool,
 }
 
 impl TestEnvBuilder {
     fn new() -> Self {
-        Self { recovery_args: "".into(), use_fake_clock: false }
+        Self { recovery_args: "".into(), use_fake_clock: false, hold_blob_mount: false }
     }
 
     fn recovery_args(mut self, args: impl Into<String>) -> Self {
@@ -49,6 +53,11 @@ impl TestEnvBuilder {
 
     fn use_fake_clock(mut self) -> Self {
         self.use_fake_clock = true;
+        self
+    }
+
+    fn hold_blob_mount(mut self) -> Self {
+        self.hold_blob_mount = true;
         self
     }
 
@@ -72,6 +81,8 @@ impl TestEnvBuilder {
         let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
         let (adb_system_type_sender, adb_system_type_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
+        let (blob_mount_sender, blob_mount_receiver) = mpsc::unbounded();
+        let hold_blob_mount = self.hold_blob_mount;
 
         let msg: BootloaderMessageRaw =
             BootloaderMessage::with_args(&self.recovery_args).try_into().unwrap();
@@ -122,6 +133,7 @@ impl TestEnvBuilder {
                 }),
                 RecoveryMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: RecoveryRequestStream| {
                     let mount_called = Arc::clone(&mock_fshost_mount_called);
+                    let blob_mount_sender = blob_mount_sender.clone();
                     async move {
                         while let Some(Ok(RecoveryRequest::MountSystemBlobVolume {
                             blob_exposed_dir: _,
@@ -129,7 +141,11 @@ impl TestEnvBuilder {
                         })) = stream.next().await
                         {
                             mount_called.fetch_add(1, Ordering::SeqCst);
-                            responder.send(Ok(())).unwrap();
+                            if hold_blob_mount {
+                                let _ = blob_mount_sender.unbounded_send(responder);
+                            } else {
+                                responder.send(Ok(())).unwrap();
+                            }
                         }
                     }
                 }),
@@ -314,6 +330,7 @@ impl TestEnvBuilder {
             reboot_receiver,
             factory_reset_receiver,
             adb_system_type_receiver,
+            blob_mount_receiver,
             input_reader_receiver,
             input_reader_stream: None,
             next_report_stamp: 0,
@@ -327,6 +344,7 @@ struct TestEnv {
     reboot_receiver: mpsc::UnboundedReceiver<ShutdownOptions>,
     factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
     adb_system_type_receiver: mpsc::UnboundedReceiver<fadb::SystemType>,
+    blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
     input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
     input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
     next_report_stamp: u64,
@@ -355,6 +373,10 @@ impl TestEnv {
 
     async fn wait_for_adb_system_type(&mut self) -> fadb::SystemType {
         self.adb_system_type_receiver.next().await.expect("wait for adb system type")
+    }
+
+    async fn wait_for_blob_mount_request(&mut self) -> RecoveryMountSystemBlobVolumeResponder {
+        self.blob_mount_receiver.next().await.expect("wait for blob mount request")
     }
 
     async fn send_input_reports(&mut self, reports: Vec<finput::InputReport>) {
@@ -560,4 +582,129 @@ async fn test_sideload_timeout_from_menu() {
     let reboot_options = env.wait_for_reboot().await;
     assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
     assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_power_button_reboot_during_sideload() {
+    let mut env = TestEnvBuilder::new().recovery_args("--sideload\n").build().await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    for _ in 0..CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+    let err = env
+        .updater_proxy()
+        .update("https://fuchsia.com/ota_manifest")
+        .await
+        .expect_err("update after power-button reboot should be rejected");
+    assert!(err.is_closed(), "unexpected error: {err:?}");
+    assert_eq!(env.mount_called(), 0);
+}
+
+#[fuchsia::test]
+async fn test_power_button_count_resets_on_other_button() {
+    let mut env =
+        TestEnvBuilder::new().recovery_args("--sideload\n").use_fake_clock().build().await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    for _ in 0..(CONSECUTIVE_POWER_KEYS_FOR_REBOOT - 1) {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    for _ in 0..(CONSECUTIVE_POWER_KEYS_FOR_REBOOT - 1) {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+
+    // Time out the sideload wait to prove the sideload task was not cancelled by a premature
+    // reboot, and that `TaskDone` resets the consecutive power count before confirmation.
+    let fake_clock = env.fake_clock_control();
+    fast_forward_fake_clock(&fake_clock).await;
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    fake_clock.pause().await.expect("pause fake clock");
+    env.flush_recovery_executor().await;
+
+    // Pressing Power once on the timeout confirmation screen should dismiss back to the main menu
+    // rather than hitting 7 consecutive presses and rebooting; then move down to Sideload, enter
+    // Sideload again, reset with VolumeDown, and verify 7 consecutive Power presses do reboot.
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    for _ in 0..CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    env.flush_recovery_executor().await;
+    env.realm.destroy().await.unwrap();
+    assert!(env.reboot_receiver.try_recv().is_err());
+}
+
+#[fuchsia::test]
+async fn test_power_button_reboot_during_wipe_data() {
+    let mut env = TestEnvBuilder::new().recovery_args("--wipe_data\n").build().await;
+
+    let _reset_request = env.wait_for_factory_reset_request().await;
+
+    for _ in 0..CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_power_button_ignored_during_sideload_update() {
+    let mut env =
+        TestEnvBuilder::new().recovery_args("--sideload\n").hold_blob_mount().build().await;
+
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    let update_future = env.updater_proxy().update("https://fuchsia.com/ota_manifest");
+    let mount_responder = env.wait_for_blob_mount_request().await;
+
+    for _ in 0..(CONSECUTIVE_POWER_KEYS_FOR_REBOOT + 1) {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+
+    mount_responder.send(Err(zx::Status::INTERNAL.into_raw())).unwrap();
+    let () = update_future.await.unwrap();
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    // Dismiss the failed-update screen back to the main menu, re-enter Sideload, reset with
+    // VolumeDown, and verify power-key reboot works again and only one reboot was ever sent.
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.press_button(finput::ConsumerControlButton::Power).await;
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
+    env.press_button(finput::ConsumerControlButton::VolumeDown).await;
+    env.flush_recovery_executor().await;
+    assert!(env.reboot_receiver.try_recv().is_err());
+
+    for _ in 0..CONSECUTIVE_POWER_KEYS_FOR_REBOOT {
+        env.press_button(finput::ConsumerControlButton::Power).await;
+    }
+    let reboot_options = env.wait_for_reboot().await;
+    assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
+    env.flush_recovery_executor().await;
+    env.realm.destroy().await.unwrap();
+    assert!(env.reboot_receiver.try_recv().is_err());
 }
