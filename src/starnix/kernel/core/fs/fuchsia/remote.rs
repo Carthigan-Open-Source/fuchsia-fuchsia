@@ -552,6 +552,7 @@ impl<I: SyncIo> RemoteFs<I> {
                 None,
                 NODE_INFO_ATTRIBUTES
                     | fio::NodeAttributesQuery::ID
+                    | fio::NodeAttributesQuery::CASEFOLD
                     | fio::NodeAttributesQuery::ENCRYPTION_POLICY
                     | fio::NodeAttributesQuery::MODE
                     | fio::NodeAttributesQuery::UID
@@ -781,6 +782,7 @@ impl<I: SyncIo> RemoteNode<I> {
                     }),
                     NODE_INFO_ATTRIBUTES
                         | fio::NodeAttributesQuery::ID
+                        | fio::NodeAttributesQuery::CASEFOLD
                         | fio::NodeAttributesQuery::ENCRYPTION_POLICY,
                     Factory::new(&mut node_info, !(mode.is_reg() || mode.is_dir())),
                 )
@@ -2678,7 +2680,10 @@ mod test {
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
-    use crate::vfs::{EpollFileObject, LookupContext, Namespace, SymlinkMode, TimeUpdateType};
+    use crate::vfs::{
+        DirectoryMode, EpollFileObject, LookupContext, Namespace, SymlinkMode, TimeUpdateType,
+        UnlinkKind,
+    };
     use assert_matches::assert_matches;
     use fidl::endpoints::{ServerEnd, create_request_stream};
     use fidl_fuchsia_io as fio;
@@ -3777,6 +3782,7 @@ mod test {
             )
             .expect("new_fs failed");
             let ns: Arc<Namespace> = Namespace::new(fs);
+            ns.root().entry.set_casefold(&current_task, true).expect("enable casefold on root");
             let child = ns
                 .root()
                 .create_node(
@@ -3786,18 +3792,12 @@ mod test {
                     DeviceId::NONE,
                 )
                 .expect("create_node failed");
-            child
-                .entry
-                .node
-                .update_attributes(&current_task, |info| {
-                    info.casefold = true;
-                    Ok(())
-                })
-                .expect("enable casefold")
+            assert!(child.entry.node.info().casefold);
         })
         .await;
 
-        // Tear down the kernel and open the dir again. Check that casefold is preserved.
+        // Tear down the kernel and open the dir again. Check that casefold is preserved on both
+        // the remounted root directory (`RemoteFs::new_with_io`) and the child directory.
         let fixture = TestFixture::open(
             fixture.close().await,
             TestFixtureOptions { format: false, ..Default::default() },
@@ -3805,7 +3805,7 @@ mod test {
         .await;
         let (server, client) = zx::Channel::create();
         fixture.root().clone(server.into()).expect("clone failed");
-        let casefold = spawn_kernel_and_run(async move |current_task| {
+        spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
             let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
             let fs = RemoteFs::new_fs(
@@ -3816,21 +3816,30 @@ mod test {
             )
             .expect("new_fs failed");
             let ns = Namespace::new(fs);
+            assert!(ns.root().entry.node.info().casefold);
             let mut context = LookupContext::new(SymlinkMode::NoFollow);
             let child = ns
                 .root()
-                .lookup_child(&current_task, &mut context, "dir".into())
-                .expect("lookup_child failed");
-            let casefold = child
-                .entry
-                .node
-                .fetch_and_refresh_info(&current_task)
-                .expect("fetch_and_refresh_info failed")
-                .casefold;
-            casefold
+                .lookup_child(&current_task, &mut context, "DIR".into())
+                .expect("casefolded lookup_child on remounted root");
+            for dir in [ns.root(), child] {
+                let _file = dir
+                    .create_node(&current_task, "file.txt".into(), FileMode::IFREG, DeviceId::NONE)
+                    .expect("create file.txt");
+                dir.unlink(
+                    &current_task,
+                    "FILE.TXT".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink FILE.TXT");
+                assert_eq!(
+                    dir.lookup_child(&current_task, &mut context, "file.txt".into()).map(|_| ()),
+                    error!(ENOENT)
+                );
+            }
         })
         .await;
-        assert!(casefold);
 
         fixture.close().await;
     }

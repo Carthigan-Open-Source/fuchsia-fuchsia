@@ -61,7 +61,6 @@
                 "AshmemTest.SetNameOverflow",
 
                 // TODO(https://fxbug.dev/527579086): Starnix VFS casefold dentry cache coherence & flag inheritance.
-                "FsCasefold/FsCasefoldTest.DirectoryChildInheritsCasefoldFlag/fxfs",
                 "FsCasefold/FsCasefoldTest.RenameExchangeSwapsEntriesAcrossCaseVariants/fxfs",
 
                 // TODO(https://fxbug.dev/544902575): Non-UTF-8 and Unicode normalization support.
