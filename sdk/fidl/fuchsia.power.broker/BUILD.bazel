@@ -25,6 +25,7 @@ fidl_library(
         "//sdk/fidl/fuchsia.hardware.hrtimer:__subpackages__",
         "//sdk/fidl/fuchsia.hardware.network:__subpackages__",
         "//sdk/fidl/fuchsia.hardware.network.driver:__subpackages__",
+        "//sdk/fidl/fuchsia.net.tun:__subpackages__",
         "//sdk/fidl/fuchsia.power.cpu:__subpackages__",
         "//sdk/fidl/fuchsia.power.system:__subpackages__",
         "//sdk/fidl/fuchsia.power.topology.test:__subpackages__",

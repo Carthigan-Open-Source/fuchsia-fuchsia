@@ -506,6 +506,7 @@ struct DevicePortConfigArgs {
   std::optional<fuchsia_net::wire::MacAddress> mac =
       fuchsia_net::wire::MacAddress{0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
   bool online = false;
+  zx::event power_dependency_token;
 };
 
 struct DevicePairPortConfigArgs {
@@ -600,6 +601,9 @@ class TunTest : public gtest::RealLoopFixture {
                             .online(args.online);
     if (args.mac.has_value()) {
       port_builder.mac(args.mac.value());
+    }
+    if (args.power_dependency_token.is_valid()) {
+      port_builder.power_dependency_token(std::move(args.power_dependency_token));
     }
     return port_builder.Build();
   }
@@ -799,6 +803,26 @@ TEST_F(TunTest, InvalidPortConfigs) {
                     .tx_types(fidl::VectorView<fuchsia_hardware_network::wire::FrameTypeSupport>())
                     .Build();
     ASSERT_STATUS(wait_for_error(make_port_config(std::move(base))), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Power dependency token without ZX_RIGHT_DUPLICATE
+  {
+    zx::event token, non_duplicable;
+    ASSERT_OK(zx::event::create(0, &token));
+    ASSERT_OK(token.duplicate(ZX_RIGHT_TRANSFER | ZX_RIGHT_WAIT, &non_duplicable));
+    ASSERT_STATUS(
+        wait_for_error(MakeDevicePortConfig({.power_dependency_token = std::move(non_duplicable)})),
+        ZX_ERR_INVALID_ARGS);
+  }
+
+  // Power dependency token without ZX_RIGHT_TRANSFER
+  {
+    zx::event token, non_transferable;
+    ASSERT_OK(zx::event::create(0, &token));
+    ASSERT_OK(token.duplicate(ZX_RIGHT_DUPLICATE | ZX_RIGHT_WAIT, &non_transferable));
+    EXPECT_FALSE(DevicePortConfig::Create(
+                     MakeDevicePortConfig({.power_dependency_token = std::move(non_transferable)}))
+                     .has_value());
   }
 }
 
@@ -2371,6 +2395,50 @@ INSTANTIATE_TEST_SUITE_P(TunTest, MacDestroyPortWithActiveConnectionTest, ::test
                          [](const ::testing::TestParamInfo<bool>& info) {
                            return info.param ? "SyncRemove" : "ClientDrop";
                          });
+
+TEST_F(TunTest, PowerDependencyToken) {
+  zx::event token;
+  ASSERT_OK(zx::event::create(0, &token));
+  zx_info_handle_basic_t expected_info{};
+  ASSERT_OK(token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info), nullptr,
+                           nullptr));
+
+  fuchsia_net_tun::wire::DevicePortConfig port_config =
+      MakeDevicePortConfig({.power_dependency_token = std::move(token)});
+
+  zx::result device_and_port = CreateDeviceAndPort(DefaultDeviceConfig(), std::move(port_config));
+  ASSERT_OK(device_and_port.status_value());
+  auto& [device_client_end, port_client_end] = *device_and_port;
+
+  auto [netdev_port_client, netdev_port_server] =
+      fidl::Endpoints<fuchsia_hardware_network::Port>::Create();
+  ASSERT_OK(fidl::WireCall(port_client_end)->GetPort(std::move(netdev_port_server)).status());
+
+  fidl::WireResult result = fidl::WireCall(netdev_port_client)->GetPowerDependencyToken();
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result.value().token.is_valid());
+
+  zx_info_handle_basic_t info{};
+  ASSERT_OK(
+      result.value().token.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(info.koid, expected_info.koid);
+  EXPECT_EQ(info.rights, expected_info.rights);
+}
+
+TEST_F(TunTest, NoPowerDependencyToken) {
+  zx::result device_and_port =
+      CreateDeviceAndPort(DefaultDeviceConfig(), DefaultDevicePortConfig());
+  ASSERT_OK(device_and_port.status_value());
+  auto& [device_client_end, port_client_end] = *device_and_port;
+
+  auto [netdev_port_client, netdev_port_server] =
+      fidl::Endpoints<fuchsia_hardware_network::Port>::Create();
+  ASSERT_OK(fidl::WireCall(port_client_end)->GetPort(std::move(netdev_port_server)).status());
+
+  fidl::WireResult result = fidl::WireCall(netdev_port_client)->GetPowerDependencyToken();
+  ASSERT_OK(result.status());
+  EXPECT_FALSE(result.value().token.is_valid());
+}
 
 }  // namespace testing
 }  // namespace tun

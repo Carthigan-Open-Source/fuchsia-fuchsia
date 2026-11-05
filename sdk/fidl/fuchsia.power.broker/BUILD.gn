@@ -43,6 +43,7 @@ fidl("fuchsia.power.broker") {
     "//sdk/fidl/fuchsia.hardware.hrtimer/*",
     "//sdk/fidl/fuchsia.hardware.network.driver/*",
     "//sdk/fidl/fuchsia.hardware.network/*",
+    "//sdk/fidl/fuchsia.net.tun/*",
     "//sdk/fidl/fuchsia.power.cpu/*",
     "//sdk/fidl/fuchsia.power.system/*",
     "//sdk/fidl/fuchsia.power.topology.test/*",

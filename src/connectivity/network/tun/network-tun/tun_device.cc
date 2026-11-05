@@ -302,7 +302,7 @@ void TunDevice::GetSignals(GetSignalsCompleter::Sync& completer) {
 
 void TunDevice::AddPort(AddPortRequestView request, AddPortCompleter::Sync& _completer) {
   zx_status_t status = [&request, this]() {
-    std::optional maybe_port_config = DevicePortConfig::Create(request->config);
+    std::optional maybe_port_config = DevicePortConfig::Create(std::move(request->config));
 
     if (!maybe_port_config.has_value()) {
       return ZX_ERR_INVALID_ARGS;
@@ -314,7 +314,7 @@ void TunDevice::AddPort(AddPortRequestView request, AddPortCompleter::Sync& _com
       return ZX_ERR_ALREADY_EXISTS;
     }
 
-    zx::result maybe_port = Port::Create(this, port_config);
+    zx::result maybe_port = Port::Create(this, std::move(port_config));
     if (maybe_port.is_error()) {
       return maybe_port.status_value();
     }
@@ -361,8 +361,8 @@ void TunDevice::RequestErrorUnbind() {
   }
 }
 
-zx::result<std::unique_ptr<TunDevice::Port>> TunDevice::Port::Create(
-    TunDevice* parent, const DevicePortConfig& config) {
+zx::result<std::unique_ptr<TunDevice::Port>> TunDevice::Port::Create(TunDevice* parent,
+                                                                     DevicePortConfig&& config) {
   std::unique_ptr<Port> port(new Port(parent));
   std::unique_ptr<MacAdapter> mac;
   if (config.mac.has_value()) {
@@ -376,7 +376,8 @@ zx::result<std::unique_ptr<TunDevice::Port>> TunDevice::Port::Create(
   }
   port->adapter_ = std::make_unique<PortAdapter>(
       port.get(), config, std::move(mac),
-      fdf::UnownedUnsynchronizedDispatcher(parent->device_->netdevice_dispatcher()));
+      fdf::UnownedUnsynchronizedDispatcher(parent->device_->netdevice_dispatcher()),
+      std::move(config.power_dependency_token));
   zx_status_t status = parent->device_->AddPort(port->adapter());
   if (status != ZX_OK) {
     FX_PLOGST(ERROR, "tun", status) << "Failed to add port";
