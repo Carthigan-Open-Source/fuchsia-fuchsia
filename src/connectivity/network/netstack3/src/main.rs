@@ -19,10 +19,7 @@ use fuchsia_component::server::{ServiceFs, ServiceFsDir};
 use futures::{Future, StreamExt as _};
 use log::{error, info, warn};
 
-use bindings::{
-    GlobalConfig, InspectPublisher, InterfaceConfigDefaults, NetstackSeed, Service,
-    SuspendBlockerSource,
-};
+use bindings::{GlobalConfig, InspectPublisher, InterfaceConfigDefaults, NetstackSeed, Service};
 
 /// Runs Netstack3.
 pub fn main() {
@@ -132,7 +129,7 @@ pub fn main() {
     // Short circuit when we receive a lifecycle stop request.
     let fs = fs.take_until(get_lifecycle_stop_fut());
 
-    executor.run(seed.serve(fs, inspect_publisher, SuspendBlockerSource::System))
+    executor.run(seed.serve(fs, inspect_publisher))
 }
 
 /// Takes the lifecycle handle from startup and returns a future that resolves
