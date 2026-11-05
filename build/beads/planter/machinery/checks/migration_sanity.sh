@@ -4367,18 +4367,6 @@ for pkg_dir in sorted(candidate_dirs):
         bazel_text_raw = open(bazel_abs, encoding="utf-8").read()
         migrated_pkg_names = {t["name"] for t in bazel_targets} | {t["package_name"] for t in fx_pkgs}
         migrated_manifests = set(re.findall(r'\bmanifest\s*=\s*"([^"]+)"', bazel_text_raw))
-        has_b2gn_convertible = any(
-            t["rule"] in CONVERTIBLE_BAZEL_RULES and t["name"] not in packaged_binaries and t["name"] not in auto_skipped_manifests and t["skip_line"] is None
-            for t in bazel_targets
-        )
-        if gn_info and gn_info["has_sentinel"] and not has_b2gn_convertible:
-            _emit(findings, "unnecessary_bazel2gn_on_package_only_bazel", "error", gn_rel, 1, (
-                    f"'{bazel_rel}' only defines `fx_package` and its component/manifest/binary/resource targets, "
-                    f"which `bazel2gn` does not convert, but '{gn_rel}' has `## BAZEL2GN SENTINEL`."
-                ), (
-                    f"Remove `## BAZEL2GN SENTINEL` from '{gn_rel}', leaving only the GN-only test/library targets in "
-                    f"'{gn_rel}' (or delete '{gn_rel}' if no GN targets remain)."
-                ))
 
         # Exclude GN package/component targets that still have active GN reverse dependencies
         # and cannot be generated below the sentinel by bazel2gn.
@@ -4760,6 +4748,131 @@ for pkg_dir in sorted(candidate_dirs):
                                 ), (
                                     f"Remove `\"{raw_ref}\"` from `{ptmpl}(\"{pname}\")` in '{parent_gn_rel}'."
                                 ))
+
+    # Check for directories where zero targets are synced by bazel2gn: reject an empty
+    # `## BAZEL2GN SENTINEL` section in BUILD.gn and flag redundant `# @bazel2gn:skip`
+    # directives in BUILD.bazel when bazel2gn does not manage the directory.
+    def check_unsynced_bazel2gn_directory(p_dir, b_rel, g_rel, g_info, b_targets):
+        syncable_rules = (
+            CONVERTIBLE_BAZEL_RULES
+            | (BAZEL_TEST_RULES - UNSUPPORTED_TEST_BINARY_RULES)
+            | {"fuchsia_fidl_library", "fidl_library"}
+        )
+        has_unskipped_syncable = any(
+            t["skip_line"] is None
+            and (
+                (
+                    t["rule"] in syncable_rules
+                    and t["name"] not in packaged_binaries
+                    and t["name"] not in auto_skipped_manifests
+                )
+                or (
+                    t["rule"] == "fx_package"
+                    and t.get("has_test_components")
+                    and not t.get("has_resources")
+                )
+            )
+            for t in b_targets
+        )
+        if has_unskipped_syncable:
+            return
+        sync_blocking_cats = {
+            "skipped_convertible_target",
+            "unjustified_test_skip",
+            "sdk_library_test_skip",
+            "duplicate_target_above_sentinel",
+            "duplicate_test_above_sentinel",
+            "gn_test_not_migrated",
+            "gn_test_package_not_migrated",
+            "sentinel_drift",
+        }
+        if any(
+            f.get("file") in (g_rel, b_rel) and f.get("category") in sync_blocking_cats
+            for f in findings
+        ):
+            return
+        if g_info and g_info["has_sentinel"] and not g_info["post_targets"]:
+            sentinel_ln = g_info.get("sentinel_line", 1)
+            msg = (
+                f"'{g_rel}' has `## BAZEL2GN SENTINEL`, but none of the targets in "
+                f"'{b_rel}' are synced to GN below the sentinel."
+            )
+            rem = (
+                f"Remove `## BAZEL2GN SENTINEL` and "
+                f"`import(\"//build/tools/bazel2gn/bazel_migration.gni\")` from '{g_rel}', "
+                f"leaving only the hand-written GN/bridge targets in '{g_rel}' (or delete "
+                f"'{g_rel}' if no GN targets remain), and remove any `# @bazel2gn:skip` "
+                f"annotations from '{b_rel}'."
+            )
+            _emit(
+                findings,
+                "unnecessary_bazel2gn_on_package_only_bazel",
+                "error",
+                g_rel,
+                sentinel_ln,
+                msg,
+                rem,
+            )
+        elif p_dir in target_dirs and not (g_info and g_info["has_sentinel"]):
+            pre_gn_tmpls = {v[0] for v in g_info["pre_targets"].values()} if g_info else set()
+            has_unbridged_conv = any(
+                t["rule"] in CONVERTIBLE_BAZEL_RULES
+                and t["name"] not in packaged_binaries
+                and t["name"] not in auto_skipped_manifests
+                and not (
+                    g_info
+                    and t["name"] in g_info["pre_targets"]
+                    and g_info["pre_targets"][t["name"]][0]
+                    in ("bazel_host_tool", "bazel_ffx_tool", "bazel_fuchsia_package")
+                )
+                for t in b_targets
+            )
+            if not has_unbridged_conv and not (pre_gn_tmpls & CONVERTIBLE_GN_TEMPLATES):
+                base_skips = set()
+                for rev_c in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
+                    if not rev_c:
+                        continue
+                    try:
+                        b_txt = subprocess.check_output(
+                            ["git", "-C", workdir, "show", f"{rev_c}:{b_rel}"],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                    except Exception:
+                        continue
+                    if b_txt:
+                        base_skips = {
+                            bt["name"]
+                            for bt in parse_bazel_targets(b_rel, p_dir, text=b_txt)
+                            if bt.get("skip_line") is not None
+                        }
+                        break
+                for t in b_targets:
+                    if t["skip_line"] is None or t["name"] in base_skips:
+                        continue
+                    t_name = t["name"]
+                    r_name = t["rule"]
+                    msg = (
+                        f"`# @bazel2gn:skip` on `{r_name}(name = \"{t_name}\")` in "
+                        f"'{b_rel}' is redundant because '{g_rel}' has no "
+                        "`## BAZEL2GN SENTINEL` (`bazel2gn` does not manage this directory)."
+                    )
+                    rem = (
+                        f"Remove `# @bazel2gn:skip` (and any comment whose only purpose was "
+                        f"explaining the skip) above `{r_name}(name = \"{t_name}\")` in "
+                        f"'{b_rel}'."
+                    )
+                    _emit(
+                        findings,
+                        "redundant_bazel2gn_skip",
+                        "error",
+                        b_rel,
+                        t["skip_line"],
+                        msg,
+                        rem,
+                    )
+
+    check_unsynced_bazel2gn_directory(pkg_dir, bazel_rel, gn_rel, gn_info, bazel_targets)
 
 ALLOWED_DEFS_BZL_LABELS = {
     "//build/bazel/rules/host:defs.bzl",
