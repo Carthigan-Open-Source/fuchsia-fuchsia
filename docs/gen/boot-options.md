@@ -1065,6 +1065,21 @@ on all products.
 TODO(https://fxbug.dev/322207536): Stop resetting start and finish times when
 unblocking once we solve races higher in the stack.
 
+### kernel.scheduler.variable-demand-placement=\<bool\>
+
+**Default:** `false`
+
+When enabled, the scheduler accounts for the estimated (variable) bandwidth
+demand of fair threads, in addition to the declared (constant) bandwidth demand
+of deadline threads, when selecting a CPU for a waking or migrating thread. A
+fair thread whose estimated demand cannot be supplied by a candidate CPU at its
+maximum processing rate is placed elsewhere when a feasible candidate exists.
+
+When disabled, only constant bandwidth demand is considered, and fair threads
+are placed by queue length alone.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+
 ### kernel.ubsan.action=\[oops | panic\]
 
 **Default:** `panic`
