@@ -53,7 +53,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/bt-hci-broadcom.cm",
     "#meta/bt-hci-intel.cm",
     "#meta/bt-hci-marvell.cm",
-    "#meta/bt-hci-virtual.cm",
     "#meta/bt-host.cm",
     "#meta/bt-transport-uart.cm",
     "#meta/bt-transport-usb.cm",

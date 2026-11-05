@@ -29,7 +29,6 @@ group("drivers") {
     "hci/transport/usb:bt-transport-usb",
     "hci/vendor/broadcom:bt-hci-broadcom",
     "hci/vendor/intel:driver",
-    "hci/virtual",
   ]
 }
 
@@ -88,7 +87,6 @@ kernel_cmdline("driver-debug-logging") {
     "driver.bcm_hci.log=debug",
     "driver.bt_hci_atheros.log=debug",
     "driver.bt_hci_broadcom.log=debug",
-    "driver.bt_hci_virtual.log=debug",
     "driver.bt_hci_intel.log=debug",
     "driver.bt_hci_passthrough.log=debug",
     "driver.bt_intel.log=debug",
