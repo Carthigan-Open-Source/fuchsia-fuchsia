@@ -185,6 +185,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//src/developer/fuchsia-criterion/build/args.gni)
 
+  # LINT.IfChange(include_internal_fonts)
+  declaration = "//src/fonts/build/font_args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "include_internal_fonts"
+      value = include_internal_fonts
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/fonts/build/font_args.gni:include_internal_fonts)
+
   # LINT.IfChange
   declaration = "//build/info/info.gni"
   import(declaration)
