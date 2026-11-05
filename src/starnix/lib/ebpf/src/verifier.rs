@@ -56,6 +56,377 @@ impl VerifierLogger for NullVerifierLogger {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AluLogOp {
+    Add32,
+    Add64,
+    And32,
+    And64,
+    Arsh32,
+    Arsh64,
+    Div32,
+    Div64,
+    Lsh32,
+    Lsh64,
+    Mod32,
+    Mod64,
+    Mov32,
+    Mov64,
+    Mul32,
+    Mul64,
+    Or32,
+    Or64,
+    Rsh32,
+    Rsh64,
+    Sub32,
+    Sub64,
+    Xor32,
+    Xor64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JmpLogOp {
+    Jeq32,
+    Jeq64,
+    Jne32,
+    Jne64,
+    Jge32,
+    Jge64,
+    Jgt32,
+    Jgt64,
+    Jle32,
+    Jle64,
+    Jlt32,
+    Jlt64,
+    Jsge32,
+    Jsge64,
+    Jsgt32,
+    Jsgt64,
+    Jsle32,
+    Jsle64,
+    Jslt32,
+    Jslt64,
+    Jset32,
+    Jset64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicLogOp {
+    Add32,
+    Add64,
+    And32,
+    And64,
+    Or32,
+    Or64,
+    Xor32,
+    Xor64,
+    Xchg32,
+    Xchg64,
+    Cmpxchg32,
+    Cmpxchg64,
+}
+
+/// Format-free structured log events emitted by the core verifier.
+#[derive(Copy, Debug)]
+pub enum VerifierLogEvent {
+    Alu { op: AluLogOp, dst: Register, src: Source },
+    Neg { is_32: bool, dst: Register },
+    Endian { to_be: bool, width: DataWidth, dst: Register },
+    Call { index: u32 },
+    Exit,
+    Jump { offset: i16 },
+    CondJump { op: JmpLogOp, dst: Register, src: Source, offset: i16 },
+    Atomic { op: AtomicLogOp, fetch: bool, dst: Register, offset: i16, src: Register },
+    Load { width: DataWidth, dst: Register, src: Register, offset: i16 },
+    LddwImm { dst: Register, value: u64 },
+    LddwMapByIndex { dst: Register, map_index: u32 },
+    LddwMapValueByIndex { dst: Register, map_index: u32, offset: u32 },
+    LoadFromPacket { width: DataWidth, offset: i32, register_offset: Option<Register> },
+    StoreReg { width: DataWidth, dst: Register, offset: i16, src: Register },
+    StoreImm { width: DataWidth, dst: Register, offset: i16, value: u64 },
+}
+
+impl Clone for VerifierLogEvent {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl PartialEq for VerifierLogEvent {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Alu { op: o1, dst: d1, src: s1 }, Self::Alu { op: o2, dst: d2, src: s2 }) => {
+                o1 == o2 && d1 == d2 && s1 == s2
+            }
+            (Self::Neg { is_32: b1, dst: d1 }, Self::Neg { is_32: b2, dst: d2 }) => {
+                b1 == b2 && d1 == d2
+            }
+            (
+                Self::Endian { to_be: b1, width: w1, dst: d1 },
+                Self::Endian { to_be: b2, width: w2, dst: d2 },
+            ) => b1 == b2 && w1 == w2 && d1 == d2,
+            (Self::Call { index: i1 }, Self::Call { index: i2 }) => i1 == i2,
+            (Self::Exit, Self::Exit) => true,
+            (Self::Jump { offset: o1 }, Self::Jump { offset: o2 }) => o1 == o2,
+            (
+                Self::CondJump { op: o1, dst: d1, src: s1, offset: off1 },
+                Self::CondJump { op: o2, dst: d2, src: s2, offset: off2 },
+            ) => o1 == o2 && d1 == d2 && s1 == s2 && off1 == off2,
+            (
+                Self::Atomic { op: o1, fetch: f1, dst: d1, offset: off1, src: s1 },
+                Self::Atomic { op: o2, fetch: f2, dst: d2, offset: off2, src: s2 },
+            ) => o1 == o2 && f1 == f2 && d1 == d2 && off1 == off2 && s1 == s2,
+            (
+                Self::Load { width: w1, dst: d1, src: s1, offset: off1 },
+                Self::Load { width: w2, dst: d2, src: s2, offset: off2 },
+            ) => w1 == w2 && d1 == d2 && s1 == s2 && off1 == off2,
+            (Self::LddwImm { dst: d1, value: v1 }, Self::LddwImm { dst: d2, value: v2 }) => {
+                d1 == d2 && v1 == v2
+            }
+            (
+                Self::LddwMapByIndex { dst: d1, map_index: m1 },
+                Self::LddwMapByIndex { dst: d2, map_index: m2 },
+            ) => d1 == d2 && m1 == m2,
+            (
+                Self::LddwMapValueByIndex { dst: d1, map_index: m1, offset: off1 },
+                Self::LddwMapValueByIndex { dst: d2, map_index: m2, offset: off2 },
+            ) => d1 == d2 && m1 == m2 && off1 == off2,
+            (
+                Self::LoadFromPacket { width: w1, offset: off1, register_offset: r1 },
+                Self::LoadFromPacket { width: w2, offset: off2, register_offset: r2 },
+            ) => {
+                w1 == w2
+                    && off1 == off2
+                    && match (r1, r2) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (
+                Self::StoreReg { width: w1, dst: d1, offset: off1, src: s1 },
+                Self::StoreReg { width: w2, dst: d2, offset: off2, src: s2 },
+            ) => w1 == w2 && d1 == d2 && off1 == off2 && s1 == s2,
+            (
+                Self::StoreImm { width: w1, dst: d1, offset: off1, value: v1 },
+                Self::StoreImm { width: w2, dst: d2, offset: off2, value: v2 },
+            ) => w1 == w2 && d1 == d2 && off1 == off2 && v1 == v2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for VerifierLogEvent {}
+
+/// Structured logger interface for the core eBPF verifier.
+pub trait CoreVerifierLogger {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn log_instruction(&mut self, pc: ProgramCounter, opcode: u8, event: VerifierLogEvent);
+
+    fn log_error(&mut self, error: &VerifierError);
+}
+
+/// A `CoreVerifierLogger` that drops all log events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NullCoreVerifierLogger;
+
+impl CoreVerifierLogger for NullCoreVerifierLogger {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn log_instruction(&mut self, _pc: ProgramCounter, _opcode: u8, _event: VerifierLogEvent) {}
+
+    fn log_error(&mut self, _error: &VerifierError) {}
+}
+
+fn alu_op_str(op: AluLogOp) -> &'static str {
+    match op {
+        AluLogOp::Add32 => "add32",
+        AluLogOp::Add64 => "add",
+        AluLogOp::And32 => "and32",
+        AluLogOp::And64 => "and",
+        AluLogOp::Arsh32 => "arsh32",
+        AluLogOp::Arsh64 => "arsh",
+        AluLogOp::Div32 => "div32",
+        AluLogOp::Div64 => "div",
+        AluLogOp::Lsh32 => "lsh32",
+        AluLogOp::Lsh64 => "lsh",
+        AluLogOp::Mod32 => "mod32",
+        AluLogOp::Mod64 => "mod",
+        AluLogOp::Mov32 => "mov32",
+        AluLogOp::Mov64 => "mov",
+        AluLogOp::Mul32 => "mul32",
+        AluLogOp::Mul64 => "mul",
+        AluLogOp::Or32 => "or32",
+        AluLogOp::Or64 => "or",
+        AluLogOp::Rsh32 => "rsh32",
+        AluLogOp::Rsh64 => "rsh",
+        AluLogOp::Sub32 => "sub32",
+        AluLogOp::Sub64 => "sub",
+        AluLogOp::Xor32 => "xor32",
+        AluLogOp::Xor64 => "xor",
+    }
+}
+
+fn jmp_op_str(op: JmpLogOp) -> &'static str {
+    match op {
+        JmpLogOp::Jeq32 => "jeq32",
+        JmpLogOp::Jeq64 => "jeq",
+        JmpLogOp::Jne32 => "jne32",
+        JmpLogOp::Jne64 => "jne",
+        JmpLogOp::Jge32 => "jge32",
+        JmpLogOp::Jge64 => "jge",
+        JmpLogOp::Jgt32 => "jgt32",
+        JmpLogOp::Jgt64 => "jgt",
+        JmpLogOp::Jle32 => "jle32",
+        JmpLogOp::Jle64 => "jle",
+        JmpLogOp::Jlt32 => "jlt32",
+        JmpLogOp::Jlt64 => "jlt",
+        JmpLogOp::Jsge32 => "jsge32",
+        JmpLogOp::Jsge64 => "jsge",
+        JmpLogOp::Jsgt32 => "jsgt32",
+        JmpLogOp::Jsgt64 => "jsgt",
+        JmpLogOp::Jsle32 => "jsle32",
+        JmpLogOp::Jsle64 => "jsle",
+        JmpLogOp::Jslt32 => "jslt32",
+        JmpLogOp::Jslt64 => "jslt",
+        JmpLogOp::Jset32 => "jset32",
+        JmpLogOp::Jset64 => "jset",
+    }
+}
+
+fn atomic_op_str(op: AtomicLogOp) -> &'static str {
+    match op {
+        AtomicLogOp::Add32 => "add32",
+        AtomicLogOp::Add64 => "add",
+        AtomicLogOp::And32 => "and32",
+        AtomicLogOp::And64 => "and",
+        AtomicLogOp::Or32 => "or32",
+        AtomicLogOp::Or64 => "or",
+        AtomicLogOp::Xor32 => "xor32",
+        AtomicLogOp::Xor64 => "xor",
+        AtomicLogOp::Xchg32 => "xchg32",
+        AtomicLogOp::Xchg64 => "xchg",
+        AtomicLogOp::Cmpxchg32 => "cmpxchg32",
+        AtomicLogOp::Cmpxchg64 => "cmpxchg",
+    }
+}
+
+struct VerifierLoggerAdapter<'a> {
+    inner: &'a mut dyn VerifierLogger,
+}
+
+impl CoreVerifierLogger for VerifierLoggerAdapter<'_> {
+    fn is_enabled(&self) -> bool {
+        self.inner.is_enabled()
+    }
+
+    fn log_instruction(&mut self, pc: ProgramCounter, opcode: u8, event: VerifierLogEvent) {
+        if !self.inner.is_enabled() {
+            return;
+        }
+        let body = match event {
+            VerifierLogEvent::Alu { op, dst, src } => {
+                format!("{} {}, {}", alu_op_str(op), display_register(dst), display_source(src))
+            }
+            VerifierLogEvent::Neg { is_32, dst } => {
+                format!("{} {}", if is_32 { "neg32" } else { "neg" }, display_register(dst))
+            }
+            VerifierLogEvent::Endian { to_be, width, dst } => {
+                format!(
+                    "{}{} {}",
+                    if to_be { "be" } else { "le" },
+                    width.bits(),
+                    display_register(dst)
+                )
+            }
+            VerifierLogEvent::Call { index } => format!("call 0x{index:x}"),
+            VerifierLogEvent::Exit => "exit".to_string(),
+            VerifierLogEvent::Jump { offset } => format!("ja {offset}"),
+            VerifierLogEvent::CondJump { op, dst, src, offset } => {
+                format!(
+                    "{} {}, {}, {}",
+                    jmp_op_str(op),
+                    display_register(dst),
+                    display_source(src),
+                    print_jump_offset(offset)
+                )
+            }
+            VerifierLogEvent::Atomic { op, fetch, dst, offset, src } => {
+                format!(
+                    "lock {}{} [{}{}], {}",
+                    if fetch { "fetch " } else { "" },
+                    atomic_op_str(op),
+                    display_register(dst),
+                    print_offset(offset),
+                    display_register(src)
+                )
+            }
+            VerifierLogEvent::Load { width, dst, src, offset } => {
+                format!(
+                    "ldx{} {}, [{}{}]",
+                    width.str(),
+                    display_register(dst),
+                    display_register(src),
+                    print_offset(offset)
+                )
+            }
+            VerifierLogEvent::LddwImm { dst, value } => {
+                format!("lddw {}, 0x{value:x}", display_register(dst))
+            }
+            VerifierLogEvent::LddwMapByIndex { dst, map_index } => {
+                format!("lddw {}, map_by_index({map_index:x})", display_register(dst))
+            }
+            VerifierLogEvent::LddwMapValueByIndex { dst, map_index, offset } => {
+                format!(
+                    "lddw {}, map_value_by_index({map_index:x})+{offset}",
+                    display_register(dst)
+                )
+            }
+            VerifierLogEvent::LoadFromPacket { width, offset, register_offset } => {
+                match register_offset {
+                    Some(reg) => {
+                        format!(
+                            "ldp{} {}{}",
+                            width.str(),
+                            display_register(reg),
+                            print_offset(offset)
+                        )
+                    }
+                    None => format!("ldp{} {}", width.str(), print_offset(offset)),
+                }
+            }
+            VerifierLogEvent::StoreReg { width, dst, offset, src } => {
+                format!(
+                    "stx{} [{}{}], {}",
+                    width.str(),
+                    display_register(dst),
+                    print_offset(offset),
+                    display_register(src)
+                )
+            }
+            VerifierLogEvent::StoreImm { width, dst, offset, value } => {
+                format!(
+                    "st{} [{}{}], 0x{value:x}",
+                    width.str(),
+                    display_register(dst),
+                    print_offset(offset)
+                )
+            }
+        };
+        let line = format!("{pc}: ({opcode:02x}) {body}");
+        self.inner.log(line.as_bytes());
+    }
+
+    fn log_error(&mut self, error: &VerifierError) {
+        self.inner.log(error.to_string().as_bytes());
+    }
+}
+
 /// An identifier for a memory buffer accessible by an ebpf program. The identifiers are built as a
 /// chain of unique identifier so that a buffer can contain multiple pointers to the same type and
 /// the verifier can distinguish between the different instances.
@@ -803,7 +1174,7 @@ impl Type {
 
     fn match_parameter_type(
         &self,
-        verification_context: &VerificationContext<'_>,
+        verification_context: &VerificationContext,
         context: &ComputationContext,
         helper_name: &str,
         parameter_type: &Type,
@@ -1244,13 +1615,14 @@ impl VerifiedEbpfProgram {
 /// Note that `code` may be modified during verification, in particular by replacing unreachable
 /// instructions with `ja -1` so dead branches are ignored during linking.
 pub fn verify_program(
-    mut code: Vec<EbpfInstruction>,
+    code: Vec<EbpfInstruction>,
     calling_context: CallingContext,
     logger: &mut dyn VerifierLogger,
 ) -> Result<VerifiedEbpfProgram, VerifierError> {
+    let mut adapter = VerifierLoggerAdapter { inner: logger };
     if code.len() > BPF_MAX_INSTS {
         return error_and_log(
-            logger,
+            &mut adapter,
             VerifierError { kind: VerifierErrorKind::ProgramTooLarge, pc: None },
         );
     }
@@ -1314,7 +1686,7 @@ pub fn verify_program(
         match step_result {
             Ok(advance) => scan_pc += advance,
             Err(kind) => {
-                return error_and_log(logger, VerifierError { kind, pc: Some(scan_pc) });
+                return error_and_log(&mut adapter, VerifierError { kind, pc: Some(scan_pc) });
             }
         }
     }
@@ -1328,9 +1700,15 @@ pub fn verify_program(
             .map_err(|kind| VerifierError { kind, pc: None })?;
     }
     let states = vec![context];
-    let mut visited = vec![false; code.len()];
-    let mut verification_context =
-        VerificationContext::new(calling_context, logger, &code, states, terminating_contexts);
+    let code_len = code.len();
+    let mut visited = vec![false; code_len];
+    let mut verification_context = VerificationContext::new(
+        calling_context,
+        adapter.is_enabled(),
+        code,
+        states,
+        terminating_contexts,
+    );
     while let Some(mut context) = verification_context.states.pop() {
         if let Some(Some(terminating_contexts)) =
             verification_context.terminating_contexts.get(context.pc)
@@ -1344,7 +1722,9 @@ pub fn verify_program(
                 if let Some(parent) = context.parent.take() {
                     parent.dependencies.update(|d| d.merge(ending_context.dependencies));
                     if let Some(parent) = Rc::into_inner(parent) {
-                        parent.terminate(&mut verification_context)?;
+                        if let Err(err) = parent.terminate(&mut verification_context) {
+                            return error_and_log(&mut adapter, err);
+                        }
                     }
                 }
                 continue;
@@ -1352,23 +1732,27 @@ pub fn verify_program(
         }
         if verification_context.iteration > 10 * BPF_MAX_INSTS {
             return error_and_log(
-                verification_context.logger,
+                &mut adapter,
                 VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None },
             );
         }
-        if context.pc >= code.len() {
+        if context.pc >= code_len {
             return error_and_log(
-                verification_context.logger,
+                &mut adapter,
                 VerifierError { kind: VerifierErrorKind::FellOffProgramEnd, pc: Some(context.pc) },
             );
         }
         visited[context.pc] = true;
+        verification_context.log_enabled = adapter.is_enabled();
+        verification_context.pending_log = None;
+        let inst = verification_context.code[context.pc];
         let first_successor = verification_context.states.len();
-        if let Err(kind) = (&context).visit(&mut verification_context, code[context.pc]) {
-            return error_and_log(
-                verification_context.logger,
-                VerifierError { kind, pc: Some(context.pc) },
-            );
+        let visit_res = (&context).visit(&mut verification_context, inst);
+        if let Some((log_pc, opcode, log_ev)) = verification_context.pending_log.take() {
+            adapter.log_instruction(log_pc, opcode, log_ev);
+        }
+        if let Err(kind) = visit_res {
+            return error_and_log(&mut adapter, VerifierError { kind, pc: Some(context.pc) });
         }
         // All the contexts pushed while visiting `&context` are its successors, and are created
         // without a parent. Register `context` as their shared parent, or terminate it now if it
@@ -1381,14 +1765,17 @@ pub fn verify_program(
             }
             last.parent = Some(parent);
         } else {
-            debug_assert_eq!(code[context.pc].code(), BPF_JMP | BPF_EXIT);
-            context.terminate(&mut verification_context)?;
+            debug_assert_eq!(inst.code(), BPF_JMP | BPF_EXIT);
+            if let Err(err) = context.terminate(&mut verification_context) {
+                return error_and_log(&mut adapter, err);
+            }
         }
         verification_context.iteration += 1;
     }
 
     let VerificationContext {
         calling_context: CallingContext { maps, args, .. },
+        mut code,
         memory_access_instructions,
         ..
     } = verification_context;
@@ -1429,15 +1816,17 @@ enum MemoryAccess {
     Struct(StructAccess),
 }
 
-struct VerificationContext<'a> {
+struct VerificationContext {
     /// The type information for the program arguments and the registered functions.
     calling_context: CallingContext,
-    /// The logger to use.
-    logger: &'a mut dyn VerifierLogger,
+    /// Whether structured instruction logging is currently enabled.
+    log_enabled: bool,
+    /// Pending structured log event emitted during the most recent instruction visit.
+    pending_log: Option<(ProgramCounter, u8, VerifierLogEvent)>,
     /// The `ComputationContext` yet to be validated.
     states: Vec<ComputationContext>,
     /// The program being analyzed.
-    code: &'a [EbpfInstruction],
+    code: Vec<EbpfInstruction>,
     /// A counter used to generated unique ids for memory buffers and maps.
     counter: u64,
     /// The current iteration of the verifier. Used to ensure termination by limiting the number of
@@ -1455,11 +1844,11 @@ struct VerificationContext<'a> {
     memory_access_instructions: Vec<MemoryAccess>,
 }
 
-impl<'a> VerificationContext<'a> {
+impl VerificationContext {
     fn new(
         calling_context: CallingContext,
-        logger: &'a mut dyn VerifierLogger,
-        code: &'a [EbpfInstruction],
+        log_enabled: bool,
+        code: Vec<EbpfInstruction>,
         states: Vec<ComputationContext>,
         terminating_contexts: Vec<Option<TerminatingContexts>>,
     ) -> Self {
@@ -1467,7 +1856,8 @@ impl<'a> VerificationContext<'a> {
         let memory_access_instructions = vec![MemoryAccess::Unaccessed; code.len()];
         Self {
             calling_context,
-            logger,
+            log_enabled,
+            pending_log: None,
             states,
             code,
             counter: 0,
@@ -1483,6 +1873,14 @@ impl<'a> VerificationContext<'a> {
         MemoryId { namespace: Namespace::Verification, id, parent: None }
     }
 
+    fn emit_log(&mut self, pc: ProgramCounter, event: VerifierLogEvent) {
+        if self.log_enabled {
+            debug_assert!(self.pending_log.is_none());
+            let opcode = self.code[pc].code();
+            self.pending_log = Some((pc, opcode, event));
+        }
+    }
+
     /// Register an instruction that loads or stores memory, recording `Some(struct_access)` for
     /// struct field accesses and `None` for non-struct accesses.
     fn register_memory_access(
@@ -1490,12 +1888,12 @@ impl<'a> VerificationContext<'a> {
         pc: ProgramCounter,
         struct_access: Option<StructAccess>,
     ) -> Result<(), VerifierErrorKind> {
-        match (&mut self.memory_access_instructions[pc], struct_access) {
-            (slot @ MemoryAccess::Unaccessed, Some(access)) => {
-                *slot = MemoryAccess::Struct(access);
+        match (&self.memory_access_instructions[pc], struct_access) {
+            (MemoryAccess::Unaccessed, Some(access)) => {
+                self.memory_access_instructions[pc] = MemoryAccess::Struct(access);
             }
-            (slot @ MemoryAccess::Unaccessed, None) => {
-                *slot = MemoryAccess::NonStruct;
+            (MemoryAccess::Unaccessed, None) => {
+                self.memory_access_instructions[pc] = MemoryAccess::NonStruct;
             }
             (MemoryAccess::NonStruct, None) => {}
             (MemoryAccess::Struct(existing), Some(access)) => {
@@ -1879,20 +2277,6 @@ impl PartialOrd for Stack {
     }
 }
 
-macro_rules! bpf_log {
-    ($context:ident, $verification_context:ident, $($msg:tt)*) => {
-        if $verification_context.logger.is_enabled() {
-            let line = format!(
-                "{}: ({:02x}) {}",
-                $context.pc,
-                $verification_context.code[$context.pc].code(),
-                format_args!($($msg)*)
-            );
-            $verification_context.logger.log(line.as_bytes());
-        }
-    };
-}
-
 /// The state of the computation as known by the verifier at a given point in time.
 #[derive(Debug, Default)]
 struct ComputationContext {
@@ -2026,7 +2410,7 @@ impl ComputationContext {
     /// program.
     fn checked_jump_with_offset(
         &self,
-        verification_context: &VerificationContext<'_>,
+        verification_context: &VerificationContext,
         offset: i16,
     ) -> Result<Self, VerifierErrorKind> {
         let result = self.jump_with_offset(offset)?;
@@ -2082,7 +2466,7 @@ impl ComputationContext {
 
     fn store_memory(
         &mut self,
-        context: &mut VerificationContext<'_>,
+        context: &mut VerificationContext,
         pc: ProgramCounter,
         addr: &Type,
         field: Field,
@@ -2142,7 +2526,7 @@ impl ComputationContext {
 
     fn load_memory(
         &self,
-        context: &mut VerificationContext<'_>,
+        context: &mut VerificationContext,
         addr: &Type,
         field: Field,
     ) -> Result<Type, VerifierErrorKind> {
@@ -2229,7 +2613,7 @@ impl ComputationContext {
      */
     fn resolve_return_value(
         &self,
-        verification_context: &mut VerificationContext<'_>,
+        verification_context: &mut VerificationContext,
         return_value: &Type,
         next: &mut ComputationContext,
     ) -> Result<Type, VerifierErrorKind> {
@@ -2407,21 +2791,15 @@ impl ComputationContext {
 
     fn alu(
         &self,
-        op_name: Option<&str>,
-        verification_context: &mut VerificationContext<'_>,
+        log_op: Option<AluLogOp>,
+        verification_context: &mut VerificationContext,
         dst: Register,
         src: Source,
         alu_type: AluType,
         op: impl Fn(ScalarValueData, ScalarValueData) -> ScalarValueData,
     ) -> Result<(), VerifierErrorKind> {
-        if let Some(op_name) = op_name {
-            bpf_log!(
-                self,
-                verification_context,
-                "{op_name} {}, {}",
-                display_register(dst),
-                display_source(src)
-            );
+        if let Some(op) = log_op {
+            verification_context.emit_log(self.pc, VerifierLogEvent::Alu { op, dst, src });
         }
         let op1 = self.reg(dst)?;
         let op2 = self.compute_source(src)?;
@@ -2434,29 +2812,21 @@ impl ComputationContext {
 
     fn log_atomic_operation(
         &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
+        op: AtomicLogOp,
+        verification_context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) {
-        bpf_log!(
-            self,
-            verification_context,
-            "lock {}{} [{}{}], {}",
-            if fetch { "fetch " } else { "" },
-            op_name,
-            display_register(dst),
-            print_offset(offset),
-            display_register(src),
-        );
+        verification_context
+            .emit_log(self.pc, VerifierLogEvent::Atomic { op, fetch, dst, offset, src });
     }
 
     fn atomic_operation(
         &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
+        log_op: AtomicLogOp,
+        verification_context: &mut VerificationContext,
         width: DataWidth,
         fetch: bool,
         dst: Register,
@@ -2464,7 +2834,7 @@ impl ComputationContext {
         src: Register,
         op: impl FnOnce(ScalarValueData, ScalarValueData) -> ScalarValueData,
     ) -> Result<(), VerifierErrorKind> {
-        self.log_atomic_operation(op_name, verification_context, fetch, dst, offset, src);
+        self.log_atomic_operation(log_op, verification_context, fetch, dst, offset, src);
         let addr = self.reg(dst)?;
         let value = self.reg(src)?;
         let field = Field::new(offset, width);
@@ -2485,15 +2855,15 @@ impl ComputationContext {
 
     fn raw_atomic_cmpxchg(
         &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
+        log_op: AtomicLogOp,
+        verification_context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
         jump_width: JumpWidth,
         op: impl Fn(ScalarValueData, ScalarValueData) -> Result<Option<bool>, ()>,
     ) -> Result<(), VerifierErrorKind> {
-        self.log_atomic_operation(op_name, verification_context, true, dst, offset, src);
+        self.log_atomic_operation(log_op, verification_context, true, dst, offset, src);
         let width = match jump_width {
             JumpWidth::W32 => DataWidth::U32,
             JumpWidth::W64 => DataWidth::U64,
@@ -2536,12 +2906,12 @@ impl ComputationContext {
     }
     fn endianness<BO: ByteOrder>(
         &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
+        to_be: bool,
+        verification_context: &mut VerificationContext,
         dst: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, verification_context, "{op_name}{} {}", width.bits(), display_register(dst),);
+        verification_context.emit_log(self.pc, VerifierLogEvent::Endian { to_be, width, dst });
         let bit_op = |value: u64| match width {
             DataWidth::U16 => BO::read_u16((value as u16).as_bytes()) as u64,
             DataWidth::U32 => BO::read_u32((value as u32).as_bytes()) as u64,
@@ -2669,8 +3039,8 @@ impl ComputationContext {
 
     fn conditional_jump(
         &self,
-        op_name: &str,
-        verification_context: &mut VerificationContext<'_>,
+        log_op: JmpLogOp,
+        verification_context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
@@ -2678,14 +3048,8 @@ impl ComputationContext {
         jump_width: JumpWidth,
         op: impl Fn(ScalarValueData, ScalarValueData) -> Result<Option<bool>, ()>,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(
-            self,
-            verification_context,
-            "{op_name} {}, {}, {}",
-            display_register(dst),
-            display_source(src),
-            print_jump_offset(offset),
-        );
+        verification_context
+            .emit_log(self.pc, VerifierLogEvent::CondJump { op: log_op, dst, src, offset });
         let op1 = self.reg(dst)?;
         let op2 = self.compute_source(src.clone())?;
         let apply_constraints_and_register = |mut next: Self,
@@ -2745,7 +3109,7 @@ impl ComputationContext {
     ///    its parent context is recursively terminated.
     fn terminate(
         self,
-        verification_context: &mut VerificationContext<'_>,
+        verification_context: &mut VerificationContext,
     ) -> Result<(), VerifierError> {
         let mut next = Some(self);
         // Because of the potential length of the parent chain, do not use recursion.
@@ -2963,190 +3327,187 @@ struct DataDependenciesVisitorContext<'a> {
     computation_context: &'a ComputationContext,
 }
 
-impl BpfVisitor for DataDependencies {
-    type Context<'a> = DataDependenciesVisitorContext<'a>;
-    type Error = VerifierErrorKind;
-
-    fn add<'a>(
+impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies {
+    fn add(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn add64<'a>(
+    fn add64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn and<'a>(
+    fn and(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn and64<'a>(
+    fn and64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn arsh<'a>(
+    fn arsh(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn arsh64<'a>(
+    fn arsh64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn div<'a>(
+    fn div(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn div64<'a>(
+    fn div64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn lsh<'a>(
+    fn lsh(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn lsh64<'a>(
+    fn lsh64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn r#mod<'a>(
+    fn r#mod(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn mod64<'a>(
+    fn mod64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn mul<'a>(
+    fn mul(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn mul64<'a>(
+    fn mul64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn or<'a>(
+    fn or(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn or64<'a>(
+    fn or64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn rsh<'a>(
+    fn rsh(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn rsh64<'a>(
+    fn rsh64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn sub<'a>(
+    fn sub(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn sub64<'a>(
+    fn sub64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn xor<'a>(
+    fn xor(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
-    fn xor64<'a>(
+    fn xor64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.alu(dst, src)
     }
 
-    fn mov<'a>(
+    fn mov(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
@@ -3159,35 +3520,35 @@ impl BpfVisitor for DataDependencies {
         self.remove_reg(dst);
         Ok(())
     }
-    fn mov64<'a>(
+    fn mov64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         self.mov(context, dst, src)
     }
 
-    fn neg<'a>(
+    fn neg(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         _dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         // This is reading and writing the same value. This induces no change in dependencies.
         Ok(())
     }
-    fn neg64<'a>(
+    fn neg64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         _dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         // This is reading and writing the same value. This induces no change in dependencies.
         Ok(())
     }
 
-    fn be<'a>(
+    fn be(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
@@ -3195,9 +3556,9 @@ impl BpfVisitor for DataDependencies {
         self.add_reg(dst);
         Ok(())
     }
-    fn le<'a>(
+    fn le(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
@@ -3206,9 +3567,9 @@ impl BpfVisitor for DataDependencies {
         Ok(())
     }
 
-    fn call_external<'a>(
+    fn call_external(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
         let Some(helper) = context.calling_context.helpers.get(&index).cloned() else {
@@ -3245,213 +3606,216 @@ impl BpfVisitor for DataDependencies {
         Ok(())
     }
 
-    fn exit<'a>(&mut self, _context: &mut Self::Context<'a>) -> Result<(), VerifierErrorKind> {
+    fn exit(
+        &mut self,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
+    ) -> Result<(), VerifierErrorKind> {
         // This read r0 unconditionally.
         self.add_reg(0);
         Ok(())
     }
 
-    fn jump<'a>(
+    fn jump(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         _offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         // This doesn't do anything with values.
         Ok(())
     }
 
-    fn jeq<'a>(
+    fn jeq(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jeq64<'a>(
+    fn jeq64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jne<'a>(
+    fn jne(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jne64<'a>(
+    fn jne64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jge<'a>(
+    fn jge(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jge64<'a>(
+    fn jge64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jgt<'a>(
+    fn jgt(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jgt64<'a>(
+    fn jgt64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jle<'a>(
+    fn jle(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jle64<'a>(
+    fn jle64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jlt<'a>(
+    fn jlt(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jlt64<'a>(
+    fn jlt64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsge<'a>(
+    fn jsge(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsge64<'a>(
+    fn jsge64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsgt<'a>(
+    fn jsgt(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsgt64<'a>(
+    fn jsgt64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsle<'a>(
+    fn jsle(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jsle64<'a>(
+    fn jsle64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jslt<'a>(
+    fn jslt(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jslt64<'a>(
+    fn jslt64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jset<'a>(
+    fn jset(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.jmp(dst, src)
     }
-    fn jset64<'a>(
+    fn jset64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Source,
         offset: i16,
@@ -3459,9 +3823,9 @@ impl BpfVisitor for DataDependencies {
         self.jmp(dst, src)
     }
 
-    fn atomic_add<'a>(
+    fn atomic_add(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3470,9 +3834,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_add64<'a>(
+    fn atomic_add64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3481,9 +3845,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_and<'a>(
+    fn atomic_and(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3492,9 +3856,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_and64<'a>(
+    fn atomic_and64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3503,9 +3867,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_or<'a>(
+    fn atomic_or(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3514,9 +3878,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_or64<'a>(
+    fn atomic_or64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3525,9 +3889,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_xor<'a>(
+    fn atomic_xor(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3536,9 +3900,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_xor64<'a>(
+    fn atomic_xor64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3547,9 +3911,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_xchg<'a>(
+    fn atomic_xchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3558,9 +3922,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_xchg64<'a>(
+    fn atomic_xchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         _fetch: bool,
         dst: Register,
         offset: i16,
@@ -3569,9 +3933,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, false)
     }
 
-    fn atomic_cmpxchg<'a>(
+    fn atomic_cmpxchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         offset: i16,
         src: Register,
@@ -3579,9 +3943,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, true)
     }
 
-    fn atomic_cmpxchg64<'a>(
+    fn atomic_cmpxchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         offset: i16,
         src: Register,
@@ -3589,9 +3953,9 @@ impl BpfVisitor for DataDependencies {
         self.atomic(&context.computation_context, dst, offset, src, true)
     }
 
-    fn load<'a>(
+    fn load(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         offset: i16,
         src: Register,
@@ -3610,9 +3974,9 @@ impl BpfVisitor for DataDependencies {
         Ok(())
     }
 
-    fn load64<'a>(
+    fn load64(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         _src: u8,
         _lower: u32,
@@ -3621,9 +3985,9 @@ impl BpfVisitor for DataDependencies {
         Ok(())
     }
 
-    fn load_from_packet<'a>(
+    fn load_from_packet(
         &mut self,
-        _context: &mut Self::Context<'a>,
+        _context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         src: Register,
         _offset: i32,
@@ -3641,9 +4005,9 @@ impl BpfVisitor for DataDependencies {
         Ok(())
     }
 
-    fn store<'a>(
+    fn store(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut DataDependenciesVisitorContext<'ctx>,
         dst: Register,
         offset: i16,
         src: Source,
@@ -3861,117 +4225,122 @@ fn display_source(src: Source) -> DisplaySource {
 }
 
 /// Visiting an instruction pushes the successors of `self` to `VerificationContext::states`.
-impl BpfVisitor for &ComputationContext {
-    type Context<'a> = VerificationContext<'a>;
-    type Error = VerifierErrorKind;
-
-    fn add<'a>(
+impl BpfVisitor<VerificationContext> for &ComputationContext {
+    fn add(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("add32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x + y))
+        self.alu(Some(AluLogOp::Add32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x + y)
+        })
     }
-    fn add64<'a>(
+    fn add64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("add"), context, dst, src, AluType::Add, |x, y| x + y)
+        self.alu(Some(AluLogOp::Add64), context, dst, src, AluType::Add, |x, y| x + y)
     }
-    fn and<'a>(
+    fn and(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("and32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x & y))
+        self.alu(Some(AluLogOp::And32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x & y)
+        })
     }
-    fn and64<'a>(
+    fn and64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("and"), context, dst, src, AluType::Plain, |x, y| x & y)
+        self.alu(Some(AluLogOp::And64), context, dst, src, AluType::Plain, |x, y| x & y)
     }
-    fn arsh<'a>(
+    fn arsh(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("arsh32"), context, dst, src, AluType::Plain, |x, y| {
+        self.alu(Some(AluLogOp::Arsh32), context, dst, src, AluType::Plain, |x, y| {
             alu32(x, y, |x, y| x.ashr(y))
         })
     }
-    fn arsh64<'a>(
+    fn arsh64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("arsh"), context, dst, src, AluType::Plain, |x, y| x.ashr(y))
+        self.alu(Some(AluLogOp::Arsh64), context, dst, src, AluType::Plain, |x, y| x.ashr(y))
     }
-    fn div<'a>(
+    fn div(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("div32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x / y))
+        self.alu(Some(AluLogOp::Div32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x / y)
+        })
     }
-    fn div64<'a>(
+    fn div64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("div"), context, dst, src, AluType::Plain, |x, y| x / y)
+        self.alu(Some(AluLogOp::Div64), context, dst, src, AluType::Plain, |x, y| x / y)
     }
-    fn lsh<'a>(
+    fn lsh(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("lsh32"), context, dst, src, AluType::Plain, |x, y| {
+        self.alu(Some(AluLogOp::Lsh32), context, dst, src, AluType::Plain, |x, y| {
             alu32(x, y, |x, y| x << y)
         })
     }
-    fn lsh64<'a>(
+    fn lsh64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("lsh"), context, dst, src, AluType::Plain, |x, y| x << y)
+        self.alu(Some(AluLogOp::Lsh64), context, dst, src, AluType::Plain, |x, y| x << y)
     }
-    fn r#mod<'a>(
+    fn r#mod(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("mod32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x % y))
+        self.alu(Some(AluLogOp::Mod32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x % y)
+        })
     }
-    fn mod64<'a>(
+    fn mod64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("mod"), context, dst, src, AluType::Plain, |x, y| x % y)
+        self.alu(Some(AluLogOp::Mod64), context, dst, src, AluType::Plain, |x, y| x % y)
     }
-    fn mov<'a>(
+    fn mov(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "mov32 {}, {}", display_register(dst), display_source(src));
+        context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov32, dst, src });
         let src = self.compute_source(src)?;
         let value = match src {
             Type::ScalarValue(data) => {
@@ -3988,145 +4357,153 @@ impl BpfVisitor for &ComputationContext {
         context.states.push(next);
         Ok(())
     }
-    fn mov64<'a>(
+    fn mov64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "mov {}, {}", display_register(dst), display_source(src));
+        context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov64, dst, src });
         let src = self.compute_source(src)?;
         let mut next = self.next()?;
         next.set_reg(dst, src)?;
         context.states.push(next);
         Ok(())
     }
-    fn mul<'a>(
+    fn mul(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("mul32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x * y))
+        self.alu(Some(AluLogOp::Mul32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x * y)
+        })
     }
-    fn mul64<'a>(
+    fn mul64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("mul"), context, dst, src, AluType::Plain, |x, y| x * y)
+        self.alu(Some(AluLogOp::Mul64), context, dst, src, AluType::Plain, |x, y| x * y)
     }
-    fn or<'a>(
+    fn or(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("or32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x | y))
+        self.alu(Some(AluLogOp::Or32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x | y)
+        })
     }
-    fn or64<'a>(
+    fn or64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("or"), context, dst, src, AluType::Plain, |x, y| x | y)
+        self.alu(Some(AluLogOp::Or64), context, dst, src, AluType::Plain, |x, y| x | y)
     }
-    fn rsh<'a>(
+    fn rsh(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("rsh32"), context, dst, src, AluType::Plain, |x, y| {
+        self.alu(Some(AluLogOp::Rsh32), context, dst, src, AluType::Plain, |x, y| {
             alu32(x, y, |x, y| x >> y)
         })
     }
-    fn rsh64<'a>(
+    fn rsh64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("rsh"), context, dst, src, AluType::Plain, |x, y| x >> y)
+        self.alu(Some(AluLogOp::Rsh64), context, dst, src, AluType::Plain, |x, y| x >> y)
     }
-    fn sub<'a>(
+    fn sub(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("sub32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x - y))
+        self.alu(Some(AluLogOp::Sub32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x - y)
+        })
     }
-    fn sub64<'a>(
+    fn sub64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("sub"), context, dst, src, AluType::Sub, |x, y| x - y)
+        self.alu(Some(AluLogOp::Sub64), context, dst, src, AluType::Sub, |x, y| x - y)
     }
-    fn xor<'a>(
+    fn xor(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("xor32"), context, dst, src, AluType::Plain, |x, y| alu32(x, y, |x, y| x ^ y))
+        self.alu(Some(AluLogOp::Xor32), context, dst, src, AluType::Plain, |x, y| {
+            alu32(x, y, |x, y| x ^ y)
+        })
     }
-    fn xor64<'a>(
+    fn xor64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some("xor"), context, dst, src, AluType::Plain, |x, y| x ^ y)
+        self.alu(Some(AluLogOp::Xor64), context, dst, src, AluType::Plain, |x, y| x ^ y)
     }
 
-    fn neg<'a>(
+    fn neg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "neg32 {}", display_register(dst));
+        context.emit_log(self.pc, VerifierLogEvent::Neg { is_32: true, dst });
         self.alu(None, context, dst, Source::Value(0), AluType::Plain, |x, y| {
             alu32(x, y, |x, _y| -x)
         })
     }
-    fn neg64<'a>(
+    fn neg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "neg {}", display_register(dst));
+        context.emit_log(self.pc, VerifierLogEvent::Neg { is_32: false, dst });
         self.alu(None, context, dst, Source::Value(0), AluType::Plain, |x, _y| -x)
     }
 
-    fn be<'a>(
+    fn be(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        self.endianness::<BigEndian>("be", context, dst, width)
+        self.endianness::<BigEndian>(true, context, dst, width)
     }
 
-    fn le<'a>(
+    fn le(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        self.endianness::<LittleEndian>("le", context, dst, width)
+        self.endianness::<LittleEndian>(false, context, dst, width)
     }
 
-    fn call_external<'a>(
+    fn call_external(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "call 0x{:x}", index);
+        context.emit_log(self.pc, VerifierLogEvent::Call { index });
         let Some(helper) = context.calling_context.helpers.get(&index).cloned() else {
             return Err(VerifierErrorKind::UnknownHelper(index));
         };
@@ -4149,8 +4526,8 @@ impl BpfVisitor for &ComputationContext {
         Ok(())
     }
 
-    fn exit<'a>(&mut self, context: &mut Self::Context<'a>) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "exit");
+    fn exit(&mut self, context: &mut VerificationContext) -> Result<(), VerifierErrorKind> {
+        context.emit_log(self.pc, VerifierLogEvent::Exit);
         if !self.reg(0)?.is_written_scalar() {
             return Err(VerifierErrorKind::InvalidReturnValue);
         }
@@ -4160,26 +4537,26 @@ impl BpfVisitor for &ComputationContext {
         Ok(())
     }
 
-    fn jump<'a>(
+    fn jump(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(self, context, "ja {}", offset);
+        context.emit_log(self.pc, VerifierLogEvent::Jump { offset });
         let next = self.checked_jump_with_offset(context, offset)?;
         context.states.push(next);
         Ok(())
     }
 
-    fn jeq<'a>(
+    fn jeq(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jeq32",
+            JmpLogOp::Jeq32,
             context,
             dst,
             src,
@@ -4189,15 +4566,15 @@ impl BpfVisitor for &ComputationContext {
             comp_eq32,
         )
     }
-    fn jeq64<'a>(
+    fn jeq64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jeq",
+            JmpLogOp::Jeq64,
             context,
             dst,
             src,
@@ -4207,15 +4584,15 @@ impl BpfVisitor for &ComputationContext {
             comp_eq64,
         )
     }
-    fn jne<'a>(
+    fn jne(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jne32",
+            JmpLogOp::Jne32,
             context,
             dst,
             src,
@@ -4225,15 +4602,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| Ok(comp_eq32(x, y)?.map(|eq| !eq)),
         )
     }
-    fn jne64<'a>(
+    fn jne64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jne",
+            JmpLogOp::Jne64,
             context,
             dst,
             src,
@@ -4243,15 +4620,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| Ok(comp_eq64(x, y)?.map(|eq| !eq)),
         )
     }
-    fn jge<'a>(
+    fn jge(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jge32",
+            JmpLogOp::Jge32,
             context,
             dst,
             src,
@@ -4272,15 +4649,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jge64<'a>(
+    fn jge64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jge",
+            JmpLogOp::Jge64,
             context,
             dst,
             src,
@@ -4301,15 +4678,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jgt<'a>(
+    fn jgt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jgt32",
+            JmpLogOp::Jgt32,
             context,
             dst,
             src,
@@ -4330,15 +4707,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jgt64<'a>(
+    fn jgt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jgt",
+            JmpLogOp::Jgt64,
             context,
             dst,
             src,
@@ -4359,15 +4736,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jle<'a>(
+    fn jle(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jle32",
+            JmpLogOp::Jle32,
             context,
             dst,
             src,
@@ -4388,15 +4765,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jle64<'a>(
+    fn jle64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jle",
+            JmpLogOp::Jle64,
             context,
             dst,
             src,
@@ -4417,15 +4794,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jlt<'a>(
+    fn jlt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jlt32",
+            JmpLogOp::Jlt32,
             context,
             dst,
             src,
@@ -4446,15 +4823,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jlt64<'a>(
+    fn jlt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jlt",
+            JmpLogOp::Jlt64,
             context,
             dst,
             src,
@@ -4475,15 +4852,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jsge<'a>(
+    fn jsge(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsge32",
+            JmpLogOp::Jsge32,
             context,
             dst,
             src,
@@ -4493,15 +4870,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp32(x, y, |x, y| x >= y),
         )
     }
-    fn jsge64<'a>(
+    fn jsge64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsge",
+            JmpLogOp::Jsge64,
             context,
             dst,
             src,
@@ -4511,15 +4888,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp64(x, y, |x, y| x >= y),
         )
     }
-    fn jsgt<'a>(
+    fn jsgt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsgt32",
+            JmpLogOp::Jsgt32,
             context,
             dst,
             src,
@@ -4529,15 +4906,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp32(x, y, |x, y| x > y),
         )
     }
-    fn jsgt64<'a>(
+    fn jsgt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsgt",
+            JmpLogOp::Jsgt64,
             context,
             dst,
             src,
@@ -4547,15 +4924,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp64(x, y, |x, y| x > y),
         )
     }
-    fn jsle<'a>(
+    fn jsle(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsle32",
+            JmpLogOp::Jsle32,
             context,
             dst,
             src,
@@ -4565,15 +4942,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp32(x, y, |x, y| x <= y),
         )
     }
-    fn jsle64<'a>(
+    fn jsle64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jsle",
+            JmpLogOp::Jsle64,
             context,
             dst,
             src,
@@ -4583,15 +4960,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp64(x, y, |x, y| x <= y),
         )
     }
-    fn jslt<'a>(
+    fn jslt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jslt32",
+            JmpLogOp::Jslt32,
             context,
             dst,
             src,
@@ -4601,15 +4978,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp32(x, y, |x, y| x < y),
         )
     }
-    fn jslt64<'a>(
+    fn jslt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jslt",
+            JmpLogOp::Jslt64,
             context,
             dst,
             src,
@@ -4619,15 +4996,15 @@ impl BpfVisitor for &ComputationContext {
             |x, y| scomp64(x, y, |x, y| x < y),
         )
     }
-    fn jset<'a>(
+    fn jset(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jset32",
+            JmpLogOp::Jset32,
             context,
             dst,
             src,
@@ -4645,15 +5022,15 @@ impl BpfVisitor for &ComputationContext {
             },
         )
     }
-    fn jset64<'a>(
+    fn jset64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         self.conditional_jump(
-            "jset",
+            JmpLogOp::Jset64,
             context,
             dst,
             src,
@@ -4672,161 +5049,251 @@ impl BpfVisitor for &ComputationContext {
         )
     }
 
-    fn atomic_add<'a>(
+    fn atomic_add(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("add32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
-            alu32(x, y, |x, y| x + y)
-        })
+        self.atomic_operation(
+            AtomicLogOp::Add32,
+            context,
+            DataWidth::U32,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| alu32(x, y, |x, y| x + y),
+        )
     }
 
-    fn atomic_add64<'a>(
+    fn atomic_add64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("add", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x + y)
+        self.atomic_operation(
+            AtomicLogOp::Add64,
+            context,
+            DataWidth::U64,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| x + y,
+        )
     }
 
-    fn atomic_and<'a>(
+    fn atomic_and(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("and32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
-            alu32(x, y, |x, y| x & y)
-        })
+        self.atomic_operation(
+            AtomicLogOp::And32,
+            context,
+            DataWidth::U32,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| alu32(x, y, |x, y| x & y),
+        )
     }
 
-    fn atomic_and64<'a>(
+    fn atomic_and64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("and", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x & y)
+        self.atomic_operation(
+            AtomicLogOp::And64,
+            context,
+            DataWidth::U64,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| x & y,
+        )
     }
 
-    fn atomic_or<'a>(
+    fn atomic_or(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("or32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
-            alu32(x, y, |x, y| x | y)
-        })
+        self.atomic_operation(
+            AtomicLogOp::Or32,
+            context,
+            DataWidth::U32,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| alu32(x, y, |x, y| x | y),
+        )
     }
 
-    fn atomic_or64<'a>(
+    fn atomic_or64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("or", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x | y)
+        self.atomic_operation(
+            AtomicLogOp::Or64,
+            context,
+            DataWidth::U64,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| x | y,
+        )
     }
 
-    fn atomic_xor<'a>(
+    fn atomic_xor(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("xor32", context, DataWidth::U32, fetch, dst, offset, src, |x, y| {
-            alu32(x, y, |x, y| x ^ y)
-        })
+        self.atomic_operation(
+            AtomicLogOp::Xor32,
+            context,
+            DataWidth::U32,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| alu32(x, y, |x, y| x ^ y),
+        )
     }
 
-    fn atomic_xor64<'a>(
+    fn atomic_xor64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("xor", context, DataWidth::U64, fetch, dst, offset, src, |x, y| x ^ y)
+        self.atomic_operation(
+            AtomicLogOp::Xor64,
+            context,
+            DataWidth::U64,
+            fetch,
+            dst,
+            offset,
+            src,
+            |x, y| x ^ y,
+        )
     }
 
-    fn atomic_xchg<'a>(
+    fn atomic_xchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("xchg32", context, DataWidth::U32, fetch, dst, offset, src, |_, x| x)
+        self.atomic_operation(
+            AtomicLogOp::Xchg32,
+            context,
+            DataWidth::U32,
+            fetch,
+            dst,
+            offset,
+            src,
+            |_, x| x,
+        )
     }
 
-    fn atomic_xchg64<'a>(
+    fn atomic_xchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic_operation("xchg", context, DataWidth::U64, fetch, dst, offset, src, |_, x| x)
+        self.atomic_operation(
+            AtomicLogOp::Xchg64,
+            context,
+            DataWidth::U64,
+            fetch,
+            dst,
+            offset,
+            src,
+            |_, x| x,
+        )
     }
 
-    fn atomic_cmpxchg<'a>(
+    fn atomic_cmpxchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.raw_atomic_cmpxchg("cmpxchg32", context, dst, offset, src, JumpWidth::W32, comp_eq32)
+        self.raw_atomic_cmpxchg(
+            AtomicLogOp::Cmpxchg32,
+            context,
+            dst,
+            offset,
+            src,
+            JumpWidth::W32,
+            comp_eq32,
+        )
     }
 
-    fn atomic_cmpxchg64<'a>(
+    fn atomic_cmpxchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.raw_atomic_cmpxchg("cmpxchg", context, dst, offset, src, JumpWidth::W64, comp_eq64)
+        self.raw_atomic_cmpxchg(
+            AtomicLogOp::Cmpxchg64,
+            context,
+            dst,
+            offset,
+            src,
+            JumpWidth::W64,
+            comp_eq64,
+        )
     }
 
-    fn load<'a>(
+    fn load(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        bpf_log!(
-            self,
-            context,
-            "ldx{} {}, [{}{}]",
-            width.str(),
-            display_register(dst),
-            display_register(src),
-            print_offset(offset)
-        );
+        context.emit_log(self.pc, VerifierLogEvent::Load { width, dst, src, offset });
         let addr = self.reg(src)?;
         let loaded_type = self.load_memory(context, &addr, Field::new(offset, width))?;
         let mut next = self.next()?;
@@ -4835,42 +5302,29 @@ impl BpfVisitor for &ComputationContext {
         Ok(())
     }
 
-    fn load64<'a>(
+    fn load64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: u8,
         lower: u32,
     ) -> Result<(), VerifierErrorKind> {
         // The pre-scan has already guaranteed that `pc + 1` is valid and structurally well-formed.
-        let next_instruction = &context.code[self.pc + 1];
+        let next_imm = context.code[self.pc + 1].imm();
 
-        let value = match context.calling_context.resolve_lddw(
-            src,
-            lower as i32,
-            next_instruction.imm(),
-        )? {
+        let value = match context.calling_context.resolve_lddw(src, lower as i32, next_imm)? {
             ResolvedLddw::Imm(value) => {
-                bpf_log!(self, context, "lddw {}, 0x{:x}", display_register(dst), value);
+                context.emit_log(self.pc, VerifierLogEvent::LddwImm { dst, value });
                 Type::from(value)
             }
             ResolvedLddw::MapPtr { map_index, schema } => {
-                bpf_log!(
-                    self,
-                    context,
-                    "lddw {}, map_by_index({:x})",
-                    display_register(dst),
-                    map_index
-                );
+                context.emit_log(self.pc, VerifierLogEvent::LddwMapByIndex { dst, map_index });
                 Type::ConstPtrToMap { id: map_index.into(), schema }
             }
             ResolvedLddw::MapValuePtr { map_index, schema, offset } => {
-                bpf_log!(
-                    self,
-                    context,
-                    "lddw {}, map_value_by_index({:x})+{offset}",
-                    display_register(dst),
-                    map_index
+                context.emit_log(
+                    self.pc,
+                    VerifierLogEvent::LddwMapValueByIndex { dst, map_index, offset },
                 );
                 let id = context.next_id();
                 let origin = if schema.flags.contains(MapFlags::ProgReadOnly) {
@@ -4894,27 +5348,17 @@ impl BpfVisitor for &ComputationContext {
         Ok(())
     }
 
-    fn load_from_packet<'a>(
+    fn load_from_packet(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Register,
         offset: i32,
         register_offset: Option<Register>,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        if let Some(reg) = register_offset {
-            bpf_log!(
-                self,
-                context,
-                "ldp{} {}{}",
-                width.str(),
-                display_register(reg),
-                print_offset(offset)
-            );
-        } else {
-            bpf_log!(self, context, "ldp{} {}", width.str(), print_offset(offset));
-        }
+        context
+            .emit_log(self.pc, VerifierLogEvent::LoadFromPacket { width, offset, register_offset });
 
         // Verify that `src` refers to a packet.
         let src_type = self.reg(src)?;
@@ -4952,9 +5396,9 @@ impl BpfVisitor for &ComputationContext {
         Ok(())
     }
 
-    fn store<'a>(
+    fn store(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Source,
@@ -4962,27 +5406,13 @@ impl BpfVisitor for &ComputationContext {
     ) -> Result<(), VerifierErrorKind> {
         let value = match src {
             Source::Reg(r) => {
-                bpf_log!(
-                    self,
-                    context,
-                    "stx{} [{}{}], {}",
-                    width.str(),
-                    display_register(dst),
-                    print_offset(offset),
-                    display_register(r),
-                );
+                context
+                    .emit_log(self.pc, VerifierLogEvent::StoreReg { width, dst, offset, src: r });
                 self.reg(r)?
             }
             Source::Value(v) => {
-                bpf_log!(
-                    self,
-                    context,
-                    "st{} [{}{}], 0x{:x}",
-                    width.str(),
-                    display_register(dst),
-                    print_offset(offset),
-                    v,
-                );
+                context
+                    .emit_log(self.pc, VerifierLogEvent::StoreImm { width, dst, offset, value: v });
                 Type::from(v & Type::mask(width))
             }
         };
@@ -5099,11 +5529,11 @@ fn print_jump_offset<T: Into<i32>>(offset: T) -> DisplayOffset {
     DisplayOffset { offset: offset.into(), show_zero: true }
 }
 
-fn error_and_log<T>(
-    logger: &mut dyn VerifierLogger,
+fn error_and_log<T, L: CoreVerifierLogger>(
+    logger: &mut L,
     err: VerifierError,
 ) -> Result<T, VerifierError> {
-    logger.log(err.to_string().as_bytes());
+    logger.log_error(&err);
     Err(err)
 }
 
@@ -5583,15 +6013,11 @@ mod tests {
         assert_eq!(context.array_bounds.get(&id), Some(&22));
     }
 
-    fn make_verification_context<'a>(
-        logger: &'a mut dyn VerifierLogger,
-    ) -> VerificationContext<'a> {
-        static DUMMY_CODE: std::sync::LazyLock<[EbpfInstruction; 1]> =
-            std::sync::LazyLock::new(|| [EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)]);
+    fn make_verification_context() -> VerificationContext {
         VerificationContext::new(
             CallingContext::default(),
-            logger,
-            &*DUMMY_CODE,
+            false,
+            vec![EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)],
             vec![],
             vec![None],
         )
@@ -5602,8 +6028,7 @@ mod tests {
     /// allocations, while still matching the static parameter templates.
     #[test]
     fn test_resolve_return_value_unique_ids() {
-        let mut logger = NullVerifierLogger;
-        let mut verification_context = make_verification_context(&mut logger);
+        let mut verification_context = make_verification_context();
         let comp_ctx = ComputationContext::default();
 
         let static_id = MemoryId::from_raw(42);
@@ -5638,8 +6063,7 @@ mod tests {
     /// released resource to a helper parameter is rejected.
     #[test]
     fn test_resolve_return_value_releasable_resource_tracking() {
-        let mut logger = NullVerifierLogger;
-        let mut verification_context = make_verification_context(&mut logger);
+        let mut verification_context = make_verification_context();
         let comp_ctx = ComputationContext::default();
 
         let static_id = MemoryId::from_raw(99);
@@ -5898,8 +6322,7 @@ mod tests {
     /// rejected, while stores to writable pointers succeed.
     #[test]
     fn test_read_only_map_value_store() {
-        let mut logger = NullVerifierLogger;
-        let mut context = make_verification_context(&mut logger);
+        let mut context = make_verification_context();
         let mut next = ComputationContext::default();
 
         let ptr_with_origin = |origin| Type::PtrToMemory {

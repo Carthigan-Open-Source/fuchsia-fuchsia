@@ -324,6 +324,146 @@ impl core::fmt::Display for CbpfError {
 
 impl core::error::Error for CbpfError {}
 
+/// Detailed error kinds for struct field remapping during program linking.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum StructMappingError {
+    PcOutOfBounds { pc: ProgramCounter },
+    TargetOffsetOutOfRange { pc: ProgramCounter, target_offset: usize },
+    SourceOffsetOutOfRange { pc: ProgramCounter, source_offset: usize },
+    OffsetDifferenceOverflow { pc: ProgramCounter },
+    OffsetOverflow { pc: ProgramCounter },
+    Unmapped32BitField { pc: ProgramCounter },
+}
+
+impl core::fmt::Display for StructMappingError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::PcOutOfBounds { pc } => {
+                write!(f, "Struct field access PC {pc} out of bounds")
+            }
+            Self::TargetOffsetOutOfRange { pc, target_offset } => {
+                write!(f, "Target struct field offset {target_offset} out of range at PC {pc}")
+            }
+            Self::SourceOffsetOutOfRange { pc, source_offset } => {
+                write!(f, "Source struct field offset {source_offset} out of range at PC {pc}")
+            }
+            Self::OffsetDifferenceOverflow { pc } => {
+                write!(f, "Struct field offset difference overflow at PC {pc}")
+            }
+            Self::OffsetOverflow { pc } => {
+                write!(f, "Struct field offset overflow at PC {pc}")
+            }
+            Self::Unmapped32BitField { pc } => {
+                write!(f, "32-bit field isn't mapped at pc {pc}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for StructMappingError {}
+
+/// Detailed error kinds for map linkage during program linking.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum MapLinkageError {
+    MapCountMismatch { expected: usize, actual: usize },
+    NegativeMapIndex { imm: i32, pc: ProgramCounter },
+    InvalidMapIndex { map_index: usize },
+    MapValueRequiresNonEmptyArray { map_index: usize },
+    InvalidMapValueOffset { offset: i32, map_index: usize },
+    MissingMapDataAddr { map_index: usize },
+    MapValueOffsetOverflow,
+}
+
+impl core::fmt::Display for MapLinkageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MapCountMismatch { expected, actual } => {
+                write!(f, "Map count mismatch: expected {expected}, got {actual}")
+            }
+            Self::NegativeMapIndex { imm, pc } => {
+                write!(f, "Negative map_index={imm} at pc {pc}")
+            }
+            Self::InvalidMapIndex { map_index } => {
+                write!(f, "Invalid map_index: {map_index}")
+            }
+            Self::MapValueRequiresNonEmptyArray { map_index } => {
+                write!(
+                    f,
+                    "BPF_PSEUDO_MAP_IDX_VALUE requires non-empty array map at index {map_index}"
+                )
+            }
+            Self::InvalidMapValueOffset { offset, map_index } => {
+                write!(f, "Invalid map value offset {offset} for map at index {map_index}")
+            }
+            Self::MissingMapDataAddr { map_index } => {
+                write!(f, "Unable to get value at 0 for map at index {map_index}")
+            }
+            Self::MapValueOffsetOverflow => {
+                write!(f, "Unable to use offset for map access")
+            }
+        }
+    }
+}
+
+impl core::error::Error for MapLinkageError {}
+
+/// Detailed error kinds for malformed instructions encountered during program linking.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ProgramLinkError {
+    UnsupportedCallSrcReg { src_reg: u8, pc: ProgramCounter },
+    IncompleteLddw { pc: ProgramCounter },
+    MalformedLddw { pc: ProgramCounter },
+    UnsupportedLddwSrcReg { src_reg: u8 },
+}
+
+impl core::fmt::Display for ProgramLinkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedCallSrcReg { src_reg, pc } => {
+                write!(f, "Unsupported src_reg={src_reg} in call instruction at pc {pc}")
+            }
+            Self::IncompleteLddw { pc } => {
+                write!(f, "Incomplete lddw instruction at pc {pc}")
+            }
+            Self::MalformedLddw { pc } => {
+                write!(f, "Malformed lddw instruction at pc {pc}")
+            }
+            Self::UnsupportedLddwSrcReg { src_reg } => {
+                write!(f, "Unsupported value for src_reg in lddw: {src_reg}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ProgramLinkError {}
+
+/// Specific error kinds reported when linking a verified eBPF program against
+/// target-process linkage metadata.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum LinkError {
+    InvalidStructMapping(StructMappingError),
+    InvalidMapLinkage(MapLinkageError),
+    MissingHelper(u32),
+    MissingPacketLoadFn,
+    InvalidProgram(ProgramLinkError),
+}
+
+impl core::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidStructMapping(err) => write!(f, "Invalid struct field mapping: {err}"),
+            Self::InvalidMapLinkage(err) => write!(f, "Invalid map linkage: {err}"),
+            Self::MissingHelper(id) => write!(f, "Missing implementation for helper with id={id}"),
+            Self::MissingPacketLoadFn => {
+                write!(f, "Missing packet_load_fn_addr for packet load instruction")
+            }
+            Self::InvalidProgram(err) => write!(f, "Invalid program instruction: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for LinkError {}
+
 // ---------------------------------------------------------------------------
 // Host / outer wrappers and `linux_uapi` parity checks
 // ---------------------------------------------------------------------------
@@ -333,26 +473,6 @@ use static_assertions::const_assert_eq;
 const_assert_eq!(E2BIG, linux_uapi::E2BIG);
 const_assert_eq!(EACCES, linux_uapi::EACCES);
 const_assert_eq!(EINVAL, linux_uapi::EINVAL);
-
-/// Specific error kinds reported when linking a verified eBPF program against
-/// target-process linkage metadata.
-#[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
-pub enum LinkError {
-    #[error("Invalid struct field mapping: {0}")]
-    InvalidStructMapping(String),
-
-    #[error("Invalid map linkage: {0}")]
-    InvalidMapLinkage(String),
-
-    #[error("Missing implementation for helper with id={0}")]
-    MissingHelper(u32),
-
-    #[error("Missing packet_load_fn_addr for packet load instruction")]
-    MissingPacketLoadFn,
-
-    #[error("Invalid program instruction: {0}")]
-    InvalidProgram(String),
-}
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum EbpfError {

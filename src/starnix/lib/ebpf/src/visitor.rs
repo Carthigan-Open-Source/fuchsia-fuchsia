@@ -2,19 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{
+use crate::api::{
     BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_AND, BPF_ARSH, BPF_ATOMIC, BPF_B, BPF_CALL,
     BPF_CMPXCHG, BPF_DIV, BPF_DW, BPF_END, BPF_EXIT, BPF_FETCH, BPF_H, BPF_IND, BPF_JA, BPF_JEQ,
     BPF_JGE, BPF_JGT, BPF_JLE, BPF_JLT, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_JSET, BPF_JSGE, BPF_JSGT,
     BPF_JSLE, BPF_JSLT, BPF_K, BPF_LD, BPF_LDDW, BPF_LDX, BPF_LSH, BPF_MEM, BPF_MOD, BPF_MOV,
     BPF_MUL, BPF_NEG, BPF_OR, BPF_RSH, BPF_ST, BPF_STX, BPF_SUB, BPF_TO_BE, BPF_TO_LE, BPF_W,
-    BPF_X, BPF_XCHG, BPF_XOR, DataWidth, EbpfInstruction, VerifierErrorKind,
+    BPF_X, BPF_XCHG, BPF_XOR, DataWidth, EbpfInstruction,
 };
+use crate::error::VerifierErrorKind;
 
 /// The index into the registers. 10 is the stack pointer.
 pub type Register = u8;
 
-/// The index into the program
+/// The index into the program.
 pub type ProgramCounter = usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,521 +24,456 @@ pub enum Source {
     Value(u64),
 }
 
-pub trait BpfVisitor {
-    type Context<'a>;
-    type Error: From<VerifierErrorKind>;
+fn div_imm(imm: i32) -> Result<Source, VerifierErrorKind> {
+    if imm == 0 { Err(VerifierErrorKind::DivByZero) } else { Ok(Source::Value(imm as u64)) }
+}
 
-    fn add<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn add64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn and<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn and64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn arsh<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn arsh64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn div<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn div64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn lsh<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn lsh64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn r#mod<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn mod64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn mov<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn mov64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn mul<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn mul64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn or<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn or64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn rsh<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn rsh64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn sub<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn sub64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn xor<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
-    fn xor64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-        src: Source,
-    ) -> Result<(), Self::Error>;
+fn shift_imm(imm: i32, max_bits: i32) -> Result<Source, VerifierErrorKind> {
+    if imm < 0 || imm >= max_bits {
+        Err(VerifierErrorKind::InvalidShift(imm))
+    } else {
+        Ok(Source::Value(imm as u64))
+    }
+}
 
-    fn neg<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-    ) -> Result<(), Self::Error>;
-    fn neg64<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        dst: Register,
-    ) -> Result<(), Self::Error>;
+fn width_from_imm(imm: i32) -> Result<DataWidth, VerifierErrorKind> {
+    match imm {
+        16 => Ok(DataWidth::U16),
+        32 => Ok(DataWidth::U32),
+        64 => Ok(DataWidth::U64),
+        _ => Err(VerifierErrorKind::InvalidByteSwapWidth(imm)),
+    }
+}
 
-    fn be<'a>(
+pub trait BpfVisitor<C> {
+    fn add(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn add64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn and(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn and64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn arsh(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn arsh64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn div(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn div64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn lsh(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn lsh64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn r#mod(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn mod64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn mov(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn mov64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn mul(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn mul64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn or(&mut self, context: &mut C, dst: Register, src: Source) -> Result<(), VerifierErrorKind>;
+    fn or64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn rsh(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn rsh64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn sub(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn sub64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+    fn xor(&mut self, context: &mut C, dst: Register, src: Source)
+    -> Result<(), VerifierErrorKind>;
+    fn xor64(
+        &mut self,
+        context: &mut C,
+        dst: Register,
+        src: Source,
+    ) -> Result<(), VerifierErrorKind>;
+
+    fn neg(&mut self, context: &mut C, dst: Register) -> Result<(), VerifierErrorKind>;
+    fn neg64(&mut self, context: &mut C, dst: Register) -> Result<(), VerifierErrorKind>;
+
+    fn be(
+        &mut self,
+        context: &mut C,
         dst: Register,
         width: DataWidth,
-    ) -> Result<(), Self::Error>;
-    fn le<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn le(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         width: DataWidth,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn call_external<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        index: u32,
-    ) -> Result<(), Self::Error>;
+    fn call_external(&mut self, context: &mut C, index: u32) -> Result<(), VerifierErrorKind>;
 
-    fn exit<'a>(&mut self, context: &mut Self::Context<'a>) -> Result<(), Self::Error>;
+    fn exit(&mut self, context: &mut C) -> Result<(), VerifierErrorKind>;
 
-    fn jump<'a>(&mut self, context: &mut Self::Context<'a>, offset: i16)
-    -> Result<(), Self::Error>;
+    fn jump(&mut self, context: &mut C, offset: i16) -> Result<(), VerifierErrorKind>;
 
-    fn jeq<'a>(
+    fn jeq(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jeq64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jeq64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jne<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jne(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jne64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jne64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jge<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jge(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jge64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jge64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jgt<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jgt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jgt64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jgt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jle<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jle(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jle64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jle64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jlt<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jlt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jlt64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jlt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsge<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsge(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsge64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsge64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsgt<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsgt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsgt64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsgt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsle<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsle(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jsle64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jsle64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jslt<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jslt(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jslt64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jslt64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jset<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jset(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
-    fn jset64<'a>(
+    ) -> Result<(), VerifierErrorKind>;
+    fn jset64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Source,
         offset: i16,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_add<'a>(
+    fn atomic_add(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_add64<'a>(
+    fn atomic_add64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_and<'a>(
+    fn atomic_and(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_and64<'a>(
+    fn atomic_and64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_or<'a>(
+    fn atomic_or(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_or64<'a>(
+    fn atomic_or64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_xor<'a>(
+    fn atomic_xor(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_xor64<'a>(
+    fn atomic_xor64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_xchg<'a>(
+    fn atomic_xchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_xchg64<'a>(
+    fn atomic_xchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_cmpxchg<'a>(
+    fn atomic_cmpxchg(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn atomic_cmpxchg64<'a>(
+    fn atomic_cmpxchg64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         offset: i16,
         src: Register,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn load<'a>(
+    fn load(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         offset: i16,
         src: Register,
         width: DataWidth,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn load64<'a>(
+    fn load64(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: u8,
         lower: u32,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn load_from_packet<'a>(
+    fn load_from_packet(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         src: Register,
         offset: i32,
         register_offset: Option<Register>,
         width: DataWidth,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
-    fn store<'a>(
+    fn store(
         &mut self,
-        context: &mut Self::Context<'a>,
+        context: &mut C,
         dst: Register,
         offset: i16,
         src: Source,
         width: DataWidth,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), VerifierErrorKind>;
 
     #[inline(always)]
-    fn visit<'a>(
-        &mut self,
-        context: &mut Self::Context<'a>,
-        inst: EbpfInstruction,
-    ) -> Result<(), Self::Error> {
+    fn visit(&mut self, context: &mut C, inst: EbpfInstruction) -> Result<(), VerifierErrorKind> {
         let dst = inst.dst_reg();
-        let src_imm = || Source::Value(inst.imm() as u64);
-        let src_reg = || Source::Reg(inst.src_reg());
-
-        let div_imm = || {
-            let imm = inst.imm();
-            if imm == 0 {
-                Err(VerifierErrorKind::DivByZero.into())
-            } else {
-                Ok(Source::Value(imm as u64))
-            }
-        };
-
-        let shift_imm = |max_bits: i32| {
-            let imm = inst.imm();
-            if imm < 0 || imm >= max_bits {
-                Err(VerifierErrorKind::InvalidShift(imm).into())
-            } else {
-                Ok(Source::Value(imm as u64))
-            }
-        };
-
-        let width_from_imm = || match inst.imm() {
-            16 => Ok(DataWidth::U16),
-            32 => Ok(DataWidth::U32),
-            64 => Ok(DataWidth::U64),
-            _ => Err(VerifierErrorKind::InvalidByteSwapWidth(inst.imm()).into()),
-        };
+        let src_imm = Source::Value(inst.imm() as u64);
+        let src_reg = Source::Reg(inst.src_reg());
 
         const BPF_ALU_ADD_K: u8 = BPF_ALU | BPF_ADD | BPF_K;
         const BPF_ALU_ADD_X: u8 = BPF_ALU | BPF_ADD | BPF_X;
@@ -671,118 +607,154 @@ pub trait BpfVisitor {
 
         match inst.code() {
             // 32-bit ALU instructions.
-            BPF_ALU_ADD_K => self.add(context, dst, src_imm()),
-            BPF_ALU_ADD_X => self.add(context, dst, src_reg()),
-            BPF_ALU_SUB_K => self.sub(context, dst, src_imm()),
-            BPF_ALU_SUB_X => self.sub(context, dst, src_reg()),
-            BPF_ALU_MUL_K => self.mul(context, dst, src_imm()),
-            BPF_ALU_MUL_X => self.mul(context, dst, src_reg()),
-            BPF_ALU_DIV_K => self.div(context, dst, div_imm()?),
-            BPF_ALU_DIV_X => self.div(context, dst, src_reg()),
-            BPF_ALU_OR_K => self.or(context, dst, src_imm()),
-            BPF_ALU_OR_X => self.or(context, dst, src_reg()),
-            BPF_ALU_AND_K => self.and(context, dst, src_imm()),
-            BPF_ALU_AND_X => self.and(context, dst, src_reg()),
-            BPF_ALU_LSH_K => self.lsh(context, dst, shift_imm(32)?),
-            BPF_ALU_LSH_X => self.lsh(context, dst, src_reg()),
-            BPF_ALU_RSH_K => self.rsh(context, dst, shift_imm(32)?),
-            BPF_ALU_RSH_X => self.rsh(context, dst, src_reg()),
-            BPF_ALU_MOD_K => self.r#mod(context, dst, div_imm()?),
-            BPF_ALU_MOD_X => self.r#mod(context, dst, src_reg()),
-            BPF_ALU_XOR_K => self.xor(context, dst, src_imm()),
-            BPF_ALU_XOR_X => self.xor(context, dst, src_reg()),
-            BPF_ALU_MOV_K => self.mov(context, dst, src_imm()),
-            BPF_ALU_MOV_X => self.mov(context, dst, src_reg()),
-            BPF_ALU_ARSH_K => self.arsh(context, dst, shift_imm(32)?),
-            BPF_ALU_ARSH_X => self.arsh(context, dst, src_reg()),
+            BPF_ALU_ADD_K => self.add(context, dst, src_imm),
+            BPF_ALU_ADD_X => self.add(context, dst, src_reg),
+            BPF_ALU_SUB_K => self.sub(context, dst, src_imm),
+            BPF_ALU_SUB_X => self.sub(context, dst, src_reg),
+            BPF_ALU_MUL_K => self.mul(context, dst, src_imm),
+            BPF_ALU_MUL_X => self.mul(context, dst, src_reg),
+            BPF_ALU_DIV_K => match div_imm(inst.imm()) {
+                Ok(src) => self.div(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_DIV_X => self.div(context, dst, src_reg),
+            BPF_ALU_OR_K => self.or(context, dst, src_imm),
+            BPF_ALU_OR_X => self.or(context, dst, src_reg),
+            BPF_ALU_AND_K => self.and(context, dst, src_imm),
+            BPF_ALU_AND_X => self.and(context, dst, src_reg),
+            BPF_ALU_LSH_K => match shift_imm(inst.imm(), 32) {
+                Ok(src) => self.lsh(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_LSH_X => self.lsh(context, dst, src_reg),
+            BPF_ALU_RSH_K => match shift_imm(inst.imm(), 32) {
+                Ok(src) => self.rsh(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_RSH_X => self.rsh(context, dst, src_reg),
+            BPF_ALU_MOD_K => match div_imm(inst.imm()) {
+                Ok(src) => self.r#mod(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_MOD_X => self.r#mod(context, dst, src_reg),
+            BPF_ALU_XOR_K => self.xor(context, dst, src_imm),
+            BPF_ALU_XOR_X => self.xor(context, dst, src_reg),
+            BPF_ALU_MOV_K => self.mov(context, dst, src_imm),
+            BPF_ALU_MOV_X => self.mov(context, dst, src_reg),
+            BPF_ALU_ARSH_K => match shift_imm(inst.imm(), 32) {
+                Ok(src) => self.arsh(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_ARSH_X => self.arsh(context, dst, src_reg),
             BPF_ALU_NEG => self.neg(context, dst),
 
             // 64-bit ALU instructions.
-            BPF_ALU64_ADD_K => self.add64(context, dst, src_imm()),
-            BPF_ALU64_ADD_X => self.add64(context, dst, src_reg()),
-            BPF_ALU64_SUB_K => self.sub64(context, dst, src_imm()),
-            BPF_ALU64_SUB_X => self.sub64(context, dst, src_reg()),
-            BPF_ALU64_MUL_K => self.mul64(context, dst, src_imm()),
-            BPF_ALU64_MUL_X => self.mul64(context, dst, src_reg()),
-            BPF_ALU64_DIV_K => self.div64(context, dst, div_imm()?),
-            BPF_ALU64_DIV_X => self.div64(context, dst, src_reg()),
-            BPF_ALU64_OR_K => self.or64(context, dst, src_imm()),
-            BPF_ALU64_OR_X => self.or64(context, dst, src_reg()),
-            BPF_ALU64_AND_K => self.and64(context, dst, src_imm()),
-            BPF_ALU64_AND_X => self.and64(context, dst, src_reg()),
-            BPF_ALU64_LSH_K => self.lsh64(context, dst, shift_imm(64)?),
-            BPF_ALU64_LSH_X => self.lsh64(context, dst, src_reg()),
-            BPF_ALU64_RSH_K => self.rsh64(context, dst, shift_imm(64)?),
-            BPF_ALU64_RSH_X => self.rsh64(context, dst, src_reg()),
-            BPF_ALU64_MOD_K => self.mod64(context, dst, div_imm()?),
-            BPF_ALU64_MOD_X => self.mod64(context, dst, src_reg()),
-            BPF_ALU64_XOR_K => self.xor64(context, dst, src_imm()),
-            BPF_ALU64_XOR_X => self.xor64(context, dst, src_reg()),
-            BPF_ALU64_MOV_K => self.mov64(context, dst, src_imm()),
-            BPF_ALU64_MOV_X => self.mov64(context, dst, src_reg()),
-            BPF_ALU64_ARSH_K => self.arsh64(context, dst, shift_imm(64)?),
-            BPF_ALU64_ARSH_X => self.arsh64(context, dst, src_reg()),
+            BPF_ALU64_ADD_K => self.add64(context, dst, src_imm),
+            BPF_ALU64_ADD_X => self.add64(context, dst, src_reg),
+            BPF_ALU64_SUB_K => self.sub64(context, dst, src_imm),
+            BPF_ALU64_SUB_X => self.sub64(context, dst, src_reg),
+            BPF_ALU64_MUL_K => self.mul64(context, dst, src_imm),
+            BPF_ALU64_MUL_X => self.mul64(context, dst, src_reg),
+            BPF_ALU64_DIV_K => match div_imm(inst.imm()) {
+                Ok(src) => self.div64(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU64_DIV_X => self.div64(context, dst, src_reg),
+            BPF_ALU64_OR_K => self.or64(context, dst, src_imm),
+            BPF_ALU64_OR_X => self.or64(context, dst, src_reg),
+            BPF_ALU64_AND_K => self.and64(context, dst, src_imm),
+            BPF_ALU64_AND_X => self.and64(context, dst, src_reg),
+            BPF_ALU64_LSH_K => match shift_imm(inst.imm(), 64) {
+                Ok(src) => self.lsh64(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU64_LSH_X => self.lsh64(context, dst, src_reg),
+            BPF_ALU64_RSH_K => match shift_imm(inst.imm(), 64) {
+                Ok(src) => self.rsh64(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU64_RSH_X => self.rsh64(context, dst, src_reg),
+            BPF_ALU64_MOD_K => match div_imm(inst.imm()) {
+                Ok(src) => self.mod64(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU64_MOD_X => self.mod64(context, dst, src_reg),
+            BPF_ALU64_XOR_K => self.xor64(context, dst, src_imm),
+            BPF_ALU64_XOR_X => self.xor64(context, dst, src_reg),
+            BPF_ALU64_MOV_K => self.mov64(context, dst, src_imm),
+            BPF_ALU64_MOV_X => self.mov64(context, dst, src_reg),
+            BPF_ALU64_ARSH_K => match shift_imm(inst.imm(), 64) {
+                Ok(src) => self.arsh64(context, dst, src),
+                Err(err) => Err(err),
+            },
+            BPF_ALU64_ARSH_X => self.arsh64(context, dst, src_reg),
             BPF_ALU64_NEG => self.neg64(context, dst),
 
             // Byte swap instruction.
-            BPF_ALU_END_TO_BE => self.be(context, dst, width_from_imm()?),
-            BPF_ALU_END_TO_LE => self.le(context, dst, width_from_imm()?),
+            BPF_ALU_END_TO_BE => match width_from_imm(inst.imm()) {
+                Ok(width) => self.be(context, dst, width),
+                Err(err) => Err(err),
+            },
+            BPF_ALU_END_TO_LE => match width_from_imm(inst.imm()) {
+                Ok(width) => self.le(context, dst, width),
+                Err(err) => Err(err),
+            },
 
             // 32-bit conditional jump.
-            BPF_JMP32_JEQ_K => self.jeq(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JEQ_X => self.jeq(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JGT_K => self.jgt(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JGT_X => self.jgt(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JGE_K => self.jge(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JGE_X => self.jge(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JSET_K => self.jset(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JSET_X => self.jset(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JNE_K => self.jne(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JNE_X => self.jne(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JSGT_K => self.jsgt(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JSGT_X => self.jsgt(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JSGE_K => self.jsge(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JSGE_X => self.jsge(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JLT_K => self.jlt(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JLT_X => self.jlt(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JLE_K => self.jle(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JLE_X => self.jle(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JSLT_K => self.jslt(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JSLT_X => self.jslt(context, dst, src_reg(), inst.offset()),
-            BPF_JMP32_JSLE_K => self.jsle(context, dst, src_imm(), inst.offset()),
-            BPF_JMP32_JSLE_X => self.jsle(context, dst, src_reg(), inst.offset()),
+            BPF_JMP32_JEQ_K => self.jeq(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JEQ_X => self.jeq(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JGT_K => self.jgt(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JGT_X => self.jgt(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JGE_K => self.jge(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JGE_X => self.jge(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JSET_K => self.jset(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JSET_X => self.jset(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JNE_K => self.jne(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JNE_X => self.jne(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JSGT_K => self.jsgt(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JSGT_X => self.jsgt(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JSGE_K => self.jsge(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JSGE_X => self.jsge(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JLT_K => self.jlt(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JLT_X => self.jlt(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JLE_K => self.jle(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JLE_X => self.jle(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JSLT_K => self.jslt(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JSLT_X => self.jslt(context, dst, src_reg, inst.offset()),
+            BPF_JMP32_JSLE_K => self.jsle(context, dst, src_imm, inst.offset()),
+            BPF_JMP32_JSLE_X => self.jsle(context, dst, src_reg, inst.offset()),
 
             // 64-bit conditional jump.
-            BPF_JMP_JEQ_K => self.jeq64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JEQ_X => self.jeq64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JGT_K => self.jgt64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JGT_X => self.jgt64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JGE_K => self.jge64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JGE_X => self.jge64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JSET_K => self.jset64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JSET_X => self.jset64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JNE_K => self.jne64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JNE_X => self.jne64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JSGT_K => self.jsgt64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JSGT_X => self.jsgt64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JSGE_K => self.jsge64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JSGE_X => self.jsge64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JLT_K => self.jlt64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JLT_X => self.jlt64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JLE_K => self.jle64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JLE_X => self.jle64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JSLT_K => self.jslt64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JSLT_X => self.jslt64(context, dst, src_reg(), inst.offset()),
-            BPF_JMP_JSLE_K => self.jsle64(context, dst, src_imm(), inst.offset()),
-            BPF_JMP_JSLE_X => self.jsle64(context, dst, src_reg(), inst.offset()),
+            BPF_JMP_JEQ_K => self.jeq64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JEQ_X => self.jeq64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JGT_K => self.jgt64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JGT_X => self.jgt64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JGE_K => self.jge64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JGE_X => self.jge64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JSET_K => self.jset64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JSET_X => self.jset64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JNE_K => self.jne64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JNE_X => self.jne64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JSGT_K => self.jsgt64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JSGT_X => self.jsgt64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JSGE_K => self.jsge64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JSGE_X => self.jsge64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JLT_K => self.jlt64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JLT_X => self.jlt64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JLE_K => self.jle64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JLE_X => self.jle64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JSLT_K => self.jslt64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JSLT_X => self.jslt64(context, dst, src_reg, inst.offset()),
+            BPF_JMP_JSLE_K => self.jsle64(context, dst, src_imm, inst.offset()),
+            BPF_JMP_JSLE_X => self.jsle64(context, dst, src_reg, inst.offset()),
 
-            // Unconditional jump
+            // Unconditional jump.
             BPF_JMP_JA => self.jump(context, inst.offset()),
 
             // Function call.
             BPF_JMP_CALL => match inst.src_reg() {
                 0 => self.call_external(context, inst.imm() as u32),
-                _ => Err(VerifierErrorKind::UnsupportedCallType(inst.src_reg()).into()),
+                _ => Err(VerifierErrorKind::UnsupportedCallType(inst.src_reg())),
             },
 
             // Return.
@@ -839,16 +811,16 @@ pub trait BpfVisitor {
             }
 
             // Memory Store register.
-            BPF_STX_B_MEM => self.store(context, dst, inst.offset(), src_reg(), DataWidth::U8),
-            BPF_STX_H_MEM => self.store(context, dst, inst.offset(), src_reg(), DataWidth::U16),
-            BPF_STX_W_MEM => self.store(context, dst, inst.offset(), src_reg(), DataWidth::U32),
-            BPF_STX_DW_MEM => self.store(context, dst, inst.offset(), src_reg(), DataWidth::U64),
+            BPF_STX_B_MEM => self.store(context, dst, inst.offset(), src_reg, DataWidth::U8),
+            BPF_STX_H_MEM => self.store(context, dst, inst.offset(), src_reg, DataWidth::U16),
+            BPF_STX_W_MEM => self.store(context, dst, inst.offset(), src_reg, DataWidth::U32),
+            BPF_STX_DW_MEM => self.store(context, dst, inst.offset(), src_reg, DataWidth::U64),
 
             // Memory Store constant.
-            BPF_ST_B_MEM => self.store(context, dst, inst.offset(), src_imm(), DataWidth::U8),
-            BPF_ST_H_MEM => self.store(context, dst, inst.offset(), src_imm(), DataWidth::U16),
-            BPF_ST_W_MEM => self.store(context, dst, inst.offset(), src_imm(), DataWidth::U32),
-            BPF_ST_DW_MEM => self.store(context, dst, inst.offset(), src_imm(), DataWidth::U64),
+            BPF_ST_B_MEM => self.store(context, dst, inst.offset(), src_imm, DataWidth::U8),
+            BPF_ST_H_MEM => self.store(context, dst, inst.offset(), src_imm, DataWidth::U16),
+            BPF_ST_W_MEM => self.store(context, dst, inst.offset(), src_imm, DataWidth::U32),
+            BPF_ST_DW_MEM => self.store(context, dst, inst.offset(), src_imm, DataWidth::U64),
 
             // 32-bit atomic ops.
             BPF_STX_ATOMIC_W => {
@@ -872,7 +844,7 @@ pub trait BpfVisitor {
                     }
                     BPF_XCHG => self.atomic_xchg(context, true, dst, inst.offset(), inst.src_reg()),
                     BPF_CMPXCHG => self.atomic_cmpxchg(context, dst, inst.offset(), inst.src_reg()),
-                    _ => Err(VerifierErrorKind::InvalidAtomicOp(operation).into()),
+                    _ => Err(VerifierErrorKind::InvalidAtomicOp(operation)),
                 }
             }
 
@@ -908,11 +880,11 @@ pub trait BpfVisitor {
                     BPF_CMPXCHG => {
                         self.atomic_cmpxchg64(context, dst, inst.offset(), inst.src_reg())
                     }
-                    _ => Err(VerifierErrorKind::InvalidAtomicOp(operation).into()),
+                    _ => Err(VerifierErrorKind::InvalidAtomicOp(operation)),
                 }
             }
 
-            _ => Err(VerifierErrorKind::InvalidOpcode(inst.code()).into()),
+            _ => Err(VerifierErrorKind::InvalidOpcode(inst.code())),
         }
     }
 }
