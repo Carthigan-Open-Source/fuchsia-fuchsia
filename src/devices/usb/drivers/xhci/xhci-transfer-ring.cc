@@ -37,7 +37,9 @@ TRB* TransferRing::AdvancePointerHelper(TRB* trb) {
       if (control.EntTC()) {
         pcs_ = !pcs_;
       }
-      CommitLocked();
+      if (!hci_->HasCoherentState()) {
+        InvalidatePageCache(ptr, ZX_CACHE_FLUSH_DATA);
+      }
     }
     ptr = PhysToVirtLocked(addr);
     if (!ptr) {
@@ -70,13 +72,11 @@ zx_status_t TransferRing::AllocInternal(Control control) {
     trbs_++;
     TRB* spare_trb = trbs_;
     Control spare_control = Control::FromTRB(spare_trb);
+    TRB* new_link_trb =
+        static_cast<TRB*>((*new_trb).virt()) + ((*new_trb).size() / sizeof(TRB)) - 1;
     if (spare_control.Type() == Control::Link) {
       // Special case for link TRBs. Simply swap links and update.
-      reinterpret_cast<TRB*>((reinterpret_cast<size_t>((*new_trb).virt()) + (*new_trb).size()) -
-                             sizeof(TRB))
-          ->ptr = spare_trb->ptr;
-      spare_trb->ptr = (*new_trb).phys();
-      hw_mb();
+      new_link_trb->ptr = spare_trb->ptr;
       if (spare_control.EntTC()) {
         // Special case -- append new segment to last TRB (requires PCS toggle)
         pcs_ = !pcs_;
@@ -86,24 +86,31 @@ zx_status_t TransferRing::AllocInternal(Control control) {
           .set_Type(Control::Link)
           .set_EntTC(spare_control.EntTC())
           .set_Cycle(!pcs_)
-          .ToTrb(reinterpret_cast<TRB*>(
-              (reinterpret_cast<size_t>((*new_trb).virt()) + (*new_trb).size()) - sizeof(TRB)));
+          .ToTrb(new_link_trb);
+      if (!hci_->HasCoherentState()) {
+        InvalidatePageCache(new_link_trb, ZX_CACHE_FLUSH_DATA);
+      }
+      hw_mb();
+      spare_trb->ptr = (*new_trb).phys();
       spare_control.set_EntTC(0).ToTrb(spare_trb);
+      if (!hci_->HasCoherentState()) {
+        InvalidatePageCache(spare_trb, ZX_CACHE_FLUSH_DATA);
+      }
       RestoreLocked(link_state);
       return ZX_OK;
     }
     // Update pointer from new buffer to point to the spare TRB
     ZX_ASSERT((*new_trb).size() == zx_system_get_page_size());
-    reinterpret_cast<TRB*>((reinterpret_cast<size_t>((*new_trb).virt()) + (*new_trb).size()) -
-                           sizeof(TRB))
-        ->ptr = VirtToPhysLocked(spare_trb);
+    new_link_trb->ptr = VirtToPhysLocked(spare_trb);
     Control::Get()
         .FromValue(0)
         .set_Type(Control::Link)
         .set_EntTC(0)
         .set_Cycle(!pcs_)
-        .ToTrb(reinterpret_cast<TRB*>(
-            (reinterpret_cast<size_t>((*new_trb).virt()) + (*new_trb).size()) - sizeof(TRB)));
+        .ToTrb(new_link_trb);
+    if (!hci_->HasCoherentState()) {
+      InvalidatePageCache(new_link_trb, ZX_CACHE_FLUSH_DATA);
+    }
     // Update pointer to new segment (adding the new segment to the ring)
     link_trb->ptr = (*new_trb).phys();
     link_trb->status = 0;
@@ -147,8 +154,12 @@ void TransferRing::CommitLocked() {
 void TransferRing::CommitTransaction(const State& start) {
   if (!hci_->HasCoherentState()) {
     fbl::AutoLock l(&mutex_);
-    size_t current_page = reinterpret_cast<size_t>(start.trbs);
-    current_page = fbl::round_down(current_page, static_cast<size_t>(zx_system_get_page_size()));
+    if (!start.trbs) {
+      return;
+    }
+    const size_t page_size = zx_system_get_page_size();
+    const uintptr_t first_page = reinterpret_cast<uintptr_t>(start.trbs) / page_size;
+    uintptr_t current_page = first_page;
     bool ccs = start.pcs;
     TRB* current = start.trbs;
     while (current && Control::FromTRB(current).Cycle() == ccs) {
@@ -157,21 +168,23 @@ void TransferRing::CommitTransaction(const State& start) {
         if (control.EntTC()) {
           ccs = !ccs;
         }
-        InvalidatePageCache(reinterpret_cast<void*>(current_page), ZX_CACHE_FLUSH_DATA);
+        if (current_page != first_page) {
+          InvalidatePageCache(current, ZX_CACHE_FLUSH_DATA);
+        }
         current = PhysToVirtLocked(current->ptr);
         if (!current) {
+          InvalidatePageCache(start.trbs, ZX_CACHE_FLUSH_DATA);
           return;
         }
-        current_page = reinterpret_cast<size_t>(current);
-        current_page =
-            fbl::round_down(current_page, static_cast<size_t>(zx_system_get_page_size()));
+        current_page = reinterpret_cast<uintptr_t>(current) / page_size;
       } else {
         current++;
       }
     }
-    if (current) {
+    if (current && current_page != first_page) {
       InvalidatePageCache(current, ZX_CACHE_FLUSH_DATA);
     }
+    InvalidatePageCache(start.trbs, ZX_CACHE_FLUSH_DATA);
   }
 }
 
@@ -472,8 +485,19 @@ zx::result<ContiguousTRBInfo> TransferRing::AllocateContiguous(size_t count) {
   if (count == 0) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
+  size_t max_contiguous = 0;
+  {
+    fbl::AutoLock l(&mutex_);
+    if (page_size_ < sizeof(TRB) * 3) {
+      return zx::error(ZX_ERR_BAD_STATE);
+    }
+    max_contiguous = (page_size_ / sizeof(TRB)) - 2;
+  }
+  if (count > max_contiguous) {
+    return zx::error(ZX_ERR_NO_MEMORY);
+  }
   size_t orig_count = count;
-  TRB* contig;
+  TRB* contig = nullptr;
   TRB* nop;
   size_t nop_count = 1;
   zx_status_t status = AllocateTRB(&nop, nullptr);
@@ -490,14 +514,14 @@ zx::result<ContiguousTRBInfo> TransferRing::AllocateContiguous(size_t count) {
     if (status != ZX_OK) {
       return zx::error(status);
     }
-    nop_count++;
-    Control::FromTRB(current).set_Type(Control::Nop).ToTrb(current);
     if (current != prev + 1) {
       discontiguous = true;
       contig = current;
       prev = nullptr;
       break;
     }
+    nop_count++;
+    Control::FromTRB(current).set_Type(Control::Nop).ToTrb(current);
     prev = current;
     count--;
   }

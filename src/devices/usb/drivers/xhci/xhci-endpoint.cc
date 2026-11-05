@@ -599,15 +599,11 @@ zx_status_t Endpoint::ContinueNormalTransaction(UsbRequestState* state) {
   size_t pending_len = std::holds_alternative<usb::FidlRequest>(*state->context->request)
                            ? std::get<usb::FidlRequest>(*state->context->request).length()
                            : std::get<Request>(*state->context->request).request()->header.length;
-  auto current_nop = state->info.nop.data();
-  if (current_nop) {
-    while (Control::FromTRB(current_nop).Type() == Control::Nop) {
-      bool producer_cycle_state = current_nop->status;
-      bool cycle = (current_nop == state->first_trb) ? !producer_cycle_state : producer_cycle_state;
-      Control::FromTRB(current_nop).set_Cycle(cycle).ToTrb(current_nop);
-      current_nop->status = 0;
-      current_nop++;
-    }
+  for (TRB& nop_trb : state->info.nop) {
+    bool producer_cycle_state = nop_trb.status;
+    bool cycle = (&nop_trb == state->first_trb) ? !producer_cycle_state : producer_cycle_state;
+    Control::FromTRB(&nop_trb).set_Cycle(cycle).ToTrb(&nop_trb);
+    nop_trb.status = 0;
   }
   if (state->first_trb) {
     TRB* current = state->info.trbs.data();
@@ -631,7 +627,7 @@ zx_status_t Endpoint::ContinueNormalTransaction(UsbRequestState* state) {
         uint32_t pcs = current->status;
         current->status = 0;
         enum Control::Type type;
-        if ((transfer_ring_.IsIsochronous() && state->first_trb == current)) {
+        if (transfer_ring_.IsIsochronous() && (current == state->info.trbs.data())) {
           // Force direct mode as workaround for USB audio latency issue.
           type = Control::Isoch;
           Isoch* data = reinterpret_cast<Isoch*>(current);
@@ -714,6 +710,13 @@ void Endpoint::CommitNormalTransaction(UsbRequestState* state) {
     }
   }
   transfer_ring_.AssignContext(state->last_trb, std::move(state->context), state->first_trb);
+  if (!hci_->HasCoherentState()) {
+    if (!state->info.nop.empty()) {
+      zx_cache_flush(state->info.nop.data(), state->info.nop.size_bytes(), ZX_CACHE_FLUSH_DATA);
+    }
+    zx_cache_flush(state->info.trbs.data(), state->info.trbs.size_bytes(), ZX_CACHE_FLUSH_DATA);
+  }
+  hw_mb();
   Control::FromTRB(state->first_trb).set_Cycle(state->first_cycle).ToTrb(state->first_trb);
 
   transfer_ring_.CommitTransaction(state->transaction);
