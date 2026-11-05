@@ -1065,6 +1065,23 @@ on all products.
 TODO(https://fxbug.dev/322207536): Stop resetting start and finish times when
 unblocking once we solve races higher in the stack.
 
+### kernel.scheduler.fair-demand-weighted-decay=\<bool\>
+
+**Default:** `false`
+
+When enabled, the per-thread estimate of a fair thread's runtime that feeds the
+scheduler's variable bandwidth demand decays in proportion to the length of each
+sample. A sample closed by a brief run before blocking (for example one leg of an
+IPC round trip) then lowers the estimate only slightly, while a sample that
+spans a full time slice decays it at the full rate. Increases in the estimate
+are unaffected.
+
+When disabled, every sample decays the estimate at the full rate regardless of
+its length, so a thread alternating brief runs and blocks can lose its estimate
+within a few milliseconds.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+
 ### kernel.scheduler.variable-demand-placement=\<bool\>
 
 **Default:** `false`
