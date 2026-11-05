@@ -34,7 +34,7 @@ rustc_library(
         "//tools/lib/cm_fidl_analyzer:__subpackages__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+        "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
         "//src/lib/error/clonable_error",
         "//src/lib/fidl/rust/fidl",
         "//src/sys/lib/moniker",

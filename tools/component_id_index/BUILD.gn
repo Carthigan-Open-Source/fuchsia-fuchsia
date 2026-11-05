@@ -52,7 +52,7 @@ if (is_host) {
     sources = [ "src/main.rs" ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+             "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
              "//src/lib/fidl/rust/fidl",
              "//src/sys/lib/component_id_index",
              "//third_party/rust_crates:anyhow",

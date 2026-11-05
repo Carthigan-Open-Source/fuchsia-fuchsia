@@ -17,7 +17,7 @@ rustc_binary(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/component:__pkg__"],
     deps = [
-        "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+        "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
         "//src/lib/fidl/rust/fidl",
         "//src/sys/lib/component_id_index",
         "//third_party/rust_crates/vendor:anyhow",

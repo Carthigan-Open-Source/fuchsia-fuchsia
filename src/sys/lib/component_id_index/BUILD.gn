@@ -68,7 +68,7 @@ rustc_library("component_id_index") {
   ]
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+    "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
     "//src/lib/error/clonable_error",
     "//src/lib/fidl/rust/fidl",
     "//src/sys/lib/moniker",
@@ -95,7 +95,7 @@ rustc_test("component_id_index_test") {
   edition = "2024"
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust",
+    "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal_rust_common",
     "//src/lib/error/clonable_error",
     "//src/lib/fidl/rust/fidl",
     "//src/sys/lib/moniker",
