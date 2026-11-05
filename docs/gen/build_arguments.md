@@ -653,7 +653,7 @@ a local debugging feature and is not intended for production use.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/params.gni:124
+From //zircon/kernel/params.gni:121
 
 ### check_output_dir_leaks
 
@@ -3601,7 +3601,7 @@ disabled.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/params.gni:132
+From //zircon/kernel/params.gni:129
 
 ### enable_mdns_trace
 
@@ -3931,11 +3931,12 @@ From //src/ui/lib/escher/build_args.gni:11
 
 ### exclude_testonly_syscalls
 
+LINT.IfChange(exclude_testonly_syscalls)
 If true, excludes syscalls with the [testonly] attribute.
 
 **Current value (from the default):** `false`
 
-From //zircon/vdso/vdso.gni:9
+From //zircon/vdso/vdso.gni:10
 
 ### experimental_continuous_per_vmo_attribution_enabled
 
@@ -3944,7 +3945,7 @@ mark.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/params.gni:112
+From //zircon/kernel/params.gni:109
 
 ### experimental_cxx_version
 
@@ -3998,7 +3999,7 @@ when unblocking once we solve races higher in the stack.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/params.gni:120
+From //zircon/kernel/params.gni:117
 
 ### experimental_kernel_abi
 
@@ -4955,14 +4956,6 @@ memory profile.
 **Current value (from the default):** `false`
 
 From //zircon/kernel/switch/BUILD.gn:28
-
-### kernel_no_userabi
-
-Build a kernel with no user-space support, for development only.
-
-**Current value (from the default):** `false`
-
-From //zircon/kernel/params.gni:108
 
 ### kernel_version_string
 
