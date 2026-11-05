@@ -65,7 +65,7 @@ func TestApplyStabilityExoneration(t *testing.T) {
 			},
 		},
 	}
-	structuredCase1ID := structuredCaseTestID(&suiteDetail, &suiteDetail.Cases[0])
+	structuredCase1ID := structuredCaseTestID(resultdb.DetermineScheme(&suiteDetail), &suiteDetail, &suiteDetail.Cases[0])
 
 	tests := []struct {
 		name               string
@@ -508,6 +508,102 @@ func TestApplyStabilityExoneration(t *testing.T) {
 			},
 		},
 		{
+			name:   "multi-attempt target is excluded when any attempt has INFRA_FAIL or failed setup/teardown",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{Name: "host_x64/fail_then_infra", Status: runtests.TestFailure},
+				{Name: "host_x64/fail_then_infra", Status: runtests.TestInfraFailure},
+				{Name: "host_x64/infra_then_fail", Status: runtests.TestInfraFailure},
+				{Name: "host_x64/infra_then_fail", Status: runtests.TestFailure},
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/retry_teardown_fail.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						TeardownSucceeded: boolPtr(true),
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "C", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/retry_teardown_fail.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						TeardownSucceeded: boolPtr(false),
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "C", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+			wantRPCCalled: false,
+			wantTests: []runtests.TestDetails{
+				{Name: "host_x64/fail_then_infra", Status: runtests.TestFailure},
+				{Name: "host_x64/fail_then_infra", Status: runtests.TestInfraFailure},
+				{Name: "host_x64/infra_then_fail", Status: runtests.TestInfraFailure},
+				{Name: "host_x64/infra_then_fail", Status: runtests.TestFailure},
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/retry_teardown_fail.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						TeardownSucceeded: boolPtr(true),
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "C", Status: runtests.TestFailure},
+						},
+					},
+				},
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/retry_teardown_fail.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						TeardownSucceeded: boolPtr(false),
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "S", CaseName: "C", Status: runtests.TestFailure},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "SKIP, EXONERATED, and IsTestingFailureMode entries do not exclude failing attempts",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{Name: "testing_failure_mode/synthetic_check", IsTestingFailureMode: true, Status: runtests.TestSuccess},
+				{Name: "testing_failure_mode/synthetic_fail", IsTestingFailureMode: true, Status: runtests.TestFailure},
+				{Name: "host_x64/skip_then_fail", Status: runtests.TestSkipped},
+				{Name: "host_x64/skip_then_fail", Status: runtests.TestFailure},
+				{Name: "host_x64/exonerated_then_fail", Status: runtests.TestExonerated},
+				{Name: "host_x64/exonerated_then_fail", Status: runtests.TestFailure},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{TestId: "host_x64/skip_then_fail", FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true}},
+				{TestId: "host_x64/exonerated_then_fail", FailureRate: &analysispb.TestVariantStabilityAnalysis_FailureRate{IsMet: true}},
+			},
+			wantRPCCalled: true,
+			wantTests: []runtests.TestDetails{
+				{Name: "testing_failure_mode/synthetic_check", IsTestingFailureMode: true, Status: runtests.TestSuccess},
+				{Name: "testing_failure_mode/synthetic_fail", IsTestingFailureMode: true, Status: runtests.TestFailure},
+				{Name: "host_x64/skip_then_fail", Status: runtests.TestSkipped},
+				{
+					Name:   "host_x64/skip_then_fail",
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+				},
+				{Name: "host_x64/exonerated_then_fail", Status: runtests.TestExonerated},
+				{
+					Name:   "host_x64/exonerated_then_fail",
+					Status: runtests.TestExonerated,
+					TestResult: runtests.TestResult{
+						ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met failure_rate criteria).",
+					},
+					Tags: []build.TestTag{{Key: exonerationFailureRateTagKey, Value: "true"}},
+				},
+			},
+		},
+		{
 			name:   "blocking checkTests skips exoneration while flake checkTests allows it",
 			dryRun: false,
 			inputTests: []runtests.TestDetails{
@@ -696,6 +792,15 @@ func TestLoadExonerationConfigAndDefaultRdbRPC(t *testing.T) {
 	if got := failSummary.Tests[0].Status; got != runtests.TestFailure {
 		t.Errorf("still_failing Status = %v after RPC failure, want FAIL", got)
 	}
+
+	// Verify fail-open error (no panic) if ApplyStabilityExoneration is called directly with an empty host.
+	emptyHostCfg := &ExonerationConfig{Project: "fuchsia"}
+	if err := ApplyStabilityExoneration(context.Background(), emptyHostCfg, failSummary, nil); err == nil {
+		t.Errorf("expected error when LUCIAnalysisHost is empty, got nil")
+	}
+	if got := failSummary.Tests[0].Status; got != runtests.TestFailure {
+		t.Errorf("still_failing Status = %v after empty-host error, want FAIL", got)
+	}
 }
 
 func TestStructuredAndLegacyTestIDs(t *testing.T) {
@@ -717,7 +822,7 @@ func TestStructuredAndLegacyTestIDs(t *testing.T) {
 		},
 	}
 	wantGTestID := `:fuchsia-pkg\://fuchsia.com/pkg\#meta/my_test.cm!gtest::SuiteA#[\!Reserved\:Name]`
-	if got := structuredCaseTestID(gtestDetail, &gtestDetail.Cases[0]); got != wantGTestID {
+	if got := structuredCaseTestID(resultdb.DetermineScheme(gtestDetail), gtestDetail, &gtestDetail.Cases[0]); got != wantGTestID {
 		t.Errorf("structuredCaseTestID(gtest) = %q, want %q", got, wantGTestID)
 	}
 }

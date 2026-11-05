@@ -127,13 +127,24 @@ func isExonerableStatus(status runtests.TestStatus) bool {
 	return runtests.IsFailure(status) && status != runtests.TestExonerated && status != runtests.TestInfraFailure
 }
 
-// testIsInScope excludes synthetic tefmocheck entries (see TODO(b/575894983) in
-// ApplyStabilityExoneration) and suite setup/teardown (*fixture) failures.
+// shouldExcludeTarget reports entries that disqualify all runs of t.Name from
+// exoneration (synthetic tefmocheck entries, recovered retries/multiplied
+// passes, infra failures, and suite setup/teardown crashes).
+// See TODO(b/575894983) in ApplyStabilityExoneration regarding tefmocheck entries.
+func shouldExcludeTarget(t *runtests.TestDetails) bool {
+	return t.IsTestingFailureMode ||
+		t.Status == runtests.TestSuccess ||
+		t.Status == runtests.TestInfraFailure ||
+		(t.SetupSucceeded != nil && !*t.SetupSucceeded) ||
+		(t.TeardownSucceeded != nil && !*t.TeardownSucceeded)
+}
+
+// testIsInScope excludes non-exonerable statuses and targets disqualified by
+// shouldExcludeTarget.
 func testIsInScope(t *runtests.TestDetails) bool {
-	return !t.IsTestingFailureMode &&
-		isExonerableStatus(t.Status) &&
-		(t.SetupSucceeded == nil || *t.SetupSucceeded) &&
-		(t.TeardownSucceeded == nil || *t.TeardownSucceeded)
+	return t.Status != runtests.TestSkipped &&
+		t.Status != runtests.TestExonerated &&
+		!shouldExcludeTarget(t)
 }
 
 func caseIsInScope(tc *runtests.TestCaseResult) bool {
@@ -155,16 +166,14 @@ func structuredDetailTestID(t *runtests.TestDetails) string {
 	return encodeStructuredTestID(t.Name, scheme, fineName, caseName)
 }
 
-func structuredCaseTestID(t *runtests.TestDetails, tc *runtests.TestCaseResult) string {
-	scheme := resultdb.DetermineScheme(t)
+func structuredCaseTestID(scheme string, t *runtests.TestDetails, tc *runtests.TestCaseResult) string {
 	fineName, caseName := resultdb.StructuredCaseIdentifier(scheme, t, tc)
 	return encodeStructuredTestID(t.Name, scheme, fineName, caseName)
 }
 
 // collectFailedTargetsAndTestIDs returns the in-scope failing test targets and
-// their deduplicated ResultDB test IDs. Targets with any passing run in tests
-// are excluded (such as recovered in-task retries or mixed-outcome multiplied
-// runs).
+// their deduplicated ResultDB test IDs. Targets with any run matching
+// shouldExcludeTarget are excluded across all attempts.
 func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bool, []string) {
 	excludedTargets := make(map[string]bool)
 	idsByTarget := make(map[string][]string)
@@ -177,12 +186,8 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 
 	for i := range tests {
 		t := &tests[i]
-		if t.IsTestingFailureMode {
-			continue
-		}
-		if t.Status == runtests.TestSuccess {
+		if shouldExcludeTarget(t) {
 			excludedTargets[t.Name] = true
-			delete(idsByTarget, t.Name)
 			continue
 		}
 		if excludedTargets[t.Name] || !testIsInScope(t) {
@@ -197,10 +202,11 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 			addValidID(t.Name, t.Name)
 			continue
 		}
+		scheme := resultdb.DetermineScheme(t)
 		for j := range t.Cases {
 			tc := &t.Cases[j]
 			if caseIsInScope(tc) {
-				addValidID(t.Name, structuredCaseTestID(t, tc))
+				addValidID(t.Name, structuredCaseTestID(scheme, t, tc))
 				addValidID(t.Name, resultdb.LegacyTestCaseID(t.Name, tc.SuiteName, tc.CaseName))
 			}
 		}
@@ -210,7 +216,7 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 	var testIDs []string
 	seenIDs := make(map[string]bool)
 	for name, ids := range idsByTarget {
-		if len(ids) == 0 || excludedTargets[name] {
+		if excludedTargets[name] {
 			continue
 		}
 		failedTargets[name] = true
@@ -343,6 +349,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 			continue
 		}
 
+		scheme := resultdb.DetermineScheme(t)
 		matchedCases := 0
 		remainingFailedCases := 0
 		for j := range t.Cases {
@@ -351,7 +358,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 				continue
 			}
 			if caseIsInScope(tc) {
-				if tv := cmp.Or(unstable[structuredCaseTestID(t, tc)], unstable[resultdb.LegacyTestCaseID(t.Name, tc.SuiteName, tc.CaseName)]); tv != nil {
+				if tv := cmp.Or(unstable[structuredCaseTestID(scheme, t, tc)], unstable[resultdb.LegacyTestCaseID(t.Name, tc.SuiteName, tc.CaseName)]); tv != nil {
 					matchedCases++
 					applyVerdict(dryRun, &tc.Status, &tc.ExonerationExplanation, &tc.Tags, tv)
 					continue
