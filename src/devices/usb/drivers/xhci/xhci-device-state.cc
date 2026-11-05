@@ -11,7 +11,12 @@ namespace usb_xhci {
 DeviceState::~DeviceState() {
   // Each DeviceState corresponds to one slot. When the device is removed, we should call
   // DisableSlotCommand on the corresponding slot.
-  if (hci_ && hci_->Running() && !disconnecting_) {
+  bool need_disable = false;
+  {
+    fbl::AutoLock _(&transaction_lock_);
+    need_disable = (hci_ != nullptr && slot_ != 0 && !slot_disable_started_);
+  }
+  if (need_disable && hci_->Running()) {
     auto status =
         hci_->RunSynchronously(kPrimaryInterrupter, hci_->DisableSlotCommand(*this).box());
     if (status != ZX_OK && status != ZX_ERR_IO_NOT_PRESENT) {

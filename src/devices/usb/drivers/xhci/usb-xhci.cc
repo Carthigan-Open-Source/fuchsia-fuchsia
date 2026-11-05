@@ -135,7 +135,8 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(uint32_t slot_i
 }
 
 fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(DeviceState& state) {
-  uint8_t port;
+  uint8_t slot = 0;
+  uint8_t port = 0;
   bool connected_to_hub = false;
   {
     fbl::AutoLock _(&state.transaction_lock());
@@ -145,21 +146,44 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(DeviceState& st
       return fpromise::make_error_promise<zx_status_t>(ZX_OK);
     }
     state.Disconnect();
+    if (state.ExchangeSlotDisableStarted()) {
+      // A Disable Slot command has already been issued for this slot.
+      if (!running_) {
+        if (dcbaa_) {
+          dcbaa_[state.GetSlot()] = 0;
+        }
+        return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+      }
+      return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+    }
+    slot = state.GetSlot();
     port = state.GetPort();
-    connected_to_hub = state.GetHubLocked() && state.GetHubLocked()->hub_state != nullptr;
+    // A hub attached directly to a root hub port also has HubInfo, but it still owns the root
+    // port's slot. Only devices downstream of an external hub have a non-zero parent port.
+    connected_to_hub =
+        state.GetHubLocked().has_value() && state.GetHubLocked()->parent_port_number != 0;
   }
+
+  if (!connected_to_hub && port > 0 && port <= port_state_.size() &&
+      GetPortState(port).slot_id == slot) {
+    GetPortState(port).slot_id = 0;
+  }
+  if (!running_) {
+    if (dcbaa_) {
+      dcbaa_[slot] = 0;
+    }
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+  }
+
   DisableSlot cmd;
-  cmd.set_slot(state.GetSlot());
+  cmd.set_slot(slot);
   auto context = command_ring_.AllocateContext();
   if (!context) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE);
   }
-  if (!connected_to_hub) {
-    GetPortState(port).slot_id = 0;
-  }
 
   return SubmitCommand(cmd, std::move(context))
-      .then([this](fpromise::result<TRB*, zx_status_t>& result)
+      .then([this, slot](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
         if (result.is_error()) {
           return fpromise::error(result.error());
@@ -167,9 +191,13 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(DeviceState& st
         TRB* trb = result.value();
         auto completion_event = reinterpret_cast<CommandCompletionEvent*>(trb);
         if (completion_event->CompletionCode() != CommandCompletionEvent::Success) {
-          return fpromise::error(ZX_ERR_BAD_STATE);
+          if (completion_event->CompletionCode() == CommandCompletionEvent::SlotNotEnabledError) {
+            dcbaa_[slot] = 0;
+            return fpromise::ok();
+          }
+          return fpromise::error(ZX_ERR_IO);
         }
-        dcbaa_[completion_event->SlotID()] = 0;
+        dcbaa_[slot] = 0;
         return fpromise::ok();
       })
       .box();
@@ -343,6 +371,9 @@ zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t spee
 }
 
 fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
+  if (slot == 0 || slot > max_slots_) {
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
+  }
   auto state = device_state_[slot - 1];
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
@@ -405,7 +436,24 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
     cb.complete_ok();
     return status;
   });
-  return bridge.consumer.promise().box();
+  return bridge.consumer.promise()
+      .then([this, state](fpromise::result<void, zx_status_t>& result)
+                -> fpromise::promise<void, zx_status_t> {
+        // ResetHci() detaches the DeviceState from the controller, so ~DeviceState cannot disable
+        // the slot. Disable it explicitly so the controller can reuse it.
+        return DisableSlotCommand(*state).then(
+            [result =
+                 std::move(result)](fpromise::result<void, zx_status_t>& disable_result) mutable
+                -> fpromise::result<void, zx_status_t> {
+              if (disable_result.is_error() && disable_result.error() != ZX_ERR_IO_NOT_PRESENT &&
+                  disable_result.error() != ZX_OK) {
+                fdf::warn("DisableSlotCommand failed during DeviceOffline: {}",
+                          zx_status_get_string(disable_result.error()));
+              }
+              return std::move(result);
+            });
+      })
+      .box();
 }
 
 void UsbXhci::CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_t product_id) {
@@ -1084,6 +1132,9 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
   if (!running_) {
     return ZX_OK;
   }
+  if (!IsValidDeviceId(hub_id) || port == 0 || port > std::size(HubInfo{}.port_to_device)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   auto hub_state = device_state_[hub_id];
   if (!hub_state) {
     fdf::error("{} expects that slot is in use. hub_state should not be nullptr", __func__);
@@ -1101,6 +1152,9 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
       return ZX_OK;
     }
     device_id = hub_state->GetHubLocked()->port_to_device[port - 1];
+  }
+  if (!IsValidDeviceId(device_id)) {
+    return ZX_ERR_IO_NOT_PRESENT;
   }
   auto device_state = device_state_[device_id];
   if (!device_state) {
@@ -1144,6 +1198,17 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
     }
   }
   RunUntilIdle();
+  // ResetHci() detaches the DeviceState from the controller, so ~DeviceState cannot disable
+  // the slot. Disable it explicitly so the controller can reuse it.
+  zx_status_t disable_status = RunSynchronously(
+      kPrimaryInterrupter,
+      fpromise::make_promise([this, device_state]() -> fpromise::promise<void, zx_status_t> {
+        return DisableSlotCommand(*device_state);
+      }).box());
+  if (disable_status != ZX_OK && disable_status != ZX_ERR_IO_NOT_PRESENT) {
+    fdf::warn("DisableSlotCommand failed during UsbHciHubDeviceRemoved: {}",
+              zx_status_get_string(disable_status));
+  }
   if (!running_ || !bus_.is_valid()) {
     return ZX_OK;
   }

@@ -9,6 +9,7 @@
 #include <lib/sync/completion.h>
 
 #include <optional>
+#include <utility>
 
 #include "src/devices/usb/drivers/xhci/xhci-endpoint.h"
 #include "src/devices/usb/drivers/xhci/xhci-hub.h"
@@ -41,6 +42,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
     port_ = port;
     hub_ = hub;
     disconnecting_ = false;
+    slot_disable_started_ = false;
   }
 
   // True if the device state has been initialized, false otherwise.
@@ -60,6 +62,11 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   }
 
   bool IsDisconnecting() const __TA_REQUIRES(transaction_lock_) { return disconnecting_; }
+
+  // Marks that a Disable Slot command has been issued for this slot. Returns the previous value.
+  bool ExchangeSlotDisableStarted() __TA_REQUIRES(transaction_lock_) {
+    return std::exchange(slot_disable_started_, true);
+  }
 
   Endpoint& GetEndpoint() __TA_REQUIRES(transaction_lock_) { return tr_; }
 
@@ -135,6 +142,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   fbl::Mutex transaction_lock_;
   std::optional<HubInfo> hub_ __TA_GUARDED(transaction_lock_);
   bool disconnecting_ __TA_GUARDED(transaction_lock_) = false;
+  bool slot_disable_started_ __TA_GUARDED(transaction_lock_) = false;
   Endpoint tr_ __TA_GUARDED(transaction_lock_);
   std::optional<Endpoint> rings_[kMaxEndpoints] __TA_GUARDED(transaction_lock_);
   std::unique_ptr<dma_buffer::PagedBuffer> input_context_ __TA_GUARDED(transaction_lock_);
