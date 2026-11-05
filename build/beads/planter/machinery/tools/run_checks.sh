@@ -180,8 +180,16 @@ MACRO_ATTR_EQUIVALENTS = {
     "inputs": ("compile_data",),
     "libraries": ("deps",),
     "library_deps": ("deps",),
+    "log_settings": ("max_log_severity",),
     "main_source": ("main", "srcs"),
-    "output_name": ("output_name", "binary_name", "idk_name", "crate_name"),
+    "max_severity": ("max_log_severity",),
+    "output_name": (
+        "output_name",
+        "binary_name",
+        "idk_name",
+        "crate_name",
+        "gn_output_name",
+    ),
     "public": ("hdrs",),
     "rustenv": ("rustc_env",),
     "rustflags": ("rustc_flags",),
@@ -191,7 +199,15 @@ MACRO_ATTR_EQUIVALENTS = {
     "sdk_target_name": ("sdk_target_name", "idk_name"),
     "source_root": ("crate_root",),
     "sources": ("srcs",),
+    "test_specs": ("environments", "max_log_severity"),
 }
+
+# Bazel test rules/macros that are implicitly `testonly = True` (excluding
+# `host_py_test`, whose inner `py_binary` inherits `**kwargs` without setting
+# `testonly = True`, and `host_test_data_files`, which is a plain rule).
+IMPLICIT_TESTONLY_BAZEL_RULES = (
+    pcl.BAZEL_TEST_RULES - {"host_py_test", "host_test_data_files"}
+) | {"test_suite"}
 
 # Host-only Starlark macros/rules that apply host constraints internally and do not
 # take explicit `target_compatible_with = HOST_OS_CONSTRAINTS` in BUILD.bazel.
@@ -702,6 +718,8 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                 continue
             if any(a in bt["attrs"] for a in equivs):
                 return (tname, gn_attr, "macro_attr")
+            if gn_attr == "testonly" and bt["rule"] in IMPLICIT_TESTONLY_BAZEL_RULES:
+                return (tname, gn_attr, "macro_attr")
             # fx_component / fx_test_component delegates component_name and manifest to
             # its referenced compiled_manifest (fx_component_manifest) target.
             cm_node = bt.get("keywords", {}).get("compiled_manifest")
@@ -732,6 +750,26 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                 )
             ):
                 return (tname, gn_attr, "companion_manifest")
+            # Unrolled fx_package test packages delegate environments / max_log_severity
+            # to their paired fx_test(package = ":<tname>") target.
+            if (
+                gn_attr in ("environments", "log_settings", "max_severity", "test_specs")
+                and bt.get("rule") == "fx_package"
+            ):
+                pkg_refs = {f":{tname}", tname}
+                if pkg_rel:
+                    pkg_refs.add(f"//{pkg_rel}:{tname}")
+                for t_bt in bz_targets:
+                    if t_bt.get("rule") != "fx_test":
+                        continue
+                    pkg_node = t_bt.get("keywords", {}).get("package")
+                    if (
+                        isinstance(pkg_node, ast.Constant)
+                        and isinstance(pkg_node.value, str)
+                        and pkg_node.value in pkg_refs
+                        and any(a in t_bt["attrs"] for a in equivs)
+                    ):
+                        return (tname, gn_attr, "macro_attr")
             span_first, span_end = _bazel_target_lines_with_leading_comments(lines, bt)
             for raw_ln in lines[span_first:span_end]:
                 om = ow_var_re.search(raw_ln)
