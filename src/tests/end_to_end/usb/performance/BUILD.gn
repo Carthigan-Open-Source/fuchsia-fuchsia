@@ -92,7 +92,7 @@ _zero_function_throughput_common = {
 
   # This test drives the DUT's USB peripheral from the host, so it can only
   # run on Iris devices hosted by a Fuchsia cell.
-  environments = [ iris_cell_env ]
+  environments = [ iris_env ]
 }
 
 python_perf_test("zero_function_throughput_test") {

@@ -294,20 +294,6 @@ fx_test_environment(
     visibility = ["//visibility:public"],
 )
 
-# Iris devices that are hosted by a LattePanda Sigma "Fuchsia cell". Use this
-# instead of `:iris_env` for tests that require a cell testbed.
-fx_test_environment(
-    name = "iris_cell_env",
-    dimensions = {
-        "device_type": device_types.iris,
-        "host_device_type": host_device_types.lattepanda_sigma_cell,
-    },
-    visibility = [
-        "//src/tests:__subpackages__",
-        "//vendor/google:__subpackages__",
-    ],
-)
-
 fx_test_environment(
     name = "luis_env",
     dimensions = {"device_type": device_types.luis},
