@@ -910,7 +910,7 @@ impl SocketOps for UnixSocket {
                 SO_SNDBUF => {
                     let requested_capacity: socklen_t = optval.read(current_task)?;
                     // See StreamUnixSocketPairTest.SetSocketSendBuf for why we multiply by 2 here.
-                    self.set_send_capacity(requested_capacity as usize * 2);
+                    self.set_send_capacity((requested_capacity as usize).saturating_mul(2));
                 }
                 SO_RCVBUF => {
                     let requested_capacity: socklen_t = optval.read(current_task)?;

@@ -833,12 +833,13 @@ fn sendmsg_internal_with_header(
             CMsgHdrPtr::new(current_task, (message_header.control + next_message_offset)?);
         let cmsg = current_task.read_multi_arch_object(cmsg_ref)?;
         // If the message header is not long enough to fit the required fields of the
-        // control data, return EINVAL.
-        if (cmsg.cmsg_len as usize) < header_size {
+        // control data, or exceeds the remaining control buffer, return EINVAL.
+        let cmsg_len = cmsg.cmsg_len as usize;
+        if cmsg_len < header_size || cmsg_len > space {
             return error!(EINVAL);
         }
 
-        let data_size = std::cmp::min(cmsg.cmsg_len as usize - header_size, space);
+        let data_size = cmsg_len - header_size;
         let next_data_offset = next_message_offset + header_size;
         let data = current_task
             .read_memory_to_vec((message_header.control + next_data_offset)?, data_size)?;

@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -24,6 +25,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <thread>
@@ -2915,6 +2917,74 @@ TEST(SocketCrossFamilyTest, CrossFamilyBindConnectSendto) {
                        sizeof(addr_ipv4)),
                 SyscallFailsWithErrno(EOPNOTSUPP));
   }
+}
+
+TEST(UnixSocket, SendmsgCmsgLenExceedsControllenAtGuardPage) {
+  int fds[2] = {-1, -1};
+  ASSERT_THAT(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds), SyscallSucceeds());
+  fbl::unique_fd sender(fds[0]);
+  fbl::unique_fd receiver(fds[1]);
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* mapping =
+      mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
+  auto unmap = fit::defer([mapping, page_size] { munmap(mapping, 2 * page_size); });
+
+  auto* bytes = static_cast<uint8_t*>(mapping);
+  ASSERT_THAT(mprotect(bytes + page_size, page_size, PROT_NONE), SyscallSucceeds());
+
+  // Place cmsghdr flush against the PROT_NONE guard page with cmsg_len extending past
+  // msg_controllen into the unmapped page. The kernel must reject cmsg_len > msg_controllen with
+  // EINVAL rather than reading past msg_controllen and faulting with EFAULT.
+  auto* cmsg = reinterpret_cast<cmsghdr*>(bytes + page_size - sizeof(cmsghdr));
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = sizeof(cmsghdr) + page_size;
+
+  char payload = 'x';
+  iovec iov = {
+      .iov_base = &payload,
+      .iov_len = sizeof(payload),
+  };
+  msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cmsg;
+  msg.msg_controllen = sizeof(cmsghdr);
+
+  EXPECT_THAT(sendmsg(sender.get(), &msg, 0), SyscallFailsWithErrno(EINVAL));
+
+  cmsg->cmsg_len = std::numeric_limits<decltype(cmsg->cmsg_len)>::max();
+  EXPECT_THAT(sendmsg(sender.get(), &msg, 0), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(SocketTest, ExtremeSndbufAndRcvbufValuesDoNotOverflow) {
+  auto check_socket = [](fbl::unique_fd fd) {
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    const int extreme_values[] = {
+        -1,
+        std::numeric_limits<int>::min(),
+        std::numeric_limits<int>::max(),
+        0x40000000,
+    };
+    for (int opt : {SO_SNDBUF, SO_RCVBUF}) {
+      for (int val : extreme_values) {
+        EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, opt, &val, sizeof(val)), SyscallSucceeds())
+            << "opt=" << opt << " val=" << val;
+        int actual = 0;
+        socklen_t actual_len = sizeof(actual);
+        ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, opt, &actual, &actual_len), SyscallSucceeds());
+        EXPECT_GT(actual, 0);
+      }
+    }
+  };
+
+  int unix_pair[2] = {-1, -1};
+  ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, unix_pair), SyscallSucceeds());
+  fbl::unique_fd unix_peer(unix_pair[1]);
+  check_socket(fbl::unique_fd(unix_pair[0]));
+  check_socket(fbl::unique_fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)));
 }
 
 }  // namespace
