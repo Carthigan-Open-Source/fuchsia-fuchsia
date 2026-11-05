@@ -5,7 +5,8 @@
 use crate::arch::task::handle_hardware_exception;
 use crate::execution::{CreateDuringShutdown, TaskInfo, create_zircon_process};
 use crate::mm::{
-    DumpPolicy, MappingAccess, MemoryAccessor, MemoryAccessorExt, MemoryManager, TaskMemoryAccessor,
+    CompareExchangeResult, DumpPolicy, MappingAccess, MemoryAccessor, MemoryAccessorExt,
+    MemoryManager, TaskMemoryAccessor,
 };
 use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, StopState};
 use crate::security;
@@ -1472,7 +1473,7 @@ impl CurrentTask {
     // Notify all futexes in robust list.  The robust list is in user space, so we
     // are very careful about walking it, and there are a lot of quiet returns if
     // we fail to walk it.
-    // TODO(https://fxbug.dev/42079081): This only sets the FUTEX_OWNER_DIED bit; it does
+    // TODO(https://fxbug.dev/297374796): This only sets the FUTEX_OWNER_DIED bit; it does
     // not wake up a waiter.
     pub fn notify_robust_list(&self) {
         let task_state = self.write();
@@ -1517,16 +1518,16 @@ impl CurrentTask {
                 log_error!("Asked to notify robust list futexes in system task.");
                 return;
             };
-            let futex = if let Ok(futex) = mm.atomic_load_u32_relaxed(futex_addr) {
-                futex
-            } else {
+            let Ok(mut futex) = mm.atomic_load_u32_relaxed(futex_addr) else {
                 return;
             };
 
-            if (futex & FUTEX_TID_MASK) as i32 == self.tid.id {
+            while (futex & FUTEX_TID_MASK) as i32 == self.tid.id {
                 let owner_died = FUTEX_OWNER_DIED | futex;
-                if mm.atomic_store_u32_relaxed(futex_addr, owner_died).is_err() {
-                    return;
+                match mm.atomic_compare_exchange_weak_u32_acq_rel(futex_addr, futex, owner_died) {
+                    CompareExchangeResult::Success => break,
+                    CompareExchangeResult::Stale { observed } => futex = observed,
+                    CompareExchangeResult::Error(_) => return,
                 }
             }
             curr_ptr = curr.next;
