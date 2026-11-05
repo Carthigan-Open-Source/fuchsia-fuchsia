@@ -95,15 +95,33 @@ struct BuiltTracepoint {
   ExecutionScope scope;
 };
 
+Err ValidateSpecIntegerBounds(const dap::ZxdbTracepointSpec& dap_spec) {
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+  constexpr int64_t kMaxUint32 = std::numeric_limits<uint32_t>::max();
+
+  if (dap_spec.line.has_value() && (*dap_spec.line <= 0 || *dap_spec.line > kMaxInt)) {
+    return Err("Line number must be between 1 and INT_MAX.");
+  }
+  if (dap_spec.max_matching_frames.has_value() &&
+      (*dap_spec.max_matching_frames <= 0 || *dap_spec.max_matching_frames > kMaxUint32)) {
+    return Err("Tracepoint maxMatchingFrames must be a positive 32-bit integer.");
+  }
+  if (dap_spec.max_hits.has_value() &&
+      (*dap_spec.max_hits <= 0 || *dap_spec.max_hits > kMaxUint32)) {
+    return Err("maxHits must be a positive 32-bit integer.");
+  }
+  if (dap_spec.watch.has_value() && dap_spec.watch->byte_size.has_value() &&
+      (*dap_spec.watch->byte_size <= 0 || *dap_spec.watch->byte_size > kMaxUint32)) {
+    return Err("watch byteSize must be a positive 32-bit integer.");
+  }
+  return Err();
+}
+
 ErrOr<AssignedClientIds> AssignAndValidateClientIds(
     const dap::array<dap::ZxdbTracepointSpec>& specs,
     const std::map<int64_t, fxl::WeakPtr<Tracepoint>>& existing) {
+  constexpr int64_t kMaxId = std::numeric_limits<int64_t>::max();
   int64_t next_id = 1;
-  for (const auto& [cid, _] : existing) {
-    if (cid >= next_id) {
-      next_id = cid + 1;
-    }
-  }
 
   AssignedClientIds result;
   result.assigned_ids.reserve(specs.size());
@@ -113,38 +131,34 @@ ErrOr<AssignedClientIds> AssignAndValidateClientIds(
       if (*dap_spec.id <= 0) {
         return Err("Tracepoint id must be positive.");
       }
+      if (*dap_spec.id == kMaxId) {
+        return Err("Tracepoint id exceeds maximum supported value.");
+      }
       if (!result.incoming_ids.insert(*dap_spec.id).second) {
         return Err("Duplicate tracepoint id in zxdb.SetTracepoints request.");
       }
       next_id = std::max(next_id, *dap_spec.id + 1);
     }
-
-    if (dap_spec.line.has_value() && *dap_spec.line <= 0) {
-      return Err("Line number must be positive.");
-    }
-    if (dap_spec.max_matching_frames.has_value() && *dap_spec.max_matching_frames <= 0) {
-      return Err("Tracepoint maxMatchingFrames must be a positive integer.");
-    }
-    if (dap_spec.max_hits.has_value() && *dap_spec.max_hits <= 0) {
-      return Err("maxHits must be positive.");
-    }
-    if (dap_spec.watch.has_value() && dap_spec.watch->byte_size.has_value() &&
-        *dap_spec.watch->byte_size <= 0) {
-      return Err("watch byteSize must be positive.");
+    if (Err err = ValidateSpecIntegerBounds(dap_spec); err.has_error()) {
+      return err;
     }
   }
 
   for (const auto& dap_spec : specs) {
     if (dap_spec.id.has_value()) {
       result.assigned_ids.push_back(*dap_spec.id);
-    } else {
-      while (existing.contains(next_id) || result.incoming_ids.contains(next_id)) {
-        next_id++;
-      }
-      result.assigned_ids.push_back(next_id);
-      result.incoming_ids.insert(next_id);
+      continue;
+    }
+    while (next_id < kMaxId &&
+           (existing.contains(next_id) || result.incoming_ids.contains(next_id))) {
       next_id++;
     }
+    if (next_id == kMaxId) {
+      return Err("Exhausted available tracepoint client IDs.");
+    }
+    result.assigned_ids.push_back(next_id);
+    result.incoming_ids.insert(next_id);
+    next_id++;
   }
 
   return result;

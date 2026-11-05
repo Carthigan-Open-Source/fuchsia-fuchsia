@@ -5,6 +5,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h"
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -326,17 +327,65 @@ TEST_F(RequestTracepointTest, InvalidDataIdInputsReturnUnverifiedInfo) {
   }
 }
 
-TEST_F(RequestTracepointTest, NonPositiveRequestIntegersReturnDapError) {
+TEST_F(RequestTracepointTest, NonPositiveAndOverflowRequestIntegersReturnDapError) {
   InitializeDebugging();
 
+  constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+  constexpr int64_t kOverInt = kMaxInt + 1;
+  constexpr int64_t kMaxUint32 = std::numeric_limits<uint32_t>::max();
+  constexpr int64_t kOverUint32 = kMaxUint32 + 1;
+
   EXPECT_TRUE(SendSetTracepoints({{.id = 0, .function = "F"}}).error);
+  EXPECT_TRUE(SendSetTracepoints({{.id = kMaxInt64, .function = "F"}}).error);
   EXPECT_TRUE(SendSetTracepoints({{.file = "foo.cc", .line = 0}}).error);
+  EXPECT_TRUE(SendSetTracepoints({{.file = "foo.cc", .line = kOverInt}}).error);
   EXPECT_TRUE(SendSetTracepoints({{.function = "F", .max_matching_frames = 0}}).error);
+  EXPECT_TRUE(SendSetTracepoints({{.function = "F", .max_matching_frames = kOverUint32}}).error);
   EXPECT_TRUE(SendSetTracepoints({{.function = "F", .max_hits = 0}}).error);
+  EXPECT_TRUE(SendSetTracepoints({{.function = "F", .max_hits = kOverUint32}}).error);
 
   dap::ZxdbTracepointSpec zero_watch;
   zero_watch.watch = dap::ZxdbTracepointWatchSpec{.address = 0x1000, .byte_size = 0};
   EXPECT_TRUE(SendSetTracepoints({zero_watch}).error);
+
+  dap::ZxdbTracepointSpec over_watch;
+  over_watch.watch = dap::ZxdbTracepointWatchSpec{.address = 0x1000, .byte_size = kOverUint32};
+  EXPECT_TRUE(SendSetTracepoints({over_watch}).error);
+
+  // Exact upper bounds succeed.
+  auto got_bounds = SendSetTracepoints({{.file = "foo.cc",
+                                         .line = kMaxInt,
+                                         .max_matching_frames = kMaxUint32,
+                                         .max_hits = kMaxUint32}});
+  ASSERT_FALSE(got_bounds.error);
+  ASSERT_EQ(got_bounds.response.tracepoints.size(), 1u);
+  ASSERT_TRUE(got_bounds.response.tracepoints[0].max_matching_frames.has_value());
+  EXPECT_EQ(*got_bounds.response.tracepoints[0].max_matching_frames, kMaxUint32);
+  EXPECT_EQ(got_bounds.response.tracepoints[0].max_hits, kMaxUint32);
+}
+
+TEST_F(RequestTracepointTest, AutoAssignNeverStoresInt64MaxId) {
+  InitializeDebugging();
+
+  constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+
+  // The second spec would be auto-assigned INT64_MAX, so the request fails without storing it.
+  EXPECT_TRUE(
+      SendSetTracepoints({{.id = kMaxInt64 - 1, .function = "F"}, {.function = "G"}}).error);
+
+  // Storing id = INT64_MAX - 1 succeeds, and a subsequent replacement request with an un-ID'd
+  // tracepoint reclaims id 1 rather than exhausting the ID space.
+  auto got = SendSetTracepoints({{.id = kMaxInt64 - 1, .function = "F"}});
+  EXPECT_FALSE(got.error);
+  ASSERT_EQ(got.response.tracepoints.size(), 1u);
+
+  auto got_replace = SendSetTracepoints({{.function = "G"}});
+  ASSERT_FALSE(got_replace.error);
+  ASSERT_EQ(got_replace.response.tracepoints.size(), 1u);
+  EXPECT_EQ(got_replace.response.tracepoints[0].id, 1);
+
+  EXPECT_FALSE(SendSetTracepoints({}).error);
 }
 
 TEST_F(RequestTracepointTest, RawBacktraceImpliesBacktrace) {
