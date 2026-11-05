@@ -73,7 +73,8 @@ impl MerkleVerifier {
 
     /// Verifies aligned, zero-padded data against the Merkle tree.
     ///
-    /// The buffer length (`data.len()`) must be a multiple of 4096 bytes.
+    /// The buffer length (`data.len()`) must be a multiple of 4096 bytes and must not extend into
+    /// blocks beyond `unaligned_len` (`data.len() <= unaligned_len.next_multiple_of(BLOCK_SIZE)`).
     /// `unaligned_len` specifies the actual valid data length within the buffer
     /// (`0 < unaligned_len <= data.len()`).
     /// Any buffer bytes beyond `unaligned_len` up to `data.len()` MUST be zeroed for verification
@@ -87,22 +88,27 @@ impl MerkleVerifier {
         unaligned_len: usize,
     ) -> Result<(), Status> {
         let len = data.len();
-        let ending = len.checked_add(offset).ok_or(Status::INVALID_ARGS)?;
+        len.checked_add(offset).ok_or(Status::INVALID_ARGS)?;
         if !offset.is_multiple_of(BLOCK_SIZE)
             || !len.is_multiple_of(4096)
             || unaligned_len == 0
             || unaligned_len > len
+            || len.div_ceil(BLOCK_SIZE) > unaligned_len.div_ceil(BLOCK_SIZE)
         {
             return Err(Status::INVALID_ARGS);
         }
-        if ending.div_ceil(BLOCK_SIZE) > self.hashes.len() {
+        let ending = offset + unaligned_len;
+        let hash_end_index = ending.div_ceil(BLOCK_SIZE);
+        if (!ending.is_multiple_of(BLOCK_SIZE) && hash_end_index != self.hashes.len())
+            || hash_end_index > self.hashes.len()
+        {
             return Err(Status::INVALID_ARGS);
         }
 
         for (i, block) in data.chunks(BLOCK_SIZE).enumerate() {
             let block_buffer_len = block.len();
             let block_unaligned_len =
-                std::cmp::min(block_buffer_len, unaligned_len.saturating_sub(i * BLOCK_SIZE));
+                std::cmp::min(block_buffer_len, unaligned_len - i * BLOCK_SIZE);
             let hash = hash_block_aligned(
                 (offset + i * BLOCK_SIZE) as u64,
                 block,
@@ -267,7 +273,8 @@ impl ReadSizedMerkleVerifier {
 
     /// Verifies aligned, zero-padded data against the Merkle tree.
     ///
-    /// The buffer length (`data.len()`) must be a multiple of 4096 bytes.
+    /// The buffer length (`data.len()`) must be a multiple of 4096 bytes and must not extend into
+    /// blocks beyond `unaligned_len` (`data.len() <= unaligned_len.next_multiple_of(BLOCK_SIZE)`).
     /// `unaligned_len` specifies the actual valid data length within the buffer
     /// (`0 < unaligned_len <= data.len()`).
     /// Any buffer bytes beyond `unaligned_len` up to `data.len()` MUST be zeroed for verification
@@ -281,15 +288,17 @@ impl ReadSizedMerkleVerifier {
         unaligned_len: usize,
     ) -> Result<(), Status> {
         let len = data.len();
-        let end = offset.checked_add(len).ok_or(Status::INVALID_ARGS)?;
+        offset.checked_add(len).ok_or(Status::INVALID_ARGS)?;
         if !offset.is_multiple_of(self.read_size)
             || !len.is_multiple_of(4096)
             || unaligned_len == 0
             || unaligned_len > len
+            || len.div_ceil(BLOCK_SIZE) > unaligned_len.div_ceil(BLOCK_SIZE)
         {
             return Err(Status::INVALID_ARGS);
         }
 
+        let end = offset + unaligned_len;
         let hash_start_index = offset / self.read_size;
         let hash_end_index = end.div_ceil(self.read_size);
 
@@ -303,17 +312,17 @@ impl ReadSizedMerkleVerifier {
 
         let hashes_per_hash = self.read_size / BLOCK_SIZE;
         for (i, chunk) in data.chunks(self.read_size).enumerate() {
-            let block_base_offset = offset + i * self.read_size;
+            let chunk_offset = i * self.read_size;
+            let block_base_offset = offset + chunk_offset;
+            let chunk_unaligned_len = std::cmp::min(self.read_size, unaligned_len - chunk_offset);
             let hash = hash_hashes(
                 hashes_per_hash,
                 self.bytes_per_hash,
                 hash_start_index + i,
                 chunk.chunks(BLOCK_SIZE).enumerate().map(|(j, block)| {
                     let block_buffer_len = block.len();
-                    let block_unaligned_len = std::cmp::min(
-                        block_buffer_len,
-                        unaligned_len.saturating_sub(i * self.read_size + j * BLOCK_SIZE),
-                    );
+                    let block_unaligned_len =
+                        std::cmp::min(block_buffer_len, chunk_unaligned_len - j * BLOCK_SIZE);
                     hash_block_aligned(
                         (block_base_offset + j * BLOCK_SIZE) as u64,
                         block,
@@ -848,6 +857,149 @@ mod tests {
         let unaligned_buf = [0u8; 100];
         assert_matches!(
             verifier.verify_aligned(0, PtrByteSlice::from(&unaligned_buf[..]), 100),
+            Err(Status::INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn test_verify_aligned_block_bounds_and_non_final_alignment() {
+        const READ_SIZE: usize = 16 * 1024;
+        for page_size in [4096, 16 * 1024, 64 * 1024] {
+            for size in [1, 100, 4096, 8192, 8193, 20000] {
+                let data = create_data(size);
+                let (root, leaf_hashes) = MerkleRootBuilder::new(Vec::new()).complete(&data);
+                let verifier = MerkleVerifier::new(root, leaf_hashes.into_boxed_slice()).unwrap();
+                let read_sized_verifier =
+                    ReadSizedMerkleVerifier::new(verifier.clone(), READ_SIZE).unwrap();
+
+                let buffer_len = size.next_multiple_of(page_size);
+                let mut buf = vec![0u8; buffer_len];
+                buf[..size].copy_from_slice(&data);
+
+                let verify_len = std::cmp::min(buffer_len, size.next_multiple_of(BLOCK_SIZE));
+                assert_matches!(
+                    verifier.verify_aligned(0, PtrByteSlice::from(&buf[..verify_len]), size),
+                    Ok(())
+                );
+                assert_matches!(
+                    read_sized_verifier.verify_aligned(
+                        0,
+                        PtrByteSlice::from(&buf[..verify_len]),
+                        size
+                    ),
+                    Ok(())
+                );
+
+                if size < verify_len {
+                    for dirty_idx in [size, verify_len - 1] {
+                        let mut dirty_buf = buf.clone();
+                        dirty_buf[dirty_idx] = 0x5A;
+                        assert_matches!(
+                            verifier.verify_aligned(
+                                0,
+                                PtrByteSlice::from(&dirty_buf[..verify_len]),
+                                size
+                            ),
+                            Err(Status::IO_DATA_INTEGRITY)
+                        );
+                        assert_matches!(
+                            read_sized_verifier.verify_aligned(
+                                0,
+                                PtrByteSlice::from(&dirty_buf[..verify_len]),
+                                size
+                            ),
+                            Err(Status::IO_DATA_INTEGRITY)
+                        );
+                    }
+                }
+
+                // Buffers extending into blocks beyond `size.next_multiple_of(BLOCK_SIZE)` must be
+                // rejected with `INVALID_ARGS` rather than panicking in `hash_block_aligned`.
+                if buffer_len > verify_len {
+                    assert_matches!(
+                        verifier.verify_aligned(0, PtrByteSlice::from(&buf[..]), size),
+                        Err(Status::INVALID_ARGS)
+                    );
+                    assert_matches!(
+                        read_sized_verifier.verify_aligned(0, PtrByteSlice::from(&buf[..]), size),
+                        Err(Status::INVALID_ARGS)
+                    );
+                }
+            }
+        }
+
+        // Non-zero-offset tail reads must accept buffers clamped to `tail_len.next_multiple_of(BLOCK_SIZE)`
+        // and reject buffers extending into extra blocks.
+        let data = create_data(20_000);
+        let (root, leaf_hashes) = MerkleRootBuilder::new(Vec::new()).complete(&data);
+        let verifier = MerkleVerifier::new(root, leaf_hashes.into_boxed_slice()).unwrap();
+        let read_sized_verifier =
+            ReadSizedMerkleVerifier::new(verifier.clone(), READ_SIZE).unwrap();
+        let tail_len = data.len() - READ_SIZE;
+        let tail_verify_len = tail_len.next_multiple_of(BLOCK_SIZE);
+        let mut tail_buf_64k = vec![0u8; 64 * 1024];
+        tail_buf_64k[..tail_len].copy_from_slice(&data[READ_SIZE..]);
+        assert_matches!(
+            verifier.verify_aligned(
+                READ_SIZE,
+                PtrByteSlice::from(&tail_buf_64k[..tail_verify_len]),
+                tail_len
+            ),
+            Ok(())
+        );
+        assert_matches!(
+            read_sized_verifier.verify_aligned(
+                READ_SIZE,
+                PtrByteSlice::from(&tail_buf_64k[..tail_verify_len]),
+                tail_len
+            ),
+            Ok(())
+        );
+        assert_matches!(
+            verifier.verify_aligned(READ_SIZE, PtrByteSlice::from(&tail_buf_64k[..]), tail_len),
+            Err(Status::INVALID_ARGS)
+        );
+        assert_matches!(
+            read_sized_verifier.verify_aligned(
+                READ_SIZE,
+                PtrByteSlice::from(&tail_buf_64k[..]),
+                tail_len
+            ),
+            Err(Status::INVALID_ARGS)
+        );
+
+        // Non-final unaligned `unaligned_len` must return INVALID_ARGS, even if leaf 0 is forged.
+        let data = create_data(READ_SIZE + 20);
+        let (root, leaf_hashes) = MerkleRootBuilder::new(Vec::new()).complete(&data);
+        let verifier = MerkleVerifier::new(root, leaf_hashes.clone().into_boxed_slice()).unwrap();
+        let read_sized_verifier =
+            ReadSizedMerkleVerifier::new(verifier.clone(), READ_SIZE).unwrap();
+        let mut buf = vec![0u8; READ_SIZE];
+        buf[..BLOCK_SIZE + 100].copy_from_slice(&data[..BLOCK_SIZE + 100]);
+        assert_matches!(
+            verifier.verify_aligned(0, PtrByteSlice::from(&buf[..BLOCK_SIZE]), 100),
+            Err(Status::INVALID_ARGS)
+        );
+        assert_matches!(
+            verifier.verify_aligned(0, PtrByteSlice::from(&buf[..]), 100),
+            Err(Status::INVALID_ARGS)
+        );
+        assert_matches!(
+            read_sized_verifier.verify_aligned(0, PtrByteSlice::from(&buf[..]), BLOCK_SIZE + 100),
+            Err(Status::INVALID_ARGS)
+        );
+
+        let mut forged_hashes = leaf_hashes;
+        forged_hashes[0] = hash_block(&data[..100], 0);
+        let forged_root = rebuild_root(&forged_hashes);
+        let forged_verifier =
+            MerkleVerifier::new(forged_root, forged_hashes.into_boxed_slice()).unwrap();
+        assert_matches!(
+            forged_verifier.verify(BLOCK_SIZE, &data[BLOCK_SIZE..BLOCK_SIZE * 2]),
+            Ok(())
+        );
+        assert_matches!(
+            forged_verifier.verify_aligned(0, PtrByteSlice::from(&buf[..BLOCK_SIZE]), 100),
             Err(Status::INVALID_ARGS)
         );
     }

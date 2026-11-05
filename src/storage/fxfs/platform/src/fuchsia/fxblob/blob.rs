@@ -18,7 +18,7 @@ use delivery_blob::compression::CompressionInfo;
 use fidl_fuchsia_feedback::{Annotation, Attachment, CrashReport};
 use fidl_fuchsia_mem::Buffer as MemBuffer;
 use fuchsia_component_client::connect_to_protocol;
-use fuchsia_merkle::{Hash, MerkleVerifier, ReadSizedMerkleVerifier};
+use fuchsia_merkle::{BLOCK_SIZE, Hash, MerkleVerifier, ReadSizedMerkleVerifier};
 use futures::{StreamExt, TryStreamExt, try_join};
 use fxfs::blob_metadata::{BlobMetadata, FxfsBlobMetadataExt};
 use fxfs::errors::FxfsError;
@@ -587,9 +587,11 @@ impl PagerBacked for FxBlob {
             // TODO(https://fxbug.dev/42073035): This should be offloaded to the kernel at which
             // point we can delete this.
             fxfs_trace::duration!("blob-verify", "len" => unaligned_bytes);
+            let verify_len =
+                std::cmp::min(buffer.len(), unaligned_bytes.next_multiple_of(BLOCK_SIZE));
             pager_state.merkle_verifier.verify_aligned(
                 range.start as usize,
-                buffer.as_ptr_slice().subslice(0..buffer.len()),
+                buffer.as_ptr_slice().subslice(0..verify_len),
                 unaligned_bytes,
             )?;
         }
