@@ -30,6 +30,7 @@ bringup_platform_aib_names = [
     "driver_framework_common",
     "driver_framework_rust",
     "driver_framework_no_instrumentation",
+    "no_full_drivers",
 
     # Power
     "legacy_power_framework",

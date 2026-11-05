@@ -366,7 +366,7 @@
                 source_name: "fuchsia.component.resolution.Resolver-full",
                 capability: "protocol",
                 target_monikers: [
-                    "/bootstrap/full_resolver",
+                    "/bootstrap/driver_index",
                     "/core/test_manager",
                     "/core/testing/component-framework-tests:**",
                     "/core/testing/test-arch-tests:**",

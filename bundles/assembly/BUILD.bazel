@@ -2460,11 +2460,6 @@ assembly_input_bundle(
     auto_include_in = [
         "standard::eng",
     ],
-    base_packages = [
-        # Needed to resolve driver components from "full" packages
-        "//src/sys/loopback_resolver:loopback_resolver_pkg",
-    ],
-    # Needed to resolve driver components from "full" packages
     cache_packages = [
         # Backend for ffx process command.
         "//bundles/assembly/bazel_inputs/src/developer/process_explorer:process_explorer_package",
@@ -2898,6 +2893,15 @@ assembly_input_bundle(
     ],
     bootstrap_shards = [
         "//src/devices/bin/driver_framework:meta/full_drivers.bootstrap_shard.cml",
+    ],
+)
+
+# Disables Full Package Driver Support
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "no_full_drivers",
+    bootstrap_shards = [
+        "//src/devices/bin/driver_framework:meta/no_full_drivers.bootstrap_shard.cml",
     ],
 )
 

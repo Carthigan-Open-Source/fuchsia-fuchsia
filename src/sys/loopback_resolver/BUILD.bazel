@@ -8,7 +8,6 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
-load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -51,11 +50,4 @@ fx_component(
         "//src/sys/component_manager/tests/lifecycle_benchmark:__pkg__",
     ],
     deps = [":loopback_resolver_packaged_bin"],
-)
-
-fx_package(
-    name = "loopback_resolver_pkg",
-    package_name = "loopback_resolver",
-    components = [":component"],
-    visibility = ["//bundles/assembly:__subpackages__"],
 )

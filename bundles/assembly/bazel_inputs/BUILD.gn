@@ -1025,6 +1025,10 @@ group("full_drivers") {
   deps = []
 }
 
+group("no_full_drivers") {
+  deps = []
+}
+
 group("starnix_support") {
   deps =
       [ "//bundles/assembly/bazel_inputs/src/starnix/runner:starnix_package" ]

@@ -335,17 +335,6 @@
                 ],
             },
             {
-                // We restrict access to component.resolution.Resolver because it gives direct
-                // access to executable package handles.
-                source_moniker: "/bootstrap/full_resolver",
-                source: "component",
-                source_name: "fuchsia.component.resolution.Resolver",
-                capability: "protocol",
-                target_monikers: [
-                    "/bootstrap/driver_index",
-                ],
-            },
-            {
                 source_moniker: "/core/lowpanservice",
                 source: "component",
                 source_name: "fuchsia.factory.lowpan.FactoryLookup",
