@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 exports_files(
     ["tmp_storage.shard.cml"],
     visibility = [
+        "//examples/components/storage:__pkg__",
         "//examples/tests/rust:__pkg__",
         "//src/connectivity/bluetooth/core/bt-gap:__pkg__",
         "//src/diagnostics/lib/sampler-config:__pkg__",

@@ -12,6 +12,7 @@ test_suite(
     tests = [
         "//examples/components/dictionaries:dictionary-examples_test",
         "//examples/components/dynamic:tests_test",
+        "//examples/components/storage:unittest_package_test",
         "//examples/cpp/synchronization_checker:cpp-examples-synchronization-checker-test",
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
         "//examples/fidl/calculator/cpp/client:calculator-client-cpp-parser-unittests",
