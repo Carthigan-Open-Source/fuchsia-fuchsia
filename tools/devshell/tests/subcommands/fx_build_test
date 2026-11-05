@@ -505,6 +505,8 @@ TEST_fx-build-with-bazel-host-label() {
     setup_build_test
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT "${fx}" build --host @//src/foo ">" stdout.txt
+    # Targets without @gn_targets dependencies should not invoke Ninja.
+    BT_EXPECT_FAIL grep -q "ninja" stdout.txt
     # Verify that the command reached the end of the stack with correct flags.
     BT_EXPECT grep -q "bazel" stdout.txt
     BT_EXPECT grep -q "build" stdout.txt
@@ -539,13 +541,33 @@ TEST_fx-build-with-bazel-label-with-config-host() {
     export FX_BUILD_DRY_RUN=1
     # Unlike GN --toolchain options, --config can appear after the Bazel label.
     BT_EXPECT "${fx}" build @//src/foo --config=host ">" stdout.txt
+    # Targets without @gn_targets dependencies should not invoke Ninja.
+    BT_EXPECT_FAIL grep -q "ninja" stdout.txt
     BT_EXPECT grep -q "bazel" stdout.txt
     BT_EXPECT grep -q "build" stdout.txt
     BT_EXPECT grep -q -e "--config=host" stdout.txt
-    BT_EXPECT grep -q -e "--override_repository=gn_targets+=.*/build/bazel/local_repositories/empty_gn_targets" stdout.txt
+    BT_EXPECT grep -q -e "--override_repository=gn_targets+=.*/build/bazel/tests_json.gn_targets" stdout.txt
     BT_EXPECT grep -q -e "@//src/foo" stdout.txt
     # Only device test packages are exported.
     BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/bazel_test_packages.calls"
+}
+
+TEST_fx-build-with-bazel-host-label-with-gn-targets() {
+    setup_build_test
+    export FX_BUILD_DRY_RUN=1
+    cat > "${bazel}.mock_stdout" <<EOF
+@gn_targets//toolchain_host_x64/src/developer/ffx/plugins/inspect:_files/host-tools/ffx-inspect
+@gn_targets//toolchain_host_x64/src/developer/ffx/plugins/inspect:_files/host-tools/ffx-inspect.json
+EOF
+    BT_EXPECT "${fx}" build --host @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q "ninja" stdout.txt
+    BT_EXPECT grep -q -e "host-tools/ffx-inspect" stdout.txt
+    BT_EXPECT grep -q -e "host-tools/ffx-inspect.json" stdout.txt
+    BT_EXPECT_FAIL grep -q -e "host_tests.bazel_inputs" stdout.txt
+    BT_EXPECT grep -q "bazel" stdout.txt
+    BT_EXPECT grep -q "build" stdout.txt
+    BT_EXPECT grep -q -e "--config=host" stdout.txt
+    BT_EXPECT grep -q -e "@//src/foo" stdout.txt
 }
 
 TEST_fx-build-with-bazel-label-after-fuchsia-platform() {

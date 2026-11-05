@@ -4,6 +4,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/tools/json_merge:json_merge.bzl", "json_merge")
+load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -14,23 +15,39 @@ package(default_applicable_licenses = ["//:license"])
 # `ffx_build_dual_mode_plugins_as_subtools = true`, which is unsupported in
 # Bazel.
 # TODO(https://fxbug.dev/512659653): As remaining `ffx_plugin` targets migrate
-# to Bazel, drop `plugins/{emulator,repository}/data/config.json` once those
-# built-in plugins join `//src/developer/ffx/frontends/ffx:ffx_lib`, and replace
-# `plugins/{log,test,trace}/data/config.json` with `:<plugin>_config` subtargets.
+# to Bazel, drop `//src/developer/ffx/plugins/{emulator,repository}:data/config.json`
+# once those built-in plugins join `//src/developer/ffx/frontends/ffx:ffx_lib`,
+# and replace `//src/developer/ffx/plugins/log:data/config.json` and
+# `plugins/{test,trace}/data/config.json` with `:<plugin>_config` subtargets.
 json_merge(
     name = "ffx-defaults.json",
     srcs = [
         "data/config.json",
-        "plugins/emulator/data/config.json",
-        "plugins/log/data/config.json",
-        "plugins/repository/data/config.json",
         "plugins/test/data/config.json",
         "plugins/trace/data/config.json",
         "//src/developer/ffx/frontends/ffx:ffx_lib_config",
         "//src/developer/ffx/lib/pbms:data/config.json",
+        "//src/developer/ffx/plugins/emulator:data/config.json",
+        "//src/developer/ffx/plugins/log:data/config.json",
+        "//src/developer/ffx/plugins/repository:data/config.json",
     ],
     deep_merge = True,
     visibility = ["//src/developer/ffx/config/macro/proc_macro:__pkg__"],
+)
+
+# Exposes the full GN-built ffx binary (`host-tools/ffx`) to Bazel host tests
+# until //src/developer/ffx/frontends/ffx includes all built-in plugins.
+# Needed for SDK inclusion
+#
+# TODO(b/330934833): Remove when IDK allows for `testonly` targets in dep
+# tree or when we can separate the concept of data_dep from host_test_data.
+# @bazel2gn:skip
+gn_ffx_test_data(
+    name = "test_data",
+    testonly = False,
+    expected_files = ["ffx"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/build/tests:__pkg__"],
 )
 
 test_suite(
@@ -38,6 +55,9 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/developer/fastboot:lib_test",
+        "//src/developer/ffx/build/tests:gn_ffx_test_data_host_test",
+        "//src/developer/ffx/build/tests:gn_ffx_test_data_runfiles_test",
+        "//src/developer/ffx/build/tests:gn_ffx_test_data_test",
         "//src/developer/ffx/lib/arg_parsing:lib_test",
         "//src/developer/ffx/lib/auth:auth_test",
         "//src/developer/ffx/lib/buildid:lib_test",

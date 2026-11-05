@@ -30,15 +30,21 @@ def legacy_host_go_test(
     will correctly only run one test target, instead of two for each host_go_test()
     definition.
 
+    The inner `go_test()` target (`binary_name`, defaulting to `name + "_bin"`)
+    inherits `visibility` so GN `bazel_tool_paths()` / `bazel_host_tool()` targets
+    can export the standalone compiled Go test executable into `tool_paths.json`.
+
     Args:
       name: The name of the host test.
       binary_name: Optional. The name of the go_test target, defaults to 'name + "_bin"'.
       test_args: Arguments to pass to the test binary. Do not use `args`.
       test_data: Optional. The data dependencies for the test target itself.
+      tags: Optional. Standard Bazel tags forwarded to `go_test` (with `"manual"` appended).
       timeout: Optional. Override default timeout. Values must be valid Go durations
          such as "300ms", "1.5h" or "2h45m". See
          https://golang.org/cmd/go/#hdr-Testing_flags for details on timeout. See
          https://golang.org/pkg/time/#ParseDuration for duration format.
+      visibility: Optional. Standard Bazel visibility applied to both `<name>` and `<binary_name>`.
       **kwargs: Arguments to pass to `go_test`.
     """
     if "args" in kwargs:
@@ -53,7 +59,7 @@ def legacy_host_go_test(
     go_test(
         name = binary_name,
         tags = tags,
-        visibility = ["//visibility:private"],
+        visibility = visibility,
         **kwargs
     )
 

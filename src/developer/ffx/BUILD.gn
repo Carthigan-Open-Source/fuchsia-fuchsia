@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_inputs.gni")
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/host.gni")
 import("//build/images/paths.gni")
@@ -221,6 +222,36 @@ if (is_host) {
     testonly = false
     deps = [ ":host" ]
     sources = [ "${host_tools_dir}/ffx" ]
+  }
+
+  if (current_toolchain == host_toolchain &&
+      current_toolchain == toolchain_variant.base) {
+    bazel_input_file("test_data.bazel_input") {
+      testonly = false
+      generator = ":host"
+      outputs = [ "${host_tools_dir}/ffx" ]
+      gn_targets_name = "test_data"
+    }
+
+    # Aggregates gn_targets inputs for the GN-built ffx binary and subtools
+    # consumed by Bazel host tests (such as host-target-testing / system-tests).
+    group("host_test_data_bazel_inputs") {
+      public_deps = [
+        ":test_data.bazel_input",
+        "//src/developer/ffx/plugins/component:ffx_component_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/log:ffx_log_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/product:ffx_product_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/product_bundle:ffx_product_bundle_tool_test_data.bazel_input",
+        "//src/developer/ffx/plugins/repository:ffx_repository_tool_test_data.bazel_input",
+      ]
+    }
+  } else {
+    group("host_test_data_bazel_inputs") {
+      public_deps =
+          [ ":host_test_data_bazel_inputs(${toolchain_variant.base})" ]
+    }
   }
 
   group("suite_test_data") {

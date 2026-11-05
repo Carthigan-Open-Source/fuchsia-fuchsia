@@ -37,6 +37,7 @@ idk_ffx_tool(
     visibility = [
         "//sdk:__pkg__",
         "//src/developer/build_info/testing:__pkg__",
+        "//src/developer/ffx/build/tests:__pkg__",
         "//src/graphics/examples/vkproto/cmd-buf-benchmark:__pkg__",
         "//src/graphics/examples/vkproto/driver-tests:__pkg__",
         "//src/graphics/tests:__subpackages__",

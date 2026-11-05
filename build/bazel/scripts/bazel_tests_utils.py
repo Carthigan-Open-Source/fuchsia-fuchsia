@@ -639,23 +639,30 @@ def _main_workspace_build_files(
 # `_write_target_tests_gn_targets_dir` once `cmc` and `package-tool` are
 # migrated to Bazel and `fx_package()` no longer depends on `@gn_targets`.
 def _write_target_tests_gn_targets_dir(bazel_paths: BazelPaths) -> Path:
-    """Populate `build/bazel/tests_json.gn_targets` from `//build/bazel/target_tests`."""
+    """Populate `build/bazel/tests_json.gn_targets` from `//build/bazel/{target,host}_tests`."""
     target_infos_file = bazel_paths.ninja_build_dir / "bazel_target_infos.json"
     bazel_target_infos = json.loads(target_infos_file.read_text())
     # LINT.IfChange(target_tests_bazel_target)
     target_tests_label = "//build/bazel/target_tests:target_tests_stamp"
     # LINT.ThenChange(//build/bazel/target_tests/BUILD.gn:target_tests_bazel_target)
-    manifests = sorted(
-        {
-            bazel_paths.ninja_build_dir / info["gn_targets_manifest"]
-            for info in bazel_target_infos
-            if info["bazel_target"] == target_tests_label
-        }
-    )
-    if not manifests:
+    # LINT.IfChange(host_tests_bazel_target)
+    host_tests_label = "//build/bazel/host_tests:host_tests_stamp"
+    # LINT.ThenChange(//build/bazel/host_tests/BUILD.gn:host_tests_bazel_target)
+    target_tests_manifests = {
+        bazel_paths.ninja_build_dir / info["gn_targets_manifest"]
+        for info in bazel_target_infos
+        if info["bazel_target"] == target_tests_label
+    }
+    if not target_tests_manifests:
         raise RuntimeError(
             f"No entry for {target_tests_label} found in {target_infos_file}"
         )
+    host_tests_manifests = {
+        bazel_paths.ninja_build_dir / info["gn_targets_manifest"]
+        for info in bazel_target_infos
+        if info["bazel_target"] == host_tests_label
+    }
+    manifests = sorted(target_tests_manifests | host_tests_manifests)
 
     # LINT.IfChange(tests_json_gn_targets_dir)
     gn_targets_dir = (

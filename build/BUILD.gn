@@ -129,6 +129,7 @@ if (is_host) {
       "bazel/rules/host_tests/tests/py/test_with_py_binary.py",
       "bazel/rules/host_tests/tests/py/test_with_py_library.py",
       "bazel/rules/host_tests/tests/py/test_with_unittests.py",
+      "bazel/rules/tests/verify_bazel_tool_paths.py",
       "bazel/scripts/manual/uprev_bazel_vendor_dep.py",
       "beads/.agent/skills/analyzing_migration_dag/scripts/analyze_migration_dag.py",
       "beads/.agent/skills/graduating_planter_rules_to_shac/scripts/list_shac_checks.py",

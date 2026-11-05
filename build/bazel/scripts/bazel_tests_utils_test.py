@@ -983,6 +983,57 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 self.bazel_paths, command_runner=MockCommandRunner()
             )
 
+    def test_merges_host_tests_gn_targets_manifest(self) -> None:
+        self._setUpDeviceTests([])
+        host_tool = self.bazel_paths.ninja_build_dir / "host-tools/ffx"
+        host_tool.parent.mkdir(parents=True, exist_ok=True)
+        host_tool.write_text("#!/bin/sh\n")
+        host_spdx = self.bazel_paths.ninja_build_dir / "ffx.licenses.spdx.json"
+        host_spdx.write_text("{}")
+        (
+            self.bazel_paths.ninja_build_dir
+            / "host_tests.gn_targets_manifest.json"
+        ).write_text(
+            json.dumps(
+                [
+                    {
+                        "bazel_name": "test_data",
+                        "bazel_package": "toolchain_host_x64/src/developer/ffx",
+                        "generator_label": "//src/developer/ffx:host(//build/toolchain:host_x64)",
+                        "license_spdx_file": "ffx.licenses.spdx.json",
+                        "output_files": ["host-tools/ffx"],
+                    }
+                ]
+            )
+        )
+        (
+            self.bazel_paths.ninja_build_dir / "bazel_target_infos.json"
+        ).write_text(
+            json.dumps(
+                [
+                    {
+                        "bazel_target": "//build/bazel/target_tests:target_tests_stamp",
+                        "gn_targets_manifest": "target_tests.gn_targets_manifest.json",
+                    },
+                    {
+                        "bazel_target": "//build/bazel/host_tests:host_tests_stamp",
+                        "gn_targets_manifest": "host_tests.gn_targets_manifest.json",
+                    },
+                ]
+            )
+        )
+
+        bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=MockCommandRunner()
+        )
+
+        ffx_gn_targets_build = (
+            self.bazel_paths.ninja_build_dir
+            / "build/bazel/tests_json.gn_targets/toolchain_host_x64/src/developer/ffx/BUILD.bazel"
+        )
+        self.assertTrue(ffx_gn_targets_build.is_file())
+        self.assertIn("test_data", ffx_gn_targets_build.read_text())
+
     def test_write_bazel_test_packages_list_only_writes_if_changed(
         self,
     ) -> None:
