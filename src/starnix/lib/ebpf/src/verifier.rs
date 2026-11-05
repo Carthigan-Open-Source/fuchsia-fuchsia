@@ -14,10 +14,8 @@ use crate::{
 };
 use byteorder::{BigEndian, ByteOrder, LittleEndian, NativeEndian};
 use linux_uapi::{bpf_map_type, bpf_map_type_BPF_MAP_TYPE_ARRAY};
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
 use std::sync::Arc;
 use zerocopy::IntoBytes;
 
@@ -1691,86 +1689,30 @@ pub fn verify_program(
         }
     }
 
-    let mut context = ComputationContext::default();
+    let mut initial_context = ComputationContext::default();
     assert!(calling_context.args.len() <= usize::from(ARGUMENT_COUNT));
     for (i, t) in calling_context.args.iter().enumerate() {
         // The parameter registers are r1 to r5.
-        context
+        initial_context
             .set_reg((i + 1) as u8, t.clone())
             .map_err(|kind| VerifierError { kind, pc: None })?;
     }
-    let states = vec![context];
     let code_len = code.len();
     let mut visited = vec![false; code_len];
-    let mut verification_context = VerificationContext::new(
-        calling_context,
-        adapter.is_enabled(),
-        code,
-        states,
-        terminating_contexts,
-    );
-    while let Some(mut context) = verification_context.states.pop() {
-        if let Some(Some(terminating_contexts)) =
-            verification_context.terminating_contexts.get(context.pc)
-        {
-            // Check whether there exist a context that terminate and prove that this context does
-            // also terminate.
-            if let Some(ending_context) = terminating_contexts.find_greater_or_equal(&context) {
-                // One such context has been found, this proves the current context terminates.
-                // If the context has a parent, register the data dependencies and try to terminate
-                // it.
-                if let Some(parent) = context.parent.take() {
-                    parent.dependencies.update(|d| d.merge(ending_context.dependencies));
-                    if let Some(parent) = Rc::into_inner(parent) {
-                        if let Err(err) = parent.terminate(&mut verification_context) {
-                            return error_and_log(&mut adapter, err);
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-        if verification_context.iteration > 10 * BPF_MAX_INSTS {
-            return error_and_log(
-                &mut adapter,
-                VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None },
-            );
-        }
-        if context.pc >= code_len {
-            return error_and_log(
-                &mut adapter,
-                VerifierError { kind: VerifierErrorKind::FellOffProgramEnd, pc: Some(context.pc) },
-            );
-        }
-        visited[context.pc] = true;
-        verification_context.log_enabled = adapter.is_enabled();
-        verification_context.pending_log = None;
-        let inst = verification_context.code[context.pc];
-        let first_successor = verification_context.states.len();
-        let visit_res = (&context).visit(&mut verification_context, inst);
-        if let Some((log_pc, opcode, log_ev)) = verification_context.pending_log.take() {
-            adapter.log_instruction(log_pc, opcode, log_ev);
-        }
-        if let Err(kind) = visit_res {
-            return error_and_log(&mut adapter, VerifierError { kind, pc: Some(context.pc) });
-        }
-        // All the contexts pushed while visiting `&context` are its successors, and are created
-        // without a parent. Register `context` as their shared parent, or terminate it now if it
-        // has no successors (i.e. `exit`).
-        if let Some((last, rest)) = verification_context.states[first_successor..].split_last_mut()
-        {
-            let parent = Rc::new(context);
-            for successor in rest {
-                successor.parent = Some(Rc::clone(&parent));
-            }
-            last.parent = Some(parent);
-        } else {
-            debug_assert_eq!(inst.code(), BPF_JMP | BPF_EXIT);
-            if let Err(err) = context.terminate(&mut verification_context) {
-                return error_and_log(&mut adapter, err);
-            }
-        }
-        verification_context.iteration += 1;
+    let mut worklist = Worklist::new();
+    worklist.push(WorklistEntry { context: initial_context, parent: None });
+    let mut arena = ExplorerArena::new();
+    let mut verification_context =
+        VerificationContext::new(calling_context, adapter.is_enabled(), code, terminating_contexts);
+    while let Some(entry) = worklist.pop() {
+        verify_worklist_entry(
+            entry,
+            &mut worklist,
+            &mut arena,
+            &mut visited,
+            &mut verification_context,
+            &mut adapter,
+        )?;
     }
 
     let VerificationContext {
@@ -1809,6 +1751,285 @@ pub fn verify_program(
     Ok(VerifiedEbpfProgram { code, struct_access_instructions, maps, args })
 }
 
+/// An in-flight ancestor state in `ExplorerArena` waiting for all of its child
+/// control-flow branches to terminate or prune before backward data-dependency
+/// propagation can proceed through `context`.
+struct ExplorerNode {
+    context: ComputationContext,
+    parent: Option<usize>,
+    pending_children: usize,
+    dependencies: DataDependencies,
+}
+
+/// Index-addressed arena of live `ExplorerNode`s with LIFO slot recycling.
+///
+/// Reusing vacated slot indices prevents unbounded `Vec` growth on diamond
+/// control-flow graphs without requiring `Rc`/`Cell` interior mutability. Both
+/// `nodes` and `free_indices` use cursor-indexed operations rather than
+/// `Vec::pop` to keep Charon/Aeneas LLBC translation simple.
+struct ExplorerArena {
+    nodes: Vec<Option<ExplorerNode>>,
+    free_indices: Vec<usize>,
+    free_len: usize,
+}
+
+impl ExplorerArena {
+    fn new() -> Self {
+        Self { nodes: Vec::new(), free_indices: Vec::new(), free_len: 0 }
+    }
+
+    fn push(&mut self, node: ExplorerNode) -> usize {
+        if self.free_len > 0 {
+            self.free_len -= 1;
+            let idx = self.free_indices[self.free_len];
+            self.nodes[idx] = Some(node);
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        }
+    }
+
+    /// Merges `child_deps` into `parent_idx`, decrements its `pending_children`
+    /// counter, and extracts + recycles the node once all child branches have
+    /// completed.
+    fn complete_child(
+        &mut self,
+        parent_idx: usize,
+        child_deps: DataDependencies,
+    ) -> Option<ExplorerNode> {
+        let ready = match &mut self.nodes[parent_idx] {
+            Some(parent_node) => {
+                parent_node.dependencies = parent_node.dependencies.merge(child_deps);
+                parent_node.pending_children -= 1;
+                parent_node.pending_children == 0
+            }
+            None => false,
+        };
+        if !ready {
+            return None;
+        }
+        let node = core::mem::replace(&mut self.nodes[parent_idx], None);
+        if node.is_some() {
+            if self.free_len < self.free_indices.len() {
+                self.free_indices[self.free_len] = parent_idx;
+            } else {
+                self.free_indices.push(parent_idx);
+            }
+            self.free_len += 1;
+        }
+        node
+    }
+}
+
+struct WorklistEntry {
+    context: ComputationContext,
+    parent: Option<usize>,
+}
+
+/// Explicit LIFO DFS stack of states awaiting symbolic execution.
+///
+/// Uses cursor-indexed `Option` slot replacement rather than `Vec::pop` so
+/// Charon/Aeneas LLBC translation avoids `Vec::pop` borrowing patterns while
+/// reusing allocated capacity across pushes and pops.
+struct Worklist {
+    entries: Vec<Option<WorklistEntry>>,
+    len: usize,
+}
+
+impl Worklist {
+    fn new() -> Self {
+        Self { entries: Vec::new(), len: 0 }
+    }
+
+    fn push(&mut self, entry: WorklistEntry) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        } else {
+            self.entries.push(Some(entry));
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<WorklistEntry> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len -= 1;
+            core::mem::replace(&mut self.entries[self.len], None)
+        }
+    }
+}
+
+fn clear_dead_registers(current: &mut ComputationContext, deps: DataDependencies) {
+    let mut reg = 0usize;
+    while reg < (GENERAL_REGISTER_COUNT as usize) {
+        if !deps.has_reg(reg as u8) {
+            current.registers[reg] = Type::UNINITIALIZED;
+        }
+        reg += 1;
+    }
+}
+
+/// Propagates backward data dependencies and records broadened states at prune
+/// points up the completed ancestor chain:
+///
+/// 1. Given `current_in` at `pc` and the union `current_deps` of registers and
+///    stack slots read by its successors, `DependencyTracker` visits `inst` to
+///    compute `next_deps` (removing overwritten locations and adding read ones).
+/// 2. If `pc` is a prune point (`terminating_contexts[pc]` is `Some`), any
+///    register or stack slot not in `next_deps` is broadened to `UNINITIALIZED`
+///    (the top element of the abstract domain) and inserted into
+///    `terminating_contexts[pc]` so later states with narrower/equal live types
+///    can be pruned without re-exploring the subgraph.
+/// 3. `next_deps` is merged into `parent_idx` in `arena`.
+/// 4. If all child branches of `parent_idx` have now terminated or pruned
+///    (`pending_children == 0`), the parent `ExplorerNode` is recycled from
+///    `arena` and the loop continues up the ancestor chain iteratively without
+///    recursion, `Rc`/`Cell` interior mutability, or deep state clones.
+fn terminate_context_chain(
+    initial_current: ComputationContext,
+    mut current_deps: DataDependencies,
+    mut parent_idx: Option<usize>,
+    arena: &mut ExplorerArena,
+    verification_context: &mut VerificationContext,
+) -> Result<(), VerifierError> {
+    let mut current_opt: Option<ComputationContext> = Some(initial_current);
+    let mut loop_err: Option<VerifierError> = None;
+    while current_opt.is_some() && loop_err.is_none() {
+        if let Some(current_in) = core::mem::replace(&mut current_opt, None) {
+            let pc = current_in.pc;
+            let inst = verification_context.code[pc];
+            let mut tracker = DependencyTracker { context: current_in, deps: current_deps };
+            match tracker.visit(verification_context, inst) {
+                Ok(()) => {
+                    let DependencyTracker { context: mut current, deps: next_deps } = tracker;
+                    if let Some(ref mut tc) = verification_context.terminating_contexts[pc] {
+                        clear_dead_registers(&mut current, next_deps);
+                        current.stack.retain(next_deps.stack);
+                        tc.insert(current, next_deps);
+                    }
+
+                    if let Some(p_idx) = parent_idx {
+                        if let Some(parent_node) = arena.complete_child(p_idx, next_deps) {
+                            current_opt = Some(parent_node.context);
+                            current_deps = parent_node.dependencies;
+                            parent_idx = parent_node.parent;
+                        }
+                    }
+                }
+                Err(kind) => {
+                    loop_err = Some(VerifierError { kind, pc: Some(pc) });
+                }
+            }
+        }
+    }
+    match loop_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn verify_worklist_entry<L: CoreVerifierLogger>(
+    entry: WorklistEntry,
+    worklist: &mut Worklist,
+    arena: &mut ExplorerArena,
+    visited: &mut Vec<bool>,
+    verification_context: &mut VerificationContext,
+    logger: &mut L,
+) -> Result<(), VerifierError> {
+    let mut context = entry.context;
+    let parent_idx = entry.parent;
+    let code_len = verification_context.code.len();
+
+    let pruned_deps = if context.pc < code_len {
+        match &verification_context.terminating_contexts[context.pc] {
+            Some(tc) => tc.find_greater_or_equal_deps(&context),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ending_deps) = pruned_deps {
+        if let Some(p_idx) = parent_idx {
+            if let Some(parent_node) = arena.complete_child(p_idx, ending_deps) {
+                if let Err(err) = terminate_context_chain(
+                    parent_node.context,
+                    parent_node.dependencies,
+                    parent_node.parent,
+                    arena,
+                    verification_context,
+                ) {
+                    return error_and_log(logger, err);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if verification_context.iteration > 10 * BPF_MAX_INSTS {
+        return error_and_log(
+            logger,
+            VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None },
+        );
+    }
+    if context.pc >= code_len {
+        return error_and_log(
+            logger,
+            VerifierError { kind: VerifierErrorKind::FellOffProgramEnd, pc: Some(context.pc) },
+        );
+    }
+
+    visited[context.pc] = true;
+    verification_context.log_enabled = logger.is_enabled();
+    verification_context.pending_log = None;
+    verification_context.pending_successors.clear();
+    let inst = verification_context.code[context.pc];
+    let visit_res = context.visit(verification_context, inst);
+    if let Some((log_pc, opcode, log_ev)) =
+        core::mem::replace(&mut verification_context.pending_log, None)
+    {
+        logger.log_instruction(log_pc, opcode, log_ev);
+    }
+    if let Err(kind) = visit_res {
+        verification_context.pending_successors.clear();
+        return error_and_log(logger, VerifierError { kind, pc: Some(context.pc) });
+    }
+
+    let num_succ = verification_context.pending_successors.len();
+    if num_succ > 0 {
+        let node_idx = arena.push(ExplorerNode {
+            context,
+            parent: parent_idx,
+            pending_children: num_succ,
+            dependencies: DataDependencies::default(),
+        });
+        let mut s_i = 0;
+        while s_i < num_succ {
+            if let Some(succ) =
+                core::mem::replace(&mut verification_context.pending_successors[s_i], None)
+            {
+                worklist.push(WorklistEntry { context: succ, parent: Some(node_idx) });
+            }
+            s_i += 1;
+        }
+        verification_context.pending_successors.clear();
+    } else if let Err(err) = terminate_context_chain(
+        context,
+        DataDependencies::default(),
+        parent_idx,
+        arena,
+        verification_context,
+    ) {
+        return error_and_log(logger, err);
+    }
+    verification_context.iteration += 1;
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MemoryAccess {
     Unaccessed,
@@ -1823,8 +2044,8 @@ struct VerificationContext {
     log_enabled: bool,
     /// Pending structured log event emitted during the most recent instruction visit.
     pending_log: Option<(ProgramCounter, u8, VerifierLogEvent)>,
-    /// The `ComputationContext` yet to be validated.
-    states: Vec<ComputationContext>,
+    /// Successor `ComputationContext`s produced while visiting the current instruction.
+    pending_successors: Vec<Option<ComputationContext>>,
     /// The program being analyzed.
     code: Vec<EbpfInstruction>,
     /// A counter used to generated unique ids for memory buffers and maps.
@@ -1849,22 +2070,25 @@ impl VerificationContext {
         calling_context: CallingContext,
         log_enabled: bool,
         code: Vec<EbpfInstruction>,
-        states: Vec<ComputationContext>,
         terminating_contexts: Vec<Option<TerminatingContexts>>,
     ) -> Self {
-        debug_assert_eq!(code.len(), terminating_contexts.len());
+        assert_eq!(code.len(), terminating_contexts.len());
         let memory_access_instructions = vec![MemoryAccess::Unaccessed; code.len()];
         Self {
             calling_context,
             log_enabled,
             pending_log: None,
-            states,
+            pending_successors: Vec::new(),
             code,
             counter: 0,
             iteration: 0,
             terminating_contexts,
             memory_access_instructions,
         }
+    }
+
+    fn push_successor(&mut self, next: ComputationContext) {
+        self.pending_successors.push(Some(next));
     }
 
     fn next_id(&mut self) -> MemoryId {
@@ -2278,7 +2502,7 @@ impl PartialOrd for Stack {
 }
 
 /// The state of the computation as known by the verifier at a given point in time.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct ComputationContext {
     /// The program counter.
     pc: ProgramCounter,
@@ -2290,12 +2514,6 @@ struct ComputationContext {
     array_bounds: BTreeMap<MemoryId, u64>,
     /// The currently allocated resources.
     resources: BTreeSet<MemoryId>,
-    /// The previous context in the computation.
-    parent: Option<Rc<ComputationContext>>,
-    /// The data dependencies of this context. This is used to broaden a known ending context to
-    /// help cutting computation branches. The verification is single-threaded, and the successors
-    /// holding a reference to their parent add their dependencies to it.
-    dependencies: Cell<DataDependencies>,
 }
 
 #[cfg(test)]
@@ -2307,22 +2525,7 @@ impl Clone for ComputationContext {
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
-            parent: None,
-            // dependencies are erased as they must always be used on the same instance of the
-            // context.
-            dependencies: Default::default(),
         }
-    }
-}
-
-/// parent and dependencies are ignored for the comparison, as they do not matter for termination.
-impl PartialEq for ComputationContext {
-    fn eq(&self, other: &Self) -> bool {
-        self.pc == other.pc
-            && self.registers == other.registers
-            && self.stack == other.stack
-            && self.array_bounds == other.array_bounds
-            && self.resources == other.resources
     }
 }
 
@@ -2384,10 +2587,6 @@ impl ComputationContext {
     /// This does not check that the target is inside the program: falling off the end of the
     /// program is reported by the main verification loop. Use `checked_jump_with_offset` for
     /// explicit jumps.
-    ///
-    /// The returned context has no parent. The parent is set by `verify_program` once the
-    /// current instruction has been fully visited, by moving `self` into an `Rc` shared by all
-    /// its successors, instead of cloning it.
     fn jump_with_offset(&self, offset: i16) -> Result<Self, VerifierErrorKind> {
         let pc = self
             .pc
@@ -2400,8 +2599,6 @@ impl ComputationContext {
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
-            parent: None,
-            dependencies: Default::default(),
         };
         Ok(result)
     }
@@ -2806,7 +3003,7 @@ impl ComputationContext {
         let result = Self::apply_computation(self, op1, op2, alu_type, op)?;
         let mut next = self.next()?;
         next.set_reg(dst, result)?;
-        verification_context.states.push(next);
+        verification_context.push_successor(next);
         Ok(())
     }
 
@@ -2849,7 +3046,7 @@ impl ComputationContext {
         if fetch {
             next.set_reg(src, loaded_type)?;
         }
-        verification_context.states.push(next);
+        verification_context.push_successor(next);
         Ok(())
     }
 
@@ -2891,7 +3088,7 @@ impl ComputationContext {
                 Type::constraint(&mut next, JumpType::Eq, jump_width, dst.clone(), r0.clone())?;
             next.set_reg(0, dst)?;
             next.store_memory(verification_context, self.pc, &addr, field, value)?;
-            verification_context.states.push(next);
+            verification_context.push_successor(next);
         }
         // r0 != dst
         if !branch.unwrap_or(false) {
@@ -2899,7 +3096,7 @@ impl ComputationContext {
             let (dst, r0) = Type::constraint(&mut next, JumpType::Ne, jump_width, dst, r0)?;
             next.set_reg(0, dst.clone())?;
             next.store_memory(verification_context, self.pc, &addr, field, dst)?;
-            verification_context.states.push(next);
+            verification_context.push_successor(next);
         }
 
         Ok(())
@@ -2939,7 +3136,7 @@ impl ComputationContext {
         };
         let mut next = self.next()?;
         next.set_reg(dst, new_value)?;
-        verification_context.states.push(next);
+        verification_context.push_successor(next);
         Ok(())
     }
 
@@ -3075,100 +3272,19 @@ impl ComputationContext {
         let branch = self.compute_branch(jump_type, jump_width, &op1, &op2, op)?;
         if branch.unwrap_or(true) {
             // Do the jump
-            verification_context.states.push(apply_constraints_and_register(
+            verification_context.push_successor(apply_constraints_and_register(
                 self.checked_jump_with_offset(verification_context, offset)?,
                 jump_type,
             )?);
         }
         if !branch.unwrap_or(false) {
             // Skip the jump
-            verification_context.states.push(apply_constraints_and_register(
+            verification_context.push_successor(apply_constraints_and_register(
                 self.jump_with_offset(0)?,
                 jump_type.invert(),
             )?);
         }
         Ok(())
-    }
-
-    /// Handles the termination of a `ComputationContext`, performing branch cutting optimization.
-    ///
-    /// This method is called when it has been proven that the current context terminates (e.g.,
-    /// reaches an `exit` instruction).
-    ///
-    /// The following steps are performed:
-    /// 1. **Dependency Calculation:** The data dependencies of the context are computed based on
-    ///    the dependencies of its terminated children and the instruction at the current PC.
-    /// 2. **Context Broadening:** At a prune point, the context's state is broadened by clearing
-    ///    registers and stack slots that are *not* in the calculated data dependencies. This
-    ///    optimization assumes that data not used by the terminated branch is irrelevant for
-    ///    future execution paths.
-    /// 3. **Termination Registration:** At a prune point, the broadened context is added to the
-    ///    set of terminating contexts if it is not less than any existing terminating context at
-    ///    the same PC.
-    /// 4. **Parent Termination:** If all the children of the current context have terminated,
-    ///    its parent context is recursively terminated.
-    fn terminate(
-        self,
-        verification_context: &mut VerificationContext,
-    ) -> Result<(), VerifierError> {
-        let mut next = Some(self);
-        // Because of the potential length of the parent chain, do not use recursion.
-        while let Some(mut current) = next.take() {
-            // Take the parent to process it at the end and not keep it in the terminating
-            // contexts.
-            let parent = current.parent.take();
-
-            // 1. Compute the dependencies of the context using the dependencies of its children
-            //    and the actual operation.
-            let mut dependencies = current.dependencies.get();
-
-            dependencies
-                .visit(
-                    &mut DataDependenciesVisitorContext {
-                        calling_context: &verification_context.calling_context,
-                        computation_context: &current,
-                    },
-                    verification_context.code[current.pc],
-                )
-                .map_err(|kind| VerifierError { kind, pc: Some(current.pc) })?;
-
-            if let Some(terminating_contexts) =
-                &mut verification_context.terminating_contexts[current.pc]
-            {
-                // 2. Clear the state depending on the dependencies states
-                for register in 0..GENERAL_REGISTER_COUNT {
-                    if !dependencies.has_reg(register) {
-                        current
-                            .set_reg(register, Default::default())
-                            .map_err(|kind| VerifierError { kind, pc: Some(current.pc) })?;
-                    }
-                }
-                current.stack.retain(dependencies.stack);
-
-                // 3. Add the cleared state to the set of `terminating_contexts`
-                terminating_contexts.insert(current, dependencies);
-            }
-
-            // 4. Register the computed dependencies in our parent, and terminate it if all
-            //    dependencies has been computed.
-            if let Some(parent) = parent {
-                parent.dependencies.update(|d| d.merge(dependencies));
-                // To check whether all dependencies have been computed, rely on the fact that the
-                // Rc count of the parent keep track of how many dependencies are left.
-                next = Rc::into_inner(parent);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ComputationContext {
-    fn drop(&mut self) {
-        let mut next = self.parent.take().and_then(Rc::into_inner);
-        // Because of the potential length of the parent chain, do not use recursion.
-        while let Some(mut current) = next {
-            next = current.parent.take().and_then(Rc::into_inner);
-        }
     }
 }
 
@@ -3322,207 +3438,210 @@ impl DataDependencies {
     }
 }
 
-struct DataDependenciesVisitorContext<'a> {
-    calling_context: &'a CallingContext,
-    computation_context: &'a ComputationContext,
+/// Pairs an owned `ComputationContext` with `DataDependencies` so backward
+/// data-dependency propagation can implement `BpfVisitor<VerificationContext>`
+/// and inspect register/stack types without storing borrows inside the visitor.
+struct DependencyTracker {
+    context: ComputationContext,
+    deps: DataDependencies,
 }
 
-impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies {
+impl BpfVisitor<VerificationContext> for DependencyTracker {
     fn add(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn add64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn and(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn and64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn arsh(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn arsh64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn div(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn div64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn lsh(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn lsh64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn r#mod(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn mod64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn mul(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn mul64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn or(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn or64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn rsh(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn rsh64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn sub(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn sub64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn xor(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
     fn xor64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(dst, src)
+        self.deps.alu(dst, src)
     }
 
     fn mov(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        if src == Source::Reg(dst) || !self.has_reg(dst) {
+        if src == Source::Reg(dst) || !self.deps.has_reg(dst) {
             return Ok(());
         }
         if let Source::Reg(src) = src {
-            self.add_reg(src);
+            self.deps.add_reg(src);
         }
-        self.remove_reg(dst);
+        self.deps.remove_reg(dst);
         Ok(())
     }
     fn mov64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        context: &mut VerificationContext,
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
@@ -3531,7 +3650,7 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
 
     fn neg(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         // This is reading and writing the same value. This induces no change in dependencies.
@@ -3539,7 +3658,7 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
     }
     fn neg64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         // This is reading and writing the same value. This induces no change in dependencies.
@@ -3548,40 +3667,41 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
 
     fn be(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         // The type of `dst` is always checked.
-        self.add_reg(dst);
+        self.deps.add_reg(dst);
         Ok(())
     }
     fn le(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         // The type of `dst` is always checked.
-        self.add_reg(dst);
+        self.deps.add_reg(dst);
         Ok(())
     }
 
     fn call_external(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        context: &mut VerificationContext,
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
-        let Some(helper) = context.calling_context.helpers.get(&index).cloned() else {
+        let Some(helper) = context.calling_context.helpers.get(&index) else {
             return Err(VerifierErrorKind::UnknownHelper(index));
         };
         // A helper reads the stack region each stack-input parameter argument
         // points at, so those stack slots are data dependencies, like load/store.
-        let comp = &context.computation_context;
-        for (arg_index, arg) in helper.signature.args.iter().enumerate() {
-            let reg = comp.reg((arg_index + 1) as Register)?;
-            if let Type::PtrToStack { offset } = *reg.inner(comp)? {
-                if let Some(input_size) = arg.stack_input_size(comp)? {
+        let mut arg_index = 0usize;
+        while arg_index < helper.signature.args.len() {
+            let arg = &helper.signature.args[arg_index];
+            let reg = self.context.reg((arg_index + 1) as Register)?;
+            if let Type::PtrToStack { offset } = *reg.inner(&self.context)? {
+                if let Some(input_size) = arg.stack_input_size(&self.context)? {
                     if input_size > 0 {
                         offset.check_valid_offset()?;
                         let end = offset.add(input_size);
@@ -3590,34 +3710,32 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
                         }
                         let start_idx = offset.array_index();
                         let end_idx = end.array_index();
-                        self.add_stack_range(start_idx, end_idx);
+                        self.deps.add_stack_range(start_idx, end_idx);
                         if end.sub_index() != 0 {
-                            self.add_stack(end_idx);
+                            self.deps.add_stack(end_idx);
                         }
                     }
                 }
             }
+            arg_index += 1;
         }
         // 0 is overwritten and 1 to 5 are scratch registers
-        self.registers &= !0b0011_1111;
+        self.deps.registers &= !0b0011_1111;
         // 1 to k are parameters.
         let num_args = helper.signature.args.len();
-        self.registers |= ((1_u16 << num_args) - 1) << 1;
+        self.deps.registers |= ((1_u16 << num_args) - 1) << 1;
         Ok(())
     }
 
-    fn exit(
-        &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
-    ) -> Result<(), VerifierErrorKind> {
+    fn exit(&mut self, _context: &mut VerificationContext) -> Result<(), VerifierErrorKind> {
         // This read r0 unconditionally.
-        self.add_reg(0);
+        self.deps.add_reg(0);
         Ok(())
     }
 
     fn jump(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         // This doesn't do anything with values.
@@ -3626,368 +3744,367 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
 
     fn jeq(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jeq64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jne(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jne64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jge(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jge64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jgt(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jgt64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jle(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jle64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jlt(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jlt64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsge(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsge64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsgt(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsgt64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsle(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jsle64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jslt(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jslt64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jset(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
     fn jset64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Source,
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
-        self.jmp(dst, src)
+        self.deps.jmp(dst, src)
     }
 
     fn atomic_add(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_add64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_and(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_and64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_or(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_or64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_xor(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_xor64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_xchg(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_xchg64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         _fetch: bool,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, false)
+        self.deps.atomic(&self.context, dst, offset, src, false)
     }
 
     fn atomic_cmpxchg(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, true)
+        self.deps.atomic(&self.context, dst, offset, src, true)
     }
 
     fn atomic_cmpxchg64(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
     ) -> Result<(), VerifierErrorKind> {
-        self.atomic(&context.computation_context, dst, offset, src, true)
+        self.deps.atomic(&self.context, dst, offset, src, true)
     }
 
     fn load(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Register,
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        let context = &context.computation_context;
-        self.remove_reg(dst);
-        let reg = context.reg(src)?;
-        let addr = reg.inner(context)?;
+        self.deps.remove_reg(dst);
+        let reg = self.context.reg(src)?;
+        let addr = reg.inner(&self.context)?;
         if let Type::PtrToStack { offset: stack_offset } = *addr {
             let stack_offset = stack_offset.add(offset);
             stack_offset.check_valid_offset()?;
-            self.add_stack(stack_offset.array_index());
+            self.deps.add_stack(stack_offset.array_index());
         }
-        self.add_reg(src);
+        self.deps.add_reg(src);
         Ok(())
     }
 
     fn load64(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         _src: u8,
         _lower: u32,
     ) -> Result<(), VerifierErrorKind> {
-        self.remove_reg(dst);
+        self.deps.remove_reg(dst);
         Ok(())
     }
 
     fn load_from_packet(
         &mut self,
-        _context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         src: Register,
         _offset: i32,
@@ -3995,38 +4112,37 @@ impl<'ctx> BpfVisitor<DataDependenciesVisitorContext<'ctx>> for DataDependencies
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         // 1 to 5 are scratch registers (bits 1..=5)
-        self.registers &= !0b0011_1110;
-        self.remove_reg(dst);
+        self.deps.registers &= !0b0011_1110;
+        self.deps.remove_reg(dst);
         // The types of the packet and of the offset are always checked.
-        self.add_reg(src);
+        self.deps.add_reg(src);
         if let Some(reg) = register_offset {
-            self.add_reg(reg);
+            self.deps.add_reg(reg);
         }
         Ok(())
     }
 
     fn store(
         &mut self,
-        context: &mut DataDependenciesVisitorContext<'ctx>,
+        _context: &mut VerificationContext,
         dst: Register,
         offset: i16,
         src: Source,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        let context = &context.computation_context;
-        let reg = context.reg(dst)?;
-        let addr = reg.inner(context)?;
-        self.add_reg(dst);
+        let reg = self.context.reg(dst)?;
+        let addr = reg.inner(&self.context)?;
+        self.deps.add_reg(dst);
         let src_is_live = if let Type::PtrToStack { offset: stack_offset } = *addr {
             let stack_offset = stack_offset.add(offset);
             stack_offset.check_valid_offset()?;
-            width != DataWidth::U64 || self.remove_stack(stack_offset.array_index())
+            width != DataWidth::U64 || self.deps.remove_stack(stack_offset.array_index())
         } else {
             true
         };
         if src_is_live {
             if let Source::Reg(src) = src {
-                self.add_reg(src);
+                self.deps.add_reg(src);
             }
         }
 
@@ -4060,6 +4176,13 @@ impl TerminatingContexts {
             .iter()
             .rev()
             .find(|c| c.known_scalars >= known_scalars && c.computation_context >= *context)
+    }
+
+    fn find_greater_or_equal_deps(&self, context: &ComputationContext) -> Option<DataDependencies> {
+        match self.find_greater_or_equal(context) {
+            Some(c) => Some(c.dependencies),
+            None => None,
+        }
     }
 
     /// Inserts `context` unless a context greater than or equal to it is already present, and
@@ -4224,8 +4347,8 @@ fn display_source(src: Source) -> DisplaySource {
     DisplaySource(src)
 }
 
-/// Visiting an instruction pushes the successors of `self` to `VerificationContext::states`.
-impl BpfVisitor<VerificationContext> for &ComputationContext {
+/// Visiting an instruction pushes the successors of `self` to `VerificationContext::pending_successors`.
+impl BpfVisitor<VerificationContext> for ComputationContext {
     fn add(
         &mut self,
         context: &mut VerificationContext,
@@ -4354,7 +4477,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         };
         let mut next = self.next()?;
         next.set_reg(dst, value)?;
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
     fn mov64(
@@ -4367,7 +4490,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         let src = self.compute_source(src)?;
         let mut next = self.next()?;
         next.set_reg(dst, src)?;
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
     fn mul(
@@ -4522,7 +4645,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         for i in 1..=ARGUMENT_COUNT {
             next.set_reg(i, Type::default())?;
         }
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 
@@ -4544,7 +4667,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Jump { offset });
         let next = self.checked_jump_with_offset(context, offset)?;
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 
@@ -5298,7 +5421,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         let loaded_type = self.load_memory(context, &addr, Field::new(offset, width))?;
         let mut next = self.next()?;
         next.set_reg(dst, loaded_type)?;
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 
@@ -5344,7 +5467,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         let mut next = self.jump_with_offset(1)?;
         next.set_reg(dst, value.into())?;
 
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 
@@ -5392,7 +5515,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         for i in 1..=ARGUMENT_COUNT {
             next.set_reg(i, Type::default())?;
         }
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 
@@ -5419,7 +5542,7 @@ impl BpfVisitor<VerificationContext> for &ComputationContext {
         let mut next = self.next()?;
         let addr = self.reg(dst)?;
         next.store_memory(context, self.pc, &addr, Field::new(offset, width), value)?;
-        context.states.push(next);
+        context.push_successor(next);
         Ok(())
     }
 }
@@ -6018,7 +6141,6 @@ mod tests {
             CallingContext::default(),
             false,
             vec![EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)],
-            vec![],
             vec![None],
         )
     }
@@ -7047,5 +7169,134 @@ mod tests {
             invalidate_array_bounds: false,
         }
         .build();
+    }
+
+    #[test]
+    fn test_worklist_lifo_and_slot_reuse() {
+        let mut worklist = Worklist::new();
+        assert!(worklist.pop().is_none());
+
+        for pc in [1usize, 2, 3] {
+            let mut ctx = ComputationContext::default();
+            ctx.pc = pc;
+            worklist.push(WorklistEntry { context: ctx, parent: Some(pc * 10) });
+        }
+        assert_eq!(worklist.entries.len(), 3);
+
+        let e3 = worklist.pop().expect("entry 3");
+        assert_eq!((e3.context.pc, e3.parent), (3, Some(30)));
+        let e2 = worklist.pop().expect("entry 2");
+        assert_eq!((e2.context.pc, e2.parent), (2, Some(20)));
+
+        // Pushing two new entries must reuse the vacated slots without growing `entries`.
+        for pc in [4usize, 5] {
+            let mut ctx = ComputationContext::default();
+            ctx.pc = pc;
+            worklist.push(WorklistEntry { context: ctx, parent: None });
+        }
+        assert_eq!(worklist.entries.len(), 3);
+
+        assert_eq!(worklist.pop().expect("entry 5").context.pc, 5);
+        assert_eq!(worklist.pop().expect("entry 4").context.pc, 4);
+        assert_eq!(worklist.pop().expect("entry 1").context.pc, 1);
+        assert!(worklist.pop().is_none());
+    }
+
+    #[test]
+    fn test_explorer_arena_slot_reuse_and_complete_child() {
+        let mut arena = ExplorerArena::new();
+
+        for round in 0..8usize {
+            let mut root_ctx = ComputationContext::default();
+            root_ctx.pc = round;
+            let root_idx = arena.push(ExplorerNode {
+                context: root_ctx,
+                parent: None,
+                pending_children: 2,
+                dependencies: DataDependencies::default(),
+            });
+
+            let mut dep1 = DataDependencies::default();
+            dep1.add_reg(1);
+            assert!(arena.complete_child(root_idx, dep1).is_none());
+
+            let mut dep2 = DataDependencies::default();
+            dep2.add_reg(3);
+            let completed = arena
+                .complete_child(root_idx, dep2)
+                .expect("second child completion must extract parent node");
+            assert_eq!(completed.context.pc, round);
+            assert!(completed.dependencies.has_reg(1));
+            assert!(completed.dependencies.has_reg(3));
+            assert!(!completed.dependencies.has_reg(2));
+        }
+
+        // Recycling vacated slots keeps the backing `Vec` bounded to 1 slot across all 8 rounds.
+        assert_eq!(arena.nodes.len(), 1);
+    }
+
+    #[test]
+    fn test_diamond_pruning_propagates_dependencies_to_ancestor() {
+        use crate::api::{BPF_ADD, BPF_ALU64, BPF_JEQ, BPF_K, BPF_MOV, BPF_X};
+
+        // Diamond CFG where `r1` (argument 1) is unknown scalar and `r3` is only read after the
+        // diamond join (`pc = 4`). When `r3` is initialized before the diamond, verification
+        // succeeds and prunes the second arm at `pc = 4`.
+        let make_scalar_arg_ctx =
+            || CallingContext { args: vec![Type::UNKNOWN_SCALAR], ..Default::default() };
+
+        let valid_diamond = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 7),
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 2, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 1),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 0, 0),
+            // Join point (`pc = 4`, prune point): reads `r3`!
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 0, 3, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            verify_program(valid_diamond, make_scalar_arg_ctx(), &mut NullVerifierLogger).is_ok()
+        );
+
+        // Nested diamond where `r3`'s liveness at the outer prune point (`pc = 4`) depends
+        // exclusively on `ending_deps` propagated through `if let Some(ending_deps) = pruned_deps`:
+        // 1. Outer fallthrough (`pc = 1..3`) sets `r3 = 7`, widens `r1 = UNKNOWN`, and enters the
+        //    outer join `pc = 4`.
+        // 2. Inner fallthrough (`pc = 5..7`, explored first by LIFO) overwrites `r3 = r1`
+        //    (`UNKNOWN`), killing `r3` in its own upward dependencies while recording
+        //    `terminating_contexts[8]` with `deps = {r3}`.
+        // 3. Inner taken edge (`pc = 4 -> pc = 8`, explored second) is pruned against
+        //    `terminating_contexts[8]`, returning `pruned_deps = Some({r3})`. Only that `pruned_deps`
+        //    propagation adds `r3` to `ExplorerNode(pc = 4).dependencies` and `terminating_contexts[4]`.
+        // 4. Outer taken edge (`pc = 0 -> pc = 4`, where `r3` is uninitialized) must therefore NOT
+        //    be pruned at `pc = 4` and must fail verification at `pc = 8`.
+        let make_two_scalar_args_ctx = || CallingContext {
+            args: vec![Type::UNKNOWN_SCALAR, Type::UNKNOWN_SCALAR],
+            ..Default::default()
+        };
+        let bug_nested_diamond = vec![
+            // pc = 0: if r1 == 0 goto pc = 4 (outer join, leaving r3 uninitialized)
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 3, 0),
+            // pc = 1..3: outer fallthrough initializes r3 = 7 and widens r1 = r2 (UNKNOWN)
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 7),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 2, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 0, 0),
+            // pc = 4 (outer prune point): if r2 == 0 goto pc = 8 (inner join, keeping r3 = 7)
+            EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 3, 0),
+            // pc = 5..7: inner fallthrough overwrites r3 = r1 (killing r3 dependency on this arm)
+            // and widens r2 = r1 before reaching pc = 8
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 3, 1, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 2, 1, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, 0, 0),
+            // pc = 8 (inner prune point): reads r3 and exits
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 0, 3, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 0, 0, 0, 1),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(
+            verify_program(bug_nested_diamond, make_two_scalar_args_ctx(), &mut NullVerifierLogger)
+                .is_err(),
+            "nested diamond arm leaving r3 uninitialized must not be pruned at outer join"
+        );
     }
 }
