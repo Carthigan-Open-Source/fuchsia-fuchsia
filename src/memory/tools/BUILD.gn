@@ -53,7 +53,7 @@ if (is_host) {
 }
 
 bazel_test_suite("bazel_tests") {
-  host_tests = [ "//scripts/memory:host_tests" ]
+  host_tests = [ "//src/memory/tools:host_tests" ]
 }
 
 group("tests") {

@@ -30,15 +30,15 @@ import("//build/python/python_library.gni")
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_host) {
-  python_library("multidict") {
+  python_library("smaps") {
     sources = [
       "__init__.py",
-      "multidict.py",
+      "smaps.py",
     ]
     visibility = [
       ":*",
-      "//scripts/memory/debug_json:*",
-      "//scripts/memory/snapshots:*",
+      "//src/memory/tools/snapshots:*",
     ]
+    enable_mypy = false
   }
 }

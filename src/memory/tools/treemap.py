@@ -21,7 +21,7 @@ from importlib import resources
 from typing import Any
 
 FUCHSIA_DIR = os.path.abspath(
-    os.path.join(__file__, os.pardir, os.pardir, os.pardir)
+    os.path.join(__file__, os.pardir, os.pardir, os.pardir, os.pardir)
 )
 
 # Magic value for nodes with empty names.

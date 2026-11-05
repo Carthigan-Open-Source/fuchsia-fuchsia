@@ -8,27 +8,28 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# TODO(b/366268742): Enable MyPy type checking
 # Note: Host-only target matching platform-only deps via target_compatible_with.
+# @bazel2gn:raw_attribute:enable_mypy = false
 py_library(
-    name = "snapshots",
+    name = "debug_json",
     srcs = [
         "__init__.py",
-        "snapshots.py",
+        "debug_json.py",
     ],
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/memory/tools/snapshots:__pkg__"],
     deps = [
-        "//scripts/memory/debug_json",
-        "//scripts/memory/images_json",
-        "//scripts/memory/multidict",
-        "//scripts/memory/smaps",
+        "//src/memory/tools/dataclasses_json_lite",
+        "//src/memory/tools/multidict",
     ],
 )
 
 host_py_test(
-    name = "snapshots_test",
-    srcs = ["snapshots_test.py"],
+    name = "debug_json_test",
+    srcs = ["debug_json_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//scripts/memory:__pkg__"],
-    deps = [":snapshots"],
+    visibility = ["//src/memory/tools:__pkg__"],
+    deps = [":debug_json"],
 )

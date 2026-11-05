@@ -38,8 +38,8 @@ if (is_host) {
     visibility = [
       ":*",
       "//scripts/ffx_complete:*",
-      "//scripts/memory/debug_json:*",
-      "//scripts/memory/images_json:*",
+      "//src/memory/tools/debug_json:*",
+      "//src/memory/tools/images_json:*",
     ]
   }
 }

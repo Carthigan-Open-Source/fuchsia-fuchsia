@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ "lib:tests" ]
+  deps = [
+    "lib:tests",
+    "tools:tests",
+  ]
 }
 
 group("host_tests") {
