@@ -784,5 +784,5 @@ fn policycap_support(policy_cap: PolicyCap) -> PolicyCapSupport {
 /// Security state for a current task. This holds the task-local cache for permission check results.
 #[derive(Default, Debug)]
 pub struct CurrentTaskState {
-    pub local_cache: selinux::permission_check::PerThreadCache,
+    pub local_cache: selinux::PerThreadCache,
 }

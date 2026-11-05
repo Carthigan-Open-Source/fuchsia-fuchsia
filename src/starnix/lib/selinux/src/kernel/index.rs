@@ -126,7 +126,7 @@ impl PolicyIndex {
     }
 
     /// Returns the policy [`AccessVector`] for a well-known kernel object class permission.
-    fn kernel_permission_to_access_vector<P: ClassPermission>(
+    pub(crate) fn kernel_permission_to_access_vector<P: ClassPermission>(
         &self,
         permission: P,
     ) -> Option<AccessVector> {
@@ -253,7 +253,7 @@ impl PolicyIndex {
     /// entries not explicitly defined by the policy are handled. Allow-unknown will
     /// result in unknown `permissions` being allowed, while they are denied (and audited)
     /// if the policy uses deny-unknown.
-    pub fn access_decision_to_kernel_access_decision(
+    pub(crate) fn access_decision_to_kernel_access_decision(
         &self,
         class: KernelClass,
         access_decision: AccessDecision,

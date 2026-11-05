@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::kernel::{AccessVectorCache, KernelAccessDecision, Query};
+use crate::kernel::{
+    AccessVectorCache, KernelAccessDecision, KernelXpermsAccessDecision, PerThreadCache, Query,
+};
 use crate::policy::{AccessVector, SELINUX_AVD_FLAGS_PERMISSIVE, XpermsKind};
 use crate::security_server::{PolicySeqNo, SecurityServer};
 use crate::{
@@ -10,8 +12,6 @@ use crate::{
 };
 
 use std::num::NonZeroU32;
-
-pub use crate::kernel::PerThreadCache;
 
 /// Result of a permission lookup between two Security Contexts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +100,7 @@ impl<'a> PermissionCheck<'a> {
         let policy_seqno = self.security_server.policy_seqno();
         let result = has_permissions(
             self.local_cache,
-            self.access_vector_cache,
+            self,
             policy_seqno,
             source_sid,
             target_sid,
@@ -141,7 +141,7 @@ impl<'a> PermissionCheck<'a> {
             xperm,
             move || {
                 has_extended_permission(
-                    self.access_vector_cache,
+                    self,
                     xperms_kind,
                     source_sid,
                     target_sid,
@@ -155,15 +155,15 @@ impl<'a> PermissionCheck<'a> {
 
     #[inline]
     fn apply_enforcement(&self, mut result: PermissionCheckResult) -> PermissionCheckResult {
-        if !result.granted {
-            if !self.security_server.is_enforcing() {
-                result.permissive = true;
-                result.todo_bug = None;
-            } else if result.todo_bug.is_some() {
-                result.granted = true;
-            }
-        } else {
+        if result.granted {
             result.todo_bug = None;
+            return result;
+        }
+        if !self.security_server.is_enforcing() {
+            result.permissive = true;
+            result.todo_bug = None;
+        } else if result.todo_bug.is_some() {
+            result.granted = true;
         }
         result
     }
@@ -177,7 +177,10 @@ impl<'a> PermissionCheck<'a> {
     /// Returns the SID with which to label a new `target_class` instance created by `source_sid`
     /// in a container labeled `target_sid`, taking into account role, type, and optional filename
     /// transition rules.
-    /// Callers pass an empty slice (`&[]`) for `name` to express nameless transitions.
+    /// For named objects (e.g. directory entries or named `anon_inode` files), a non-empty
+    /// `name` is passed so filename-dependent transition rules are evaluated; for unnamed
+    /// objects (e.g. processes, sockets, `memfd`s, or filesystem root/anonymous nodes), `name`
+    /// is empty.
     pub fn compute_create_sid(
         &self,
         source_sid: SecurityId,
@@ -185,7 +188,7 @@ impl<'a> PermissionCheck<'a> {
         target_class: KernelClass,
         name: &[u8],
     ) -> Result<SecurityId, anyhow::Error> {
-        self.access_vector_cache.compute_create_sid(source_sid, target_sid, target_class, name)
+        Query::compute_create_sid(self, source_sid, target_sid, target_class, name)
     }
 
     /// Returns the raw [`KernelAccessDecision`] for a specified source, target and class.
@@ -200,13 +203,57 @@ impl<'a> PermissionCheck<'a> {
             source_sid,
             target_sid,
             target_class,
-            move || {
-                self.access_vector_cache.compute_access_decision(
-                    source_sid,
-                    target_sid,
-                    target_class,
-                )
-            },
+            move || Query::compute_access_decision(self, source_sid, target_sid, target_class),
+        )
+    }
+}
+
+impl Query for PermissionCheck<'_> {
+    fn compute_access_decision(
+        &self,
+        source_sid: SecurityId,
+        target_sid: SecurityId,
+        target_class: KernelClass,
+    ) -> KernelAccessDecision {
+        self.access_vector_cache.compute_access_decision(
+            self.security_server,
+            source_sid,
+            target_sid,
+            target_class,
+        )
+    }
+
+    fn compute_create_sid(
+        &self,
+        source_sid: SecurityId,
+        target_sid: SecurityId,
+        target_class: KernelClass,
+        name: &[u8],
+    ) -> Result<SecurityId, anyhow::Error> {
+        self.access_vector_cache.compute_create_sid(
+            self.security_server,
+            source_sid,
+            target_sid,
+            target_class,
+            name,
+        )
+    }
+
+    fn compute_xperms_access_decision(
+        &self,
+        xperms_kind: XpermsKind,
+        source_sid: SecurityId,
+        target_sid: SecurityId,
+        permission: KernelPermission,
+        xperms_prefix: u8,
+    ) -> KernelXpermsAccessDecision {
+        self.access_vector_cache.compute_xperms_access_decision(
+            self.security_server,
+            xperms_kind,
+            source_sid,
+            target_sid,
+            permission,
+            xperms_prefix,
         )
     }
 }
@@ -301,7 +348,8 @@ fn has_extended_permission(
 mod tests {
     use super::*;
     use crate::kernel::KernelXpermsAccessDecision;
-    use crate::policy::{AccessVector, XpermsBitmap};
+    use crate::policy::AccessVector;
+    use crate::security_server::tests::security_server_with_tests_policy;
     use crate::{
         CommonFsNodePermission, FdPermissionSet, FileClass, ForClass, KernelClass,
         ProcessPermission,
@@ -331,12 +379,7 @@ mod tests {
             _target_sid: SecurityId,
             _target_class: KernelClass,
         ) -> KernelAccessDecision {
-            KernelAccessDecision {
-                allow: AccessVector::NONE,
-                audit: AccessVector::ALL,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision::DENY_ALL
         }
 
         fn compute_create_sid(
@@ -357,12 +400,7 @@ mod tests {
             _permission: KernelPermission,
             _xperms_prefix: u8,
         ) -> KernelXpermsAccessDecision {
-            KernelXpermsAccessDecision {
-                allow: XpermsBitmap::NONE,
-                audit: XpermsBitmap::ALL,
-                permissive: false,
-                has_todo: false,
-            }
+            KernelXpermsAccessDecision::DENY_ALL
         }
     }
 
@@ -377,12 +415,7 @@ mod tests {
             _target_sid: SecurityId,
             _target_class: KernelClass,
         ) -> KernelAccessDecision {
-            KernelAccessDecision {
-                allow: AccessVector::ALL,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            }
+            KernelAccessDecision::ALLOW_ALL
         }
 
         fn compute_create_sid(
@@ -403,12 +436,7 @@ mod tests {
             _permission: KernelPermission,
             _xperms_prefix: u8,
         ) -> KernelXpermsAccessDecision {
-            KernelXpermsAccessDecision {
-                allow: XpermsBitmap::ALL,
-                audit: XpermsBitmap::NONE,
-                permissive: false,
-                has_todo: false,
-            }
+            KernelXpermsAccessDecision::ALLOW_ALL
         }
     }
 
@@ -698,14 +726,6 @@ mod tests {
             }
         );
         assert!(result.permit());
-    }
-
-    fn security_server_with_tests_policy() -> std::sync::Arc<SecurityServer> {
-        const POLICY: &[u8] =
-            include_bytes!("../testdata/micro_policies/security_server_tests_policy");
-        let security_server = SecurityServer::new_default();
-        assert!(security_server.load_policy(POLICY.into()).is_ok());
-        security_server
     }
 
     #[test]

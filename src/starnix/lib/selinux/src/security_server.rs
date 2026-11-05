@@ -7,7 +7,7 @@ use crate::kernel::{
     AccessVectorCache, CacheStats, KernelAccessDecision, KernelXpermsAccessDecision, PolicyIndex,
     Query,
 };
-use crate::permission_check::{PerThreadCache, PermissionCheck};
+use crate::permission_check::PermissionCheck;
 use crate::policy::{
     AccessDecision, AccessVector, ClassId, FsUseLabelAndType, HandleUnknown, HasName as _,
     HasPolicyId as _, PermissionId, Policy, PolicyData, SELINUX_AVD_FLAGS_PERMISSIVE,
@@ -18,7 +18,7 @@ use crate::sync::{LockDepMutex, SeLinuxSecurityServerStateLock, SeLinuxStatusLoc
 use crate::{
     ClassPermission, FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions,
     FileSystemMountSids, HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr,
-    ObjectClass, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
+    ObjectClass, PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
 };
 use anyhow::Context as _;
 use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};
@@ -84,17 +84,7 @@ struct SecurityServerState {
     status_publisher: Option<Box<dyn SeLinuxStatusPublisher>>,
 }
 
-pub(crate) struct SecurityServerBackend {
-    /// Currently active policy and its per-policy SID table, read lock-free via RCU.
-    active_policy: RcuOptionArc<ActivePolicy>,
-
-    /// Canonical strings for all dynamic SIDs allocated across policy loads.
-    ///
-    /// Locked when minting new SIDs into `active_policy.sid_table` or replacing `active_policy`.
-    portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
-}
-
-/// An opaque identifier for the policy version, which can be used to detect if the policy has changed.
+/// Opaque identifier for the policy version, which can be used to detect if the policy has changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PolicySeqNo(u32);
 
@@ -106,22 +96,26 @@ impl PolicySeqNo {
 }
 
 pub struct SecurityServer {
+    /// Shared access vector cache.
+    access_vector_cache: AccessVectorCache,
+
     /// Serializes policy loads, boolean changes, enforcing mode changes, AVC resets, and status
     /// publication.
     state: LockDepMutex<SecurityServerState, SeLinuxStatusLock>,
 
-    /// The access vector cache that is shared between threads subject to access control by this
-    /// security server.
-    access_vector_cache: AccessVectorCache,
+    /// Currently active policy and its per-policy SID table, read lock-free via RCU.
+    active_policy: RcuOptionArc<ActivePolicy>,
 
-    /// A shared reference to the security server's policy and SID state.
-    backend: Arc<SecurityServerBackend>,
+    /// Canonical strings for all dynamic SIDs allocated across policy loads.
+    ///
+    /// Locked when minting new SIDs into `active_policy.sid_table` or replacing `active_policy`.
+    portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
 
     /// True if the security server is enforcing, rather than permissive.
     /// Only modified with the `state` lock taken.
     is_enforcing: AtomicBool,
 
-    /// Count of changes to the active policy.  Changes include both loads
+    /// Count of changes to the active policy. Changes include both loads
     /// of complete new policies, and modifications to a previously loaded
     /// policy, e.g. by committing new values to conditional booleans in it.
     /// Only modified with the `state` lock taken.
@@ -150,17 +144,11 @@ impl SecurityServer {
             }
         }
 
-        let backend = Arc::new(SecurityServerBackend {
+        Arc::new(Self {
+            access_vector_cache: AccessVectorCache::default(),
+            state: LockDepMutex::new(SecurityServerState::default()),
             active_policy: RcuOptionArc::default(),
             portable_sids: LockDepMutex::new(PortableSidTable::default()),
-        });
-
-        let access_vector_cache = AccessVectorCache::new(backend.clone());
-
-        Arc::new(Self {
-            state: LockDepMutex::new(SecurityServerState::default()),
-            access_vector_cache,
-            backend,
             is_enforcing: AtomicBool::new(false),
             policy_change_count: AtomicU32::new(0),
             exceptions,
@@ -184,7 +172,7 @@ impl SecurityServer {
         &self,
         security_context: NullessByteStr<'_>,
     ) -> Result<SecurityId, anyhow::Error> {
-        self.backend.compute_sid(|_scope, active_policy| {
+        self.compute_sid(|_scope, active_policy| {
             active_policy
                 .parsed
                 .parse_security_context(security_context)
@@ -201,7 +189,7 @@ impl SecurityServer {
     /// reload then the "unlabeled" context is returned instead.
     pub fn sid_to_security_context(&self, sid: SecurityId) -> Option<Vec<u8>> {
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.active_policy.as_ref(&scope)?;
+        let active_policy = self.active_policy.as_ref(&scope)?;
         let context = active_policy.sid_table.sid_to_security_context(&scope, sid);
         Some(active_policy.parsed.serialize_security_context(context))
     }
@@ -250,9 +238,9 @@ impl SecurityServer {
             // policy (re)loads.
             state.pending_booleans.clear();
 
-            let portable_sids = self.backend.portable_sids.lock();
+            let portable_sids = self.portable_sids.lock();
             let sid_table = SidTable::new(&parsed, &portable_sids);
-            self.backend.active_policy.update(Some(Arc::new(ActivePolicy {
+            self.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
                 exceptions,
@@ -266,20 +254,20 @@ impl SecurityServer {
     /// Returns true if a policy has been loaded.
     pub fn has_policy(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.backend.active_policy.as_ref(&scope).is_some()
+        self.active_policy.as_ref(&scope).is_some()
     }
 
     /// Returns the size in bytes of the active binary policy, or `None` if no policy is loaded.
     pub fn binary_policy_size(&self) -> Option<usize> {
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.active_policy.as_ref(&scope)?;
+        let active_policy = self.active_policy.as_ref(&scope)?;
         Some(active_policy.binary_policy_size)
     }
 
     /// Returns the active policy in binary form, or `None` if no policy has yet been loaded.
     pub fn get_binary_policy(&self) -> Option<PolicyData> {
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.active_policy.as_ref(&scope)?;
+        let active_policy = self.active_policy.as_ref(&scope)?;
         let mut bytes = Vec::with_capacity(active_policy.binary_policy_size);
         active_policy
             .parsed
@@ -303,8 +291,7 @@ impl SecurityServer {
     /// denied. Defaults to true until a policy is loaded.
     pub fn deny_unknown(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.backend
-            .active_policy
+        self.active_policy
             .as_ref(&scope)
             .is_none_or(|p| p.parsed.handle_unknown() != HandleUnknown::Allow)
     }
@@ -313,8 +300,7 @@ impl SecurityServer {
     /// rejected. Defaults to false until a policy is loaded.
     pub fn reject_unknown(&self) -> bool {
         let scope = RcuReadScope::new();
-        self.backend
-            .active_policy
+        self.active_policy
             .as_ref(&scope)
             .is_some_and(|p| p.parsed.handle_unknown() == HandleUnknown::Reject)
     }
@@ -323,7 +309,7 @@ impl SecurityServer {
     /// loaded policy.
     pub fn conditional_booleans(&self) -> Vec<String> {
         let scope = RcuReadScope::new();
-        let Some(active_policy) = self.backend.active_policy.as_ref(&scope) else {
+        let Some(active_policy) = self.active_policy.as_ref(&scope) else {
             return Vec::new();
         };
         active_policy
@@ -339,7 +325,7 @@ impl SecurityServer {
     pub fn get_boolean(&self, name: &str) -> Result<(bool, bool), ()> {
         let state = self.state.lock();
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.active_policy.as_ref(&scope).ok_or(())?;
+        let active_policy = self.active_policy.as_ref(&scope).ok_or(())?;
         let active = active_policy
             .parsed
             .conditional_booleans()
@@ -354,7 +340,7 @@ impl SecurityServer {
     pub fn set_pending_boolean(&self, name: &str, value: bool) -> Result<(), ()> {
         let mut state = self.state.lock();
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.active_policy.as_ref(&scope).ok_or(())?;
+        let active_policy = self.active_policy.as_ref(&scope).ok_or(())?;
         if active_policy.parsed.conditional_booleans().get_by_name(name.as_bytes()).is_none() {
             return Err(());
         }
@@ -366,17 +352,17 @@ impl SecurityServer {
     pub fn commit_pending_booleans(&self) {
         self.with_mut_state_and_reset_cache(|state| {
             let scope = RcuReadScope::new();
-            let Some(active_policy) = self.backend.active_policy.as_ref(&scope) else {
+            let Some(active_policy) = self.active_policy.as_ref(&scope) else {
                 return;
             };
             let mut parsed = active_policy.parsed.clone();
             parsed.update_conditional_booleans(state.pending_booleans.drain());
 
-            let portable_sids = self.backend.portable_sids.lock();
+            let portable_sids = self.portable_sids.lock();
             let sid_table = SidTable::new(&parsed, &portable_sids);
             let exceptions = active_policy.exceptions.clone();
             let binary_policy_size = active_policy.binary_policy_size;
-            self.backend.active_policy.update(Some(Arc::new(ActivePolicy {
+            self.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
                 exceptions,
@@ -388,7 +374,7 @@ impl SecurityServer {
     /// Returns whether a standard policy capability is enabled in the loaded policy.
     pub fn is_policycap_enabled(&self, policy_cap: PolicyCap) -> bool {
         let scope = RcuReadScope::new();
-        let Some(policy) = self.backend.active_policy.as_ref(&scope) else {
+        let Some(policy) = self.active_policy.as_ref(&scope) else {
             return false;
         };
         policy.parsed.has_policycap(policy_cap)
@@ -407,8 +393,7 @@ impl SecurityServer {
     /// Returns a snapshot of the SID table hash distribution statistics.
     pub fn sid_table_hash_stats(&self) -> HashStats {
         let scope = RcuReadScope::new();
-        self.backend
-            .active_policy
+        self.active_policy
             .as_ref(&scope)
             .map(|policy| policy.sid_table.hash_stats(&scope))
             .unwrap_or_default()
@@ -418,7 +403,7 @@ impl SecurityServer {
     ///
     /// Uses `Ordering::Relaxed` to avoid an acquire barrier on every [`PerThreadCache`] hit;
     /// callers that reset cached state upon observing a changed [`PolicySeqNo`] execute an
-    /// `Ordering::Acquire` fence before querying [`SecurityServerBackend`].
+    /// `Ordering::Acquire` fence before querying [`SecurityServer`].
     pub fn policy_seqno(&self) -> PolicySeqNo {
         PolicySeqNo(self.policy_change_count.load(Ordering::Relaxed))
     }
@@ -427,7 +412,6 @@ impl SecurityServer {
     pub fn class_names(&self) -> Result<Vec<Vec<u8>>, ()> {
         let scope = RcuReadScope::new();
         let names = self
-            .backend
             .expect_active_policy(&scope)
             .parsed
             .classes()
@@ -441,7 +425,6 @@ impl SecurityServer {
     pub fn class_id_by_name(&self, name: &str) -> Result<ClassId, ()> {
         let scope = RcuReadScope::new();
         Ok(self
-            .backend
             .expect_active_policy(&scope)
             .parsed
             .classes()
@@ -458,7 +441,7 @@ impl SecurityServer {
         name: &str,
     ) -> Result<Vec<(PermissionId, Vec<u8>)>, ()> {
         let scope = RcuReadScope::new();
-        self.backend.expect_active_policy(&scope).parsed.find_class_permissions_by_name(name)
+        self.expect_active_policy(&scope).parsed.find_class_permissions_by_name(name)
     }
 
     /// Determines the appropriate [`FileSystemLabel`] for a mounted filesystem given this security
@@ -471,13 +454,13 @@ impl SecurityServer {
     ) -> Result<FileSystemLabel, anyhow::Error> {
         // Lock `portable_sids` upfront so that any new SIDs allocated for mount options or
         // filesystem labels are resolved against a single consistent `active_policy`.
-        let mut portable_sids = self.backend.portable_sids.lock();
+        let mut portable_sids = self.portable_sids.lock();
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.expect_active_policy(&scope);
+        let active_policy = self.expect_active_policy(&scope);
 
         let mut resolve_sid =
             |context: Cow<'_, SecurityContext>| -> Result<SecurityId, anyhow::Error> {
-                // SAFETY: `self.backend.portable_sids` is locked, ensuring exclusive writer access.
+                // SAFETY: `self.portable_sids` is locked, ensuring exclusive writer access.
                 unsafe {
                     active_policy
                         .sid_table
@@ -492,7 +475,7 @@ impl SecurityServer {
             };
 
         let mut sid_from_mount_option =
-            |mount_option: &Option<Vec<u8>>| -> Result<Option<SecurityId>, anyhow::Error> {
+            |mount_option: Option<&[u8]>| -> Result<Option<SecurityId>, anyhow::Error> {
                 let Some(label) = mount_option else {
                     return Ok(None);
                 };
@@ -501,12 +484,11 @@ impl SecurityServer {
             };
 
         let mount_sids = FileSystemMountSids {
-            context: sid_from_mount_option(&mount_options.context)?,
-            fs_context: sid_from_mount_option(&mount_options.fs_context)?,
-            def_context: sid_from_mount_option(&mount_options.def_context)?,
-            root_context: sid_from_mount_option(&mount_options.root_context)?,
+            context: sid_from_mount_option(mount_options.context.as_deref())?,
+            fs_context: sid_from_mount_option(mount_options.fs_context.as_deref())?,
+            def_context: sid_from_mount_option(mount_options.def_context.as_deref())?,
+            root_context: sid_from_mount_option(mount_options.root_context.as_deref())?,
         };
-
         let label = if let Some(mountpoint_sid) = mount_sids.context {
             // `mount_options` has `context` set, so the file-system and the nodes it contains are
             // labeled with that value, which is not modifiable. The `fs_context` option, if set,
@@ -530,9 +512,11 @@ impl SecurityServer {
                 },
                 mount_sids,
             }
-        } else if let Some(context) =
-            active_policy.parsed.genfscon_label_for_fs_and_path(fs_type, ROOT_PATH.into(), None)
-        {
+        } else if let Some(context) = active_policy.parsed.genfscon_label_for_fs_and_path(
+            fs_type,
+            ROOT_PATH.into(),
+            /* class = */ None,
+        ) {
             // There is a `genfscon` statement for this file-system type in the policy.
             let genfscon_sid = resolve_sid(Cow::Borrowed(context))?;
             let fs_sid = mount_sids.fs_context.unwrap_or(genfscon_sid);
@@ -565,19 +549,19 @@ impl SecurityServer {
     }
 
     /// Returns the [`SecurityId`] with which to label an [`FsNode`] in a filesystem of `fs_type`,
-    /// at the specified filesystem-relative `node_path`.  Callers are responsible for ensuring that
+    /// at the specified filesystem-relative `node_path`. Callers are responsible for ensuring that
     /// this API is never called prior to a policy first being loaded, or for a filesystem that is
     /// not configured to be `genfscon`-labeled.
     pub fn genfscon_label_for_fs_and_path(
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
-        class_id: Option<KernelClass>,
+        class: Option<KernelClass>,
     ) -> Result<SecurityId, anyhow::Error> {
-        self.backend.compute_sid(|_scope, active_policy| {
+        self.compute_sid(|_scope, active_policy| {
             active_policy
                 .parsed
-                .genfscon_label_for_fs_and_path(fs_type, node_path.into(), class_id)
+                .genfscon_label_for_fs_and_path(fs_type, node_path, class)
                 .map(Cow::Borrowed)
                 .ok_or_else(|| {
                     anyhow::anyhow!("Genfscon label requested for non-genfscon labeled filesystem")
@@ -591,7 +575,7 @@ impl SecurityServer {
     /// specified in its `bounds`.
     pub fn is_bounded_by(&self, bounded_sid: SecurityId, parent_sid: SecurityId) -> bool {
         let scope = RcuReadScope::new();
-        let active_policy = self.backend.expect_active_policy(&scope);
+        let active_policy = self.expect_active_policy(&scope);
         let (bounded_context, parent_context) =
             active_policy.sid_table.sids_to_security_contexts(&scope, bounded_sid, parent_sid);
         active_policy.parsed.is_bounded_by(bounded_context.type_(), parent_context.type_())
@@ -650,7 +634,10 @@ impl SecurityServer {
 
     /// Returns the security identifier ([`SecurityId`]) with which to label a new object of `target_class`,
     /// based on the specified source & target security SIDs and optional `name`.
-    /// Callers pass an empty slice (`&[]`) for `name` to express nameless transitions.
+    /// For named objects (e.g. directory entries or named `anon_inode` files), a non-empty
+    /// `name` is passed so filename-dependent transition rules are evaluated; for unnamed
+    /// objects (e.g. processes, sockets, `memfd`s, or filesystem root/anonymous nodes), `name`
+    /// is empty.
     // TODO: Move this API to sit alongside the other `compute_*()` APIs.
     // TODO: https://fxbug.dev/335397745 - APIs should not mix SecurityId and (raw) ClassId.
     pub fn compute_create_sid_raw(
@@ -660,27 +647,14 @@ impl SecurityServer {
         target_class: ClassId,
         name: &[u8],
     ) -> Result<SecurityId, anyhow::Error> {
-        self.backend.compute_create_sid_raw(source_sid, target_sid, target_class.into(), name)
+        self.compute_create_sid_uncached(source_sid, target_sid, target_class.into(), name)
     }
 
-    /// Returns the raw `AccessDecision` for a specified source, target and class.
-    // TODO: APIs should not mix SecurityId and (raw) ClassId.
-    pub fn compute_access_decision_raw(
-        &self,
-        source_sid: SecurityId,
-        target_sid: SecurityId,
-        target_class: ClassId,
-    ) -> AccessDecision {
-        self.backend.compute_access_decision_raw(source_sid, target_sid, target_class.into())
-    }
-}
-
-impl SecurityServerBackend {
     fn expect_active_policy<'a>(&self, scope: &'a RcuReadScope) -> &'a ActivePolicy {
         self.active_policy.as_ref(scope).expect("policy should be loaded")
     }
 
-    fn compute_create_sid_raw(
+    fn compute_create_sid_uncached(
         &self,
         source_sid: SecurityId,
         target_sid: SecurityId,
@@ -747,22 +721,29 @@ impl SecurityServerBackend {
         }
     }
 
-    fn compute_access_decision_raw(
+    /// Returns the raw `AccessDecision` for a specified source, target and class.
+    // TODO: APIs should not mix SecurityId and (raw) ClassId.
+    pub fn compute_access_decision_raw(
         &self,
         source_sid: SecurityId,
         target_sid: SecurityId,
-        target_class: ObjectClass,
+        target_class: ClassId,
     ) -> AccessDecision {
         let scope = RcuReadScope::new();
         let Some(active_policy) = self.active_policy.as_ref(&scope) else {
             // All permissions are allowed when no policy is loaded, regardless of enforcing state.
             return AccessDecision::allow(AccessVector::ALL);
         };
-        active_policy.compute_access_decision_raw(&scope, source_sid, target_sid, target_class)
+        active_policy.compute_access_decision_raw(
+            &scope,
+            source_sid,
+            target_sid,
+            target_class.into(),
+        )
     }
 }
 
-impl Query for SecurityServerBackend {
+impl Query for SecurityServer {
     fn compute_access_decision(
         &self,
         source_sid: SecurityId,
@@ -771,12 +752,7 @@ impl Query for SecurityServerBackend {
     ) -> KernelAccessDecision {
         let scope = RcuReadScope::new();
         let Some(active_policy) = self.active_policy.as_ref(&scope) else {
-            return KernelAccessDecision {
-                allow: AccessVector::ALL,
-                audit: AccessVector::NONE,
-                flags: 0,
-                todo_bug: None,
-            };
+            return KernelAccessDecision::ALLOW_ALL;
         };
         let decision = active_policy.compute_access_decision_raw(
             &scope,
@@ -794,7 +770,7 @@ impl Query for SecurityServerBackend {
         target_class: KernelClass,
         name: &[u8],
     ) -> Result<SecurityId, anyhow::Error> {
-        self.compute_create_sid_raw(source_sid, target_sid, target_class.into(), name)
+        self.compute_create_sid_uncached(source_sid, target_sid, target_class.into(), name)
     }
 
     fn compute_xperms_access_decision(
@@ -808,45 +784,47 @@ impl Query for SecurityServerBackend {
         let scope = RcuReadScope::new();
         let Some(active_policy) = self.active_policy.as_ref(&scope) else {
             // All permissions are allowed when no policy is loaded, regardless of enforcing state.
-            return KernelXpermsAccessDecision {
-                allow: XpermsBitmap::ALL,
-                audit: XpermsBitmap::NONE,
-                permissive: false,
-                has_todo: false,
-            };
+            return KernelXpermsAccessDecision::ALLOW_ALL;
         };
 
         let (source_context, target_context) =
             active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
+        let target_class = permission.class();
 
         // Look up the decision for the base permission.
         let base_decision_raw = active_policy.compute_access_decision_for_contexts(
             source_context,
             target_context,
-            permission.class().into(),
+            target_class.into(),
         );
-        let base_decision = active_policy
-            .parsed
-            .access_decision_to_kernel_access_decision(permission.class(), base_decision_raw);
-        let permission_access_vector = permission.as_access_vector();
-        let base_permit =
-            base_decision.allow & permission_access_vector == permission_access_vector;
-        let base_audit = base_decision.audit & permission_access_vector == permission_access_vector;
+
+        let (base_permit, base_audit) =
+            match active_policy.parsed.kernel_permission_to_access_vector(permission) {
+                Some(perm_bit) => (
+                    (base_decision_raw.allow & perm_bit) != AccessVector::NONE,
+                    (base_decision_raw.audit() & perm_bit) != AccessVector::NONE,
+                ),
+                None => {
+                    let allow_unknown =
+                        active_policy.parsed.handle_unknown() == HandleUnknown::Allow;
+                    (allow_unknown, !allow_unknown)
+                }
+            };
 
         // Look up the extended permission decision.
         let xperms_decision = active_policy.parsed.compute_xperms_access_decision(
             xperms_kind,
             source_context,
             target_context,
-            permission.class(),
+            target_class,
             xperms_prefix,
         );
 
         // Combine the base and extended decisions.
         let allow = if !base_permit { XpermsBitmap::NONE } else { xperms_decision.allow };
         let audit = if base_audit { XpermsBitmap::ALL } else { xperms_decision.audit() };
-        let permissive = (base_decision.flags & SELINUX_AVD_FLAGS_PERMISSIVE) != 0;
-        let has_todo = base_decision.todo_bug.is_some();
+        let permissive = (base_decision_raw.flags & SELINUX_AVD_FLAGS_PERMISSIVE) != 0;
+        let has_todo = base_decision_raw.todo_bug.is_some();
         KernelXpermsAccessDecision { allow, audit, permissive, has_todo }
     }
 }
@@ -859,23 +837,23 @@ fn check_policy_feature_is_empty<T>(name: &'static str, items: &[T]) -> Result<(
 }
 
 fn validate_no_unsupported_policy_features_used(policy: &Policy) -> Result<(), anyhow::Error> {
-    let ocontexts = policy.object_contexts();
-    check_policy_feature_is_empty("ports", ocontexts.ports())?;
-    check_policy_feature_is_empty("network_interfaces", ocontexts.network_interfaces())?;
-    check_policy_feature_is_empty("nodes", ocontexts.ipv4_nodes())?;
-    check_policy_feature_is_empty("ipv6_nodes", ocontexts.ipv6_nodes())?;
+    let object_contexts = policy.object_contexts();
+    check_policy_feature_is_empty("ports", object_contexts.ports())?;
+    check_policy_feature_is_empty("network_interfaces", object_contexts.network_interfaces())?;
+    check_policy_feature_is_empty("nodes", object_contexts.ipv4_nodes())?;
+    check_policy_feature_is_empty("ipv6_nodes", object_contexts.ipv6_nodes())?;
     check_policy_feature_is_empty(
         "infiniband_partition_keys",
-        ocontexts.infiniband_partition_keys(),
+        object_contexts.infiniband_partition_keys(),
     )?;
-    check_policy_feature_is_empty("infiniband_end_ports", ocontexts.infiniband_end_ports())?;
-    check_policy_feature_is_empty("filesystems", ocontexts.filesystems())?;
+    check_policy_feature_is_empty("infiniband_end_ports", object_contexts.infiniband_end_ports())?;
+    check_policy_feature_is_empty("filesystems", object_contexts.filesystems())?;
 
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::permission_check::PermissionCheckResult;
     use crate::{
@@ -890,7 +868,7 @@ mod tests {
     const MINIMAL_BINARY_POLICY: &[u8] =
         include_bytes!("../testdata/composite_policies/compiled/minimal_policy");
 
-    fn security_server_with_tests_policy() -> Arc<SecurityServer> {
+    pub(crate) fn security_server_with_tests_policy() -> Arc<SecurityServer> {
         let policy_bytes = TESTS_BINARY_POLICY.to_vec();
         let security_server = SecurityServer::new_default();
         assert_eq!(
@@ -916,10 +894,7 @@ mod tests {
         let sid1 = InitialSid::Kernel.into();
         let sid2 = InitialSid::Unlabeled.into();
         assert_eq!(
-            security_server
-                .backend
-                .compute_access_decision(sid1, sid2, KernelClass::Process.into())
-                .allow,
+            security_server.compute_access_decision(sid1, sid2, KernelClass::Process).allow,
             AccessVector::ALL
         );
     }
@@ -968,7 +943,6 @@ mod tests {
         let compute_calls = std::cell::Cell::new(0usize);
 
         let sid = security_server
-            .backend
             .compute_sid(|_scope, active_policy| {
                 let call_index = compute_calls.get();
                 compute_calls.set(call_index + 1);
@@ -994,18 +968,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_create_sid_no_defaults() {
+    #[track_caller]
+    fn assert_compute_create_sid(
+        policy_bytes: &[u8],
+        source_context: &[u8],
+        target_context: &[u8],
+        expected_context: &[u8],
+    ) {
         let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_no_defaults_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
+        security_server.load_policy(policy_bytes.to_vec()).expect("binary policy loads");
 
         let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s1".into())
+            .security_context_to_sid(source_context.into())
             .expect("creating SID from security context should succeed");
         let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s0".into())
+            .security_context_to_sid(target_context.into())
             .expect("creating SID from security context should succeed");
 
         let computed_sid = security_server
@@ -1016,218 +993,108 @@ mod tests {
             .sid_to_security_context(computed_sid)
             .expect("computed sid associated with context");
 
+        assert_eq!(computed_context, expected_context);
+    }
+
+    #[test]
+    fn compute_create_sid_no_defaults() {
         // User and low security level should be copied from the source,
         // and the role and type from the target.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_no_defaults_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s1",
+            b"file_u:object_r:file_t:s0",
+            b"user_u:object_r:file_t:s0",
+        );
     }
 
     #[test]
     fn compute_create_sid_source_defaults() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_source_defaults_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s2:c0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s1-s3:c0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // All fields should be copied from the source, but only the "low" part of the security
         // range.
-        assert_eq!(computed_context, b"user_u:unconfined_r:unconfined_t:s0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_source_defaults_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s2:c0",
+            b"file_u:object_r:file_t:s1-s3:c0",
+            b"user_u:unconfined_r:unconfined_t:s0",
+        );
     }
 
     #[test]
     fn compute_create_sid_target_defaults() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_target_defaults_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s2:c0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s1-s3:c0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User, role and type copied from target, with source's low security level.
-        assert_eq!(computed_context, b"file_u:object_r:file_t:s0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_target_defaults_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s2:c0",
+            b"file_u:object_r:file_t:s1-s3:c0",
+            b"file_u:object_r:file_t:s0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_source_low_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_source_low_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s1".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User and low security level copied from source, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_source_low_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
+            b"file_u:object_r:file_t:s1",
+            b"user_u:object_r:file_t:s0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_source_low_high_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_source_low_high_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s1".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User and full security range copied from source, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s0-s1:c0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_source_low_high_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
+            b"file_u:object_r:file_t:s1",
+            b"user_u:object_r:file_t:s0-s1:c0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_source_high_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_source_high_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User and high security level copied from source, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s1:c0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_source_high_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0-s1:c0",
+            b"file_u:object_r:file_t:s0",
+            b"user_u:object_r:file_t:s1:c0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_target_low_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_target_low_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s1".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User copied from source, low security level from target, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_target_low_policy"),
+            b"user_u:unconfined_r:unconfined_t:s1",
+            b"file_u:object_r:file_t:s0-s1:c0",
+            b"user_u:object_r:file_t:s0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_target_low_high_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_target_low_high_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s1".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User copied from source, full security range from target, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s0-s1:c0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_target_low_high_policy"),
+            b"user_u:unconfined_r:unconfined_t:s1",
+            b"file_u:object_r:file_t:s0-s1:c0",
+            b"user_u:object_r:file_t:s0-s1:c0",
+        );
     }
 
     #[test]
     fn compute_create_sid_range_target_high_default() {
-        let security_server = SecurityServer::new_default();
-        let policy_bytes =
-            include_bytes!("../testdata/micro_policies/file_range_target_high_policy").to_vec();
-        security_server.load_policy(policy_bytes).expect("binary policy loads");
-
-        let source_sid = security_server
-            .security_context_to_sid(b"user_u:unconfined_r:unconfined_t:s0".into())
-            .expect("creating SID from security context should succeed");
-        let target_sid = security_server
-            .security_context_to_sid(b"file_u:object_r:file_t:s0-s1:c0".into())
-            .expect("creating SID from security context should succeed");
-
-        let computed_sid = security_server
-            .as_permission_check(&Default::default())
-            .compute_create_sid(source_sid, target_sid, FileClass::File.into(), &[])
-            .expect("new sid computed");
-        let computed_context = security_server
-            .sid_to_security_context(computed_sid)
-            .expect("computed sid associated with context");
-
         // User copied from source, high security level from target, role and type as default.
-        assert_eq!(computed_context, b"user_u:object_r:file_t:s1:c0");
+        assert_compute_create_sid(
+            include_bytes!("../testdata/micro_policies/file_range_target_high_policy"),
+            b"user_u:unconfined_r:unconfined_t:s0",
+            b"file_u:object_r:file_t:s0-s1:c0",
+            b"user_u:object_r:file_t:s1:c0",
+        );
     }
 
     #[test]
