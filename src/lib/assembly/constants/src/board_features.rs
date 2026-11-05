@@ -81,6 +81,8 @@ pub enum BoardFeature {
     RustDriverManager,
     /// Secure Digital Host Controller Interface support.
     Sdhci,
+    /// SD/MMC core driver support.
+    Sdmmc,
     /// SD/MMC Command Queueing Engine support.
     SdmmcCqe,
     /// Support for sharing registers across multiple drivers/components.
@@ -168,6 +170,7 @@ impl AsRef<str> for BoardFeature {
             Self::RuntimeProcessorPowerManagement => "fuchsia::runtime_processor_power_management",
             Self::RustDriverManager => "fuchsia::rust_driver_manager",
             Self::Sdhci => "fuchsia::sdhci",
+            Self::Sdmmc => "fuchsia::sdmmc",
             Self::SdmmcCqe => "fuchsia::sdmmc_cqe",
             Self::SharedRegisters => "fuchsia::shared_registers",
             Self::SoftCrypto => "fuchsia::soft_crypto",

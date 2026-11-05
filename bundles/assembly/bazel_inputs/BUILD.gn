@@ -154,7 +154,6 @@ group("bootstrap") {
     "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
     "//bundles/assembly/bazel_inputs/src/devices/adc/drivers/adc:package",
-    "//bundles/assembly/bazel_inputs/src/devices/block/drivers/sdmmc:package",
     "//bundles/assembly/bazel_inputs/src/devices/clock/drivers/clock:package",
     "//bundles/assembly/bazel_inputs/src/devices/gpio/drivers/gpio:package",
     "//bundles/assembly/bazel_inputs/src/devices/i2c/drivers/i2c:package",
@@ -391,6 +390,12 @@ group("fake_power_sensor") {
 group("fake_display_stack_host") {
   testonly = true
   deps = [ "//bundles/assembly/bazel_inputs/src/graphics/display/testing/fake-display-stack-host:bazel_input" ]
+}
+
+group("sdmmc_driver") {
+  deps = [
+    "//bundles/assembly/bazel_inputs/src/devices/block/drivers/sdmmc:package",
+  ]
 }
 
 group("sdhci_driver") {

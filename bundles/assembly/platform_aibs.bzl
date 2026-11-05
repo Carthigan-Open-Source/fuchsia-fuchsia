@@ -86,6 +86,7 @@ bringup_platform_aib_names = [
     "realtek_8211f_driver",
     "xhci_driver",
     "usb_bus_driver",
+    "sdmmc_driver",
     "sdhci_driver",
     "cqhci_driver",
 
