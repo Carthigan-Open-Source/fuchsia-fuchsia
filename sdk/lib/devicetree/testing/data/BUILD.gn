@@ -62,6 +62,7 @@ dts_synthetic = [
   "synthetic/complex_with_alias.dts",
   "synthetic/complex_with_alias_first.dts",
   "synthetic/cpus_arm.dts",
+  "synthetic/cpus_arm_dynamiq.dts",
   "synthetic/cpus_arm_no_cpu_map.dts",
   "synthetic/cpus_arm_single_cell.dts",
   "synthetic/cpus_riscv.dts",
