@@ -27,9 +27,9 @@ use fidl_fuchsia_input::ConsumerControlButton;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_recovery_android::{UpdaterMarker, UpdaterRequest, UpdaterRequestStream};
 use fuchsia_async as fasync;
-use futures::channel::mpsc;
-use futures::lock::Mutex;
-use futures::{SinkExt as _, StreamExt as _, TryFutureExt as _, TryStreamExt as _};
+use fuchsia_sync::Mutex;
+use futures::channel::oneshot;
+use futures::{TryFutureExt as _, TryStreamExt as _};
 use std::sync::Arc;
 
 mod bootloader;
@@ -55,7 +55,7 @@ struct RecoveryAppAssistant {
     display_rotation: DisplayRotation,
     touch_screen_enabled: bool,
     top_margin: u16,
-    sideload_request_receiver: Arc<Mutex<mpsc::Receiver<UpdaterRequest>>>,
+    sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
     bootloader_message: BootloaderMessage,
@@ -66,7 +66,7 @@ impl RecoveryAppAssistant {
         display_rotation: DisplayRotation,
         touch_screen_enabled: bool,
         top_margin: u16,
-        sideload_request_receiver: mpsc::Receiver<UpdaterRequest>,
+        sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
         bootloader_message: BootloaderMessage,
@@ -75,7 +75,7 @@ impl RecoveryAppAssistant {
             display_rotation,
             touch_screen_enabled,
             top_margin,
-            sideload_request_receiver: Arc::new(Mutex::new(sideload_request_receiver)),
+            sideload_request_sender,
             exposed_dir,
             svc_dir,
             bootloader_message,
@@ -97,7 +97,7 @@ impl AppAssistant for RecoveryAppAssistant {
             params.app_sender,
             self.touch_screen_enabled,
             self.top_margin,
-            Arc::clone(&self.sideload_request_receiver),
+            Arc::clone(&self.sideload_request_sender),
             Arc::clone(&self.exposed_dir),
             Arc::clone(&self.svc_dir),
             self.bootloader_message.clone(),
@@ -125,7 +125,7 @@ struct RecoveryViewAssistant {
     active_contact: Option<(input::touch::ContactId, IntPoint, IntPoint)>,
     touch_screen_enabled: bool,
     top_margin: u16,
-    sideload_request_receiver: Arc<Mutex<mpsc::Receiver<UpdaterRequest>>>,
+    sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
     exposed_dir: Arc<vfs::directory::simple::Simple>,
     svc_dir: Arc<vfs::directory::simple::Simple>,
     main_menu_items: &'static [menu::MenuItem],
@@ -139,7 +139,7 @@ impl RecoveryViewAssistant {
         app_sender: AppSender,
         touch_screen_enabled: bool,
         top_margin: u16,
-        sideload_request_receiver: Arc<Mutex<mpsc::Receiver<UpdaterRequest>>>,
+        sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
         exposed_dir: Arc<vfs::directory::simple::Simple>,
         svc_dir: Arc<vfs::directory::simple::Simple>,
         bootloader_message: BootloaderMessage,
@@ -175,7 +175,7 @@ impl RecoveryViewAssistant {
             active_contact: None,
             touch_screen_enabled,
             top_margin,
-            sideload_request_receiver,
+            sideload_request_sender,
             exposed_dir,
             svc_dir,
             main_menu_items: menu::MAIN_MENU,
@@ -631,10 +631,12 @@ impl ViewAssistant for RecoveryViewAssistant {
             }
             RecoveryMessages::Sideload { auto_reboot } => {
                 let view_sender = self.view_sender.clone();
-                let sideload_request_receiver = Arc::clone(&self.sideload_request_receiver);
+                let sideload_request_sender = Arc::clone(&self.sideload_request_sender);
                 let exposed_dir = Arc::clone(&self.exposed_dir);
                 let svc_dir = Arc::clone(&self.svc_dir);
                 fasync::Task::local(async move {
+                    let (sender, receiver) = oneshot::channel();
+                    *sideload_request_sender.lock() = Some(sender);
                     let result: Result<_, Error> = async {
                         let state_controller = fuchsia_component::client::connect_to_protocol::<
                             fadb::StateControllerMarker,
@@ -658,9 +660,8 @@ impl ViewAssistant for RecoveryViewAssistant {
                         }
                     };
 
-                    let mut receiver = sideload_request_receiver.lock().await;
-                    let Some(request) = receiver.next().await else {
-                        log::error!("Sideload request sender dropped");
+                    let Ok(request) = receiver.await else {
+                        log::warn!("Sideload request wait cancelled");
                         return;
                     };
                     let UpdaterRequest::Update { manifest_url, responder } = request;
@@ -781,10 +782,13 @@ enum RecoveryMessages {
 
 async fn run_updater_service(
     mut stream: UpdaterRequestStream,
-    mut sender: mpsc::Sender<UpdaterRequest>,
+    sideload_request_sender: Arc<Mutex<Option<oneshot::Sender<UpdaterRequest>>>>,
 ) -> Result<(), Error> {
     while let Some(request) = stream.try_next().await.context("updater request stream")? {
-        sender.send(request).await.context("send request to UI task")?;
+        if sideload_request_sender.lock().take().is_none_or(|sender| sender.send(request).is_err())
+        {
+            log::warn!("Rejecting Updater.Update request while not waiting for sideload");
+        }
     }
     Ok(())
 }
@@ -847,15 +851,18 @@ fn main() -> Result<(), Error> {
                 }
             };
 
-            let (sideload_request_sender, sideload_request_receiver) = mpsc::channel(1);
+            let sideload_request_sender = Arc::new(Mutex::new(None));
 
             let scope = vfs::execution_scope::ExecutionScope::new();
             let svc_dir = vfs::pseudo_directory! {
-                UpdaterMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
-                    let sender = sideload_request_sender.clone();
-                    run_updater_service(stream, sender).unwrap_or_else(|e| {
-                        log::error!("Updater service failed: {e:#}");
-                    })
+                UpdaterMarker::PROTOCOL_NAME => vfs::service::host({
+                    let sideload_request_sender = Arc::clone(&sideload_request_sender);
+                    move |stream| {
+                        let sender = Arc::clone(&sideload_request_sender);
+                        run_updater_service(stream, sender).unwrap_or_else(|e| {
+                            log::error!("Updater service failed: {e:#}");
+                        })
+                    }
                 })
             };
             let exposed_dir = vfs::pseudo_directory! {
@@ -877,7 +884,7 @@ fn main() -> Result<(), Error> {
                 display_rotation,
                 config.touch_screen_enabled,
                 config.top_margin,
-                sideload_request_receiver,
+                sideload_request_sender,
                 exposed_dir,
                 svc_dir,
                 bootloader_message,

@@ -60,6 +60,7 @@ impl TestEnvBuilder {
         })));
 
         let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
+        let (adb_system_type_sender, adb_system_type_receiver) = mpsc::unbounded();
 
         let msg: BootloaderMessageRaw =
             BootloaderMessage::with_args(&self.recovery_args).try_into().unwrap();
@@ -95,11 +96,13 @@ impl TestEnvBuilder {
                     }
                 }),
                 fadb::StateControllerMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: fadb::StateControllerRequestStream| {
+                    let adb_system_type_sender = adb_system_type_sender.clone();
                     async move {
                         while let Some(Ok(request)) = stream.next().await {
                             match request {
-                                fadb::StateControllerRequest::SetSystemType { system_type: _, responder } => {
+                                fadb::StateControllerRequest::SetSystemType { system_type, responder } => {
                                     responder.send(Ok(())).unwrap();
+                                    let _ = adb_system_type_sender.unbounded_send(system_type);
                                 }
                                 _ => {}
                             }
@@ -215,7 +218,13 @@ impl TestEnvBuilder {
             .unwrap();
 
         let realm = builder.build().await.unwrap();
-        TestEnv { realm, mount_called, reboot_receiver, factory_reset_receiver }
+        TestEnv {
+            realm,
+            mount_called,
+            reboot_receiver,
+            factory_reset_receiver,
+            adb_system_type_receiver,
+        }
     }
 }
 
@@ -224,6 +233,7 @@ struct TestEnv {
     mount_called: Arc<AtomicU32>,
     reboot_receiver: mpsc::Receiver<ShutdownOptions>,
     factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
+    adb_system_type_receiver: mpsc::UnboundedReceiver<fadb::SystemType>,
 }
 
 impl TestEnv {
@@ -242,6 +252,10 @@ impl TestEnv {
     async fn wait_for_factory_reset_request(&mut self) -> FactoryResetRequest {
         self.factory_reset_receiver.next().await.expect("wait for factory reset request")
     }
+
+    async fn wait_for_adb_system_type(&mut self) -> fadb::SystemType {
+        self.adb_system_type_receiver.next().await.expect("wait for adb system type")
+    }
 }
 
 #[fuchsia::test]
@@ -258,6 +272,8 @@ async fn test_wipe_data() {
 async fn test_sideload_auto_reboot() {
     let mut env = TestEnvBuilder::new().recovery_args("--sideload_auto_reboot\n").build().await;
 
+    assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Sideload);
+
     // This returns after update has finished, but the update is expected to fail, because the test
     // doesn't provide all the dependencies needed for a successful update.
     let () = env.updater_proxy().update("https://fuchsia.com/ota_manifest").await.unwrap();
@@ -266,4 +282,17 @@ async fn test_sideload_auto_reboot() {
     let reboot_options = env.wait_for_reboot().await;
     assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
     assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_update_rejected_outside_sideload() {
+    let env = TestEnvBuilder::new().build().await;
+
+    let err = env
+        .updater_proxy()
+        .update("https://fuchsia.com/ota_manifest")
+        .await
+        .expect_err("update outside sideload should be rejected");
+    assert!(err.is_closed(), "unexpected error: {err:?}");
+    assert_eq!(env.mount_called(), 0);
 }

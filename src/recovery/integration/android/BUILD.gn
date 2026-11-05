@@ -49,6 +49,11 @@ fuchsia_test_component("component") {
 
 fuchsia_test_package("recovery_android_integration_test") {
   test_components = [ ":component" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
   deps = [
     "//src/graphics/display/testing/fake-display-stack-host:component-with-default-config",
     "//src/recovery/system:component_android",
