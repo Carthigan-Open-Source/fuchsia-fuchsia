@@ -91,6 +91,7 @@ package_group(
         "//src/developer/ffx/lib/target_errors",
         "//src/developer/ffx/lib/trace",
         "//src/developer/ffx/playground",
+        "//src/developer/ffx/plugins/forward",
         "//src/developer/ffx/plugins/fuzz",
         "//src/developer/ffx/plugins/platform/preflight",
         "//src/developer/ffx/plugins/profile/cpu/load",
