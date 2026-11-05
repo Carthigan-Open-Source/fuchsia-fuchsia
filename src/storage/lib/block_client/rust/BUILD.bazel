@@ -19,6 +19,7 @@ rustc_library(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//src/firmware/paver/rust:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/storage/benchmarks/fuchsia:__pkg__",
         "//src/storage/block_adapter:__pkg__",
@@ -53,6 +54,7 @@ rustc_library(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//src/firmware/paver/rust:__subpackages__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/lib/storage_device:__pkg__",
         "//vendor/google:__subpackages__",

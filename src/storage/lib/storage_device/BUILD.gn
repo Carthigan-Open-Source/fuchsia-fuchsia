@@ -126,6 +126,7 @@ rustc_library("storage_device") {
   visibility = [
     ":*",
     "//src/devices/block/drivers/cqhci:*",
+    "//src/firmware/paver/*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/modules/overlayfs:*",
     "//src/storage/crypt/starnix:*",

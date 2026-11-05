@@ -27,13 +27,18 @@ rustc_library("paver-core") {
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-runtime",
     "//src/lib/mapped-vmo",
+    "//src/storage/lib/block_client/rust:block-client",
+    "//src/storage/lib/storage_device",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:async-trait",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
 
-  test_deps = [ "//src/lib/fuchsia" ]
+  test_deps = [
+    "//src/lib/fuchsia",
+    "//src/storage/lib/block_client/rust:fake-block-client",
+  ]
 
   sources = [
     "src/boot_manager.rs",

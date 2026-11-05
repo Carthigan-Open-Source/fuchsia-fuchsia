@@ -217,6 +217,18 @@ impl<'a, H: Borrow<A>, A: ?Sized + BufferAllocator> BufferImpl<'a, H, A> {
         self.slice.copy_from_ptr_slice(src.into());
     }
 
+    /// Copies the contents of this buffer into `dest` starting at `offset`.
+    #[cfg(target_os = "fuchsia")]
+    pub fn copy_to_vmo(&self, dest: &zx::Vmo, offset: u64) -> Result<(), zx::Status> {
+        self.slice.copy_to_vmo(dest, offset)
+    }
+
+    /// Copies `self.len()` bytes from `src` starting at `offset` into this buffer.
+    #[cfg(target_os = "fuchsia")]
+    pub fn copy_from_vmo(&mut self, src: &zx::Vmo, offset: u64) -> Result<(), zx::Status> {
+        self.slice.copy_from_vmo(src, offset)
+    }
+
     /// Copies the contents of `src` buffer into this buffer.
     ///
     /// # Panics
@@ -378,6 +390,12 @@ impl<'a> BufferRef<'a> {
     /// Panics if `dest.len() != self.len()`.
     pub fn copy_to_slice(&self, dest: &mut [u8]) {
         self.slice.copy_to_slice(dest);
+    }
+
+    /// Copies the contents of this buffer into `dest` starting at `offset`.
+    #[cfg(target_os = "fuchsia")]
+    pub fn copy_to_vmo(&self, dest: &zx::Vmo, offset: u64) -> Result<(), zx::Status> {
+        self.slice.copy_to_vmo(dest, offset)
     }
 
     /// Returns the buffer's contents as a Vec.
@@ -583,6 +601,18 @@ impl<'a> MutableBufferRef<'a> {
     /// Panics if `src.len() != self.len()`.
     pub fn copy_from_slice(&mut self, src: &[u8]) {
         self.slice.copy_from_ptr_slice(src.into());
+    }
+
+    /// Copies the contents of this buffer into `dest` starting at `offset`.
+    #[cfg(target_os = "fuchsia")]
+    pub fn copy_to_vmo(&self, dest: &zx::Vmo, offset: u64) -> Result<(), zx::Status> {
+        self.slice.copy_to_vmo(dest, offset)
+    }
+
+    /// Copies `self.len()` bytes from `src` starting at `offset` into this buffer.
+    #[cfg(target_os = "fuchsia")]
+    pub fn copy_from_vmo(&mut self, src: &zx::Vmo, offset: u64) -> Result<(), zx::Status> {
+        self.slice.copy_from_vmo(src, offset)
     }
 
     /// Copies the contents of `src` buffer into this buffer.

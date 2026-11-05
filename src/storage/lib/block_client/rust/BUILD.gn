@@ -68,6 +68,7 @@ if (is_fuchsia) {
     edition = "2024"
     visibility = [
       ":*",
+      "//src/firmware/paver/rust/*",
       "//src/starnix/kernel/core:*",
       "//src/storage/benchmarks/fuchsia:*",
       "//src/storage/block_adapter:*",
@@ -102,6 +103,7 @@ if (is_fuchsia) {
     edition = "2024"
     visibility = [
       ":*",
+      "//src/firmware/paver/rust/*",
       "//src/storage/fvm:*",
       "//src/storage/lib/storage_device:*",
       "//vendor/google/*",
