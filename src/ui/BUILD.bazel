@@ -13,6 +13,13 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# The web-pixel-tests directory has no BUILD.bazel yet, so this package owns
+# its shared header.
+exports_files(
+    ["tests/integration_graphics_tests/web-pixel-tests/constants.h"],
+    visibility = ["//src/ui/tests/integration_graphics_tests/web-pixel-tests/http_server:__pkg__"],
+)
+
 test_suite(
     name = "target_tests",
     tests = [
