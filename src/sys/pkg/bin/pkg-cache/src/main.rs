@@ -177,6 +177,7 @@ async fn main_inner() -> Result<(), Error> {
         blob_download_resumption_attempts_limit,
         use_driver_blob_paging,
         startup_profiling_seconds,
+        post_commit_gc_earliest_boot_seconds,
     } = config;
     let mut blobfs_builder = blobfs::Client::builder().readable().writable().executable();
     let mut blob_verifier = None;
@@ -400,6 +401,7 @@ async fn main_inner() -> Result<(), Error> {
             .context("adding fuchsia.pkg/RetainedBlobs to /svc")?;
     }
     {
+        let gc_service = Arc::clone(&gc_service);
         let () = svc_dir
             .add_entry(
                 fidl_fuchsia_pkg_garbagecollector::ManagerMarker::PROTOCOL_NAME,
@@ -415,6 +417,29 @@ async fn main_inner() -> Result<(), Error> {
             )
             .context("adding fuchsia.pkg.garbagecollector/Manager to /svc")?;
     }
+    // A negative value for post_commit_gc_earliest_boot_seconds disables post-commit garbage
+    // collection. A non-negative value sets the earliest time on the boot timeline (starting at 0)
+    // at which post-commit garbage collection will run after the system is committed during this
+    // boot.
+    let post_commit_gc_earliest_time = u32::try_from(post_commit_gc_earliest_boot_seconds)
+        .ok()
+        .map(|s| zx::BootInstant::ZERO + zx::BootDuration::from_seconds(s.into()));
+    let post_commit_gc_inspect = Arc::new(inspector.root().create_string(
+        "post_commit_gc",
+        if post_commit_gc_earliest_time.is_some() { "waiting for commit" } else { "disabled" },
+    ));
+    let post_commit_gc_task = post_commit_gc_earliest_time.map(|earliest_time| {
+        Task::spawn(
+            gc_service::gc_after_commit(
+                Arc::clone(&gc_service),
+                earliest_time,
+                Arc::clone(&post_commit_gc_inspect),
+            )
+            .unwrap_or_else(|e: anyhow::Error| {
+                error!("performing post-commit garbage collection: {e:#}")
+            }),
+        )
+    });
     let base_package_resolver = base_package_resolver::Resolver::new(
         Arc::clone(&base_index),
         authenticator.clone(),
@@ -617,6 +642,8 @@ async fn main_inner() -> Result<(), Error> {
         ServerEnd::new(handle.into()),
     );
     let () = scope.wait().await;
+    drop(post_commit_gc_task);
+    drop(post_commit_gc_inspect);
     let () = blob_fetcher_fut.await;
     let () = package_fetcher_fut.await;
     let () = cobalt_fut.await;

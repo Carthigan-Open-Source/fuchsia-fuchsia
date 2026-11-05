@@ -3,13 +3,15 @@
 // found in the LICENSE file.
 
 use crate::frozen_index::{BaseIndex, CacheIndex};
-use crate::index::PackageIndex;
+use crate::index::{PackageIndex, UpgradablePackagesInitialized};
 use anyhow::{Context as _, anyhow};
 use fidl_fuchsia_pkg_garbagecollector::{
     GcError as SpaceErrorCode, ManagerRequest as SpaceManagerRequest,
     ManagerRequestStream as SpaceManagerRequestStream,
 };
 use fidl_fuchsia_update::CommitStatusProviderProxy;
+use fuchsia_async as fasync;
+use fuchsia_inspect::{self as finspect, Property as _};
 use futures::prelude::*;
 use log::{error, info};
 use std::collections::HashSet;
@@ -31,7 +33,22 @@ pub(crate) struct GcService {
     commit_status_provider: CommitStatusProviderProxy,
     commit_event_pair: async_lock::OnceCell<zx::EventPair>,
     /// Serializes garbage collection passes.
-    gc_pass: async_lock::Mutex<()>,
+    gc_pass: async_lock::Mutex<GcState>,
+}
+
+/// State protected by `GcService::gc_pass`.
+#[derive(Default)]
+struct GcState {
+    /// Whether a garbage collection pass has completed since pkg-cache started.
+    has_run: bool,
+}
+
+/// The outcome of a post-commit garbage collection attempt.
+enum PostCommitGcOutcome {
+    /// A garbage collection pass ran to completion.
+    Completed,
+    /// A garbage collection pass had already completed since pkg-cache started, so none was run.
+    AlreadyRan,
 }
 
 impl GcService {
@@ -51,7 +68,7 @@ impl GcService {
             open_packages,
             commit_status_provider,
             commit_event_pair: async_lock::OnceCell::new(),
-            gc_pass: async_lock::Mutex::new(()),
+            gc_pass: async_lock::Mutex::new(GcState::default()),
         })
     }
 
@@ -98,13 +115,44 @@ impl GcService {
     async fn gc(&self) -> Result<(), SpaceErrorCode> {
         let () = self.check_committed().await?;
         let initialized = self.package_index.wait_until_upgradable_packages_initialized().await;
-        let _gc_pass = self.gc_pass.lock().await;
+        let mut state = self.gc_pass.lock().await;
+        self.gc_locked(&mut state, initialized).await
+    }
+
+    /// Runs a garbage collection pass unless one already completed since pkg-cache started.
+    ///
+    /// Like `gc`, checks `USER_0` without waiting. Reports progress through `inspect`.
+    async fn gc_if_not_already_run(
+        &self,
+        inspect: &finspect::StringProperty,
+    ) -> Result<PostCommitGcOutcome, SpaceErrorCode> {
+        let () = self.check_committed().await?;
+        if self.package_index.upgradable_packages_enabled() {
+            inspect.set("waiting for upgradable packages");
+        }
+        let initialized = self.package_index.wait_until_upgradable_packages_initialized().await;
+        inspect.set("waiting for gc lock");
+        let mut state = self.gc_pass.lock().await;
+        if state.has_run {
+            return Ok(PostCommitGcOutcome::AlreadyRan);
+        }
+        inspect.set("running gc");
+        let () = self.gc_locked(&mut state, initialized).await?;
+        Ok(PostCommitGcOutcome::Completed)
+    }
+
+    /// Runs a garbage collection pass while `gc_pass` (whose contents are `state`) is held.
+    async fn gc_locked(
+        &self,
+        state: &mut GcState,
+        initialized: UpgradablePackagesInitialized,
+    ) -> Result<(), SpaceErrorCode> {
         info!("performing gc");
 
         // The primary purpose of GC is to free space to enable an OTA, so we continue if possible
         // through any errors and delete as many blobs as we can (because OTA'ing may be the only
         // way to actually fix the errors).
-        async move {
+        let () = async move {
             // Determine all resident blobs before locking the package index to decrease the amount
             // of time the package index lock is held. Blobs written after this are implicitly
             // protected. This is for speed and not necessary for correctness. It would still be
@@ -155,7 +203,10 @@ impl GcService {
         .map_err(|e: anyhow::Error| {
             error!("Failed to perform GC operation: {:#}", e);
             SpaceErrorCode::Internal
-        })
+        })?;
+
+        state.has_run = true;
+        Ok(())
     }
 }
 
@@ -170,6 +221,52 @@ pub(crate) async fn serve(
         responder.send(gc_service.gc().await)?;
     }
     Ok(())
+}
+
+/// Runs at most one garbage collection pass after the system is committed during this boot.
+///
+/// Waits for `USER_0` on the commit status eventpair. If `USER_1` is also asserted (the system was
+/// committed during this boot), waits until `earliest_time` on the boot timeline, then runs a pass
+/// unless one already completed since pkg-cache started. Progress is reported through `inspect`.
+///
+/// Returns an error (and sets `inspect` to `error: ...`) if the commit status cannot be obtained or
+/// the garbage collection pass fails.
+pub(crate) async fn gc_after_commit(
+    gc_service: Arc<GcService>,
+    earliest_time: zx::BootInstant,
+    inspect: Arc<finspect::StringProperty>,
+) -> Result<(), anyhow::Error> {
+    async {
+        let event_pair = gc_service.commit_event_pair().await?;
+        let observed = fasync::OnSignals::new(event_pair, zx::Signals::USER_0)
+            .await
+            .context("while waiting for commit")?;
+        if observed.contains(zx::Signals::USER_1) {
+            info!(
+                "System was committed during this boot, waiting until {}s on the boot timeline \
+                 before post-commit garbage collection.",
+                (earliest_time - zx::BootInstant::ZERO).into_seconds()
+            );
+            inspect.set("waiting until earliest boot time");
+            let () = fasync::Timer::new(earliest_time).await;
+            match gc_service
+                .gc_if_not_already_run(&inspect)
+                .await
+                .map_err(|e| anyhow!("while running gc: {e:?}"))?
+            {
+                PostCommitGcOutcome::Completed => inspect.set("gc completed"),
+                PostCommitGcOutcome::AlreadyRan => {
+                    info!("Skipping post-commit garbage collection because GC already ran.");
+                    inspect.set("gc already ran");
+                }
+            }
+        } else {
+            inspect.set("gc unnecessary");
+        }
+        Ok(())
+    }
+    .await
+    .inspect_err(|e| inspect.set(&format!("error: {e:#}")))
 }
 
 async fn protect_open_blobs(
@@ -222,6 +319,7 @@ mod tests {
     use super::*;
     use crate::upgradable_packages::UpgradablePackages;
     use assert_matches::assert_matches;
+    use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_pkg as fpkg;
@@ -229,9 +327,8 @@ mod tests {
     use fidl_fuchsia_update::{
         CommitStatusProviderMarker, CommitStatusProviderRequest, CommitStatusProviderRequestStream,
     };
-    use fuchsia_async as fasync;
     use std::collections::HashMap;
-    use std::pin::pin;
+    use std::pin::{Pin, pin};
     use std::task::Poll;
     use zx::Peered as _;
 
@@ -341,6 +438,33 @@ mod tests {
         }
     }
 
+    /// Fails the blobfs listing of a GC pass, and returns the output of `gc_fut` once the pass
+    /// fails.
+    fn fail_blobfs_list<F: Future + Unpin>(
+        executor: &mut fasync::TestExecutor,
+        gc_fut: &mut F,
+        blobfs_dir_stream: &mut fio::DirectoryRequestStream,
+    ) -> F::Output {
+        let mut cloned_stream = match executor.run_until_stalled(&mut blobfs_dir_stream.next()) {
+            Poll::Ready(Some(Ok(fio::DirectoryRequest::Clone { request, .. }))) => {
+                fidl::endpoints::ServerEnd::<fio::DirectoryMarker>::new(request.into_channel())
+                    .into_stream()
+            }
+            other => panic!("unexpected blobfs dir request: {other:?}"),
+        };
+
+        match executor.run_until_stalled(&mut cloned_stream.next()) {
+            Poll::Ready(Some(Ok(fio::DirectoryRequest::Rewind { responder }))) => {
+                responder.send(zx::sys::ZX_ERR_IO).unwrap();
+            }
+            other => panic!("unexpected cloned dir request: {other:?}"),
+        }
+        match executor.run_until_stalled(gc_fut) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("gc_fut did not complete after failed blobfs list"),
+        }
+    }
+
     /// Serves the blobfs directory listing at the start of `gc_fut`, reporting `resident` as the
     /// blobs in blobfs. Leaves `gc_fut` pending at its next await point after `list_known_blobs`.
     fn serve_blobfs_list<F: Future + Unpin>(
@@ -436,6 +560,642 @@ mod tests {
             Poll::Ready(Some(Ok(request))) => request,
             other => panic!("unexpected blob reader request: {other:?}"),
         }
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_waits_until_boot_timeline_deadline() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting for commit",
+            }
+        );
+
+        // At 10s on the boot timeline, signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting until earliest boot time",
+            }
+        );
+
+        // At 14s on the boot timeline, GC should still be waiting.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(14_000_000_000));
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+
+        // Simulate 1s of suspend advancing boot time to 15s while monotonic time stays at 14s.
+        executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_seconds(1));
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "running gc",
+            }
+        );
+        let res = complete_empty_blobfs_list(&mut executor, &mut gc_fut, &mut blobfs_dir_stream);
+        assert_matches!(res, Ok(()));
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc completed",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_runs_immediately_if_deadline_already_passed() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        // At 20s on the boot timeline (past the 15s deadline), signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(20_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "running gc",
+            }
+        );
+        let res = complete_empty_blobfs_list(&mut executor, &mut gc_fut, &mut blobfs_dir_stream);
+        assert_matches!(res, Ok(()));
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc completed",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_skips_when_committed_before_this_boot() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        // At 5s (before the 15s deadline), signal USER_0 without USER_1: the system was already
+        // committed before this boot, so post-commit GC completes immediately without waiting for
+        // `earliest_time` or listing blobfs.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+        assert_matches!(executor.run_until_stalled(&mut gc_fut), Poll::Ready(Ok(())));
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc unnecessary",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_skips_if_gc_already_ran() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut post_commit_gc_fut: Pin<&mut _> =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 10s on the boot timeline, signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 12s (before the 15s post-commit GC deadline), run a manual GC to completion.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
+        {
+            let mut manual_gc_fut = pin!(gc_service.gc());
+            assert!(executor.run_until_stalled(&mut manual_gc_fut).is_pending());
+            let res = complete_empty_blobfs_list(
+                &mut executor,
+                &mut manual_gc_fut,
+                &mut blobfs_dir_stream,
+            );
+            assert_matches!(res, Ok(()));
+        }
+
+        // At 15s on the boot timeline, post-commit GC wakes up, sees GC already ran, and skips.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        assert_matches!(executor.run_until_stalled(&mut post_commit_gc_fut), Poll::Ready(Ok(())));
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc already ran",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_runs_if_manual_gc_failed_before_commit() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut post_commit_gc_fut: Pin<&mut _> =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 5s, a manual GC fails because the system is not committed yet.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+        assert_matches!(
+            executor.run_until_stalled(&mut pin!(gc_service.gc())),
+            Poll::Ready(Err(SpaceErrorCode::PendingCommit))
+        );
+
+        // At 10s on the boot timeline, signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 15s, post-commit GC runs a pass, because the failed manual GC did not count as one.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+        let res = complete_empty_blobfs_list(
+            &mut executor,
+            &mut post_commit_gc_fut,
+            &mut blobfs_dir_stream,
+        );
+        assert_matches!(res, Ok(()));
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc completed",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_runs_if_earlier_gc_pass_failed() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut post_commit_gc_fut: Pin<&mut _> =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 10s on the boot timeline, signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 12s, a manual GC pass fails partway because blobfs cannot be listed.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
+        {
+            let mut manual_gc_fut = pin!(gc_service.gc());
+            assert!(executor.run_until_stalled(&mut manual_gc_fut).is_pending());
+            let res = fail_blobfs_list(&mut executor, &mut manual_gc_fut, &mut blobfs_dir_stream);
+            assert_matches!(res, Err(SpaceErrorCode::Internal));
+        }
+
+        // At 15s, post-commit GC runs a pass, because the failed pass did not complete.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+        let res = complete_empty_blobfs_list(
+            &mut executor,
+            &mut post_commit_gc_fut,
+            &mut blobfs_dir_stream,
+        );
+        assert_matches!(res, Ok(()));
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc completed",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_skips_if_concurrent_gc_completes_at_deadline() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut post_commit_gc_fut: Pin<&mut _> =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 10s on the boot timeline, signal USER_0 | USER_1.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // At 12s, start a manual GC that holds the lock while waiting on blobfs listing.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
+        let mut manual_gc_fut = pin!(gc_service.gc());
+        assert!(executor.run_until_stalled(&mut manual_gc_fut).is_pending());
+
+        // At 15s, the post-commit GC timer fires, and post_commit_gc_fut waits on the GC lock.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting for gc lock",
+            }
+        );
+
+        // Complete the manual GC; post_commit_gc_fut then acquires the lock and skips.
+        let res =
+            complete_empty_blobfs_list(&mut executor, &mut manual_gc_fut, &mut blobfs_dir_stream);
+        assert_matches!(res, Ok(()));
+
+        assert_matches!(executor.run_until_stalled(&mut post_commit_gc_fut), Poll::Ready(Ok(())));
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc already ran",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_waits_for_upgradable_packages_without_locking_package_index() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let upgradable_packages =
+            UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])));
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service_with_upgradable_packages(
+                &mut executor,
+                Some(upgradable_packages),
+            );
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        // Advance past earliest_time without initializing UpgradablePackages yet.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting for upgradable packages",
+            }
+        );
+
+        // Neither blobfs listing nor a package index lock should start until set_upgradable_urls
+        // has initialized UpgradablePackages, so the package index can still be changed.
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_matches!(
+            executor.run_until_stalled(&mut pin!(
+                gc_service.package_index.set_retained_blobs(HashSet::new())
+            )),
+            Poll::Ready(())
+        );
+
+        // Once SetUpgradableUrls runs, GC proceeds to list blobs and completes. SetUpgradableUrls
+        // does not block because GC waits for initialization without holding any locks.
+        assert_matches!(
+            executor.run_until_stalled(&mut pin!(
+                gc_service.package_index.set_upgradable_urls(vec![], &gc_service.base_packages)
+            )),
+            Poll::Ready(Ok(()))
+        );
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+        let res = complete_empty_blobfs_list(&mut executor, &mut gc_fut, &mut blobfs_dir_stream);
+        assert_matches!(res, Ok(()));
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc completed",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_skips_when_manual_gc_waits_for_upgradable_packages() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let upgradable_packages =
+            UpgradablePackages::new(Arc::new(CacheIndex::new_test_only(HashSet::new(), [])));
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service_with_upgradable_packages(
+                &mut executor,
+                Some(upgradable_packages),
+            );
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let earliest_time = zx::BootInstant::ZERO + zx::BootDuration::from_seconds(15);
+        let mut post_commit_gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), earliest_time, Arc::clone(&inspect)));
+
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        // Commit at 10s, start manual GC at 12s (which waits on UpgradablePackages without holding
+        // any locks), and let the post-commit GC deadline pass at 15s.
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(10_000_000_000));
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
+        let mut manual_gc_fut = pin!(gc_service.gc());
+        assert!(executor.run_until_stalled(&mut manual_gc_fut).is_pending());
+
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(15_000_000_000));
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting for upgradable packages",
+            }
+        );
+
+        // Once UpgradablePackages initializes, manual GC completes a single blobfs pass and
+        // post-commit GC skips instead of running a second pass.
+        assert_matches!(
+            executor.run_until_stalled(&mut pin!(
+                gc_service.package_index.set_upgradable_urls(vec![], &gc_service.base_packages)
+            )),
+            Poll::Ready(Ok(()))
+        );
+        assert!(executor.run_until_stalled(&mut manual_gc_fut).is_pending());
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "waiting for gc lock",
+            }
+        );
+
+        let res =
+            complete_empty_blobfs_list(&mut executor, &mut manual_gc_fut, &mut blobfs_dir_stream);
+        assert_matches!(res, Ok(()));
+        assert_matches!(executor.run_until_stalled(&mut post_commit_gc_fut), Poll::Ready(Ok(())));
+        assert!(executor.run_until_stalled(&mut blobfs_dir_stream.next()).is_pending());
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "gc already ran",
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_reports_error_if_commit_status_unavailable() {
+        let mut executor = fasync::TestExecutor::new();
+        let (gc_service, _blobfs_dir_stream, commit_stream) = create_test_gc_service(&mut executor);
+        drop(commit_stream);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let mut gc_fut =
+            pin!(gc_after_commit(gc_service, zx::BootInstant::ZERO, Arc::clone(&inspect)));
+        let err = match executor.run_until_stalled(&mut gc_fut) {
+            Poll::Ready(Err(e)) => e,
+            other => panic!("unexpected post-commit gc result: {other:?}"),
+        };
+        assert!(format!("{err:#}").starts_with("while getting event pair: "), "{err:#}");
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": format!("error: {err:#}"),
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn gc_after_commit_reports_error_if_gc_pass_fails() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
+            create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
+
+        let mut gc_fut =
+            pin!(gc_after_commit(gc_service, zx::BootInstant::ZERO, Arc::clone(&inspect)));
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let (p0, p1) = zx::EventPair::create();
+        match executor.run_until_stalled(&mut commit_stream.next()) {
+            Poll::Ready(Some(Ok(CommitStatusProviderRequest::IsCurrentSystemCommitted {
+                responder,
+            }))) => {
+                responder.send(p1).unwrap();
+            }
+            other => panic!("unexpected commit request: {other:?}"),
+        }
+        p0.signal_peer(zx::Signals::NONE, zx::Signals::USER_0 | zx::Signals::USER_1).unwrap();
+        assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
+
+        let err = match fail_blobfs_list(&mut executor, &mut gc_fut, &mut blobfs_dir_stream) {
+            Err(e) => e,
+            Ok(()) => panic!("post-commit gc unexpectedly succeeded"),
+        };
+        assert_eq!(format!("{err:#}"), "while running gc: Internal");
+        assert_data_tree!(
+            @executor executor,
+            inspector,
+            root: {
+                "post_commit_gc": "error: while running gc: Internal",
+            }
+        );
     }
 
     fn respond_with_blob(
@@ -776,26 +1536,26 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn caches_commit_event_pair_across_manager_connections() {
+    fn caches_commit_event_pair_across_post_commit_gc_and_manager_connections() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
             create_test_gc_service(&mut executor);
+        let inspector = finspect::Inspector::default();
+        let inspect =
+            Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
 
-        // Start two `Manager` client calls before `CommitStatusProvider` responds; both should
-        // coalesce onto a single `IsCurrentSystemCommitted` FIDL call.
+        // Start both `gc_after_commit` and a `Manager` client call before `CommitStatusProvider`
+        // responds; both should coalesce onto a single `IsCurrentSystemCommitted` FIDL call.
+        let mut post_commit_gc_fut =
+            pin!(gc_after_commit(Arc::clone(&gc_service), zx::BootInstant::ZERO, inspect));
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
+
         let (manager_proxy_1, manager_stream_1) =
             fidl::endpoints::create_proxy_and_stream::<SpaceManagerMarker>();
         let mut serve_fut_1 = pin!(serve(Arc::clone(&gc_service), manager_stream_1));
         let mut gc_call_1 = pin!(manager_proxy_1.gc());
         assert!(executor.run_until_stalled(&mut gc_call_1).is_pending());
         assert!(executor.run_until_stalled(&mut serve_fut_1).is_pending());
-
-        let (manager_proxy_2, manager_stream_2) =
-            fidl::endpoints::create_proxy_and_stream::<SpaceManagerMarker>();
-        let mut serve_fut_2 = pin!(serve(Arc::clone(&gc_service), manager_stream_2));
-        let mut gc_call_2 = pin!(manager_proxy_2.gc());
-        assert!(executor.run_until_stalled(&mut gc_call_2).is_pending());
-        assert!(executor.run_until_stalled(&mut serve_fut_2).is_pending());
 
         let (event_pair_peer, event_pair) = zx::EventPair::create();
         match executor.run_until_stalled(&mut commit_stream.next()) {
@@ -811,23 +1571,19 @@ mod tests {
         // no further `IsCurrentSystemCommitted` calls are made.
         drop(commit_stream);
 
-        // Before `USER_0` is signaled, both `gc()` calls fail with `PendingCommit`.
+        // Before `USER_0` is signaled, `manager_proxy_1.gc()` fails with `PendingCommit` while
+        // `post_commit_gc_fut` stays waiting for commit.
+        assert!(executor.run_until_stalled(&mut post_commit_gc_fut).is_pending());
         assert!(executor.run_until_stalled(&mut serve_fut_1).is_pending());
         assert_matches!(
             executor.run_until_stalled(&mut gc_call_1),
             Poll::Ready(Ok(Err(SpaceErrorCode::PendingCommit)))
         );
-        assert!(executor.run_until_stalled(&mut serve_fut_2).is_pending());
-        assert_matches!(
-            executor.run_until_stalled(&mut gc_call_2),
-            Poll::Ready(Ok(Err(SpaceErrorCode::PendingCommit)))
-        );
-        drop(manager_proxy_2);
-        assert_matches!(executor.run_until_stalled(&mut serve_fut_2), Poll::Ready(Ok(())));
 
-        // Signal `USER_0`: both the existing `Manager` connection and a newly opened `Manager`
-        // connection reuse the cached eventpair.
+        // Signal `USER_0` (without `USER_1`): `post_commit_gc_fut` finishes, and both the existing
+        // `Manager` connection and a newly opened `Manager` connection reuse the cached eventpair.
         event_pair_peer.signal_peer(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+        assert_matches!(executor.run_until_stalled(&mut post_commit_gc_fut), Poll::Ready(Ok(())));
 
         {
             let mut pass_1 = pin!(futures::future::join(
@@ -845,19 +1601,19 @@ mod tests {
             assert_matches!(serve_res, Ok(()));
         }
 
-        let (manager_proxy_3, manager_stream_3) =
+        let (manager_proxy_2, manager_stream_2) =
             fidl::endpoints::create_proxy_and_stream::<SpaceManagerMarker>();
-        let mut pass_3 = pin!(futures::future::join(
+        let mut pass_2 = pin!(futures::future::join(
             async {
-                let res = manager_proxy_3.gc().await;
-                drop(manager_proxy_3);
+                let res = manager_proxy_2.gc().await;
+                drop(manager_proxy_2);
                 res
             },
-            serve(Arc::clone(&gc_service), manager_stream_3),
+            serve(Arc::clone(&gc_service), manager_stream_2),
         ));
-        assert!(executor.run_until_stalled(&mut pass_3).is_pending());
+        assert!(executor.run_until_stalled(&mut pass_2).is_pending());
         let (gc_res, serve_res) =
-            complete_empty_blobfs_list(&mut executor, &mut pass_3, &mut blobfs_dir_stream);
+            complete_empty_blobfs_list(&mut executor, &mut pass_2, &mut blobfs_dir_stream);
         assert_matches!(gc_res, Ok(Ok(())));
         assert_matches!(serve_res, Ok(()));
     }

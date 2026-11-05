@@ -11,5 +11,5 @@ mod package;
 mod retained;
 mod writing;
 
-pub use package::{AddBlobsError, PackageIndex};
+pub use package::{AddBlobsError, PackageIndex, UpgradablePackagesInitialized};
 pub use writing::StopError;

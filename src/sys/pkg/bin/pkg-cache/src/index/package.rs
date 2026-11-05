@@ -188,6 +188,11 @@ impl PackageIndex {
         self.upgradable_packages.as_ref()?.get_hash(url).await
     }
 
+    /// Whether upgradable packages are enabled.
+    pub fn upgradable_packages_enabled(&self) -> bool {
+        self.upgradable_packages.is_some()
+    }
+
     /// Waits for upgradable packages to be initialized by the first call to
     /// `Self::set_upgradable_urls`. Returns immediately if upgradable packages are disabled.
     pub async fn wait_until_upgradable_packages_initialized(
@@ -851,6 +856,7 @@ mod tests {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         let index = PackageIndex::new(blobfs, None);
 
+        assert!(!index.upgradable_packages_enabled());
         assert_eq!(
             index
                 .set_upgradable_urls(

@@ -47,6 +47,7 @@
                 "fuchsia.driver.UseHardwareIommu",
                 "fuchsia.pkgcache.AllPackagesExecutable",
                 "fuchsia.pkgcache.EnableUpgradablePackages",
+                "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
                 "fuchsia.pkgcache.RequireSystemImage",
                 "fuchsia.pkgcache.UseDriverBlobPaging",
                 "fuchsia.platform.bus.SoftwareDeviceIds",
