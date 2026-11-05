@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -98,4 +99,99 @@ TEST(Timers, PosixTimersNotPreservedAcrossExec) {
     _exit(EXIT_FAILURE);
   });
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(Timers, PosixTimerRealtimeSignalsAreNotDuplicated) {
+  // Block a real-time signal to verify that multiple timer expirations do not queue duplicate
+  // signals.
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGRTMIN);
+  sigset_t old_mask;
+  ASSERT_THAT(sigprocmask(SIG_BLOCK, &mask, &old_mask), SyscallSucceeds());
+  auto restore_mask = fit::defer([&]() { sigprocmask(SIG_SETMASK, &old_mask, nullptr); });
+
+  timer_t timer_id;
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_SIGNAL;
+  sev.sigev_signo = SIGRTMIN;
+  ASSERT_THAT(timer_create(CLOCK_MONOTONIC, &sev, &timer_id), SyscallSucceeds());
+  auto delete_timer = fit::defer([&]() { timer_delete(timer_id); });
+
+  // Arm the timer with a 10ms initial expiration and 10ms periodic interval.
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 10'000'000;     // 10ms
+  its.it_interval.tv_nsec = 10'000'000;  // 10ms
+  ASSERT_THAT(timer_settime(timer_id, 0, &its, nullptr), SyscallSucceeds());
+
+  // Sleep for 60ms so the timer expires multiple times while the signal is blocked.
+  struct timespec sleep_duration = {
+      .tv_sec = 0,
+      .tv_nsec = 60'000'000,  // 60ms
+  };
+  ASSERT_THAT(nanosleep(&sleep_duration, nullptr), SyscallSucceeds());
+
+  // Dequeue the single pending signal.
+  siginfo_t info = {};
+  ASSERT_EQ(sigwaitinfo(&mask, &info), SIGRTMIN);
+  EXPECT_EQ(info.si_signo, SIGRTMIN);
+  EXPECT_EQ(info.si_code, SI_TIMER);
+
+  // Stop the timer so that no further signals are generated.
+  struct itimerspec disarm = {};
+  ASSERT_THAT(timer_settime(timer_id, 0, &disarm, nullptr), SyscallSucceeds());
+
+  // Per POSIX.1-2008 and timer_create(2), only one signal is queued at any time, even for
+  // real-time signals. Verify that no duplicate real-time signals remain queued for this timer.
+  struct timespec zero_timeout = {};
+  EXPECT_EQ(sigtimedwait(&mask, &info, &zero_timeout), -1);
+  EXPECT_EQ(errno, EAGAIN);
+}
+
+TEST(Timers, PosixTimerOverrunAccounting) {
+  // Block a signal so we can observe overrun accumulation without delivery.
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGRTMIN);
+  sigset_t old_mask;
+  ASSERT_THAT(sigprocmask(SIG_BLOCK, &mask, &old_mask), SyscallSucceeds());
+  auto restore_mask = fit::defer([&]() { sigprocmask(SIG_SETMASK, &old_mask, nullptr); });
+
+  timer_t timer_id;
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_SIGNAL;
+  sev.sigev_signo = SIGRTMIN;
+  ASSERT_THAT(timer_create(CLOCK_MONOTONIC, &sev, &timer_id), SyscallSucceeds());
+  auto delete_timer = fit::defer([&]() { timer_delete(timer_id); });
+
+  // Arm the timer with a 10ms initial expiration and 10ms periodic interval.
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 10'000'000;     // 10ms
+  its.it_interval.tv_nsec = 10'000'000;  // 10ms
+  ASSERT_THAT(timer_settime(timer_id, 0, &its, nullptr), SyscallSucceeds());
+
+  // Sleep for 60ms so the timer expires multiple times while the signal is blocked.
+  struct timespec sleep_duration = {
+      .tv_sec = 0,
+      .tv_nsec = 60'000'000,  // 60ms
+  };
+  ASSERT_THAT(nanosleep(&sleep_duration, nullptr), SyscallSucceeds());
+
+  // Dequeue the pending signal first (before disarming, as timer_settime resets overruns).
+  siginfo_t info = {};
+  ASSERT_EQ(sigwaitinfo(&mask, &info), SIGRTMIN);
+  EXPECT_EQ(info.si_signo, SIGRTMIN);
+  EXPECT_EQ(info.si_code, SI_TIMER);
+
+  // Subsequent expirations while a signal is pending increment the overrun count.
+  int overruns = timer_getoverrun(timer_id);
+  EXPECT_GE(overruns, 1);
+  EXPECT_EQ(info.si_overrun, overruns);
+
+  // Stop the timer with timer_settime.
+  struct itimerspec disarm = {};
+  ASSERT_THAT(timer_settime(timer_id, 0, &disarm, nullptr), SyscallSucceeds());
+
+  // Per POSIX.1-2008 / timer_settime(2), disarming the timer resets the overrun count.
+  EXPECT_EQ(timer_getoverrun(timer_id), 0);
 }

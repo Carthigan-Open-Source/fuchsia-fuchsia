@@ -360,6 +360,10 @@ pub fn sys_rt_sigtimedwait(
         }
     };
 
+    if let SignalDetail::Timer { ref timer } = signal_info.detail {
+        timer.on_signal_delivered();
+    }
+
     if !siginfo_addr.is_null() {
         signal_info.write(current_task, siginfo_addr)?;
     }

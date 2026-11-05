@@ -66,6 +66,12 @@ pub enum TargetTime {
     BootInstant(zx::BootInstant),
 }
 
+impl Default for TargetTime {
+    fn default() -> Self {
+        Self::Monotonic(Default::default())
+    }
+}
+
 impl std::fmt::Display for TargetTime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -108,8 +108,9 @@ impl FileOps for SignalFd {
                         siginfo.ssi_stime = u64::from_ne_bytes(data[20..28].try_into().unwrap());
                     }
                     SignalDetail::Timer { timer } => {
+                        timer.on_signal_delivered();
                         siginfo.ssi_tid = timer.timer_id as u32;
-                        siginfo.ssi_overrun = timer.overrun_cur() as u32;
+                        siginfo.ssi_overrun = timer.overrun_last() as u32;
                         siginfo.ssi_int = timer.signal_event.value.0 as i32;
                         siginfo.ssi_ptr = timer.signal_event.value.0;
                     }

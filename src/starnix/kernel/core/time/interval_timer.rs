@@ -168,7 +168,7 @@ impl UtcWaiter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct IntervalTimerMutableState {
     /// Handle to abort the running timer task.
     abort_handle: Option<AbortHandle>,
@@ -178,12 +178,16 @@ struct IntervalTimerMutableState {
     target_time: TargetTime,
     /// Interval for periodic timer.
     interval: zx::SyntheticDuration,
-    /// Number of timer expirations that have occurred since the last time a signal was sent.
+    /// Number of timer expirations that have occurred since the last signal delivery.
+    ///
+    /// 0 indicates that no signal has been generated since last delivery or arm.
+    /// 1 indicates that a signal has been generated and is in flight (with 0 overruns).
+    /// Any value > 1 indicates that the timer has overrun by `count - 1`.
     ///
     /// Timer expiration is not counted as overrun under `SignalEventNotify::None`.
-    overrun_cur: i32,
-    /// Number of timer expirations that was on last delivered signal.
-    overrun_last: i32,
+    expiry_count: u32,
+    /// Number of timer overruns that occurred on the last delivered signal.
+    overrun_last: u32,
 }
 
 impl IntervalTimerMutableState {
@@ -196,7 +200,7 @@ impl IntervalTimerMutableState {
     }
 
     fn on_setting_changed(&mut self) {
-        self.overrun_cur = 0;
+        self.expiry_count = 0;
         self.overrun_last = 0;
     }
 }
@@ -221,11 +225,7 @@ impl IntervalTimer {
             signal_event,
             state: IntervalTimerMutableState {
                 target_time: timeline.zero_time(),
-                abort_handle: Default::default(),
-                armed: Default::default(),
-                interval: Default::default(),
-                overrun_cur: Default::default(),
-                overrun_last: Default::default(),
+                ..Default::default()
             }
             .into(),
         }))
@@ -285,16 +285,13 @@ impl IntervalTimer {
             // Timer expirations are counted as overruns except SIGEV_NONE.
             if self.signal_event.notify != SignalEventNotify::None {
                 let mut guard = self.state.lock();
-                // If the `interval` is zero, the timer expires just once, at the time
-                // specified by `target_time`.
-                if guard.interval == zx::SyntheticDuration::ZERO {
-                    guard.overrun_cur = 1;
+                let exp = if guard.interval == zx::SyntheticDuration::ZERO {
+                    1
                 } else {
-                    let exp =
-                        i32::try_from(overtime.into_nanos() / guard.interval.into_nanos() + 1)
-                            .unwrap_or(i32::MAX);
-                    guard.overrun_cur = guard.overrun_cur.saturating_add(exp);
+                    u32::try_from(overtime.into_nanos() / guard.interval.into_nanos() + 1)
+                        .unwrap_or(u32::MAX)
                 };
+                guard.expiry_count = guard.expiry_count.saturating_add(exp);
             }
 
             // Check on notify enum to determine the signal target.
@@ -348,8 +345,10 @@ impl IntervalTimer {
 
     pub fn on_signal_delivered(self: &IntervalTimerHandle) {
         let mut guard = self.state.lock();
-        guard.overrun_last = guard.overrun_cur;
-        guard.overrun_cur = 0;
+        if guard.expiry_count > 0 {
+            guard.overrun_last = guard.expiry_count - 1;
+            guard.expiry_count = 0;
+        }
     }
 
     pub fn arm(
@@ -444,10 +443,13 @@ impl IntervalTimer {
     }
 
     pub fn overrun_cur(&self) -> i32 {
-        self.state.lock().overrun_cur
+        self.overrun_last()
     }
     pub fn overrun_last(&self) -> i32 {
-        self.state.lock().overrun_last
+        let guard = self.state.lock();
+        let overruns =
+            if guard.expiry_count > 0 { guard.expiry_count - 1 } else { guard.overrun_last };
+        i32::try_from(overruns).unwrap_or(i32::MAX)
     }
 }
 

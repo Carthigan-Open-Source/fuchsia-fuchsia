@@ -150,6 +150,20 @@ impl QueuedSignals {
     }
 
     pub fn enqueue(&mut self, siginfo: SignalInfo) {
+        if let SignalDetail::Timer { ref timer } = siginfo.detail {
+            // Per POSIX (and Linux), only a single signal can be queued for a given POSIX timer at
+            // any point in time, even for real-time signals. Subsequent expirations increment the
+            // timer's overrun count instead of queueing duplicate signals.
+            let is_already_queued = |info: &SignalInfo| match &info.detail {
+                SignalDetail::Timer { timer: existing_timer } => Arc::ptr_eq(timer, existing_timer),
+                _ => false,
+            };
+            if self.queue.iter().any(is_already_queued)
+                || self.rt_queue.iter().any(is_already_queued)
+            {
+                return;
+            }
+        }
         if siginfo.signal.is_real_time() {
             // Real-time signals are stored in `rt_queue` in the order they will be delivered,
             // i.e. they sorted by the signal number. Signals with the same number must be
