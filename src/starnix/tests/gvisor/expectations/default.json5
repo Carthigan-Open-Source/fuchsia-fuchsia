@@ -1002,6 +1002,9 @@
                 "IPv6UnboundSockets/IPv6UnboundSocketTest.ZeroHopLimit/0",
                 "IPv6UnboundSockets/IPv6UnboundSocketTest.ZeroHopLimit/1",
 
+                // timers_test
+                "IntervalTimerTest.RealTimeSignalsAreNotDuplicated",
+
                 // udp_socket_test
                 "AllInetTests/UdpSocketTest.RecvErrorConnRefused/*",
                 "AllInetTests/UdpSocketTest.RecvErrorConnRefusedOtherAFSockOpt/*",
