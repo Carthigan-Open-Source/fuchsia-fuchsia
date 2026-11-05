@@ -27,5 +27,6 @@ test_suite(
         "//sdk/lib/fuchsia-mem-ext/tests:fuchsia-mem-ext-test-package",
         "//sdk/lib/inspect/contrib/cpp:tests",
         "//sdk/lib/power/state_recorder/rust:power_state_recorder_rust_unittests",
+        "//sdk/lib/sys/service/cpp:tests",
     ],
 )
