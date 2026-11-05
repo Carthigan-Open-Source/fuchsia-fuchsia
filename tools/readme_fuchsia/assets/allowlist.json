@@ -68,7 +68,6 @@
         "zircon/third_party/dev/ethernet/e1000/README.fuchsia",
         "zircon/third_party/lib/cortex-strings/README.fuchsia",
         "zircon/third_party/lib/jitterentropy/README.fuchsia",
-        "zircon/third_party/tools/android/README.fuchsia",
         "zircon/third_party/uapp/dash/README.fuchsia",
         "zircon/third_party/uapp/fsck-msdosfs/README.fuchsia",
         "zircon/third_party/ulib/chromiumos-platform-ec/README.fuchsia",

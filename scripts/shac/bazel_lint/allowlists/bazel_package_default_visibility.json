@@ -1145,10 +1145,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "zircon/third_party/tools/android/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "zircon/third_party/ulib/cksum/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
