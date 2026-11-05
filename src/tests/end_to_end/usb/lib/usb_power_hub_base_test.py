@@ -150,6 +150,9 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                 self._usb_port,
             )
 
+        await self.dut.wait_for_online()
+        self.dut.fuchsia_controller.after_usb_reconnect()
+
         # Pre-cache PersistentProperty values (board, product) while the device is online
         # in Fuchsia OS. Because they are lazily evaluated, if left un-evaluated and the test
         # later fails while in Fastboot mode or offline, Mobly's post-test metadata collection

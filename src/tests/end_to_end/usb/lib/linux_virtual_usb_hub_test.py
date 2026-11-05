@@ -332,6 +332,10 @@ class LinuxVirtualUsbAuthorizePowerHubTests(unittest.TestCase):
                 target_serial="NON_EXISTENT_SERIAL"
             )
 
+
+class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for UsbPowerHubBaseTest."""
+
     @mock.patch.object(common, "is_infra", return_value=False)
     @mock.patch.object(
         linux_virtual_usb_hub, "LinuxVirtualUsbAuthorizePowerHub", autospec=True
@@ -411,6 +415,102 @@ class LinuxVirtualUsbAuthorizePowerHubTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "virtual_usb_hub_mode"):
                 test_obj._lookup_usb_power_hub(mock_device)
+
+    async def test_usb_power_hub_base_test_setup_class_waits_for_online(
+        self,
+    ) -> None:
+        """Test setup_class waits for DUT online after powering on the USB hub."""
+        test_obj = object.__new__(usb_power_hub_base_test.UsbPowerHubBaseTest)
+        events: list[str] = []
+
+        mock_hub = mock.create_autospec(
+            usb_power_hub.UsbPowerHub, instance=True
+        )
+        mock_hub.power_on.side_effect = lambda port=None: events.append(
+            f"power_on:{port}"
+        )
+
+        mock_dut = mock.MagicMock()
+        mock_dut.usb_power_hub = mock_hub
+        mock_dut.usb_power_hub_port = 2
+
+        async def _wait_for_online() -> None:
+            events.append("wait_for_online")
+
+        mock_dut.wait_for_online = mock.AsyncMock(side_effect=_wait_for_online)
+        mock_dut.fuchsia_controller.after_usb_reconnect.side_effect = (
+            lambda: events.append("after_usb_reconnect")
+        )
+        type(mock_dut).board = mock.PropertyMock(
+            side_effect=lambda: events.append("board")
+        )
+        type(mock_dut).product = mock.PropertyMock(
+            side_effect=lambda: events.append("product")
+        )
+        test_obj.dut = mock_dut
+
+        with mock.patch(
+            "fuchsia_base_test.FuchsiaBaseTest.setup_class",
+            new_callable=mock.AsyncMock,
+        ):
+            await test_obj.setup_class()
+
+        self.assertEqual(
+            events,
+            [
+                "power_on:2",
+                "wait_for_online",
+                "after_usb_reconnect",
+                "board",
+                "product",
+            ],
+        )
+
+    async def test_usb_power_hub_base_test_setup_class_without_hub_waits_for_online(
+        self,
+    ) -> None:
+        """Test setup_class waits for DUT online even when no USB hub is configured."""
+        test_obj = object.__new__(usb_power_hub_base_test.UsbPowerHubBaseTest)
+        test_obj.USB_POWER_HUB_REQUIRED = False
+        events: list[str] = []
+
+        mock_dut = mock.MagicMock()
+        mock_dut.device_name = "fuchsia-dut"
+        mock_dut.usb_power_hub = None
+        mock_dut.usb_power_hub_port = None
+
+        async def _wait_for_online() -> None:
+            events.append("wait_for_online")
+
+        mock_dut.wait_for_online = mock.AsyncMock(side_effect=_wait_for_online)
+        mock_dut.fuchsia_controller.after_usb_reconnect.side_effect = (
+            lambda: events.append("after_usb_reconnect")
+        )
+        type(mock_dut).board = mock.PropertyMock(
+            side_effect=lambda: events.append("board")
+        )
+        type(mock_dut).product = mock.PropertyMock(
+            side_effect=lambda: events.append("product")
+        )
+        test_obj.dut = mock_dut
+
+        with mock.patch(
+            "fuchsia_base_test.FuchsiaBaseTest.setup_class",
+            new_callable=mock.AsyncMock,
+        ):
+            await test_obj.setup_class()
+
+        self.assertIsNone(test_obj._usb_power_hub)
+        self.assertIsNone(test_obj._usb_port)
+        self.assertEqual(
+            events,
+            [
+                "wait_for_online",
+                "after_usb_reconnect",
+                "board",
+                "product",
+            ],
+        )
 
 
 def _fake_usb_device_node_open(busnum: int, devnum: int) -> Any:
