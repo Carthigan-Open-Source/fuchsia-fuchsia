@@ -1943,12 +1943,14 @@ class AdbServerTests(unittest.TestCase):
                 subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess(
-                    args=["pgrep", "-a", "adb"],
+                    args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
                     returncode=0,
                     stdout=pgrep_output,
                     stderr="",
                 ),
             ),
+            mock.patch.object(server, "_read_proc_cmdline", return_value=[]),
+            mock.patch.object(server, "_is_zombie_process", return_value=False),
             mock.patch.object(
                 os,
                 "kill",

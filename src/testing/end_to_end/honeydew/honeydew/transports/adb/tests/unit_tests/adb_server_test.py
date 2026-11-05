@@ -31,6 +31,15 @@ class AdbServerTests(unittest.TestCase):
         self._atexit_patcher = mock.patch("atexit.register", autospec=True)
         self.mock_atexit_register = self._atexit_patcher.start()
 
+        self._real_read_proc_cmdline = adb_server.AdbServer._read_proc_cmdline
+        self._proc_cmdline_patcher = mock.patch.object(
+            adb_server.AdbServer,
+            "_read_proc_cmdline",
+            autospec=True,
+            return_value=[],
+        )
+        self.mock_read_proc_cmdline = self._proc_cmdline_patcher.start()
+
         self._temp_dir = tempfile.TemporaryDirectory()
         self.output_dir = Path(self._temp_dir.name)
 
@@ -42,7 +51,7 @@ class AdbServerTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
-        self._atexit_patcher.stop()
+        mock.patch.stopall()
         super().tearDown()
 
     def test_init_registers_atexit_and_sets_defaults(self) -> None:
@@ -95,8 +104,11 @@ class AdbServerTests(unittest.TestCase):
     def test_host_and_port(self) -> None:
         """Test host() and port() accessors."""
         self.assertEqual(self.server.host(), "127.0.0.1")
-        # port() asserts if called before _server_port is assigned
-        with self.assertRaises(AssertionError):
+        # port() raises AdbServerError if called before _server_port is assigned
+        with self.assertRaisesRegex(
+            adb_errors.AdbServerError,
+            "ADB server is not running; no port is assigned.",
+        ):
             self.server.port()
 
         self.server._server_port = _EPHEMERAL_PORT
@@ -312,7 +324,7 @@ class AdbServerTests(unittest.TestCase):
         """Test _check_for_conflicting_adb_servers logs error for servers without --one-device."""
         # Both "fork-server" and "server nodaemon" without --one-device conflict with all devices
         mock_run.return_value = subprocess.CompletedProcess(
-            args=["pgrep", "-a", "adb"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=0,
             stdout=(
                 "1001 /usr/bin/adb -L tcp:5037 fork-server server --reply-fd 4\n"
@@ -331,6 +343,12 @@ class AdbServerTests(unittest.TestCase):
         with self.assertLogs(adb_server._LOGGER, level="ERROR") as cm:
             self.server._check_for_conflicting_adb_servers()
 
+        mock_run.assert_called_once_with(
+            ["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(len(cm.output), 2)
         self.assertIn("PID: 1001", cm.output[0])
         self.assertIn("PID: 1002", cm.output[1])
@@ -351,10 +369,10 @@ class AdbServerTests(unittest.TestCase):
     ) -> None:
         """Test _check_for_conflicting_adb_servers logs error for server with matching serial."""
         mock_run.return_value = subprocess.CompletedProcess(
-            args=["pgrep", "-a", "adb"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=0,
             stdout=(
-                f"2001 /custom/adb -P 51000 --one-device {_SERIAL_ID} server nodaemon\n"
+                f"2001 /tmp/tmp1234567890abcdefadb -P 51000 --one-device {_SERIAL_ID} server nodaemon\n"
             ),
             stderr="",
         )
@@ -377,15 +395,120 @@ class AdbServerTests(unittest.TestCase):
 
     @mock.patch("os.kill", autospec=True)
     @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_pid_only_falls_back_to_proc_cmdline(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers prefers /proc/<pid>/cmdline (including paths with spaces and PID-only pgrep output)."""
+        self.mock_read_proc_cmdline.side_effect = self._real_read_proc_cmdline
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout=(
+                "2001\n"
+                "2002\n"
+                f"2003 /tmp/dir with space/adb -P 41364 --one-device {_SERIAL_ID} server nodaemon\n"
+            ),
+            stderr="",
+        )
+        mock_kill.side_effect = [
+            None,
+            None,
+            ProcessLookupError,
+            ProcessLookupError,
+        ]
+
+        def read_bytes_side_effect(path_self: Path) -> bytes:
+            if str(path_self) == "/proc/2001/cmdline":
+                return (
+                    f"/tmp/tmp2z9mjtqradb\x00-P\x0041363\x00--one-device\x00"
+                    f"{_SERIAL_ID}\x00server\x00nodaemon\x00".encode("utf-8")
+                )
+            if str(path_self) == "/proc/2003/cmdline":
+                return (
+                    f"/tmp/dir with space/adb\x00-P\x0041364\x00--one-device\x00"
+                    f"{_SERIAL_ID}\x00server\x00nodaemon\x00".encode("utf-8")
+                )
+            raise OSError("No such process")
+
+        with mock.patch.object(
+            Path,
+            "read_bytes",
+            autospec=True,
+            side_effect=read_bytes_side_effect,
+        ):
+            with self.assertLogs(adb_server._LOGGER, level="ERROR") as cm:
+                self.server._check_for_conflicting_adb_servers()
+
+        self.assertEqual(len(cm.output), 2)
+        self.assertIn("PID: 2001", cm.output[0])
+        self.assertIn("PID: 2003", cm.output[1])
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(2001, signal.SIGKILL),
+                mock.call(2003, signal.SIGKILL),
+                mock.call(2001, 0),
+                mock.call(2003, 0),
+            ],
+        )
+
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_read_proc_cmdline_preserves_empty_positional_args(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test _read_proc_cmdline preserves empty positional args and handles empty cmdline."""
+        self.mock_read_proc_cmdline.side_effect = self._real_read_proc_cmdline
+        # Set target serial to "server" so shifting "server" into the --one-device
+        # slot after an empty argument would falsely trigger a conflict.
+        self.server._serial_id = "server"
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout="2001\n2002\n",
+            stderr="",
+        )
+
+        def read_bytes_side_effect(path_self: Path) -> bytes:
+            if str(path_self) == "/proc/2001/cmdline":
+                return b"/tmp/tmp2z9mjtqradb\x00-P\x0041363\x00--one-device\x00\x00server\x00nodaemon\x00"
+            return b"\x00\x00"
+
+        with mock.patch.object(
+            Path,
+            "read_bytes",
+            autospec=True,
+            side_effect=read_bytes_side_effect,
+        ):
+            self.assertEqual(
+                adb_server.AdbServer._read_proc_cmdline(2001),
+                [
+                    "/tmp/tmp2z9mjtqradb",
+                    "-P",
+                    "41363",
+                    "--one-device",
+                    "",
+                    "server",
+                    "nodaemon",
+                ],
+            )
+            self.assertEqual(adb_server.AdbServer._read_proc_cmdline(2002), [])
+            self.server._check_for_conflicting_adb_servers()
+
+        mock_kill.assert_not_called()
+
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
     def test_check_for_conflicting_adb_servers_different_serial_and_clients(
         self, mock_run: mock.Mock, mock_kill: mock.Mock
     ) -> None:
         """Test _check_for_conflicting_adb_servers ignores own_pids, different serials, and non-servers."""
         self.server._process = mock.Mock(pid=4001)
         # os.getpid() and 4001: own_pids (should be skipped even with conflicting args);
-        # 3001: server for a different serial; 3002: adb client (not server); 3003: no command args
+        # 3001: server for a different serial; 3002: adb client (not server); 3003: no command args;
+        # 3004: non-adb binary matched by pgrep -af
         mock_run.return_value = subprocess.CompletedProcess(
-            args=["pgrep", "-a", "adb"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=0,
             stdout=(
                 f"{os.getpid()} /custom/adb -P 5037 server nodaemon\n"
@@ -393,6 +516,8 @@ class AdbServerTests(unittest.TestCase):
                 f"3001 /custom/adb -P 51001 --one-device {_OTHER_SERIAL_ID} server nodaemon\n"
                 f"3002 /custom/adb -s {_SERIAL_ID} shell echo hi\n"
                 "3003\n"
+                "3004 /usr/bin/python3 test_adb_runner.py server\n"
+                "invalid_pid /custom/adb server\n"
             ),
             stderr="",
         )
@@ -409,7 +534,7 @@ class AdbServerTests(unittest.TestCase):
         """Test _check_for_conflicting_adb_servers returns quietly when pgrep exits with 1."""
         # Exit code 1 means no processes matched
         mock_run.return_value = subprocess.CompletedProcess(
-            args=["pgrep", "-a", "adb"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=1,
             stdout="",
             stderr="",
@@ -426,7 +551,7 @@ class AdbServerTests(unittest.TestCase):
     ) -> None:
         """Test _check_for_conflicting_adb_servers logs warning when pgrep exits with error code."""
         mock_run.return_value = subprocess.CompletedProcess(
-            args=["pgrep", "-a", "adb"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=2,
             stdout="",
             stderr="error",
@@ -448,26 +573,115 @@ class AdbServerTests(unittest.TestCase):
         self.assertTrue(any("Failed to run pgrep" in msg for msg in cm.output))
 
     @mock.patch("time.sleep", autospec=True)
+    @mock.patch("os.kill", autospec=True)
     @mock.patch("subprocess.run", autospec=True)
-    def test_kill_shared_server(
-        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    def test_check_for_conflicting_adb_servers_stops_waiting_on_zombie_process(
+        self,
+        mock_run: mock.Mock,
+        mock_kill: mock.Mock,
+        mock_sleep: mock.Mock,
     ) -> None:
-        """Test _kill_shared_server runs adb kill-server and waits 5 seconds."""
+        """Test _check_for_conflicting_adb_servers does not spin when killed PID is a zombie."""
         mock_run.return_value = subprocess.CompletedProcess(
-            args=[_ADB_BINARY, "kill-server"],
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=0,
-            stdout="killed\n",
-            stderr="warning\n",
+            stdout="2001 /custom/adb -P 5037 server nodaemon\n",
+            stderr="",
         )
+        # os.kill(2001, SIGKILL) and os.kill(2001, 0) both succeed because 2001 is a zombie
+        mock_kill.return_value = None
 
-        self.server._kill_shared_server()
+        with mock.patch.object(
+            Path,
+            "read_text",
+            return_value="2001 (tmp12345678adb) Z 1000 2001 2001 0 -1\n",
+        ):
+            with self.assertLogs(adb_server._LOGGER, level="ERROR"):
+                self.server._check_for_conflicting_adb_servers()
 
-        mock_run.assert_called_once_with(
-            [_ADB_BINARY, "kill-server"],
-            capture_output=True,
-            text=True,
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(2001, signal.SIGKILL),
+                mock.call(2001, 0),
+            ],
         )
-        mock_sleep.assert_called_once_with(5)
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_permission_error_in_wait_loop(
+        self,
+        mock_run: mock.Mock,
+        mock_kill: mock.Mock,
+        mock_sleep: mock.Mock,
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers treats PermissionError in wait loop as exited."""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout="2001 /custom/adb -P 5037 server nodaemon\n",
+            stderr="",
+        )
+        mock_kill.side_effect = [None, PermissionError]
+
+        with (
+            mock.patch.object(
+                adb_server._LOGGER, "warning"
+            ) as mock_log_warning,
+            self.assertLogs(adb_server._LOGGER, level="ERROR"),
+        ):
+            self.server._check_for_conflicting_adb_servers()
+            mock_log_warning.assert_not_called()
+
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(2001, signal.SIGKILL),
+                mock.call(2001, 0),
+            ],
+        )
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch("time.monotonic", autospec=True)
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_warns_when_process_survives_deadline(
+        self,
+        mock_run: mock.Mock,
+        mock_kill: mock.Mock,
+        mock_monotonic: mock.Mock,
+        mock_sleep: mock.Mock,
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers logs warning if killed PID survives 2.0s deadline."""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout="2001 /custom/adb -P 5037 server nodaemon\n",
+            stderr="",
+        )
+        mock_kill.return_value = None
+        # deadline = 0.0 + 2.0; 1st poll at 0.5 (<2.0); 2nd check at 2.5 (>=2.0)
+        mock_monotonic.side_effect = [0.0, 0.5, 2.5]
+
+        with mock.patch.object(
+            Path,
+            "read_text",
+            return_value="2001 (adb) D 1000 2001 2001 0 -1\n",
+        ):
+            with self.assertLogs(adb_server._LOGGER, level="WARNING") as cm:
+                self.server._check_for_conflicting_adb_servers()
+
+        mock_sleep.assert_called_once_with(0.05)
+        self.assertTrue(
+            any(
+                "did not exit within 2.0s after SIGKILL" in msg
+                and "2001" in msg
+                for msg in cm.output
+            )
+        )
 
     @mock.patch("os.getppid", autospec=True)
     def test_run_server_retries_until_max_restarts(
@@ -573,11 +787,8 @@ class AdbServerTests(unittest.TestCase):
         mock_proc.wait.side_effect = wait_side_effect
         mock_popen_cls.return_value = mock_proc
 
-        with (
-            mock.patch.object(self.server, "_kill_shared_server"),
-            mock.patch.object(
-                self.server, "_check_for_conflicting_adb_servers"
-            ),
+        with mock.patch.object(
+            self.server, "_check_for_conflicting_adb_servers"
         ):
             self.server._run_one_server("adb_server_1")
 
@@ -639,11 +850,8 @@ class AdbServerTests(unittest.TestCase):
         ]
         mock_popen_cls.return_value = mock_proc
 
-        with (
-            mock.patch.object(self.server, "_kill_shared_server"),
-            mock.patch.object(
-                self.server, "_check_for_conflicting_adb_servers"
-            ),
+        with mock.patch.object(
+            self.server, "_check_for_conflicting_adb_servers"
         ):
             with self.assertRaisesRegex(
                 adb_errors.AdbServerError,
@@ -666,11 +874,8 @@ class AdbServerTests(unittest.TestCase):
         """Test _run_one_server returns early if stop is requested before starting process."""
         self.server._server_stop_requested.set()
 
-        with (
-            mock.patch.object(self.server, "_kill_shared_server"),
-            mock.patch.object(
-                self.server, "_check_for_conflicting_adb_servers"
-            ),
+        with mock.patch.object(
+            self.server, "_check_for_conflicting_adb_servers"
         ):
             self.server._run_one_server("adb_server_1")
 
@@ -700,11 +905,8 @@ class AdbServerTests(unittest.TestCase):
         mock_proc.poll.return_value = 0
         mock_popen_cls.return_value = mock_proc
 
-        with (
-            mock.patch.object(self.server, "_kill_shared_server"),
-            mock.patch.object(
-                self.server, "_check_for_conflicting_adb_servers"
-            ),
+        with mock.patch.object(
+            self.server, "_check_for_conflicting_adb_servers"
         ):
             self.server._run_one_server("adb_server_1")
 
@@ -737,11 +939,8 @@ class AdbServerTests(unittest.TestCase):
             output_dir=self.output_dir,
             vendor_keys_path=_VENDOR_KEYS_PATH,
         )
-        with (
-            mock.patch.object(server_with_keys, "_kill_shared_server"),
-            mock.patch.object(
-                server_with_keys, "_check_for_conflicting_adb_servers"
-            ),
+        with mock.patch.object(
+            server_with_keys, "_check_for_conflicting_adb_servers"
         ):
             server_with_keys._run_one_server("adb_server_1")
 
@@ -773,7 +972,6 @@ class AdbServerTests(unittest.TestCase):
             mock.patch.dict(
                 "os.environ", {"ADB_VENDOR_KEYS": _VENDOR_KEYS_PATH}
             ),
-            mock.patch.object(self.server, "_kill_shared_server"),
             mock.patch.object(
                 self.server, "_check_for_conflicting_adb_servers"
             ),
