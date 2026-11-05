@@ -5,6 +5,7 @@
 """Utilities for trace model tests."""
 
 import unittest
+from collections.abc import Sequence
 
 import trace_processing.trace_model as trace_model
 import trace_processing.trace_time as trace_time
@@ -617,6 +618,40 @@ def assertEventsEqual(
         assertEventsEqual(test, a.next_flow, b.next_flow, visited)
     else:
         test.fail(f"event {a} and event {b} were unrecognized types")
+
+
+def assertEventListsEqual(
+    test: unittest.TestCase,
+    a_events: Sequence[trace_model.Event],
+    b_events: Sequence[trace_model.Event],
+) -> None:
+    test.assertEqual(len(a_events), len(b_events))
+    visited: set[tuple[trace_model.Event, trace_model.Event]] = set()
+    for a_event, b_event in zip(a_events, b_events):
+        assertEventsEqual(test, a_event, b_event, visited)
+    # Check that `visited` pairs events one-to-one: every Event object
+    # reachable from `a_events` pairs with at most one Event object from
+    # `b_events`, and every Event object reachable from `b_events` pairs with
+    # at most one Event object from `a_events`.
+    #
+    # This matters because `Event` uses object identity for equality and
+    # hashing, and downstream consumers rely on links (`parent`,
+    # `enclosing_duration`, `child_flows`, `next_flow`) pointing to the exact
+    # `Event` instances stored in the model rather than detached copies or
+    # accidentally shared instances:
+    #   * `Model.slice()` remaps neighbor references via a `dict[Event, Event]`
+    #     keyed by the events in `thread.events`, silently dropping any link
+    #     that points to a detached copy.
+    #   * `trace_utils.get_following_flow_events()` walks `enclosing_duration`,
+    #     `child_flows`, and `next_flow` with a `set[Event]`; a link to a
+    #     detached copy misses flows/children attached to the real instance,
+    #     while aliasing two distinct events into one instance collapses them.
+    # `assertEventsEqual` alone would not catch either bug because it keys
+    # `visited` on `(a, b)` pairs and compares fields by value, allowing one
+    # Event on one side to match multiple distinct Events with identical fields
+    # on the other side.
+    test.assertEqual(len({id(a) for a, _ in visited}), len(visited))
+    test.assertEqual(len({id(b) for _, b in visited}), len(visited))
 
 
 def assertThreadsEqual(

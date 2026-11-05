@@ -65,9 +65,28 @@ class _CounterRow(NamedTuple):
 
 
 class _FlowRow(NamedTuple):
+    """One row of Perfetto's `flow` table: a hop from `slice_out` to `slice_in`.
+
+    A multi-hop flow A -> B -> C appears as two rows: (A, B) and (B, C), both
+    with the same `trace_id`.
+
+    `resolved_out` and `resolved_in` map `slice_out` and `slice_in` onto slices
+    that survive the importer's category/pattern filter:
+      * the slice itself, if it matches the filter;
+      * otherwise its nearest enclosing ancestor slice that matches the filter;
+      * otherwise None (no kept slice covers this endpoint).
+    Without a filter they are identical to `slice_out` and `slice_in`.
+
+    Ancestors come from Perfetto's `ancestor_slice(id)`, whose `depth` column
+    counts down from the root of the slice stack (0 = top-level slice), so
+    `ORDER BY depth DESC LIMIT 1` picks the nearest enclosing ancestor.
+    """
+
     slice_out: int | None
     slice_in: int | None
     trace_id: int
+    resolved_out: int | None
+    resolved_in: int | None
 
 
 class _ProcessRow(NamedTuple):
@@ -252,29 +271,66 @@ class _FxtImporter:
         self._args_map = arg_set_id_to_args
         return arg_set_id_to_args
 
-    def get_slices(self) -> _Slices:
-        arg_set_id_to_args = self._get_args_map()
+    def _slice_filter_sql(self, table_alias: str) -> str | None:
+        """Returns a SQL predicate selecting the slices this importer keeps.
+
+        The predicate references columns of the slice table aliased as
+        `table_alias`, so the same filter can be applied to the main `slice`
+        query and to `ancestor_slice(...)` subqueries. Returns None when neither
+        `categories` nor a non-empty `patterns` set is configured: either no
+        filtering at all, or `patterns=set()`, which `get_slices()` handles
+        separately by keeping no slices.
+        """
         where_clauses: list[str] = []
         if self.categories:
-            cats_joined = ", ".join(f"'{c}'" for c in self.categories)
+            cats_joined = ", ".join(f"'{c}'" for c in sorted(self.categories))
             where_clauses.append(
-                f"COALESCE(slice.category, '') IN ({cats_joined})"
+                f"COALESCE({table_alias}.category, '') IN ({cats_joined})"
             )
-        if self.patterns is not None and len(self.patterns) > 0:
-            combined_pattern = "|".join(f"({p})" for p in self.patterns)
-            where_clauses.append(f"slice.name REGEXP '{combined_pattern}'")
+        if self.patterns:
+            combined_pattern = "|".join(f"({p})" for p in sorted(self.patterns))
+            where_clauses.append(
+                f"{table_alias}.name REGEXP '{combined_pattern}'"
+            )
+        return " OR ".join(where_clauses) if where_clauses else None
 
-        if where_clauses:
-            where_sql = " WHERE " + " OR ".join(where_clauses)
+    def get_slices(self) -> _Slices:
+        arg_set_id_to_args = self._get_args_map()
+        filter_sql = self._slice_filter_sql("slice")
+
+        if filter_sql is not None:
+            ancestor_filter_sql = self._slice_filter_sql("a")
+            where_sql = f" WHERE {filter_sql}"
+            # A kept slice's direct parent may have been filtered out. Re-parent
+            # it onto its nearest enclosing kept ancestor (see `_FlowRow` for
+            # Perfetto's `depth` convention), so the restored hierarchy only
+            # references kept slices. Zero-duration ancestors are skipped
+            # because they become InstantEvents, which cannot be parents in
+            # trace_model. If no ancestor qualifies, the slice becomes a root.
+            parent_id_expr = f"""
+            CASE
+              WHEN slice.parent_id IS NULL THEN NULL
+              ELSE (
+                SELECT a.id
+                FROM ancestor_slice(slice.id) a
+                WHERE a.dur != 0
+                  AND ({ancestor_filter_sql})
+                ORDER BY a.depth DESC
+                LIMIT 1
+              )
+            END
+            """
         elif self.patterns is not None and len(self.patterns) == 0:
             where_sql = " WHERE 0"
+            parent_id_expr = "slice.parent_id"
         else:
             where_sql = ""
+            parent_id_expr = "slice.parent_id"
 
         sql = f"""
         SELECT
           slice.id AS id,
-          slice.parent_id AS parent_id,
+          {parent_id_expr} AS parent_id,
           slice.arg_set_id AS arg_set_id,
           COALESCE(slice.ts, 0) AS ts,
           COALESCE(slice.dur, 0) AS dur,
@@ -471,14 +527,53 @@ class _FxtImporter:
         slice_id_to_event: dict[int, trace_model.Event],
         slice_parent_map: dict[int, int],
     ) -> _Flows:
-        sql = """
+        if not slice_id_to_event:
+            return self._Flows([])
+
+        matched_filter_sql = self._slice_filter_sql("m")
+        if matched_filter_sql is not None:
+            ancestor_filter_sql = self._slice_filter_sql("a")
+
+            # Resolves a flow endpoint column onto a kept slice (see
+            # `_FlowRow`): the endpoint itself if it matches the filter,
+            # otherwise its nearest enclosing matching ancestor, otherwise NULL.
+            def endpoint_sql(col: str) -> str:
+                return f"""
+                CASE
+                  WHEN {col} IS NULL THEN NULL
+                  WHEN EXISTS (
+                    SELECT 1 FROM slice m WHERE m.id = {col} AND ({matched_filter_sql})
+                  ) THEN {col}
+                  ELSE (
+                    SELECT a.id FROM ancestor_slice({col}) a
+                    WHERE {ancestor_filter_sql}
+                    ORDER BY a.depth DESC LIMIT 1
+                  )
+                END
+                """
+
+            resolved_out_expr = endpoint_sql("flow.slice_out")
+            resolved_in_expr = endpoint_sql("flow.slice_in")
+        else:
+            resolved_out_expr = "flow.slice_out"
+            resolved_in_expr = "flow.slice_in"
+
+        # Hops are processed in `flow.id` order. Carrying a flow across an
+        # unkept intermediate slice (see `origin_kept_by_node` below) assumes
+        # the hop entering that slice is processed before the hop leaving it.
+        # Perfetto assigns flow ids in the order hops are parsed from the
+        # trace, which follows the flow's begin/step/end chain order.
+        sql = f"""
         SELECT
           flow.slice_out AS slice_out,
           flow.slice_in AS slice_in,
-          flow.trace_id AS trace_id
+          flow.trace_id AS trace_id,
+          {resolved_out_expr} AS resolved_out,
+          {resolved_in_expr} AS resolved_in
         FROM flow
         WHERE flow.trace_id IS NOT NULL
           AND (flow.slice_out IS NOT NULL OR flow.slice_in IS NOT NULL)
+        ORDER BY flow.id ASC
         """
         flow_events: list[trace_model.Event] = []
         key_to_flow_event: dict[tuple[int, int], trace_model.FlowEvent] = {}
@@ -487,10 +582,16 @@ class _FxtImporter:
         flows_by_enclosing: dict[
             trace_model.DurationEvent, list[trace_model.FlowEvent]
         ] = defaultdict(list)
+        # Maps (unresolved slice_id, flow_trace_id) to the kept slice that the
+        # flow originated from before entering that slice. A slice is
+        # unresolved when neither it nor any ancestor is kept (its resolved_*
+        # value is None). When a later hop leaves the unresolved slice, it
+        # continues the flow from this origin.
+        origin_kept_by_node: dict[tuple[int, int], int] = {}
 
         def get_or_create_flow_event(
             slice_id: int, flow_trace_id: int, is_out: bool
-        ) -> trace_model.FlowEvent | None:
+        ) -> trace_model.FlowEvent:
             """Retrieves or creates a FlowEvent for a (slice_id, flow_trace_id) pair.
 
             If the event already exists, updates its phase to STEP if it acts as both
@@ -499,26 +600,16 @@ class _FxtImporter:
             key = (slice_id, flow_trace_id)
             if key in key_to_flow_event:
                 existing_flow_event = key_to_flow_event[key]
-                # Upgrade phase to STEP if an END event is encountered as outgoing
-                # or a START event is encountered as incoming.
+                # Upgrade phase to STEP if an END event is encountered as outgoing.
                 if (
                     is_out
                     and existing_flow_event.phase
                     == trace_model.FlowEventPhase.END
                 ):
                     existing_flow_event.phase = trace_model.FlowEventPhase.STEP
-                elif (
-                    not is_out
-                    and existing_flow_event.phase
-                    == trace_model.FlowEventPhase.START
-                ):
-                    existing_flow_event.phase = trace_model.FlowEventPhase.STEP
                 return existing_flow_event
 
-            # Skip creation if the underlying slice was filtered out.
-            base_event = slice_id_to_event.get(slice_id)
-            if base_event is None:
-                return None
+            base_event = slice_id_to_event[slice_id]
 
             # Outgoing slices start as START; incoming slices start as END.
             phase = (
@@ -531,16 +622,15 @@ class _FxtImporter:
             # InstantEvent (dur == 0) or AsyncEvent (unlikely), walk up the parent chain
             # to locate the enclosing DurationEvent.
             enclosing = None
-            curr_id = slice_id
-            event = slice_id_to_event.get(curr_id)
-            if isinstance(event, trace_model.DurationEvent):
-                enclosing = event
-            elif slice_parent_map:
+            if isinstance(base_event, trace_model.DurationEvent):
+                enclosing = base_event
+            else:
+                curr_id = slice_id
                 while curr_id in slice_parent_map:
                     curr_id = slice_parent_map[curr_id]
-                    event = slice_id_to_event.get(curr_id)
-                    if isinstance(event, trace_model.DurationEvent):
-                        enclosing = event
+                    parent_event = slice_id_to_event[curr_id]
+                    if isinstance(parent_event, trace_model.DurationEvent):
+                        enclosing = parent_event
                         break
 
             flow_event = trace_model.FlowEvent(
@@ -558,29 +648,65 @@ class _FxtImporter:
             flow_events.append(flow_event)
             return flow_event
 
+        # Build FlowEvent chains between kept slices, contracting hops through
+        # unkept slices. For example, with Read and WriteSubEnd kept but
+        # ReadSubBegin, WriteSubBegin, and Write filtered out, the hops
+        #   ReadSubBegin -> WriteSubBegin -> WriteSubEnd
+        # become the single kept edge Read -> WriteSubEnd:
+        #   * Hop 1 resolves to (Read, NULL): ReadSubBegin resolves to its kept
+        #     parent Read, and WriteSubBegin has no kept slice. Record that the
+        #     flow reached WriteSubBegin from Read.
+        #   * Hop 2 resolves to (NULL, WriteSubEnd). It picks up Read from
+        #     `origin_kept_by_node` and links Read -> WriteSubEnd.
         for row in self._query_as(_FlowRow, sql):
             s_out = row.slice_out
             s_in = row.slice_in
             flow_trace_id = row.trace_id
+            resolved_out = row.resolved_out
+            resolved_in = row.resolved_in
 
-            flow_event_out = (
-                get_or_create_flow_event(s_out, flow_trace_id, is_out=True)
-                if s_out is not None
-                else None
-            )
-            flow_event_in = (
-                get_or_create_flow_event(s_in, flow_trace_id, is_out=False)
-                if s_in is not None
-                else None
-            )
+            # The kept slice this hop effectively starts from: its own resolved
+            # source if any, otherwise the origin carried in by an earlier hop
+            # that ended at this (unresolved) source slice.
+            if resolved_out is not None:
+                effective_out: int | None = resolved_out
+            elif s_out is not None:
+                effective_out = origin_kept_by_node.get((s_out, flow_trace_id))
+            else:
+                effective_out = None
 
-            if (
-                flow_event_out is not None
-                and flow_event_in is not None
-                and s_out != s_in
-            ):
-                flow_event_out.next_flow = flow_event_in
-                flow_event_in.previous_flow = flow_event_out
+            if effective_out is not None:
+                if resolved_in is not None:
+                    # Only materialize FlowEvents when a hop connects two distinct
+                    # kept slices without forming a cycle or overwriting an existing
+                    # outgoing link. Ancestor resolution can map multiple filtered
+                    # child slices under the same kept parent to the same slice_id
+                    # (e.g., A_sub1 -> B -> A_sub2 -> C becomes A -> B -> A -> C),
+                    # which would otherwise create a cycle or second outgoing edge.
+                    existing_out = key_to_flow_event.get(
+                        (effective_out, flow_trace_id)
+                    )
+                    if (
+                        effective_out != resolved_in
+                        and (
+                            existing_out is None
+                            or existing_out.next_flow is None
+                        )
+                        and (resolved_in, flow_trace_id)
+                        not in key_to_flow_event
+                    ):
+                        flow_event_out = get_or_create_flow_event(
+                            effective_out, flow_trace_id, is_out=True
+                        )
+                        flow_event_in = get_or_create_flow_event(
+                            resolved_in, flow_trace_id, is_out=False
+                        )
+                        flow_event_out.next_flow = flow_event_in
+                        flow_event_in.previous_flow = flow_event_out
+                elif s_in is not None:
+                    # The destination has no kept slice; remember where the
+                    # flow came from so the hop leaving `s_in` can continue it.
+                    origin_kept_by_node[(s_in, flow_trace_id)] = effective_out
 
         for enclosing_event, attached_flows in flows_by_enclosing.items():
             enclosing_event.child_flows = attached_flows

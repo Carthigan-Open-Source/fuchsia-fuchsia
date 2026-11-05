@@ -5,11 +5,15 @@
 """Unit tests for trace_importing_fxt.py."""
 
 import contextlib
+import json
 import pathlib
+import tempfile
 import unittest
+from collections.abc import Sequence
 from typing import Any
 from unittest import mock
 
+import test_utils
 from tp_shell import PerfettoTraceProcessor
 from trace_processing import (
     trace_importing_fxt,
@@ -548,6 +552,281 @@ class QueriesTest(unittest.TestCase):
             f.enclosing_duration is not None for f in flow_events
         )
         self.assertTrue(has_enclosing)
+
+    @staticmethod
+    def _make_duration(
+        name: str,
+        start_us: float,
+        duration_us: float = 100.0,
+        category: str = "io",
+        pid: int = 1,
+        tid: int = 1,
+        parent: trace_model.DurationEvent | None = None,
+    ) -> trace_model.DurationEvent:
+        return trace_model.DurationEvent(
+            duration=trace_time.TimeDelta.from_microseconds(duration_us),
+            parent=parent,
+            child_durations=(),
+            child_flows=(),
+            base=trace_model.Event(
+                category=category,
+                name=name,
+                start=trace_time.TimePoint.from_epoch_delta(
+                    trace_time.TimeDelta.from_microseconds(start_us)
+                ),
+                pid=pid,
+                tid=tid,
+                args={},
+            ),
+        )
+
+    @staticmethod
+    def _make_flow_chain(
+        flow_id: str, durations: Sequence[trace_model.DurationEvent]
+    ) -> list[trace_model.FlowEvent]:
+        """Builds a linked START -> [STEP ...] -> END flow chain across `durations`."""
+        flows: list[trace_model.FlowEvent] = []
+        for idx, dur in enumerate(durations):
+            if idx == 0:
+                phase = trace_model.FlowEventPhase.START
+            elif idx == len(durations) - 1:
+                phase = trace_model.FlowEventPhase.END
+            else:
+                phase = trace_model.FlowEventPhase.STEP
+            prev = flows[-1] if flows else None
+            flow = trace_model.FlowEvent(
+                id=flow_id,
+                phase=phase,
+                enclosing_duration=dur,
+                previous_flow=prev,
+                next_flow=None,
+                base=dur,
+            )
+            if prev is not None:
+                prev.next_flow = flow
+            dur.child_flows = [*dur.child_flows, flow]
+            flows.append(flow)
+        return flows
+
+    @staticmethod
+    def _model_fxt_duration(
+        name: str, pid: int = 7009
+    ) -> trace_model.DurationEvent:
+        """Returns a fresh detached copy of a DurationEvent from model.fxt's reference model."""
+        for event in test_utils.get_test_model(is_fxt=True).all_events():
+            if (
+                isinstance(event, trace_model.DurationEvent)
+                and event.name == name
+                and event.pid == pid
+            ):
+                assert event.duration is not None
+                return trace_model.DurationEvent(
+                    duration=event.duration,
+                    parent=None,
+                    child_durations=(),
+                    child_flows=(),
+                    base=event,
+                )
+        raise AssertionError(f"DurationEvent {name!r} (pid={pid}) not found")
+
+    def test_get_flow_events_resolves_filtered_child_slices_to_kept_ancestors(
+        self,
+    ) -> None:
+        # In model.fxt, flow 1 runs ReadSubBegin -> WriteSubBegin -> WriteSubEnd.
+        # Filtering to only parent slices {"^Read$", "^Write$"} drops all three
+        # flow endpoint slices; ancestor_slice resolution must map ReadSubBegin
+        # to Read and WriteSubBegin/WriteSubEnd to Write, while suppressing the
+        # intra-Write self-loop (Write -> Write).
+        filtered_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"^Read$", "^Write$"}
+        )
+        events = filtered_importer.get_events().events
+
+        exp_read = self._model_fxt_duration("Read", pid=7009)
+        exp_write = self._model_fxt_duration("Write", pid=7009)
+        exp_read2 = self._model_fxt_duration("Read", pid=7010)
+        exp_start, exp_end = self._make_flow_chain("1", [exp_read, exp_write])
+
+        test_utils.assertEventListsEqual(
+            self,
+            events,
+            [exp_read, exp_start, exp_write, exp_end, exp_read2],
+        )
+
+    def test_get_flow_events_contracts_unkept_intermediate_hops_in_fxt(
+        self,
+    ) -> None:
+        # Keeping only "^Read$" and "^WriteSubEnd$" in model.fxt drops both
+        # WriteSubBegin and its parent Write, so hop 1 (ReadSubBegin ->
+        # WriteSubBegin) resolves resolved_out=Read, resolved_in=NULL, and hop 2
+        # (WriteSubBegin -> WriteSubEnd) contracts across WriteSubBegin to
+        # connect Read -> WriteSubEnd.
+        filtered_importer = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"^Read$", "^WriteSubEnd$"}
+        )
+        events = filtered_importer.get_events().events
+
+        exp_read = self._model_fxt_duration("Read", pid=7009)
+        exp_write_sub_end = self._model_fxt_duration("WriteSubEnd", pid=7009)
+        exp_read2 = self._model_fxt_duration("Read", pid=7010)
+        exp_start, exp_end = self._make_flow_chain(
+            "1", [exp_read, exp_write_sub_end]
+        )
+
+        test_utils.assertEventListsEqual(
+            self,
+            events,
+            [exp_read, exp_start, exp_write_sub_end, exp_end, exp_read2],
+        )
+
+    def test_get_flow_events_contracts_multi_hop_chain_and_skips_cycles(
+        self,
+    ) -> None:
+        # Multi-hop chain with multiple consecutive unkept hops, STEP upgrade,
+        # cycle rejection, and duplicate-branch rejection:
+        # Flow 99: 1 (kept) -> 2 (unkept) -> 3 (unkept) -> 4 (kept) -> 5 (unkept) -> 6 (kept),
+        # plus a cycle attempt 6 -> 1 and a duplicate branch attempt 1 -> 7.
+        dur_1 = self._make_duration("slice_1", start_us=1000.0)
+        dur_4 = self._make_duration("slice_4", start_us=2000.0)
+        dur_6 = self._make_duration("slice_6", start_us=3000.0)
+        dur_7 = self._make_duration("slice_7", start_us=4000.0)
+        slice_id_to_event: dict[int, trace_model.Event] = {
+            1: dur_1,
+            4: dur_4,
+            6: dur_6,
+            7: dur_7,
+        }
+        mock_flow_rows = [
+            trace_importing_fxt._FlowRow(1, 2, 99, 1, None),
+            trace_importing_fxt._FlowRow(2, 3, 99, None, None),
+            trace_importing_fxt._FlowRow(3, 4, 99, None, 4),
+            trace_importing_fxt._FlowRow(4, 5, 99, 4, None),
+            trace_importing_fxt._FlowRow(5, 6, 99, None, 6),
+            # Cycle back to already-visited slice 1 must be ignored.
+            trace_importing_fxt._FlowRow(6, 1, 99, 6, 1),
+            # Second outgoing branch from slice 1 to unvisited slice 7 must not
+            # overwrite slice_1.next_flow.
+            trace_importing_fxt._FlowRow(1, 7, 99, 1, 7),
+        ]
+        with mock.patch.object(
+            self.importer, "_query_as", return_value=iter(mock_flow_rows)
+        ):
+            contracted = self.importer.get_flow_events(slice_id_to_event, {})
+
+        exp_dur_1 = self._make_duration("slice_1", start_us=1000.0)
+        exp_dur_4 = self._make_duration("slice_4", start_us=2000.0)
+        exp_dur_6 = self._make_duration("slice_6", start_us=3000.0)
+        exp_dur_7 = self._make_duration("slice_7", start_us=4000.0)
+        exp_flows = self._make_flow_chain(
+            "99", [exp_dur_1, exp_dur_4, exp_dur_6]
+        )
+
+        test_utils.assertEventListsEqual(
+            self,
+            [dur_1, dur_4, dur_6, dur_7, *contracted.events],
+            [exp_dur_1, exp_dur_4, exp_dur_6, exp_dur_7, *exp_flows],
+        )
+
+    def test_get_slices_clears_parent_when_all_ancestors_filtered(
+        self,
+    ) -> None:
+        # In model.fxt, when a parent slice (Write) is filtered out and only its
+        # child (WriteSubBegin) is kept, parent_id resolves to NULL so the kept
+        # child has no parent.
+        importer_dropped_parent = trace_importing_fxt._FxtImporter(
+            self.session, patterns={"^WriteSubBegin$"}
+        )
+        test_utils.assertEventListsEqual(
+            self,
+            importer_dropped_parent.get_events().events,
+            [self._model_fxt_duration("WriteSubBegin", pid=7009)],
+        )
+
+    def test_get_slices_resolves_parent_id_to_nearest_kept_ancestor(
+        self,
+    ) -> None:
+        # When an intermediate parent slice is filtered out and both a
+        # grandparent and great-grandparent slice are kept, get_slices() SQL
+        # resolves parent_id across the filtered parent to the nearest kept
+        # ancestor (Grandparent, depth=1) rather than the root ancestor
+        # (GreatGrandparent, depth=0), and _restore_slice_hierarchy links them.
+        nested_trace = {
+            "traceEvents": [
+                {
+                    "cat": "io",
+                    "name": "GreatGrandparent",
+                    "ph": "X",
+                    "pid": 1,
+                    "tid": 1,
+                    "ts": 50,
+                    "dur": 1200,
+                },
+                {
+                    "cat": "io",
+                    "name": "Grandparent",
+                    "ph": "X",
+                    "pid": 1,
+                    "tid": 1,
+                    "ts": 100,
+                    "dur": 1000,
+                },
+                {
+                    "cat": "io",
+                    "name": "FilteredParent",
+                    "ph": "X",
+                    "pid": 1,
+                    "tid": 1,
+                    "ts": 200,
+                    "dur": 600,
+                },
+                {
+                    "cat": "io",
+                    "name": "KeptChild",
+                    "ph": "X",
+                    "pid": 1,
+                    "tid": 1,
+                    "ts": 300,
+                    "dur": 200,
+                },
+            ],
+        }
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as tmp:
+            json.dump(nested_trace, tmp)
+            tmp.flush()
+            with PerfettoTraceProcessor(trace_path=tmp.name) as nested_session:
+                importer_filtered = trace_importing_fxt._FxtImporter(
+                    nested_session,
+                    patterns={
+                        "^GreatGrandparent$",
+                        "^Grandparent$",
+                        "^KeptChild$",
+                    },
+                )
+                events = importer_filtered.get_events().events
+
+        exp_great_grandparent = self._make_duration(
+            "GreatGrandparent", start_us=50.0, duration_us=1200.0
+        )
+        exp_grandparent = self._make_duration(
+            "Grandparent",
+            start_us=100.0,
+            duration_us=1000.0,
+            parent=exp_great_grandparent,
+        )
+        exp_child = self._make_duration(
+            "KeptChild",
+            start_us=300.0,
+            duration_us=200.0,
+            parent=exp_grandparent,
+        )
+        exp_great_grandparent.child_durations = [exp_grandparent]
+        exp_grandparent.child_durations = [exp_child]
+
+        test_utils.assertEventListsEqual(
+            self,
+            events,
+            [exp_great_grandparent, exp_grandparent, exp_child],
+        )
 
     def test_tp_session_query_and_create_model(self) -> None:
         fxt_path = (
