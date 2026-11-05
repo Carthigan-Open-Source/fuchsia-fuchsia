@@ -282,7 +282,14 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    `upstream_rebase_conflict` (or a landed `unstacked_depends_on_commit` prerequisite), rebase onto
    `refs/planter/composite/<task>` when it exists and `HEAD` is not already on it (dropping duplicate
    prerequisite targets), else run `git fetch origin main && git rebase origin/main`.
-2. Finish with **one** full `run_checks.sh` (no flags); do not edit after. Set `disputed_findings: []`
+2. Outside a parallel per-leaf pass, when targets are migrated (`modified_files` non-empty), commit
+   all modified files before the final `run_checks.sh` (`git add` + `git commit` with no `TAG:` line
+   when `HEAD` is not yet this task's `[bazel_migration]` commit, or `git commit --amend` keeping
+   `Change-Id:` and `TAG:` when it already is; `jj describe` in `.jj` checkouts) with a
+   `[bazel_migration]...` subject, concise rationale body, `Test:` footers, and one
+   `Bazel-Migration-Target: //<dir>:<target>` footer per pre-existing GN target migrated (omit
+   newly synthesized Bazel-only helpers such as `<stem>_manifest` or inner wrapped test binaries).
+3. Finish with **one** full `run_checks.sh` (no flags); do not edit after. Set `disputed_findings: []`
    if it exits 0 (unless a post-turn finding absent from it repeats on clean rounds), any other
    non-`review_diff` check fails, an unverified `ERROR` remains, `--skip-build`/`--only` ran, in a
    per-leaf pass, or budget expires (never dispute `INFO`/`Waiver:` notes, `outside_changes`, or
@@ -294,12 +301,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    waiver): one entry per `(source, category, file)` covering every affected finding, dropping stale
    prior-round entries, each with a concise technical `reason` for the human Gerrit reviewer (no
    agent notes or `$PLANTER_PROJECT_DIR` refs).
-3. **`test_footers` / `Test:`**: Use `["fx host-tool shac check"]` if `<dir>` is unmigrated
+4. **`test_footers` / `Test:`**: Use `["fx host-tool shac check"]` if `<dir>` is unmigrated
    (`modified_files: []`) or the mount is unwritable. Else follow Task Note `Test:` overrides, or
    `fx test //<dir>:<test>` only if `fx test --dry` finds it; else `fx bazel test --config=host @//<dir>:<test>`
    or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>:<target>`. Every footer must
    exit 0 (omit a `--config` whose Bazel build fails preexisting).
-4. List files changed vs. `$PLANTER_CHANGE_BASE` in `modified_files`. Keep commit messages and
+5. List files changed vs. `$PLANTER_CHANGE_BASE` in `modified_files`. Keep commit messages and
    `summary` ASCII (subject `<= 65` chars, body `<= 72` chars except planter's single-line banner,
    which must stay unwrapped) with no internal paths/domains/emails/names or `NO_IFTTT=...` lines.
 

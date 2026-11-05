@@ -14,7 +14,8 @@
 #            with @//, no redundant //a/b:b labels, shac/bazel2gn verification is
 #            the single line `Test: fx host-tool shac check`, listed last.
 #            TODO(https://fxbug.dev/538640644): Replace with fx lint once it runs these shac checks.
-# Only runs when HEAD is the task's own commit (PLANTER_CHANGE_BASE != HEAD).
+# Validates HEAD when it is the task's commit, and flags uncommitted target migrations
+# without Bazel-Migration-Target: footers during full check runs.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -2748,6 +2749,277 @@ if head and base_rev and head != base_rev:
                         "block.",
                         severity="error",
                     )
+elif head:
+    skip_b = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
+    dry_r = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
+    if not (skip_b or dry_r):
+        wt_changed = [f for f in git("diff", "--name-only", "HEAD").splitlines() if f]
+        wt_untracked = [
+            f for f in git("ls-files", "--others", "--exclude-standard").splitlines() if f
+        ]
+        wt_all = list(dict.fromkeys(wt_changed + wt_untracked))
+        wt_set = set(wt_all)
+        cand_wt_dirs = list(
+            dict.fromkeys(
+                dirs
+                + [
+                    os.path.dirname(f)
+                    for f in wt_all
+                    if os.path.basename(f) in ("BUILD.bazel", "BUILD") and os.path.dirname(f)
+                ]
+            )
+        )
+        wt_gn_meta = {
+            "group",
+            "config",
+            "bazel_test_suite",
+            "bazel_host_tool",
+            "bazel_ffx_tool",
+            "bazel_fuchsia_package",
+            "host_test_data",
+            "sdk_atom",
+            "declare_args",
+            "import",
+            "set_defaults",
+            "template",
+            "foreach",
+            "if",
+            "assert",
+        }
+        wt_helper_rules = {
+            "package",
+            "exports_files",
+            "alias",
+            "config_setting",
+            "test_suite",
+            "fx_packaged_binary",
+            "fx_unittest_component",
+        }
+        wt_synth_comp_rules = {"fx_component_manifest", "fx_test_component", "cml_shard"}
+        wt_test_data_rules = {
+            "host_test_data_files",
+            "host_test_data_dirs",
+            "host_test_data_map",
+            "host_test_data",
+            "test_data",
+            "resource",
+            "fuchsia_package_resource_group",
+        }
+        wt_ut_re = (
+            r'^\s*(with_unit_tests\s*=\s*"(host|both|fuchsia)"'
+            r"|with_unit_tests\s*=\s*True|with_host_unit_tests\s*=\s*True)"
+        )
+
+        def _wt_iter_gn_targets(gn_text):
+            clean = re.sub(
+                r'("(?:\\.|[^"\\])*")|#[^\n]*',
+                lambda m: m.group(1) or " " * len(m.group(0)),
+                gn_text,
+            )
+            for m in re.finditer(r'^\s*([A-Za-z_]\w*)\(\s*"([^"]+)"\s*\)\s*\{', clean, re.M):
+                rule, gname = m.group(1), m.group(2)
+                i, depth, in_str = m.end(), 1, False
+                while i < len(clean) and depth > 0:
+                    ch = clean[i]
+                    if in_str:
+                        if ch == "\\":
+                            i += 2
+                            continue
+                        in_str = ch != '"'
+                    elif ch == '"':
+                        in_str = True
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                    i += 1
+                yield rule, gname, clean[m.end() : max(m.end(), i - 1)]
+
+        def _wt_has_skip(btxt_str, start_pos):
+            prefix_lines = btxt_str[:start_pos].splitlines()
+            idx = len(prefix_lines) - 1
+            while idx >= 0:
+                s = prefix_lines[idx].strip()
+                if not s:
+                    idx -= 1
+                    continue
+                if s.startswith("#"):
+                    if "@bazel2gn:skip" in s:
+                        return True
+                    idx -= 1
+                    continue
+                break
+            return False
+
+        wt_migrated = []
+        wt_mig_dirs = []
+        for d in cand_wt_dirs:
+            if not (
+                f"{d}/BUILD.bazel" in wt_set
+                or f"{d}/BUILD" in wt_set
+                or f"{d}/BUILD.gn" in wt_set
+                or f"build/secondary/{d}/BUILD.gn" in wt_set
+            ):
+                continue
+            bz_path = os.path.join(workdir, d, "BUILD.bazel")
+            if not os.path.isfile(bz_path):
+                continue
+            try:
+                with open(bz_path, encoding="utf-8") as fh:
+                    btxt = fh.read()
+            except OSError:
+                continue
+            cur_gtxt = ""
+            gn_path = os.path.join(workdir, d, "BUILD.gn")
+            if os.path.isfile(gn_path):
+                try:
+                    with open(gn_path, encoding="utf-8") as fh:
+                        cur_gtxt = fh.read()
+                except OSError:
+                    cur_gtxt = ""
+            pre_cur_gtxt = cur_gtxt.split("## BAZEL2GN SENTINEL", 1)[0] if cur_gtxt else ""
+            cur_suites = {
+                gn
+                for gr, gn, _ in _wt_iter_gn_targets(cur_gtxt)
+                if gr
+                in (
+                    "bazel_test_suite",
+                    "bazel_host_tool",
+                    "bazel_ffx_tool",
+                    "bazel_fuchsia_package",
+                )
+            }
+            kept_gn = {
+                gn
+                for gr, gn, _ in _wt_iter_gn_targets(pre_cur_gtxt)
+                if gr not in wt_gn_meta and gn not in cur_suites
+            }
+            base_btxt = git("show", f"{head}:{d}/BUILD.bazel")
+            base_gtxt = git("show", f"{head}:{d}/BUILD.gn") or git(
+                "show", f"{head}:build/secondary/{d}/BUILD.gn"
+            )
+            base_bz = set()
+            for m in re.finditer(
+                r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", base_btxt, re.M | re.S
+            ):
+                n = re.search(r'^\s*name\s*=\s*"([^"]+)"', m.group(0), re.M)
+                if n:
+                    base_bz.add(n.group(1))
+                    if re.search(wt_ut_re, m.group(0), re.M):
+                        base_bz.add(f"{n.group(1)}_test")
+            pre_base_gtxt = (
+                base_gtxt.split("## BAZEL2GN SENTINEL", 1)[0] if base_gtxt else ""
+            )
+            ut_tmpls = {
+                tn
+                for gr, tn, gb in _wt_iter_gn_targets(pre_base_gtxt)
+                if gr == "template"
+                and re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gb)
+            }
+            orig_gn = set()
+            for gr, gn, gb in _wt_iter_gn_targets(pre_base_gtxt):
+                if gr not in wt_gn_meta:
+                    orig_gn.add(gn)
+                    if gr in ut_tmpls or re.search(
+                        r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gb
+                    ):
+                        orig_gn.add(f"{gn}_test")
+            blocks = list(
+                re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", btxt, re.M | re.S)
+            )
+            test_wrapped_pkgs = set()
+            wrapped_bins = set()
+            wrapped_test_bins = set()
+            for m in blocks:
+                rule, blk = m.group(1), m.group(0)
+                if rule == "fx_test":
+                    p = re.search(r'^\s*package\s*=\s*":([^"]+)"', blk, re.M)
+                    if p:
+                        test_wrapped_pkgs.add(p.group(1))
+                if rule in ("host_test", "fx_packaged_binary", "fx_unittest_component"):
+                    b = re.search(r'^\s*binary\s*=\s*":([^"]+)"', blk, re.M)
+                    if b:
+                        if b.group(1) not in orig_gn:
+                            wrapped_bins.add(b.group(1))
+                        if rule in ("host_test", "fx_unittest_component") or re.search(
+                            r"^\s*testonly\s*=\s*True\b", blk, re.M
+                        ):
+                            wrapped_test_bins.add(b.group(1))
+                if rule == "wrap_host_rust_test":
+                    bn = re.search(r'^\s*binary_name\s*=\s*"([^"]+)"', blk, re.M)
+                    if bn:
+                        wrapped_test_bins.add(bn.group(1))
+                if rule == "fx_unittest_package":
+                    u = re.search(r"unit_tests\s*=\s*\[(.*?)\]", blk, re.S)
+                    if u:
+                        for b in re.findall(r'":([^"]+)"', u.group(1)):
+                            wrapped_test_bins.add(b)
+                            if b not in orig_gn:
+                                wrapped_bins.add(b)
+            dir_new = []
+            dir_req = []
+            for m in blocks:
+                rule, blk = m.group(1), m.group(0)
+                n = re.search(r'^\s*name\s*=\s*"([^"]+)"', blk, re.M)
+                if not n:
+                    continue
+                tname = n.group(1)
+                if (
+                    tname in kept_gn
+                    and _wt_has_skip(btxt, m.start())
+                    and rule not in ("fx_test_component", "rustc_test", "go_test")
+                ):
+                    continue
+                is_testonly_helper = rule in ("genrule", "filegroup", "copy_file") and bool(
+                    re.search(r"^\s*testonly\s*=\s*True\b", blk, re.M)
+                )
+                is_synth_comp = rule in wt_synth_comp_rules and tname not in orig_gn
+                is_synth_td = (
+                    rule in wt_test_data_rules or is_testonly_helper
+                ) and tname not in orig_gn
+                if (
+                    rule in wt_helper_rules
+                    or is_synth_comp
+                    or is_synth_td
+                    or (rule == "fx_package" and tname in test_wrapped_pkgs)
+                    or tname in wrapped_bins
+                ):
+                    continue
+                if tname not in base_bz:
+                    lbl = f"//{d}:{tname}"
+                    dir_new.append(lbl)
+                    if tname in orig_gn and tname not in wrapped_test_bins:
+                        dir_req.append(lbl)
+            chosen = dir_req if dir_req else dir_new
+            if chosen:
+                wt_migrated.extend(chosen)
+                wt_mig_dirs.append(d)
+        wt_migrated = list(dict.fromkeys(wt_migrated))
+        if wt_migrated:
+            use_jj = os.path.isdir(os.path.join(workdir, ".jj")) and (
+                base == "@-" or base_rev == resolve_rev("@-")
+            )
+            example_bmt = ", ".join(
+                f"`Bazel-Migration-Target: {t}`" for t in wt_migrated
+            )
+            t_list = ", ".join(f"`{t}`" for t in wt_migrated)
+            first_wt = wt_mig_dirs[0] if wt_mig_dirs else (dirs[0] if dirs else "<dir>")
+            vcs_cmd = (
+                "`jj describe -m ...`"
+                if use_jj
+                else "`git add` and `git commit` (omitting `TAG:` so Planter adopts the commit on upload)"
+            )
+            add(
+                "missing_bazel_migration_target_footer",
+                1,
+                "Uncommitted Bazel migration changes have no local task commit recording "
+                f"`Bazel-Migration-Target:` footer(s) for migrated target(s): {t_list}.",
+                f"Create the task commit locally via {vcs_cmd} with a "
+                f"`[bazel_migration]... //{first_wt}` subject, concise rationale body, "
+                "`Test:` footers, and one `Bazel-Migration-Target: //<dir>:<target>` line "
+                f"per migrated GN target in the final contiguous footer block (e.g. {example_bmt}).",
+                severity="error",
+            )
 
 
 # Probe whether the repository .git directory accepts non-empty file writes during full check runs.
