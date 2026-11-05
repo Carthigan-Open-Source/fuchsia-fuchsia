@@ -487,6 +487,9 @@
                 "MountTest.MountWithStrictAtime",
                 "MountTest.OverlayfsDirectoryRenameInUserNamespace",
 
+                // TODO(https://fxbug.dev/582346862): Support /proc/self/uid_map for overlayfs sticky-dir whiteout rename test.
+                "MountTest.OverlayfsRenameOverWhiteoutInStickyDir",
+
                 // TODO(https://fxbug.dev/578126744): Apply clone_private_mount checks to overlay layers.
                 "MountTest.LockedMountStopsOverlayLowerdir",
                 "MountTest.LockedMountStopsOverlayOfSysfs",
@@ -679,6 +682,9 @@
                 "ProcNetTCP6.InodeReasonable",
 
                 // proc_net_test
+                // TODO(https://fxbug.dev/582346617): Support CLONE_NEWPID and /proc/sys/net/ipv4/{tcp_sack,ip_local_port_range}.
+                "ProcSysNetIpv4Sack.SharedAcrossProcMounts",
+                "ProcSysNetPortRange.SharedAcrossProcMounts",
                 "ProcNetSymlink.FileMode",
                 "ProcNetIfInet6.Format",
                 "ProcNetSymlink.Contents",
@@ -782,6 +788,9 @@
 
                 // socket_abstract_test - https://fxbug.dev/297460498
                 "AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
+
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "AbstractUnixSockets/AllSocketPairTest.GetSocketOutOfBandInlineOption/*",
                 "AbstractUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/*",
                 "AbstractUnixSockets/UnixSocketPairTest.InvalidGetSockOptLevel/*",
@@ -822,6 +831,9 @@
 
                 // socket_filesystem_test
                 "FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
+
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "FilesystemUnixSockets/AllSocketPairTest.GetSocketOutOfBandInlineOption/*",
                 "FilesystemUnixSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/*",
                 "FilesystemUnixSockets/UnixSocketPairTest.InvalidGetSockOptLevel/*",
@@ -841,12 +853,22 @@
                 // TODO(https://fxbug.dev/327486994): Connecting to port 0 returns ECONNREFUSED instead of EADDRNOTAVAIL.
                 "All/DualStackAfMismatchTest.V4ListenerV6Connect/TCP",
 
+                // socket_inet_loopback_test
+                // TODO(https://fxbug.dev/582347521): Support SO_LINGER on stream sockets and dual-stack wildcard port release.
+                "SocketInetLoopback.WildcardBoundPortReleasedOnClose",
+
                 // socket_ip_tcp_loopback_test
                 "AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
+
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "AllUnixDomainSockets/AllSocketPairTest.GetSetSocketRcvlowatOption/*",
 
                 // socket_ip_udp_loopback_test
                 "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
+
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
                 "AllUDPSockets/NonStreamSocketPairTest.RecvmsgMsghdrFlagMsgTrunc/*",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0",
                 "AllUDPSockets/UDPSocketPairTest.PayloadTooBig/2",
@@ -993,6 +1015,9 @@
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4",
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5",
+
+                // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
+                "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*",
 
                 // socket_ip_unbound_netlink_test
                 "IPUnboundSockets/IPv6UnboundSocketTest.ConnectToBadLocalAddress/1",
