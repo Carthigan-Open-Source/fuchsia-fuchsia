@@ -10,8 +10,7 @@ Because the Zircon/kernel toolchain is not yet supported in Bazel, the rules
 are currently just thin wrappers around the built-in C++ rules.
 """
 
-load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 visibility([
     "//build/bazel/rules/idk/private/...",  # Uses helper functions defined here.
@@ -167,11 +166,11 @@ def apply_common_zx_library_modifications(kwargs):
 # are configurable, which turns even plain lists into `select()`s.
 _NON_CONFIGURABLE_DEPS_ATTRS = {
     "deps": attr.label_list(
-        doc = "Public dependencies. See `cc_library()`.",
+        doc = "Public dependencies. See `fx_cc_library()`.",
         configurable = False,
     ),
     "implementation_deps": attr.label_list(
-        doc = "Private dependencies. See `cc_library()`.",
+        doc = "Private dependencies. See `fx_cc_library()`.",
         configurable = False,
     ),
 }
@@ -191,7 +190,8 @@ def _cc_shared_library_zx_impl(
 
     kwargs = apply_common_zx_library_modifications(kwargs)
 
-    cc_library(
+    # TODO(https://fxbug.dev/421888626): Use `fx_cc_shared_library()`.
+    fx_cc_library(
         name = name,
         includes = includes,
         **kwargs
@@ -217,7 +217,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    inherit_attrs = _cc_library_for_inherit_attrs,
+    inherit_attrs = fx_cc_library,
     implementation = _cc_shared_library_zx_impl,
     attrs = {
         "includes": attr.string_list(
@@ -249,7 +249,7 @@ def _cc_source_library_zx_impl(
 
     kwargs = apply_common_zx_library_modifications(kwargs)
 
-    cc_library(
+    fx_cc_library(
         name = name,
         includes = includes,
         **kwargs
@@ -277,7 +277,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    inherit_attrs = _cc_library_for_inherit_attrs,
+    inherit_attrs = fx_cc_library,
     implementation = _cc_source_library_zx_impl,
     attrs = {
         "includes": attr.string_list(
@@ -309,7 +309,11 @@ def _cc_static_library_zx_impl(
 
     kwargs = apply_common_zx_library_modifications(kwargs)
 
-    cc_library(
+    # `cc_static_library_zx()` creates an in-tree static library, so it wraps
+    # `fx_cc_library()` (which wraps `cc_library()`), NOT `cc_static_library()`,
+    # which produces a self-contained prebuilt archive for external distribution
+    # (such as in the IDK).
+    fx_cc_library(
         name = name,
         includes = includes,
         **kwargs
@@ -317,6 +321,9 @@ def _cc_static_library_zx_impl(
 
 cc_static_library_zx = macro(
     doc = """Defines a Zircon C++ static library that will be a `zx_library()` in GN.
+
+This wraps `fx_cc_library()`, not `cc_static_library()`, because it defines an
+in-tree library rather than a self-contained prebuilt archive.
 
 This macro is for libraries not in the IDK. For IDK libraries, use `idk_cc_static_library_zx()`.
 
@@ -335,7 +342,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         implementation_deps = [ "//zircon/system/ulib/bar" ]
 """,
-    inherit_attrs = _cc_library_for_inherit_attrs,
+    inherit_attrs = fx_cc_library,
     implementation = _cc_static_library_zx_impl,
     attrs = {
         "includes": attr.string_list(
