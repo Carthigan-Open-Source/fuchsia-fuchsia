@@ -183,10 +183,7 @@
             target_availability: "unknown",
         },
         {
-            protocol: [
-                "fuchsia.cobalt.SystemDataUpdater",
-                "fuchsia.metrics.MetricEventLoggerFactory",
-            ],
+            protocol: [ "fuchsia.metrics.MetricEventLoggerFactory" ],
             from: "#cobalt",
             to: "self/toolbox",
             target_availability: "unknown",
