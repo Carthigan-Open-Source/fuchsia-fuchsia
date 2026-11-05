@@ -147,7 +147,7 @@
                 "AllInetTests/SimpleTcpSocketTest.NonBlockingConnect_PollWrNorm/1",
                 "AllInetTests/UdpSocketControlMessagesTest.SetAndReceivePktInfo/2",
                 "AllInetTests/UdpSocketTest.DisconnectAfterBindToUnspecAndConnect/1",
-                "IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastIPPacketInfo/0",
+                "IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastIPPacketInfo/*",
                 "IPv4UDPSockets/IPv4UDPUnboundSocketTest.SendWithProtNoneBufEfaults/*",
             ],
         },
@@ -1435,9 +1435,6 @@
 
                 // TODO(https://fxbug.dev/578126238): Times out waiting on /dev/fuse when second fstatat is not rejected with EACCES.
                 "FuseTest.RequestUsesFilesystemIDs",
-
-                // TODO(https://fxbug.dev/578697183): Re-enable once IpMulticastIPPacketInfo uses RecvMsgTimeout.
-                "IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastIPPacketInfo/1",
 
                 // TODO(https://fxbug.dev/581947138): Ignore bytes past NUL in iptables ascii_to_string (passes on arm64, fails on x64).
                 "IP6TablesTest.InitialEntries",
