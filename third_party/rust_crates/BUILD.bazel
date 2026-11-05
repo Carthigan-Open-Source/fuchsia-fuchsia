@@ -100,6 +100,7 @@ package_group(
         "//src/developer/ffx/plugins/profile/network/activity",
         "//src/developer/ffx/plugins/profile/temperature/logger",
         "//src/developer/ffx/plugins/sdk",
+        "//src/developer/ffx/plugins/setui/keyboard",
         "//src/developer/ffx/tools/bluetooth/common",
         "//src/developer/ffx/tools/bluetooth/src/peer",
         "//src/devices/lib/fidl-ir",
