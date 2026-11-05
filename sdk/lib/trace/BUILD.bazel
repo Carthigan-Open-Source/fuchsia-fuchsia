@@ -38,5 +38,8 @@ cml_shard(
         ":use.shard",
     ],
     shard = "client.shard.cml",
-    visibility = ["//src/sys/time/timekeeper:__pkg__"],
+    visibility = [
+        "//examples:__subpackages__",
+        "//src/sys/time/timekeeper:__pkg__",
+    ],
 )
