@@ -86,6 +86,7 @@ idk_cc_source_library(
         "//sdk/lib/inspect/component/cpp:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",
         "//src/lib/fidl/contrib/fpromise:__pkg__",
+        "//src/media/audio/lib/format2:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
