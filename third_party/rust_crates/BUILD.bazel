@@ -116,6 +116,7 @@ package_group(
         "//src/sys/fuzzing/fuzzctl",
         "//src/sys/lib/cm_fidl_validator",
         "//src/sys/pkg/lib/fuchsia-pkg",
+        "//tools/doc_checker",
         "//tools/fidl/fidldoc",
         "//tools/gtest_test_parser",
         "//tools/pretty_serial",
