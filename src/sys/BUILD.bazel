@@ -25,6 +25,7 @@ test_suite(
         "//src/sys/fuzzing/fuzzctl:fuzzctl-tests",
         "//src/sys/fuzzing/manager:fuzz-manager-unittests",
         "//src/sys/fuzzing/realmfuzzer/coverage:realmfuzzer-coverage-unittests",
+        "//src/sys/fuzzing/realmfuzzer/coverage/tests",
         "//src/sys/fuzzing/registry:fuzz-registry-unittests",
         "//src/sys/fuzzing/registry/tests:registry-integration-tests",
         "//src/sys/lib/component_debug:component_debug_unittests",
