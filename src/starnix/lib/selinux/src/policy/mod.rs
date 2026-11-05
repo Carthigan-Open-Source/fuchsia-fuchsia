@@ -68,7 +68,7 @@ pub use traits::PolicyId;
 pub(crate) use traits::{HasName, HasPolicyId};
 use traits::{Serialize, Validate};
 pub(crate) use types::TypeId;
-use types::{PermissiveTypeSet, TypeAttributeMaps, TypeSet, Types};
+use types::{NeverAuditTypeSet, PermissiveTypeSet, TypeAttributeMaps, TypeSet, Types};
 use u24_index::U24Index;
 use users::{User, UserId};
 
@@ -92,6 +92,7 @@ pub(crate) struct Policy {
     counts: Counts,
     policy_capabilities: PolicyCapSet,
     permissive_map: PermissiveTypeSet,
+    neveraudit_map: NeverAuditTypeSet,
     common_symbols: IdAndNameIndexed<SymbolArray<CommonSymbol>>,
     classes: IdAndNameIndexed<SymbolArray<Class>>,
     roles: IdAndNameIndexed<SymbolArray<Role>>,
@@ -170,6 +171,13 @@ impl Policy {
     /// Returns the [`HandleUnknown`] configuration.
     pub fn handle_unknown(&self) -> HandleUnknown {
         self.config.handle_unknown()
+    }
+
+    /// Replaces the `neveraudit` types set and sets the policy version to v35 for testing.
+    #[cfg(test)]
+    pub(crate) fn set_neveraudit(&mut self, ids: impl IntoIterator<Item = TypeId>) {
+        self.version = PolicyVersion::V35;
+        self.neveraudit_map = NeverAuditTypeSet::from_ids(ids);
     }
 
     /// Returns the object classes table.
@@ -336,7 +344,7 @@ mod parse_tests {
                 .unwrap_or_else(|e| panic!("Failed to parse {name}: {e:?}"));
             policy.validate().unwrap_or_else(|e| panic!("Failed to validate {name}: {e:?}"));
 
-            if policy.version >= PolicyVersion::V33 {
+            if policy.version >= PolicyVersion::MIN_COMPRESSED_FILENAME_TRANSITIONS {
                 let mut serialized = Vec::new();
                 policy
                     .serialize(&mut serialized)

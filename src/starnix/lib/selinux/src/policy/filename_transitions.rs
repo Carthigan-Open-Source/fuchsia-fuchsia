@@ -246,7 +246,7 @@ impl FilenameTransitions {
 
 impl Parse for FilenameTransitions {
     fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
-        if cursor.policy_version() >= PolicyVersion::V33 {
+        if cursor.policy_version() >= PolicyVersion::MIN_COMPRESSED_FILENAME_TRANSITIONS {
             let list = Array::<FilenameTransition>::parse(cursor)?;
             return Self::new(list);
         }
@@ -256,7 +256,7 @@ impl Parse for FilenameTransitions {
 
 impl Serialize for FilenameTransitions {
     fn serialize(&self, writer: &mut PolicyWriter<'_>) -> Result<(), SerializeError> {
-        if writer.version() >= PolicyVersion::V33 {
+        if writer.version() >= PolicyVersion::MIN_COMPRESSED_FILENAME_TRANSITIONS {
             return self.transitions.serialize(writer);
         }
         self.serialize_deprecated(writer)

@@ -30,7 +30,7 @@ pub struct PolicyCursor<'a> {
 impl<'a> PolicyCursor<'a> {
     /// Creates a new [`PolicyCursor`] wrapping the supplied `data`.
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, offset: 0, policy_version: PolicyVersion::V30, types_count: 0 }
+        Self { data, offset: 0, policy_version: PolicyVersion::MIN, types_count: 0 }
     }
 
     /// Sets the SELinux policy database version on this cursor.

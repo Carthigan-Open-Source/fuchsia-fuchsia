@@ -14,6 +14,7 @@ use zerocopy::{ByteEq, ByteHash, Immutable, IntoBytes};
 
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::indexed::IdAndNameIndexed;
+use super::metadata::PolicyVersion;
 use super::parser::{Array, PolicyCursor, PolicyWriter, SymbolArray};
 use super::traits::{Parse, PolicyId, Serialize, Validate};
 use super::{
@@ -509,7 +510,7 @@ impl AccessVectorRules {
     }
 
     /// Returns the [`XpermRule`] slice (extended permission rules).
-    fn xperm_rules(&self) -> &[XpermRule] {
+    pub(super) fn xperm_rules(&self) -> &[XpermRule] {
         &self.xperm_rules
     }
 
@@ -946,9 +947,10 @@ impl Validate for ConditionalNode {
         self.true_rules.validate(policy)?;
         self.false_rules.validate(policy)?;
 
-        // Extended permission rules in conditional blocks were only introduced in policy
-        // version 34.
-        if !self.true_rules.xperm_rules().is_empty() || !self.false_rules.xperm_rules().is_empty() {
+        if policy.version < PolicyVersion::MIN_CONDITIONAL_XPERMS
+            && (!self.true_rules.xperm_rules().is_empty()
+                || !self.false_rules.xperm_rules().is_empty())
+        {
             return Err(ValidateError::UnexpectedConditionalXpermRule);
         }
 
@@ -1222,7 +1224,8 @@ mod tests {
         node.update(policy.conditional_booleans());
         assert_eq!(node.validate(&policy), Ok(()));
 
-        // Extended permission rules inside conditional nodes are rejected.
+        // Extended permission rules inside conditional nodes are rejected before v34
+        // (`PolicyVersion::MIN_CONDITIONAL_XPERMS`) and accepted in v34+.
         let type_id = policy.types().get_by_name(b"test_cond_source_t").unwrap().id();
         let class_id = policy.classes().get_by_name(b"file").unwrap().id();
         node.true_rules.xperm_rules = vec![XpermRule {
@@ -1237,6 +1240,10 @@ mod tests {
         }]
         .into_boxed_slice();
         assert_eq!(node.validate(&policy), Err(ValidateError::UnexpectedConditionalXpermRule));
+
+        let mut v34_policy = policy;
+        v34_policy.version = PolicyVersion::V34;
+        assert_eq!(node.validate(&v34_policy), Ok(()));
     }
 
     #[test]
@@ -1424,5 +1431,104 @@ mod tests {
         assert_eq!(rules[1].xperms_optional_prefix(), 0x10);
         assert_eq!(rules[1].count(), 1);
         assert!(rules[1].contains(0x1000));
+    }
+
+    #[test]
+    fn conditional_xperms_v34_roundtrip_and_evaluation() {
+        let policy_bytes =
+            include_bytes!("../../testdata/composite_policies/compiled/conditional_policy");
+        let mut policy = Policy::parse(policy_bytes).expect("parse conditional policy");
+        policy.version = PolicyVersion::V34;
+
+        let source = policy
+            .parse_security_context(b"system_u:unconfined_r:test_cond_source_t:s0".into())
+            .expect("source security context");
+        let target = policy
+            .parse_security_context(b"system_u:object_r:test_cond_target_file_t:s0".into())
+            .expect("target security context");
+        let file_class = policy.classes().get_by_name(b"file").expect("file class");
+        let rule_key = RuleKey::new(source.type_(), target.type_(), file_class.id());
+
+        let set_xperm_rules =
+            |rules: &mut AccessVectorRules, entries: &[(RuleKind, XpermsBitmap)], enabled: bool| {
+                rules.xperm_rules = entries
+                    .iter()
+                    .map(|&(kind, xperms_bitmap)| XpermRule {
+                        key: rule_key,
+                        kind,
+                        extended_permissions: ExtendedPermissions {
+                            xperms_type: XPERMS_TYPE_IOCTL_PREFIX_AND_POSTFIXES,
+                            xperms_optional_prefix: 0x12,
+                            xperms_bitmap,
+                        },
+                        enabled,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let mut order = rules.rule_order.to_vec();
+                order.extend(entries.iter().map(|&(kind, _)| kind));
+                rules.rule_order = order.into_boxed_slice();
+            };
+
+        // Node 1 evaluates `test_cond_first` (initially true): grant + auditallow 0x1200 when
+        // true, and grant 0x1201 + dontaudit 0x1202 when false.
+        let node = &mut policy.conditional_nodes.as_mut()[1];
+        set_xperm_rules(
+            &mut node.true_rules,
+            &[
+                (RuleKind::AllowXperm, XpermsBitmap([1, 0, 0, 0])),
+                (RuleKind::AuditAllowXperm, XpermsBitmap([1, 0, 0, 0])),
+            ],
+            true,
+        );
+        set_xperm_rules(
+            &mut node.false_rules,
+            &[
+                (RuleKind::AllowXperm, XpermsBitmap([2, 0, 0, 0])),
+                (RuleKind::DontAuditXperm, XpermsBitmap([4, 0, 0, 0])),
+            ],
+            false,
+        );
+
+        let mut v34_bytes = Vec::new();
+        policy.serialize(&mut v34_bytes).expect("serialize v34 policy");
+        let mut policy = Policy::parse_and_validate(&v34_bytes);
+
+        let file_class = policy.classes().get_by_name(b"file").expect("file class");
+        let decision = policy.compute_xperms_access_decision(
+            crate::policy::XpermsKind::Ioctl,
+            &source,
+            &target,
+            file_class,
+            /* prefix = */ 0x12,
+        );
+        assert!(decision.allow.contains(0x00));
+        assert!(!decision.allow.contains(0x01));
+        assert!(decision.auditallow.contains(0x00));
+        assert!(decision.auditdeny.contains(0x02));
+
+        // The active conditional `allowxperm` on prefix 0x12 also restricts other ioctl prefixes.
+        let other_prefix = policy.compute_xperms_access_decision(
+            crate::policy::XpermsKind::Ioctl,
+            &source,
+            &target,
+            file_class,
+            /* prefix = */ 0x13,
+        );
+        assert_eq!(other_prefix.allow, XpermsBitmap::NONE);
+
+        policy.update_conditional_booleans([(b"test_cond_first".as_slice(), false)]);
+        let file_class = policy.classes().get_by_name(b"file").expect("file class");
+        let decision = policy.compute_xperms_access_decision(
+            crate::policy::XpermsKind::Ioctl,
+            &source,
+            &target,
+            file_class,
+            /* prefix = */ 0x12,
+        );
+        assert!(!decision.allow.contains(0x00));
+        assert!(decision.allow.contains(0x01));
+        assert_eq!(decision.auditallow, XpermsBitmap::NONE);
+        assert!(!decision.auditdeny.contains(0x02));
     }
 }

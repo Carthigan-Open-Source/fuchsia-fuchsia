@@ -18,7 +18,7 @@ pub const POLICYDB_SIGNATURE: &[u8] = b"SE Linux";
 pub const POLICYDB_VERSION_MIN: u32 = 30;
 
 /// Maximum supported SELinux policy database version.
-pub const POLICYDB_VERSION_MAX: u32 = 33;
+pub const POLICYDB_VERSION_MAX: u32 = 35;
 
 /// Config flag indicating that MLS is enabled.
 pub const CONFIG_MLS_FLAG: u32 = 1;
@@ -89,11 +89,29 @@ impl Parse for PolicyVersion {
 }
 
 impl PolicyVersion {
-    pub const V30: Self = Self { value: 30 };
-    pub const V33: Self = Self { value: 33 };
+    /// Minimum supported policy version.
+    pub const MIN: Self = Self { value: POLICYDB_VERSION_MIN };
 
     /// Minimum policy version supporting InfiniBand partition keys and end ports.
     pub const MIN_INFINIBAND: Self = Self { value: 31 };
+
+    /// Minimum policy version supporting compressed filename transition tables.
+    pub const MIN_COMPRESSED_FILENAME_TRANSITIONS: Self = Self { value: 33 };
+
+    /// Minimum policy version supporting extended permission rules in conditional blocks.
+    pub const MIN_CONDITIONAL_XPERMS: Self = Self { value: 34 };
+
+    /// Minimum policy version supporting `neveraudit` domains.
+    pub const MIN_NEVERAUDIT: Self = Self { value: 35 };
+
+    #[cfg(test)]
+    pub const V30: Self = Self { value: 30 };
+    #[cfg(test)]
+    pub const V33: Self = Self { value: 33 };
+    #[cfg(test)]
+    pub const V34: Self = Self { value: 34 };
+    #[cfg(test)]
+    pub const V35: Self = Self { value: 35 };
 
     /// Returns the raw policy version value.
     #[cfg(test)]

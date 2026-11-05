@@ -14,6 +14,7 @@ use super::bitmap::IdSet;
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
 use super::indexed::hash_name;
+use super::metadata::PolicyVersion;
 use super::parser::{Array, PolicyCursor, PolicyWriter};
 use super::traits::{HasName, Parse, PolicyId, Serialize, Validate};
 use super::{Policy, U24Index};
@@ -27,6 +28,44 @@ pub type TypeId = IdType<NonZeroU16, TypeTag>;
 
 /// Set of types that are marked permissive.
 pub type PermissiveTypeSet = IdSet<TypeId, true>;
+
+/// Set of types for which permission checks are never audit-logged (for policy versions >=
+/// [`PolicyVersion::MIN_NEVERAUDIT`]).
+#[derive(Clone, Debug, PartialEq, Eq, Validate)]
+pub struct NeverAuditTypeSet(IdSet<TypeId, true>);
+
+impl NeverAuditTypeSet {
+    /// Constructs a [`NeverAuditTypeSet`] from an iterator of [`TypeId`]s.
+    #[cfg(test)]
+    pub fn from_ids<I: IntoIterator<Item = TypeId>>(ids: I) -> Self {
+        Self(IdSet::from_ids(ids))
+    }
+
+    /// Returns `true` if `id` is in the set.
+    #[inline]
+    pub fn contains(&self, id: TypeId) -> bool {
+        self.0.contains(id)
+    }
+}
+
+impl Parse for NeverAuditTypeSet {
+    fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
+        if cursor.policy_version() >= PolicyVersion::MIN_NEVERAUDIT {
+            Ok(Self(IdSet::parse(cursor)?))
+        } else {
+            Ok(Self(IdSet::empty()))
+        }
+    }
+}
+
+impl Serialize for NeverAuditTypeSet {
+    fn serialize(&self, writer: &mut PolicyWriter<'_>) -> Result<(), SerializeError> {
+        if writer.version() >= PolicyVersion::MIN_NEVERAUDIT {
+            self.0.serialize(writer)?;
+        }
+        Ok(())
+    }
+}
 
 /// Set of [`TypeId`]s.
 pub type TypeSet = IdSet<TypeId>;

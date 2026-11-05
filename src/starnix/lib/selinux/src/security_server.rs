@@ -754,13 +754,18 @@ impl Query for SecurityServer {
         let Some(active_policy) = self.active_policy.as_ref(&scope) else {
             return KernelAccessDecision::ALLOW_ALL;
         };
-        let decision = active_policy.compute_access_decision_raw(
-            &scope,
-            source_sid,
-            target_sid,
+        let (source_context, target_context) =
+            active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
+        let decision = active_policy.compute_access_decision_for_contexts(
+            source_context,
+            target_context,
             target_class.into(),
         );
-        active_policy.parsed.access_decision_to_kernel_access_decision(target_class, decision)
+        active_policy.parsed.access_decision_to_kernel_access_decision(
+            source_context,
+            target_class,
+            decision,
+        )
     }
 
     fn compute_create_sid(
@@ -805,9 +810,11 @@ impl Query for SecurityServer {
                     (base_decision_raw.audit() & perm_bit) != AccessVector::NONE,
                 ),
                 None => {
-                    let allow_unknown =
-                        active_policy.parsed.handle_unknown() == HandleUnknown::Allow;
-                    (allow_unknown, !allow_unknown)
+                    if active_policy.parsed.handle_unknown() == HandleUnknown::Allow {
+                        (true, false)
+                    } else {
+                        (false, !active_policy.parsed.is_neveraudit(source_context.type_()))
+                    }
                 }
             };
 

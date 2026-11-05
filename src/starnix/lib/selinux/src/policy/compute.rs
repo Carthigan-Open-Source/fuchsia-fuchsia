@@ -5,7 +5,7 @@
 use super::rules::{
     AccessRule, ExtendedPermissions, HasRuleKey, RuleKey, RuleKind,
     XPERMS_TYPE_IOCTL_PREFIX_AND_POSTFIXES, XPERMS_TYPE_IOCTL_PREFIXES, XPERMS_TYPE_NLMSG,
-    XpermsBitmap,
+    XpermRule, XpermsBitmap,
 };
 use super::traits::{HasName, HasPolicyId};
 use super::{
@@ -38,17 +38,16 @@ pub struct XpermsAccessDecision {
 }
 
 impl XpermsAccessDecision {
-    pub const DENY_ALL: Self = Self {
-        allow: XpermsBitmap::NONE,
-        auditallow: XpermsBitmap::NONE,
-        auditdeny: XpermsBitmap::ALL,
-    };
     #[cfg(test)]
-    pub const ALLOW_ALL: Self = Self {
-        allow: XpermsBitmap::ALL,
-        auditallow: XpermsBitmap::NONE,
-        auditdeny: XpermsBitmap::ALL,
-    };
+    pub const DENY_ALL: Self = Self::allow(XpermsBitmap::NONE);
+    #[cfg(test)]
+    pub const ALLOW_ALL: Self = Self::allow(XpermsBitmap::ALL);
+
+    /// Returns an [`XpermsAccessDecision`] with the specified extended permissions to `allow`, and
+    /// default audit behaviour.
+    pub const fn allow(allow: XpermsBitmap) -> Self {
+        Self { allow, auditallow: XpermsBitmap::NONE, auditdeny: XpermsBitmap::ALL }
+    }
 
     /// Returns the bitmap of extended permissions that should be audit-logged given
     /// [`Self::allow`], [`Self::auditallow`], and [`Self::auditdeny`].
@@ -76,8 +75,15 @@ impl Policy {
     }
 
     /// Returns true if the policy has marked the type/domain for permissive checks.
+    #[inline]
     pub fn is_permissive(&self, type_: TypeId) -> bool {
         self.permissive_map.contains(type_)
+    }
+
+    /// Returns true if the policy has marked the type/domain as `neveraudit`.
+    #[inline]
+    pub fn is_neveraudit(&self, type_: TypeId) -> bool {
+        self.neveraudit_map.contains(type_)
     }
 
     /// Returns the [`RoleId`] of the `"object_r"` role within the policy, for use when validating
@@ -476,6 +482,11 @@ impl Policy {
             computed_access_vector &= access.allow;
         }
 
+        if self.is_neveraudit(source) {
+            computed_audit_allow = AccessVector::NONE;
+            computed_audit_deny = AccessVector::NONE;
+        }
+
         let mut flags = 0;
         if self.is_permissive(source) {
             flags |= SELINUX_AVD_FLAGS_PERMISSIVE;
@@ -546,29 +557,41 @@ impl Policy {
         let source_attributes = &self.type_attribute_maps[source.type_()];
         let target_attributes = &self.type_attribute_maps[target.type_()];
 
+        let mut apply_rule = |rule: &XpermRule| {
+            let xperms = rule.extended_permissions();
+            if rule.kind() == RuleKind::AllowXperm && xperms_types.contains(&xperms.xperms_type()) {
+                explicit_allow.get_or_insert(XpermsBitmap::NONE);
+            }
+
+            if let Some(xperms_bitmap) = bitmap_if_prefix_matches(prefix, xperms) {
+                match rule.kind() {
+                    RuleKind::AllowXperm => {
+                        (*explicit_allow.get_or_insert(XpermsBitmap::NONE)) |= xperms_bitmap;
+                    }
+                    RuleKind::AuditAllowXperm => auditallow |= xperms_bitmap,
+                    RuleKind::DontAuditXperm => auditdeny -= xperms_bitmap,
+                    _ => {}
+                }
+            }
+        };
+
         for source in source_attributes.iter() {
             for target in target_attributes.iter() {
                 for rule in self.access_vector_rules.find_xperm_rules(source, target, class.id()) {
-                    let xperms = rule.extended_permissions();
-                    if rule.kind() == RuleKind::AllowXperm
-                        && xperms_types.contains(&xperms.xperms_type())
-                    {
-                        explicit_allow.get_or_insert(XpermsBitmap::NONE);
-                    }
-
-                    if let Some(xperms_bitmap) = bitmap_if_prefix_matches(prefix, xperms) {
-                        match rule.kind() {
-                            RuleKind::AllowXperm => {
-                                (*explicit_allow.get_or_insert(XpermsBitmap::NONE)) |=
-                                    xperms_bitmap;
-                            }
-                            RuleKind::AuditAllowXperm => auditallow |= xperms_bitmap,
-                            RuleKind::DontAuditXperm => auditdeny -= xperms_bitmap,
-                            _ => {}
-                        }
-                    }
+                    apply_rule(rule);
                 }
             }
+        }
+        for node in self.conditional_nodes.as_ref() {
+            for rule in node.active_rules().xperm_rules() {
+                if rule.key().matches(source_attributes, target_attributes, class.id()) {
+                    apply_rule(rule);
+                }
+            }
+        }
+        if self.is_neveraudit(source.type_()) {
+            auditallow = XpermsBitmap::NONE;
+            auditdeny = XpermsBitmap::NONE;
         }
         let allow = explicit_allow.unwrap_or(XpermsBitmap::ALL);
         XpermsAccessDecision { allow, auditallow, auditdeny }
