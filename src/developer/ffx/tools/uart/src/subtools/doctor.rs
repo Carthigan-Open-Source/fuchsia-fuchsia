@@ -171,7 +171,6 @@ impl DoctorTool {
                 writer.print(format!("Reconnecting to target path '{}'...\n", target_path))?;
                 let connect_cmd = ConnectCommand {
                     baud,
-                    socket: None,
                     reconnect: false,
                     protocol: Some("resend".to_string()),
                     no_retry: false,

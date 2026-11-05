@@ -76,10 +76,6 @@ pub struct ConnectCommand {
     /// baud rate for the UART port (default: 1000000, only used for TTY targets)
     pub baud: Option<NonZeroU32>,
 
-    #[argh(option)]
-    /// custom UNIX socket path to use
-    pub socket: Option<String>,
-
     #[argh(switch)]
     /// reconnect if already connected (reclaims stale daemon)
     pub reconnect: bool,
@@ -142,7 +138,6 @@ mod tests {
                 assert_eq!(connect.baud, NonZeroU32::new(115200));
                 assert!(connect.reconnect);
                 assert!(connect.no_retry);
-                assert_eq!(connect.socket, None);
             }
             other => panic!("Expected Connect subcommand, got {other:?}"),
         }

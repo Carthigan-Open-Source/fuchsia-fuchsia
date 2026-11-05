@@ -71,7 +71,6 @@ fn make_connect_cmd(baud: u32, reconnect: bool) -> UartSubCommand {
     UartSubCommand::Connect(ConnectCommand {
         no_retry: false,
         baud: NonZeroU32::new(baud),
-        socket: None,
         reconnect,
         protocol: None,
     })
@@ -159,7 +158,6 @@ async fn test_connect() {
     let sub_cmd = UartSubCommand::Connect(ConnectCommand {
         no_retry: false,
         baud: NonZeroU32::new(115200),
-        socket: None,
         reconnect: false,
         protocol: None,
     });
@@ -182,7 +180,6 @@ async fn test_disconnect() {
     let conn_cmd = UartSubCommand::Connect(ConnectCommand {
         no_retry: false,
         baud: NonZeroU32::new(115200),
-        socket: None,
         reconnect: false,
         protocol: None,
     });
@@ -210,7 +207,6 @@ fn test_parse_connect_success() {
         UartSubCommand::Connect(ConnectCommand {
             no_retry: false,
             baud: NonZeroU32::new(9600),
-            socket: None,
             reconnect: false,
             protocol: None,
         })
@@ -226,7 +222,6 @@ fn test_parse_connect_default_baud() {
         UartSubCommand::Connect(ConnectCommand {
             no_retry: false,
             baud: None,
-            socket: None,
             reconnect: false,
             protocol: None,
         })
@@ -419,7 +414,6 @@ async fn test_reconnect_argument_merging() {
     let recon_cmd = UartSubCommand::Connect(ConnectCommand {
         no_retry: false,
         baud: None,
-        socket: None,
         reconnect: true,
         protocol: None,
     });
@@ -519,20 +513,17 @@ async fn test_terminate_process_kills_child() {
 
 #[fuchsia::test]
 async fn test_socket_path_length_limit() {
-    let (env, _temp_dir) = create_test_env("test_socket_path_len");
-    let _guard = DaemonCleanupGuard::new(&env, "placeholder");
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    // A shared data directory this long pushes the derived socket path past the OS limit
+    // (> 108 bytes on Linux, > 104 on macOS).
+    let long_shared_data = temp_dir.path().join("a".repeat(120));
+    std::fs::create_dir_all(&long_shared_data).unwrap();
+    let env = ffx_config::test_env()
+        .runtime_config("shared_data", long_shared_data.to_str().unwrap())
+        .build()
+        .expect("test env");
 
-    // Construct a socket path exceeding the OS limit (> 108 bytes on Linux, > 104 on macOS)
-    let long_socket = format!("/tmp/{}", "a".repeat(120));
-    let conn_cmd = UartSubCommand::Connect(ConnectCommand {
-        no_retry: false,
-        baud: NonZeroU32::new(115200),
-        socket: Some(long_socket),
-        reconnect: false,
-        protocol: None,
-    });
-
-    let res = run_tool(&env, Some("/dev/test_long"), conn_cmd).await;
+    let res = run_tool(&env, Some("/dev/test_long"), make_connect_cmd(115200, false)).await;
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert!(err.to_string().contains("UNIX socket path exceeds limit"));
