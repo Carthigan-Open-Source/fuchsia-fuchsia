@@ -178,6 +178,7 @@ pub struct TaskMutableState {
     /// This design is not about observable consequence, but about convenient implementation.
     kernel_signals: VecDeque<KernelSignal>,
 
+    // TODO(https://fxbug.dev/297440106): Move into TaskLifecycleState.
     /// The exit status that this task exited with.
     exit_status: Option<ExitStatus>,
 
@@ -428,6 +429,68 @@ impl TaskMutableState {
 
 #[apply(state_implementation!)]
 impl TaskMutableState<Base = Task> {
+    /// Transitions the task to [`TaskLifecycleState::Exiting`], initiating the exit process.
+    pub fn set_exiting(&mut self, exit_status: ExitStatus) {
+        match &*self.base.lifecycle_state() {
+            TaskLifecycleState::Running => {
+                // Preserve an exit status recorded by `set_exit_status_if_not_already()`.
+                let exit_status = self.exit_status.get_or_insert(exit_status).clone();
+                // `flags` and `lifecycle_state` are read lock-free. Publish `Exiting` last so a
+                // reader that observes it also observes `EXITED`.
+                self.set_flags(TaskFlags::EXITED, true);
+                self.base
+                    .lifecycle_state
+                    .write(self)
+                    .update(Some(Arc::new(TaskLifecycleState::Exiting(exit_status))));
+            }
+            TaskLifecycleState::Exiting(_) => {
+                // Preserve the original exit status.
+            }
+            _ => panic!("Invalid transition"),
+        }
+    }
+
+    /// Transitions the task to [`TaskLifecycleState::Exited`], marking the task as exited.
+    ///
+    /// Must only be called from [`CurrentTask::exit`] after the task's `files`, `mm`, and `fs`
+    /// have been released.
+    pub(super) fn set_exited(&mut self) {
+        debug_assert!(
+            self.base.running_state.upgrade().is_none_or(|state| state.is_released()),
+            "files, mm and fs must be released before set_exited()",
+        );
+        let exit_status = match &*self.base.lifecycle_state() {
+            TaskLifecycleState::Running => self.exit_status.clone().unwrap_or_default(),
+            TaskLifecycleState::Exiting(status) => status.clone(),
+            _ => panic!("Invalid transition"),
+        };
+        // `time_stats()` reads the thread from `running_state`, so capture it before clearing that.
+        let state = ZombieState { exit_status, time_stats: self.base.time_stats() };
+        self.exit_status = Some(state.exit_status.clone());
+        // `flags`, `running_state`, and `lifecycle_state` are read lock-free. Publish `Exited`
+        // last so a reader that observes it also observes `EXITED` and the cleared
+        // `running_state`.
+        self.set_flags(TaskFlags::EXITED, true);
+        self.base.running_state.write(self).update(None);
+        self.base
+            .lifecycle_state
+            .write(self)
+            .update(Some(Arc::new(TaskLifecycleState::Exited(state))));
+    }
+
+    /// Transitions the task to [`TaskLifecycleState::Reaped`], marking the task as reaped.
+    pub fn set_reaped(&mut self) {
+        debug_assert!(self.base.is_exitted());
+        let state = match &*self.base.lifecycle_state() {
+            TaskLifecycleState::Exited(state) => state.clone(),
+            _ => panic!("Invalid transition"),
+        };
+        self.base
+            .lifecycle_state
+            .write(self)
+            .update(Some(Arc::new(TaskLifecycleState::Reaped(state))));
+    }
+
     pub fn set_stopped(
         &mut self,
         stopped: StopState,
@@ -713,6 +776,20 @@ impl TaskMutableState<Base = Task> {
     }
 }
 
+/// Container for lifecycle-dependent [`Task`] state.
+///
+/// The following state transitions are valid:
+/// - `Running` -> `Exiting`
+/// - `Running` | `Exiting` -> `Exited`
+/// - `Exited` -> `Reaped`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskLifecycleState {
+    Running,
+    Exiting(ExitStatus),
+    Exited(ZombieState),
+    Reaped(ZombieState),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStateCode {
     // Task is being executed.
@@ -956,6 +1033,9 @@ pub struct Task {
     /// This is `None` for exited tasks.
     pub(super) running_state: LockGuarded<RcuArc<TaskRunningState>, TaskMutableState>,
 
+    /// The lifecycle state of the task, which determines whether the task is running or exited.
+    lifecycle_state: LockGuarded<RcuArc<TaskLifecycleState>, TaskMutableState>,
+
     /// The stop state of the task, distinct from the stop state of the thread group.
     stop_state: LockGuarded<AtomicStopState, TaskMutableState>,
 
@@ -1150,6 +1230,9 @@ impl Task {
                     abstract_vsock_namespace,
                     proc_pid_directory_cache: Default::default(),
                 })))),
+                lifecycle_state: LockGuarded::new(RcuArc::new(Some(Arc::new(
+                    TaskLifecycleState::Running,
+                )))),
                 vfork_event,
                 stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
                 flags: LockGuarded::new(AtomicTaskFlags::new(TaskFlags::empty())),
@@ -1212,11 +1295,18 @@ impl Task {
         self.read().ptrace.as_ref().and_then(|p| p.core_state.task.upgrade())
     }
 
+    /// Returns a snapshot of the task's current [`TaskLifecycleState`].
+    pub fn lifecycle_state(&self) -> Arc<TaskLifecycleState> {
+        self.lifecycle_state.upgrade().expect("lifecycle_state is always set")
+    }
+
     /// Determine whether the task is running.
     ///
     /// # Thread Safety
     ///
-    /// The task may exit immediately after `is_running()` returns `true`.
+    /// The task may exit immediately after [`is_running()`] returns `true`. To both check the
+    /// running state and access a snapshot of its [`TaskRunningState`], use
+    /// [`Task::running_state()`].
     pub fn is_running(&self) -> bool {
         self.running_state.is_some()
     }
@@ -1225,11 +1315,21 @@ impl Task {
     ///
     /// # Errors
     ///
-    /// Returns [`Err(ESRCH)`] if the task has already transitioned to a zombie state and its running
-    /// resources have been dropped.
+    /// Returns [`Err(ESRCH)`] if the task has already exited.
     #[track_caller]
     pub fn running_state(&self) -> Result<Arc<TaskRunningState>, Errno> {
         self.running_state.upgrade().ok_or_else(|| errno!(ESRCH))
+    }
+
+    /// Returns the zombie state of the task, if the task has exited.
+    #[track_caller]
+    pub fn zombie_state(&self) -> Option<ZombieState> {
+        match &*self.lifecycle_state() {
+            TaskLifecycleState::Exited(state) | TaskLifecycleState::Reaped(state) => {
+                Some(state.clone())
+            }
+            _ => None,
+        }
     }
 
     /// Returns the file descriptor table of the task, if it exists.
@@ -1793,6 +1893,66 @@ mod test {
             // spawning threads for test tasks but want them to behave as normal tasks.
             let test_child = current_task.clone_task_for_test(0, Some(SIGCHLD));
             assert!(test_child.is_spawned());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_task_lifecycle_transitions() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_task = child.task.clone();
+
+            // Initially Running.
+            assert!(matches!(&*child_task.lifecycle_state(), TaskLifecycleState::Running));
+            assert!(child_task.running_state().is_ok());
+            assert!(!child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), None);
+            assert!(child_task.zombie_state().is_none());
+
+            // Transition to Exiting.
+            child_task.write().set_exiting(ExitStatus::Exit(42));
+            assert!(matches!(
+                &*child_task.lifecycle_state(),
+                TaskLifecycleState::Exiting(ExitStatus::Exit(42))
+            ));
+            assert!(child_task.running_state().is_ok());
+            assert!(child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
+            assert!(child_task.zombie_state().is_none());
+
+            // Calling set_exiting() again preserves original exit status.
+            child_task.write().set_exiting(ExitStatus::Exit(99));
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
+
+            // Transition to Exited via drop.
+            drop(child);
+            assert!(matches!(&*child_task.lifecycle_state(), TaskLifecycleState::Exited(_)));
+            assert!(child_task.running_state().is_err());
+            assert!(child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
+            assert!(child_task.zombie_state().is_some());
+
+            // Transition to Reaped.
+            child_task.write().set_reaped();
+            assert!(matches!(&*child_task.lifecycle_state(), TaskLifecycleState::Reaped(_)));
+            assert!(child_task.running_state().is_err());
+            assert!(child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
+            assert!(child_task.zombie_state().is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_task_lifecycle_running_to_exited() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_task = child.task.clone();
+            drop(child);
+            assert!(matches!(&*child_task.lifecycle_state(), TaskLifecycleState::Exited(_)));
+            assert!(child_task.is_exitted());
+            assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(0)));
         })
         .await;
     }
