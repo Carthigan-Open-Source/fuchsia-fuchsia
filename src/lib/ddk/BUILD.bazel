@@ -5,9 +5,7 @@
 # TODO(b/572590277): `ddk`, `ddk-deprecated-binding-headers`,
 # `ddk-device-headers`, `ddk_metadata_only` and the GN `ddk_metadata`
 # remain hand-written in BUILD.gn. `ddk` and `ddk-device-headers` depend on
-# //sdk/lib/driver/runtime, which is not built by Bazel yet, and bazel2gn
-# converts the `deps` of `fx_cc_library_headers()` to GN `deps` instead of
-# the `public_deps` these headers targets need.
+# //sdk/lib/driver/runtime, which is not built by Bazel yet.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")

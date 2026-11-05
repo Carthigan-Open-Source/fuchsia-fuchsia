@@ -1933,6 +1933,27 @@ func TestCCConversion(t *testing.T) {
 }`,
 		},
 		{
+			name: "fx_cc_library_headers deps and implementation_deps",
+			bazel: `fx_cc_library_headers(
+	name = "headers",
+	hdrs = ["include/lib/foo/foo.h"],
+	deps = ["//zircon/system/ulib/zx"],
+	implementation_deps = ["//path/to:generated_headers"],
+)
+`,
+			wantGN: `library_headers("headers") {
+	public = [
+		"include/lib/foo/foo.h",
+	]
+	public_deps = [
+		"//zircon/system/ulib/zx",
+	]
+	deps = [
+		"//path/to:generated_headers",
+	]
+}`,
+		},
+		{
 			name: "fx_cc_library alwayslink = True converts to source_set",
 			bazel: `fx_cc_library(
 	name = "foo",

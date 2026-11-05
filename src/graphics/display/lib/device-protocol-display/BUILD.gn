@@ -38,5 +38,5 @@ library_headers("device-protocol-display") {
     "//src/ui/input/drivers/focaltech:*",
     "//src/ui/input/drivers/goodix-gt6853:*",
   ]
-  deps = [ "//src/zircon/lib/zircon:headers" ]
+  public_deps = [ "//src/zircon/lib/zircon:headers" ]
 }

@@ -83,7 +83,6 @@ fx_unittest_package(
 )
 
 # this must match the requested binary in run_with_handle_policy_tests.cc
-# @bazel2gn:raw_attribute:public_deps = [ "//sdk/lib/fidl", "//sdk/lib/fit", "//zircon/system/ulib/zx", "//zircon/system/ulib/zxtest" ]
 fx_cc_binary(
     name = "tests_to_run_under_handle_policy",
     testonly = True,
@@ -96,8 +95,6 @@ fx_cc_binary(
     gn_output_name = "fidl-handle-policy-test-app",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    # Emitted as public_deps in GN via raw_attribute above.
-    # @bazel2gn:skip
     deps = [
         "//sdk/lib/fidl",
         "//sdk/lib/fit",

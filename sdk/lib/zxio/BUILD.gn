@@ -136,7 +136,7 @@ library_headers("inception") {
     "//sdk/lib/fdio/*",
     "//sdk/lib/zxio/*",
   ]
-  deps = [
+  public_deps = [
     ":headers",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
   ]
@@ -150,7 +150,7 @@ library_headers("udp_socket_private") {
     "//sdk/lib/zxio/*",
     "//src/connectivity/network/lib/udp_serde:*",
   ]
-  deps = [ "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp" ]
+  public_deps = [ "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp" ]
 }
 
 source_set("zxio_private_headers") {

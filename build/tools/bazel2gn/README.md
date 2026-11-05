@@ -92,6 +92,11 @@ C/C++) libraries linked into Rust targets go in `link_deps` instead. The GN
 so `bazel2gn` passes the attribute through unchanged, applying the same label
 translations it applies to `deps`.
 
+Conversely, C++ library rules (`cc_library()`, `fx_cc_library()`, and
+`fx_cc_library_headers()`) map Bazel `deps` to GN `public_deps` and
+`implementation_deps` to GN `deps`, because Bazel propagates the headers of
+`deps` (but not `implementation_deps`) to dependents.
+
 #### `compiled_action()`
 
 GN `compiled_action()` targets, which run a tool built in the same build, map to

@@ -37,7 +37,7 @@ library_headers("headers") {
     "include/lib/captive-thread/captive-thread.h",
     "include/lib/captive-thread/registers.h",
   ]
-  deps = [
+  public_deps = [
     "//sdk/lib/fit",
     "//zircon/system/ulib/zx",
   ]

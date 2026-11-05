@@ -41,7 +41,7 @@ group("testing") {
 library_headers("headers") {
   testonly = true
   public = [ "include/lib/captive-thread/testing/matchers.h" ]
-  deps = [
+  public_deps = [
     "//src/lib/captive-thread",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",

@@ -516,7 +516,11 @@ var attrMapsByRules = map[string]map[string]string{
 	"fuchsia_cc_dso":      fuchsiaCcDsoAttrMap,
 	"fx_cc_binary":        fxCcBinaryAttrMap,
 	"fx_cc_library":       fxCcLibAttrMap,
-	"fx_cc_test_binary":   fxCcBinaryAttrMap,
+	// Like `fx_cc_library()`, `deps` of `fx_cc_library_headers()` are public
+	// (their headers propagate to dependents), which GN `library_headers()`
+	// expects as `public_deps`.
+	"fx_cc_library_headers": ccLibAttrMap,
+	"fx_cc_test_binary":     fxCcBinaryAttrMap,
 
 	// C++ Zircon
 	"cc_shared_library_zx": ccLibAttrMap,
