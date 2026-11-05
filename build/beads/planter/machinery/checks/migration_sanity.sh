@@ -4701,10 +4701,8 @@ for pkg_dir in sorted(candidate_dirs):
                         rem = (
                             f"Replace `{gtmpl}(\"{gname}\")` in '{gn_rel}' with "
                             f"`bazel_fuchsia_package(\"{gname}\")` (`import(\"//build/bazel/bazel_fuchsia_package.gni\")`, "
-                            "setting `bazel_config = \"fuchsia_platform\"` and preserving `package_name` and `testonly`), "
-                            f"and add `\"//{pkg_dir}:{gname}\"` to the "
-                            "`prebuilt_package` `visibility += [ ... ]` list in `group(\"non_hermetic_deps\")` "
-                            "in 'build/BUILD.gn'."
+                            "setting `bazel_config = \"fuchsia_platform\"` and preserving `package_name` and `testonly`). "
+                            "Do not edit `group(\"non_hermetic_deps\")` in 'build/BUILD.gn'."
                         )
                     elif not remaining_non_pkg and not gn_info["has_sentinel"]:
                         rem = (
