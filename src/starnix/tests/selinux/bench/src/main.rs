@@ -160,13 +160,14 @@ fn sid_to_security_context_bench(
 fn compute_access_decision_bench(
     group: &mut criterion::BenchmarkGroup<'_, WallTime>,
     name_suffix: &'static str,
+    class_name: &'static str,
     source_context: &'static [u8],
     target_context: &'static [u8],
 ) {
     let server = new_populated_security_server();
     let source_sid = server.security_context_to_sid(source_context.into()).unwrap();
     let target_sid = server.security_context_to_sid(target_context.into()).unwrap();
-    let class_id = server.class_id_by_name("file").unwrap();
+    let class_id = server.class_id_by_name(class_name).unwrap();
     assert_ne!(source_sid, target_sid, "source and target contexts must resolve to distinct SIDs");
     assert_ne!(
         server.compute_access_decision_raw(source_sid, target_sid, class_id).allow,
@@ -464,14 +465,26 @@ fn main() {
         compute_access_decision_bench(
             &mut group,
             "simple",
+            "file",
             b"u:r:untrusted_app:s0",
             b"u:object_r:app_data_file:s0",
         );
         compute_access_decision_bench(
             &mut group,
             "c0_c255",
+            "file",
             b"u:r:untrusted_app:s0:c0.c255",
             b"u:object_r:app_data_file:s0:c0.c255",
+        );
+        // `dir` has 4 constraints in `aosp_sepolicy` with [5, 5, 13, 7] = 30 total terms, and
+        // `(apexd, postinstall_apex_mnt_dir)` has a small attribute cross-product (3x2 = 6) so
+        // constraint evaluation is not diluted by access vector rule table lookups.
+        compute_access_decision_bench(
+            &mut group,
+            "constraints",
+            "dir",
+            b"u:r:apexd:s0",
+            b"u:object_r:postinstall_apex_mnt_dir:s0",
         );
         compute_create_sid_bench(
             &mut group,
