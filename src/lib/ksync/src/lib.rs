@@ -126,7 +126,8 @@ impl<T> Drop for GuardSlot<T> {
 
 /// A static C-string tag identifying the source location (`"file:line"`) where a lock is acquired.
 ///
-/// Used with `RawMonitoredSpinlock` to pass critical section names to the kernel lockup detector.
+/// Used with `TrackedMonitoredSpinlock` to pass critical section names to the kernel lockup
+/// detector.
 /// Construct via the [`source_tag!`] macro, which is the Rust equivalent of C++ `SOURCE_TAG`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -228,9 +229,10 @@ pub use raw_lock::{
 };
 pub use singleton::SingletonMutex;
 
-// The kernel's raw lock implementations (`TrackedMutex`, `TrackedCriticalMutex`, `RawSpinlock`,
-// `RawMonitoredSpinlock` and `RawBrwLockPi`) are not part of this crate: they live in the kernel
-// crate itself (see `//zircon/kernel/lib/ksync`). Generic code using
+// The kernel's raw lock implementations (`TrackedMutex`, `TrackedCriticalMutex`,
+// `TrackedSpinlock`, `TrackedMonitoredSpinlock` and `RawBrwLockPi`) are not part of this crate:
+// they live in the kernel crate itself, and are re-exported from its `crate::ksync_kernel` (see
+// `//zircon/kernel/lib/ksync`). Generic code using
 // `ksync` must therefore be parameterized over its `RawLock` type, with the kernel supplying the
 // concrete raw lock. Only userspace implementations are provided here, for host builds and tests.
 #[cfg(not(feature = "kernel"))]

@@ -23,12 +23,12 @@
 /// Tests for Rust ksync bindings
 mod ksync_tests {
     use crate::kernel::mutex::Mutex;
+    use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
     use crate::ksync_kernel::{
         CriticalMutexOrderedPolicy, CriticalMutexPolicy, IrqSavePolicy, MutexSpinMaxDurationPolicy,
-        NoIrqSavePolicy, RawBrwLockPi, RawMonitoredSpinlock, RawMonitoredSpinlockStorage,
-        RawSpinlock, RawSpinlockStorage, TrackedCriticalMutex, TrackedMutex, TryAcquireResult,
-        declare_singleton_critical_mutex, declare_singleton_monitored_spinlock,
-        declare_singleton_mutex, declare_singleton_spinlock,
+        NoIrqSavePolicy, RawBrwLockPi, TrackedCriticalMutex, TrackedMonitoredSpinlock,
+        TrackedMutex, TrackedSpinlock, TryAcquireResult, declare_singleton_critical_mutex,
+        declare_singleton_monitored_spinlock, declare_singleton_mutex, declare_singleton_spinlock,
     };
     use kprint::kprintln;
     use pin_init::{pin_data, pin_init, stack_pin_init};
@@ -49,7 +49,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedSpinlockObj {
         #[mutex]
-        mu: ksync::KMutex<RawSpinlock>,
+        mu: ksync::KMutex<TrackedSpinlock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -57,7 +57,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedSpinlockObj2 {
         #[mutex]
-        mu: ksync::KMutex<RawSpinlock>,
+        mu: ksync::KMutex<TrackedSpinlock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -65,7 +65,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedMonitoredSpinlockObj {
         #[mutex]
-        mu: ksync::KMutex<RawMonitoredSpinlock>,
+        mu: ksync::KMutex<TrackedMonitoredSpinlock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -105,7 +105,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedUntrackedSpinlockObj {
         #[mutex]
-        mu: ksync::KMutex<RawSpinlockStorage>,
+        mu: ksync::KMutex<SpinLock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -113,7 +113,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedUntrackedMonitoredSpinlockObj {
         #[mutex]
-        mu: ksync::KMutex<RawMonitoredSpinlockStorage>,
+        mu: ksync::KMutex<MonitoredSpinLock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -454,7 +454,7 @@ mod ksync_tests {
             mu <- ksync::KMutex::init(),
             value: 0.into(),
         }));
-        // SAFETY: `obj.mu` is an initialized `KMutex<_, RawSpinlock>`.
+        // SAFETY: `obj.mu` is an initialized `KMutex<_, TrackedSpinlock>`.
         unsafe {
             assert_true!(cpp_verify_spinlock_id(
                 (&raw const obj.mu).cast::<core::ffi::c_void>(),
@@ -470,7 +470,7 @@ mod ksync_tests {
             mu <- ksync::KMutex::init(),
             value: 10.into(),
         }));
-        // SAFETY: `obj.mu` is an initialized `KMutex<_, RawMonitoredSpinlock>`.
+        // SAFETY: `obj.mu` is an initialized `KMutex<_, TrackedMonitoredSpinlock>`.
         unsafe {
             assert_true!(cpp_verify_monitored_spinlock_id(
                 (&raw const obj.mu).cast::<core::ffi::c_void>(),
@@ -753,7 +753,7 @@ mod ksync_tests {
         }
     }
 
-    /// test untracked RawSpinlockStorage and RawMonitoredSpinlockStorage directly
+    /// test untracked SpinLock and MonitoredSpinLock directly
     #[test]
     fn untracked_spinlock() {
         stack_pin_init!(let obj = pin_init!(GuardedUntrackedSpinlockObj {
@@ -793,11 +793,11 @@ mod ksync_tests {
         }
     }
 
-    /// test raw RawSpinlockStorage methods and KMutex<_, RawSpinlockStorage> assert/release helpers
+    /// test raw SpinLock methods and KMutex<_, SpinLock> assert/release helpers
     #[test]
-    fn raw_spinlock_storage() {
-        stack_pin_init!(let outer = RawSpinlockStorage::new());
-        stack_pin_init!(let inner = RawSpinlockStorage::new());
+    fn spinlock_raw_methods() {
+        stack_pin_init!(let outer = SpinLock::new());
+        stack_pin_init!(let inner = SpinLock::new());
         stack_pin_init!(let obj = pin_init!(GuardedUntrackedSpinlockObj {
             mu <- ksync::KMutex::init(),
             value: 10.into(),
@@ -1266,7 +1266,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedMultiSpinlockObj {
         #[mutex(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
-        mu: ksync::KMutex<RawSpinlock>,
+        mu: ksync::KMutex<TrackedSpinlock>,
         #[guarded_by(mu)]
         value: u32,
     }
@@ -1406,12 +1406,12 @@ mod ksync_tests {
             mu <- ksync::KMutex::init(),
             value: 20.into(),
         }));
-        stack_pin_init!(let spin_obj = pin_init!(GuardedGenericLockObj::<RawSpinlock> {
+        stack_pin_init!(let spin_obj = pin_init!(GuardedGenericLockObj::<TrackedSpinlock> {
             mu <- ksync::KMutex::init(),
             value: 30.into(),
         }));
         stack_pin_init!(
-            let mon_obj = pin_init!(GuardedGenericLockObj::<RawMonitoredSpinlock> {
+            let mon_obj = pin_init!(GuardedGenericLockObj::<TrackedMonitoredSpinlock> {
                 mu <- ksync::KMutex::init(),
                 value: 40.into(),
             })
@@ -1430,11 +1430,11 @@ mod ksync_tests {
             ));
             assert_true!(cpp_verify_spinlock_id(
                 core::ptr::from_ref(&spin_obj.mu).cast::<core::ffi::c_void>(),
-                <GuardedGenericLockObjMuClass<RawSpinlock> as ksync::LockClass>::ID,
+                <GuardedGenericLockObjMuClass<TrackedSpinlock> as ksync::LockClass>::ID,
             ));
             assert_true!(cpp_verify_monitored_spinlock_id(
                 core::ptr::from_ref(&mon_obj.mu).cast::<core::ffi::c_void>(),
-                <GuardedGenericLockObjMuClass<RawMonitoredSpinlock> as ksync::LockClass>::ID,
+                <GuardedGenericLockObjMuClass<TrackedMonitoredSpinlock> as ksync::LockClass>::ID,
             ));
         }
 
@@ -1443,11 +1443,11 @@ mod ksync_tests {
         if !<GuardedGenericLockObjMuClass<TrackedMutex> as ksync::LockClass>::ID.is_null() {
             expect_true!(
                 <GuardedGenericLockObjMuClass<TrackedMutex> as ksync::LockClass>::ID
-                    != <GuardedGenericLockObjMuClass<RawSpinlock> as ksync::LockClass>::ID
+                    != <GuardedGenericLockObjMuClass<TrackedSpinlock> as ksync::LockClass>::ID
             );
         } else {
             expect_true!(
-                <GuardedGenericLockObjMuClass<RawSpinlock> as ksync::LockClass>::ID.is_null()
+                <GuardedGenericLockObjMuClass<TrackedSpinlock> as ksync::LockClass>::ID.is_null()
             );
         }
 
@@ -1465,8 +1465,8 @@ mod ksync_tests {
             expect_eq!(*g.value(), 21);
         }
 
-        // Verify that GuardedGenericLockObj<RawSpinlock> registers LOCK_FLAGS_IRQ_SAFE so it can
-        // be acquired while holding another IRQ-safe spinlock without triggering a lockdep
+        // Verify that GuardedGenericLockObj<TrackedSpinlock> registers LOCK_FLAGS_IRQ_SAFE so it
+        // can be acquired while holding another IRQ-safe spinlock without triggering a lockdep
         // violation.
         stack_pin_init!(let outer = pin_init!(GuardedSpinlockObj {
             mu <- ksync::KMutex::init(),

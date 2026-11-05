@@ -234,16 +234,17 @@ default. The examples in this file use `TrackedMutex`, which refers to:
 
 *   In the kernel: `crate::ksync_kernel::TrackedMutex` (a lockdep-tracked
     kernel `Mutex`). The other kernel raw locks (`TrackedCriticalMutex`,
-    `RawSpinlock`, `RawMonitoredSpinlock`, `RawBrwLockPi`), the `KSpinlock` /
-    `KMonitoredSpinlock` aliases, and the `declare_singleton_mutex!`,
-    `declare_singleton_critical_mutex!`, `declare_singleton_spinlock!` and
-    `declare_singleton_monitored_spinlock!` macros are also in
-    `crate::ksync_kernel`. These are defined in `//zircon/kernel/lib/ksync`
-    (the mutexes are defined alongside the kernel `Mutex` in
-    `//zircon/kernel/kernel/mutex.rs` and re-exported from
-    `crate::ksync_kernel`), which is a
-    `kernel_rust_mod` compiled directly into the kernel crate rather than part
-    of the `ksync` crate.
+    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`), the
+    `KSpinlock` / `KMonitoredSpinlock` aliases, and the
+    `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
+    `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
+    macros are also in `crate::ksync_kernel`. These are defined in
+    `//zircon/kernel/lib/ksync` (the mutexes are defined alongside the kernel
+    `Mutex` in `//zircon/kernel/kernel/mutex.rs`, and the spinlocks alongside
+    the kernel `SpinLock` in `//zircon/kernel/kernel/spinlock.rs`, and
+    re-exported from `crate::ksync_kernel`), which is a `kernel_rust_mod`
+    compiled directly into the kernel crate rather than part of the `ksync`
+    crate.
 *   Outside the kernel (host builds and tests), use `ksync::RawMutex` in its
     place.
 

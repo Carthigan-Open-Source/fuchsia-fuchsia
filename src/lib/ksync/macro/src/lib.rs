@@ -1285,11 +1285,12 @@ fn generate_pinned_guard_struct(
 /// # Attributes
 ///
 /// - `#[mutex]` / `#[mutex(flags = ...)]` / `#[mutex(CustomClass)]`: Marks a `KMutex<L>` field,
-///   where `L` is the raw lock type (e.g. the kernel's `TrackedMutex`, `RawSpinlock`, or
-///   `RawMonitoredSpinlock`; there is no default), and generates `lock_<name>()` / `guard_<name>()`
-///   methods, plus `lock_<name>_policy[_with]()`, `lock_<name>_aliased[_policy[_with]]()`, and
-///   `lock_<name>_multiple[_policy]()` variants for custom lock policies (e.g.
-///   `CriticalMutexOrderedPolicy`), aliased locks, and address-ordered multi-lock acquisition
+///   where `L` is the raw lock type (e.g. the kernel's `TrackedMutex`, `TrackedSpinlock`, or
+///   `TrackedMonitoredSpinlock`; there is no default), and generates `lock_<name>()` /
+///   `guard_<name>()` methods, plus `lock_<name>_policy[_with]()`,
+///   `lock_<name>_aliased[_policy[_with]]()`, and `lock_<name>_multiple[_policy]()` variants for
+///   custom lock policies (e.g. `CriticalMutexOrderedPolicy`), aliased locks, and address-ordered
+///   multi-lock acquisition
 ///   (there is no `lock_<name>_multiple_policy_with()`; see `KMutex::lock_multiple_policy_with`).
 ///   (Monitored spinlock fields have no `*_with` variants: their `lock_<name>_policy(args)` and
 ///   `lock_<name>_aliased_policy(alias, args)` take the policy's arguments directly; `PhantomMutex`
@@ -1478,8 +1479,8 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                 if !is_kmutex_type(&field.ty) {
                     errors.push(syn::Error::new(
                         field.ty.span(),
-                        "Mutex field must be of type KMutex (e.g. use `KMutex<RawSpinlock>` rather \
-                         than `KSpinlock`)",
+                        "Mutex field must be of type KMutex (e.g. use \
+                         `KMutex<TrackedSpinlock>` rather than `KSpinlock`)",
                     ));
                 } else {
                     match extract_lock_type(&field.ty) {
@@ -3113,8 +3114,10 @@ fn is_kmutex_type(ty: &Type) -> bool {
 
 fn is_monitored_spinlock_type(tokens: &proc_macro2::TokenStream) -> bool {
     if let Ok(ty) = syn::parse2::<Type>(tokens.clone()) {
-        is_type_named(&ty, "RawMonitoredSpinlock")
-            || is_type_named(&ty, "RawMonitoredSpinlockStorage")
+        // As for the kernel's untracked `Mutex` (see `is_untracked_storage_type`), only match the
+        // kernel's untracked `MonitoredSpinLock` as the final path segment.
+        is_type_named(&ty, "TrackedMonitoredSpinlock")
+            || is_type_last_named(&ty, "MonitoredSpinLock")
     } else {
         false
     }
@@ -3122,13 +3125,15 @@ fn is_monitored_spinlock_type(tokens: &proc_macro2::TokenStream) -> bool {
 
 fn is_untracked_storage_type(tokens: &proc_macro2::TokenStream) -> bool {
     if let Ok(ty) = syn::parse2::<Type>(tokens.clone()) {
-        // The kernel's untracked `Mutex` has a generic name, so only match it as the final path
-        // segment (e.g. `Mutex` or `crate::kernel::mutex::Mutex`). Matching is by name only: an
-        // alias of it under another name must be marked `#[mutex(untracked)]` explicitly.
+        // The kernel's untracked `Mutex`, `SpinLock` and `MonitoredSpinLock` have generic names, so
+        // only match them as the final path segment (e.g. `Mutex` or
+        // `crate::kernel::mutex::Mutex`).
+        // Matching is by name only: an alias of one under another name must be marked
+        // `#[mutex(untracked)]` explicitly.
         is_type_last_named(&ty, "Mutex")
+            || is_type_last_named(&ty, "SpinLock")
+            || is_type_last_named(&ty, "MonitoredSpinLock")
             || is_type_named(&ty, "RawMutexStorage")
-            || is_type_named(&ty, "RawSpinlockStorage")
-            || is_type_named(&ty, "RawMonitoredSpinlockStorage")
             || is_type_named(&ty, "RawBrwLockPiStorage")
     } else {
         false
@@ -3753,8 +3758,16 @@ mod tests {
         assert!(!out_storage.contains("rust_lock_classes"), "unexpected section: {out_storage}");
         assert!(out_storage.contains("null_mut"), "expected null_mut ID: {out_storage}");
 
-        // The kernel's untracked `Mutex`, named directly or by path.
-        for kernel_mutex in [quote! { Mutex }, quote! { crate::kernel::mutex::Mutex }] {
+        // The kernel's untracked `Mutex`, `SpinLock` and `MonitoredSpinLock`, named directly or by
+        // path.
+        for kernel_mutex in [
+            quote! { Mutex },
+            quote! { crate::kernel::mutex::Mutex },
+            quote! { SpinLock },
+            quote! { crate::kernel::spinlock::SpinLock },
+            quote! { MonitoredSpinLock },
+            quote! { crate::kernel::spinlock::MonitoredSpinLock },
+        ] {
             let out_mutex = guarded_impl(quote! {
                 struct UntrackedKernelMutexObj {
                     #[mutex]

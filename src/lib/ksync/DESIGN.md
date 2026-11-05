@@ -70,15 +70,17 @@ mixing.
     (`KMutex`, `BrwLockPi`, `KCell`, ...), the macros, and the userspace raw
     locks used for host builds and tests.
 *   The kernel's raw locks (`TrackedMutex`, `TrackedCriticalMutex`,
-    `RawSpinlock`, `RawMonitoredSpinlock`, `RawBrwLockPi`), their policies, the
-    `KSpinlock` / `KMonitoredSpinlock` aliases, and the
+    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`), their
+    policies, the `KSpinlock` / `KMonitoredSpinlock` aliases, and the
     `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
     `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
     macros live in `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that
     is compiled directly into the kernel crate and mounted at
     `crate::ksync_kernel`. The mutexes are implemented directly on the Rust
-    kernel `Mutex` in `//zircon/kernel/kernel/mutex.rs` and re-exported from
-    `crate::ksync_kernel`; the others wrap the C++ kernel locks.
+    kernel `Mutex` in `//zircon/kernel/kernel/mutex.rs`, and the spinlocks on
+    the Rust kernel `SpinLock` and `MonitoredSpinLock` in
+    `//zircon/kernel/kernel/spinlock.rs`, and re-exported from
+    `crate::ksync_kernel`; `RawBrwLockPi` wraps the C++ kernel `BrwLockPi`.
 
 As a result, neither the `ksync` crate nor any other non-kernel crate (such as
 `fbl` or `region_alloc`) can name the kernel's raw locks. Generic code is
@@ -86,7 +88,7 @@ instead parameterized over its raw lock type (`M: RawLock`), and the final
 usage site in the kernel crate supplies the concrete raw lock (e.g.
 `crate::ksync_kernel::TrackedMutex`). For the same reason there is no default
 raw lock type: `KMutex` and `BrwLockPi` fields in a `#[guarded]` struct (e.g.
-`KMutex<RawSpinlock>` or `BrwLockPi<RawBrwLockPi>`) and
+`KMutex<TrackedSpinlock>` or `BrwLockPi<RawBrwLockPi>`) and
 `declare_singleton_lock!` must always name their raw lock type explicitly.
 
 ## 2. Safe Exclusive Access
