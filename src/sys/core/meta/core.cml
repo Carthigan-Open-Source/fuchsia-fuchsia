@@ -362,6 +362,15 @@
             availability: "same_as_target",
         },
         {
+            protocol: "fuchsia.time.alarms.WakeAlarms",
+            from: "#timekeeper",
+            to: "#network",
+
+            // Weak offer to break the dependency cycle with #network -> #timekeeper.
+            dependency: "weak",
+            availability: "optional",
+        },
+        {
             config: "fuchsia.power.SuspendEnabled",
             from: "parent",
             to: "#network",

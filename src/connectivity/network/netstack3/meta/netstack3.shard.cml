@@ -60,6 +60,7 @@
             protocol: [
                 "fuchsia.power.broker.Topology",
                 "fuchsia.power.system.ActivityGovernor",
+                "fuchsia.time.alarms.WakeAlarms",
             ],
             availability: "optional",
         },
