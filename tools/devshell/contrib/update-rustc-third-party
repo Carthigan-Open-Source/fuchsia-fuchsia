@@ -194,6 +194,9 @@ bazel_workspace="${TMP}/bazel_workspace"
 mkdir "${bazel_workspace}"
 prepare_bazel_workspace "${bazel_workspace}"
 (
+  # Do not auto-detect the host C++ installation; crates_vendor only runs the
+  # prebuilt cargo-bazel binary and registers an empty C++ toolchain.
+  export BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
   if [[ -n "${min_publish_age_override}" && "${min_publish_age_override}" -gt 0 ]]; then
     export CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="${min_publish_age_override} days"
   fi
