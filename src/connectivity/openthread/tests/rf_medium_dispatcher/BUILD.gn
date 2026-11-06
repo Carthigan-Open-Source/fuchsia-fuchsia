@@ -2,14 +2,38 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/components.gni")
+import("//build/rust/rustc_library.gni")
+
 # The simulated IEEE 802.15.4 medium that hermetic OpenThread tests attach
-# their nodes to. Today a library hosted by the test; intended to become a
-# component once a non-C++ or non-test consumer needs it.
+# their nodes to.
 
 group("tests") {
   testonly = true
-  deps = [
-    # Compiled here until the Rust test fakes land.
-    "fidl/test.lowpan.rfsim:test.lowpan.rfsim_rust",
+  deps = [ ":rf-medium-dispatcher-unittests" ]
+}
+
+rustc_library("lib") {
+  testonly = true
+  name = "rf_medium_dispatcher"
+  edition = "2024"
+  with_unit_tests = true
+  sources = [
+    "src/lib.rs",
+    "src/tests.rs",
   ]
+  deps = [
+    "fidl/test.lowpan.rfsim:test.lowpan.rfsim_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+  ]
+  test_deps = [ "//third_party/rust_crates:assert_matches" ]
+  configs += [ "//build/config/rust/lints:deny_unused_results" ]
+}
+
+fuchsia_unittest_package("rf-medium-dispatcher-unittests") {
+  deps = [ ":lib_test" ]
 }
