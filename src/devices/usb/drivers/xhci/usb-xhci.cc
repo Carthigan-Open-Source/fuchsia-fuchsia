@@ -34,7 +34,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <utility>
 
 #include <fbl/alloc_checker.h>
 #include <usb/usb-request.h>
@@ -132,6 +134,36 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(uint32_t slot_i
     return fpromise::make_error_promise<zx_status_t>(ZX_OK);
   }
   return DisableSlotCommand(*state, state);
+}
+
+std::vector<fbl::RefPtr<DeviceState>> UsbXhci::CollectDisconnectSubtree(
+    fbl::RefPtr<DeviceState> root) {
+  std::vector<fbl::RefPtr<DeviceState>> targets;
+  std::vector<bool> visited(max_slots_ + 1, false);
+  targets.push_back(root);
+  if (root->device_id() <= max_slots_) {
+    visited[root->device_id()] = true;
+  }
+
+  // The vector is modified in the loop, avoid ranged-for loop here.
+  size_t idx = 0;
+  while (idx < targets.size()) {
+    fbl::RefPtr<DeviceState> cur = targets[idx++];
+    fbl::AutoLock _(&cur->transaction_lock());
+    cur->Disconnect();
+    if (cur->GetHubLocked().has_value()) {
+      for (std::optional<uint8_t>& entry : cur->GetHubLocked()->port_to_device) {
+        std::optional<uint8_t> child_id_opt = std::exchange(entry, std::nullopt);
+        if (child_id_opt.has_value() && IsValidDeviceId(*child_id_opt) && !visited[*child_id_opt]) {
+          visited[*child_id_opt] = true;
+          if (fbl::RefPtr<DeviceState> child = device_state_[*child_id_opt]) {
+            targets.push_back(child);
+          }
+        }
+      }
+    }
+  }
+  return targets;
 }
 
 void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state) {
@@ -425,29 +457,53 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
   }
-  // Disable the slot before completing pending requests. Completing a request unpins its
-  // buffers, and the controller may still be accessing them until the slot is disabled.
-  return DisableSlotCommand(*state, state)
-      .then([this, slot, state](fpromise::result<void, zx_status_t>& result) mutable
+  // Disconnect the device and every device downstream of it if it is a hub. Disable the slots
+  // before completing pending requests. Completing a request unpins its buffers, and the
+  // controller may still be accessing them until the slot is disabled.
+  auto targets = CollectDisconnectSubtree(state);
+  std::vector<fpromise::promise<void, zx_status_t>> disable_promises;
+  for (auto& t : targets) {
+    disable_promises.push_back(DisableSlotCommand(*t, t));
+  }
+  return fpromise::join_promise_vector(std::move(disable_promises))
+      .then([this, slot, targets = std::move(targets)](
+                fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results) mutable
                 -> fpromise::promise<void, zx_status_t> {
-        if (result.is_error() && result.error() != ZX_ERR_IO_NOT_PRESENT &&
-            result.error() != ZX_OK) {
-          fdf::warn("DisableSlotCommand failed during DeviceOffline: {}",
-                    zx_status_get_string(result.error()));
+        if (results.is_ok()) {
+          for (const auto& r : results.value()) {
+            if (r.is_error() && r.error() != ZX_ERR_IO_NOT_PRESENT && r.error() != ZX_OK) {
+              fdf::warn("DisableSlotCommand failed during DeviceOffline: {}",
+                        zx_status_get_string(r.error()));
+            }
+          }
         }
-        DrainAndResetDeviceOnInterrupter(state);
-        if (device_state_[slot - 1].get() == state.get()) {
-          device_state_[slot - 1].reset();
+        for (auto& t : targets) {
+          DrainAndResetDeviceOnInterrupter(t);
+          if (IsValidDeviceId(t->device_id()) && device_state_[t->device_id()].get() == t.get()) {
+            device_state_[t->device_id()].reset();
+          }
         }
         fpromise::bridge<void, zx_status_t> bridge;
-        PostCallback([this, slot, state = std::move(state), cb = std::move(bridge.completer)](
+        PostCallback([this, slot, targets = std::move(targets), cb = std::move(bridge.completer)](
                          const ddk::UsbBusInterfaceProtocolClient& bus) mutable {
-          if (state->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
-            Shutdown(ZX_ERR_BAD_STATE);
+          for (auto& t : targets) {
+            if (t->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
+              Shutdown(ZX_ERR_BAD_STATE);
+            }
           }
           if (!running_ || !bus.is_valid()) {
             cb.complete_ok();
             return ZX_OK;
+          }
+          // Skip targets[0] (slot - 1), which is removed below so its status can be returned.
+          for (const fbl::RefPtr<DeviceState>& t : std::span(targets).subspan(1)) {
+            if (running_ && bus.is_valid()) {
+              zx_status_t status = bus.RemoveDevice(t->device_id());
+              if (status != ZX_OK) {
+                fdf::error("Failed to remove downstream device {}: {}", t->device_id(),
+                           zx_status_get_string(status));
+              }
+            }
           }
           zx_status_t status = bus.RemoveDevice(slot - 1);
           if (status != ZX_OK) {
@@ -1143,8 +1199,7 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
   }
   auto hub_state = device_state_[hub_id];
   if (!hub_state) {
-    fdf::error("{} expects that slot is in use. hub_state should not be nullptr", __func__);
-    return ZX_ERR_IO_NOT_PRESENT;
+    return ZX_OK;
   }
   uint32_t device_id;
   {
@@ -1157,46 +1212,77 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
     if (!hub_state->GetHubLocked()) {
       return ZX_OK;
     }
-    device_id = hub_state->GetHubLocked()->port_to_device[port - 1];
+    auto device_id_opt =
+        std::exchange(hub_state->GetHubLocked()->port_to_device[port - 1], std::nullopt);
+    if (!device_id_opt) {
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
+    device_id = *device_id_opt;
   }
   if (!IsValidDeviceId(device_id)) {
     return ZX_ERR_IO_NOT_PRESENT;
   }
   auto device_state = device_state_[device_id];
   if (!device_state) {
-    fdf::error("{} expects that slot is in use. device_state should not be nullptr", __func__);
     return ZX_ERR_IO_NOT_PRESENT;
   }
-  // Disable the slot before completing pending requests. Completing a request unpins its
-  // buffers, and the controller may still be accessing them until the slot is disabled.
+  // Disconnect the device and every device downstream of it if it is a hub. Disable the slots
+  // before completing pending requests. Completing a request unpins its buffers, and the
+  // controller may still be accessing them until the slot is disabled.
+  std::vector<fbl::RefPtr<DeviceState>> targets;
   (void)RunSynchronously(
       kPrimaryInterrupter,
-      fpromise::make_promise([this, device_id,
-                              device_state]() -> fpromise::promise<void, zx_status_t> {
-        return DisableSlotCommand(*device_state, device_state)
-            .then([this, device_id, device_state](fpromise::result<void, zx_status_t>& result)
+      fpromise::make_promise([this, device_state,
+                              &targets]() -> fpromise::promise<void, zx_status_t> {
+        targets = CollectDisconnectSubtree(device_state);
+        std::vector<fpromise::promise<void, zx_status_t>> promises;
+        promises.reserve(targets.size());
+        for (auto& t : targets) {
+          promises.push_back(DisableSlotCommand(*t, t));
+        }
+        return fpromise::join_promise_vector(std::move(promises))
+            .then([this, &targets](
+                      fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results)
                       -> fpromise::result<void, zx_status_t> {
-              if (result.is_error() && result.error() != ZX_ERR_IO_NOT_PRESENT &&
-                  result.error() != ZX_OK) {
-                fdf::warn("DisableSlotCommand failed during UsbHciHubDeviceRemoved: {}",
-                          zx_status_get_string(result.error()));
+              if (results.is_ok()) {
+                for (const auto& r : results.value()) {
+                  if (r.is_error() && r.error() != ZX_ERR_IO_NOT_PRESENT && r.error() != ZX_OK) {
+                    fdf::warn("DisableSlotCommand failed during UsbHciHubDeviceRemoved: {}",
+                              zx_status_get_string(r.error()));
+                  }
+                }
               }
-              DrainAndResetDeviceOnInterrupter(device_state);
-              if (device_state_[device_id].get() == device_state.get()) {
-                device_state_[device_id].reset();
+              for (auto& t : targets) {
+                DrainAndResetDeviceOnInterrupter(t);
+                if (IsValidDeviceId(t->device_id()) &&
+                    device_state_[t->device_id()].get() == t.get()) {
+                  device_state_[t->device_id()].reset();
+                }
               }
               return fpromise::ok();
             });
       }).box());
 
   if (!IsHaltedOrStopping()) {
-    if (device_state->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
-      Shutdown(ZX_ERR_BAD_STATE);
+    for (auto& t : targets) {
+      if (t->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
+        Shutdown(ZX_ERR_BAD_STATE);
+      }
     }
   }
   RunUntilIdle();
   if (!running_ || !bus_.is_valid()) {
     return ZX_OK;
+  }
+  // Skip targets[0] (device_id), which is removed below so its status can be returned.
+  for (const fbl::RefPtr<DeviceState>& t : std::span(targets).subspan(1)) {
+    if (running_ && bus_.is_valid()) {
+      zx_status_t status = bus_.RemoveDevice(t->device_id());
+      if (status != ZX_OK) {
+        fdf::error("Failed to remove downstream device {}: {}", t->device_id(),
+                   zx_status_get_string(status));
+      }
+    }
   }
   return bus_.RemoveDevice(device_id);
 }

@@ -2034,6 +2034,10 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDisablesSlotBefor
     } else {
       EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
           [&] { EXPECT_OK(xhci->UsbHciHubDeviceRemoved(hub_id, 1)); }));
+      {
+        fbl::AutoLock _(&hub_state->transaction_lock());
+        EXPECT_EQ(hub_state->GetHubLocked()->port_to_device[0], std::nullopt);
+      }
     }
     expect_inflight_dma.store(false, std::memory_order_release);
 
@@ -2059,6 +2063,138 @@ TEST_F(Xhci64SlotMmioHarness, RepeatedHotplugOn64SlotControllerDisablesSlotBefor
   EXPECT_EQ(dcbaa[hub_slot], 0u);
   EXPECT_EQ(hw_enabled_slots, 0u);
   EXPECT_EQ(disable_slot_count, kHotplugCycles + 1);
+}
+
+TEST_F(Xhci64SlotMmioHarness, UnpluggingExternalHubDisablesDownstreamChildSlotsBeforeUnpin) {
+  UsbXhci* xhci = driver_test().driver();
+  ASSERT_EQ(GetMaxDeviceCount(), 66UL);
+
+  const zx_paddr_t dcbaa_phys = driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
+      [](XhciTestEnvironment& env) { return env.fake_device().dcbaa_phys(); });
+  ASSERT_NE(dcbaa_phys, 0u);
+  auto* dcbaa = static_cast<uint64_t*>(
+      reinterpret_cast<FakeVMO*>(dcbaa_phys)->virt);  // NOLINT(performance-no-int-to-ptr)
+
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+
+  uint64_t hw_enabled_slots = 0;
+  bool saw_child_disable_before_unpin = false;
+  bool saw_hub_disable = false;
+  std::atomic<bool> expect_inflight_dma{false};
+  libsync::Completion inflight_req_completed;
+
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      auto pending_cmds = xhci->GetCommandRing()->TakePendingTRBs();
+      for (auto& cmd : pending_cmds) {
+        if (cmd.trb && Control::FromTRB(cmd.trb).Type() == Control::DisableSlot) {
+          const uint8_t disabled_slot =
+              static_cast<uint8_t>(reinterpret_cast<DisableSlot*>(cmd.trb)->slot());
+          if (disabled_slot == 2) {  // child_slot is 2
+            if (expect_inflight_dma.load(std::memory_order_acquire)) {
+              saw_child_disable_before_unpin = !inflight_req_completed.signaled();
+            }
+          }
+          if (disabled_slot == 1) {  // hub_slot is 1
+            saw_hub_disable = true;
+          }
+          hw_enabled_slots &= ~(uint64_t{1} << (disabled_slot - 1u));
+          success_event.set_SlotID(disabled_slot);
+          FreeSlot(disabled_slot);
+        }
+        if (cmd.completer.has_value()) {
+          cmd.completer->complete_ok(&success_event);
+        }
+      }
+    }
+  });
+
+  FakeUsbDevice hub_dev = ConnectDevice(2, USB_SPEED_HIGH);
+  const uint32_t hub_id = hub_dev.device_id;
+  const uint8_t hub_slot = static_cast<uint8_t>(hub_id + 1);
+  ASSERT_EQ(hub_slot, 1u);
+  hw_enabled_slots |= (uint64_t{1} << (hub_slot - 1u));
+  auto hub_state = xhci->GetDeviceState()[hub_id];
+  ASSERT_TRUE(hub_state);
+  {
+    fbl::AutoLock _(&hub_state->transaction_lock());
+    HubInfo hub_info = {};
+    hub_info.hub_state = hub_state;
+    hub_info.speed = USB_SPEED_HIGH;
+    hub_info.hub_speed = USB_SPEED_HIGH;
+    hub_info.rh_port = 2;
+    hub_state->GetHubLocked() = hub_info;
+  }
+
+  uint8_t child_slot = AllocateSlot();
+  ASSERT_EQ(child_slot, 2u);
+  uint32_t child_id = child_slot - 1;
+  HubInfo child_hub_info = {};
+  child_hub_info.hub_state = hub_state;
+  child_hub_info.speed = USB_SPEED_HIGH;
+  child_hub_info.hub_speed = USB_SPEED_HIGH;
+  child_hub_info.rh_port = 2;
+  child_hub_info.parent_port_number = 1;
+  xhci->SetDeviceInformation(child_slot, 1, child_hub_info);
+  xhci->ScheduleTask(0, xhci->AddressDeviceCommand(child_slot, 1, child_hub_info, true));
+  xhci->RunUntilIdle();
+  bus_.reset();
+  ASSERT_OK(xhci->DeviceOnline(child_slot, 1, USB_SPEED_HIGH));
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([this] { bus_.wait(); }));
+  hw_enabled_slots |= (uint64_t{1} << (child_slot - 1u));
+
+  EnableEndpoint(child_id, 1, false);
+  xhci->RunUntilIdle();
+
+  zx_status_t completion_status = ZX_OK;
+  std::optional<usb::Request<void>> req;
+  ASSERT_OK(usb::Request<void>::Alloc(&req, zx_system_get_page_size(), 0x01,
+                                      xhci->UsbHciGetRequestSize()));
+  req->request()->header.device_id = child_id;
+  req->request()->header.ep_address = 0x01;
+  req->request()->header.length = zx_system_get_page_size();
+
+  struct CallbackCtx {
+    zx_status_t* status;
+    libsync::Completion* done;
+    size_t parent_req_size;
+  } cb_ctx{
+      .status = &completion_status,
+      .done = &inflight_req_completed,
+      .parent_req_size = xhci->UsbHciGetRequestSize(),
+  };
+  usb_request_complete_callback_t complete_cb = {
+      .callback =
+          [](void* ctx, usb_request_t* r) {
+            auto* state = static_cast<CallbackCtx*>(ctx);
+            *state->status = r->response.status;
+            usb::Request<void> owned(r, state->parent_req_size);
+            state->done->Signal();
+          },
+      .ctx = &cb_ctx,
+  };
+  xhci->UsbHciRequestQueue(req->take(), &complete_cb);
+  ASSERT_FALSE(inflight_req_completed.signaled());
+
+  expect_inflight_dma.store(true, std::memory_order_release);
+  RunDeviceOffline(hub_slot);
+  EXPECT_EQ(bus_.devices().count(hub_id), 0u);
+  EXPECT_EQ(bus_.devices().count(child_id), 0u);
+
+  EXPECT_TRUE(saw_child_disable_before_unpin)
+      << "Child slot was not disabled prior to unpinning in-flight DMA on hub unplug";
+  EXPECT_TRUE(saw_hub_disable) << "Hub slot was not disabled on hub unplug";
+
+  EXPECT_OK(inflight_req_completed.Wait(zx::sec(5)));
+  EXPECT_EQ(completion_status, ZX_ERR_IO_NOT_PRESENT);
+
+  EXPECT_EQ(xhci->GetPortState(2).slot_id, 0u);
+  EXPECT_EQ(dcbaa[hub_slot], 0u);
+  EXPECT_EQ(dcbaa[child_slot], 0u);
+  EXPECT_FALSE(xhci->GetDeviceState()[hub_id]);
+  EXPECT_FALSE(xhci->GetDeviceState()[child_id]);
+  EXPECT_EQ(hw_enabled_slots, 0u);
 }
 
 TEST_F(XhciMmioHarness, IrqCountClampedToPDevDeviceInfo) {

@@ -391,6 +391,7 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
  private:
+  std::vector<fbl::RefPtr<DeviceState>> CollectDisconnectSubtree(fbl::RefPtr<DeviceState> root);
   static void DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbXhci);
