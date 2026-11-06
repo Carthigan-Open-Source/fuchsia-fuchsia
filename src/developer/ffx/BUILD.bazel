@@ -131,6 +131,7 @@ test_suite(
         "//src/developer/ffx/plugins/package/ota-manifest/show:ffx_package_ota_manifest_show_test",
         "//src/developer/ffx/plugins/platform/preflight:ffx_preflight_test",
         "//src/developer/ffx/plugins/product/common:lib_test",
+        "//src/developer/ffx/plugins/product/create_old:ffx_product_create_old_lib_test",
         "//src/developer/ffx/plugins/product/download:lib_test",
         "//src/developer/ffx/plugins/product/extract_blobs:lib_test",
         "//src/developer/ffx/plugins/product/get_artifacts:lib_test",
