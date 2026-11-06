@@ -3,10 +3,10 @@
 // found in the LICENSE file.
 
 use crate::mm::{
-    MappingAccess, MemoryAccessorExt, NumberOfElementsRead, TaskMemoryAccessor, read_to_array,
-    read_to_object_as_bytes, read_to_vec,
+    MappingAccess, MemoryAccessorExt, MemoryManager, NumberOfElementsRead, TaskMemoryAccessor,
+    read_to_array, read_to_object_as_bytes, read_to_vec,
 };
-use crate::task::{CurrentTask, Task};
+use crate::task::CurrentTask;
 use smallvec::{SmallVec, smallvec};
 use starnix_types::user_buffer::{UserBuffer, UserBuffers};
 use starnix_uapi::errors::{ENOTSUP, Errno};
@@ -415,9 +415,9 @@ impl<'a> UserBuffersOutputBuffer<'a, CurrentTask> {
     }
 }
 
-impl<'a> UserBuffersOutputBuffer<'a, Task> {
-    pub fn syscall_new(task: &'a Task, buffers: UserBuffers) -> Result<Self, Errno> {
-        Self::new_inner(task, buffers)
+impl<'a> UserBuffersOutputBuffer<'a, MemoryManager> {
+    pub fn syscall_new(mm: &'a MemoryManager, buffers: UserBuffers) -> Result<Self, Errno> {
+        Self::new_inner(mm, buffers)
     }
 }
 
@@ -615,9 +615,9 @@ impl<'a> UserBuffersInputBuffer<'a, CurrentTask> {
     }
 }
 
-impl<'a> UserBuffersInputBuffer<'a, Task> {
-    pub fn syscall_new(task: &'a Task, buffers: UserBuffers) -> Result<Self, Errno> {
-        Self::new_inner(task, buffers)
+impl<'a> UserBuffersInputBuffer<'a, MemoryManager> {
+    pub fn syscall_new(mm: &'a MemoryManager, buffers: UserBuffers) -> Result<Self, Errno> {
+        Self::new_inner(mm, buffers)
     }
 }
 

@@ -8,9 +8,9 @@ use crate::mm::memory::MemoryObject;
 use crate::mm::private_anonymous_memory_manager::PrivateAnonymousMemoryManager;
 use crate::mm::{
     FaultRegisterMode, InflightVmsplicedPayloads, MapInfoCache, Mapping, MappingAccess,
-    MappingBacking, MappingFlags, MappingMode, MappingName, MappingNameRef, MlockPinFlavor,
-    PrefetchMessage, ProtectionFlags, UserFault, VMEX_RESOURCE, VmsplicePayload,
-    VmsplicePayloadSegment,
+    MappingBacking, MappingFlags, MappingMode, MappingName, MappingNameRef, MemoryAccessor,
+    MlockPinFlavor, PrefetchMessage, ProtectionFlags, TaskMemoryAccessor, UserFault, VMEX_RESOURCE,
+    VmsplicePayload, VmsplicePayloadSegment,
 };
 use crate::security;
 use crate::signals::{SignalDetail, SignalInfo};
@@ -5943,6 +5943,65 @@ impl MemoryManager {
             MappingAccess::ForWriting,
             |uc| uc.atomic_compare_exchange_weak_u32_acq_rel(futex_addr.ptr(), current, new),
         ))
+    }
+}
+
+impl MemoryAccessor for MemoryManager {
+    fn read_memory<'a>(
+        &self,
+        addr: UserAddress,
+        bytes: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Errno> {
+        // Using a `MemoryManager` directly generally indicates that the memory is being read from a
+        // task different than the `CurrentTask`, so its address space may not be mapped and access
+        // must go through the backing VMO.
+        self.syscall_read_memory(addr, bytes)
+    }
+
+    fn read_memory_partial_until_null_byte<'a>(
+        &self,
+        addr: UserAddress,
+        bytes: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Errno> {
+        self.syscall_read_memory_partial_until_null_byte(addr, bytes)
+    }
+
+    fn read_memory_partial<'a>(
+        &self,
+        addr: UserAddress,
+        bytes: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Errno> {
+        self.syscall_read_memory_partial(addr, bytes)
+    }
+
+    fn write_memory(&self, addr: UserAddress, bytes: &[u8]) -> Result<usize, Errno> {
+        self.syscall_write_memory(addr, bytes)
+    }
+
+    fn write_memory_partial(&self, addr: UserAddress, bytes: &[u8]) -> Result<usize, Errno> {
+        self.syscall_write_memory_partial(addr, bytes)
+    }
+
+    fn zero(&self, addr: UserAddress, length: usize) -> Result<usize, Errno> {
+        self.syscall_zero(addr, length)
+    }
+}
+
+impl TaskMemoryAccessor for MemoryManager {
+    fn maximum_valid_address(&self) -> Option<UserAddress> {
+        Some(self.maximum_valid_user_address)
+    }
+
+    fn ensure_buffers_mapped_in_user_vmar(
+        &self,
+        _buffers: &[UserBuffer],
+        _access: MappingAccess,
+    ) -> Result<(), Errno> {
+        // Using `MemoryManager` rather than `CurrentTask` indicates that the target address space
+        // is not mapped in the current thread, so buffers cannot be mapped for direct user-VMAR
+        // access. Returning `ENOTSUP` lets callers of `peek_each_segment` (like
+        // `with_iovec_segments`) fall back to `InputBuffer` / `OutputBuffer` read/write methods.
+        error!(ENOTSUP)
     }
 }
 

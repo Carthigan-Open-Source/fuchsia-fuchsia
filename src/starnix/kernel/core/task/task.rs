@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::{
-    MappingAccess, MemoryAccessor, MemoryAccessorExt, MemoryManager, TaskMemoryAccessor,
-};
+use crate::mm::{MemoryAccessor, MemoryAccessorExt, MemoryManager};
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::ptrace::{AtomicStopState, PtraceEventData, PtraceState, PtraceStatus, StopState};
 use crate::signals::{KernelSignal, SignalDetail, SignalInfo, SignalState};
@@ -30,7 +28,6 @@ use starnix_sync::{
 use starnix_task_command::TaskCommand;
 use starnix_types::arch::ArchWidth;
 use starnix_types::stats::TaskTimeStats;
-use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials, FsCred};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::{SIGCHLD, SIGKILL, SigSet, Signal, sigaltstack_contains_pointer};
@@ -1778,24 +1775,6 @@ impl MemoryAccessor for Task {
         // this `Task` is not current, its address space is not mapped
         // so access must go through the VMO.
         self.mm()?.syscall_zero(addr, length)
-    }
-}
-
-impl TaskMemoryAccessor for Task {
-    fn maximum_valid_address(&self) -> Option<UserAddress> {
-        self.mm().map(|mm| mm.maximum_valid_user_address).ok()
-    }
-
-    fn ensure_buffers_mapped_in_user_vmar(
-        &self,
-        _buffers: &[UserBuffer],
-        _access: MappingAccess,
-    ) -> Result<(), Errno> {
-        // Using `Task` rather than `CurrentTask` indicates that the target address space is not
-        // mapped in the current thread, so buffers cannot be mapped for direct user-VMAR access.
-        // Returning `ENOTSUP` lets callers of `peek_each_segment` (like `with_iovec_segments`)
-        // fall back to `InputBuffer` / `OutputBuffer` read/write methods.
-        error!(ENOTSUP)
     }
 }
 
