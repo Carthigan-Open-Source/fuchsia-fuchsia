@@ -17,6 +17,7 @@ python_library("usb_lib") {
     "link_speed.py",
     "linux_virtual_usb_hub.py",
     "sysfs_usb.py",
+    "usb_cli_diag.py",
     "usb_config.py",
     "usb_power_hub_base_test.py",
     "usb_reset.py",
@@ -80,6 +81,13 @@ if (is_host) {
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
   }
+
+  python_host_test("usb_cli_diag_test") {
+    main_source = "usb_cli_diag_test.py"
+    libraries = [ ":usb_lib" ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
 }
 
 group("tests") {
@@ -89,6 +97,7 @@ group("tests") {
     ":dwc3_irq_metrics_test($host_toolchain)",
     ":irq_storm_test($host_toolchain)",
     ":linux_virtual_usb_hub_test($host_toolchain)",
+    ":usb_cli_diag_test($host_toolchain)",
     "testusb:tests",
     "zero_function:tests",
   ]
