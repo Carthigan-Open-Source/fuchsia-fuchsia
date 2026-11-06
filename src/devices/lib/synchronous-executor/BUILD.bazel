@@ -6,11 +6,11 @@ load("//build/bazel/rules:zx_library.bzl", "cc_source_library_zx")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
 cc_source_library_zx(
     name = "synchronous-executor",
     srcs = ["executor.cc"],
     hdrs = ["include/lib/synchronous-executor/executor.h"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
     implementation_deps = [
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",

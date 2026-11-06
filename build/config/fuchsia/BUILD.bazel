@@ -87,6 +87,42 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:no_cpp_standard_library)
 
+# LINT.IfChange(static_cpp_standard_library)
+# Links the C++ standard library (libc++) and the unwinder (libunwind)
+# statically.
+#
+# Like all `ldflags`, these only apply to targets that link, i.e. binaries and
+# shared libraries, such as the `cc_shared_library()` created by
+# `cc_shared_library_zx()`. They have no effect on `cc_library()` targets.
+#
+# The `static_cpp_standard_library` C++ toolchain feature provides a subset of
+# these flags. Use this target where the equivalent GN config is needed, e.g.
+# for targets converted to GN by bazel2gn.
+build_flags(
+    name = "static_cpp_standard_library",
+    ldflags = [
+        # Use libc++ as the C++ standard library.
+        "-stdlib=libc++",
+
+        # Use libunwind as the unwinder.
+        "-unwindlib=libunwind",
+
+        # Request static linking for standard C++ library. Despite the name, this
+        # option applies to both libstdc++ and libc++, whichever is used by Clang.
+        "-static-libstdc++",
+
+        # Request static linking for unwinder. Despite the name, this option
+        # applies to both libgcc and libunwind, whichever is used by Clang.
+        "-static-libgcc",
+    ],
+    # -static-libstdc++ and -static-libgcc options are handled by the C++
+    # compiler driver (that is clang), whereas these link-args get passed
+    # straight to lld by rustc and need to be expanded manually.
+    rustflags = ["-Clink-args=--push-state -Bstatic -lc++ -Bdynamic -lm --pop-state -l:libunwind.a"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:static_cpp_standard_library)
+
 # LINT.IfChange(static-pie-config)
 # This config is also used by Linux binaries, such as
 # //src/starnix/containers/default_init.

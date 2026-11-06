@@ -25,6 +25,17 @@ cc_shared_library_zx(
     deps = ["//sdk/lib/fit:headers"],
 )
 
+# A shared library that links the C++ standard library statically.
+cc_shared_library_zx(
+    name = "shared_static_libcxx",
+    srcs = ["lib.cc"],
+    hdrs = ["include/zx_library_test/lib.h"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
 cc_source_library_zx(
     name = "source",
     srcs = ["lib.cc"],
@@ -48,6 +59,7 @@ filegroup(
     testonly = True,
     srcs = [
         ":shared",
+        ":shared_static_libcxx",
         ":source",
         ":static",
     ],

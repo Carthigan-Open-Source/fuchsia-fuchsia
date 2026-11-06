@@ -37,6 +37,7 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "fake-msi.cc" ]
     public = [ "include/lib/fake-msi/msi.h" ]
+    configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
     deps = [
       "//sdk/lib/fdio",
       "//sdk/lib/stdcompat",
@@ -54,6 +55,5 @@ if (is_fuchsia) {
     ]
     public_deps = [ "//src/devices/testing/fake-object" ]
     sdk = "static"
-    configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
   }
 }

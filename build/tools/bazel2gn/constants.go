@@ -532,9 +532,10 @@ var attrMapsByRules = map[string]map[string]string{
 	"fx_cc_test_binary":     fxCcBinaryAttrMap,
 
 	// C++ Zircon
-	"cc_shared_library_zx": ccLibAttrMap,
-	"cc_source_library_zx": ccLibAttrMap,
-	"cc_static_library_zx": ccLibAttrMap,
+	// These macros wrap `fx_cc_library()` and support `build_flags`.
+	"cc_shared_library_zx": fxCcLibAttrMap,
+	"cc_source_library_zx": fxCcLibAttrMap,
+	"cc_static_library_zx": fxCcLibAttrMap,
 
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,

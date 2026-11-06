@@ -2228,6 +2228,34 @@ cc_source_library_zx(
 	sdk = "source"
 }`,
 		},
+		{
+			name: "zx library build_flags",
+			bazel: `load("//build/bazel/rules:zx_library.bzl", "cc_shared_library_zx")
+
+cc_shared_library_zx(
+    name = "foo",
+    srcs = ["foo.cc"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    disable_build_flags = ["//build/config:default_frame_pointers"],
+    includes = ["include"],
+)
+`,
+			wantGN: `zx_library("foo") {
+	sources = [
+		"foo.cc",
+	]
+	configs += [
+		"//build/config/fuchsia:static_cpp_standard_library",
+	]
+	configs -= [
+		"//build/config:default_frame_pointers",
+	]
+	includes = [
+		"include",
+	]
+	sdk = "shared"
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)

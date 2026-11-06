@@ -35,6 +35,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 zx_library("synchronous-executor") {
   sources = [ "executor.cc" ]
   public = [ "include/lib/synchronous-executor/executor.h" ]
+  configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
   deps = [
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
@@ -49,5 +50,4 @@ zx_library("synchronous-executor") {
   ]
   public_deps = [ "//sdk/lib/fit-promise" ]
   sdk = "source"
-  configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
 }
