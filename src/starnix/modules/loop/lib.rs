@@ -277,14 +277,17 @@ impl<'a> CroppedInputBuffer<'a> {
 
 impl<'a> Buffer for CroppedInputBuffer<'a> {
     fn segments_count(&self) -> Result<usize, Errno> {
-        error!(ENOTSUP)
+        if self.drained { Ok(0) } else { self.base.segments_count() }
     }
 
     fn peek_each_segment(
         &mut self,
         callback: &mut PeekBufferSegmentsCallback<'_>,
     ) -> Result<(), Errno> {
-        let mut pos = 0;
+        if self.drained {
+            return Ok(());
+        }
+        let mut pos = self.base.bytes_read();
         self.base.peek_each_segment(&mut |buffer: &UserBuffer| {
             if pos >= self.size {
                 return;
@@ -994,6 +997,38 @@ mod tests {
 
             assert_eq!(registry.remove(current_task, minor), error!(EINVAL));
             assert!(registry.get(minor).is_ok());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cropped_input_buffer_segments() {
+        spawn_kernel_and_run(async |current_task| {
+            let addr1 = map_object_anywhere(current_task, b"0123456789");
+            let addr2 = map_object_anywhere(current_task, b"abcdef");
+            let buffers = starnix_types::user_buffer::UserBuffers::from_iter([
+                UserBuffer { address: addr1, length: 10 },
+                UserBuffer { address: addr2, length: 6 },
+            ]);
+            let mut base = UserBuffersInputBuffer::unified_new(current_task, buffers).unwrap();
+            base.advance(4).unwrap();
+
+            // Crop to 8 unread bytes (total size = 4 bytes_read + 8 = 12):
+            // 6 remaining bytes from addr1 + 2 bytes from addr2.
+            let mut cropped = CroppedInputBuffer::new(&mut base, 12);
+            assert_eq!(cropped.segments_count().unwrap(), 2);
+
+            let iovecs = cropped.peek_all_segments_as_iovecs().unwrap();
+            assert_eq!(iovecs.len(), 2);
+            assert_eq!(iovecs[0].iov_base as usize, (addr1 + 4usize).unwrap().ptr());
+            assert_eq!(iovecs[0].iov_len, 6);
+            assert_eq!(iovecs[1].iov_base as usize, addr2.ptr());
+            assert_eq!(iovecs[1].iov_len, 2);
+            drop(iovecs);
+
+            cropped.drain();
+            assert_eq!(cropped.segments_count().unwrap(), 0);
+            assert!(cropped.peek_all_segments_as_iovecs().unwrap().is_empty());
         })
         .await;
     }
