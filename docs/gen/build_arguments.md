@@ -8985,17 +8985,18 @@ This flag enables verbose logging and debug checks.
 
 **Current value (from the default):** `false`
 
-From //src/starnix/modules/kgsl/BUILD.gn:15
+From //src/starnix/modules/kgsl/build/args.gni:13
 
 ### starnix_kgsl_enable
 
+LINT.IfChange(starnix_kgsl)
 This flag affects the return value of a signal ioctl used by certain
 container binaries to direct them to use kgsl-based or magma-based drivers.
 It does not affect the availability of the kgsl device within the container.
 
 **Current value (from the default):** `false`
 
-From //src/starnix/modules/kgsl/BUILD.gn:12
+From //src/starnix/modules/kgsl/build/args.gni:10
 
 ### starnix_sync_detect_lock_dep_cycles
 
