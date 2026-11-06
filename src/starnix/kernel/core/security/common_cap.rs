@@ -21,10 +21,13 @@ use linux_uapi::{
 };
 use starnix_logging::log_trace;
 use starnix_uapi::auth::{
-    CAP_SETFCAP, CAP_SETPCAP, Capabilities, Credentials, PtraceAccessMode, SecureBits,
+    CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_RAWIO, Capabilities, Credentials, PtraceAccessMode,
+    SecureBits,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::MountFlags;
+use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{errno, error, uid_t};
 use std::sync::atomic::{AtomicBool, Ordering};
 use zerocopy::{FromBytes as _, IntoBytes as _};
@@ -655,5 +658,21 @@ pub(super) fn bprm_creds_from_file(
         resolved_program.secure_exec = true;
     }
 
+    Ok(())
+}
+
+/// Checks whether `current_task` has the capability required to map memory at `addr`.
+///
+/// Corresponds to the `mmap_addr()` LSM hook.
+pub(super) fn mmap_addr(current_task: &CurrentTask, addr: UserAddress) -> Result<(), Errno> {
+    // From <https://man7.org/linux/man-pages/man7/capabilities.7.html>:
+    //
+    //   CAP_SYS_RAWIO
+    //          [...]
+    //          * create memory mappings at addresses below the value
+    //            specified by /proc/sys/vm/mmap_min_addr;
+    if addr < UserAddress::from_ptr(RESTRICTED_ASPACE_BASE) {
+        creds_capable(&current_task.current_creds(), CAP_SYS_RAWIO)?;
+    }
     Ok(())
 }

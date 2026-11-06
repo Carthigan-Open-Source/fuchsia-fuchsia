@@ -26,10 +26,11 @@ use linux_uapi::{
 };
 use selinux::{
     CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission, ForClass, FsNodeClass,
-    PolicyCap, SecurityId, SecurityServer,
+    MemProtectPermission, PolicyCap, SecurityId, SecurityServer,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
+use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
 use starnix_uapi::user_address::UserAddress;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -425,6 +426,25 @@ pub(in crate::security) fn mmap_file(
     }
     let fs_node = file.and_then(|file| NonPrivateFsNode::new(file.node()));
     file_map_prot_check(security_server, current_task, fs_node, protection_flags, mapping_options)
+}
+
+/// Checks whether `current_task` is allowed to mmap memory at `addr`.
+pub(in crate::security) fn mmap_addr(
+    security_server: &SecurityServer,
+    current_task: &CurrentTask,
+    addr: UserAddress,
+) -> Result<(), Errno> {
+    if addr < UserAddress::from_ptr(RESTRICTED_ASPACE_BASE) {
+        let current_sid = current_task_state(current_task).current_sid;
+        check_self_permission(
+            &build_permission_check(current_task, security_server),
+            current_task,
+            current_sid,
+            MemProtectPermission::MmapZero,
+            current_task.into(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Checks if `current_task` has the permission to set `prot` on a mapping

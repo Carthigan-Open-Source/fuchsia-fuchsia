@@ -163,7 +163,6 @@ pub fn do_mmap(
 
     let addr = match (addr, flags & MAP_FIXED != 0, flags & MAP_FIXED_NOREPLACE != 0) {
         (UserAddress::NULL, false, false) => DesiredAddress::Any,
-        (UserAddress::NULL, true, _) | (UserAddress::NULL, _, true) => return error!(EINVAL),
         (addr, false, false) => DesiredAddress::Hint(addr),
         (addr, _, true) => DesiredAddress::Fixed(addr),
         (addr, true, false) => DesiredAddress::FixedOverwrite(addr),
@@ -195,6 +194,12 @@ pub fn do_mmap(
     }
 
     security::mmap_file(current_task, file.as_ref(), prot_flags, options)?;
+    if let DesiredAddress::Fixed(addr) | DesiredAddress::FixedOverwrite(addr) = addr {
+        if !addr.is_aligned(*PAGE_SIZE) {
+            return error!(EINVAL);
+        }
+        security::mmap_addr(current_task, addr)?;
+    }
 
     if flags & MAP_ANONYMOUS != 0 {
         fuchsia_trace::duration!(

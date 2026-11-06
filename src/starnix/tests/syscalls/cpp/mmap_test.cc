@@ -28,6 +28,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
 #include "src/lib/files/file.h"
 #include "src/lib/fxl/strings/split_string.h"
@@ -3156,6 +3157,75 @@ TEST(MmapTest, MmapMinAddr) {
 
   // mmap at 5MB should succeed now.
   EXPECT_EQ(try_mmap_unprivileged(k5Mb), 0);
+}
+
+TEST(MmapTest, MapFixedBelowMmapMinAddrFailsWithEperm) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::string min_addr_str;
+  ASSERT_TRUE(files::ReadFileToString("/proc/sys/vm/mmap_min_addr", &min_addr_str));
+  size_t mmap_min_addr = std::stoul(min_addr_str);
+  ASSERT_GE(mmap_min_addr, page_size);
+  void* low_addr = reinterpret_cast<void*>(mmap_min_addr - page_size);
+
+  if (test_helper::IsStarnix() && test_helper::HasCapability(CAP_SYS_RAWIO)) {
+    // On Starnix, [0, RESTRICTED_ASPACE_BASE) is reserved outside the user VMAR, so when
+    // CAP_SYS_RAWIO is held, fixed mappings below mmap_min_addr pass the capability check and
+    // fail with EINVAL.
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(low_addr, page_size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(low_addr, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EINVAL));
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([page_size, mmap_min_addr, low_addr] {
+    test_helper::DropAllCapabilities();
+
+    // Unaligned fixed mappings below mmap_min_addr must fail with EINVAL even without
+    // CAP_SYS_RAWIO.
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(reinterpret_cast<void*>(1), page_size,
+                                                PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+                SyscallFailsWithErrno(EINVAL));
+
+    // Fixed mappings at NULL (0) without CAP_SYS_RAWIO must fail with EPERM.
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EPERM));
+
+    // Fixed mappings below mmap_min_addr without CAP_SYS_RAWIO must fail with EPERM (not ENOMEM).
+    EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(low_addr, page_size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(low_addr, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EPERM));
+
+    // Non-fixed mapping with a hint below mmap_min_addr must succeed and map at >= mmap_min_addr.
+    if (mmap_min_addr > page_size) {
+      void* hinted = mmap(reinterpret_cast<void*>(page_size), page_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      ASSERT_NE(hinted, MAP_FAILED);
+      EXPECT_GE(reinterpret_cast<uintptr_t>(hinted), mmap_min_addr);
+      SAFE_SYSCALL(munmap(hinted, page_size));
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 // Verifies that closing a file descriptor while it remains mapped defers the

@@ -19,6 +19,7 @@ use starnix_uapi::auth::{CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, Capabili
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::resource_limits::default_threads_max;
+use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
 use starnix_uapi::version::{KERNEL_RELEASE, KERNEL_VERSION};
 use starnix_uapi::{errno, error, uapi};
 use std::borrow::Cow;
@@ -276,7 +277,10 @@ pub fn sysctl_directory(fs: &FileSystemHandle) -> FsNodeHandle {
         );
         dir.entry(
             "mmap_min_addr",
-            StubBytesFile::new_node(bug_ref!("https://fxbug.dev/322874526")),
+            StubBytesFile::new_node_with_data(
+                bug_ref!("https://fxbug.dev/322874526"),
+                format!("{}\n", RESTRICTED_ASPACE_BASE),
+            ),
             mode,
         );
         dir.entry(

@@ -184,6 +184,8 @@ declare_kernel_classes! {
         LnkFile("lnk_file"),
         /// SELinux "memfd_file" object class.
         MemFdFile("memfd_file"),
+        /// SELinux "memprotect" object class.
+        MemProtect("memprotect"),
         /// SELinux "netlink_audit_socket" object class.
         NetlinkAuditSocket("netlink_audit_socket"),
         /// SELinux "netlink_connector_socket" object class.
@@ -1351,6 +1353,15 @@ file_class_permission_enum! {
 
 file_class_permission_enum! {
     MemFdFilePermission for MemFdFile {
+    }
+}
+
+class_permission_enum! {
+    MemProtectPermission for MemProtect {
+        // keep-sorted start
+        /// Permission to map memory at low addresses below `mmap_min_addr`.
+        MmapZero("mmap_zero"),
+        // keep-sorted end
     }
 }
 

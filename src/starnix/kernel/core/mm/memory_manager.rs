@@ -452,7 +452,7 @@ fn map_in_vmar(
     flags: MappingFlags,
     populate: bool,
 ) -> Result<(), Errno> {
-    let vmar_offset = addr.addr().checked_sub(vmar_info.base).ok_or_else(|| errno!(ENOMEM))?;
+    let vmar_offset = addr.addr().checked_sub(vmar_info.base).ok_or_else(|| errno!(EINVAL))?;
     let vmar_extra_flags = match addr {
         SelectedAddress::Fixed(_) => zx::VmarFlags::SPECIFIC,
         SelectedAddress::FixedOverwrite(_) => ZX_VM_SPECIFIC_OVERWRITE,
@@ -989,6 +989,9 @@ impl MemoryManagerState {
                 let end = a.checked_add(length).ok_or_else(|| errno!(ENOMEM))?;
                 if end > UserAddress::from_ptr(RESTRICTED_ASPACE_HIGHEST_ADDRESS as usize) {
                     return error!(ENOMEM);
+                }
+                if a < UserAddress::from_ptr(RESTRICTED_ASPACE_BASE) {
+                    return error!(EINVAL);
                 }
                 if self.check_has_unauthorized_splits(a, length) {
                     return error!(ENOMEM);

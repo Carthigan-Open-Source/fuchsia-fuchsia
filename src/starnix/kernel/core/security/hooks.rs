@@ -448,6 +448,16 @@ pub fn mmap_file(
     })
 }
 
+/// Checks whether `current_task` is allowed to mmap memory at `addr`.
+/// Corresponds to the `mmap_addr()` LSM hook.
+pub fn mmap_addr(current_task: &CurrentTask, addr: UserAddress) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.mmap_addr");
+    common_cap::mmap_addr(current_task, addr)?;
+    if_selinux_else_default_ok(current_task, |security_server| {
+        selinux_hooks::file::mmap_addr(security_server, current_task, addr)
+    })
+}
+
 /// Checks whether `current_task` is allowed to request setting the memory protection of
 /// `mapping` to `prot`.
 /// Corresponds to the `file_mprotect` LSM hook.
