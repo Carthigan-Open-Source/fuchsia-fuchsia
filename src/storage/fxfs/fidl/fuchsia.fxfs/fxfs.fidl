@@ -234,6 +234,9 @@ type CreateBlobError = strict enum {
 
     /// An unspecified error occurred while creating the blob.
     INTERNAL = 2;
+
+    /// There is insufficient storage space available to create the blob.
+    OUT_OF_SPACE = 3;
 };
 
 @discoverable

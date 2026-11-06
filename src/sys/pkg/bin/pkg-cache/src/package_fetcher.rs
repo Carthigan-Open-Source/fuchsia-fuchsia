@@ -379,7 +379,8 @@ fn fetch_to_component_resolve_err(
     use crate::blob_fetcher::FetchError::*;
     use fidl_fuchsia_component_resolution::ResolverError as Err;
     match err {
-        CreateBlob { .. } => Err::Io,
+        CreateBlob(blobfs::CreateError::OutOfSpace) => Err::NoSpace,
+        CreateBlob(_) => Err::Io,
         BlobUrl { .. } => Err::Internal,
         ConnectToHttpClient(_) => Err::Io,
         DownloadBlobFidl { .. } => Err::Internal,

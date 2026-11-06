@@ -841,6 +841,7 @@ async fn open_blob(
             warn!(blob_id:%; "fidl error opening blob {:#}", anyhow!(e));
             (Err(fErr::UnspecifiedIo), Ok(Needed))
         }
+        Err(OutOfSpace) => (Err(fErr::OutOfSpace), Ok(Needed)),
         Err(BlobCreator(error)) => {
             warn!(error:?, blob_id:%; "error calling blob creator");
             (Err(fErr::UnspecifiedIo), Ok(Needed))

@@ -28,7 +28,7 @@ enum WriterFailure {
 
 #[derive(Clone)]
 enum CreatorFailure {
-    OnCreate,
+    OnCreate(ffxfs::CreateBlobError),
     OnNeedsOverwrite,
 }
 
@@ -134,10 +134,8 @@ impl FakeCreator {
                 ffxfs::BlobCreatorRequest::Create { responder, hash, allow_existing } => {
                     if hash.as_slice() == self.target.0.as_slice() {
                         match &self.target.1 {
-                            FailureSource::Creator(CreatorFailure::OnCreate) => {
-                                responder
-                                    .send_no_shutdown_on_err(Err(ffxfs::CreateBlobError::Internal))
-                                    .unwrap();
+                            FailureSource::Creator(CreatorFailure::OnCreate(err)) => {
+                                responder.send_no_shutdown_on_err(Err(*err)).unwrap();
                             }
                             FailureSource::Creator(CreatorFailure::OnNeedsOverwrite) => {
                                 responder
@@ -321,12 +319,28 @@ async fn assert_resolve_package_with_failing_blobfs(
 async fn fails_on_create_far_in_install_pkg() {
     let (blobfs, pkg) = make_mock_blobfs_with_failing_install_pkg(
         "fails_on_open_far_in_install_pkg",
-        FailureSource::Creator(CreatorFailure::OnCreate),
+        FailureSource::Creator(CreatorFailure::OnCreate(ffxfs::CreateBlobError::Internal)),
     )
     .await;
 
     assert_resolve_package_with_failing_blobfs(blobfs, pkg, Err(fidl_fuchsia_pkg::ResolveError::Io))
         .await
+}
+
+#[fuchsia::test]
+async fn fails_out_of_space_on_create_far_in_install_pkg() {
+    let (blobfs, pkg) = make_mock_blobfs_with_failing_install_pkg(
+        "fails_out_of_space_on_open_far_in_install_pkg",
+        FailureSource::Creator(CreatorFailure::OnCreate(ffxfs::CreateBlobError::OutOfSpace)),
+    )
+    .await;
+
+    assert_resolve_package_with_failing_blobfs(
+        blobfs,
+        pkg,
+        Err(fidl_fuchsia_pkg::ResolveError::NoSpace),
+    )
+    .await
 }
 
 // pkg-cache tries to overwrite if BlobCreator.NeedsOverwrite fails, but after writing pkg-cache
@@ -375,12 +389,28 @@ async fn fails_bytes_ready_far_in_install_pkg() {
 async fn fails_on_create_blob_in_install_blob() {
     let (blobfs, pkg) = make_mock_blobfs_with_failing_install_blob(
         "fails_on_open_blob_in_install_blob",
-        FailureSource::Creator(CreatorFailure::OnCreate),
+        FailureSource::Creator(CreatorFailure::OnCreate(ffxfs::CreateBlobError::Internal)),
     )
     .await;
 
     assert_resolve_package_with_failing_blobfs(blobfs, pkg, Err(fidl_fuchsia_pkg::ResolveError::Io))
         .await
+}
+
+#[fuchsia::test]
+async fn fails_out_of_space_on_create_blob_in_install_blob() {
+    let (blobfs, pkg) = make_mock_blobfs_with_failing_install_blob(
+        "fails_out_of_space_on_open_blob_in_install_blob",
+        FailureSource::Creator(CreatorFailure::OnCreate(ffxfs::CreateBlobError::OutOfSpace)),
+    )
+    .await;
+
+    assert_resolve_package_with_failing_blobfs(
+        blobfs,
+        pkg,
+        Err(fidl_fuchsia_pkg::ResolveError::NoSpace),
+    )
+    .await
 }
 
 // pkg-cache tries to overwrite if BlobCreator.NeedsOverwrite fails, but after writing pkg-cache

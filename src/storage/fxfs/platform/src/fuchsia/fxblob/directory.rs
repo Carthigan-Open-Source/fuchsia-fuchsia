@@ -306,7 +306,11 @@ impl BlobDirectory {
             .await
             .map_err(|e| {
                 log::error!("Failed to create blob writer: {:?}", e);
-                CreateBlobError::Internal
+                if FxfsError::NoSpace.matches(&e) {
+                    CreateBlobError::OutOfSpace
+                } else {
+                    CreateBlobError::Internal
+                }
             })?;
         self.volume().scope().spawn(async move {
             if let Err(e) = writer.handle_requests(request_stream).await {
@@ -870,6 +874,20 @@ mod tests {
             })
         );
 
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_create_blob_out_of_space() {
+        let fixture = new_blob_fixture().await;
+        let reservation = fixture.fs().allocator().reserve_with(None, |limit| limit);
+
+        assert_matches!(
+            fixture.create_blob(&[1u8; 32], false).await,
+            Err(CreateBlobError::OutOfSpace)
+        );
+
+        drop(reservation);
         fixture.close().await;
     }
 }
