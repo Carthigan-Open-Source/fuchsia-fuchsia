@@ -9,8 +9,10 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -239,5 +242,286 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 	}
 	if !strings.Contains(logStr, "SSH_KEY_PROVISIONED_2") {
 		t.Errorf("serial_log.txt missing retry provisioning marker SSH_KEY_PROVISIONED_2; got:\n%s", logStr)
+	}
+}
+
+func TestGCEInitTargetRetriesCreateInstanceOnSerialTimeout(t *testing.T) {
+	ctx := context.Background()
+	var createCalls int
+	var connectCalls int
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		serialConnectTimeout: 30 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+	}
+	g.createInstanceFn = func() error {
+		createCalls++
+		if createCalls == 1 {
+			g.config.InstanceName = "fuchsia-gce-dead-c"
+			g.config.Zone = "us-central1-c"
+			return nil
+		}
+		g.config.InstanceName = "fuchsia-gce-live-a"
+		g.config.Zone = "us-central1-a"
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		connectCalls++
+		if g.config.Zone == "us-central1-c" {
+			return fmt.Errorf("ssh: handshake failed: ssh: unable to authenticate")
+		}
+		return nil
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed: %s", err)
+	}
+	if createCalls != 2 {
+		t.Errorf("createCalls = %d, want 2", createCalls)
+	}
+	if connectCalls < 2 {
+		t.Errorf("connectCalls = %d, want >= 2", connectCalls)
+	}
+	if g.config.InstanceName != "fuchsia-gce-live-a" || g.config.Zone != "us-central1-a" {
+		t.Errorf("g.config = (%q, %q), want (\"fuchsia-gce-live-a\", \"us-central1-a\")", g.config.InstanceName, g.config.Zone)
+	}
+}
+
+func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnSerialTimeout(t *testing.T) {
+	ctx := context.Background()
+	var createCalls int
+	var connectCalls int
+	errSerial := errors.New("ssh: handshake failed: ssh: unable to authenticate")
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		serialConnectTimeout: 25 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+	}
+	g.createInstanceFn = func() error {
+		createCalls++
+		g.config.InstanceName = fmt.Sprintf("fuchsia-gce-dead-%d", createCalls)
+		g.config.Zone = "us-central1-c"
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		connectCalls++
+		return errSerial
+	}
+
+	err := g.initTarget(ctx)
+	if err == nil {
+		t.Fatal("g.initTarget() succeeded, want error after exhausting max attempts")
+	}
+	if !errors.Is(err, errSerial) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errSerial)
+	}
+	wantSubstr := fmt.Sprintf("after %d attempts", maxCreateInstanceAttempts)
+	if !strings.Contains(err.Error(), wantSubstr) {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), wantSubstr)
+	}
+	if createCalls != maxCreateInstanceAttempts {
+		t.Errorf("createCalls = %d, want %d", createCalls, maxCreateInstanceAttempts)
+	}
+	if connectCalls < maxCreateInstanceAttempts {
+		t.Errorf("connectCalls = %d, want >= %d", connectCalls, maxCreateInstanceAttempts)
+	}
+}
+
+func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnCreateFailure(t *testing.T) {
+	ctx := context.Background()
+	var createCalls int
+	var connectCalls int
+	errMediator := errors.New("gcem_client: mediator RPC failed")
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
+		createInstanceFn: func() error {
+			createCalls++
+			return errMediator
+		},
+		connectToSerialFn: func() error {
+			connectCalls++
+			return nil
+		},
+	}
+
+	err := g.initTarget(ctx)
+	if err == nil {
+		t.Fatal("g.initTarget() succeeded, want error when createInstance always fails")
+	}
+	if !errors.Is(err, errMediator) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errMediator)
+	}
+	wantSubstr := fmt.Sprintf("after %d attempts", maxCreateInstanceAttempts)
+	if !strings.Contains(err.Error(), wantSubstr) {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), wantSubstr)
+	}
+	if createCalls != maxCreateInstanceAttempts {
+		t.Errorf("createCalls = %d, want %d", createCalls, maxCreateInstanceAttempts)
+	}
+	if connectCalls != 0 {
+		t.Errorf("connectCalls = %d, want 0", connectCalls)
+	}
+}
+
+func TestGCEInitTargetRetriesCreateInstanceFailureAndSucceeds(t *testing.T) {
+	ctx := context.Background()
+	var createCalls int
+	var connectCalls int
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
+	}
+	g.createInstanceFn = func() error {
+		createCalls++
+		if createCalls == 1 {
+			return errors.New("transient mediator 503")
+		}
+		g.config.InstanceName = "fuchsia-gce-live-a"
+		g.config.Zone = "us-central1-a"
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		connectCalls++
+		return nil
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed: %s", err)
+	}
+	if createCalls != 2 {
+		t.Errorf("createCalls = %d, want 2", createCalls)
+	}
+	if connectCalls != 1 {
+		t.Errorf("connectCalls = %d, want 1", connectCalls)
+	}
+}
+
+func TestGCEInitTargetStopsOnContextCanceledDuringSerialConnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var createCalls int
+	var connectCalls int
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		serialConnectTimeout: 1 * time.Second,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+	}
+	g.createInstanceFn = func() error {
+		createCalls++
+		g.config.InstanceName = "fuchsia-gce-canceled"
+		g.config.Zone = "us-central1-a"
+		return nil
+	}
+	g.connectToSerialFn = func() error {
+		connectCalls++
+		cancel()
+		return context.Canceled
+	}
+
+	err := g.initTarget(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("g.initTarget() error = %v, want %v", err, context.Canceled)
+	}
+	if createCalls != 1 {
+		t.Errorf("createCalls = %d, want 1 (should not recreate after ctx cancel)", createCalls)
+	}
+	if connectCalls != 1 {
+		t.Errorf("connectCalls = %d, want 1", connectCalls)
+	}
+}
+
+func TestGCEInitTargetPreexistingInstanceBoundsSerialTimeout(t *testing.T) {
+	ctx := context.Background()
+	var addKeyCalls int
+	var connectCalls int
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			InstanceName: "fuchsia-gce-existing",
+			Zone:         "us-central1-a",
+		},
+		loggerCtx:            ctx,
+		serialConnectTimeout: 25 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+		addSSHKeyFn: func() error {
+			addKeyCalls++
+			return nil
+		},
+		connectToSerialFn: func() error {
+			connectCalls++
+			return fmt.Errorf("serial unavailable")
+		},
+	}
+
+	if err := g.initTarget(ctx); err == nil {
+		t.Fatal("g.initTarget() succeeded, want timeout error")
+	}
+	if addKeyCalls != 1 {
+		t.Errorf("addKeyCalls = %d, want 1", addKeyCalls)
+	}
+	if connectCalls < 2 {
+		t.Errorf("connectCalls = %d, want >= 2", connectCalls)
+	}
+}
+
+func TestNewGCESerialHandshakeTimeout(t *testing.T) {
+	pkeyPath, err := generatePrivateKey()
+	if err != nil {
+		t.Fatalf("generatePrivateKey() failed: %s", err)
+	}
+	defer os.Remove(pkeyPath)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %s", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	defer func() {
+		select {
+		case c := <-accepted:
+			_ = c.Close()
+		default:
+		}
+	}()
+
+	_, err = newGCESerialWithTimeout(pkeyPath, "test-user", ln.Addr().String(), 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("newGCESerialWithTimeout() succeeded against stalled SSH server, want timeout error")
 	}
 }

@@ -35,9 +35,13 @@ import (
 const (
 	gcemClientBinary = "./gcem_client"
 
-	defaultSerialBootTimeout = 2 * time.Minute
-	defaultSerialReadTimeout = 5 * time.Second
-	defaultSerialRetryDelay  = 5 * time.Second
+	defaultMediatorTimeout      = 5 * time.Minute
+	defaultSerialConnectTimeout = 3 * time.Minute
+	defaultSerialDialTimeout    = 30 * time.Second
+	defaultSerialBootTimeout    = 2 * time.Minute
+	defaultSerialReadTimeout    = 5 * time.Second
+	defaultSerialRetryDelay     = 5 * time.Second
+	maxCreateInstanceAttempts   = 3
 )
 
 // gceSerial is a ReadWriteCloser that talks to a GCE serial port via SSH.
@@ -52,6 +56,10 @@ type gceSerial struct {
 }
 
 func newGCESerial(pkeyPath, username, endpoint string) (*gceSerial, error) {
+	return newGCESerialWithTimeout(pkeyPath, username, endpoint, defaultSerialDialTimeout)
+}
+
+func newGCESerialWithTimeout(pkeyPath, username, endpoint string, timeout time.Duration) (*gceSerial, error) {
 	// Load the pkey and use it to dial the GCE serial port.
 	data, err := os.ReadFile(pkeyPath)
 	if err != nil {
@@ -68,27 +76,57 @@ func newGCESerial(pkeyPath, username, endpoint string) (*gceSerial, error) {
 		},
 		// TODO(rudymathu): Replace this with google ssh serial port key.
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         timeout,
 	}
-	client, err := ssh.Dial("tcp", endpoint, sshConfig)
+	conn, err := net.DialTimeout("tcp", endpoint, timeout)
 	if err != nil {
 		return nil, err
 	}
+	if timeout > 0 {
+		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, endpoint, sshConfig)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
 
 	// Create an SSH shell and wire up stdio.
 	session, err := client.NewSession()
 	if err != nil {
+		_ = client.Close()
 		return nil, err
 	}
 	out, err := session.StdoutPipe()
 	if err != nil {
+		_ = session.Close()
+		_ = client.Close()
 		return nil, err
 	}
 	in, err := session.StdinPipe()
 	if err != nil {
+		_ = session.Close()
+		_ = client.Close()
 		return nil, err
 	}
 	if err := session.Shell(); err != nil {
+		_ = session.Close()
+		_ = client.Close()
 		return nil, err
+	}
+	if timeout > 0 {
+		// Clear the connection deadline now that the TCP connection, SSH
+		// handshake, and serial shell session are established, so subsequent
+		// serial reads and writes during the test run do not time out.
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			_ = session.Close()
+			_ = client.Close()
+			return nil, err
+		}
 	}
 	return &gceSerial{
 		in:     in,
@@ -184,15 +222,22 @@ type GCEConfig struct {
 // GCE represents a GCE VM running Fuchsia.
 type GCE struct {
 	*genericFuchsiaTarget
-	config            GCEConfig
-	currentUser       string
-	ipv4              net.IP
-	loggerCtx         context.Context
-	opts              Options
-	serial            io.ReadWriteCloser
-	serialBootTimeout time.Duration
-	serialReadTimeout time.Duration
-	serialRetryDelay  time.Duration
+	config               GCEConfig
+	currentUser          string
+	ipv4                 net.IP
+	loggerCtx            context.Context
+	opts                 Options
+	serial               io.ReadWriteCloser
+	serialConnectTimeout time.Duration
+	// serialConnectBackoff overrides the default backoff used when retrying
+	// serial connection and GCE instance creation.
+	serialConnectBackoff retry.Backoff
+	serialBootTimeout    time.Duration
+	serialReadTimeout    time.Duration
+	serialRetryDelay     time.Duration
+	createInstanceFn     func() error
+	addSSHKeyFn          func() error
+	connectToSerialFn    func() error
 }
 
 var _ FuchsiaTarget = (*GCE)(nil)
@@ -218,34 +263,9 @@ func NewGCE(ctx context.Context, config GCEConfig, opts Options) (*GCE, error) {
 		opts:        opts,
 	}
 
-	if config.InstanceName == "" && config.Zone == "" {
-		// If the instance has not been created, create it now.
-		logger.Infof(ctx, "creating the GCE instance")
-		expBackoff := retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
-		if err := retry.Retry(ctx, expBackoff, g.createInstance, nil); err != nil {
-			return nil, err
-		}
-		logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s", g.config.InstanceName, g.config.Zone)
-	} else {
-		// The instance has already been created, so add the SSH key to it.
-		logger.Infof(ctx, "adding the SSH public key to GCE instance %s", g.config.InstanceName)
-		expBackoff := retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
-		if err := retry.Retry(ctx, expBackoff, g.addSSHKey, nil); err != nil {
-			return nil, err
-		}
-		logger.Infof(ctx, "successfully added SSH key")
-	}
-
-	// Connect to the serial line.
-	logger.Infof(ctx, "setting up the serial connection to the GCE instance")
-	expBackoff := retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
-	connectSerialErrs := make(chan error)
-	defer close(connectSerialErrs)
-	go logErrors(ctx, "connectToSerial()", connectSerialErrs)
-	if err := retry.Retry(ctx, expBackoff, g.connectToSerial, connectSerialErrs); err != nil {
+	if err := g.initTarget(ctx); err != nil {
 		return nil, err
 	}
-	logger.Infof(ctx, "successfully connected to serial")
 
 	base, err := newGenericFuchsia(ctx, g.config.InstanceName, "", []string{g.opts.SSHKey}, g.serial)
 	if err != nil {
@@ -253,6 +273,110 @@ func NewGCE(ctx context.Context, config GCEConfig, opts Options) (*GCE, error) {
 	}
 	g.genericFuchsiaTarget = base
 	return g, nil
+}
+
+func defaultExponentialBackoff() retry.Backoff {
+	return retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
+}
+
+func defaultMediatorBackoff() retry.Backoff {
+	return retry.WithMaxDuration(defaultExponentialBackoff(), defaultMediatorTimeout)
+}
+
+func (g *GCE) initTarget(ctx context.Context) error {
+	createFn := g.createInstanceFn
+	if createFn == nil {
+		createFn = g.createInstance
+	}
+	addKeyFn := g.addSSHKeyFn
+	if addKeyFn == nil {
+		addKeyFn = g.addSSHKey
+	}
+	connectFn := g.connectToSerialFn
+	if connectFn == nil {
+		connectFn = g.connectToSerial
+	}
+	connectTimeout := g.serialConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = defaultSerialConnectTimeout
+	}
+
+	connectSerial := func() error {
+		logger.Infof(ctx, "setting up the serial connection to the GCE instance")
+		baseBackoff := g.serialConnectBackoff
+		if baseBackoff == nil {
+			baseBackoff = defaultExponentialBackoff()
+		}
+		backoff := retry.WithMaxDuration(baseBackoff, connectTimeout)
+		connectSerialErrs := make(chan error)
+		defer close(connectSerialErrs)
+		go logErrors(ctx, "connectToSerial()", connectSerialErrs)
+		if err := retry.Retry(ctx, backoff, connectFn, connectSerialErrs); err != nil {
+			return err
+		}
+		logger.Infof(ctx, "successfully connected to serial")
+		return nil
+	}
+
+	if g.config.InstanceName == "" && g.config.Zone == "" {
+		// Note: gce_mediator's RPC interface (and gcem_client) does not expose a
+		// DeleteInstance method, so botanist cannot directly delete an orphaned VM
+		// if serial connection fails. Instead, gce_mediator associates every
+		// created instance in Datastore with the Swarming task ID and automatically
+		// garbage-collects all instances belonging to the task once it completes.
+		createBackoff := g.serialConnectBackoff
+		if createBackoff == nil {
+			createBackoff = defaultExponentialBackoff()
+		}
+		createBackoff.Reset()
+		var lastErr error
+		for attempt := 1; attempt <= maxCreateInstanceAttempts; attempt++ {
+			g.config.InstanceName = ""
+			g.config.Zone = ""
+			logger.Infof(ctx, "creating the GCE instance (attempt %d/%d)", attempt, maxCreateInstanceAttempts)
+			if err := createFn(); err != nil {
+				lastErr = err
+				if ctx.Err() != nil {
+					return err
+				}
+				if attempt == maxCreateInstanceAttempts {
+					break
+				}
+				delay := createBackoff.Next()
+				logger.Warningf(ctx, "failed to create GCE instance on attempt %d/%d (%s); retrying in %s", attempt, maxCreateInstanceAttempts, err, delay)
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
+			logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s", g.config.InstanceName, g.config.Zone)
+			if err := connectSerial(); err != nil {
+				lastErr = err
+				if ctx.Err() != nil {
+					return err
+				}
+				if attempt == maxCreateInstanceAttempts {
+					break
+				}
+				logger.Warningf(ctx, "failed to connect to serial for GCE instance %s in %s (%s); recreating instance", g.config.InstanceName, g.config.Zone, err)
+				continue
+			}
+			return nil
+		}
+		return fmt.Errorf("failed to create and connect to GCE instance after %d attempts: %w", maxCreateInstanceAttempts, lastErr)
+	}
+
+	// The instance has already been created, so add the SSH key to it.
+	logger.Infof(ctx, "adding the SSH public key to GCE instance %s", g.config.InstanceName)
+	if err := retry.Retry(ctx, defaultMediatorBackoff(), addKeyFn, nil); err != nil {
+		return err
+	}
+	logger.Infof(ctx, "successfully added SSH key")
+	return connectSerial()
 }
 
 func logErrors(ctx context.Context, functionName string, errs <-chan error) {
