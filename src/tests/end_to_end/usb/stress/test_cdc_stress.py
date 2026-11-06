@@ -66,15 +66,26 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
         await super().setup_class()
         self._cdc_iface_name: str | None = None
         self._reconnect_failed: bool = False
-        await self._wait_for_network_settled()
+        self._is_usb_target: bool = isinstance(
+            self.dut.ffx.get_target_address(), custom_types.UsbAddress
+        )
+        if not self._is_usb_target:
+            await self._wait_for_network_settled()
 
     async def setup_test(self) -> None:
         """Called before each test case."""
+        if self._is_usb_target:
+            asserts.skip(
+                "CDC Ethernet stress test is not supported when target is "
+                "connected via USB."
+            )
         await super().setup_test()
         self._reconnect_failed = False
 
     async def teardown_test(self) -> None:
         """Called after each test case."""
+        if self._is_usb_target:
+            return
         if self._reconnect_failed:
             _LOGGER.warning(
                 "Skipping FuchsiaBaseTest teardown checks because DUT failed "
