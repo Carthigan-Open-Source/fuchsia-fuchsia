@@ -116,9 +116,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **Go**: Load `go_{library,binary,test}` (`@io_bazel_rules_go//go:def.bzl`) and `host_go_test`
   (`//build/bazel/rules/host_tests:host_go_test.bzl`). Move `*_test.go` into `host_go_test`/`go_test`
   `srcs` with `embed = [":<lib>"]`.
-- **FIDL & structured config**: Use `fidl_library`, `zither_fidl_library`,
-  `fuchsia_structured_config_rust_lib` (add `//tools/configc:bazel_input($host_toolchain)` to
-  `_AIB_TOOLS_DEPS` in `//bundles/assembly/bazel_inputs/BUILD.gn` when wired into assembly).
+- **FIDL & structured config**: Use `fidl_library`, `zither_fidl_library`, and
+  `fuchsia_structured_config_rust_lib`.
 - **GN `declare_args()`**: Keep `declare_args()` in `.gni` above the sentinel with
   `# LINT.IfChange` / `# LINT.ThenChange(//build/bazel/BUILD.gn:<arg>)`, export via
   `gn_build_variables_for_bazel` in `//build/bazel/BUILD.gn`, and

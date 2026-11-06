@@ -37,13 +37,7 @@ bazel_action("target_tests") {
   # building, while they're guaranteed to be on disk.
   export_test_packages = true
 
-  deps = [
-    ":font_manifest_generator_bazel_input($host_toolchain)",
-
-    # The following is needed by `fuchsia_structured_config_rust_lib()`.
-    # TODO(wittrock): Remove once configc is migrated to Bazel.
-    "//tools/configc:bazel_input($host_toolchain)",
-  ]
+  deps = [ ":font_manifest_generator_bazel_input($host_toolchain)" ]
 
   copy_outputs = [
     {
