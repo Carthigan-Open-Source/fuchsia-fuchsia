@@ -7,6 +7,7 @@ package gn2gone
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -29,7 +30,8 @@ const (
 	// together with the GN copy of the code under test, not before.
 	StateBlockedDualTested State = "BLOCKED_DUAL_TESTED"
 	// StateBlockedTestsUnwired: no GN consumers, but some synced tests that
-	// GN test groups run are not reachable from any `bazel_test_suite()`, so
+	// GN test groups run are not reachable from any `bazel_test_suite()`, or
+	// a synced test group is how GN reaches hand-written GN targets, so
 	// unsyncing would silently drop them from CQ.
 	StateBlockedTestsUnwired State = "BLOCKED_TESTS_UNWIRED"
 	// StateBlocked: GN still references synced targets.
@@ -105,10 +107,11 @@ type DirReport struct {
 	// Cleanup are test group entries that unsyncing removes.
 	Cleanup []Reference `json:"cleanup,omitempty"`
 	// UnwiredTests are synced tests run by GN test groups but not reachable
-	// from any `bazel_test_suite()`.
+	// from any `bazel_test_suite()`, and GN-only targets that GN reaches only
+	// through a synced test group ("<label> (GN-only, via :<group>)").
 	UnwiredTests []string `json:"unwired_tests,omitempty"`
-	// UnderTest are GN-built synced targets in other directories that this
-	// directory's GN-run synced tests test (BLOCKED_DUAL_TESTED).
+	// UnderTest are GN-built targets (synced or hand-written) that this
+	// directory's synced tests test (BLOCKED_DUAL_TESTED).
 	UnderTest []string `json:"under_test,omitempty"`
 }
 
@@ -122,6 +125,8 @@ type Index struct {
 	Refs map[string][]Ref
 	// Sentinel holds the index of each sentinel directory's BUILD.gn.
 	Sentinel map[string]*FileIndex
+	// byDir indexes every BUILD.gn by directory; built lazily by buildFile.
+	byDir map[string]*FileIndex
 }
 
 // BuildIndex resolves every string literal in `files`.
@@ -318,15 +323,37 @@ func (idx *Index) Scan(dir string) *DirReport {
 	}
 
 	for _, tr := range testsToCheck {
-		if !idx.Wiring.Wired(dir, tr.name, tr.host) {
+		// A synced group (e.g. from a Bazel test_suite or alias) may be how GN
+		// reaches hand-written GN tests elsewhere, or may transition internally
+		// to host tests or overwritten synced tests.
+		gnLeaves, syncedLeaves, allHost := idx.walkSyncedGroup(dir, tr.name, tr.host)
+		for _, leaf := range gnLeaves {
+			rep.UnwiredTests = append(rep.UnwiredTests, fmt.Sprintf("%s (GN-only, via :%s)", leaf, tr.name))
+		}
+		effectiveHost := tr.host || allHost
+		if !idx.Wiring.Wired(dir, tr.name, effectiveHost) {
 			name := tr.name
-			if tr.host {
+			if effectiveHost {
 				name += " (host)"
 			}
 			rep.UnwiredTests = append(rep.UnwiredTests, name)
+			continue
+		}
+		for _, sl := range syncedLeaves {
+			if !idx.Wiring.Wired(sl.dir, sl.name, sl.host) {
+				name := sl.name
+				if sl.dir != dir {
+					name = "//" + sl.dir + ":" + sl.name
+				}
+				if sl.host {
+					name += " (host)"
+				}
+				rep.UnwiredTests = append(rep.UnwiredTests, name)
+			}
 		}
 	}
 	sort.Strings(rep.UnwiredTests)
+	rep.UnwiredTests = slices.Compact(rep.UnwiredTests)
 	if len(rep.UnwiredTests) > 0 {
 		rep.State = StateBlockedTestsUnwired
 		sortRefs(rep.Cleanup)
@@ -348,28 +375,50 @@ func (idx *Index) Scan(dir string) *DirReport {
 	return rep
 }
 
-// gnBuiltUnderTest returns the synced targets in other directories that the
-// synced tests (those behind `cleanup`, the test group entries in GN, and
-// every synced test target) depend on,
-// directly or through other synced targets in `dir`, and that GN still
-// builds. Only targets in an ancestor directory of `dir` (//lib/foo for
-// //lib/foo/tests) count as code under test, plus, for a directory with only
-// test targets, a sibling directory (//a/foo for //a/foo-tests). A directory
-// with its own library is assumed to test that library, and shared test
-// frameworks such as gtest_main are dependencies, not the code being tested.
+// gnBuiltUnderTest returns the GN-built targets that the synced tests (those
+// behind `cleanup`, the test group entries in GN, and every synced test
+// target) depend on, directly or through other synced targets in `dir`. A
+// directory with its own library (a synced non-test library target, see
+// isLibrary, that isn't private to the directory) is assumed to test that
+// library and isn't checked. Otherwise, targets in an ancestor directory
+// (//lib/foo for //lib/foo/tests) count as code under test, plus, for a
+// directory with only test targets, a sibling directory (//a/foo for
+// //a/foo-tests). That includes hand-written GN libraries: one above the
+// sentinel in `dir` or a related sentinel directory, or one in a related
+// directory bazel2gn doesn't sync. Shared test frameworks such as gtest_main
+// are dependencies, not the code being tested.
 func (idx *Index) gnBuiltUnderTest(dir string, sentinel *FileIndex, cleanup []Reference) []string {
+	testOnly := true
+	for _, t := range sentinel.Targets {
+		if t.Region != RegionBelow || isTestTarget(t) {
+			continue
+		}
+		// A `visibility = [ ":*" ]` library is test scaffolding, e.g. a
+		// wrapper crate that exists to test a proc macro elsewhere.
+		if isLibrary(t) {
+			if !privateTarget(sentinel, t) {
+				return nil
+			}
+			continue
+		}
+		testOnly = false
+	}
 	// Synced targets in `dir` and the references in their bodies.
 	edges := map[string][]Ref{}
+	// Hand-written GN libraries the synced targets reference, by target.
+	// The resolver only knows sentinel directories, so these are matched
+	// separately (see handWrittenLibrary).
+	handWritten := map[string][]string{}
 	for _, l := range sentinel.Literals {
 		if l.Region != RegionBelow || l.Target == nil || l.Target.Name == "" || IsBazelLabel(l) {
 			continue
 		}
+		if l.Attr == "visibility" || l.Attr == "assert_no_deps" {
+			continue
+		}
 		edges[l.Target.Name] = append(edges[l.Target.Name], idx.Resolver.Resolve(l)...)
-	}
-	testOnly := true
-	for _, t := range sentinel.Targets {
-		if t.Region == RegionBelow && !isTestTarget(t) {
-			testOnly = false
+		if label, ok := idx.handWrittenLibrary(l, dir, testOnly); ok {
+			handWritten[l.Target.Name] = append(handWritten[l.Target.Name], label)
 		}
 	}
 	// Start from the tests GN test groups run, and from every synced test
@@ -389,6 +438,9 @@ func (idx *Index) gnBuiltUnderTest(dir string, sentinel *FileIndex, cleanup []Re
 	}
 	seen := map[string]bool{}
 	found := map[string]bool{}
+	isSubTest := func(r Ref) bool {
+		return r.Tier == TierPrefix && strings.Contains(r.RefName[len(r.Target):], "test")
+	}
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
@@ -396,11 +448,28 @@ func (idx *Index) gnBuiltUnderTest(dir string, sentinel *FileIndex, cleanup []Re
 			continue
 		}
 		seen[name] = true
+		for _, label := range handWritten[name] {
+			found[label] = true
+		}
 		for _, r := range edges[name] {
 			switch {
+			case r.Dir == dir && r.Side == RegionAbove:
+				// A hand-written library next to the synced tests, e.g. a
+				// `# @bazel2gn:skip` library kept in both build systems.
+				// Ignore a private helper above the sentinel that only the
+				// synced section uses.
+				if t := sentinel.target(r.Target, RegionAbove); t != nil && isLibrary(t) && !isTestTarget(t) && !isSubTest(r) && (!privateTarget(sentinel, t) || idx.usedOutsideSynced(dir, sentinel, t)) {
+					found["//"+dir+":"+r.Target] = true
+				}
 			case r.Dir == dir:
 				if r.Target != "" {
 					queue = append(queue, r.Target)
+				}
+			case relatedDir(dir, r.Dir, testOnly) && r.Side == RegionAbove:
+				if other := idx.Sentinel[r.Dir]; other != nil {
+					if t := other.target(r.Target, RegionAbove); t != nil && isLibrary(t) && !isTestTarget(t) && !isSubTest(r) && !privateTarget(other, t) {
+						found["//"+r.Dir+":"+r.Target] = true
+					}
 				}
 			case relatedDir(dir, r.Dir, testOnly) && r.HitsSynced() && idx.builtByGN(r.Dir, dir):
 				label := "//" + r.Dir
@@ -419,9 +488,316 @@ func (idx *Index) gnBuiltUnderTest(dir string, sentinel *FileIndex, cleanup []Re
 	return out
 }
 
+// usedOutsideSynced reports whether RegionAbove target `t` in `fi` (`dir`) is
+// referenced from anywhere other than `fi`'s own below-sentinel section.
+func (idx *Index) usedOutsideSynced(dir string, fi *FileIndex, t *Target) bool {
+	for _, r := range idx.Refs[dir] {
+		if r.Target == t.Name && r.Side == RegionAbove && !(r.Lit.File == fi.Path && r.Lit.Region == RegionBelow) && r.Lit.Target != t {
+			return true
+		}
+	}
+	return false
+}
+
+// handWrittenLibrary reports whether `l`, in the synced section of `dir`,
+// names a library defined in a BUILD.gn that bazel2gn doesn't sync, in an
+// ancestor directory of `dir` (or a sibling, if `siblings`). Such a library is
+// GN-built by definition, so per the dual-run decision its tests keep running
+// in GN. It returns the library's label.
+func (idx *Index) handWrittenLibrary(l *Literal, dir string, siblings bool) (string, bool) {
+	switch l.Attr {
+	case "deps", "public_deps", "proc_macro_deps", "test_deps", "non_rust_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "sdk_deps", "non_sdk_deps", "source_deps":
+		if l.InnerAttr != "" {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	d, name, ok := idx.plainLabel(l, dir)
+	if !ok || d == dir || idx.Resolver.IsSentinelDir(d) || !relatedDir(dir, d, siblings) {
+		return "", false
+	}
+	fi := idx.buildFile(d)
+	if fi == nil {
+		return "", false
+	}
+	t := externalTarget(fi, name)
+	if t != nil && isLibrary(t) && !isTestTarget(t) && !privateTarget(fi, t) {
+		if d == "" {
+			return "//:" + t.Name, true
+		}
+		return "//" + d + ":" + t.Name, true
+	}
+	return "", false
+}
+
+// externalTarget matches `name` against RegionExternal targets in `fi`,
+// either exactly or as a `<target>_*` / `<target>-*` / `<target>.*` non-test
+// subtarget (e.g. `:foo_cpp` for `fidl("foo")`).
+func externalTarget(fi *FileIndex, name string) *Target {
+	if t := fi.target(name, RegionExternal); t != nil {
+		return t
+	}
+	var best *Target
+	for _, t := range fi.Targets {
+		if t.Region != RegionExternal || t.Name == "" {
+			continue
+		}
+		if len(name) > len(t.Name) && strings.HasPrefix(name, t.Name) && strings.ContainsRune("_-.", rune(name[len(t.Name)])) {
+			if strings.Contains(name[len(t.Name):], "test") {
+				continue
+			}
+			if best == nil || len(t.Name) > len(best.Name) {
+				best = t
+			}
+		}
+	}
+	return best
+}
+
+// buildFile returns the index of `dir`/BUILD.gn, or nil.
+func (idx *Index) buildFile(dir string) *FileIndex {
+	if dir == "" {
+		dir = "."
+	}
+	if idx.byDir == nil {
+		idx.byDir = map[string]*FileIndex{}
+		for _, fi := range idx.Files {
+			if path.Base(fi.Path) == "BUILD.gn" {
+				idx.byDir[fi.Dir()] = fi
+			}
+		}
+	}
+	return idx.byDir[dir]
+}
+
+// plainLabel splits a literal label without dynamic parts into its directory
+// and target name (with `d == ""` for root `//:target` labels), resolving
+// relative labels against `srcDir` and `//.gn` variables.
+func (idx *Index) plainLabel(l *Literal, srcDir string) (string, string, bool) {
+	if l.InConcat || (l.Suffix && !strings.HasPrefix(l.Value, "//")) {
+		return "", "", false
+	}
+	if srcDir == "." {
+		srcDir = ""
+	}
+	s := stripToolchain(l.Value)
+	if s == "" || strings.ContainsAny(s, " \t") {
+		return "", "", false
+	}
+	if m := leadingVarRE.FindStringSubmatch(s); m != nil {
+		if v, ok := idx.Resolver.vars[m[1]]; ok {
+			v = strings.TrimSuffix(v, "/")
+			rest := strings.TrimPrefix(m[2], "/")
+			if v == "" || v == "/" {
+				s = "//" + rest
+			} else {
+				s = v + "/" + rest
+			}
+		}
+	}
+	if strings.Contains(s, "$") || !labelChars.MatchString(s) {
+		return "", "", false
+	}
+	var d, name string
+	var hasColon bool
+	switch {
+	case strings.HasPrefix(s, "//"):
+		d, name, hasColon = strings.Cut(s[2:], ":")
+	case l.Region == RegionDotGN:
+		return "", "", false
+	case strings.HasPrefix(s, ":"):
+		d, name, hasColon = srcDir, s[1:], true
+	case strings.HasPrefix(s, "/"):
+		return "", "", false
+	default:
+		d, name, hasColon = strings.Cut(s, ":")
+		d = path.Join(srcDir, d)
+	}
+	d = path.Clean(strings.TrimSuffix(d, "/"))
+	if d == ".." || strings.HasPrefix(d, "../") {
+		return "", "", false
+	}
+	if !hasColon {
+		if d == "." {
+			return "", "", false
+		}
+		name = path.Base(d)
+	} else if d == "." {
+		d = ""
+	}
+	if name == "" {
+		return "", "", false
+	}
+	return d, name, true
+}
+
+type syncedTestLeaf struct {
+	dir  string
+	name string
+	host bool
+}
+
+// walkSyncedGroup walks synced `group` target `dir:name` and any synced groups
+// it lists (across sentinel directories), returning:
+//   - gnLeaves: entries that may name GN-only targets (above-sentinel,
+//     non-sentinel, opaque/dynamic, or unmatched labels),
+//   - syncedLeaves: `RegionBelow` non-group targets reached with propagated
+//     host mode, and
+//   - allHost: whether `dir:name` is a synced group whose GN edges all
+//     transition to host.
+func (idx *Index) walkSyncedGroup(dir, name string, host bool) ([]string, []syncedTestLeaf, bool) {
+	var gnLeaves []string
+	var syncedLeaves []syncedTestLeaf
+	seenStep := map[syncedTestLeaf]bool{}
+	seenGroupGN := map[string]bool{}
+	seenLeaf := map[syncedTestLeaf]bool{}
+
+	var visit func(gDir, gName string, gHost bool)
+	visit = func(gDir, gName string, gHost bool) {
+		step := syncedTestLeaf{gDir, gName, gHost}
+		if seenStep[step] {
+			return
+		}
+		seenStep[step] = true
+		sentinel := idx.Sentinel[gDir]
+		if sentinel == nil {
+			return
+		}
+		t := sentinel.target(gName, RegionBelow)
+		if t == nil || t.Template != "group" {
+			return
+		}
+		gKey := gDir + ":" + gName
+		firstVisit := !seenGroupGN[gKey]
+		seenGroupGN[gKey] = true
+		if firstVisit && t.OpaqueDeps {
+			gnLeaves = append(gnLeaves, "//"+gDir+":"+gName)
+		}
+		for _, l := range sentinel.Literals {
+			if l.Target != t || (l.Attr != "deps" && l.Attr != "public_deps") || l.InnerAttr != "" {
+				continue
+			}
+			refs := idx.Resolver.Resolve(l)
+			if len(refs) == 0 {
+				if firstVisit && l.CallArgOf == "" && !l.InConcat {
+					if _, _, ok := idx.plainLabel(l, gDir); ok || strings.Contains(l.Value, "$") {
+						gnLeaves = append(gnLeaves, l.Value)
+					}
+				}
+				continue
+			}
+			for _, r := range refs {
+				if r.Side != RegionBelow {
+					if firstVisit {
+						gnLeaves = append(gnLeaves, l.Value)
+					}
+					continue
+				}
+				rSentinel := idx.Sentinel[r.Dir]
+				if rSentinel == nil {
+					if firstVisit {
+						gnLeaves = append(gnLeaves, l.Value)
+					}
+					continue
+				}
+				edgeHost := gHost || isHostRef(r, rSentinel)
+				ct := rSentinel.target(r.Target, RegionBelow)
+				switch {
+				case ct == nil:
+					if firstVisit {
+						gnLeaves = append(gnLeaves, l.Value)
+					}
+				case ct.Template == "group" && r.RefName == r.Target:
+					visit(r.Dir, r.Target, edgeHost)
+				default:
+					leaf := syncedTestLeaf{r.Dir, r.RefName, edgeHost}
+					if !seenLeaf[leaf] {
+						seenLeaf[leaf] = true
+						syncedLeaves = append(syncedLeaves, leaf)
+					}
+				}
+			}
+		}
+	}
+	visit(dir, name, host)
+	allHost := idx.isAllHostGroup(dir, name, map[string]*bool{})
+	return gnLeaves, syncedLeaves, allHost
+}
+
+func (idx *Index) isAllHostGroup(dir, name string, memo map[string]*bool) bool {
+	key := dir + ":" + name
+	if r, ok := memo[key]; ok {
+		return r != nil && *r
+	}
+	memo[key] = nil
+	r := idx.isAllHostGroupUncached(dir, name, memo)
+	memo[key] = &r
+	return r
+}
+
+func (idx *Index) isAllHostGroupUncached(dir, name string, memo map[string]*bool) bool {
+	sentinel := idx.Sentinel[dir]
+	if sentinel == nil {
+		return false
+	}
+	t := sentinel.target(name, RegionBelow)
+	if t == nil || t.Template != "group" || t.OpaqueDeps {
+		return false
+	}
+	if t.Condition == "is_host" {
+		return true
+	}
+	hasEdge := false
+	for _, l := range sentinel.Literals {
+		if l.Target != t || (l.Attr != "deps" && l.Attr != "public_deps") || l.InnerAttr != "" {
+			continue
+		}
+		refs := idx.Resolver.Resolve(l)
+		if len(refs) == 0 {
+			return false
+		}
+		for _, r := range refs {
+			if r.Side != RegionBelow {
+				return false
+			}
+			rSentinel := idx.Sentinel[r.Dir]
+			if rSentinel == nil {
+				return false
+			}
+			hasEdge = true
+			if isHostRef(r, rSentinel) {
+				continue
+			}
+			if ct := rSentinel.target(r.Target, RegionBelow); ct != nil && ct.Template == "group" && r.RefName == r.Target && idx.isAllHostGroup(r.Dir, r.Target, memo) {
+				continue
+			}
+			return false
+		}
+	}
+	return hasEdge
+}
+
+// isLibrary reports whether `t` defines a library, as opposed to e.g. a
+// helper binary, component, or package in a test directory.
+func isLibrary(t *Target) bool {
+	tmpl := strings.ToLower(t.Template)
+	if strings.Contains(tmpl, "fuzzer") {
+		return false
+	}
+	switch tmpl {
+	case "rustc_macro", "rustc_staticlib", "rustc_cdylib", "rustc_dylib", "fuchsia_rust_dso", "fuchsia_cc_dso", "fidl":
+		return true
+	}
+	return strings.Contains(tmpl, "librar") || strings.Contains(tmpl, "source_set")
+}
+
 // relatedDir reports whether `other` is an ancestor of `dir`, or, if
 // `siblings`, a sibling of it.
 func relatedDir(dir, other string, siblings bool) bool {
+	if other == "" {
+		return dir != ""
+	}
 	return strings.HasPrefix(dir, other+"/") || (siblings && path.Dir(dir) == path.Dir(other))
 }
 

@@ -17,9 +17,8 @@ the tool.
     come from `//build/tools/bazel2gn:bazel2gn_lib`. If you need more from
     `bazel2gn`, export it there.
 -   **YAGNI.** These were deliberately left out of v1 and need data before
-    being added: wave peeling across synced directories, disposable test
-    wrapper classification, passive-attribute exemptions (`visibility`,
-    `assert_no_deps`), multi-config
+    being added: disposable test wrapper classification, passive-attribute
+    exemptions (`visibility`, `assert_no_deps`), multi-config
     `gn gen` checks, and automatic commits. The design history is in the
     `gn2gone` concept brief (Revision 4) linked from the change that added
     this tool.
@@ -44,7 +43,8 @@ the tool.
 5.  `Index.Scan` ([`scan.go`](./scan.go)) classifies each reference as an
     exemption, cleanup, or blocker, checks test wiring
     ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`.
-6.  `PlanUnsync` / `Apply` ([`unsync.go`](./unsync.go)) edit files.
+6.  `PlanUnsync` / `Apply` / `UnsyncWaves` ([`unsync.go`](./unsync.go)) edit
+    `BUILD.gn` and `BUILD.bazel` files.
 
 ## 3. Pitfalls
 
@@ -72,8 +72,18 @@ the tool.
 -   **Dual-run decision.** `BLOCKED_DUAL_TESTED` (`gnBuiltUnderTest`) keeps
     tests of still-GN-built code synced, per
     `//docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems`.
-    "Under test" is an ancestor/sibling-directory heuristic; widen it only
-    with data.
+    "Under test" covers a hand-written library above the sentinel in the same
+    directory, plus synced or hand-written targets in an ancestor/sibling
+    directory, skipped for directories with their own synced (non-private)
+    library; widen it only with data.
+-   **Suffix strings** (`Literal.Suffix`): a string appended to an existing
+    value (right-hand side of `+=`, or a non-leftmost `+` operand) can't start
+    a label. `//build/test.gni`'s `_output_file += "." + ext` used to block
+    every sentinel directory under `//build`.
+-   **Synced test groups can hide GN-only tests** (`walkSyncedGroup`): a group
+    bazel2gn generated from a Bazel `test_suite` may be the only path from GN
+    to hand-written GN test groups (or to the GN group holding a directory's
+    `bazel_test_suite()`s). Those leaves block like unwired tests.
 -   **Test groups are matched strictly** (`IsTestGroup`): a `testonly` group
     named `tests` or `*_tests` setting only `deps`, `public_deps`,
     `visibility`. A looser match let `group("all")` through in the prototype

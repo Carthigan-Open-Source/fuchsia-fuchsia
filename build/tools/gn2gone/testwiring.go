@@ -23,6 +23,8 @@ type bazelRule struct {
 	// tests is the `tests` attribute of a test_suite.
 	tests    []string
 	hasTests bool
+	// literalTests is true if `tests` is a list of string literals only.
+	literalTests bool
 	// allTests is true for a test_suite whose `tests` is missing or a literal
 	// empty list and that has no `tags` filter, which in Bazel means every
 	// non-manual test in the package.
@@ -31,6 +33,12 @@ type bazelRule struct {
 	// manual is true if the rule's `tags` contain "manual", which excludes it
 	// from a test_suite's implicit "every test in the package".
 	manual bool
+	// hostOnly is true if the rule runs only on host (a `host_*` /
+	// `wrap_host_*` macro or `target_compatible_with = HOST_*`), so a
+	// `target_tests` suite never executes it.
+	hostOnly bool
+	// actual is the `actual` attribute of an alias.
+	actual string
 }
 
 type bazelPackage struct {
@@ -113,15 +121,24 @@ func NewTestWiring(root string, files []*FileIndex) *TestWiring {
 		}
 		seen[it] = true
 		label, mode := it.label, it.mode
-		reached := w.reached[mode]
 		pkg, name, _ := strings.Cut(label[2:], ":")
+		p := w.pkg(pkg)
+		rule := p.rules[name]
+		if mode == modeTarget && rule != nil && rule.hostOnly {
+			continue
+		}
+		reached := w.reached[mode]
 		if reached[pkg] == nil {
 			reached[pkg] = map[string]bool{}
 		}
 		reached[pkg][name] = true
-		p := w.pkg(pkg)
-		rule := p.rules[name]
 		if rule == nil {
+			continue
+		}
+		if rule.kind == "alias" && rule.actual != "" {
+			if l, ok := absLabel(rule.actual, pkg); ok {
+				queue = append(queue, item{l, mode})
+			}
 			continue
 		}
 		if rule.kind == "test_suite" {
@@ -162,18 +179,80 @@ func NewTestWiring(root string, files []*FileIndex) *TestWiring {
 
 // Wired reports whether the Bazel target `//pkg:name` is reachable from the
 // `host_tests` (if `host`) or `target_tests` of a `bazel_test_suite()`.
+//
+// An `alias` is wired if its `actual` is, and a `test_suite` with a literal,
+// non-empty `tests` list is wired if every test in it is: a GN test group
+// entry may name such an aggregate while the `bazel_test_suite()`s list the
+// tests behind it.
+type memoKey struct {
+	label string
+	mode  int
+}
+
 func (w *TestWiring) Wired(pkg, name string, host bool) bool {
 	mode := modeTarget
 	if host {
 		mode = modeHost
 	}
+	return w.wired(pkg, name, mode, map[memoKey]*bool{})
+}
+
+// wired implements Wired. `memo` caches results by (label, mode); an entry
+// being computed maps to nil, so a cycle counts as not wired.
+func (w *TestWiring) wired(pkg, name string, mode int, memo map[memoKey]*bool) bool {
+	key := memoKey{"//" + pkg + ":" + name, mode}
+	if r, ok := memo[key]; ok {
+		return r != nil && *r
+	}
+	memo[key] = nil
+	r := w.wiredUncached(pkg, name, mode, memo)
+	memo[key] = &r
+	return r
+}
+
+func (w *TestWiring) wiredUncached(pkg, name string, mode int, memo map[memoKey]*bool) bool {
+	rule := w.pkg(pkg).rules[name]
+	if mode == modeTarget && rule != nil && rule.hostOnly {
+		return false
+	}
 	if w.reached[mode][pkg][name] {
 		return true
+	}
+	childMode := func(p, n string) int {
+		if cr := w.pkg(p).rules[n]; cr != nil && cr.hostOnly {
+			return modeHost
+		}
+		return mode
+	}
+	switch {
+	case rule != nil && rule.kind == "alias" && rule.actual != "":
+		if l, ok := absLabel(rule.actual, pkg); ok {
+			p, n, _ := strings.Cut(l[2:], ":")
+			return w.wired(p, n, childMode(p, n), memo)
+		}
+		return false
+	case rule != nil && rule.kind == "test_suite" && rule.literalTests && len(rule.tests) > 0 && !rule.hasTags:
+		for _, t := range rule.tests {
+			l, ok := absLabel(t, pkg)
+			if !ok {
+				return false
+			}
+			p, n, _ := strings.Cut(l[2:], ":")
+			if !w.wired(p, n, childMode(p, n), memo) {
+				return false
+			}
+		}
+		return true
+	case rule != nil && (rule.kind == "alias" || rule.kind == "test_suite"):
+		// An aggregate that isn't reached and can't be expanded (an alias
+		// with a non-literal `actual`, or a test_suite with `tags` or a
+		// non-literal `tests`) isn't a test that an implicit "every test in
+		// the package" suite would run.
+		return false
 	}
 	if !w.allReached[mode][pkg] {
 		return false
 	}
-	rule := w.pkg(pkg).rules[name]
 	return rule == nil || !rule.manual
 }
 
@@ -205,7 +284,10 @@ func (w *TestWiring) pkg(pkg string) *bazelPackage {
 		if !ok {
 			continue
 		}
-		rule := &bazelRule{kind: fn.Name}
+		rule := &bazelRule{
+			kind:     fn.Name,
+			hostOnly: strings.HasPrefix(fn.Name, "host_") || strings.HasPrefix(fn.Name, "wrap_host_"),
+		}
 		name := ""
 		for _, arg := range call.Args {
 			bin, ok := arg.(*syntax.BinaryExpr)
@@ -219,15 +301,40 @@ func (w *TestWiring) pkg(pkg string) *bazelPackage {
 			strs := stringLiterals(bin.Y)
 			switch key.Name {
 			case "name":
-				if len(strs) == 1 {
-					name = strs[0]
+				if lit, ok := bin.Y.(*syntax.Literal); ok && lit.Token == syntax.STRING {
+					if s, ok := lit.Value.(string); ok {
+						name = s
+					}
 				}
 				continue
 			case "tests":
-				rule.tests = strs
 				rule.hasTests = true
-				if list, ok := bin.Y.(*syntax.ListExpr); ok && len(list.List) == 0 {
-					rule.allTests = true
+				if list, ok := bin.Y.(*syntax.ListExpr); ok {
+					if len(list.List) == 0 {
+						rule.allTests = true
+					}
+					rule.literalTests = true
+					for _, elem := range list.List {
+						lit, ok := elem.(*syntax.Literal)
+						if !ok || lit.Token != syntax.STRING {
+							rule.literalTests = false
+							rule.tests = nil
+							break
+						}
+						if s, ok := lit.Value.(string); ok {
+							rule.tests = append(rule.tests, s)
+						}
+					}
+				}
+			case "actual":
+				if lit, ok := bin.Y.(*syntax.Literal); ok && lit.Token == syntax.STRING {
+					if s, ok := lit.Value.(string); ok {
+						rule.actual = s
+					}
+				}
+			case "target_compatible_with":
+				if isHostConstraintExpr(bin.Y) {
+					rule.hostOnly = true
 				}
 			case "tags":
 				rule.hasTags = true
@@ -266,31 +373,55 @@ func stringLiterals(e syntax.Expr) []string {
 	return out
 }
 
+func isHostConstraintExpr(e syntax.Expr) bool {
+	switch x := e.(type) {
+	case *syntax.Ident:
+		return x.Name == "HOST_CONSTRAINTS" || x.Name == "HOST_OS_CONSTRAINTS"
+	case *syntax.DotExpr:
+		return x.Name != nil && x.Name.Name == "HOST_CONDITION"
+	case *syntax.ListExpr:
+		for _, elem := range x.List {
+			if lit, ok := elem.(*syntax.Literal); ok && lit.Token == syntax.STRING {
+				if s, ok := lit.Value.(string); ok && (s == "@platforms//os:linux" || s == "@platforms//os:macos" || s == "@platforms//os:windows") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // absLabel turns a GN or Bazel label into "//pkg:name", relative to `dir`.
 func absLabel(s, dir string) (string, bool) {
 	if s == "" || strings.ContainsAny(s, "$ ") {
 		return "", false
 	}
+	if dir == "." {
+		dir = ""
+	}
 	var pkg, name string
+	var hasColon bool
 	switch {
 	case strings.HasPrefix(s, "//"):
-		var hasColon bool
 		pkg, name, hasColon = strings.Cut(s[2:], ":")
-		if !hasColon {
-			name = path.Base(pkg)
-		}
 	case strings.HasPrefix(s, ":"):
-		pkg, name = dir, s[1:]
+		pkg, name, hasColon = dir, s[1:], true
 	default:
-		d, n, hasColon := strings.Cut(s, ":")
+		d, n, c := strings.Cut(s, ":")
 		pkg = path.Clean(path.Join(dir, d))
-		name = n
-		if !hasColon {
-			name = path.Base(pkg)
+		if pkg == "." {
+			pkg = ""
 		}
+		name, hasColon = n, c
 	}
 	pkg = strings.TrimSuffix(pkg, "/")
-	if name == "" {
+	if !hasColon {
+		if pkg == "" {
+			return "", false
+		}
+		name = path.Base(pkg)
+	}
+	if name == "" || pkg == ".." || strings.HasPrefix(pkg, "../") {
 		return "", false
 	}
 	return "//" + pkg + ":" + name, true

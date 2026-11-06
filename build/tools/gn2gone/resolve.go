@@ -237,6 +237,13 @@ func (r *Resolver) Resolve(l *Literal) []Ref {
 	if s == "" || strings.ContainsAny(s, " \t") {
 		return nil
 	}
+	// A string appended to an existing value (`x += ".$suffix"`,
+	// `_out += "." + ext`, `dir + ":tests"`) starts with whatever was there
+	// before, so like "$dir:bin" it can't be placed. Only an absolute label
+	// is kept, to stay conservative.
+	if l.Suffix && !strings.HasPrefix(s, "//") {
+		return nil
+	}
 	srcDir := path.Dir(l.File)
 	relativeOK := l.Region != RegionDotGN
 	s = stripToolchain(s)

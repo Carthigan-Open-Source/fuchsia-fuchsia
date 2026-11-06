@@ -30,10 +30,13 @@ Commands:
                        BLOCKED_TESTS_UNWIRED, or BLOCKED.
   query <label>        List GN references to synced targets: //dir, //dir:*,
                        or //dir:target.
-  unsync [<dir>...]    Unsync READY directories (all of them by default):
-                       delete BUILD.gn or strip the sentinel and everything
-                       below it, and remove test group entries. Edits the
-                       working tree only; nothing is committed.
+  unsync [--waves] [<dir>...]
+                       Unsync READY directories (all of them by default;
+                       with --waves, repeat until none remain): delete BUILD.gn
+                       or strip the sentinel and everything below it, remove
+                       test group entries, and strip @bazel2gn: annotations and
+                       GN-only attributes from BUILD.bazel. Edits the working
+                       tree only; nothing is committed.
 
 Flags:
 `
@@ -44,6 +47,7 @@ func main() {
 	gnBin := fs.String("gn_bin", "", "Path to gn. Defaults to the prebuilt under --fuchsia_dir.")
 	jsonOut := fs.Bool("json", false, "Print JSON instead of text.")
 	verbose := fs.Bool("v", false, "scan: also list blockers of BLOCKED directories.")
+	waves := fs.Bool("waves", false, "unsync: repeat scan and unsync until no READY directories remain.")
 	workers := fs.Int("workers", runtime.NumCPU(), "Number of gn processes to run in parallel.")
 	batch := fs.Int("batch", 50, "Number of files per gn process.")
 	fs.Usage = func() {
@@ -82,7 +86,8 @@ func main() {
 	}
 
 	ctx := context.Background()
-	idx, stats, err := gn2gone.Load(ctx, gn2gone.LoadOptions{Root: root, GNBin: *gnBin, BatchSize: *batch, Workers: *workers})
+	loadOpts := gn2gone.LoadOptions{Root: root, GNBin: *gnBin, BatchSize: *batch, Workers: *workers}
+	idx, stats, err := gn2gone.Load(ctx, loadOpts)
 	if err != nil {
 		fatalf("%v", err)
 	}
@@ -135,41 +140,68 @@ func main() {
 			fmt.Println(r.String())
 		}
 	case "unsync":
-		var reps []*gn2gone.DirReport
-		if len(args) == 0 {
-			for _, r := range idx.ScanAll() {
-				if r.State == gn2gone.StateReady {
-					reps = append(reps, r)
-				}
-			}
-		} else {
-			for _, a := range args {
-				d := strings.TrimSuffix(strings.TrimPrefix(a, "//"), "/")
-				if !idx.Resolver.IsSentinelDir(d) {
-					fatalf("//%s has no BUILD.gn with the bazel2gn sentinel", d)
-				}
-				reps = append(reps, idx.Scan(d))
-			}
+		if *waves && len(args) > 0 {
+			fatalf("--waves cannot be combined with explicit directories")
 		}
 		if n := len(stats.Unattributed); n > 0 {
 			fmt.Fprintf(os.Stderr, "note: %d dynamic strings may name sentinel directories but block none; review them with `gn2gone scan -v` before landing.\n", n)
 		}
-		plan := idx.PlanUnsync(reps)
-		for _, d := range sortedKeys(plan.Skipped) {
-			fmt.Fprintf(os.Stderr, "skipping //%s: %s (run `gn2gone query //%s` for details)\n", d, plan.Skipped[d], d)
+		var plan *gn2gone.Plan
+		waveCount := 1
+		if *waves {
+			var err error
+			plan, waveCount, err = gn2gone.UnsyncWaves(ctx, idx, loadOpts)
+			if err != nil {
+				fatalf("%v", err)
+			}
+			if len(plan.Dirs) == 0 {
+				fmt.Println("Nothing to unsync.")
+				return
+			}
+		} else {
+			var reps []*gn2gone.DirReport
+			if len(args) == 0 {
+				for _, r := range idx.ScanAll() {
+					if r.State == gn2gone.StateReady {
+						reps = append(reps, r)
+					}
+				}
+			} else {
+				for _, a := range args {
+					d := strings.TrimSuffix(strings.TrimPrefix(a, "//"), "/")
+					if !idx.Resolver.IsSentinelDir(d) {
+						fatalf("//%s has no BUILD.gn with the bazel2gn sentinel", d)
+					}
+					reps = append(reps, idx.Scan(d))
+				}
+			}
+			plan = idx.PlanUnsync(reps)
+			for _, d := range sortedKeys(plan.Skipped) {
+				fmt.Fprintf(os.Stderr, "skipping //%s: %s (run `gn2gone query //%s` for details)\n", d, plan.Skipped[d], d)
+			}
+			if len(plan.Dirs) == 0 {
+				fmt.Println("Nothing to unsync.")
+				return
+			}
+			if err := plan.Apply(ctx, root, *gnBin); err != nil {
+				fatalf("%v", err)
+			}
 		}
-		if len(plan.Dirs) == 0 {
-			fmt.Println("Nothing to unsync.")
-			return
+		if waveCount > 1 {
+			fmt.Printf("Unsynced %d directories across %d waves:\n", len(plan.Dirs), waveCount)
+		} else {
+			fmt.Printf("Unsynced %d directories:\n", len(plan.Dirs))
 		}
-		if err := plan.Apply(ctx, root, *gnBin); err != nil {
-			fatalf("%v", err)
-		}
-		fmt.Printf("Unsynced %d directories:\n", len(plan.Dirs))
 		for _, d := range plan.Dirs {
 			fmt.Printf("  //%s\n", d)
 		}
 		printFilesByRepo(os.Stdout, root, plan.Files())
+		if len(plan.FollowUps) > 0 {
+			fmt.Println("\nFollow-ups (not edited; review them before landing; line numbers are from before the edit):")
+			for _, f := range plan.FollowUps {
+				fmt.Printf("  %s\n", f)
+			}
+		}
 	default:
 		fs.Usage()
 		os.Exit(2)

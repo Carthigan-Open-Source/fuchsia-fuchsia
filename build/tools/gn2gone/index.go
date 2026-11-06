@@ -83,6 +83,11 @@ type Literal struct {
 	Target *Target
 	// InConcat is true if the string is an operand of `+`.
 	InConcat bool
+	// Suffix is true if the string is appended to a value that is already
+	// there: it is (or starts) the right-hand side of `+=`, or it is a
+	// non-leftmost operand of `+` (`x += "." + ext`, `prefix + ":tests"`).
+	// Such a string can't start a label.
+	Suffix bool
 }
 
 // FileIndex is what gn2gone extracts from one GN file.
@@ -213,6 +218,10 @@ type walkCtx struct {
 	callArgOf   string
 	inCondition bool
 	condition   string
+	// suffix is set while walking an expression appended to an existing
+	// value (see Literal.Suffix). Lists reset it: their entries are separate
+	// values.
+	suffix bool
 }
 
 func exprText(n *Node) string {
@@ -327,11 +336,31 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 				nctx.attr = lhs
 				nctx.op = n.Value
 			}
+			nctx.suffix = n.Value == "+="
 			for _, c := range n.Child[min(1, len(n.Child)):] {
 				w.walk(c, nctx, "BINARY", n.Value)
 			}
 			return
 		}
+		if n.Value == "+" {
+			// `a + b + c` parses as `(a + b) + c`: only the leftmost operand
+			// starts the value.
+			for i, c := range n.Child {
+				cctx := ctx
+				if i > 0 {
+					cctx.suffix = true
+				}
+				w.walk(c, cctx, "BINARY", n.Value)
+			}
+			return
+		}
+	case "LIST":
+		nctx := ctx
+		nctx.suffix = false
+		for _, c := range n.Child {
+			w.walk(c, nctx, "LIST", "")
+		}
+		return
 	case "BLOCK":
 		if parentType == "BINARY" {
 			// Scope literal, e.g. `test_specs = { ... }`.
@@ -356,6 +385,7 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 				CallArgOf: ctx.callArgOf,
 				Target:    ctx.target,
 				InConcat:  parentType == "BINARY" && parentValue == "+",
+				Suffix:    ctx.suffix,
 			}
 			if ctx.inScope {
 				lit.Attr = ctx.scopeOwner

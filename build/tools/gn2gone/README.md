@@ -1,4 +1,4 @@
-<!--* freshness: { reviewed: '2026-10-25' } *-->
+<!--* freshness: { reviewed: '2026-11-06' } *-->
 
 # gn2gone
 
@@ -31,9 +31,11 @@ gn2gone --fuchsia_dir "$FUCHSIA_DIR" scan [-v] [--json]
 gn2gone query //sdk/fidl/fuchsia.nand:fuchsia.nand
 gn2gone query //tools/lib/color
 
-# Unsync READY directories (all of them, or the ones listed). Edits the
-# working tree only; review, then commit each repository yourself.
+# Unsync READY directories (all of them, or the ones listed; --waves repeats
+# until no READY directories remain). Edits the working tree only; review,
+# then commit each repository yourself.
 gn2gone unsync //sdk/fidl/fuchsia.nand
+gn2gone unsync --waves
 ```
 
 Build and run with Bazel:
@@ -47,8 +49,8 @@ fx bazel run --config=host //build/tools/gn2gone -- --fuchsia_dir "$FUCHSIA_DIR"
 | State | Meaning |
 |---|---|
 | `READY` | Nothing in GN references the synced targets, except test groups (`group("tests")` / `group("*_tests")`) whose tests are also run through a `bazel_test_suite()`. |
-| `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code in another directory GN still builds (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling of a test-only directory). Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
-| `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't reachable from any `bazel_test_suite()`. Unsyncing would silently drop it from CQ. |
+| `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code that GN still builds: a hand-written library above the sentinel here, or a synced or hand-written target in a related directory (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling of a test-only directory). Directories with a synced non-private library of their own aren't checked. Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
+| `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't reachable from any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
 | `EMPTY_SENTINEL` | Nothing is synced below the sentinel (e.g. every rule is `# @bazel2gn:skip`), so there's nothing to unsync. |
 | `BLOCKED` | GN still references synced targets. `-v` or `query` lists each reference. |
 
@@ -62,7 +64,19 @@ A `READY` directory is unsynced in one of two ways:
     test group entries (in this or any other directory) for its synced tests.
 
 Without the sentinel, `bazel2gn` no longer finds the directory, so the next
-`fx bazel2gn` does not recreate the GN targets.
+`fx bazel2gn` does not recreate the GN targets. `unsync` also strips
+`# @bazel2gn:` comment annotations and GN-conversion-only macro attributes
+(such as `gn_output_name` and `public_configs`) from the unsynced directory's
+`BUILD.bazel`.
+
+`unsync` doesn't clean up everything an unsync leaves behind. It lists these
+as follow-ups to review: test groups whose every entry it removed (flagging
+bare-directory list callers that may form dynamic `":<name>"` references),
+private (`visibility = [ ":*" ]`) targets above a stripped sentinel that only
+the stripped targets used, `"//dir:*"` patterns that name a deleted `BUILD.gn`
+(annotating generated files with their `DO NOT EDIT` / `@generated` header),
+and `BUILD.bazel` prose comments that mention `GN`/`bazel2gn` or sat above a
+stripped annotation or attribute.
 
 ### Known limits
 
@@ -76,7 +90,9 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
     that directory. Relative labels with a dynamic part (`"sub/$x:tests"`,
     `"tests/" + name`) are handled the same way, relative to the containing
     file. A string that starts with the dynamic part (`"$foo"`,
-    `"$dir:bin"`) can't be placed and blocks nothing; when it iterates over a
+    `"$dir:bin"`), or that is appended to an existing value (`x += ".$suffix"`,
+    `out += "." + ext`, `dir + ":tests"`; absolute labels excepted), can't be
+    placed and blocks nothing; when it iterates over a
     list of directories, the list's entries cover it: a bare directory
     (`"efi"`, `"//dir"`) outside a `deps`/`public_deps`/`data_deps` list blocks
     every synced target in that directory, not just its default target. A
@@ -95,13 +111,16 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
     on the unsync change catches those.
 *   **Chains between synced directories.** If synced directory `A` is used
     only by synced directory `B` (including a test group bazel2gn generated
-    from a Bazel `test_suite`), `A` is `BLOCKED` until `B` is unsynced:
-    `gn2gone` never edits another directory's below-sentinel section, because
-    bazel2gn owns it. Unsync `B`, run `scan` again, and land the changes in
-    that order.
+    from a Bazel `test_suite`), `A` is `BLOCKED` in a single `scan` pass until
+    `B` is unsynced: `gn2gone` never edits another directory's below-sentinel
+    section, because bazel2gn owns it. Pass `unsync --waves` to peel waves
+    repeatedly until no `READY` directories remain, or unsync `B` and run
+    `scan` again.
 *   **Test wiring is approximate.** A test counts as wired if a
     `bazel_test_suite()` reaches it through `test_suite`s and same-package
-    strings in `BUILD.bazel`. Host and device are checked separately: a GN
+    strings in `BUILD.bazel`. A GN test group entry naming an `alias`, or a
+    `test_suite` with a literal `tests` list and no `tags`, counts as wired
+    if everything behind it is. Host and device are checked separately: a GN
     test group entry with `($host_toolchain)`, or in or of an
     `if (is_host)` block, needs `host_tests`; any other entry needs
     `target_tests`. A test that a reached rule only builds (e.g. lists in
@@ -114,7 +133,8 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
 
 *   [`cmd/main.go`](./cmd/main.go): CLI with `scan`, `query` and `unsync`.
     Flags: `--fuchsia_dir` (default `$FUCHSIA_DIR`), `--gn_bin` (default: the
-    prebuilt under `--fuchsia_dir`), `--json`, `-v`, `--workers`, `--batch`.
+    prebuilt under `--fuchsia_dir`), `--json`, `-v`, `--waves`, `--workers`,
+    `--batch`.
 *   [`load.go`](./load.go): `Load()` lists GN files, parses them, and builds
     the `Index`.
 *   [`gnast.go`](./gnast.go): `ParseFiles()` runs `gn format --dump-tree=json`
@@ -128,7 +148,8 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
     targets `bazel_test_suite()`s reach.
 *   [`scan.go`](./scan.go): `Index.Scan()`, `ScanAll()`, `Query()`;
     `DirReport`, `Reference`, `State`, `Mode`.
-*   [`unsync.go`](./unsync.go): `Index.PlanUnsync()` and `Plan.Apply()`.
+*   [`unsync.go`](./unsync.go): `Index.PlanUnsync()`, `Plan.Apply()`, and
+    `UnsyncWaves()`.
 
 ## Invariants
 
@@ -147,14 +168,17 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
     `//docs/development/build/bazel_concepts/tests.md` ("Tests in both build
     systems" and "Remove the GN copy with the library"), a directory whose
     synced tests test code that GN still builds stays synced
-    (`BLOCKED_DUAL_TESTED`). "Code under test" is approximated as synced
-    targets the tests depend on in an ancestor directory, or, for a directory
-    with only tests, a sibling directory. A directory with its own library is
-    assumed to test that library, and shared test frameworks (such as
-    gtest_main) don't count.
+    (`BLOCKED_DUAL_TESTED`). "Code under test" is approximated as a
+    hand-written library above the sentinel in the same directory, or synced
+    or hand-written targets the tests depend on in an ancestor directory (or,
+    for a directory with only tests, a sibling directory). A directory with
+    its own library (a synced non-test library target that isn't
+    `visibility = [ ":*" ]`) is assumed to test that library and isn't
+    checked, and shared test frameworks (such as gtest_main) don't count.
 *   **Never drop tests silently.** CQ catches build breaks but not lost test
     coverage, so a directory is only `READY` if every synced test its GN test
-    groups run is reachable from a `bazel_test_suite()`.
+    groups run is reachable from a `bazel_test_suite()`, and no synced test
+    group it unsyncs is how GN reaches a hand-written GN target.
 *   **A `test_suite` only counts as "every test in the package"** when its
     `tests` is missing or a literal `[]` and it has no `tags` filter, and even
     then tests tagged `manual` are excluded, as in Bazel. A non-literal
@@ -173,10 +197,13 @@ Without the sentinel, `bazel2gn` no longer finds the directory, so the next
 *   `scan` and `query` only read files. They exit non-zero if any GN file
     fails to parse. They start `gn` subprocesses
     (`--workers` at a time) and read `BUILD.bazel` files for test wiring.
-*   `unsync` deletes or rewrites `BUILD.gn` files and removes lines from
-    parent test groups, then runs `gn format` on the edited files. It checks
-    every edit before writing any file, and refuses an entry that shares its
-    line with other code. It never runs `git`, except
+*   `unsync` deletes or rewrites `BUILD.gn` files, removes lines from parent
+    test groups, strips `@bazel2gn:` annotations and GN-only macro attributes
+    from unsynced `BUILD.bazel` files, and runs `gn format` on the edited GN
+    files (`--waves` repeats `Load` + `PlanUnsync` + `Apply` until nothing is
+    `READY`). It prints follow-ups it doesn't edit (see "Directory states"). It
+    checks every edit before writing any file, and refuses a GN list entry that
+    shares its line with other code. It never runs `git`, except
     `git rev-parse --show-toplevel` to group touched files by repository.
 
 ## Verification

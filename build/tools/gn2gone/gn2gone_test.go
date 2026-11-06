@@ -603,3 +603,802 @@ func TestRemoveEntry(t *testing.T) {
 		}
 	}
 }
+
+// A string appended to an existing value can't start a label, so it must not
+// block anything (like //build/test.gni's `_output_file += "." + ext`, which
+// used to block every sentinel directory under //build). An absolute label
+// is kept even then.
+func TestSuffixLiterals(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"build/test.gni": `template("t") {
+  _output_file = target_name
+  _output_file += "." + _output_extension
+  _label = invoker.label
+  _label += ".$suffix"
+  _tests = invoker.dir + ":tests"
+  _abs = ""
+  _abs += "//build/tools/abs:abs"
+}
+`,
+		"build/tools/merge/BUILD.gn": sentinel + `executable("merge") {
+}
+`,
+		"build/tools/abs/BUILD.gn": sentinel + `executable("abs") {
+}
+`,
+		// Entries of a list appended with += are separate values: they
+		// still resolve.
+		"build/tools/BUILD.gn": `group("tools") {
+  deps = []
+  deps += [ "rel:rel" ]
+  deps += [ "//build/tools/abslist:abslist" ]
+}
+`,
+		"build/tools/rel/BUILD.gn": sentinel + `executable("rel") {
+}
+`,
+		"build/tools/abslist/BUILD.gn": sentinel + `executable("abslist") {
+}
+`,
+	})
+	idx := load(t, root)
+	got := map[string]State{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = r.State
+	}
+	want := map[string]State{
+		"build/tools/merge":   StateReady,
+		"build/tools/abs":     StateBlocked,
+		"build/tools/rel":     StateBlocked,
+		"build/tools/abslist": StateBlocked,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+}
+
+// A directory with its own library is assumed to test that library, even if
+// its tests also depend on a GN-built library in an ancestor directory.
+func TestDualTestedOwnLibrary(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"lib/a/BUILD.gn": sentinel + `go_library("a") {
+}
+`,
+		"app/BUILD.gn": `executable("app") {
+  deps = [ "//lib/a" ]
+}
+`,
+		// Has its own library: not BLOCKED_DUAL_TESTED.
+		"lib/a/sub/BUILD.gn": sentinel + `go_library("sub") {
+  deps = [ "//lib/a" ]
+}
+
+go_test("sub_test") {
+  deps = [
+    ":sub",
+    "//lib/a",
+  ]
+}
+`,
+		// Only tests: they test //lib/a.
+		"lib/a/tests/BUILD.gn": sentinel + `go_test("a_test") {
+  deps = [ "//lib/a" ]
+}
+`,
+		// A helper binary isn't a library: the tests still test //lib/a.
+		"lib/a/withbin/BUILD.gn": sentinel + `go_binary("helper") {
+}
+
+go_test("withbin_test") {
+  deps = [ "//lib/a" ]
+}
+`,
+		// Tests of hand-written GN libraries (kept in both build systems,
+		// so with no sentinel) stay in GN too: one in a parent directory
+		// (including via a subtarget like :hw_cpp)...
+		"lib/hw/BUILD.gn": `fidl("hw") {
+}
+`,
+		"lib/hw/test/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":hw_test" ]
+}
+
+` + sentinel + `go_test("hw_test") {
+  deps = [ "//lib/hw:hw_cpp" ]
+}
+`,
+		// ...one above the sentinel in an ancestor sentinel directory...
+		"lib/anc/BUILD.gn": `source_set("anc_hw") {
+}
+
+` + sentinel + `go_library("anc_unused") {
+}
+`,
+		"lib/anc/test/BUILD.gn": sentinel + `go_test("anc_test") {
+  deps = [ "//lib/anc:anc_hw" ]
+}
+`,
+		// ...and one above the sentinel in the same directory.
+		"lib/mock/BUILD.gn": `source_set("mock") {
+}
+
+` + sentinel + `go_test("mock_test") {
+  deps = [ ":mock" ]
+}
+`,
+		// A private helper library above the sentinel that nothing else uses
+		// is scaffolding, not GN-built code under test.
+		"lib/privabove/BUILD.gn": `source_set("scaffolding") {
+  visibility = [ ":*" ]
+}
+
+` + sentinel + `go_test("priv_test") {
+  deps = [ ":scaffolding" ]
+}
+`,
+		// A private library is test scaffolding, not the directory's own
+		// library: the tests still test //lib/a, including in a sibling
+		// test directory (where private scaffolding must not clear testOnly).
+		"lib/a/wrapper/BUILD.gn": sentinel + `go_library("wrapper") {
+  deps = [ "//lib/a" ]
+  visibility = [ ":*" ]
+}
+
+go_test("wrapper_test") {
+  deps = [ ":wrapper" ]
+}
+`,
+		"lib/a-tests/BUILD.gn": sentinel + `rustc_library("wrapper") {
+  deps = [ "//lib/a" ]
+  visibility = [ ":*" ]
+}
+
+rustc_test("wrapper_test") {
+  deps = [ ":wrapper" ]
+}
+`,
+		// Hand-written Rust proc-macro in a sibling directory referenced via
+		// proc_macro_deps still blocks the sibling test directory.
+		"lib/pm/BUILD.gn": `rustc_macro("pm") {
+}
+`,
+		"lib/pm-tests/BUILD.gn": sentinel + `rustc_test("pm_test") {
+  proc_macro_deps = [ "//lib/pm" ]
+}
+`,
+		// rustc_staticlib counts as a library (own library -> READY), whereas
+		// fuchsia_library_fuzzer without testonly does not.
+		"lib/a/staticlib/BUILD.gn": sentinel + `rustc_staticlib("c_api") {
+  deps = [ "//lib/a" ]
+}
+
+go_test("c_api_test") {
+  deps = [ ":c_api" ]
+}
+`,
+		"lib/a/fuzzer/BUILD.gn": sentinel + `fuchsia_library_fuzzer("a_fuzzer") {
+  deps = [ "//lib/a" ]
+}
+
+go_test("fuzzer_smoke_test") {
+  deps = [ "//lib/a" ]
+}
+`,
+	})
+	idx := load(t, root)
+	got := map[string]State{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = r.State
+	}
+	want := map[string]State{
+		"lib/a":           StateBlocked,
+		"lib/a-tests":     StateBlockedDualTested,
+		"lib/a/fuzzer":    StateBlockedDualTested,
+		"lib/a/staticlib": StateReady,
+		"lib/a/sub":       StateReady,
+		"lib/a/tests":     StateBlockedDualTested,
+		"lib/anc":         StateReady,
+		"lib/anc/test":    StateBlockedDualTested,
+		"lib/hw/test":     StateBlockedDualTested,
+		"lib/mock":        StateBlockedDualTested,
+		"lib/pm-tests":    StateBlockedDualTested,
+		"lib/privabove":   StateReady,
+		"lib/a/withbin":   StateBlockedDualTested,
+		"lib/a/wrapper":   StateBlockedDualTested,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+}
+
+// GN test group entries that name synced aggregates: a Bazel alias or
+// test_suite counts as wired when the tests behind it are, but a synced group
+// that also reaches hand-written GN tests can't be unsynced: GN would stop
+// running them.
+func TestTestGroupAggregates(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"BUILD.gn": `group("root_gn_tests") {
+  testonly = true
+}
+`,
+		"tests/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [
+    "//lib/agg:tests",
+    "//lib/al:host_tests",
+    "//lib/chain:tests",
+    "//lib/cycle:tests",
+    "//lib/dynagg:tests",
+    "//lib/hostagg:all_tests",
+    "//lib/hostbad:all_tests",
+    "//lib/opaqueagg:tests",
+    "//lib/overagg:tests",
+    "//lib/partial:tests",
+    "//lib/relagg:tests",
+    "//lib/rootagg:tests",
+    "//lib/selal:tests",
+    "//lib/selident:tests",
+    "//lib/tagged:tests",
+    "//lib/tc:tests",
+  ]
+}
+`,
+		"tools/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  target_tests = [
+    "//lib/agg:tests",
+    "//lib/al/inner:x_test",
+    "//lib/dynagg:tests",
+    "//lib/hostbad:host_tests",
+    "//lib/opaqueagg:tests",
+    "//lib/overagg:t1_test",
+    "//lib/partial:p1_test",
+    "//lib/chain:tests",
+    "//lib/relagg:tests",
+    "//lib/rootagg:tests",
+    "//lib/tc:tests",
+    "//lib/tagged:t1_test",
+    "//lib/selal:all",
+    "//lib/selident:x_test",
+  ]
+  host_tests = [
+    "//lib/hostagg:h_test",
+  ]
+}
+`,
+		// READY: the alias points at a test_suite whose only test is wired.
+		"lib/al/BUILD.gn": sentinel + `group("host_tests") {
+  testonly = true
+  public_deps = [ "//lib/al/inner:host_tests" ]
+}
+`,
+		"lib/al/BUILD.bazel": `alias(
+    name = "host_tests",
+    testonly = True,
+    actual = "//lib/al/inner:host_tests",
+)
+`,
+		"lib/al/inner/BUILD.gn": sentinel + `group("host_tests") {
+  testonly = true
+  deps = [ ":x_test" ]
+}
+
+go_test("x_test") {
+}
+`,
+		"lib/al/inner/BUILD.bazel": `test_suite(
+    name = "host_tests",
+    tests = [":x_test"],
+)
+
+go_test(name = "x_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: only one of the test_suite's tests is wired.
+		"lib/partial/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [
+    ":p1_test",
+    ":p2_test",
+  ]
+}
+
+go_test("p1_test") {
+}
+
+go_test("p2_test") {
+}
+`,
+		"lib/partial/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = [
+        ":p1_test",
+        ":p2_test",
+    ],
+)
+
+go_test(name = "p1_test")
+
+go_test(name = "p2_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: wired in Bazel, but the synced group is how
+		// GN reaches a hand-written GN test group.
+		"lib/agg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "//lib/agg/gnonly:tests" ]
+}
+`,
+		"lib/agg/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = ["//lib/agg/gnonly:tests"],
+)
+`,
+		"lib/agg/gnonly/BUILD.gn": `group("tests") {
+  testonly = true
+}
+`,
+		// BLOCKED_TESTS_UNWIRED: the GN-only test is behind a synced group in
+		// another sentinel directory, which nothing else in GN reaches.
+		"lib/chain/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "//lib/chain/inner:tests" ]
+}
+`,
+		"lib/chain/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = ["//lib/chain/inner:tests"],
+)
+`,
+		"lib/chain/inner/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "//lib/agg/gnonly:tests" ]
+}
+`,
+		// BLOCKED_TESTS_UNWIRED: a toolchain suffix doesn't hide a GN-only
+		// test.
+		"lib/tc/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  public_deps = [ "//lib/agg/gnonly:tests($host_toolchain)" ]
+}
+`,
+		"lib/tc/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = ["//lib/agg/gnonly:tests"],
+)
+`,
+		// BLOCKED_TESTS_UNWIRED: aliases pointing at each other are never
+		// wired.
+		"lib/cycle/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ ":c_test" ]
+}
+
+go_test("c_test") {
+}
+`,
+		"lib/cycle/BUILD.bazel": `alias(
+    name = "tests",
+    actual = ":other",
+)
+
+alias(
+    name = "other",
+    actual = ":tests",
+)
+
+go_test(name = "c_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: an alias that can't be expanded isn't a
+		// test, so the package's implicit "every test" suite doesn't run it.
+		"lib/selal/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+}
+`,
+		"lib/selal/BUILD.bazel": `test_suite(name = "all")
+
+alias(
+    name = "tests",
+    actual = select({"//conditions:default": ":x"}),
+)
+`,
+		// BLOCKED_TESTS_UNWIRED: a test_suite with a tags filter isn't
+		// expanded, even if its listed tests are wired.
+		"lib/tagged/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ ":t1_test" ]
+}
+
+go_test("t1_test") {
+}
+`,
+		"lib/tagged/BUILD.bazel": `test_suite(
+    name = "tests",
+    tags = ["-flaky"],
+    tests = [":t1_test"],
+)
+
+go_test(name = "t1_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: a bare relative label inside a synced group
+		// (e.g. from path_overwrite) naming a non-sentinel GN-only directory
+		// still counts as a GN-only leaf.
+		"lib/relagg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "gnonly" ]
+}
+`,
+		"lib/relagg/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = ["//lib/relagg/gnonly"],
+)
+`,
+		"lib/relagg/gnonly/BUILD.gn": `group("gnonly") {
+  testonly = true
+}
+`,
+		// BLOCKED_TESTS_UNWIRED: select() with an identifier key and 1 string
+		// literal must not be treated as a plain string alias.
+		"lib/selident/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+}
+
+go_test("x_test") {
+}
+`,
+		"lib/selident/BUILD.bazel": `alias(
+    name = "tests",
+    actual = select({HOST_CONSTRAINTS: ":x_test"}),
+)
+
+go_test(name = "x_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: root "//:root_gn_tests" inside a synced group
+		// is caught as a GN-only leaf.
+		"lib/rootagg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "//:root_gn_tests" ]
+}
+`,
+		"lib/rootagg/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = ["//:root_gn_tests"],
+)
+`,
+		// BLOCKED_TESTS_UNWIRED: OpaqueDeps and unresolved "$" dynamic deps
+		// inside synced groups count as GN-only leaves.
+		"lib/opaqueagg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = extra_tests
+}
+`,
+		"lib/opaqueagg/BUILD.bazel": `test_suite(name = "tests")
+`,
+		"lib/dynagg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [ "$unmatched_var:tests" ]
+}
+`,
+		"lib/dynagg/BUILD.bazel": `test_suite(name = "tests")
+`,
+		// READY: unconditional group("all_tests") transitioning internally to
+		// host_tests($host_toolchain) is checked in modeHost.
+		"lib/hostagg/BUILD.gn": sentinel + `if (is_host) {
+  group("host_tests") {
+    testonly = true
+    public_deps = [ ":h_test" ]
+  }
+  go_test("h_test") {
+  }
+}
+
+group("all_tests") {
+  testonly = true
+  public_deps = [ ":host_tests($host_toolchain)" ]
+}
+`,
+		"lib/hostagg/BUILD.bazel": `alias(
+    name = "host_tests",
+    actual = ":h_test",
+    target_compatible_with = HOST_CONSTRAINTS,
+)
+
+alias(
+    name = "all_tests",
+    actual = ":host_tests",
+)
+
+go_test(name = "h_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: HOST_CONSTRAINTS target listed in
+		// target_tests instead of host_tests does not count as wired.
+		"lib/hostbad/BUILD.gn": sentinel + `if (is_host) {
+  group("host_tests") {
+    testonly = true
+    public_deps = [ ":hb_test" ]
+  }
+  go_test("hb_test") {
+  }
+}
+
+group("all_tests") {
+  testonly = true
+  public_deps = [ ":host_tests($host_toolchain)" ]
+}
+`,
+		"lib/hostbad/BUILD.bazel": `alias(
+    name = "host_tests",
+    actual = ":hb_test",
+    target_compatible_with = HOST_CONSTRAINTS,
+)
+
+alias(
+    name = "all_tests",
+    actual = ":host_tests",
+)
+
+go_test(name = "hb_test")
+`,
+		// BLOCKED_TESTS_UNWIRED: synced group adding an unwired synced test via
+		// raw_overwrite in GN is caught by the RegionBelow leaf check.
+		"lib/overagg/BUILD.gn": sentinel + `group("tests") {
+  testonly = true
+  deps = [
+    ":extra_test",
+    ":t1_test",
+  ]
+}
+
+go_test("t1_test") {
+}
+
+go_test("extra_test") {
+}
+`,
+		"lib/overagg/BUILD.bazel": `test_suite(
+    name = "tests",
+    tests = [":t1_test"],
+)
+
+go_test(name = "t1_test")
+
+go_test(name = "extra_test")
+`,
+	})
+	idx := load(t, root)
+	type result struct {
+		State   State
+		Unwired []string
+	}
+	got := map[string]result{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = result{r.State, r.UnwiredTests}
+	}
+	want := map[string]result{
+		"lib/al":          {State: StateReady},
+		"lib/al/inner":    {State: StateBlocked},
+		"lib/dynagg":      {State: StateBlockedTestsUnwired, Unwired: []string{"$unmatched_var:tests (GN-only, via :tests)"}},
+		"lib/hostagg":     {State: StateReady},
+		"lib/hostbad":     {State: StateBlockedTestsUnwired, Unwired: []string{"all_tests (host)"}},
+		"lib/opaqueagg":   {State: StateBlockedTestsUnwired, Unwired: []string{"//lib/opaqueagg:tests (GN-only, via :tests)"}},
+		"lib/overagg":     {State: StateBlockedTestsUnwired, Unwired: []string{"extra_test"}},
+		"lib/partial":     {State: StateBlockedTestsUnwired, Unwired: []string{"tests"}},
+		"lib/agg":         {State: StateBlockedTestsUnwired, Unwired: []string{"//lib/agg/gnonly:tests (GN-only, via :tests)"}},
+		"lib/chain":       {State: StateBlockedTestsUnwired, Unwired: []string{"//lib/agg/gnonly:tests (GN-only, via :tests)"}},
+		"lib/chain/inner": {State: StateBlocked},
+		"lib/cycle":       {State: StateBlockedTestsUnwired, Unwired: []string{"tests"}},
+		"lib/relagg":      {State: StateBlockedTestsUnwired, Unwired: []string{"gnonly (GN-only, via :tests)"}},
+		"lib/rootagg":     {State: StateBlockedTestsUnwired, Unwired: []string{"//:root_gn_tests (GN-only, via :tests)"}},
+		"lib/selal":       {State: StateBlockedTestsUnwired, Unwired: []string{"tests"}},
+		"lib/selident":    {State: StateBlockedTestsUnwired, Unwired: []string{"tests"}},
+		"lib/tagged":      {State: StateBlockedTestsUnwired, Unwired: []string{"tests"}},
+		"lib/tc":          {State: StateBlockedTestsUnwired, Unwired: []string{"//lib/agg/gnonly:tests($host_toolchain) (GN-only, via :tests)"}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ScanAll() diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnsyncFollowUps(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"tools/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  target_tests = [
+    "//lib/dyn/sub:sub_test",
+    "//lib/y:y_test",
+  ]
+}
+`,
+		// STRIP_BELOW_SENTINEL leaves a private config that only the
+		// stripped target used.
+		"lib/x/BUILD.gn": `config("inc") {
+  visibility = [ ":*" ]
+  include_dirs = [ "." ]
+}
+
+` + sentinel + `source_set("x") {
+  configs += [ ":inc" ]
+}
+`,
+		// DELETE_BUILD_GN empties the parent test group, leaves visibility
+		// patterns (hand-written and generated), and cleans BUILD.bazel.
+		"lib/y/BUILD.gn": sentinel + `go_test("y_test") {
+}
+`,
+		"lib/y/BUILD.bazel": `# Copyright 2026 The Fuchsia Authors. All rights reserved.
+
+# GN keeps its own group("tests") above the sentinel.
+# @bazel2gn:skip
+test_suite(
+    name = "tests",
+    tests = [":y_test"],
+)
+
+# Keep include path until header moves.
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "y_test",
+    srcs = ["y.cc"],  # @bazel2gn:path_overwrite:y_gn.cc
+    gn_output_name = "y_test_bin",
+    public_configs = [
+        ":cfg",
+    ],
+)
+
+idk_cc_shared_library_zx(
+    name = "y_idk",
+    srcs = ["y.cc"],
+    configs = [":cfg"],
+    inputs = ["y.ifs"],
+    ldflags = ["-Wl,-soname=liby.so"],
+)
+
+rustc_staticlib(
+    name = "y_rs",
+    srcs = ["lib.rs"],
+    gn_quiet_clippy = True,
+    output_name = "y_rs_gn",
+)
+
+rustc_library(
+    name = "y_rlib",
+    srcs = ["lib.rs"],
+    output_name = "y_rlib_gn",
+)
+`,
+		"lib/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ "y:y_test" ]
+}
+
+group("dyn") {
+}
+`,
+		"lib/z/BUILD.gn": `group("z") {
+  visibility = [ "//lib/y:*" ]
+}
+`,
+		"third_party/gen/BUILD.gn": `# Copyright 2026 The Fuchsia Authors.
+# DO NOT EDIT. THIS FILE IS GENERATED BY CARGO GNAW. EDIT THE CARGO TOML FILE
+
+group("gen") {
+  visibility = [ "//lib/y:*" ]
+}
+`,
+		// Emptying a test group whose directory is listed as a bare entry in
+		// another file's variable (like ffx's `_tools` -> `"$tool:tests"`)
+		// warns about that caller.
+		"ffx/tools/BUILD.gn": `_tools = [ "//lib/dyn" ]
+group("tests") {
+  testonly = true
+  deps = []
+  foreach(t, _tools) {
+    deps += [ "$t:tests" ]
+  }
+}
+`,
+		"lib/dyn/defs.gni": `_here = rebase_path(".", root_build_dir)
+`,
+		"lib/dyn/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ "sub:sub_test" ]
+}
+`,
+		"lib/dyn/sub/BUILD.gn": `config("sub_inc") {
+  include_dirs = [
+    "..",
+    "//lib/dyn",
+  ]
+}
+
+` + sentinel + `go_test("sub_test") {
+}
+`,
+		"lib/dyn/sub/BUILD.bazel": `go_test(name = "sub_test")
+`,
+	})
+	gnBin := findGN(t)
+	idx := load(t, root)
+	plan := idx.PlanUnsync(idx.ScanAll())
+	if diff := cmp.Diff([]string{"lib/dyn/sub", "lib/x", "lib/y"}, plan.Dirs); diff != "" {
+		t.Errorf("plan.Dirs diff (-want +got):\n%s", diff)
+	}
+	want := []string{
+		`lib/BUILD.gn:1 group("tests") is now empty; remove it and the entries (including any dynamic ":tests" references) that point at it`,
+		`lib/dyn/BUILD.gn:1 group("tests") is now empty; check dynamic ":tests" callers (ffx/tools/BUILD.gn:1) before removing it`,
+		`lib/x/BUILD.gn:1 config("inc") was only used by the stripped targets; remove it if nothing else needs it`,
+		`lib/y/BUILD.bazel:10 "# Keep include path until header moves." was above a removed bazel2gn item; check whether it still applies`,
+		`lib/y/BUILD.bazel:3 "# GN keeps its own group(\"tests\") above the sentinel." mentions GN/bazel2gn; remove or update it`,
+		`lib/z/BUILD.gn:2 "//lib/y:*" names a deleted BUILD.gn`,
+		`third_party/gen/BUILD.gn:5 "//lib/y:*" names a deleted BUILD.gn (generated file: DO NOT EDIT. THIS FILE IS GENERATED BY CARGO GNAW. EDIT THE CARGO TOML FILE)`,
+	}
+	if diff := cmp.Diff(want, plan.FollowUps); diff != "" {
+		t.Errorf("plan.FollowUps diff (-want +got):\n%s", diff)
+	}
+	if err := plan.Apply(context.Background(), root, gnBin); err != nil {
+		t.Fatalf("Apply() error: %v", err)
+	}
+	gotBazel, err := os.ReadFile(filepath.Join(root, "lib/y/BUILD.bazel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBazel := `# Copyright 2026 The Fuchsia Authors. All rights reserved.
+
+# GN keeps its own group("tests") above the sentinel.
+test_suite(
+    name = "tests",
+    tests = [":y_test"],
+)
+
+# Keep include path until header moves.
+fx_cc_test_binary(
+    name = "y_test",
+    srcs = ["y.cc"],
+)
+
+idk_cc_shared_library_zx(
+    name = "y_idk",
+    srcs = ["y.cc"],
+)
+
+rustc_staticlib(
+    name = "y_rs",
+    srcs = ["lib.rs"],
+)
+
+rustc_library(
+    name = "y_rlib",
+    srcs = ["lib.rs"],
+)
+`
+	if diff := cmp.Diff(wantBazel, string(gotBazel)); diff != "" {
+		t.Errorf("lib/y/BUILD.bazel after Apply() diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnsyncWaves(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, fixtureTree())
+	gnBin := findGN(t)
+	opts := LoadOptions{Root: root, GNBin: gnBin, BatchSize: 3, Workers: 2}
+	idx, stats, err := Load(context.Background(), opts)
+	if err != nil || len(stats.ParseErrors) > 0 {
+		t.Fatalf("Load() = %v, %v", err, stats.ParseErrors)
+	}
+	plan, waves, err := UnsyncWaves(context.Background(), idx, opts)
+	if err != nil {
+		t.Fatalf("UnsyncWaves() error: %v", err)
+	}
+	if waves != 2 {
+		t.Errorf("waves = %d, want 2", waves)
+	}
+	if diff := cmp.Diff([]string{"lib/chained", "lib/opaque", "lib/ready", "lib/strip", "lib/suite"}, plan.Dirs); diff != "" {
+		t.Errorf("plan.Dirs diff (-want +got):\n%s", diff)
+	}
+	for _, f := range []string{"lib/ready/BUILD.gn", "lib/suite/BUILD.gn", "lib/chained/BUILD.gn"} {
+		if _, err := os.Stat(filepath.Join(root, f)); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after UnsyncWaves (err=%v)", f, err)
+		}
+	}
+}
