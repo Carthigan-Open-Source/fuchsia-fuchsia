@@ -31,7 +31,9 @@ constexpr uint8_t kMaxEndpoints = 32;
 class DeviceState : public fbl::RefCounted<DeviceState> {
  public:
   DeviceState(uint32_t device_id, UsbXhci* hci)
-      : device_id_(device_id), hci_(hci), tr_(hci, device_id, 0) {}
+      : device_id_(device_id), hci_(hci), tr_(hci, device_id, 0) {
+    ZX_DEBUG_ASSERT(hci_ != nullptr);
+  }
   ~DeviceState();
 
   void Disconnect() __TA_REQUIRES(transaction_lock_) { disconnecting_ = true; }
@@ -101,15 +103,14 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
     return transaction_lock_;
   }
 
-  // Used by xhci to break cyclic dependency during dtor or device disconnect.
+  // Marks the device as disconnecting and tears down active endpoint transfer rings.
   void ResetHci() {
     fbl::AutoLock l(&transaction_lock_);
-    hci_ = nullptr;
-    tr_.ResetHci();
+    disconnecting_ = true;
+    slot_disable_started_ = true;
     tr_.transfer_ring().DeinitIfActive();
     for (auto& ring : rings_) {
       if (ring.has_value()) {
-        ring->ResetHci();
         ring->transfer_ring().DeinitIfActive();
       }
     }
@@ -138,7 +139,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
       __TA_REQUIRES(transaction_lock_);
 
   uint32_t device_id_;
-  UsbXhci* hci_;
+  UsbXhci* const hci_;
   uint8_t slot_ = 0;
   uint8_t port_ = 0;
   uint16_t interrupter_target_;

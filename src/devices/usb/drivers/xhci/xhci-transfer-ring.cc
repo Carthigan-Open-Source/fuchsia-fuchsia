@@ -316,16 +316,20 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
 }
 
 zx_status_t TransferRing::DeinitIfActive() {
-  if (trbs_) {
-    return Deinit();
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_) {
+    return ZX_OK;
   }
-  return ZX_OK;
+  return DeinitLocked();
 }
 zx_status_t TransferRing::Deinit() {
   fbl::AutoLock l(&mutex_);
   if (!trbs_) {
     return ZX_ERR_BAD_STATE;
   }
+  return DeinitLocked();
+}
+zx_status_t TransferRing::DeinitLocked() {
   trbs_ = nullptr;
   dequeue_trb_ = nullptr;
   pcs_ = true;
@@ -333,7 +337,9 @@ zx_status_t TransferRing::Deinit() {
   virt_to_buffer_.clear();
   isochronous_ = false;
   phys_to_buffer_.clear();
-  ring_->RemovePressure();
+  if (ring_) {
+    ring_->RemovePressure();
+  }
   return ZX_OK;
 }
 

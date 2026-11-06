@@ -57,8 +57,6 @@ class Endpoint : public usb::EndpointServer {
                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
                fbl::RefPtr<DeviceState> state = nullptr);
 
-  void ResetHci() { hci_ = nullptr; }
-
   // fuchsia_hardware_usb_new.Endpoint protocol implementation. RegisterVmos/UnregisterVmos are
   // defined by usb::EndpointServer.
   void set_ep_type(fuchsia_hardware_usb_descriptor::EndpointType ep_type) { ep_type_ = ep_type; }
@@ -154,22 +152,22 @@ class Endpoint : public usb::EndpointServer {
     TRB* last_trb;
   };
 
-  // Helper functions for ControlRequestQueue
-  void ControlRequestQueue(usb::RequestVariant request);
+  struct LockedQueue;
+
+  // Helper functions for ControlRequestQueueLocked
   zx_status_t ControlRequestAllocationPhase(UsbRequestState* state);
   zx_status_t ControlRequestStatusPhase(UsbRequestState* state);
   zx_status_t ControlRequestDataPhase(UsbRequestState* state);
   void ControlRequestSetupPhase(UsbRequestState* state);
   void ControlRequestCommit(UsbRequestState* state);
 
-  // Helper functions for NormalRequestQueue
-  void NormalRequestQueue(usb::RequestVariant request);
+  // Helper functions for NormalRequestQueueLocked
   zx_status_t WaitForIsochronousReady(uint64_t target_frame);
   zx_status_t StartNormalTransaction(UsbRequestState* state, uint8_t interrupter_target);
   zx_status_t ContinueNormalTransaction(UsbRequestState* state);
   void CommitNormalTransaction(UsbRequestState* state);
 
-  UsbXhci* hci_;
+  UsbXhci* const hci_;
   uint32_t device_id_;
   TransferRing transfer_ring_;
   std::optional<fuchsia_hardware_usb_descriptor::EndpointType> ep_type_;
