@@ -322,6 +322,9 @@ class Dwc3 : public fdf::DriverBase2,
       for (size_t i = 0; i < count_; ++i) {
         UserEndpoint& uep = endpoints_[i];
         const_cast<uint8_t&>(uep.ep.ep_num) = static_cast<uint8_t>(i) + kUserEndpointStartNum;
+        // TODO(https://fxbug.dev/582492128): User endpoints default to bulk until the allocated
+        // endpoint type is plumbed before ConfigureEndpoint.
+        uep.ep.type = fdescriptor::EndpointType::kBulk;
         uep.server.emplace(bti, dwc3, &uep);
       }
     }

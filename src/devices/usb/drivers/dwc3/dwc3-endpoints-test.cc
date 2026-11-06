@@ -278,6 +278,28 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
   fidl::SharedClient<fendpoint::Endpoint> ep_client_;
 };
 
+TEST_F(Dwc3EndpointsTestBase, UserEndpointGetInfoReportsBulkScatterGatherBeforeConfigure) {
+  auto dci_service = dut_.Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_service.is_ok()) << dci_service.status_string();
+  fidl::WireSyncClient<fdci::UsbDci> dci(std::move(*dci_service));
+
+  for (uint8_t ep_address : {uint8_t{0x02}, uint8_t{0x81}}) {
+    zx::result endpoints = fidl::CreateEndpoints<fendpoint::Endpoint>();
+    ASSERT_OK(endpoints);
+    fidl::WireResult conn_res = dci->ConnectToEndpoint(ep_address, std::move(endpoints->server));
+    ASSERT_OK(conn_res.status());
+    ASSERT_TRUE(conn_res.value().is_ok()) << zx_status_get_string(conn_res.value().error_value());
+
+    fidl::WireSyncClient<fendpoint::Endpoint> ep_client(std::move(endpoints->client));
+    fidl::WireResult info_res = ep_client->GetInfo();
+    ASSERT_OK(info_res.status());
+    ASSERT_TRUE(info_res->is_ok());
+    ASSERT_EQ(info_res->value()->info.Which(), fendpoint::wire::EndpointInfo::Tag::kBulk);
+    ASSERT_TRUE(info_res->value()->info.bulk().has_supports_scatter_gather());
+    EXPECT_TRUE(info_res->value()->info.bulk().supports_scatter_gather());
+  }
+}
+
 // Parameterized fixture over whether enqueueing multiple TRBs is enabled.
 class Dwc3EndpointsTest : public Dwc3EndpointsTestBase, public ::testing::WithParamInterface<bool> {
  public:

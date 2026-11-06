@@ -46,6 +46,7 @@ class UsbAdbTestHelper {
   static size_t BulkInEpPendingRequests(UsbAdbDevice& device) {
     return device.bulk_in_ep_.GetInFlightCount();
   }
+  static size_t BulkTxVmoSize(const UsbAdbDevice& device) { return device.bulk_tx_vmo_size_; }
   static size_t TxPendingReqsCount(const UsbAdbDevice& device) {
     return device.tx_pending_reqs_.size();
   }
@@ -76,6 +77,31 @@ static constexpr uint32_t kBulkInEp = 2;
 
 class DelayedCancelEndpoint : public fake_usb_endpoint::FakeEndpoint {
  public:
+  void GetInfo(GetInfoCompleter::Sync& completer) override {
+    bool use_base = false;
+    bool supports_sg = false;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      use_base = !expected_get_info_.empty();
+      supports_sg = supports_scatter_gather_;
+    }
+    if (use_base) {
+      FakeEndpoint::GetInfo(completer);
+      return;
+    }
+    if (!supports_sg) {
+      completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+      return;
+    }
+    completer.Reply(fit::ok(fuchsia_hardware_usb_endpoint::EndpointInfo::WithBulk(
+        fuchsia_hardware_usb_endpoint::BulkEndpointInfo().supports_scatter_gather(true))));
+  }
+
+  void set_supports_scatter_gather(bool supports_sg) {
+    std::lock_guard<std::mutex> _(lock_);
+    supports_scatter_gather_ = supports_sg;
+  }
+
   void CancelAll(CancelAllCompleter::Sync& completer) override {
     zx_status_t reply_status = ZX_OK;
     {
@@ -163,6 +189,7 @@ class DelayedCancelEndpoint : public fake_usb_endpoint::FakeEndpoint {
 
   zx_status_t cancel_status_ __TA_GUARDED(lock_) = ZX_OK;
   bool hold_cancel_ __TA_GUARDED(lock_) = false;
+  bool supports_scatter_gather_ __TA_GUARDED(lock_) = false;
   std::vector<CancelAllCompleter::Async> delayed_cancels_ __TA_GUARDED(lock_);
 };
 
@@ -404,6 +431,9 @@ class UsbAdbEnvironment : public fdf_testing::Environment {
     fake_dev_->set_alloc_resources_status(alloc_resources_status_);
     fake_dev_->set_configure_status(configure_status_);
     fake_dev_->set_omit_endpoints(omit_endpoints_);
+    if (bulk_in_scatter_gather_) {
+      fake_dev_->fake_endpoint(kBulkInEp).set_supports_scatter_gather(true);
+    }
 
     fuchsia_hardware_usb_function::UsbFunctionService::InstanceHandler handler({
         .device = usb_function_bindings_.CreateHandler(&*fake_dev_, dispatcher,
@@ -420,6 +450,7 @@ class UsbAdbEnvironment : public fdf_testing::Environment {
   void set_alloc_resources_status(zx_status_t status) { alloc_resources_status_ = status; }
   void set_configure_status(zx_status_t status) { configure_status_ = status; }
   void set_omit_endpoints(bool omit) { omit_endpoints_ = omit; }
+  void set_bulk_in_scatter_gather(bool enabled) { bulk_in_scatter_gather_ = enabled; }
 
   void CancelAllUsbRequests() {
     if (!fake_dev_.has_value()) {
@@ -438,6 +469,7 @@ class UsbAdbEnvironment : public fdf_testing::Environment {
   zx_status_t alloc_resources_status_ = ZX_OK;
   zx_status_t configure_status_ = ZX_OK;
   bool omit_endpoints_ = false;
+  bool bulk_in_scatter_gather_ = false;
 };
 
 class UsbAdbTestConfig final {
@@ -2739,6 +2771,55 @@ TEST_F(UsbAdbTest, PartiallyQueuedTxNonTeardownErrorDrainsBeforeNextTransfer) {
   });
   driver_test_.runtime().RunUntil([&]() { return tx2_completed.load(); });
   EXPECT_EQ(tx2_status.load(), ZX_OK);
+
+  async_usb_impl = {};
+  SafeStopDriver();
+}
+
+class UsbAdbScatterGatherTest : public UsbAdbTest {
+ public:
+  void SetUp() override {
+    driver_test_.RunInEnvironmentTypeContext(
+        [](UsbAdbEnvironment& env) { env.set_bulk_in_scatter_gather(true); });
+    UsbAdbTest::SetUp();
+  }
+};
+
+TEST_F(UsbAdbScatterGatherTest, BulkInUses16KiBVmoWhenScatterGatherSupported) {
+  driver_test_.RunInDriverContext([](UsbAdbDevice& dev) {
+    EXPECT_EQ(UsbAdbTestHelper::BulkTxVmoSize(dev), kScatterGatherBulkTxVmoSize);
+  });
+
+  auto usb_impl = NormalStartAdb();
+  EventHandler handler;
+  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
+  ExpectHandleOneEventSafe(usb_impl, handler);
+
+  fidl::WireClient<fadb::UsbAdbImpl> async_usb_impl(
+      usb_impl.TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  std::vector<uint8_t> payload(kScatterGatherBulkTxVmoSize, 0x5a);
+  std::atomic<bool> tx_done = false;
+  async_usb_impl->QueueTx(fidl::VectorView<uint8_t>::FromExternal(payload.data(), payload.size()))
+      .ThenExactlyOnce([&tx_done](auto& result) {
+        ASSERT_TRUE(result.ok());
+        EXPECT_TRUE(result->is_ok());
+        tx_done = true;
+      });
+
+  // A 16 KiB write fits in a single scatter-gather bulk IN VMO request.
+  driver_test_.runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+      pending = env.fake_dev_->fake_endpoint(kBulkInEp).pending_request_count();
+    });
+    return pending == 1u;
+  });
+
+  driver_test_.RunInEnvironmentTypeContext([&](UsbAdbEnvironment& env) {
+    env.fake_dev_->fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, payload.size());
+  });
+  driver_test_.runtime().RunUntil([&] { return tx_done.load(); });
 
   async_usb_impl = {};
   SafeStopDriver();

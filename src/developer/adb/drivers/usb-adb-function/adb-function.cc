@@ -300,7 +300,7 @@ void UsbAdbDevice::SendQueued() {
       // Reset request buffers before copying new payload data.
       req->clear_buffers();
 
-      size_t to_copy = std::min(it->request.data().size() - it->start, kVmoDataSize);
+      size_t to_copy = std::min(it->request.data().size() - it->start, bulk_tx_vmo_size_);
       zx::result<std::vector<size_t>> actual = req->CachedCopyTo(
           0, it->request.data().data() + it->start, to_copy, bulk_in_ep_.GetMapped());
       if (actual.is_error() || actual->size() != (*req)->data()->size()) {
@@ -917,9 +917,23 @@ void UsbAdbDevice::Stop(fdf::StopCompleter completer) {
   ResetOrStopUsb(State::kStoppingForUnbind);
 }
 
+namespace {
+
+size_t ProbeBulkTxVmoSize(
+    fidl::UnownedClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> endpoint_client) {
+  fidl::Result info_result = fidl::Call(endpoint_client)->GetInfo();
+  if (info_result.is_ok() && info_result->info().Which() == fendpoint::EndpointInfo::Tag::kBulk &&
+      info_result->info().bulk()->supports_scatter_gather().value_or(false)) {
+    return kScatterGatherBulkTxVmoSize;
+  }
+  return kVmoDataSize;
+}
+
+}  // namespace
+
 zx_status_t UsbAdbDevice::InitEndpoint(
     fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> endpoint_client,
-    usb::EndpointClient<UsbAdbDevice>& ep, uint32_t req_count) {
+    usb::EndpointClient<UsbAdbDevice>& ep, uint32_t req_count, size_t vmo_data_size) {
   zx_status_t status = ep.Init(std::move(endpoint_client), dispatcher());
   if (status != ZX_OK) {
     zxlogf(ERROR, "Failed to init UsbEndpoint %s", zx_status_get_string(status));
@@ -929,7 +943,7 @@ zx_status_t UsbAdbDevice::InitEndpoint(
   // TODO(127854): When we support active pinning of VMOs, adb may want to use VMOs that are not
   // perpetually pinned.
   auto actual =
-      ep.AddRequests(req_count, kVmoDataSize, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
+      ep.AddRequests(req_count, vmo_data_size, fuchsia_hardware_usb_request::Buffer::Tag::kVmoId);
   if (actual != req_count) {
     zxlogf(ERROR, "Wanted %u requests, only got %zu requests", req_count, actual);
   }
@@ -982,12 +996,14 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
   descriptors_.bulk_in_ep.b_endpoint_address = response.endpoint_addrs()[1];
 
   zx_status_t status =
-      InitEndpoint(std::move(bulk_out_endpoints->client), bulk_out_ep_, kBulkRxCount);
+      InitEndpoint(std::move(bulk_out_endpoints->client), bulk_out_ep_, kBulkRxCount, kVmoDataSize);
   if (status != ZX_OK) {
     zxlogf(ERROR, "InitEndpoint failed - %s.", zx_status_get_string(status));
     return zx::error(status);
   }
-  status = InitEndpoint(std::move(bulk_in_endpoints->client), bulk_in_ep_, kBulkTxCount);
+  bulk_tx_vmo_size_ = ProbeBulkTxVmoSize(bulk_in_endpoints->client.borrow());
+  status = InitEndpoint(std::move(bulk_in_endpoints->client), bulk_in_ep_, kBulkTxCount,
+                        bulk_tx_vmo_size_);
   if (status != ZX_OK) {
     bulk_out_ep_.Close();
     zxlogf(ERROR, "InitEndpoint failed - %s.", zx_status_get_string(status));
