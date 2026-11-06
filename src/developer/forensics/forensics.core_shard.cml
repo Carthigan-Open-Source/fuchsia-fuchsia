@@ -102,7 +102,7 @@
             to: "#feedback",
         },
         {
-            protocol: "fuchsia.net.interfaces.State",
+            protocol: "fuchsia.net.reachability.Monitor",
             from: "#network",
             to: "#feedback",
         },

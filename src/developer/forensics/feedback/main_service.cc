@@ -24,6 +24,7 @@
 #include "src/developer/forensics/feedback/redactor_factory.h"
 #include "src/developer/forensics/feedback/stop_signals.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
+#include "src/lib/backoff/exponential_backoff.h"
 
 namespace forensics::feedback {
 namespace {
@@ -75,7 +76,10 @@ MainService::MainService(async_dispatcher_t* dispatcher,
           options.feedback_data_options.snapshot_exclusion_config.excluded_annotations,
           startup_annotations,
           MakeDeviceIdProvider(options.local_device_id_path, dispatcher_, services_)),
-      network_watcher_(dispatcher, *services),
+      network_watcher_(dispatcher, services,
+                       std::make_unique<backoff::ExponentialBackoff>(
+                           /*initial_delay=*/zx::min(1), /*retry_factor=*/2u,
+                           /*max_delay=*/zx::hour(1))),
       feedback_data_(dispatcher_, services_, clock_, inspect_root_, cobalt_, redactor_.get(),
                      annotations_.GetAnnotationManager(), std::move(options.feedback_data_options)),
       crash_reports_(dispatcher_, services_, clock_, inspect_root_,

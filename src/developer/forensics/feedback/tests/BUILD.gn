@@ -455,6 +455,23 @@ cc_test_executable("namespace_init_unittest_exe") {
   ]
 }
 
+cc_test_executable("network_watcher_unittest_exe") {
+  testonly = true
+
+  sources = [ "network_watcher_unittest.cc" ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_cpp_testing",
+    "//src/developer/forensics/feedback:network_watcher",
+    "//src/developer/forensics/testing:backoff",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:fidl_server",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 cc_test_executable("prod_configs_unittest_exe") {
   testonly = true
 
@@ -751,6 +768,10 @@ fuchsia_unittest_component("namespace_init_unittest") {
   ]
 }
 
+fuchsia_unittest_component("network_watcher_unittest") {
+  deps = [ ":network_watcher_unittest_exe" ]
+}
+
 fuchsia_unittest_component("prod_configs_unittest") {
   deps = [
     ":prod_configs_unittest_exe",
@@ -820,6 +841,7 @@ fuchsia_test_package("feedback-tests") {
     ":previous_boot_log_unittest",
     ":main_service_unittest",
     ":namespace_init_unittest",
+    ":network_watcher_unittest",
     ":prod_configs_unittest",
     ":product_info_provider_unittest",
     ":redactor_factory_unittest",

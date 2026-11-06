@@ -178,11 +178,11 @@ source_set("network_watcher") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
+    "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_cpp",
     "//sdk/lib/async",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit",
     "//sdk/lib/sys/cpp",
-    "//src/connectivity/network/lib/net_interfaces/cpp",
     "//src/lib/backoff",
   ]
 
