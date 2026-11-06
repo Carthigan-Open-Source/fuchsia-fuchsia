@@ -6,7 +6,6 @@
 #define SRC_CAMERA_DRIVERS_CONTROLLER_OUTPUT_NODE_H_
 
 #include <fuchsia/camera2/cpp/fidl.h>
-#include <fuchsia/hardware/ge2d/cpp/banjo.h>
 #include <lib/fidl/cpp/binding.h>
 
 #include <map>
