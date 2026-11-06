@@ -116,12 +116,12 @@ impl InotifyFileObject {
             return Ok(watch_id);
         }
 
-        let watch_id;
-        {
+        // Holds any replaced DirEntry to defer its drop outside `state.lock()`.
+        let (watch_id, _replaced_dir_entry) = {
             let mut state = self.state.lock();
-            watch_id = state.next_watch_id();
-            state.watches.insert(watch_id, dir_entry.clone());
-        }
+            let watch_id = state.next_watch_id();
+            (watch_id, state.watches.insert(watch_id, dir_entry.clone()))
+        };
         dir_entry.node.ensure_watchers().add(mask, watch_id, weak_key);
         Ok(watch_id)
     }
