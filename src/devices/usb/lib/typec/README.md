@@ -2,50 +2,72 @@
 
 `//src/devices/usb/lib/typec` implements a hardware-agnostic USB Type-C Configuration Channel (CC)
 decoder and non-PD port connection state machine per the **USB Type-C Cable and Connector
-Specification (Rel 2.4, §4.5.2, Table 4-34, Annex B)** and the **USB Type-C Port Controller
-Interface (TCPCI) Specification (Rev 2.0 Ver 1.3, §4.4)**.
+Specification (R2.5, §4.5.2, Table 4-34, Appendix B)**.
 
 ## State Machine
 
+States are named as in USB Type-C R2.5 §4.5.2.2 (`TypecState`, and Inspect `typec_state`).
+
 ```text
                      +------------------------+
-                     |        Disabled        |<--- set_disabled(true)
-                     |      (FORCE_OPEN)      |
+                     |     Unattached.SNK     |
                      +------------------------+
-                                 |
-                                 | set_disabled(false)
-                                 v
-                     +------------------------+
-                     |       Unattached       |<--- on_unattached() restarts DRP toggling
-                     +------------------------+
-                       |                    |
-      partner Rp       |                    |       partner Rd
-      detected         v                    v       detected
+                       |  ^              |  ^
+      partner Rp       |  | SNK.Open     |  | SRC.Open
+      detected         v  | (tPDDebounce)v  |       partner Rd (or Ra/Ra) detected
             +-----------------+      +-----------------+
             | AttachWait.SNK  |      | AttachWait.SRC  |
             +-----------------+      +-----------------+
                      |                        |
-         tCCDebounce |            tCCDebounce |
-                     v                        v
-            +-----------------+      +-----------------+
-            |  Attached.SNK   |      |  Attached.SRC   |
-            | (Role: Device)  |      |  (Role: Host)   |
-            +-----------------+      +-----------------+
+         tCCDebounce |            tCCDebounce | (+ vSafe0V)
+    (+ VBUS present) v                        v
+  +---------------------------+  +-----------------+
+  | Attached.SNK /            |  |  Attached.SRC   |
+  | DebugAccessory.SNK (Rp/Rp)|  |  (Role: Host)   |
+  +---------------------------+  +-----------------+
+                     |                        |
+    VBUS loss        |                        | SRC.Open (tSRCDisconnect)
+    (vSinkDisconnect)|                        |
+                     +-----------+------------+
+                                 v
+                           Unattached.SNK
 ```
+
+The state machine lives in `Machine::transition` (`src/state.rs`), matching on the current spec
+state (`Unattached`, `AttachWait`, `Attached`) and incoming `Event`. Each transition updates
+`Phase` and returns a `Transition` (`Absorbed` or `Moved`), while `Phase::debounce_timer` reports
+the debounce timer active in the resulting phase.
 
 ## Driver Integration
 
-Embed a `TypecPort` inside your driver struct, implement `Typec`, and import `TypecExt`:
+Embed a `TypecPort` inside your `Arc`-managed driver struct and implement `PortController` (the
+hardware operations) and `Typec` (the port's callbacks); import `TypecExt` when calling state
+queries or Inspect helpers.
 
 ```rust
 use anyhow::Result;
-use typec::{CcStatus, PowerRole, RoleControl, Typec, TypecExt, TypecPort};
-
-const REG_ROLE_CONTROL: u8 = 0x1a;
-const REG_CC_STATUS: u8 = 0x1d;
+use typec::{CcStatus, PortController, PowerRole, Typec, TypecPort};
 
 pub struct MyTcpc {
     typec: TypecPort,
+    hw: MyController,
+}
+
+impl PortController for MyTcpc {
+    async fn read_cc_status(&self) -> Result<CcStatus> {
+        // Decode the controller's CC comparators against the terminations it presents.
+        self.hw.read_cc().await
+    }
+
+    async fn is_vbus_safe0v(&self) -> Result<bool> {
+        // Qualifies AttachWait.SRC -> Attached.SRC.
+        self.hw.vbus_below_0v8().await
+    }
+
+    async fn is_vbus_present(&self) -> Result<bool> {
+        // Qualifies AttachWait.SNK -> Attached.SNK and detects vSinkDisconnect.
+        self.hw.vbus_present().await
+    }
 }
 
 impl Typec for MyTcpc {
@@ -53,18 +75,8 @@ impl Typec for MyTcpc {
         &self.typec
     }
 
-    async fn read_cc_status(&self) -> Result<CcStatus> {
-        let role = RoleControl::from(self.read_reg(REG_ROLE_CONTROL).await?);
-        let raw_cc = self.read_reg(REG_CC_STATUS).await?;
-        Ok(CcStatus::from_tcpci(raw_cc, role))
-    }
-
-    async fn on_attach_wait(&self, _role: PowerRole) {
-        // Keep VBUS and VCONN disabled while debouncing AttachWait.SRC.
-    }
-
     async fn on_unattached(&self) {
-        // Write ROLE_CONTROL and issue COMMAND.Look4Connection.
+        // Re-arm connection detection if the controller requires it.
     }
 
     async fn on_partner_attached(
@@ -72,12 +84,12 @@ impl Typec for MyTcpc {
         _role: PowerRole,
         _wake_lease: Option<&zx::EventPair>,
     ) -> Result<()> {
-        // Enable Sink charging / USB device switch, or enable Source 5V OTG VBUS + host mode.
+        // Enable Sink charging / USB device switch, or source VBUS and enter Source host mode.
         Ok(())
     }
 
     async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {
-        // Tear down USB data path / OTG VBUS.
+        // Stop sourcing VBUS and tear down the USB data path.
     }
 }
 ```
@@ -85,10 +97,32 @@ impl Typec for MyTcpc {
 | Lifecycle Event | `TypecPort` / `TypecExt` Call |
 | :--- | :--- |
 | **Construction** | `TypecPort::new(scope)` with optional `.with_sink_debug_accessory_mode(true)` |
-| **Port Disable / Enable** | `set_disabled(true)` -> `wait_for_debounce().await` -> `reset_to_disconnected()` before forcing `ROLE_CONTROL` open (`set_disabled(false)` without `reset_to_disconnected()` only rolls back a failed disable); `set_disabled(false)` after re-enabling hardware terminations |
-| **Register Reset (`all_reg_rst`)** | `set_disabled(true)` -> `wait_for_debounce().await` -> `reset_to_disconnected()` -> tear down paths, call `set_disabled(false)` (if the port was enabled), and re-apply hardware masks and terminations |
-| **State Queries** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `cc_status()`, `is_disabled()`, `sample_attachable_role()` |
-| **Diagnostics** | `self.record_typec_inspect(&inspect_node)` (`is_connected`, `last_updated_time_ns`, `cc1_state`, `cc2_state`, `typec_state`, `active_debounce_direction`, `attach_count`, `disconnect_count`, `debounce_cancelled_count`), plus `is_busy()` and `active_debounce_direction()` |
+| **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `is_disabled()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
+
+### Inspect Properties
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `is_connected` | bool | A partner is attached (`Attached.SNK`, `DebugAccessory.SNK`, or `Attached.SRC`) |
+| `last_updated_time_ns` | int | Boot time of the last `typec_state` change |
+| `cc1_state` / `cc2_state` | string | CC line state as TCPCI names it (e.g. `SNK.Power1.5`, `SRC.Rd`); `Open` while disabled |
+| `typec_state` | string | Connection state as R2.5 names it (e.g. `AttachWait.SNK`) |
+| `active_debounce_direction` | string | `attach`, `disconnect`, or `none` |
+| `attach_count` | uint | Committed attaches |
+| `disconnect_count` | uint | Confirmed detaches from an attached state |
+| `debounce_cancelled_count` | uint | Attach or disconnect debounces cancelled or superseded before committing |
+| `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A` advertised by the Source when it attached; absent unless attached as a Sink |
+
+## Spec Notes
+
+- **Sink disconnect:** `Attached.SNK` and `DebugAccessory.SNK` detach only on VBUS loss
+  (`vSinkDisconnect`, R2.5 §4.5.2.2.5.2, §4.5.2.2.19.2). Without USB PD communication, CC reading
+  `SNK.Open` while VBUS stays present (e.g. ground offset pulling Default `Rp` below `vRd-USB` under
+  load) does not detach a Sink.
+- **Not yet supported:** Source-only `Unattached.SRC`, `tRpValueChange` dynamic `Rp` updates, VCONN
+  (R2.5 §4.5.2.2.9.1), and `UnorientedDebugAccessory.SRC`; all tracked in
+  TODO(https://fxbug.dev/575661321). `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` and never attaches, as
+  in R2.5.
 
 ## Testing
 

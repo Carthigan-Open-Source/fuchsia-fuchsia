@@ -5,44 +5,44 @@
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 use std::fmt;
 
-const CC_STATUS_LOOKING4CONN_BIT: u8 = 1 << 5;
-const CC_STATUS_CONNECT_RESULT_BIT: u8 = 1 << 4;
-const ROLE_CONTROL_DRP_BIT: u8 = 1 << 6;
-
-/// TCPCI `COMMAND` (`0x23`) value for `Look4Connection` (`0x99`, TCPCI Rev 2.0 Ver 1.3 Section
-/// 4.4.8 Table 4-27).
+/// `Rp` current advertisement of a Source (USB Type-C R2.5 §4.6.2.1, Table 4-20).
 ///
-/// Dual-role (`ROLE_CONTROL.DRP = 1`) TCPCs require writing `COMMAND_LOOK4CONNECTION` to `COMMAND`
-/// (`0x23`) when entering `Unattached` so the hardware autonomous DRP toggle machine starts
-/// searching for a connection.
-pub const COMMAND_LOOK4CONNECTION: u8 = 0x99;
-
-/// TCPCI `ROLE_CONTROL` (`0x1A`) `RP_VALUE` pull-up current advertisement setting (bits `5..=4`).
-///
-/// Variants are ordered by increasing pull-up current strength (`Default < Rp1a5 < Rp3a0`).
+/// Variants are ordered by increasing pull-up current strength (`Default < Rp1_5A < Rp3_0A`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum RpValue {
-    /// Default USB Power (`00b`).
+    /// Rp default: Default USB Power (`00b`).
     #[default]
     Default = 0,
-    /// 1.5 A @ 5 V (`01b`).
-    Rp1a5 = 1,
-    /// 3.0 A @ 5 V (`10b`).
-    Rp3a0 = 2,
+    /// Rp 1.5A: USB Type-C Current @ 1.5 A (`01b`).
+    Rp1_5A = 1,
+    /// Rp 3.0A: USB Type-C Current @ 3.0 A (`10b`).
+    Rp3_0A = 2,
 }
 
 impl RpValue {
-    const fn decode(value: u8) -> Self {
-        match value & 0b11 {
-            1 => Self::Rp1a5,
-            2 => Self::Rp3a0,
-            _ => Self::Default,
+    /// USB Type-C Current this `Rp` advertises, in microamps (R2.5 §4.6.2.1, Table 4-20), or `None`
+    /// for Default USB Power, whose current depends on the USB version, and which USB BC 1.2
+    /// supersedes.
+    pub const fn typec_current_ua(self) -> Option<u32> {
+        match self {
+            Self::Default => None,
+            Self::Rp1_5A => Some(1_500_000),
+            Self::Rp3_0A => Some(3_000_000),
+        }
+    }
+
+    /// Returns the Inspect label for this level.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Rp1_5A => "1.5A",
+            Self::Rp3_0A => "3.0A",
         }
     }
 }
 
-/// TCPCI `ROLE_CONTROL` (`0x1A`) CC pin termination setting (`Ra`, `Rp`, `Rd`, or `Open`).
+/// CC pin termination presented by a port controller (`Ra`, `Rp`, `Rd`, or `Open`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CcTermination {
@@ -52,36 +52,25 @@ pub enum CcTermination {
     Rp = 1,
     /// `Rd` pull-down termination (`10b`).
     Rd = 2,
-    /// Open / disconnected (`11b` when `DRP = 0`; when `DRP = 1`, TCPCI requires both CC pins set
-    /// to `Rp` or both set to `Rd`).
+    /// Open / high-Z termination (`11b` when `drp = false`; autonomous DRP toggling configures
+    /// both CC pins as `Rp` or both as `Rd`).
     #[default]
     Open = 3,
 }
 
-impl CcTermination {
-    const fn decode(value: u8) -> Self {
-        match value & 0b11 {
-            1 => Self::Rp,
-            2 => Self::Rd,
-            3 => Self::Open,
-            _ => Self::Ra,
-        }
-    }
-}
-
-/// Decoded TCPCI `ROLE_CONTROL` (`0x1A`) register value.
+/// CC pin terminations and autonomous DRP toggle configuration presented by a port controller.
 ///
-/// [`RoleControl::default()`] returns [`Self::STATIC_RD`] (`0x0A`), the power-on default for
-/// Sink-only and dead-battery DRP ports.
+/// [`RoleControl::default()`] returns [`Self::STATIC_RD`], the power-on default for Sink-only and
+/// dead-battery DRP ports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RoleControl {
-    /// Whether autonomous DRP toggling (`ROLE_CONTROL.DRP`, bit 6) is enabled.
+    /// Whether autonomous DRP toggling between `Rp` and `Rd` is enabled.
     pub drp: bool,
-    /// Configured Source `Rp` current advertisement (`ROLE_CONTROL.RP_VALUE`, bits `5..=4`).
+    /// Source `Rp` current advertisement presented on `Rp` pins.
     pub rp_value: RpValue,
-    /// Configured termination for `CC1` (`ROLE_CONTROL.CC1`, bits `1..=0`).
+    /// Termination presented on `CC1` (or the DRP toggle seed when `drp` is `true`).
     pub cc1: CcTermination,
-    /// Configured termination for `CC2` (`ROLE_CONTROL.CC2`, bits `3..=2`).
+    /// Termination presented on `CC2` (or the DRP toggle seed when `drp` is `true`).
     pub cc2: CcTermination,
 }
 
@@ -92,7 +81,7 @@ impl Default for RoleControl {
 }
 
 impl RoleControl {
-    /// Forces both CC pins open with DRP disabled (`0x0F`: `DRP = 0`, `CC1 = Open`, `CC2 = Open`).
+    /// Forces both CC pins open (`High-Z`) with DRP toggling disabled.
     pub const FORCE_OPEN: Self = Self {
         drp: false,
         rp_value: RpValue::Default,
@@ -100,8 +89,7 @@ impl RoleControl {
         cc2: CcTermination::Open,
     };
 
-    /// Presents static Sink `Rd` on both CC pins with DRP disabled (`0x0A`: `DRP = 0`,
-    /// `CC1 = Rd`, `CC2 = Rd`).
+    /// Presents static Sink `Rd` on both CC pins with DRP toggling disabled.
     pub const STATIC_RD: Self = Self {
         drp: false,
         rp_value: RpValue::Default,
@@ -109,12 +97,7 @@ impl RoleControl {
         cc2: CcTermination::Rd,
     };
 
-    /// Enables autonomous DRP toggling with default `Rd` seed terminations (`0x4A`: `DRP = 1`,
-    /// `RP_VALUE = Default`, `CC1 = Rd`, `CC2 = Rd`).
-    ///
-    /// Note: Per TCPCI Rev 2.0 Ver 1.3 Section 4.4.5.2 (Table 4-16), setting
-    /// `ROLE_CONTROL.DRP = 1` configures the autonomous toggle parameters, and issuing
-    /// [`COMMAND_LOOK4CONNECTION`] (`0x99`) to `COMMAND` (`0x23`) starts autonomous DRP toggling.
+    /// Configures autonomous DRP toggling seeded with Sink `Rd` on both CC pins and Default `Rp`.
     pub const DRP_RD: Self = Self {
         drp: true,
         rp_value: RpValue::Default,
@@ -123,90 +106,60 @@ impl RoleControl {
     };
 }
 
-impl From<u8> for RoleControl {
-    fn from(raw: u8) -> Self {
-        Self {
-            drp: (raw & ROLE_CONTROL_DRP_BIT) != 0,
-            rp_value: RpValue::decode(raw >> 4),
-            cc2: CcTermination::decode(raw >> 2),
-            cc1: CcTermination::decode(raw),
-        }
-    }
-}
-
-impl From<RoleControl> for u8 {
-    fn from(role: RoleControl) -> Self {
-        let drp_bit = if role.drp { ROLE_CONTROL_DRP_BIT } else { 0 };
-        drp_bit | ((role.rp_value as u8) << 4) | ((role.cc2 as u8) << 2) | (role.cc1 as u8)
-    }
-}
-
-/// Type-C Configuration Channel (CC) line state sensed on a single CC pin.
+/// Type-C Configuration Channel (CC) line state sensed on a single CC pin, named as in TCPCI
+/// Rev 2.0 Ver 1.3 Table 4-22 (`CC_STATUS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum CcPinState {
-    /// Line is open (`vOpen`), reserved, or invalid while `Looking4Connection` is active.
+    /// `SRC.Open` or `SNK.Open`: nothing sensed, or invalid while `Looking4Connection` is set.
     #[default]
     Open = 0,
-    /// TCPC is presenting `Rd` (Sink) and senses partner `Rp` at Default USB current.
-    RpDefault = 1,
-    /// TCPC is presenting `Rd` (Sink) and senses partner `Rp` at 1.5 A @ 5 V.
-    Rp1a5 = 2,
-    /// TCPC is presenting `Rd` (Sink) and senses partner `Rp` at 3.0 A @ 5 V.
-    Rp3a0 = 3,
-    /// TCPC is presenting `Rp` (Source) and senses cable/accessory `Ra` pull-down (`VCONN`).
+    /// `SNK.Default`: presenting `Rd`, sensing a Source's Rp for Default USB Power.
+    SnkDefault = 1,
+    /// `SNK.Power1.5`: presenting `Rd`, sensing a Source's Rp for 1.5 A.
+    SnkPower1_5 = 2,
+    /// `SNK.Power3.0`: presenting `Rd`, sensing a Source's Rp for 3.0 A.
+    SnkPower3_0 = 3,
+    /// `SRC.Ra`: presenting `Rp`, sensing a cable's or accessory's `Ra`.
     SrcRa = 4,
-    /// TCPC is presenting `Rp` (Source) and senses partner `Rd` pull-down (Sink partner attached).
+    /// `SRC.Rd`: presenting `Rp`, sensing a Sink's `Rd`.
     SrcRd = 5,
 }
 
 impl CcPinState {
-    /// Decodes a 2-bit TCPCI `CC1_STATE` or `CC2_STATE` comparator value given the active local
-    /// [`CcTermination`] on that pin.
-    const fn decode(termination: CcTermination, raw_cc_state: u8) -> Self {
-        match (termination, raw_cc_state & 0b11) {
-            (CcTermination::Rd, 1) => Self::RpDefault,
-            (CcTermination::Rd, 2) => Self::Rp1a5,
-            (CcTermination::Rd, 3) => Self::Rp3a0,
-            (CcTermination::Rp, 1) => Self::SrcRa,
-            (CcTermination::Rp, 2) => Self::SrcRd,
-            _ => Self::Open,
-        }
-    }
-
     /// Returns `true` if the pin senses a Source `Rp` termination while presenting `Rd`.
     pub(crate) const fn is_sink_rp(self) -> bool {
-        matches!(self, Self::RpDefault | Self::Rp1a5 | Self::Rp3a0)
+        matches!(self, Self::SnkDefault | Self::SnkPower1_5 | Self::SnkPower3_0)
     }
 
     /// Returns the partner Source `Rp` current advertisement if this pin senses `Rp*`
     /// while presenting `Rd`.
     pub const fn rp_value(self) -> Option<RpValue> {
         match self {
-            Self::RpDefault => Some(RpValue::Default),
-            Self::Rp1a5 => Some(RpValue::Rp1a5),
-            Self::Rp3a0 => Some(RpValue::Rp3a0),
+            Self::SnkDefault => Some(RpValue::Default),
+            Self::SnkPower1_5 => Some(RpValue::Rp1_5A),
+            Self::SnkPower3_0 => Some(RpValue::Rp3_0A),
             _ => None,
         }
     }
 
     /// Returns `true` if this pin carries an active partner CC termination (`Rp*` or `SrcRd`).
     ///
-    /// [`CcPinState::SrcRa`] indicates an active cable `Ra` (`VCONN`) load rather than the active CC
-    /// signal wire, so it returns `false`.
+    /// [`CcPinState::SrcRa`] indicates an active cable `Ra` (`VCONN`) load rather than the active
+    /// CC signal wire, so it returns `false`.
     const fn is_cc_connected(self) -> bool {
         self.is_sink_rp() || matches!(self, Self::SrcRd)
     }
 
-    /// Returns the static string label for this state (used in Inspect and logs).
+    /// Returns the spec name of this state (used in Inspect and logs).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Open => "Open",
-            Self::RpDefault => "RpDefault",
-            Self::Rp1a5 => "Rp1a5",
-            Self::Rp3a0 => "Rp3a0",
-            Self::SrcRa => "SrcRa",
-            Self::SrcRd => "SrcRd",
+            Self::SnkDefault => "SNK.Default",
+            Self::SnkPower1_5 => "SNK.Power1.5",
+            Self::SnkPower3_0 => "SNK.Power3.0",
+            Self::SrcRa => "SRC.Ra",
+            Self::SrcRd => "SRC.Rd",
         }
     }
 }
@@ -217,15 +170,15 @@ impl fmt::Display for CcPinState {
     }
 }
 
-/// Type-C Accessory Mode detected when both `CC1` and `CC2` are terminated.
+/// Debug Accessory Mode detected when both `CC1` and `CC2` carry a partner termination (USB
+/// Type-C R2.5 Appendix B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Accessory {
-    /// Sink Debug Accessory Mode (`DebugAccessory.SNK`; both `CC1` and `CC2` sense `Rp*`).
-    SinkDebug,
-    /// Source Debug Accessory Mode (both `CC1` and `CC2` sense `SrcRd`).
-    SourceDebug,
-    /// Audio Adapter Accessory Mode (both `CC1` and `CC2` sense `SrcRa`).
-    Audio,
+    /// `DebugAccessory.SNK`: both `CC1` and `CC2` sense `Rp` (a DTS Source).
+    DebugAccessorySnk,
+    /// `UnorientedDebugAccessory.SRC`: both `CC1` and `CC2` sense `Rd` (a DTS Sink).
+    UnorientedDebugAccessorySrc,
 }
 
 /// Type-C port power role resolved from CC line terminations.
@@ -245,57 +198,33 @@ pub struct CcStatus {
     /// Decoded state of the `CC2` pin.
     pub cc2: CcPinState,
     /// Whether the TCPC is actively searching for a connection (`Looking4Connection == 1`).
-    pub looking_for_connection: bool,
+    pub looking4connection: bool,
 }
 
 impl CcStatus {
     /// Port is actively searching / DRP toggling (`Looking4Connection == 1`, `CC1 = Open`,
     /// `CC2 = Open`).
-    pub const LOOKING_FOR_CONNECTION: Self =
-        Self { cc1: CcPinState::Open, cc2: CcPinState::Open, looking_for_connection: true };
+    pub const LOOKING4CONNECTION: Self =
+        Self { cc1: CcPinState::Open, cc2: CcPinState::Open, looking4connection: true };
 
-    /// Creates a settled (`looking_for_connection = false`) [`CcStatus`] snapshot with `cc1` and
+    /// Creates a settled (`looking4connection = false`) [`CcStatus`] snapshot with `cc1` and
     /// `cc2`.
     pub const fn new(cc1: CcPinState, cc2: CcPinState) -> Self {
-        Self { cc1, cc2, looking_for_connection: false }
+        Self { cc1, cc2, looking4connection: false }
     }
 
-    /// Decodes a [`CcStatus`] from a raw TCPCI `CC_STATUS` (`0x1D`) byte and [`RoleControl`]
-    /// (`0x1A`), handling both autonomous DRP (`DRP == 1`, using `ConnectResult`) and static
-    /// `ROLE_CONTROL` pin configurations (`DRP == 0`, using `CC1`/`CC2` directly).
-    ///
-    /// While `Looking4Connection` (bit 5) is `1`, returns [`Self::LOOKING_FOR_CONNECTION`].
-    pub const fn from_tcpci(raw_cc_status: u8, role_control: RoleControl) -> Self {
-        if (raw_cc_status & CC_STATUS_LOOKING4CONN_BIT) != 0 {
-            return Self::LOOKING_FOR_CONNECTION;
-        }
-        let (cc1_term, cc2_term) = if role_control.drp {
-            let term = if (raw_cc_status & CC_STATUS_CONNECT_RESULT_BIT) != 0 {
-                CcTermination::Rd
-            } else {
-                CcTermination::Rp
-            };
-            (term, term)
-        } else {
-            (role_control.cc1, role_control.cc2)
-        };
-        Self::new(
-            CcPinState::decode(cc1_term, raw_cc_status),
-            CcPinState::decode(cc2_term, raw_cc_status >> 2),
-        )
-    }
-
-    /// Returns the [`Accessory`] mode indicated when both `CC1` and `CC2` carry a dual-pin
-    /// accessory termination (`Rp/Rp` => [`Accessory::SinkDebug`], `SrcRd/SrcRd` =>
-    /// [`Accessory::SourceDebug`], `SrcRa/SrcRa` => [`Accessory::Audio`]), or `None` otherwise.
+    /// Returns the [`Accessory`] indicated when both `CC1` and `CC2` carry a partner termination
+    /// (`Rp/Rp` => [`Accessory::DebugAccessorySnk`], `SRC.Rd/SRC.Rd` =>
+    /// [`Accessory::UnorientedDebugAccessorySrc`]), or `None` otherwise.
     pub const fn accessory(self) -> Option<Accessory> {
-        if self.looking_for_connection {
+        if self.looking4connection {
             return None;
         }
         match (self.cc1, self.cc2) {
-            (cc1, cc2) if cc1.is_sink_rp() && cc2.is_sink_rp() => Some(Accessory::SinkDebug),
-            (CcPinState::SrcRd, CcPinState::SrcRd) => Some(Accessory::SourceDebug),
-            (CcPinState::SrcRa, CcPinState::SrcRa) => Some(Accessory::Audio),
+            (cc1, cc2) if cc1.is_sink_rp() && cc2.is_sink_rp() => {
+                Some(Accessory::DebugAccessorySnk)
+            }
+            (CcPinState::SrcRd, CcPinState::SrcRd) => Some(Accessory::UnorientedDebugAccessorySrc),
             _ => None,
         }
     }
@@ -303,13 +232,13 @@ impl CcStatus {
     /// Resolves the port's [`PowerRole`] if a supported partner termination is present.
     ///
     /// - Returns `Some(PowerRole::Sink)` when one CC pin senses `Rp*` and the other is `Open`, or
-    ///   when both CC pins sense `Rp*` ([`Accessory::SinkDebug`]).
+    ///   when both CC pins sense `Rp*` ([`Accessory::DebugAccessorySnk`]).
     /// - Returns `Some(PowerRole::Source)` when one CC pin senses `SrcRd` and the other is `Open`
     ///   or `SrcRa`.
     /// - Returns `None` when disconnected, searching, sensing invalid mixed terminations, or
-    ///   sensing [`Accessory::SourceDebug`] / [`Accessory::Audio`].
+    ///   sensing [`Accessory::UnorientedDebugAccessorySrc`] or `SRC.Ra/SRC.Ra`.
     pub const fn power_role(self) -> Option<PowerRole> {
-        if self.looking_for_connection {
+        if self.looking4connection {
             return None;
         }
         match (self.cc1, self.cc2) {
@@ -319,9 +248,9 @@ impl CcStatus {
             (cc1, cc2) if cc1.is_sink_rp() && cc2.is_sink_rp() => Some(PowerRole::Sink),
             (CcPinState::SrcRd, CcPinState::Open | CcPinState::SrcRa)
             | (CcPinState::Open | CcPinState::SrcRa, CcPinState::SrcRd) => Some(PowerRole::Source),
-            // TODO(https://fxbug.dev/575661321): Support SourceDebug (dual SrcRd) and Audio
-            // (dual SrcRa) accessory modes.
-            (CcPinState::SrcRd, CcPinState::SrcRd) | (CcPinState::SrcRa, CcPinState::SrcRa) => None,
+            // TODO(https://fxbug.dev/575661321): Support `UnorientedDebugAccessory.SRC`
+            // (`SRC.Rd/SRC.Rd`). `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` but never attaches (R2.5
+            // §4.5.2.2.7.2, §4.5.2.2.8.2).
             _ => None,
         }
     }
@@ -332,16 +261,33 @@ impl CcStatus {
         self,
         sink_debug_accessory_mode: bool,
     ) -> Option<PowerRole> {
-        if !sink_debug_accessory_mode && matches!(self.accessory(), Some(Accessory::SinkDebug)) {
+        if !sink_debug_accessory_mode
+            && matches!(self.accessory(), Some(Accessory::DebugAccessorySnk))
+        {
             None
         } else {
             self.power_role()
         }
     }
 
+    /// Returns `true` if both CC pins sense `SRC.Ra`, which enters `AttachWait.SRC` without a
+    /// path to `Attached.SRC` (R2.5 §4.5.2.2.7.2).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by Machine::transition once wired to the async runner")
+    )]
+    pub(crate) const fn is_ra_ra(self) -> bool {
+        !self.looking4connection
+            && matches!((self.cc1, self.cc2), (CcPinState::SrcRa, CcPinState::SrcRa))
+    }
+
     /// Returns `true` if `self` and `other` resolve to the same [`PowerRole`] and the exact same
-    /// set of CC signal wires (`CC1`, `CC2`, or both for [`Accessory::SinkDebug`]) remain
+    /// set of CC signal wires (`CC1`, `CC2`, or both for [`Accessory::DebugAccessorySnk`]) remain
     /// connected across both snapshots.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by Machine::transition once wired to the async runner")
+    )]
     pub(crate) const fn shares_connected_cc_pin(self, other: Self) -> bool {
         matches!(
             (self.power_role(), other.power_role()),
@@ -351,17 +297,44 @@ impl CcStatus {
             && self.cc2.is_cc_connected() == other.cc2.is_cc_connected()
     }
 
-    /// Returns the partner Source's advertised `Rp` current level when attached as a Sink (or
-    /// oriented Sink Debug Accessory, USB Type-C Rel 2.4 §4.6.2.1 Table 4-38 & §B.2.4.1.2), or
-    /// `None` if unattached, acting as a Source, or attached to an unoriented Debug Accessory.
+    /// Returns `true` if a Source attached with `committed` has not seen `SRC.Open` on its single
+    /// monitored CC pin (USB Type-C R2.5 §4.5.2.2.9.1–2).
+    ///
+    /// Without VCONN, only the connected CC pin from `committed` is monitored; terminations on the
+    /// unmonitored pin or `SRC.Ra` on the monitored pin do not detach VBUS.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by Machine::transition once wired to the async runner")
+    )]
+    pub(crate) const fn keeps_attached_source(self, committed: Self) -> bool {
+        let monitored = match (committed.cc1, committed.cc2) {
+            (CcPinState::SrcRd, CcPinState::Open | CcPinState::SrcRa) => self.cc1,
+            (CcPinState::Open | CcPinState::SrcRa, CcPinState::SrcRd) => self.cc2,
+            _ => return false,
+        };
+        !self.looking4connection && matches!(monitored, CcPinState::SrcRd | CcPinState::SrcRa)
+    }
+
+    /// Returns the current a Sink may draw from the partner Source's `Rp` (USB Type-C R2.5
+    /// §4.6.2.1), or `None` if not attached as a Sink.
+    ///
+    /// A DTS Source (`Rp/Rp`) encodes its current in the pair of `Rp` values (R2.5 §B.2.4.2.1
+    /// Table B-2); any other pair means Default USB Power (§B.2.4.2.2.1).
     pub const fn sink_rp_level(self) -> Option<RpValue> {
         if !matches!(self.power_role(), Some(PowerRole::Sink)) {
             return None;
         }
-        match self.orientation() {
-            Some(Orientation::Normal) => self.cc1.rp_value(),
-            Some(Orientation::Reverse) => self.cc2.rp_value(),
-            _ => None,
+        match (self.cc1.rp_value(), self.cc2.rp_value()) {
+            (Some(cc1), Some(cc2)) => {
+                let (stronger, weaker) =
+                    if (cc1 as u8) >= (cc2 as u8) { (cc1, cc2) } else { (cc2, cc1) };
+                Some(match (stronger, weaker) {
+                    (RpValue::Rp1_5A, RpValue::Default) => RpValue::Rp1_5A,
+                    (RpValue::Rp3_0A, RpValue::Default) => RpValue::Rp3_0A,
+                    _ => RpValue::Default,
+                })
+            }
+            (rp, None) | (None, rp) => rp,
         }
     }
 
@@ -369,9 +342,9 @@ impl CcStatus {
     ///
     /// - For a standard Sink or Source connection, the pin carrying `Rp*` or `SrcRd` determines
     ///   orientation (`CC1 => Normal`, `CC2 => Reverse`).
-    /// - For an oriented Sink Debug Accessory (`Rp*` on both pins with `CC1 != CC2`), the pin with
+    /// - For an oriented `DebugAccessory.SNK` (`Rp` on both pins with `CC1 != CC2`), the pin with
     ///   the stronger `Rp` termination determines orientation (`CC1 > CC2 => Normal`,
-    ///   `CC2 > CC1 => Reverse`); equal `Rp` values resolve to `None`.
+    ///   `CC2 > CC1 => Reverse`, R2.5 §B.2.6.1.1); equal `Rp` values resolve to `None`.
     pub const fn orientation(self) -> Option<Orientation> {
         if self.power_role().is_none() {
             return None;

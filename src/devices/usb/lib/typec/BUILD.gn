@@ -16,6 +16,7 @@ rustc_library("typec") {
     "src/state.rs",
     "src/tests/cc.rs",
     "src/tests/mod.rs",
+    "src/tests/spec.rs",
     "src/tests/state.rs",
     "src/typec.rs",
   ]
@@ -47,5 +48,10 @@ fuchsia_unittest_package("typec-tests") {
 
 group("tests") {
   testonly = true
-  deps = [ ":typec-tests" ]
+  deps = [
+    # Compile the non-test rlib before in-tree callers land so `not(test)` lints
+    # stay checked.
+    ":typec",
+    ":typec-tests",
+  ]
 }
