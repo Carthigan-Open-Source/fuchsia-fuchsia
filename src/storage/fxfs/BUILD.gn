@@ -396,6 +396,7 @@ group("tests") {
     "//src/storage/fxfs/remote_volume:tests",
     "//src/storage/fxfs/test:tests",
     "//src/storage/fxfs/tools:tests",
+    "//src/storage/fxfs/transaction_fifo:tests",
     "//src/storage/fxfs/unicode:tests",
   ]
 }
