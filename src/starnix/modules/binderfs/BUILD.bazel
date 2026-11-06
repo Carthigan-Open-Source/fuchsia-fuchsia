@@ -24,6 +24,7 @@ rustc_library(
     name = "binderfs",
     srcs = [
         "binder.rs",
+        "binder_thread_channel.rs",
         "fs.rs",
         "lib.rs",
         "objects.rs",

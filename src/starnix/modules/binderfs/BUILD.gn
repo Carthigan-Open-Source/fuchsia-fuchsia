@@ -66,6 +66,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_library("binderfs") {
   sources = [
     "binder.rs",
+    "binder_thread_channel.rs",
     "fs.rs",
     "lib.rs",
     "objects.rs",
@@ -121,6 +122,7 @@ if (is_fuchsia) {
   rustc_test("binderfs_test") {
     sources = [
       "binder.rs",
+      "binder_thread_channel.rs",
       "fs.rs",
       "lib.rs",
       "objects.rs",
