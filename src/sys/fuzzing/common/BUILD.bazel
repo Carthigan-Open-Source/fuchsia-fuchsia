@@ -69,6 +69,7 @@ fx_cc_library(
     visibility = ["//src/sys:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_hlcpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
@@ -220,6 +221,7 @@ fx_test_component(
 fx_test_component(
     name = "error-unittests",
     compiled_manifest = ":error-unittests-manifest",
+    test_type = "system",
     visibility = ["//visibility:private"],
     deps = [
         # GN packages the echo executable directly; Bazel wraps it in an

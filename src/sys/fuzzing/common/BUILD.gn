@@ -87,6 +87,7 @@ if (is_fuchsia) {
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
+      "//sdk/fidl/fuchsia.process:fuchsia.process_hlcpp",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
@@ -217,6 +218,7 @@ fuchsia_test_component("unittests") {
 
 fuchsia_test_component("error-unittests") {
   cm_label = ":error-unittests-manifest"
+  test_type = "system"
   visibility = [ ":*" ]
   deps = [
     ":error-unittests-bin_packaged_bin",

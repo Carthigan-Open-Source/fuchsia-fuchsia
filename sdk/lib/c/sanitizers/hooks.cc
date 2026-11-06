@@ -18,17 +18,19 @@ __WEAK __EXPORT void __sanitizer_startup_hook(int argc, char** argv, char** envp
 __WEAK __EXPORT void* __sanitizer_before_thread_create_hook(thrd_t thread, bool detached,
                                                             const char* name, void* stack_base,
                                                             size_t stack_size) {
-  return NULL;
+  return nullptr;
 }
 
 __WEAK __EXPORT void __sanitizer_thread_create_hook(void* hook, thrd_t th, int error) {
-  assert(hook == NULL);
+  assert(hook == nullptr);
 }
 
 __WEAK __EXPORT void __sanitizer_thread_start_hook(void* hook, thrd_t self) {
-  assert(hook == NULL);
+  assert(hook == nullptr);
 }
 
-__WEAK __EXPORT void __sanitizer_thread_exit_hook(void* hook, thrd_t self) { assert(hook == NULL); }
+__WEAK __EXPORT void __sanitizer_thread_exit_hook(void* hook, thrd_t self) {
+  assert(hook == nullptr);
+}
 
 __WEAK __EXPORT int __sanitizer_process_exit_hook(int status) { return status; }

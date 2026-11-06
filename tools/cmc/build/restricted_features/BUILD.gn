@@ -94,3 +94,15 @@ group("enable_allow_non_hermetic_packages_feature") {
 group("restrict_test_type_in_facets") {
   # Available to all components in fuchsia.git
 }
+
+# The allowlist of fuzzer components that can specify `fuchsia.test` type in
+# facets (omitting the "restrict_test_type_in_facets" feature in CML).
+group("allow_test_type_in_facets") {
+  visibility = [
+    "//src/starnix/kernel/fuzzers:*",
+    "//src/starnix/modules:*",
+    "//src/starnix/modules/binderfs:*",
+    "//src/starnix/modules/device_mapper:*",
+    "//src/starnix/modules/fuse:*",
+  ]
+}
