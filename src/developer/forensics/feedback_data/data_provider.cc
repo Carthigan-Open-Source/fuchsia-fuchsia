@@ -66,6 +66,16 @@ std::map<std::string, std::string> IntoSnapshotFiles(
   return snapshot_files;
 }
 
+fuchsia_feedback::Attachment ToSnapshotAttachment(fsl::SizedVmo archive) {
+  return fuchsia_feedback::Attachment{{
+      .key = kSnapshotFilename,
+      .value = fuchsia_mem::Buffer{{
+          .vmo = std::move(archive.vmo()),
+          .size = archive.size(),
+      }},
+  }};
+}
+
 }  // namespace
 
 DataProvider::DataProvider(async_dispatcher_t* dispatcher,
@@ -152,13 +162,7 @@ void DataProvider::GetSnapshot(GetSnapshotRequest& request, GetSnapshotCompleter
                           if (file_server.is_valid()) {
                             ServeArchive(std::move(archive), std::move(file_server));
                           } else {
-                            snapshot.archive(fuchsia_feedback::Attachment{{
-                                .key = kSnapshotFilename,
-                                .value = fuchsia_mem::Buffer{{
-                                    .vmo = std::move(archive.vmo()),
-                                    .size = archive.size(),
-                                }},
-                            }});
+                            snapshot.archive(ToSnapshotAttachment(std::move(archive)));
                           }
                         }
 
@@ -171,8 +175,7 @@ void DataProvider::GetSnapshotInternal(zx::duration timeout, const std::string& 
   GetSnapshotInternal(timeout, uuid,
                       [callback = std::move(callback)](const feedback::Annotations& annotations,
                                                        fsl::SizedVmo archive) mutable {
-                        callback(annotations, {.key = kSnapshotFilename,
-                                               .value = std::move(archive).ToTransport()});
+                        callback(annotations, ToSnapshotAttachment(std::move(archive)));
                       });
 }
 

@@ -313,6 +313,7 @@ source_set("snapshot") {
   ]
 
   public_deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/feedback/annotations",
     "//src/developer/forensics/utils:sized_data",
   ]
@@ -335,6 +336,7 @@ source_set("snapshot_collector") {
     ":constants",
     ":queue",
     ":store",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/async",
     "//sdk/lib/fit-promise",
     "//sdk/lib/sys/cpp",
@@ -372,6 +374,7 @@ source_set("store") {
     ":log_tags",
     ":report",
     ":report_id",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/crash_reports/info",
     "//src/developer/forensics/utils:storage_size",
   ]

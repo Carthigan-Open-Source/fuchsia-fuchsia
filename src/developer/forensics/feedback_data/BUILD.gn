@@ -28,7 +28,6 @@ source_set("data_provider") {
     ":inspect_budget",
     ":metadata",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/sys/cpp",
@@ -44,6 +43,7 @@ source_set("data_provider") {
   deps = [
     ":constants",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_hlcpp_conversion",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
     "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/utils:archive",

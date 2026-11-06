@@ -6,7 +6,6 @@
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_DATA_PROVIDER_H_
 
 #include <fidl/fuchsia.feedback/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fpromise/promise.h>
@@ -52,7 +51,7 @@ class DataProviderInternal {
   virtual ~DataProviderInternal() = default;
 
   using GetSnapshotInternalCallback =
-      fit::callback<void(feedback::Annotations, fuchsia::feedback::Attachment)>;
+      fit::callback<void(feedback::Annotations, fuchsia_feedback::Attachment)>;
   virtual void GetSnapshotInternal(zx::duration timeout, const std::string& uuid,
                                    GetSnapshotInternalCallback callback) = 0;
 };

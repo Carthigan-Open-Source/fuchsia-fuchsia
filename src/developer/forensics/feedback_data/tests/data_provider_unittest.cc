@@ -130,13 +130,13 @@ class DataProviderTest : public UnitTestFixture {
     return snapshot;
   }
 
-  std::pair<feedback::Annotations, fuchsia::feedback::Attachment> GetSnapshotInternal(
+  std::pair<feedback::Annotations, fuchsia_feedback::Attachment> GetSnapshotInternal(
       const std::string& uuid = uuid::Generate(),
       zx::duration snapshot_flow_duration = kDefaultSnapshotFlowDuration) {
     FX_CHECK(data_provider_);
 
     feedback::Annotations annotations;
-    fuchsia::feedback::Attachment archive;
+    fuchsia_feedback::Attachment archive;
 
     // We can set |clock_|'s start and end times because the call to start the timer happens
     // independently of the loop while the call to end it happens in a task that is posted on the
@@ -146,7 +146,7 @@ class DataProviderTest : public UnitTestFixture {
     data_provider_->GetSnapshotInternal(
         kDefaultDataTimeout, uuid,
         [&annotations, &archive](feedback::Annotations resultAnnotations,
-                                 fuchsia::feedback::Attachment resultArchive) {
+                                 fuchsia_feedback::Attachment resultArchive) {
           annotations = std::move(resultAnnotations);
           archive = std::move(resultArchive);
         });
@@ -160,12 +160,15 @@ class DataProviderTest : public UnitTestFixture {
   std::map<std::string, std::string> UnpackSnapshot(const Snapshot& snapshot) {
     FX_CHECK(snapshot.archive().has_value());
     FX_CHECK(snapshot.archive()->key() == kSnapshotFilename);
+    return UnpackArchive(*snapshot.archive());
+  }
+
+  std::map<std::string, std::string> UnpackArchive(const fuchsia_feedback::Attachment& archive) {
     std::map<std::string, std::string> unpacked_attachments;
-    fuchsia::mem::Buffer archive;
-    FX_CHECK(snapshot.archive()->value().vmo().duplicate(ZX_RIGHT_SAME_RIGHTS, &archive.vmo) ==
-             ZX_OK);
-    archive.size = snapshot.archive()->value().size();
-    FX_CHECK(Unpack(archive, &unpacked_attachments));
+    fuchsia::mem::Buffer buffer;
+    FX_CHECK(archive.value().vmo().duplicate(ZX_RIGHT_SAME_RIGHTS, &buffer.vmo) == ZX_OK);
+    buffer.size = archive.value().size();
+    FX_CHECK(Unpack(buffer, &unpacked_attachments));
     return unpacked_attachments;
   }
 
@@ -406,7 +409,7 @@ TEST_F(DataProviderTest, GetSnapshotUnfilteredAnnotations_ReturnsFilledArchive) 
   SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/{});
 
   auto [annotations, archive] = GetSnapshotInternal();
-  EXPECT_TRUE(archive.value.size > 0u);
+  EXPECT_TRUE(archive.value().size() > 0u);
 }
 
 TEST_F(DataProviderTest, GetSnapshot_Timeout) {
@@ -431,12 +434,12 @@ TEST_F(DataProviderTest, GetSnapshot_Timeout) {
                     });
 
   feedback::Annotations annotations;
-  fuchsia::feedback::Attachment archive;
+  fuchsia_feedback::Attachment archive;
 
   data_provider_->GetSnapshotInternal(
       zx::sec(1), uuid::Generate(),
       [&annotations, &archive](feedback::Annotations result_annotations,
-                               fuchsia::feedback::Attachment result_archive) {
+                               fuchsia_feedback::Attachment result_archive) {
         annotations = std::move(result_annotations);
         archive = std::move(result_archive);
       });
@@ -444,10 +447,9 @@ TEST_F(DataProviderTest, GetSnapshot_Timeout) {
   provider_successful.CompleteSuccessfully(kSuccessValue);
   RunLoopFor(zx::sec(5));
 
-  ASSERT_TRUE(archive.value.size > 0u);
+  ASSERT_TRUE(archive.value().size() > 0u);
 
-  std::map<std::string, std::string> unpacked_attachments;
-  FX_CHECK(Unpack(archive.value, &unpacked_attachments));
+  std::map<std::string, std::string> unpacked_attachments = UnpackArchive(archive);
 
   // There should be |kAttachmentMetadata|, |kSuccessFile| and |kTimeoutFile| attachments present in
   // the snapshot.
@@ -463,10 +465,9 @@ TEST_F(DataProviderTest, GetSnapshotInternalUsesUuid) {
   SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/{});
   const auto [annotations, archive] = GetSnapshotInternal("test-uuid");
 
-  ASSERT_TRUE(archive.value.size > 0u);
+  ASSERT_TRUE(archive.value().size() > 0u);
 
-  std::map<std::string, std::string> unpacked_attachments;
-  FX_CHECK(Unpack(archive.value, &unpacked_attachments));
+  std::map<std::string, std::string> unpacked_attachments = UnpackArchive(archive);
 
   EXPECT_NE(unpacked_attachments.find(kAttachmentMetadata), unpacked_attachments.end());
   EXPECT_TRUE(cpp23::contains(unpacked_attachments[kAttachmentMetadata],
