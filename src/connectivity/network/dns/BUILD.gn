@@ -189,6 +189,7 @@ rustc_test("lib_test") {
          [
            "//src/connectivity/lib/net-declare",
            "//src/lib/fuchsia",
+           "//third_party/rust_crates:hickory-proto",
          ]
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
   output_name = "dns_lib_test"

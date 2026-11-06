@@ -42,5 +42,6 @@ rustc_test(
     deps = [
         "//src/connectivity/lib/net-declare",
         "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:hickory-proto",
     ],
 )
