@@ -5,6 +5,8 @@
 import("//build/components.gni")
 import("//src/lib/testing/expectation/preprocess/preprocess.gni")
 
+# LINT.IfChange
+
 # Declares a test expectations JSON5 file target.
 #
 # Parameters
@@ -310,3 +312,7 @@ template("fuchsia_test_component_with_expectations") {
     }
   }
 }
+# LINT.ThenChange(
+#   //src/lib/testing/expectation/rules/fx_expectations.bzl,
+#   //src/lib/testing/expectation/rules/fx_test_component_with_expectations.bzl
+# )
