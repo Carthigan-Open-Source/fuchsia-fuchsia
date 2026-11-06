@@ -1113,6 +1113,23 @@ kernel.scheduler.variable-demand-placement is disabled.
 
 TODO(https://fxbug.dev/448195120): Remove once enabled by default.
 
+### kernel.scheduler.variable-demand-reservation=\<bool\>
+
+**Default:** `false`
+
+When enabled, together with kernel.power.rppm, the estimated (variable) bandwidth
+demand of a fair thread remains reserved on the CPU it blocked on for one fair
+period after it blocks, instead of being withdrawn immediately. A thread that
+runs periodically therefore finds the CPU's processing rate still provisioned
+for it when its next job begins, rather than having the rate drop between jobs
+and ramp again after it wakes. A reservation is withdrawn when the thread wakes
+on the same CPU, where its demand is counted again directly; one left on a
+different CPU expires on its own.
+
+When disabled, variable demand is withdrawn as soon as the thread blocks.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+
 ### kernel.ubsan.action=\[oops | panic\]
 
 **Default:** `panic`
