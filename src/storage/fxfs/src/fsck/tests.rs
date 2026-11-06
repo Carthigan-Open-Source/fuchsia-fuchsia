@@ -4131,7 +4131,7 @@ async fn test_empty_volume() {
             file.object_id()
         };
         let mut transaction = root_directory
-            .acquire_context_for_replace(None, "child_file", true)
+            .acquire_context_for_replace(None, "child_file", true, &[])
             .await
             .expect("acquire_context_for_replace failed")
             .transaction;

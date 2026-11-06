@@ -644,6 +644,16 @@
     },
     {
         "kind": "protocol/member",
+        "name": "fuchsia.io/File.DeprecatedLinkInto",
+        "strictness": "strict",
+        "ordinal": "6121399674497678964",
+        "direction": "two_way",
+        "request": "fuchsia.io/LinkableDeprecatedLinkIntoRequest",
+        "response": "fuchsia.io/Linkable_DeprecatedLinkInto_Response",
+        "error": "int32"
+    },
+    {
+        "kind": "protocol/member",
         "name": "fuchsia.io/File.Describe",
         "strictness": "strict",
         "ordinal": "7545125870053689020",
@@ -701,8 +711,8 @@
     {
         "kind": "protocol/member",
         "name": "fuchsia.io/File.LinkInto",
-        "strictness": "strict",
-        "ordinal": "6121399674497678964",
+        "strictness": "flexible",
+        "ordinal": "4956564011128355617",
         "direction": "two_way",
         "request": "fuchsia.io/LinkableLinkIntoRequest",
         "response": "fuchsia.io/Linkable_LinkInto_Response",
@@ -1254,10 +1264,41 @@
         "name": "fuchsia.io/ImmutableNodeAttributes"
     },
     {
+        "kind": "bits/member",
+        "name": "fuchsia.io/LinkIntoFlags.REPLACE_EXISTING",
+        "value": "1"
+    },
+    {
+        "kind": "bits",
+        "name": "fuchsia.io/LinkIntoFlags",
+        "strictness": "flexible",
+        "type": "uint64"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.io/LinkIntoOptions.flags",
+        "ordinal": "1",
+        "type": "fuchsia.io/LinkIntoFlags"
+    },
+    {
+        "kind": "table",
+        "name": "fuchsia.io/LinkIntoOptions"
+    },
+    {
         "kind": "protocol/member",
-        "name": "fuchsia.io/Linkable.LinkInto",
+        "name": "fuchsia.io/Linkable.DeprecatedLinkInto",
         "strictness": "strict",
         "ordinal": "6121399674497678964",
+        "direction": "two_way",
+        "request": "fuchsia.io/LinkableDeprecatedLinkIntoRequest",
+        "response": "fuchsia.io/Linkable_DeprecatedLinkInto_Response",
+        "error": "int32"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.io/Linkable.LinkInto",
+        "strictness": "flexible",
+        "ordinal": "4956564011128355617",
         "direction": "two_way",
         "request": "fuchsia.io/LinkableLinkIntoRequest",
         "response": "fuchsia.io/Linkable_LinkInto_Response",
@@ -1266,8 +1307,25 @@
     {
         "kind": "protocol",
         "name": "fuchsia.io/Linkable",
-        "openness": "closed",
+        "openness": "open",
         "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.io/LinkableDeprecatedLinkIntoRequest.dst",
+        "ordinal": "2",
+        "type": "string:255"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.io/LinkableDeprecatedLinkIntoRequest.dst_parent_token",
+        "ordinal": "1",
+        "type": "zx/Handle:EVENT"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.io/LinkableDeprecatedLinkIntoRequest",
+        "resourceness": "resource"
     },
     {
         "kind": "struct/member",
@@ -1280,6 +1338,12 @@
         "name": "fuchsia.io/LinkableLinkIntoRequest.dst_parent_token",
         "ordinal": "1",
         "type": "zx/Handle:EVENT"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.io/LinkableLinkIntoRequest.options",
+        "ordinal": "3",
+        "type": "fuchsia.io/LinkIntoOptions"
     },
     {
         "kind": "struct",
@@ -2178,6 +2242,16 @@
     },
     {
         "kind": "protocol/member",
+        "name": "fuchsia.io/Symlink.DeprecatedLinkInto",
+        "strictness": "strict",
+        "ordinal": "6121399674497678964",
+        "direction": "two_way",
+        "request": "fuchsia.io/LinkableDeprecatedLinkIntoRequest",
+        "response": "fuchsia.io/Linkable_DeprecatedLinkInto_Response",
+        "error": "int32"
+    },
+    {
+        "kind": "protocol/member",
         "name": "fuchsia.io/Symlink.Describe",
         "strictness": "flexible",
         "ordinal": "8371117097481679347",
@@ -2225,8 +2299,8 @@
     {
         "kind": "protocol/member",
         "name": "fuchsia.io/Symlink.LinkInto",
-        "strictness": "strict",
-        "ordinal": "6121399674497678964",
+        "strictness": "flexible",
+        "ordinal": "4956564011128355617",
         "direction": "two_way",
         "request": "fuchsia.io/LinkableLinkIntoRequest",
         "response": "fuchsia.io/Linkable_LinkInto_Response",

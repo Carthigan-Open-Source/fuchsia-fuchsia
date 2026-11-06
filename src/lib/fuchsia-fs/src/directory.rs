@@ -127,7 +127,7 @@ mod fuchsia {
             let (status, token) = dir.deprecated_get_token().await.map_err(WriteError::Fidl)?;
             zx::ok(status).map_err(WriteError::Link)?;
             let token = zx::Event::from(token.unwrap());
-            tmp.link_into(token, &tmp_filename)
+            tmp.link_into(token, &tmp_filename, &fio::LinkIntoOptions::default())
                 .await
                 .map_err(WriteError::Fidl)?
                 .map_err(|s| WriteError::Link(zx::Status::err_from_raw(s)))?;

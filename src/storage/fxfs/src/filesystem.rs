@@ -1778,7 +1778,7 @@ mod tests {
             std::mem::drop(object);
 
             let mut transaction = root_directory
-                .acquire_context_for_replace(None, "test", true)
+                .acquire_context_for_replace(None, "test", true, &[])
                 .await
                 .expect("acquire_context_for_replace failed")
                 .transaction;

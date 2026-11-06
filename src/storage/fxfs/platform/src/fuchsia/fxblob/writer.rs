@@ -466,7 +466,7 @@ impl DeliveryBlobWriter {
         let mut transaction = dir
             .directory()
             .directory()
-            .acquire_context_for_replace(None, &name, false)
+            .acquire_context_for_replace(None, &name, false, &[])
             .await
             .context("Failed to acquire context for replacement.")?
             .transaction;

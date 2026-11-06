@@ -67,6 +67,9 @@ type HarnessConfig = struct {
     /// Supports unnamed temporary files.
     supports_unnamed_temporary_file bool;
 
+    /// Supports LinkInto with REPLACE_EXISTING.
+    supports_link_into_replace_existing bool;
+
     /// Supports extended attributes (xattrs).
     supports_xattrs bool;
 

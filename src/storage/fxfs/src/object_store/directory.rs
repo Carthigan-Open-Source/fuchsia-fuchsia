@@ -432,6 +432,7 @@ impl<S: HandleOwner> Directory<S> {
         src: Option<(&Directory<S>, &str)>,
         dst: &str,
         borrow_metadata_space: bool,
+        extra_keys: &[LockKey],
     ) -> Result<ReplaceContext<'_>, Error> {
         // Since we don't know the child object ID until we've looked up the child, we need to loop
         // until we have acquired a lock on a child whose ID is the same as it was in the last
@@ -447,10 +448,13 @@ impl<S: HandleOwner> Directory<S> {
         let fs = store.filesystem();
         let mut child_object_id = INVALID_OBJECT_ID;
         let mut src_object_id = src.map(|_| INVALID_OBJECT_ID);
-        let mut lock_keys = LockKeys::with_capacity(4);
+        let mut lock_keys = LockKeys::with_capacity(4 + extra_keys.len());
         lock_keys.push(LockKey::object(store.store_object_id(), self.object_id()));
+        for key in extra_keys {
+            lock_keys.push(key.clone());
+        }
         loop {
-            lock_keys.truncate(1);
+            lock_keys.truncate(1 + extra_keys.len());
             if let Some(src) = src {
                 lock_keys.push(LockKey::object(store.store_object_id(), src.0.object_id()));
                 if let Some(src_object_id) = src_object_id {
@@ -460,7 +464,8 @@ impl<S: HandleOwner> Directory<S> {
                 }
             }
             if child_object_id != INVALID_OBJECT_ID {
-                lock_keys.push(LockKey::object(store.store_object_id(), child_object_id));
+                let key = LockKey::object(store.store_object_id(), child_object_id);
+                lock_keys.push(key);
             };
             let truncate_guard = if child_object_id != INVALID_OBJECT_ID {
                 Some(fs.truncate_guard_owned(store.store_object_id(), child_object_id).await)

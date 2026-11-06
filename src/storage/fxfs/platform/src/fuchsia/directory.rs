@@ -19,7 +19,7 @@ use futures::future::BoxFuture;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{SyncOptions, TruncateGuard};
 use fxfs::log::*;
-use fxfs::object_store::directory::{self, ReplacedChild};
+use fxfs::object_store::directory::{self, ReplaceContext, ReplacedChild};
 use fxfs::object_store::transaction::{
     LockKey, Options, ReservationOptions, Transaction, lock_keys,
 };
@@ -385,38 +385,22 @@ impl FxDirectory {
 
     pub(crate) async fn link_object(
         &self,
-        mut transaction: Transaction<'_>,
+        transaction: Transaction<'_>,
         name: &str,
         source_id: u64,
         kind: ObjectDescriptor,
     ) -> Result<(), zx::Status> {
-        let store = self.store();
-        if self.is_deleted() {
-            return Err(zx::Status::ACCESS_DENIED);
-        }
-        if self.directory.lookup(&name).await.map_err(map_to_status)?.is_some() {
-            return Err(zx::Status::ALREADY_EXISTS);
-        }
-        self.directory
-            .insert_child(&mut transaction, &name, source_id, kind.clone())
-            .await
-            .map_err(map_to_status)?;
-        store.adjust_refs(&mut transaction, source_id, 1).await.map_err(map_to_status)?;
-        transaction
-            .commit_with_callback(|_| self.did_add(&name, None))
-            .await
-            .map_err(map_to_status)?;
-        Ok(())
+        self.link_object_into(transaction, name, source_id, kind, false, || {}).await
     }
 
-    // Move graveyard object out from the graveyard and link it to this path. We only expect to do
-    // this when linking an unnamed temporary file for the first time.
-    pub(crate) async fn link_graveyard_object<F>(
+    // Links an object into this directory without overwriting an existing entry.
+    pub(crate) async fn link_object_into<F>(
         &self,
         mut transaction: Transaction<'_>,
         name: &str,
         source_id: u64,
         kind: ObjectDescriptor,
+        is_unnamed_temporary: bool,
         transaction_callback: F,
     ) -> Result<(), zx::Status>
     where
@@ -429,13 +413,18 @@ impl FxDirectory {
         if self.directory.lookup(&name).await.map_err(map_to_status)?.is_some() {
             return Err(zx::Status::ALREADY_EXISTS);
         }
-        // Move object out from the graveyard and place into record. As we are moving the object
-        // from one record to the other, the reference count should stay the same.
-        store.remove_from_graveyard(&mut transaction, source_id);
         self.directory
             .insert_child(&mut transaction, &name, source_id, kind.clone())
             .await
             .map_err(map_to_status)?;
+        if is_unnamed_temporary {
+            // Move object out from the graveyard and place into dir. Since we are moving the
+            // object from the graveyard directly to this directory, the reference count remains
+            // unchanged.
+            store.remove_from_graveyard(&mut transaction, source_id);
+        } else {
+            store.adjust_refs(&mut transaction, source_id, 1).await.map_err(map_to_status)?;
+        }
         transaction
             .commit_with_callback(|_| {
                 transaction_callback();
@@ -443,6 +432,79 @@ impl FxDirectory {
             })
             .await
             .map_err(map_to_status)?;
+        Ok(())
+    }
+
+    // Links an object into this directory, replacing any existing file or symlink entry.
+    pub(crate) async fn link_object_into_allowing_replacement<F>(
+        &self,
+        replace_context: ReplaceContext<'_>,
+        name: &str,
+        source_id: u64,
+        kind: ObjectDescriptor,
+        is_unnamed_temporary: bool,
+        transaction_callback: F,
+    ) -> Result<(), zx::Status>
+    where
+        F: FnOnce() + Send,
+    {
+        if self.is_deleted() {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
+
+        let mut transaction = replace_context.transaction;
+        let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(name).to_owned();
+
+        if let Some((dst_id, dst_descriptor)) = replace_context.dst_id_and_descriptor.as_ref() {
+            if *dst_id == source_id {
+                return Ok(());
+            }
+            if !matches!(dst_descriptor, ObjectDescriptor::File | ObjectDescriptor::Symlink) {
+                return Err(zx::Status::NOT_FILE);
+            }
+        }
+
+        let store = self.store();
+        if is_unnamed_temporary {
+            // Move object out from the graveyard and place into dir. Since we are moving the
+            // object from the graveyard directly to this directory, the reference count remains
+            // unchanged.
+            store.remove_from_graveyard(&mut transaction, source_id);
+        } else {
+            store.adjust_refs(&mut transaction, source_id, 1).await.map_err(map_to_status)?;
+        }
+
+        let replace_result = directory::replace_child_with_object(
+            &mut transaction,
+            Some((source_id, kind)),
+            (self.directory(), name),
+            0,
+            false,
+            Timestamp::now(),
+        )
+        .await
+        .map_err(map_to_status)?;
+
+        let is_replacement = replace_context.dst_id_and_descriptor.is_some();
+        transaction
+            .commit_with_callback(|_| {
+                transaction_callback();
+                if is_replacement {
+                    self.did_remove(&actual_dst_name);
+                }
+                self.did_add(name, None);
+            })
+            .await
+            .map_err(map_to_status)?;
+
+        if let ReplacedChild::Object(id) = replace_result {
+            if let Err(e) =
+                self.volume().maybe_purge_file(id, replace_context.truncate_guard.as_ref()).await
+            {
+                warn!(error:? = e; "Failed to purge replaced file during link_into");
+            }
+        }
+
         Ok(())
     }
 
@@ -526,6 +588,7 @@ impl FxDirectory {
                     src.map(|(dir, name)| (dir.directory(), name)),
                     dst,
                     borrow_metadata_space,
+                    &[],
                 )
                 .await
                 .map_err(map_to_status)?;
@@ -3738,7 +3801,11 @@ mod tests {
                 parent.deprecated_get_token().await.expect("FIDL call failed");
             zx::Status::ok(status).expect("get_token failed");
             proxy
-                .link_into(zx::Event::from(dst_token.unwrap()), "symlink2")
+                .link_into(
+                    zx::Event::from(dst_token.unwrap()),
+                    "symlink2",
+                    &fio::LinkIntoOptions::default(),
+                )
                 .await
                 .expect("link_into (FIDL) failed")
                 .expect("link_into failed");
@@ -3835,7 +3902,11 @@ mod tests {
                 parent.deprecated_get_token().await.expect("FIDL call failed");
             zx::Status::ok(status).expect("get_token failed");
             proxy
-                .link_into(zx::Event::from(dst_token.unwrap()), "symlink2")
+                .link_into(
+                    zx::Event::from(dst_token.unwrap()),
+                    "symlink2",
+                    &fio::LinkIntoOptions::default(),
+                )
                 .await
                 .expect("link_into (FIDL) failed")
                 .expect_err("linking into a locked directory should fail");
@@ -4213,7 +4284,8 @@ mod tests {
             let dst_token =
                 root.get_token().await.expect("FIDL call failed").expect("get_token failed");
 
-            let link_result = proxy.link_into(dst_token, "symlink_new").await;
+            let link_result =
+                proxy.link_into(dst_token, "symlink_new", &fio::LinkIntoOptions::default()).await;
             assert_matches!(
                 link_result,
                 Ok(Err(status)) if status == zx::Status::NOT_FOUND.into_raw()
@@ -4410,7 +4482,11 @@ mod tests {
             let (status, dst_token) = root.deprecated_get_token().await.expect("FIDL call failed");
             zx::Status::ok(status).expect("get_token failed");
             proxy
-                .link_into(zx::Event::from(dst_token.unwrap()), "symlink2")
+                .link_into(
+                    zx::Event::from(dst_token.unwrap()),
+                    "symlink2",
+                    &fio::LinkIntoOptions::default(),
+                )
                 .await
                 .expect("link_into (FIDL) failed")
                 .expect("link_into failed");
@@ -5948,6 +6024,45 @@ mod tests {
         assert_watch_event(&mut dst_watcher, WatchEvent::REMOVE_FILE, "bar").await;
         assert_watch_event(&mut dst_watcher, WatchEvent::ADD_FILE, "BAR").await;
 
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_casefold_link_into_replace_watcher_events() {
+        let fixture = TestFixture::new().await;
+        let (dir, mut watcher) = set_up_casefold_dir_with_files(&fixture, "dir", &["foo"]).await;
+
+        let tmpfile = open_file_checked(
+            &dir,
+            ".",
+            fio::Flags::PROTOCOL_FILE
+                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        file::write(&tmpfile, b"new content").await.expect("write failed");
+
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        tmpfile
+            .link_into(
+                dst_token,
+                "FOO",
+                &fio::LinkIntoOptions {
+                    flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("link_into FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("link_into failed");
+
+        assert_watch_event(&mut watcher, WatchEvent::REMOVE_FILE, "foo").await;
+        assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "FOO").await;
+
+        close_file_checked(tmpfile).await;
         fixture.close().await;
     }
 

@@ -1649,7 +1649,7 @@ mod tests {
                 .await
                 .expect("open root_dir failed");
             let ctx = root_dir
-                .acquire_context_for_replace(None, fname, true)
+                .acquire_context_for_replace(None, fname, true, &[])
                 .await
                 .expect("acquire_context_for_replace failed");
             let mut txn = ctx.transaction;

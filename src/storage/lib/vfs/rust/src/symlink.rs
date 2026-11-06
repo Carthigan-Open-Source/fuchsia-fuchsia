@@ -86,6 +86,35 @@ impl<T: Symlink> Connection<T> {
                 responder.send(Ok(()))?;
                 return Ok(true);
             }
+            #[cfg(fuchsia_api_level_at_least = "NEXT")]
+            fio::SymlinkRequest::DeprecatedLinkInto { dst_parent_token, dst, responder } => {
+                async move {
+                    responder.send(
+                        self.handle_link_into(
+                            dst_parent_token,
+                            dst,
+                            fio::LinkIntoOptions::default(),
+                        )
+                        .await
+                        .map_err(|s| s.into_raw()),
+                    )
+                }
+                .trace(trace::trace_future_args!("storage", "Symlink::DeprecatedLinkInto"))
+                .await?;
+            }
+            #[cfg(fuchsia_api_level_at_least = "NEXT")]
+            fio::SymlinkRequest::LinkInto { dst_parent_token, dst, options, responder } => {
+                async move {
+                    responder.send(
+                        self.handle_link_into(dst_parent_token, dst, options)
+                            .await
+                            .map_err(|s| s.into_raw()),
+                    )
+                }
+                .trace(trace::trace_future_args!("storage", "Symlink::LinkInto"))
+                .await?;
+            }
+            #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
             fio::SymlinkRequest::LinkInto { dst_parent_token, dst, responder } => {
                 async move {
                     responder.send(
@@ -235,6 +264,7 @@ impl<T: Symlink> Connection<T> {
         &mut self,
         target_parent_token: flex_client::Event,
         target_name: String,
+        #[cfg(fuchsia_api_level_at_least = "NEXT")] options: fio::LinkIntoOptions,
     ) -> Result<(), Status> {
         let target_name = Name::try_from(target_name).map_err(|_| Status::INVALID_ARGS)?;
 
@@ -262,7 +292,10 @@ impl<T: Symlink> Connection<T> {
 
         let target_parent = target_parent.into_mutable_directory().ok_or(Status::INVALID_ARGS)?;
 
-        self.symlink.clone().link_into(target_parent, target_name).await
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
+        return self.symlink.clone().link_into(target_parent, target_name, options).await;
+        #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
+        return self.symlink.clone().link_into(target_parent, target_name).await;
     }
 
     async fn handle_list_extended_attribute(

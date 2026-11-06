@@ -547,7 +547,12 @@ impl SyncIo for RemoteIo {
         let linkable_proxy = self.cast_proxy::<fio::LinkableSynchronousProxy>();
 
         linkable_proxy
-            .link_into(token.into(), name, zx::MonotonicInstant::INFINITE)
+            .link_into(
+                token.into(),
+                name,
+                &fio::LinkIntoOptions::default(),
+                zx::MonotonicInstant::INFINITE,
+            )
             .map_err(|_| zx::Status::IO)?
             .map_err(zx::Status::err_from_raw)
     }

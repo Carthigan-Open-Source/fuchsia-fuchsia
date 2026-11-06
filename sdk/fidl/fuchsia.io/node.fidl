@@ -617,9 +617,26 @@ closed protocol ExtendedAttributeIterator {
     }) error zx.Status;
 };
 
+/// Servers should return `ZX_ERR_INVALID_ARGS` for unknown flags. If a flag is known but not
+/// supported by the server, it should return `ZX_ERR_NOT_SUPPORTED`.
+@available(added=NEXT)
+type LinkIntoFlags = flexible bits : uint64 {
+    /// If set, and if there is an existing link with the destination name, the existing link will
+    /// be atomically replaced to point to this object. This is semantically equivalent to unlinking
+    /// the destination and then linking the new object.
+    ///
+    /// If the existing destination is a directory, the request fails with `ZX_ERR_NOT_FILE`.
+    REPLACE_EXISTING = 0x01;
+};
+
+@available(added=NEXT)
+type LinkIntoOptions = table {
+    1: flags LinkIntoFlags;
+};
+
 // Not all nodes support Linkable (e.g. Directories don't).
 @available(added=18)
-closed protocol Linkable {
+closed(removed=NEXT) open(added=NEXT) protocol Linkable {
     /// Creates a link to this this object with name `dst` in the directory represented by
     /// `dst_parent_token`.
     ///
@@ -642,9 +659,47 @@ closed protocol Linkable {
     /// This method does not have the same atomicity properties has the `Directory::Link` method,
     /// which means that calling `Open` then `LinkInto` is not equivalent to `Directory::Link`
     /// because `LinkInto` will not prevent the source from being renamed or unlinked.
+    @available(replaced=NEXT, renamed="DeprecatedLinkInto")
     @selector("fuchsia.io/Linkable.LinkInto")
     strict LinkInto(resource struct {
         dst_parent_token Token;
         dst Name;
+    }) -> () error zx.Status;
+
+    @available(added=NEXT)
+    @selector("fuchsia.io/Linkable.LinkInto")
+    strict DeprecatedLinkInto(resource struct {
+        dst_parent_token Token;
+        dst Name;
+    }) -> () error zx.Status;
+
+    /// Creates a link to this object with name `dst` in the directory represented by
+    /// `dst_parent_token`.
+    ///
+    /// `dst` must be a resolved object name. Including "/" in the string will return
+    /// `ZX_ERR_INVALID_ARGS`.
+    ///
+    /// This method requires the maximal set of rights supported by the filesystem for this object.
+    /// For files this would typically be [`Rights.READ_BYTES`], [`Rights.WRITE_BYTES`],
+    /// [`Rights.GET_ATTRIBUTES`] and [`Rights.UPDATE_ATTRIBUTES`]. Some filesystems might also
+    /// support the [`Rights.EXECUTE`] right. Insufficient rights will result in
+    /// `ZX_ERR_ACCESS_DENIED`.
+    ///
+    /// If this object has no links and is *NOT* an unnamed temporary object (objects opened with
+    /// `Flags.FLAG_CREATE_AS_UNNAMED_TEMPORARY`), it will fail with `ZX_ERR_NOT_FOUND`.
+    ///
+    /// For unnamed temporary objects, use LinkInto to give it a name. Upon successful completion,
+    /// the object will be permanently linked to the filesystem. Requires that the unnamed temporary
+    /// object is linkable, if not, it will fail with `ZX_ERR_NOT_FOUND`.
+    ///
+    /// This method does not have the same atomicity properties has the `Directory::Link` method,
+    /// which means that calling `Open` then `LinkInto` is not equivalent to `Directory::Link`
+    /// because `LinkInto` will not prevent the source from being renamed or unlinked.
+    @available(added=NEXT)
+    @selector("fuchsia.io/Linkable.LinkInto2")
+    flexible LinkInto(resource struct {
+        dst_parent_token Token;
+        dst Name;
+        options LinkIntoOptions;
     }) -> () error zx.Status;
 };

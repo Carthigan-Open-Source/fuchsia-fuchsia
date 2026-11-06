@@ -68,6 +68,20 @@ pub trait Node: GetEntryInfo + IntoAny + Send + Sync + 'static {
     /// Called when the node is closed.
     fn close(self: Arc<Self>) {}
 
+    #[cfg(fuchsia_api_level_at_least = "NEXT")]
+    fn link_into(
+        self: Arc<Self>,
+        _destination_dir: Arc<dyn MutableDirectory>,
+        _name: Name,
+        _options: fio::LinkIntoOptions,
+    ) -> impl Future<Output = Result<(), Status>> + Send
+    where
+        Self: Sized,
+    {
+        ready(Err(Status::NOT_SUPPORTED))
+    }
+
+    #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
     fn link_into(
         self: Arc<Self>,
         _destination_dir: Arc<dyn MutableDirectory>,

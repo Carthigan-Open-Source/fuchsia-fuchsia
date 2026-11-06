@@ -90,6 +90,12 @@ class FileConnection : public Connection, public fidl::WireServer<fuchsia_io::Fi
                                RemoveExtendedAttributeCompleter::Sync& completer) final {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
   }
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  void DeprecatedLinkInto(DeprecatedLinkIntoRequestView request,
+                          DeprecatedLinkIntoCompleter::Sync& completer) final {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+#endif
   void LinkInto(fuchsia_io::wire::LinkableLinkIntoRequest* request,
                 LinkIntoCompleter::Sync& completer) final {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);

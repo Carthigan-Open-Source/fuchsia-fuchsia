@@ -579,6 +579,37 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
                 let stream = this.file.duplicate_stream()?;
                 responder.send(fio::FileInfo { stream, ..Default::default() })?;
             }
+            #[cfg(fuchsia_api_level_at_least = "NEXT")]
+            fio::FileRequest::DeprecatedLinkInto { dst_parent_token, dst, responder } => {
+                async move {
+                    responder.send(
+                        this.as_mut()
+                            .handle_link_into(
+                                dst_parent_token,
+                                dst,
+                                fio::LinkIntoOptions::default(),
+                            )
+                            .await
+                            .map_err(Status::into_raw),
+                    )
+                }
+                .trace(trace::trace_future_args!("storage", "File::DeprecatedLinkInto"))
+                .await?;
+            }
+            #[cfg(fuchsia_api_level_at_least = "NEXT")]
+            fio::FileRequest::LinkInto { dst_parent_token, dst, options, responder } => {
+                async move {
+                    responder.send(
+                        this.as_mut()
+                            .handle_link_into(dst_parent_token, dst, options)
+                            .await
+                            .map_err(Status::into_raw),
+                    )
+                }
+                .trace(trace::trace_future_args!("storage", "File::LinkInto"))
+                .await?;
+            }
+            #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
             fio::FileRequest::LinkInto { dst_parent_token, dst, responder } => {
                 async move {
                     responder.send(
@@ -966,6 +997,7 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
         &mut self,
         target_parent_token: flex_client::Event,
         target_name: String,
+        #[cfg(fuchsia_api_level_at_least = "NEXT")] options: fio::LinkIntoOptions,
     ) -> Result<(), Status> {
         let target_name = Name::try_from(target_name).map_err(|_| Status::INVALID_ARGS)?;
 
@@ -995,7 +1027,10 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
 
         let target_parent = target_parent.into_mutable_directory().ok_or(Status::INVALID_ARGS)?;
 
-        self.file.clone().link_into(target_parent, target_name).await
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
+        return self.file.clone().link_into(target_parent, target_name, options).await;
+        #[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
+        return self.file.clone().link_into(target_parent, target_name).await;
     }
 
     #[cfg(fuchsia_api_level_at_least = "HEAD")]

@@ -1053,7 +1053,7 @@ mod tests {
         for (_, root_dir, file_ids) in stores_and_files {
             for (oid, filename) in &file_ids[0..2500] {
                 let mut context = root_dir
-                    .acquire_context_for_replace(None, filename.as_str(), true)
+                    .acquire_context_for_replace(None, filename.as_str(), true, &[])
                     .await
                     .expect("acquire_context failed");
                 let replaced = crate::object_store::directory::replace_child(
@@ -1252,7 +1252,7 @@ mod tests {
 
             {
                 let mut context = root_dir
-                    .acquire_context_for_replace(None, filename.as_str(), true)
+                    .acquire_context_for_replace(None, filename.as_str(), true, &[])
                     .await
                     .expect("acquire_context failed");
                 replace_child(&mut context.transaction, None, (&root_dir, filename.as_str()))
@@ -1815,7 +1815,7 @@ mod tests {
         for (i, (oid, filename)) in file_ids[0..1500].iter().enumerate() {
             {
                 let mut context = root_dir
-                    .acquire_context_for_replace(None, filename.as_str(), true)
+                    .acquire_context_for_replace(None, filename.as_str(), true, &[])
                     .await
                     .expect("acquire_context failed");
                 replace_child(&mut context.transaction, None, (&root_dir, filename.as_str()))
