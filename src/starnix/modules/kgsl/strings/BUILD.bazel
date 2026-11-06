@@ -15,6 +15,7 @@ rustc_library(
     ],
     crate_root = "lib.rs",  # @bazel2gn:raw_overwrite:"$target_gen_dir/lib.rs"
     edition = "2024",
+    visibility = ["//src/starnix/modules/kgsl:__pkg__"],
     deps = [
         "//src/starnix/lib/starnix_uapi",
     ],

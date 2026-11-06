@@ -171,6 +171,26 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//src/starnix/build/args.gni:starnix_enable_trace_and_debug_logs_in_release)
 
+  # LINT.IfChange(starnix_kgsl)
+  declaration = "//src/starnix/modules/kgsl/build/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "starnix_kgsl_enable"
+      value = starnix_kgsl_enable
+      type = "bool"
+      location = declaration
+    },
+    {
+      name = "starnix_kgsl_debug"
+      value = starnix_kgsl_debug
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/starnix/modules/kgsl/build/args.gni:starnix_kgsl)
+
   # LINT.IfChange
   declaration = "//src/developer/fuchsia-criterion/build/args.gni"
   import(declaration)

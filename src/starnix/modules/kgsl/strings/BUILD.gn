@@ -44,6 +44,10 @@ rustc_library("kgsl_strings") {
   ]
   source_root = "$target_gen_dir/lib.rs"
   edition = "2024"
+  visibility = [
+    ":*",
+    "//src/starnix/modules/kgsl:*",
+  ]
   deps = [ "//src/starnix/lib/starnix_uapi" ]
   non_rust_deps = [
     ":copy_lib",

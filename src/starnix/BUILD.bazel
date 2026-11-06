@@ -11,6 +11,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/starnix/lib:target_tests",
+        "//src/starnix/modules/kgsl:tests",
         "//src/starnix/psi_provider:psi_provider-tests",
     ],
 )
