@@ -7,28 +7,15 @@ import("//build/components.gni")
 # The Bazel build defines an equivalent `fx_component_manifest("manifest")`
 # target, so that `:config_lib` and `:component` refer to the same label in
 # both builds.
-# TODO(https://fxbug.dev/543568916): Move to BUILD.bazel once
-# `fuchsia_structured_config_values` has an in-tree platform Bazel rule.
 fuchsia_component_manifest("manifest") {
   component_name = "echo_client_sc"
   manifest = "meta/echo_client_sc.cml"
 }
 
 # TODO(https://fxbug.dev/543568916): Move to BUILD.bazel once
-# `fuchsia_structured_config_values` has an in-tree platform Bazel rule.
-fuchsia_structured_config_values("config_values") {
-  values_source = "config/default.json5"
-  cm_label = ":manifest"
-}
-
-# TODO(https://fxbug.dev/543568916): Move to BUILD.bazel once
-# `fuchsia_structured_config_values` and
-# `//src/lib/fuchsia-component-test/tests` are migrated to Bazel.
+# `//src/lib/fuchsia-component-test/tests` is migrated to Bazel.
 group("echo_client_sc") {
-  deps = [
-    ":component",
-    ":config_values",
-  ]
+  deps = [ ":component" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
