@@ -12,6 +12,7 @@
 #include <cctype>
 #include <charconv>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,16 @@ namespace forensics {
 namespace feedback_data {
 namespace system_log_recorder {
 namespace {
+
+constexpr size_t kFirstFileNumber = 0u;
+
+struct PostProcessResult {
+  std::string logs;
+  uint64_t message_count;
+  uint64_t deduplicated_message_count;
+  std::optional<zx::time_boot> first_timestamp;
+  std::optional<zx::time_boot> last_timestamp;
+};
 
 // Returns a view starting at the next line in |str| or an empty view if none are left.
 std::string_view ToNextLine(std::string_view str) {
@@ -141,10 +152,16 @@ std::vector<std::string_view> ParseMessages(const std::string_view log) {
   return messages;
 }
 
-std::string PostProcess(const std::string_view log) {
+PostProcessResult PostProcess(const std::string_view log) {
   std::vector<std::string_view> messages = ParseMessages(log);
   if (messages.empty()) {
-    return "";
+    return PostProcessResult{
+        .logs = "",
+        .message_count = 0,
+        .deduplicated_message_count = 0,
+        .first_timestamp = std::nullopt,
+        .last_timestamp = std::nullopt,
+    };
   }
 
   // Don't sort with the first message if it doesn't have a timestamp.
@@ -158,18 +175,29 @@ std::string PostProcess(const std::string_view log) {
                      return ParseLogHeader(lhs) < ParseLogHeader(rhs);
                    });
 
+  // The writer already merged consecutive repetitions of a message, so each message in |messages|
+  // counts once towards the deduplicated message count. Because |messages| is sorted, the first
+  // and last messages have the earliest and latest timestamps.
+  const uint64_t deduplicated_message_count = std::distance(begin, messages.end());
+  const std::optional<zx::time_boot> first_timestamp =
+      (begin != messages.end()) ? ParseLogHeader(*begin) : std::nullopt;
+  const std::optional<zx::time_boot> last_timestamp =
+      (begin != messages.end()) ? ParseLogHeader(messages.back()) : std::nullopt;
+
   std::string final_log;
   final_log.reserve(log.size());
+  uint64_t repeated_message_count = 0;
 
   // Appends |message| to |final_log| while recursively accumulating the repeated count for each
   // message.
-  std::function<void(std::string_view)> AddMessage = [&final_log,
+  std::function<void(std::string_view)> AddMessage = [&final_log, &repeated_message_count,
                                                       &AddMessage](const std::string_view message) {
     if (message.empty()) {
       return;
     }
 
     const auto [head, repeat_count, tail] = SplitRepeatedCount(message);
+    repeated_message_count += repeat_count;
 
     final_log.append(head);
 
@@ -188,7 +216,13 @@ std::string PostProcess(const std::string_view log) {
     AddMessage(message);
   }
 
-  return final_log;
+  return PostProcessResult{
+      .logs = std::move(final_log),
+      .message_count = deduplicated_message_count + repeated_message_count,
+      .deduplicated_message_count = deduplicated_message_count,
+      .first_timestamp = first_timestamp,
+      .last_timestamp = last_timestamp,
+  };
 }
 
 }  // namespace
@@ -245,19 +279,24 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
   }
 
   // Sort logs and combine messages for repeated logs.
-  uncompressed_log = PostProcess(uncompressed_log);
-  if (uncompressed_log.empty()) {
+  PostProcessResult post_processed = PostProcess(uncompressed_log);
+  if (post_processed.logs.empty()) {
     FX_LOGS(WARNING) << "The post-processed log is empty";
     return fit::error(ReaderError::kDecompressionError);
   }
 
   // Compression ratio rounded up to the next decimal, e.g., 2.54x compression -> 2.6x.
   const uint32_t decimal_ratio =
-      (static_cast<uint32_t>(uncompressed_log.size()) * 10 - 1) / total_compressed_log_size + 1;
+      (static_cast<uint32_t>(post_processed.logs.size()) * 10 - 1) / total_compressed_log_size + 1;
 
   return fit::ok(ConcatenateResult{
-      .logs = std::move(uncompressed_log),
+      .logs = std::move(post_processed.logs),
       .compression_ratio = static_cast<float>(decimal_ratio) / 10.0f,
+      .is_at_capacity = !file_nums.empty() && file_nums.front() > kFirstFileNumber,
+      .message_count = post_processed.message_count,
+      .deduplicated_message_count = post_processed.deduplicated_message_count,
+      .first_timestamp = post_processed.first_timestamp,
+      .last_timestamp = post_processed.last_timestamp,
   });
 }
 

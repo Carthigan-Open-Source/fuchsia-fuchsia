@@ -89,6 +89,11 @@ TEST(ReaderTest, MergeRepeatedMessages) {
 !!! MESSAGE REPEATED FOR 3 SECONDS !!!
 !!! MESSAGE REPEATED 72 MORE TIMES !!!
 )");
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 2u);
+  EXPECT_EQ(result->message_count, 205u);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(1).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot(zx::sec(1).to_nsecs()));
 }
 
 TEST(ReaderTest, SortsMessagesNoTimeTagOnly) {
@@ -106,6 +111,11 @@ TEST(ReaderTest, SortsMessagesNoTimeTagOnly) {
       Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result->logs, message);
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 0u);
+  EXPECT_EQ(result->message_count, 0u);
+  EXPECT_FALSE(result->first_timestamp.has_value());
+  EXPECT_FALSE(result->last_timestamp.has_value());
 }
 
 TEST(ReaderTest, SortsMessagesMixed) {
@@ -129,6 +139,11 @@ TEST(ReaderTest, SortsMessagesMixed) {
       Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result->logs, output_message);
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 2u);
+  EXPECT_EQ(result->message_count, 2u);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(1).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot(zx::sec(2).to_nsecs()));
 }
 
 TEST(ReaderTest, SortsMessages) {
@@ -168,6 +183,11 @@ message
 [15604.005][07559][07687][] INFO: duplicated line
 !!! MESSAGE REPEATED 2 MORE TIMES !!!
 )");
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 7u);
+  EXPECT_EQ(result->message_count, 9u);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(5)).to_nsecs()));
 }
 
 TEST(ReaderTest, SortsMessagesDifferentTimestampLength) {
@@ -195,6 +215,8 @@ TEST(ReaderTest, SortsMessagesDifferentTimestampLength) {
       Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result->logs, output_message);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(50000).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot(zx::sec(100000000).to_nsecs()));
 }
 
 TEST(ReaderTest, SortsMessagesUnpaddedTimestamps) {
@@ -282,6 +304,11 @@ TEST(ReaderTest, SortsMessagesMultipleFiles) {
 [15604.005][07559][07687][] INFO: dup
 !!! MESSAGE REPEATED 2 MORE TIMES !!!
 )");
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 7u);
+  EXPECT_EQ(result->message_count, 9u);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(5)).to_nsecs()));
 }
 
 TEST(ReaderTest, PreservesSingleLineLog) {
@@ -296,6 +323,24 @@ TEST(ReaderTest, PreservesSingleLineLog) {
       Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result->logs, message);
+  EXPECT_FALSE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 1u);
+  EXPECT_EQ(result->message_count, 1u);
+  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
+  EXPECT_EQ(result->last_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
+}
+
+TEST(ReaderTest, IsAtCapacityWhenFirstFileMissing) {
+  files::ScopedTempDir temp_dir;
+
+  EXPECT_TRUE(files::WriteFile(MakeLogFilePath(temp_dir, 1u),
+                               "[15604.000][07559][07687][] INFO: line 0\n"));
+
+  IdentityDecoder decoder;
+  const fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_TRUE(result->is_at_capacity);
 }
 
 TEST(ReaderTest, IgnoresNonNumericFiles) {
@@ -307,11 +352,13 @@ TEST(ReaderTest, IgnoresNonNumericFiles) {
                                "[99999.000][07559][07687][] INFO: invalid\n"));
 
   IdentityDecoder decoder;
-
   const fit::result<ReaderError, ConcatenateResult> result =
       Concatenate(temp_dir.path(), kMaxDecompressedSize, &decoder);
   ASSERT_TRUE(result.is_ok());
   EXPECT_EQ(result->logs, "[15604.000][07559][07687][] INFO: line 0\n");
+  EXPECT_TRUE(result->is_at_capacity);
+  EXPECT_EQ(result->deduplicated_message_count, 1u);
+  EXPECT_EQ(result->message_count, 1u);
 }
 
 }  // namespace

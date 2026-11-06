@@ -94,6 +94,7 @@ source_set("reader") {
   public_deps = [
     "encoding:decoder",
     "//sdk/lib/fit",
+    "//zircon/system/ulib/zx",
   ]
 
   deps = [
