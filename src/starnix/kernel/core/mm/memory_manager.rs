@@ -2640,11 +2640,7 @@ impl MemoryManagerState {
         range: &Range<UserAddress>,
         mapping: &Mapping,
     ) -> Result<Arc<PinnedMapping>, Errno> {
-        let shadow_process = kernel.expando.get_or_try_init(|| {
-            memory_pinning::ShadowProcess::new(zx::Name::new_lossy("starnix_mlock_pins"))
-                .map(MlockShadowProcess)
-                .map_err(|_| errno!(EPERM))
-        })?;
+        let shadow_process = MlockShadowProcess::get_or_try_init(kernel)?;
 
         let (vmo, offset) = match self.get_mapping_backing(mapping) {
             MappingBacking::Memory(m) => (
@@ -2656,7 +2652,7 @@ impl MemoryManagerState {
                 range.start.ptr() as u64,
             ),
         };
-        shadow_process.0.pin_pages(vmo, offset, range.end - range.start)
+        shadow_process.pin_pages(vmo, offset, range.end - range.start)
     }
 
     /// Re-establishes the mlock pin for the locked `mapping` covering `range` after its backing
@@ -3764,11 +3760,52 @@ impl MemoryManagerState {
     }
 }
 
-/// The memory pinning shadow process used for mlock().
+/// The memory pinning shadow process used for `mlock()` and `tmpfs -o noswap`.
 ///
 /// Uses its own distinct shadow process so that it doesn't interfere with other uses of memory
 /// pinning.
 pub struct MlockShadowProcess(memory_pinning::ShadowProcess);
+
+impl MlockShadowProcess {
+    /// Returns the kernel's shared memory-pinning shadow process, initializing it on first use.
+    pub fn get_or_try_init(kernel: &Kernel) -> Result<Arc<Self>, Errno> {
+        kernel.expando.get_or_try_init(|| {
+            memory_pinning::ShadowProcess::new(zx::Name::new_lossy("starnix_mlock_pins"))
+                .map(MlockShadowProcess)
+                .map_err(|e| from_status_like_fdio!(e))
+        })
+    }
+
+    /// Pins `[offset..offset + length]` of `vmo` in the shadow process VMAR.
+    pub fn pin_pages(
+        &self,
+        vmo: &zx::Vmo,
+        offset: u64,
+        length: usize,
+    ) -> Result<Arc<PinnedMapping>, Errno> {
+        self.0.pin_pages(vmo, offset, length)
+    }
+
+    /// Returns the koids of the VMOs currently mapped into the mlock shadow process, or an empty
+    /// `Vec` if the shadow process has not been initialized.
+    #[cfg(test)]
+    pub fn pinned_vmo_koids(kernel: &Kernel) -> Vec<zx::Koid> {
+        let Some(shadow_process) = kernel.expando.peek::<Self>() else {
+            return Vec::new();
+        };
+        shadow_process
+            .0
+            .vmar()
+            .maps_vec()
+            .expect("maps_vec")
+            .iter()
+            .filter_map(|map| match map.details() {
+                zx::MapDetails::Mapping(details) => Some(details.vmo_koid),
+                _ => None,
+            })
+            .collect()
+    }
+}
 
 impl MemoryManager {
     /// Ensures that the mapping at `addr` (if `length` is `None`) or all mappings intersecting
@@ -9152,23 +9189,6 @@ mod tests {
         backing.memory().get_koid()
     }
 
-    /// Returns the koids of the VMOs pinned by the mlock shadow process.
-    fn mlock_shadow_process_pinned_koids(kernel: &Kernel) -> Vec<zx::Koid> {
-        let shadow_process =
-            kernel.expando.peek::<MlockShadowProcess>().expect("shadow process should exist");
-        shadow_process
-            .0
-            .vmar()
-            .maps_vec()
-            .unwrap()
-            .iter()
-            .filter_map(|map| match map.details() {
-                zx::MapDetails::Mapping(details) => Some(details.vmo_koid),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn mlock_features(flavor: MlockPinFlavor) -> KernelFeatures {
         let mut features = KernelFeatures::default();
         features.mlock_pin_flavor = flavor;
@@ -9204,7 +9224,7 @@ mod tests {
                 mm.mlock(current_task, addr, page_size, false).expect("mlock failed");
                 let original_koid = mapping_memory_koid(&mm, addr);
                 assert_eq!(
-                    mlock_shadow_process_pinned_koids(current_task.kernel()),
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
                     [original_koid]
                 );
 
@@ -9216,7 +9236,10 @@ mod tests {
 
                 let child_koid = mapping_memory_koid(&mm, addr);
                 assert_ne!(child_koid, original_koid);
-                assert_eq!(mlock_shadow_process_pinned_koids(current_task.kernel()), [child_koid]);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [child_koid]
+                );
             },
             mlock_features(MlockPinFlavor::ShadowProcess),
         )
@@ -9528,7 +9551,10 @@ mod tests {
 
                 mm.mlock(current_task, addr, page_size, false).expect("mlock failed");
                 let file_koid = mapping_memory_koid(&mm, addr);
-                assert_eq!(mlock_shadow_process_pinned_koids(current_task.kernel()), [file_koid]);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [file_koid]
+                );
 
                 mm.protect(
                     current_task,
@@ -9551,7 +9577,10 @@ mod tests {
                         .flags()
                         .contains(MappingFlags::LOCKED)
                 );
-                assert_eq!(mlock_shadow_process_pinned_koids(current_task.kernel()), [child_koid]);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [child_koid]
+                );
             },
             mlock_features(MlockPinFlavor::ShadowProcess),
         )
