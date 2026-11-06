@@ -104,7 +104,6 @@ impl TestHarness for InspectHarness {
         async move {
             let realm =
                 shared_state.get_or_insert_with(SHARED_STATE_INDEX, CoreRealm::create).await?;
-            // Publish emulator to driver stack
             let fake_host = ActivatedFakeHost::new(realm.clone()).await?;
 
             let access_proxy = realm

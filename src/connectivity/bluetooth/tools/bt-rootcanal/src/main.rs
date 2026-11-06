@@ -65,7 +65,7 @@ async fn read_hci_packet(
 }
 
 /// Reads the TCP stream from the host from the `read_stream` and writes all data to the loopback
-/// driver over `channel`.
+/// device over `channel`.
 async fn stream_reader(
     mut read_stream: ReadHalf<impl AsyncRead>,
     channel: &fasync::Channel,
