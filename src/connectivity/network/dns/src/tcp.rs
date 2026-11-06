@@ -17,6 +17,13 @@ use trust_dns_proto::tcp::Connect;
 /// creating a `TcpStream` to a particular destination.
 pub struct DnsTcpStream(TcpStream);
 
+impl DnsTcpStream {
+    /// Connects a `DnsTcpStream` to `addr`.
+    pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
+        TcpStream::connect(addr)?.await.map(Self)
+    }
+}
+
 impl trust_dns_proto::tcp::DnsTcpStream for DnsTcpStream {
     type Time = FuchsiaTime;
 }
@@ -28,7 +35,7 @@ impl runtime::DnsTcpStream for DnsTcpStream {
 #[async_trait]
 impl Connect for DnsTcpStream {
     async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        TcpStream::connect(addr)?.await.map(Self)
+        Self::connect(addr).await
     }
 
     async fn connect_with_bind(

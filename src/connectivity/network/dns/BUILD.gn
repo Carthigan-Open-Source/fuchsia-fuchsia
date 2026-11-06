@@ -159,6 +159,7 @@ rustc_library("lib") {
     "//src/lib/network/fidl_fuchsia_net_ext",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:hickory-net",
+    "//third_party/rust_crates:hickory-resolver",
     "//third_party/rust_crates:trust-dns-proto",
     "//third_party/rust_crates:trust-dns-resolver",
   ]
@@ -183,6 +184,7 @@ rustc_test("lib_test") {
            "//src/lib/network/fidl_fuchsia_net_ext",
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:hickory-net",
+           "//third_party/rust_crates:hickory-resolver",
            "//third_party/rust_crates:trust-dns-proto",
            "//third_party/rust_crates:trust-dns-resolver",
          ] +

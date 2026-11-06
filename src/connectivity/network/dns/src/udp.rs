@@ -16,6 +16,13 @@ use std::task::{Context, Poll};
 /// creating a `UdpSocket` to a particular destination.
 pub struct DnsUdpSocket(UdpSocket);
 
+impl DnsUdpSocket {
+    /// Binds a `DnsUdpSocket` to `addr`.
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        UdpSocket::bind(&addr).map(Self)
+    }
+}
+
 #[async_trait]
 impl trust_dns_proto::udp::UdpSocket for DnsUdpSocket {
     type Time = FuchsiaTime;
