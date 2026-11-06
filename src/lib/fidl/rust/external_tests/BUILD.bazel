@@ -9,6 +9,18 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":fidl_rust_external_tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":fidl_rust_external_tests_host_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
 fidl_library(
     name = "test.external",
     testonly = True,
@@ -16,7 +28,11 @@ fidl_library(
         "data_types.test.fidl",
         "handle_rights.test.fidl",
     ],
-    visibility = ["//visibility:private"],
+    # TODO(https://fxbug.dev/570694755): Generated `rust_next` bindings for
+    # `zx.Handle:EVENT` reference `fidl_next::fuchsia::zx::Event`, which is
+    # unavailable on host.
+    enable_rust_next = False,
+    visibility = ["//build/bazel/rules/fidl:__pkg__"],
     deps = ["//zircon/vdso/zx"],
 )
 
@@ -32,6 +48,7 @@ rustc_test(
     ],
     crate_name = "fidl_rust_external_tests",
     edition = "2024",
+    tags = ["manual"],
     deps = [
         ":test.external_rust",
         "//src/lib/fidl/rust/fidl",
@@ -50,7 +67,6 @@ rustc_test(
 
 fx_unittest_package(
     name = "fidl_rust_external_tests",
-    package_name = "fidl_rust_external_tests",
     unit_tests = [":fidl_rust_external_tests_bin"],
     visibility = ["//src/lib:__pkg__"],
 )

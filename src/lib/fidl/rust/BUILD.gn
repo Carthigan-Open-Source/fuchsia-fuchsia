@@ -61,7 +61,6 @@ group("tests") {
     ":bazel_tests",
     ":fidl_rust_conformance_tests",
     ":fidl_rust_conformance_tests_bin($host_toolchain)",
-    "external_tests",
     "fidl:tests",
     "fidl-contrib:tests",
     "fidl_test_util:tests",

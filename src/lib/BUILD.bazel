@@ -14,7 +14,7 @@ test_suite(
     tests = [
         "//src/lib/containers/cpp:host_tests",
         "//src/lib/fidl/c/walker_tests:fidl-walker-host-tests_host_test",
-        "//src/lib/fidl/rust/external_tests:fidl_rust_external_tests_host_test",
+        "//src/lib/fidl/rust/external_tests:host_tests",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_host_test",
         "//src/lib/fidl/rust/handle_tests:fidl_rust_handle_tests_host_test",
         "//src/lib/fuchsia-emulated-handle:fuchsia-emulated-handle-shutdown-test",
@@ -64,7 +64,7 @@ test_suite(
         "//src/lib/fidl/llcpp/tests/transport:fidl_llcpp_channel_transport_tests",
         "//src/lib/fidl/llcpp/tests/transport:fidl_llcpp_transport_integration_tests",
         "//src/lib/fidl/llcpp/tests/transport:fidl_llcpp_transport_tests",
-        "//src/lib/fidl/rust/external_tests:fidl_rust_external_tests",
+        "//src/lib/fidl/rust/external_tests:tests",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_target_test",
         "//src/lib/fidl/rust/handle_tests:fidl_rust_handle_tests",
         "//src/lib/fidl_server:fidl-server-tests",
