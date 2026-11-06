@@ -28,8 +28,7 @@ void Adb::ReceiveCallback(
   }
   fit::result response = result.value();
   if (response.is_error() && response.error_value() == ZX_ERR_BAD_STATE) {
-    FX_PLOGS(ERROR, response.error_value())
-        << "Connection to underlying UsbAdbImpl failed. Quitting.";
+    FX_PLOGS(INFO, response.error_value()) << "Connection to underlying UsbAdbImpl closed";
     return;
   }
 
