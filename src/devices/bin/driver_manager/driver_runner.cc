@@ -494,6 +494,17 @@ void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& c
     return;
   }
 
+  std::string driver_host_name_for_colocation =
+      request->has_driver_host() ? std::string(request->driver_host().get()) : std::string();
+  if (!driver_host_name_for_colocation.empty() && !dynamic_linker_args_.has_value() &&
+      GetDriverHost(driver_host_name_for_colocation) == nullptr) {
+    zx::result result = CreateDriverHost(/*use_next_vdso=*/true, driver_host_name_for_colocation);
+    if (result.is_error()) {
+      fdf_log::warn("Failed to pre-create driver host '{}': {}", driver_host_name_for_colocation,
+                    result.status_string());
+    }
+  }
+
   std::vector<fuchsia_driver_framework::ParentSpec2> parents =
       fidl::ToNatural(request->parents2()).value();
 
@@ -501,9 +512,7 @@ void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& c
       CompositeNodeSpecCreateInfo{
           .name = std::string(request->name().get()),
           .parents = std::move(parents),
-          .driver_host_name_for_colocation = request->has_driver_host()
-                                                 ? std::string(request->driver_host().get())
-                                                 : std::string(),
+          .driver_host_name_for_colocation = std::move(driver_host_name_for_colocation),
       },
       dispatcher_, this);
   composite_node_spec_manager_.AddSpec(

@@ -153,7 +153,10 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   // Shutdown hooks called by the shutdown manager
   void ShutdownAllDrivers(fit::callback<void()> callback) override {
     fdf_log::info("Driver Runner invokes shutdown all drivers");
-    removal_tracker_.set_all_callback(std::move(callback));
+    removal_tracker_.set_all_callback([this, callback = std::move(callback)]() mutable {
+      driver_hosts_.clear();
+      callback();
+    });
     root_node_->Remove(RemovalSet::kAll, &removal_tracker_);
     removal_tracker_.FinishEnumeration();
   }
