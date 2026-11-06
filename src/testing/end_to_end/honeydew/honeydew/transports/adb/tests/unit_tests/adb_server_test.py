@@ -6,8 +6,12 @@
 import errno
 import os
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -375,10 +379,14 @@ class AdbServerTests(unittest.TestCase):
             ],
         )
 
+    @mock.patch("time.sleep", autospec=True)
     @mock.patch("os.kill", autospec=True)
     @mock.patch("subprocess.run", autospec=True)
     def test_check_for_conflicting_adb_servers_matching_serial(
-        self, mock_run: mock.Mock, mock_kill: mock.Mock
+        self,
+        mock_run: mock.Mock,
+        mock_kill: mock.Mock,
+        mock_sleep: mock.Mock,
     ) -> None:
         """Test _check_for_conflicting_adb_servers logs error for server with matching serial."""
         mock_run.return_value = subprocess.CompletedProcess(
@@ -389,10 +397,19 @@ class AdbServerTests(unittest.TestCase):
             ),
             stderr="",
         )
-        # 1st call sends SIGKILL; 2nd call (signal 0) raises ProcessLookupError once process exits
-        mock_kill.side_effect = [None, ProcessLookupError]
+        # 1st call sends SIGKILL; 2nd call (signal 0) succeeds while process is still alive;
+        # 3rd call (signal 0) raises ProcessLookupError after sleeping 0.05s
+        mock_kill.side_effect = [None, None, ProcessLookupError]
 
-        with self.assertLogs(adb_server._LOGGER, level="ERROR") as cm:
+        with (
+            mock.patch.object(
+                adb_server.AdbServer,
+                "_is_zombie_process",
+                autospec=True,
+                return_value=False,
+            ),
+            self.assertLogs(adb_server._LOGGER, level="ERROR") as cm,
+        ):
             self.server._check_for_conflicting_adb_servers()
 
         self.assertEqual(len(cm.output), 1)
@@ -404,8 +421,46 @@ class AdbServerTests(unittest.TestCase):
             [
                 mock.call(2001, signal.SIGKILL),
                 mock.call(2001, 0),
+                mock.call(2001, 0),
             ],
         )
+        mock_sleep.assert_called_once_with(0.05)
+
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_kill_oserror(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers logs warning if os.kill(SIGKILL) raises OSError."""
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-a", "adb"],
+            returncode=0,
+            stdout=(
+                f"2001 /custom/adb -P 51000 --one-device {_SERIAL_ID} server nodaemon\n"
+            ),
+            stderr="",
+        )
+        # Simulate process exiting between pgrep and os.kill(pid, SIGKILL)
+        mock_kill.side_effect = ProcessLookupError("No such process")
+
+        with self.assertLogs(adb_server._LOGGER, level="WARNING") as cm:
+            self.server._check_for_conflicting_adb_servers()
+
+        self.assertTrue(
+            any(
+                "Found conflicting ADB server process (PID: 2001)" in msg
+                for msg in cm.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "Failed to kill conflicting ADB server process (PID: 2001)"
+                in msg
+                for msg in cm.output
+            )
+        )
+        # Should not enter the os.kill(pid, 0) liveness poll loop when SIGKILL failed
+        mock_kill.assert_called_once_with(2001, signal.SIGKILL)
 
     @mock.patch("os.kill", autospec=True)
     @mock.patch("subprocess.run", autospec=True)
@@ -904,6 +959,33 @@ class AdbServerTests(unittest.TestCase):
             self.assertEqual(mock_wait.call_count, 2)
 
     @mock.patch("os.getppid", autospec=True)
+    def test_run_server_exits_when_stop_requested_after_first_run(
+        self, mock_getppid: mock.Mock
+    ) -> None:
+        """Test _run_server exits loop cleanly without retrying when stop is requested."""
+        mock_getppid.return_value = 1234
+
+        def stop_during_first_run(_: str) -> None:
+            self.server._server_stop_requested.set()
+
+        with (
+            mock.patch.object(
+                self.server,
+                "_run_one_server",
+                side_effect=stop_during_first_run,
+            ) as mock_run_one_server,
+            mock.patch.object(
+                self.server._server_stop_requested, "wait"
+            ) as mock_wait,
+        ):
+            self.server._run_server()
+
+            mock_run_one_server.assert_called_once_with("adb_server_1")
+            self.assertEqual(self.server._attempt_count, 1)
+            self.assertEqual(self.server._server_id, 1)
+            mock_wait.assert_not_called()
+
+    @mock.patch("os.getppid", autospec=True)
     def test_run_server_exits_if_orphaned(
         self, mock_getppid: mock.Mock
     ) -> None:
@@ -991,6 +1073,10 @@ class AdbServerTests(unittest.TestCase):
         )
         self.assertEqual(popen_kwargs["env"]["ADB_TRACE"], "all")
         self.assertEqual(popen_kwargs["env"]["ADB_MDNS_OPENSCREEN"], "0")
+        self.assertIs(
+            popen_kwargs["preexec_fn"],
+            adb_server._set_pdeathsig if sys.platform == "linux" else None,
+        )
 
         # Finally block resets _process and _server_port so subsequent runs pick a new port
         self.assertIsNone(self.server._process)
@@ -1159,6 +1245,119 @@ class AdbServerTests(unittest.TestCase):
 
         _, popen_kwargs = mock_popen_cls.call_args
         self.assertNotIn("ADB_VENDOR_KEYS", popen_kwargs["env"])
+
+    def test_start_and_stop_with_fake_adb(self) -> None:
+        """Test end-to-end AdbServer lifecycle with a fake adb script.
+
+        Verifies that:
+        1. A pre-existing conflicting `adb ... server` process is killed and
+           reaped during `start()`.
+        2. The new `AdbServer` instance binds to its allocated port.
+        3. `stop()` terminates and reaps the server process leaving nothing
+           running.
+        """
+        self.mock_read_proc_cmdline.side_effect = self._real_read_proc_cmdline
+        fake_interp = self.output_dir / "python_adb"
+        fake_interp.symlink_to(os.path.realpath(sys.executable))
+        fake_adb = self.output_dir / "adb"
+        fake_adb.write_text(
+            f"#!{fake_interp}\n"
+            "import signal\n"
+            "import socket\n"
+            "import sys\n"
+            "\n"
+            "port = int(sys.argv[sys.argv.index('-P') + 1])\n"
+            "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "sock.bind(('127.0.0.1', port))\n"
+            "sock.listen(1)\n"
+            "signal.pause()\n",
+            encoding="utf-8",
+        )
+        fake_adb.chmod(0o755)
+
+        serial_id = f"{_SERIAL_ID}_{os.getpid()}"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            old_port = sock.getsockname()[1]
+
+        # 1. Spawn a fake pre-existing conflicting `adb ... server` process.
+        old_proc = subprocess.Popen(
+            [
+                str(fake_adb),
+                "-P",
+                str(old_port),
+                "--one-device",
+                serial_id,
+                "server",
+                "nodaemon",
+            ]
+        )
+
+        def cleanup_old_proc() -> None:
+            if old_proc.poll() is None:
+                old_proc.kill()
+                old_proc.wait()
+
+        self.addCleanup(cleanup_old_proc)
+
+        # Wait on old_proc in a background thread so the kernel reaps it when
+        # _check_for_conflicting_adb_servers() sends SIGKILL, matching how an
+        # external/daemon process is reaped rather than remaining a zombie child
+        # of this test process.
+        reaper = threading.Thread(target=old_proc.wait, daemon=True)
+        reaper.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                if sock.connect_ex(("127.0.0.1", old_port)) == 0:
+                    break
+            time.sleep(0.05)
+        else:
+            self.fail("Pre-existing fake adb server failed to bind port")
+
+        # 2. Start AdbServer -> assert the old one is killed and reaped, and
+        # ours is bound.
+        server = adb_server.AdbServer(
+            adb_binary_path=str(fake_adb),
+            serial_id=serial_id,
+            output_dir=self.output_dir,
+        )
+        self.addCleanup(server.stop)
+        server.start()
+
+        reaper.join(timeout=1.0)
+        # On POSIX, Popen.poll() returns -N when terminated by signal N.
+        self.assertEqual(old_proc.poll(), -signal.SIGKILL)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old_proc.pid, 0)
+
+        self.assertIsNotNone(server._process)
+        assert server._process is not None
+        new_pid = server._process.pid
+        new_port = server.port()
+        self.assertIsNone(server._process.poll())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            self.assertEqual(sock.connect_ex((server.host(), new_port)), 0)
+
+        # 3. Stop AdbServer -> assert nothing is left running.
+        server.stop()
+
+        self.assertIsNone(server._process)
+        self.assertIsNone(server._server_thread)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(new_pid, 0)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            self.assertNotEqual(sock.connect_ex((server.host(), new_port)), 0)
+
+        pgrep_result = subprocess.run(
+            ["pgrep", "-a", "adb"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotIn(serial_id, pgrep_result.stdout)
 
 
 if __name__ == "__main__":
