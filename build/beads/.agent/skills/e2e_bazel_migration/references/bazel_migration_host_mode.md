@@ -33,15 +33,10 @@ If the output of `scripts/planter_task_add_run.sh` contains `is already claimed 
 3. Run `git log -1 --format=%B` to get the commit message of the commit Planter just made, and then use "fuchsia-gerrit-cli" skill to get the CL number with the `Change-Id` in the retrieved commit message.
    * If it fails to get the CL number, fail the Bazel Migration and CL Creation step with the reason: "Fail to get the generated CL for `<package_names>` migration."
 
-4. Review the commit message retrieved at the previous step based on the **commit message guidelines**. If there are review errors, fix them, amend the commit with updated commit message, and run `git push origin HEAD:refs/for/main` to upload a new patchset.
-   * Keep the `Change-Id:` line and the **Planter tag** of the retrieved commit message exactly as they are: copy them verbatim into the updated commit message, with the **Planter tag** right before the `Change-Id:` line. Never write a new `TAG:` line or change the `<freshness>` value.
-   * If the retrieved commit message has no **Planter tag**, do not add one. Tell the user that the commit has no **Planter tag**.
-   * If it fails to amend the commit or upload a new patchset, ignore the failure.
-
-5. Use "gsheets" skill: Update the "Migration Status" of each **migration package** in the **control table** to "CL_created" and set "Last Status Update" to the **status timestamp**.
+4. Use "gsheets" skill: Update the "Migration Status" of each **migration package** in the **control table** to "CL_created", write the **CL URL** to its "Fuchsia Gerrit CL" column, and set "Last Status Update" to the **status timestamp**.
    * If it fails to update the **control table**, ignore the failure.
 
-6. If **assign reviewer** is enabled, refer to [Assign a Reviewer](#assign-a-reviewer) to assign a reviewer to the CL.
+5. If **assign reviewer** is enabled, refer to [Assign a Reviewer](#assign-a-reviewer) to assign a reviewer to the CL.
 
 ## Several Migration Groups
 
@@ -69,13 +64,9 @@ A **migration group** fails when its Planter task cannot be queued, or the task 
    * Otherwise, the **migration group** fails with the reason: "Planter failed to migrate `<package_names>`." Run `<planter> inspect --task=<task ID>` to find the cause and add it to the reason.
 
 6. For each **migration group** whose CL is created:
-   1. Use "fuchsia-gerrit-cli" skill to get the commit message of the CL, and review it based on the **commit message guidelines**. If there are review errors, fetch the CL into the current Fuchsia checkout, fix them, amend the commit with updated commit message, and run `git push origin HEAD:refs/for/main` to upload a new patchset. Then switch back to the **migration branch**.
-      * Keep the `Change-Id:` line and the **Planter tag** of the CL's commit message exactly as they are: copy them verbatim into the updated commit message, with the **Planter tag** right before the `Change-Id:` line. Never write a new `TAG:` line or change the `<freshness>` value.
-      * If the CL's commit message has no **Planter tag**, do not add one. Tell the user that the CL has no **Planter tag**.
-      * If it fails to amend the commit or upload a new patchset, ignore the failure.
-   2. Use "gsheets" skill: Update the "Migration Status" of each package of the **migration group** in the **control table** to "CL_created" and set "Last Status Update" to the **status timestamp**.
+   1. Use "gsheets" skill: Update the "Migration Status" of each package of the **migration group** in the **control table** to "CL_created", write the **CL URL** to its "Fuchsia Gerrit CL" column, and set "Last Status Update" to the **status timestamp**.
       * If it fails to update the **control table**, ignore the failure.
-   3. If **assign reviewer** is enabled, refer to [Assign a Reviewer](#assign-a-reviewer) to assign a reviewer to the CL. Run it for the CLs in parallel, at most one for each slot, before the slots are released in the next step, because fixing CQ failures needs a slot.
+   2. If **assign reviewer** is enabled, refer to [Assign a Reviewer](#assign-a-reviewer) to assign a reviewer to the CL. Run it for the CLs in parallel, at most one for each slot, before the slots are released in the next step, because fixing CQ failures needs a slot.
 
 7. If worktree slots were allocated in step 2, refer to [Release Worktree Slots](#release-worktree-slots) to release them.
 

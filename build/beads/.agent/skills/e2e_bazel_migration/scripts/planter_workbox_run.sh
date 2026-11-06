@@ -11,7 +11,6 @@
 #   touch        renew the run's lease
 #   upload       start one Planter runner per workbox, wait until every task
 #                is uploaded or has failed, print RESULT lines, tear down
-#   sync         option C: reset a workbox to the CL's latest patchset
 #   review       option C phase 2: CQ and reviewer assignment
 #   teardown     stop the run's runners and remove its workboxes
 #   sweep        tear down the workboxes of runs that are no longer live
@@ -70,14 +69,10 @@ Subcommands:
                            own settings turn it on. By default, the runners
                            run the coder, review assistant and explainer
                            agents on a faster model first.
-  sync --run-id=<ID> --task-id=<TASK> [--edit-patchset=<N>]
-       [--new-body-sha256=<SHA>]
-      Option C, after a commit-message edit: record the edit and reset the
-      task's workbox to the CL's latest patchset. Prints a SYNC line.
   review --run-id=<ID> [--cq-timeout-secs=<N>] [--model=<MODELS>]
          [--model-fallbacks=<MODELS>] [--no-speed-force]
       Option C phase 2: restart the kept workboxes with CQ and reviewer
-      assignment, wait, print REVIEW lines and RECHECK lines, and tear down.
+      assignment, wait, print REVIEW lines, and tear down.
       --model, --model-fallbacks and --no-speed-force are the same as for
       upload.
   teardown --run-id=<ID>
@@ -92,8 +87,6 @@ Flags accept both "--flag=value" and "--flag value".
 Output:
   RESULT <task_id> <UPLOADED|UPLOADED_WIP|LANDED|FAILED|STRANDED|TIMEOUT|NOT_STARTED|NOT_FINISHED|PAUSED> <cl|-> <box|-> <reason>
   REVIEW <task_id> <REVIEWER_ASSIGNED|REVIEW_CQ_FAILED|REVIEW_CQ_PASSED_NOT_ASSIGNED|REVIEW_TIMEOUT|REVIEW_STRANDED|REVIEW_SKIPPED_WIP> <cl> <detail>
-  RECHECK <task_id> <cl> <reason>   (the edited body must be applied again)
-  SYNC <task_id> <box-sync|host-checkout|failed> <box|-> <detail>
   SWEEP <text>                      (orphan sweep report)
   PLANTER_WARNINGS_BEGIN ... PLANTER_WARNINGS_END
   BOXES_LEAKED=<names|none>
@@ -212,16 +205,6 @@ helper() {
   return "$rc"
 }
 hj() { jq -r "$@" <<<"$HELPER_JSON"; }
-
-# Same as helper, for a mutating subcommand: printed instead with DRY_RUN.
-helper_mut() {
-  if is_dry; then
-    echo "DRY_RUN: \$E2E_WB_HELPER $(quote_cmd "$@")"
-    HELPER_JSON='{"api":1,"ok":true,"status":"DRY_RUN"}'
-    return 0
-  fi
-  helper "$@"
-}
 
 # ---------------------------------------------------------------------------
 # Run state
@@ -1426,50 +1409,6 @@ finish_upload() {
 }
 
 # ---------------------------------------------------------------------------
-# sync (option C, between the phases)
-
-cmd_sync() {
-  parse_flags "run-id task-id edit-patchset new-body-sha256" "$@"
-  need_run
-  local task ps sha box tree rc
-  task="$(flag task-id)"
-  [[ -n "$task" ]] || usage_error "--task-id is required"
-  ps="$(flag edit-patchset)"
-  sha="$(flag new-body-sha256)"
-  claim_process soft
-  renew_lease
-  if [[ -n "$ps" || -n "$sha" ]]; then
-    [[ -n "$ps" && -n "$sha" ]] \
-      || usage_error "--edit-patchset and --new-body-sha256 go together"
-    require_int edit-patchset "$ps"
-    sset --arg t "$task" --argjson p "$ps" --arg s "$sha" \
-      '.edit[$t] = {edit_patchset: $p, new_body_sha256: $s}'
-  fi
-  box="$(sget --arg t "$task" '.results[$t].box // "-"')"
-  if [[ "$box" == - || -z "$(sget --arg b "$box" '.slots[$b] // ""')" ]]; then
-    echo "SYNC $task failed - the task has no workbox in this run"
-    return 0
-  fi
-  # Primary: in the box, with no runner in it.
-  rc=0
-  helper_mut box-sync --box="$box" --task="$task" || rc=$?
-  if (( rc == 0 )); then
-    echo "SYNC $task box-sync $box head message sha256 $(hj '.head_message_sha256 // "-"')"
-    return 0
-  fi
-  warn "⚠️ helper box-sync for $task in workbox $box failed (exit $rc): $(hj '.output_tail // "" | gsub("\n"; " ")')"
-  # Fallback: on the host, against the box's tree.
-  wb_refresh || true
-  tree="${WB_TREE[$box]:-}"
-  if [[ -n "$tree" ]] && pl_mut checkout --task="$task" --force --workdir="$tree"; then
-    echo "SYNC $task host-checkout $box $tree"
-    return 0
-  fi
-  warn "⚠️ Could not sync workbox $box to the latest patchset of $task; phase 2 runs anyway"
-  echo "SYNC $task failed $box box-sync and host checkout failed"
-}
-
-# ---------------------------------------------------------------------------
 # review (option C phase 2)
 
 declare -A ROUT=() RDETAIL=() RCL=() RBOX=()
@@ -1607,35 +1546,10 @@ cmd_review() {
     done
   fi
 
-  # Stop, wait, then compare the edited bodies (§9.4).
+  # Stop every runner before the teardown starts.
   for box in "${boxes[@]}"; do
     wb_refresh || true
     [[ "$(box_runner "$box")" == - ]] || stop_box "$box"
-  done
-  local -a rechecks=()
-  local edit ps sha cur cl tmp out rc got
-  for t in "${scope[@]}"; do
-    edit="$(sget --arg t "$t" '.edit[$t] // empty | "\(.edit_patchset)|\(.new_body_sha256)"')"
-    [[ -n "$edit" ]] || continue
-    IFS='|' read -r ps sha <<<"$edit"
-    j="$(inspect_task "$t" || echo '{}')"
-    cur="$(jq -r '.current_patchset // 0' <<<"$j")"
-    (( cur > ps )) || continue
-    cl="${RCL[$t]}"
-    if is_dry; then
-      echo "DRY_RUN: $SCRIPT_DIR/gerrit_commit_message.sh get $cl <file>"
-      continue
-    fi
-    tmp="$(mktemp)"
-    rc=0
-    out="$("$SCRIPT_DIR/gerrit_commit_message.sh" get "$cl" "$tmp" 2>&1 9>&-)" || rc=$?
-    rm -f "$tmp"
-    got="$(sed -n 's/^BODY_SHA256=//p' <<<"$out" | tail -n 1)"
-    if (( rc != 0 )) || [[ -z "$got" ]]; then
-      rechecks+=("RECHECK $t $cl could not read the commit message (exit $rc); check it by hand (patchset $cur, edited at $ps)")
-    elif [[ "$got" != "$sha" ]]; then
-      rechecks+=("RECHECK $t $cl body changed in patchset $cur (edited at $ps); apply the edit again")
-    fi
   done
 
   teardown_run
@@ -1643,8 +1557,7 @@ cmd_review() {
   for t in "${tasks[@]}"; do
     echo "REVIEW $t ${ROUT[$t]} ${RCL[$t]} ${RDETAIL[$t]}"
   done
-  local r leaked
-  for r in "${rechecks[@]}"; do echo "$r"; done
+  local leaked
   leaked="$(leaked_list)"
   print_warnings
   echo "BOXES_LEAKED=$leaked"
@@ -1654,8 +1567,7 @@ cmd_review() {
         '{task: $t, outcome: $o, cl: $c, detail: $d}'
     done
   } | jq -s --arg run "$RUN_ID" --arg leaked "$leaked" \
-    --arg rc "$(printf '%s\n' "${rechecks[@]}")" \
-    '{run_id: $run, reviews: ., rechecks: ($rc | split("\n") | map(select(. != ""))),
+    '{run_id: $run, reviews: .,
       boxes_leaked: (if $leaked == "none" then [] else ($leaked | split(",")) end)}' \
     >"$RUN_DIR/review.json"
   echo "REVIEW_JSON=$RUN_DIR/review.json"
@@ -1726,7 +1638,6 @@ main() {
     record-task) cmd_record_task "$@" ;;
     touch) cmd_touch "$@" ;;
     upload) cmd_upload "$@" ;;
-    sync) cmd_sync "$@" ;;
     review) cmd_review "$@" ;;
     teardown) cmd_teardown "$@" ;;
     sweep) cmd_sweep "$@" ;;

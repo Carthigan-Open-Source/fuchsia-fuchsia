@@ -70,10 +70,10 @@ A failed Workbox step of the Pre-Migration Checks does not stop the run: the ski
 
 The table below applies only to the `RESULT` lines of `upload` (phase 1). The `REVIEW` lines of `review` (phase 2) never reach it: they only set the reviewer text of the notification (see the [Notification Templates](../assets/notification_templates.md)). A phase-2 result never abandons the CL, never deletes the task, and never changes the row from "CL_created".
 
-| `RESULT` | Control table | Commit message | Reviewer | Task cleanup |
-| :------- | :------------ | :------------- | :------- | :----------- |
-| `UPLOADED` | "CL_created" | Body edit | Not assigned if **assign reviewer** is disabled; phase 2 (`review`) if it is enabled | Keep |
-| `UPLOADED_WIP` | "CL_created" | No edit | No (`REVIEW_SKIPPED_WIP`) | Keep |
-| `LANDED` | "CL_created" | No edit | No | Keep |
-| `FAILED`, `STRANDED`, `TIMEOUT`, `NOT_FINISHED`, `PAUSED` | "blocked", with the reason of the `RESULT` line | - | - | The script captured the logs first. Then, if the task has a CL, `delete-task --abandon <task-id>` (phase 1 only); otherwise `delete-task <task-id>`. Run `pause <task-id>` first if a process still holds the task |
-| `NOT_STARTED` | "blocked", with the reason "no Workbox slot ran it" | - | - | `delete-task <task-id>` |
+| `RESULT` | Control table | Reviewer | Task cleanup |
+| :------- | :------------ | :------- | :----------- |
+| `UPLOADED` | "CL_created", with the **CL URL** | Not assigned if **assign reviewer** is disabled; phase 2 (`review`) if it is enabled | Keep |
+| `UPLOADED_WIP` | "CL_created", with the **CL URL** | No (`REVIEW_SKIPPED_WIP`) | Keep |
+| `LANDED` | "CL_created", with the **CL URL** | No | Keep |
+| `FAILED`, `STRANDED`, `TIMEOUT`, `NOT_FINISHED`, `PAUSED` | "blocked", with the reason of the `RESULT` line | - | The script captured the logs first. Then, if the task has a CL, `delete-task --abandon <task-id>` (phase 1 only); otherwise `delete-task <task-id>`. Run `pause <task-id>` first if a process still holds the task |
+| `NOT_STARTED` | "blocked", with the reason "no Workbox slot ran it" | - | `delete-task <task-id>` |

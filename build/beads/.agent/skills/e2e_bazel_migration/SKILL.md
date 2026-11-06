@@ -4,7 +4,7 @@ description: >
   Performs an end-to-end migration of GN packages to Bazel using Planter,
   covering pre-migration checks, workspace branching, migration package
   selection from the control table, package migration/verification, CL
-  creation, review, and status reporting. Use this skill whenever the user
+  creation, and status reporting. Use this skill whenever the user
   asks to migrate targets using Planter (e.g., "migrate X using planter",
   "migrate the next X targets", "migrate targets in using planter"), run the
   automated GN-to-Bazel package migration workflow, or migrate packages from
@@ -130,6 +130,11 @@ description: >
 * **status timestamp** : The current time in UTC, formatted as `YYYY-MM-DD HH:MM
   UTC` (e.g., `2026-10-16 04:31 UTC`).
 
+* **CL URL** : The URL of a migration CL, `https://fxrev.dev/<CL number>` (e.g.,
+  `https://fxrev.dev/1234567`). As soon as Planter creates the CL of a
+  **migration group**, write it to the "Fuchsia Gerrit CL" column of each
+  package of the **migration group** in the **control table**.
+
 * **auth check command** : The command in the "Auth Check" section of the
   **helper document**. It exits non-zero if the user's credentials expire within
   one hour. If the user specifies a different command in the prompt, use that
@@ -237,14 +242,13 @@ re-uploading).
       commit message (`git log -1 --format=%B`) or from the CL on Gerrit. Do not
       remove it, move it out of the footer block, or change any character of it.
       It goes right before the `Change-Id:` line.
-    * In workbox mode, the migration CLs are not in the host checkout. Edit
-      their commit messages on Gerrit with `scripts/gerrit_commit_message.sh`,
-      and edit only the body: never change the subject (the first line) or the
-      footers (the last paragraph, e.g., `Test:`, `Bug:`, `Fixed:`, the
-      **Planter tag** and `Change-Id:`). Planter reverts a changed subject and
-      regenerates the `Test:` lines when it uploads the CL again, and the script
-      refuses an edit that changes them. If the subject has an error, do not
-      edit it; report it in the notification instead.
+    * In workbox mode, the migration CLs are not in the host checkout. If you
+      edit the commit message of one of them, edit only the body: never change
+      the subject (the first line) or the footers (the last paragraph, e.g.,
+      `Test:`, `Bug:`, `Fixed:`, the **Planter tag** and `Change-Id:`). Planter
+      reverts a changed subject and regenerates the `Test:` lines when it
+      uploads the CL again. If the subject has an error, do not edit it; tell
+      the user instead.
     * Never write a `TAG:` line yourself: do not make up a `<freshness>` value,
       copy one from another CL, or add a `TAG:` line to get past a check. If a
       migration CL has no **Planter tag**, leave it without one and tell the
@@ -400,6 +404,11 @@ Refer to `references/bazel_migration_planter.md` to migrate the targets within
 the **migration packages**, one CL for each **migration group**, in the
 **execution mode** decided by the Pre-Migration Checks.
 
+Planter generates the commit message of each CL from the Planter task
+parameters, which follow the **commit message guidelines**. After Planter
+creates a CL, do not review its commit message against the **commit message
+guidelines** or edit it, in any **execution mode**.
+
   * If this step fails because it failed to get the generated CL number, because
     no CL is created for any of several **migration groups**, or because Planter
     is out of date by more than the **Planter freshness limit**, it's a **STOP**
@@ -418,11 +427,6 @@ the **migration packages**, one CL for each **migration group**, in the
     change the rows of its packages in the **control table**, in this step or in
     any later error handling, because they may belong to that other run. List
     the dropped **migration groups** in the notification.
-
-## CL Review
-
-Refer to `references/cl_review.md` to review each created CL and update result
-to it.
 
 ## Reviewer Availability
 

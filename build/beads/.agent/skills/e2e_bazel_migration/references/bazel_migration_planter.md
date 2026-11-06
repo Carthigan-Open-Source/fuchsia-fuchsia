@@ -36,10 +36,10 @@ A **migration group** fails when its Planter task cannot be queued, or the task 
 
 ### Running the Workbox Scripts
 
-`<run>` below is `build/beads/.agent/skills/e2e_bazel_migration/scripts/planter_workbox_run.sh`, and `<commit message script>` is `build/beads/.agent/skills/e2e_bazel_migration/scripts/gerrit_commit_message.sh`. Run them from the root of the current Fuchsia checkout, with the [Workbox Commands](pre_migration_checks.md#workbox-commands) conventions:
+`<run>` below is `build/beads/.agent/skills/e2e_bazel_migration/scripts/planter_workbox_run.sh`. Run it from the root of the current Fuchsia checkout, with the [Workbox Commands](pre_migration_checks.md#workbox-commands) conventions:
 * Start each command with `export PATH="$HOME/.local/bin:$PATH"`, and set `E2E_WB_HELPER` to the **workbox helper command**.
 * `prepare`, `upload`, `review`, and `teardown` are long-running. Run each of them outside the terminal sandbox, in the background. End your turn and wait for the completion notification. If you are told that it is still running, check its status once and wait again. Never kill it: a killed run leaves workboxes behind, and only a later orphan sweep can recover them.
-* Run the short calls (`touch`, `record-task`, and `sync`) outside the terminal sandbox too.
+* Run the short calls (`touch` and `record-task`) outside the terminal sandbox too.
 * If a command prints `STOP_REASON=<reason>` and exits with `12`, fail the Bazel Migration and CL Creation step with that reason. It is a **STOP** condition with the **host-mode rerun hint** (see [Workbox STOP Conditions](error_handling.md#workbox-stop-conditions)).
 * Relay the lines between `PLANTER_WARNINGS_BEGIN` and `PLANTER_WARNINGS_END` as **Planter warnings**, and record the `BOXES_LEAKED=` workboxes for the notification. Both are printed by `upload`, `review`, and `teardown`.
 * `upload` and `review` start the Planter runners with `--speed-force`, and no model flags. Add `--model="<Planter model>"` to them only if the **Planter model** is set, `--model-fallbacks="<Planter model fallbacks>"` only if the **Planter model fallbacks** are set, and `--no-speed-force` only if **Planter speed force** is disabled.
@@ -74,32 +74,14 @@ A **migration group** fails when its Planter task cannot be queued, or the task 
    * Otherwise, the **migration group** fails with the reason: "Planter failed to migrate `<package_names>`: `<reason>`", where `<reason>` is the result and the reason of the `RESULT` line. The script has already captured the logs of the task.
    * If no CL is created for any **migration group**, fail the Bazel Migration and CL Creation step with the reason: "Planter failed to migrate all the migration groups." The failed **migration groups** have already been handled, so this is a **STOP** condition, not a **PLANTER ERROR** condition. If there is one **migration group**, its failure is a **PLANTER ERROR** condition instead.
 
-5. For each **migration group** whose CL is created:
-   1. If the result is `UPLOADED`, refer to [Edit the Commit Message](#edit-the-commit-message) to review the commit message of the CL and fix the errors in its body. Skip this for `UPLOADED_WIP` and `LANDED`.
-   2. Use "gsheets" skill: Update the "Migration Status" of each package of the **migration group** in the **control table** to "CL_created" and set "Last Status Update" to the **status timestamp**.
-      * If it fails to update the **control table**, ignore the failure.
+5. For each **migration group** whose CL is created, use "gsheets" skill: Update the "Migration Status" of each package of the **migration group** in the **control table** to "CL_created", write the **CL URL** to its "Fuchsia Gerrit CL" column, and set "Last Status Update" to the **status timestamp**.
+   * If it fails to update the **control table**, ignore the failure.
 
 6. If **assign reviewer** is enabled (option `C`), refer to [Assign Reviewers in Workboxes](#assign-reviewers-in-workboxes). If it is disabled, the CLs have no reviewer: record "not assigned, assign reviewer disabled" for the "Completed" notification.
 
-### Edit the Commit Message
-
-Planter generates the commit message, and its later uploads regenerate the subject and the `Test:` footers. So edit only the body of the commit message on Gerrit with `<commit message script>`, and never change the subject or the footers. The current Fuchsia checkout is not touched.
-
-1. Run `<commit message script> get <CL number> <old file>` to get the commit message of the CL into `<old file>`, and review it based on the **commit message guidelines**.
-   * If there are no review errors, do not edit it.
-   * If it fails to get the commit message, ignore the failure, and record why for the notification.
-2. If there are review errors in the body, write the updated commit message to `<new file>`: the subject line and the footer block (from the first footer line, such as `Fixed:`, `Bug:`, `Test:`, the **Planter tag**, and `Change-Id:`, to the end) exactly as they are in `<old file>`, and only the lines in between changed.
-   * Never write a new `TAG:` line or change the `<freshness>` value. If the commit message has no **Planter tag**, do not add one. Tell the user that the CL has no **Planter tag**.
-   * If there is an error in the subject, do not edit the subject. Record "subject not edited (Planter regenerates it): `<finding>`" for the notification.
-3. Run `<commit message script> set <CL number> <new file> --task=<task-id>`. It checks that Planter is not working on the CL and that no CQ dry run is voted, checks that only the body changed and that the message is valid, updates the message on Gerrit, and gets it again to check it.
-   * If it prints `EDITED`, record its `PATCHSET=` and `BODY_SHA256=` values, and keep `<new file>` until the end of this step.
-   * If it exits with `5` (`SKIP <reason>`), the edit is skipped. Record the reason for the notification.
-   * If it fails with any other error (e.g., exit `3` when the subject or a footer changed, or exit `4` when the message is not valid), ignore the failure, and record why for the notification.
-4. If **assign reviewer** is enabled and the edit succeeded, run `<run> sync --run-id=<run ID> --task-id=<task-id> --edit-patchset=<PATCHSET> --new-body-sha256=<BODY_SHA256>` to record the edit and reset the workbox of the task to the edited patchset, so that the CQ fixes in step 6 start from it. Its `SYNC` line says how it was synchronized. If it says `failed`, continue: step 6 checks the message again.
-
 ### Assign Reviewers in Workboxes
 
-Planter assigns a human reviewer only after a CQ dry run of the CL passes. So in option `C`, Planter runs a second phase in the workboxes kept by `upload`: it votes Commit-Queue+1, fixes CQ failures and uploads new patchsets (at most 3 rounds), and assigns a reviewer once a CQ dry run passes. Run it after [Edit the Commit Message](#edit-the-commit-message), so that CQ and the reviewer see the final commit message.
+Planter assigns a human reviewer only after a CQ dry run of the CL passes. So in option `C`, Planter runs a second phase in the workboxes kept by `upload`: it votes Commit-Queue+1, fixes CQ failures and uploads new patchsets (at most 3 rounds), and assigns a reviewer once a CQ dry run passes.
 
 1. Run `<run> touch --run-id=<run ID>`, and then `<run> review --run-id=<run ID>`.
    * A CQ dry run can take hours. Do not treat a slow run as a failure.
@@ -108,4 +90,3 @@ Planter assigns a human reviewer only after a CQ dry run of the CL passes. So in
    * If the result is `REVIEWER_ASSIGNED` and the detail has no reviewer, use "fuchsia-gerrit-cli" skill to get the reviewers of the CL.
    * If the result is `REVIEWER_ASSIGNED`, refer to [Reviewer Availability](reviewer_availability.md) to check the reviewer, swap them if they are out of office, and record the swap for the "Completed" notification.
    * If the result is `REVIEW_STRANDED`, the task is paused and keeps its CL. The user can continue it with `planter resume <task-id>`.
-3. For each `RECHECK <task-id> <CL number> <reason>` line, a CQ fix uploaded a new patchset that reverted the edited body. Apply the edit again: get the current commit message with `<commit message script> get`, replace its body with the body of the `<new file>` of the CL, and run `<commit message script> set` as in [Edit the Commit Message](#edit-the-commit-message). Record "re-applied after phase 2", or the reason it was skipped, for the notification.

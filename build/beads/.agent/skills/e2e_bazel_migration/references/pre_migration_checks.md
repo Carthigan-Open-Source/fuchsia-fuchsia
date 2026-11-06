@@ -25,7 +25,7 @@ The Bazel migration uses the skills below.
 | :---- | :------- | :------- |
 | `gmail` | Sending notifications | Use the `skill_search` tool to find it |
 | `gsheets` | Reading and updating the **control table** | Use the `skill_search` tool to find it |
-| `fuchsia-gerrit-cli` | Getting the CL number and posting CL review results | `//.agents/skills/fuchsia-gerrit-cli` |
+| `fuchsia-gerrit-cli` | Getting CL numbers and reviewers, finding existing migration CLs, and posting reviewer swap comments | `//.agents/skills/fuchsia-gerrit-cli` |
 | `go-links` | Resolving go links | Use the `skill_search` tool to find it |
 | `gcalendar` | Checking whether the reviewers of a CL are out of office | Use the `skill_search` tool to find it |
 | `fx-worktree` | Allocating worktree slots for the Planter fleet (host mode only) | `//.agents/skills/fx-worktree` |

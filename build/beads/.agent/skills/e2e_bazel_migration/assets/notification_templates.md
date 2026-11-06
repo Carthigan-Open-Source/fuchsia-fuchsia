@@ -51,11 +51,6 @@ In the templates below:
   * If the result of the task is `UPLOADED_WIP`, append ` (WIP: run planter ack
     <task-id>; the ready upload needs a runner: planter workbox start or
     planter fleet --gerrit)`.
-  * If the commit message was not edited as needed, append ` (commit message:
-    <note>)`, where `<note>` is why the edit was skipped or failed, or
-    `subject not edited (Planter regenerates it): <finding>` for an error
-    found in the subject. If the edit was applied again after the reviewer
-    assignment, the note is `re-applied after phase 2`.
 * `<reviewer_swaps>`: One line for each reviewer swapped by
   [Reviewer Availability](../references/reviewer_availability.md), in the form
   `<CL number>: <OOO reviewer> (OOO until <date>) -> <replacement>`.
