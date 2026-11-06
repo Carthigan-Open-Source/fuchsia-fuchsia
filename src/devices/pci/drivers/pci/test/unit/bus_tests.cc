@@ -137,8 +137,8 @@ class PciBusTestEnvironment : public fdf_testing::Environment {
     }
 
     fuchsia_hardware_pci_root::ConfigService::InstanceHandler config_handler({
-        .config = config_bindings_.CreateHandler(&config_server_, dispatcher,
-                                                 fidl::kIgnoreBindingClosure),
+        .config = config_bindings_.CreateHandler(
+            &config_server_, fdf::Dispatcher::GetCurrent()->get(), fidl::kIgnoreBindingClosure),
     });
     if (zx::result result = to_driver_vfs.AddService<fuchsia_hardware_pci_root::ConfigService>(
             std::move(config_handler));
@@ -171,7 +171,7 @@ class PciBusTestEnvironment : public fdf_testing::Environment {
   FakeConfigServer config_server_{*ecam_};
   FakeCompositeNodeManager composite_manager_;
   fidl::ServerBindingGroup<fuchsia_hardware_pci_root::Root> root_bindings_;
-  fidl::ServerBindingGroup<fuchsia_hardware_pci_root::Config> config_bindings_;
+  fdf::ServerBindingGroup<fuchsia_hardware_pci_root::Config> config_bindings_;
   fidl::ServerBindingGroup<fuchsia_driver_framework::CompositeNodeManager>
       composite_manager_bindings_;
   fdf_metadata::MetadataServer<fuchsia_hardware_pci::BoardConfiguration> metadata_server_;

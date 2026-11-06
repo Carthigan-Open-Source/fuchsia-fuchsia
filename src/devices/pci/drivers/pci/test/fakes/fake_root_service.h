@@ -5,6 +5,7 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_ROOT_SERVICE_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_ROOT_SERVICE_H_
 
+#include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire_test_base.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire_test_base.h>
 #include <lib/fake-bti/bti.h>
@@ -39,62 +40,69 @@ class FakeConfigServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
 
-  void Read8(Read8RequestView request, Read8Completer::Sync& completer) override {
+  void Read8(Read8RequestView request, fdf::Arena& arena,
+             Read8Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint8_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    completer.ReplySuccess(ecam_->get_config_view(request->address).Read<uint8_t>(request->offset));
+    completer.buffer(arena).ReplySuccess(
+        ecam_->get_config_view(request->address).Read<uint8_t>(request->offset));
   }
 
-  void Read16(Read16RequestView request, Read16Completer::Sync& completer) override {
+  void Read16(Read16RequestView request, fdf::Arena& arena,
+              Read16Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint16_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    completer.ReplySuccess(
+    completer.buffer(arena).ReplySuccess(
         ecam_->get_config_view(request->address).Read<uint16_t>(request->offset));
   }
 
-  void Read32(Read32RequestView request, Read32Completer::Sync& completer) override {
+  void Read32(Read32RequestView request, fdf::Arena& arena,
+              Read32Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint32_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    completer.ReplySuccess(
+    completer.buffer(arena).ReplySuccess(
         ecam_->get_config_view(request->address).Read<uint32_t>(request->offset));
   }
 
-  void Write8(Write8RequestView request, Write8Completer::Sync& completer) override {
+  void Write8(Write8RequestView request, fdf::Arena& arena,
+              Write8Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint8_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     ecam_->get_config_view(request->address).Write<uint8_t>(request->value, request->offset);
-    completer.ReplySuccess();
+    completer.buffer(arena).ReplySuccess();
   }
 
-  void Write16(Write16RequestView request, Write16Completer::Sync& completer) override {
+  void Write16(Write16RequestView request, fdf::Arena& arena,
+               Write16Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint16_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     ecam_->get_config_view(request->address).Write<uint16_t>(request->value, request->offset);
-    completer.ReplySuccess();
+    completer.buffer(arena).ReplySuccess();
   }
 
-  void Write32(Write32RequestView request, Write32Completer::Sync& completer) override {
+  void Write32(Write32RequestView request, fdf::Arena& arena,
+               Write32Completer::Sync& completer) override {
     if (!ecam_->is_extended() && request->offset + sizeof(uint32_t) > pci::kBaseConfigSize) {
-      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
     ecam_->get_config_view(request->address).Write<uint32_t>(request->value, request->offset);
-    completer.ReplySuccess();
+    completer.buffer(arena).ReplySuccess();
   }
 
-  void Bind(async_dispatcher_t* dispatcher,
-            fidl::ServerEnd<fuchsia_hardware_pci_root::Config> server_end) {
-    fidl::BindServer(dispatcher, std::move(server_end), this);
+  void Bind(fdf_dispatcher_t* dispatcher,
+            fdf::ServerEnd<fuchsia_hardware_pci_root::Config> server_end) {
+    fdf::BindServer(dispatcher, std::move(server_end), this);
   }
 
  private:

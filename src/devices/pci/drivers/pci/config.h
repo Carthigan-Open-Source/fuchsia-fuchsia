@@ -4,7 +4,7 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_CONFIG_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_CONFIG_H_
 
-#include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
+#include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/wire.h>
 #include <lib/zx/result.h>
 
@@ -26,7 +26,7 @@ class ProxyConfig final : public Config {
  public:
   static zx::result<std::unique_ptr<Config>> Create(
       fuchsia_hardware_pci::wire::Bdf bdf,
-      const fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>& client);
+      const fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>& client);
   const char* type() const final;
 
  protected:
@@ -39,10 +39,10 @@ class ProxyConfig final : public Config {
 
  private:
   ProxyConfig(fuchsia_hardware_pci::wire::Bdf bdf,
-              const fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>& client)
+              const fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>& client)
       : Config(bdf), client_(client) {}
   // The bus driver outlives config objects.
-  const fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>& client_;
+  const fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>& client_;
 };
 
 }  // namespace pci

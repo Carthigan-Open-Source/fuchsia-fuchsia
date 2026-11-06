@@ -5,6 +5,7 @@
 #define SRC_DEVICES_PCI_DRIVERS_PCI_BUS_H_
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci/cpp/fidl.h>
 #include <lib/async/cpp/irq.h>
@@ -157,7 +158,7 @@ class Bus : public fdf::DriverBase2,
   fuchsia_hardware_pci_root::PlatformInfo info_{};
   std::optional<fdf::MmioBuffer> ecam_;
   bool is_extended_{false};
-  fidl::WireSyncClient<fuchsia_hardware_pci_root::Config> config_client_;
+  fdf::WireSyncClient<fuchsia_hardware_pci_root::Config> config_client_;
   PciFidl::BoardConfiguration board_config_;
 
   // All devices hang off of this Bus's root port.

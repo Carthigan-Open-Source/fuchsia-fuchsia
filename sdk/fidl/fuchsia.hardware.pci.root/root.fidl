@@ -121,6 +121,7 @@ closed protocol Root {
 
 /// Config-space access proxied through the provider, for roots that cannot
 /// expose an MMIO CAM. A provider that can expose one does not serve this.
+@transport("Driver")
 closed protocol Config {
     strict Read8(struct {
         address fuchsia.hardware.pci.Bdf;

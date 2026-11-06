@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
+#include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/result.h>
 #include <zircon/limits.h>
@@ -36,31 +36,27 @@ template <bool IsExtended>
 class PciConfigTests : public ::testing::Test {
  public:
   FakeEcam& ecam() { return ecam_; }
-  const fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>& config_client() {
+  const fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>& config_client() {
     return *config_client_;
   }
 
  protected:
   void SetUp() final {
-    ASSERT_OK(loop_.StartThread("config-fidl-thread"));
-    auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_pci_root::Config>();
-    ASSERT_OK(endpoints);
-    config_server_.Bind(loop_.dispatcher(), std::move(endpoints->server));
-    config_client_ = std::make_unique<fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>>(
-        std::move(endpoints->client));
+    auto [client_end, server_end] = fdf::Endpoints<fuchsia_hardware_pci_root::Config>::Create();
+    config_server_.Bind(server_dispatcher_->get(), std::move(server_end));
+    config_client_ = std::make_unique<fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>>(
+        std::move(client_end));
   }
 
-  void TearDown() final {
-    config_client_.reset();
-    loop_.Shutdown();
-  }
+  void TearDown() final { config_client_.reset(); }
 
  private:
+  fdf_testing::DriverRuntime runtime_;
   fdf_testing::ScopedGlobalLogger logger_;
-  async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  fdf::UnownedSynchronizedDispatcher server_dispatcher_ = runtime_.StartBackgroundDispatcher();
   FakeEcam ecam_{/*bus_start=*/0, /*bus_cnt=*/2, IsExtended};
   FakeConfigServer config_server_{ecam_};
-  std::unique_ptr<fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>> config_client_;
+  std::unique_ptr<fdf::WireSyncClient<fuchsia_hardware_pci_root::Config>> config_client_;
 };
 
 using PciConfigBaseTests = PciConfigTests<false>;
