@@ -1106,7 +1106,7 @@ impl LimitsFile {
     }
 }
 impl DynamicFileSource for LimitsFile {
-    fn generate_locked(
+    fn generate(
         &self,
         _current_task: &CurrentTask,
         sink: &mut DynamicFileBuf,
@@ -1272,11 +1272,7 @@ impl StatFile {
     }
 }
 impl DynamicFileSource for StatFile {
-    fn generate_locked(
-        &self,
-        current_task: &CurrentTask,
-        sink: &mut DynamicFileBuf,
-    ) -> Result<(), Errno> {
+    fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let task = self.target.get_task()?;
 
         // All fields and their types as specified in the man page.
