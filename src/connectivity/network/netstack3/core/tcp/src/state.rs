@@ -10,7 +10,7 @@
 pub(crate) mod info;
 
 use core::fmt::Debug;
-use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize, TryFromIntError};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize, TryFromIntError};
 use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 
@@ -79,6 +79,36 @@ const SWS_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 ///   where Fr is a fraction whose recommended value is 1/2,
 /// Note that we use the inverse since we want to avoid floating point.
 const SWS_BUFFER_FACTOR: u32 = 2;
+
+/// Whether Generic Segmentation Offload (GSO) is enabled when polling for
+/// outgoing segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gso {
+    // TODO(https://fxbug.dev/565891068): Support and enable GSO.
+    #[expect(dead_code)]
+    Enabled,
+    Disabled,
+}
+
+/// A segment produced by [`State::poll_send`] along with how to transmit it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TxSegment<P> {
+    /// The segment to transmit.
+    pub(crate) segment: Segment<P>,
+    /// When `Some`, `segment` should be split into segments carrying at most
+    /// `gso_size` bytes of payload each on egress (GSO).
+    ///
+    /// Prefer `None` when `segment` carries at most `gso_size` bytes of payload
+    /// to avoid unnecessary GSO segmentation overhead.
+    pub(crate) gso_size: Option<NonZeroU16>,
+}
+
+impl<P> TxSegment<P> {
+    /// Creates a [`TxSegment`] for a segment that is transmitted as is.
+    fn without_gso(segment: Segment<P>) -> Self {
+        Self { segment, gso_size: None }
+    }
+}
 
 /// Whether netstack3 senders support receiving selective acks.
 const SACK_PERMITTED: bool = true;
@@ -1582,9 +1612,10 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
         rcv: impl RecvSegmentArgumentsProvider<'a, I>,
         now: I,
         socket_options: &SocketOptions,
-    ) -> Option<Segment<S::Payload<'_>>> {
+        gso: Gso,
+    ) -> Option<TxSegment<S::Payload<'_>>> {
         let Self(inner) = self;
-        inner.poll_send(FIN_QUEUED, id, counters, rcv, now, socket_options)
+        inner.poll_send(FIN_QUEUED, id, counters, rcv, now, socket_options, gso)
     }
 
     /// Processes an incoming ACK.
@@ -1644,9 +1675,9 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
 
     /// Polls for new segments with enabled options.
     ///
-    /// `limit` is the maximum bytes wanted in the TCP segment (if any). The
-    /// returned segment will have payload size up to the smaller of the given
-    /// limit or the calculated MSS for the connection.
+    /// When `gso` is [`Gso::Disabled`], the returned segment has payload size
+    /// up to the calculated MSS for the connection (bounded by the send and
+    /// congestion windows).
     fn poll_send<'a>(
         &mut self,
         fin_queued: bool,
@@ -1664,7 +1695,8 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             ip_options: _,
             user_mss: _,
         }: &SocketOptions,
-    ) -> Option<Segment<S::Payload<'_>>> {
+        gso: Gso,
+    ) -> Option<TxSegment<S::Payload<'_>>> {
         let Self {
             nxt: snd_nxt,
             max: snd_max,
@@ -1730,7 +1762,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
                     if keep_alive_timer.poll_send(now, keep_alive, user_timeout) {
                         // Per RFC 9293 Section 3.8.4:
                         //   Such a segment generally contains SEG.SEQ = SND.NXT-1
-                        return Some(rcv.make_ack(*snd_max - 1, now));
+                        return Some(TxSegment::without_gso(rcv.make_ack(*snd_max - 1, now)));
                     }
                 } else {
                     log::debug!("resetting the keep alive timer");
@@ -1771,6 +1803,9 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
                 }
             }
         }
+
+        // TODO(https://fxbug.dev/565891068): Support GSO in SendInner::poll_send.
+        assert_eq!(gso, Gso::Disabled);
 
         // Find the sequence number for the next segment, we start with snd_nxt
         // unless a fast retransmit is needed.
@@ -2011,7 +2046,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
                 DEFAULT_MAX_RETRIES,
             )))
         }
-        Some(seg)
+        Some(TxSegment::without_gso(seg))
     }
 
     /// Processes an incoming ACK and returns a segment if one needs to be sent,
@@ -3467,18 +3502,23 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
 
     /// Polls if there are any bytes available to send in the buffer.
     ///
-    /// Forms one segment of at most `limit` available bytes, as long as the
-    /// receiver window allows.
+    /// Forms one segment of up to the connection's MSS, as long as the send and
+    /// congestion windows allow.
     ///
     /// Returns `Ok` if a segment is available, otherwise whether the state has
     /// become closed will be returned in `Err`.
+    ///
+    /// When `gso` is [`Gso::Enabled`], the returned segment may carry more than
+    /// one segment's worth of payload, in which case [`TxSegment::gso_size`] is
+    /// set and callers must split it on egress.
     pub(crate) fn poll_send(
         &mut self,
         id: &impl StateMachineDebugId,
         counters: &TcpCountersRefs<'_>,
         now: I,
         socket_options: &SocketOptions,
-    ) -> Result<Segment<S::Payload<'_>>, NewlyClosed> {
+        gso: Gso,
+    ) -> Result<TxSegment<S::Payload<'_>>, NewlyClosed> {
         let newly_closed = self.poll_close(counters, now, socket_options);
         if matches!(self, State::Closed(_)) {
             return Err(newly_closed);
@@ -3497,7 +3537,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             rcv: &'a mut Recv<I, R>,
             now: I,
             socket_options: &SocketOptions,
-        ) -> Option<Segment<S::Payload<'a>>> {
+            gso: Gso,
+        ) -> Option<TxSegment<S::Payload<'a>>> {
             // We favor `rcv` over `snd` if both are present. The alternative
             // will also work (sending whatever is ready at the same time of
             // sending the delayed ACK) but we need special treatment for
@@ -3505,8 +3546,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             // will have a spurious retransmitted FIN.
             let seg = rcv
                 .poll_send(snd.max, now)
-                .map(|seg| seg.into_empty())
-                .or_else(|| snd.poll_send(id, counters, &mut *rcv, now, socket_options));
+                .map(|seg| TxSegment::without_gso(seg.into_empty()))
+                .or_else(|| snd.poll_send(id, counters, &mut *rcv, now, socket_options, gso));
             // We must have piggybacked an ACK so we can cancel the timer now.
             if seg.is_some() && matches!(rcv.timer, Some(ReceiveTimer::DelayedAck { .. })) {
                 rcv.timer = None;
@@ -3524,20 +3565,22 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                 default_mss: _,
                 rcv_wnd_scale,
                 ts_opt,
-            }) => (retrans_timer.at <= now).then(|| {
-                rtt_sampler.on_will_send_segment(now, *iss..*iss + 1, *iss);
-                retrans_timer.backoff(now);
-                Segment::syn(
-                    *iss,
-                    UnscaledWindowSize::from(u16::MAX),
-                    HandshakeOptions {
-                        mss: Some(*device_mss),
-                        window_scale: Some(*rcv_wnd_scale),
-                        sack_permitted: SACK_PERMITTED,
-                        timestamp: ts_opt.make_option_for_syn(now).map(TxTimestampOption::into),
-                    },
-                )
-            }),
+            }) => (retrans_timer.at <= now)
+                .then(|| {
+                    rtt_sampler.on_will_send_segment(now, *iss..*iss + 1, *iss);
+                    retrans_timer.backoff(now);
+                    Segment::syn(
+                        *iss,
+                        UnscaledWindowSize::from(u16::MAX),
+                        HandshakeOptions {
+                            mss: Some(*device_mss),
+                            window_scale: Some(*rcv_wnd_scale),
+                            sack_permitted: SACK_PERMITTED,
+                            timestamp: ts_opt.make_option_for_syn(now).map(TxTimestampOption::into),
+                        },
+                    )
+                })
+                .map(TxSegment::without_gso),
             State::SynRcvd(SynRcvd {
                 iss,
                 irs,
@@ -3550,40 +3593,42 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                 snd_wnd_scale,
                 sack_permitted: _,
                 rcv,
-            }) => (retrans_timer.at <= now).then(|| {
-                rtt_sampler.on_will_send_segment(now, *iss..*iss + 1, *iss);
-                retrans_timer.backoff(now);
-                Segment::syn_ack(
-                    *iss,
-                    *irs + 1,
-                    UnscaledWindowSize::from(u16::MAX),
-                    HandshakeOptions {
-                        mss: Some(*smss.mss()),
-                        window_scale: snd_wnd_scale.map(|_| *rcv_wnd_scale),
-                        sack_permitted: SACK_PERMITTED,
-                        // Per RFC 7323 section 3.2:
-                        //   A TCP MAY send a TSopt in <SYN,ACK> only if it
-                        //   received a TSopt in the initial <SYN> segment for
-                        //   the connection.
-                        timestamp: rcv.timestamp_option_for_ack(now),
-                    },
-                )
-            }),
+            }) => (retrans_timer.at <= now)
+                .then(|| {
+                    rtt_sampler.on_will_send_segment(now, *iss..*iss + 1, *iss);
+                    retrans_timer.backoff(now);
+                    Segment::syn_ack(
+                        *iss,
+                        *irs + 1,
+                        UnscaledWindowSize::from(u16::MAX),
+                        HandshakeOptions {
+                            mss: Some(*smss.mss()),
+                            window_scale: snd_wnd_scale.map(|_| *rcv_wnd_scale),
+                            sack_permitted: SACK_PERMITTED,
+                            // Per RFC 7323 section 3.2:
+                            //   A TCP MAY send a TSopt in <SYN,ACK> only if it
+                            //   received a TSopt in the initial <SYN> segment for
+                            //   the connection.
+                            timestamp: rcv.timestamp_option_for_ack(now),
+                        },
+                    )
+                })
+                .map(TxSegment::without_gso),
             State::Established(Established { snd, rcv }) => {
-                poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options)
+                poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options, gso)
             }
             State::CloseWait(CloseWait { snd, closed_rcv }) => {
-                snd.poll_send(id, counters, closed_rcv, now, socket_options)
+                snd.poll_send(id, counters, closed_rcv, now, socket_options, gso)
             }
             State::LastAck(LastAck { snd, closed_rcv })
             | State::Closing(Closing { snd, closed_rcv }) => {
-                snd.poll_send(id, counters, closed_rcv, now, socket_options)
+                snd.poll_send(id, counters, closed_rcv, now, socket_options, gso)
             }
             State::FinWait1(FinWait1 { snd, rcv }) => {
-                poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options)
+                poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options, gso)
             }
             State::FinWait2(FinWait2 { last_seq, rcv, timeout_at: _, snd_info: _ }) => {
-                rcv.poll_send(*last_seq, now).map(|seg| seg.into_empty())
+                rcv.poll_send(*last_seq, now).map(|seg| TxSegment::without_gso(seg.into_empty()))
             }
             State::Closed(_) | State::Listen(_) | State::TimeWait(_) => None,
         };
@@ -4327,7 +4372,9 @@ mod test {
                 counters,
                 now,
                 &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .ok()
         }
 
@@ -5919,12 +5966,18 @@ mod test {
         );
 
         assert_eq!(
-            established.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &SocketOptions { nagle_enabled: false, ..SocketOptions::default_for_state_tests() }
-            ),
+            established
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &SocketOptions {
+                        nagle_enabled: false,
+                        ..SocketOptions::default_for_state_tests()
+                    },
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Ok(Segment::new_assert_no_discard(
                 SegmentHeader {
                     seq: TEST_ISS + TEST_BYTES.len() + 2,
@@ -7048,12 +7101,15 @@ mod test {
 
         // Currently we have nothing to send,
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                socket_options,
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    socket_options,
+                    Gso::Disabled,
+                )
+                .map(|tx| tx.segment),
             Err(NewlyClosed::No),
         );
         // so the above poll_send call will install a timer, which will fire
@@ -7093,12 +7149,15 @@ mod test {
         };
         for _ in 0..expect_probes {
             assert_eq!(
-                state.poll_send(
-                    &FakeStateMachineDebugId::default(),
-                    &counters.refs(),
-                    clock.now(),
-                    socket_options,
-                ),
+                state
+                    .poll_send(
+                        &FakeStateMachineDebugId::default(),
+                        &counters.refs(),
+                        clock.now(),
+                        socket_options,
+                        Gso::Disabled,
+                    )
+                    .map(|tx| tx.segment),
                 Ok(Segment::ack(
                     TEST_ISS - 1,
                     TEST_IRS,
@@ -7115,12 +7174,15 @@ mod test {
         // At this time the connection is closed and we don't have anything to
         // send.
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                socket_options,
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    socket_options,
+                    Gso::Disabled,
+                )
+                .map(|tx| tx.segment),
             Err(NewlyClosed::Yes),
         );
         assert_eq!(state, State::Closed(Closed { reason: Some(ConnectionError::TimedOut) }));
@@ -7207,7 +7269,9 @@ mod test {
                     },
                     FakeInstant::default(),
                     &SocketOptions::default_for_state_tests(),
+                    Gso::Disabled,
                 )
+                .map(|tx| tx.segment)
                 .expect("has data"))
         }
 
@@ -7358,12 +7422,15 @@ mod test {
 
         // Send the first segment
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Ok(Segment::with_data(
                 TEST_ISS + 1,
                 TEST_IRS + 1,
@@ -7374,22 +7441,28 @@ mod test {
         );
         // The second segment shouldn't get sent until we disable nagle.
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Err(NewlyClosed::No)
         );
         socket_options.nagle_enabled = false;
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Ok(Segment::new_assert_no_discard(
                 SegmentHeader {
                     seq: TEST_ISS + TEST_BYTES.len() + 1,
@@ -7512,12 +7585,16 @@ mod test {
             user_timeout: (!max_retries).then_some(TEST_USER_TIMEOUT),
             ..SocketOptions::default_for_state_tests()
         };
-        while let Ok(seg) = state.poll_send(
-            &FakeStateMachineDebugId::default(),
-            &counters.refs(),
-            clock.now(),
-            &socket_options,
-        ) {
+        while let Ok(seg) = state
+            .poll_send(
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                clock.now(),
+                &socket_options,
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment)
+        {
             if zero_window_probe {
                 let zero_window_ack = Segment::ack(
                     seg.header().ack.unwrap(),
@@ -7542,12 +7619,15 @@ mod test {
                 //
                 // This is when the ZWP timer gets set.
                 assert_matches!(
-                    state.poll_send(
-                        &FakeStateMachineDebugId::default(),
-                        &counters.refs(),
-                        clock.now(),
-                        &socket_options,
-                    ),
+                    state
+                        .poll_send(
+                            &FakeStateMachineDebugId::default(),
+                            &counters.refs(),
+                            clock.now(),
+                            &socket_options,
+                            Gso::Disabled,
+                        )
+                        .map(|tx| tx.segment),
                     Err(NewlyClosed::No)
                 );
                 let inner_state = assert_matches!(state, State::Established(ref e) => e);
@@ -7661,12 +7741,15 @@ mod test {
         assert_eq!(state.poll_send_at(), Some(clock.now().panicking_add(ACK_DELAY_THRESHOLD)));
         clock.sleep(ACK_DELAY_THRESHOLD);
         assert_eq!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Ok(Segment::ack(
                 TEST_ISS + 1,
                 TEST_IRS + 1 + TEST_BYTES.len(),
@@ -8218,7 +8301,9 @@ mod test {
                 },
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             Some(Segment::with_data(
                 TEST_ISS + 1,
                 TEST_IRS + 1,
@@ -8379,7 +8464,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             Some(Segment::with_data(
                 TEST_ISS + 1,
                 TEST_IRS + 1,
@@ -8427,7 +8514,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             None
         );
 
@@ -8456,7 +8545,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             Some(Segment::with_data(
                 TEST_ISS + 1 + TEST_BYTES.len(),
                 TEST_IRS + 1,
@@ -8556,7 +8647,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             None,
         );
         assert_eq!(
@@ -8581,7 +8674,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             Some(Segment::with_data(
                 TEST_ISS + 1 + TEST_BYTES.len() + seq_index,
                 TEST_IRS + 1,
@@ -8624,7 +8719,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             Some(Segment::with_data(
                 TEST_ISS + 1,
                 TEST_IRS + 1,
@@ -8683,7 +8780,9 @@ mod test {
                 },
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
-            ),
+                Gso::Disabled,
+            )
+            .map(|tx| tx.segment),
             None,
         );
         assert_matches!(snd.timer, Some(SendTimer::ZeroWindowProbe(_)));
@@ -9409,7 +9508,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("should not close");
         assert_eq!(seg.len(), u32::try_from(payload.len()).unwrap());
         // Receive duplicate acks repeatedly before this payload until we hit
@@ -9438,12 +9539,16 @@ mod test {
             assert_eq!(newly_closed, NewlyClosed::No);
             dup_acks += 1;
 
-            match state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options,
-            ) {
+            match state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled,
+                )
+                .map(|tx| tx.segment)
+            {
                 Ok(seg) => break seg,
                 Err(newly_closed) => {
                     assert_eq!(newly_closed, NewlyClosed::No);
@@ -9492,7 +9597,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("should not close");
         assert_eq!(seg.len(), u32::from(mss));
         let start_rto = assert_matches!(
@@ -9541,7 +9648,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("should not close");
         assert_eq!(seg.len(), u32::from(mss));
         // SACK retransmission.
@@ -9632,11 +9741,14 @@ mod test {
                     &counters.refs(),
                     now,
                     &socket_options,
+                    Gso::Disabled,
                 ) {
-                    Ok(seg) => {
-                        // All sent segments controlled only by congestion
-                        // window should send MSS.
+                    Ok(TxSegment { segment: seg, gso_size }) => {
+                        // With GSO disabled, all sent segments controlled only
+                        // by the congestion window are limited to one MSS
+                        // without GSO metadata.
                         assert_eq!(seg.len(), u32::from(mss));
+                        assert_eq!(gso_size, None);
                         segments.push((seg.header().seq, seg.len()));
                     }
                     Err(closed) => {
@@ -9827,12 +9939,16 @@ mod test {
         let clock = FakeInstantCtx::default();
         let counters = FakeTcpCounters::default();
         let sent = core::iter::from_fn(|| {
-            match state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options,
-            ) {
+            match state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled,
+                )
+                .map(|tx| tx.segment)
+            {
                 Ok(seg) => Some(seg.len()),
                 Err(newly_closed) => {
                     assert_eq!(newly_closed, NewlyClosed::No);
@@ -9860,12 +9976,15 @@ mod test {
         );
         assert_eq!(state.assert_established().snd.congestion_control.pipe(), 0);
         assert_matches!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Err(NewlyClosed::No)
         );
 
@@ -9904,12 +10023,15 @@ mod test {
         assert_eq!(congestion_control.inspect_loss_recovery_mode(), None);
         // No more segments should be generated.
         assert_matches!(
-            state.poll_send(
-                &FakeStateMachineDebugId::default(),
-                &counters.refs(),
-                clock.now(),
-                &socket_options
-            ),
+            state
+                .poll_send(
+                    &FakeStateMachineDebugId::default(),
+                    &counters.refs(),
+                    clock.now(),
+                    &socket_options,
+                    Gso::Disabled
+                )
+                .map(|tx| tx.segment),
             Err(NewlyClosed::No)
         );
     }
@@ -9945,7 +10067,9 @@ mod test {
                     &counters.refs(),
                     clock.now(),
                     &socket_options,
+                    Gso::Disabled,
                 )
+                .map(|tx| tx.segment)
                 .expect("produces segment");
             let is_last = i == (send_segments - 1);
             // Given the we set the max window to 4 MSS, SND.NXT must advance at
@@ -10089,7 +10213,9 @@ mod test {
                 &counters.refs(),
                 alice_clock.now(),
                 &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("poll_send should succeed");
         assert_eq!(data_seg.header().control, None);
         assert_eq!(data_seg.header().ack, Some(ISS_2 + 1));
@@ -10301,7 +10427,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("should send segment");
 
         let first_send_time = get_last_data_sent(&connection);
@@ -10325,7 +10453,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("should send segment");
 
         let second_send_time = get_last_data_sent(&connection);
@@ -10489,7 +10619,9 @@ mod test {
                     &counters.refs(),
                     clock.now(),
                     &socket_options,
+                    Gso::Disabled,
                 )
+                .map(|tx| tx.segment)
                 .expect("initial window segment");
             assert_eq!(segment.header().seq, start + i * mss_u32);
             assert_eq!(segment.len(), mss_u32);
@@ -10500,6 +10632,7 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             ),
             Err(NewlyClosed::No)
         );
@@ -10549,7 +10682,9 @@ mod test {
                     &counters.refs(),
                     clock.now(),
                     &socket_options,
+                    Gso::Disabled,
                 )
+                .map(|tx| tx.segment)
                 .expect("limited transmit segment");
             assert_eq!(segment.header().seq, start + expected_segment_index * mss_u32);
             assert_eq!(segment.len(), mss_u32);
@@ -10559,6 +10694,7 @@ mod test {
                     &counters.refs(),
                     clock.now(),
                     &socket_options,
+                    Gso::Disabled,
                 ),
                 Err(NewlyClosed::No)
             );
@@ -10597,7 +10733,9 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             )
+            .map(|tx| tx.segment)
             .expect("sack fast retransmit segment");
         assert_eq!(segment.header().seq, start);
         assert_eq!(segment.len(), mss_u32);
@@ -10607,6 +10745,7 @@ mod test {
                 &counters.refs(),
                 clock.now(),
                 &socket_options,
+                Gso::Disabled,
             ),
             Err(NewlyClosed::No)
         );

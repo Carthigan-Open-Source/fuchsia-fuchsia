@@ -96,8 +96,8 @@ use crate::internal::socket::diagnostics::{
 use crate::internal::socket::generators::{IsnGenerator, TimestampOffsetGenerator};
 use crate::internal::state::info::TcpSocketInfo;
 use crate::internal::state::{
-    CloseError, CloseReason, Closed, Initial, NewlyClosed, ShouldRetransmit, State,
-    StateMachineDebugId, Takeable, TakeableRef,
+    CloseError, CloseReason, Closed, Gso, Initial, NewlyClosed, ShouldRetransmit, State,
+    StateMachineDebugId, Takeable, TakeableRef, TxSegment,
 };
 
 /// A marker trait for dual-stack socket features.
@@ -5035,15 +5035,20 @@ where
             &TcpCountersRefs::from_ctx(core_ctx, conn_id),
             bindings_ctx.now(),
             socket_options,
+            // TODO(https://fxbug.dev/565891068): Enable GSO when configured.
+            Gso::Disabled,
         ) {
-            Ok(seg) => {
+            Ok(TxSegment { segment, gso_size }) => {
+                // TODO(https://fxbug.dev/565891068): Remove this assertion once
+                // GSO is wired up in the socket layer.
+                assert_eq!(gso_size, None);
                 send_tcp_segment(
                     core_ctx,
                     bindings_ctx,
                     Some(conn_id),
                     Some(&conn.ip_sock),
                     addr.ip.clone(),
-                    seg,
+                    segment,
                     &socket_options.ip_options,
                 );
                 match limit {
