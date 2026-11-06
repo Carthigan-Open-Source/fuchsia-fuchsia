@@ -40,7 +40,7 @@ use net_declare::{
 use net_types::ethernet::Mac;
 use net_types::ip::{AddrSubnetEither, Ip, IpAddr, IpInvariant, Ipv4, Ipv6};
 use net_types::{SpecifiedAddr, UnicastAddr, Witness as _};
-use netstack3_core::device::{DeviceId, EthernetLinkDevice};
+use netstack3_core::device::{DeviceId, EthernetDeviceId, EthernetLinkDevice};
 use netstack3_core::error::AddressResolutionFailed;
 use netstack3_core::neighbor::LinkResolutionResult;
 use netstack3_core::routes::{AddableEntry, AddableEntryEither, AddableMetric, Entry, RawMetric};
@@ -1209,6 +1209,20 @@ async fn remove_dynamic_neighbor_entry<I: IpExt>() {
 }
 
 #[netstack3_core::context_ip_bounds(I, BindingsCtx)]
+fn resolve_neighbor_addr<I: IpExt>(
+    ctx: &mut Ctx,
+    device: &EthernetDeviceId<BindingsCtx>,
+) -> Option<Mac> {
+    // TODO(https://fxbug.dev/582466317): Inline once rustc can normalize
+    // `<<I as IpExt>::OtherIp as Ip>::Addr` directly under
+    // `-Znext-solver=globally`.
+    match ctx.api().neighbor::<I, EthernetLinkDevice>().resolve_link_addr(device, &I::ADDR) {
+        LinkResolutionResult::Resolved(mac) => Some(mac.get()),
+        LinkResolutionResult::Pending(_) => None,
+    }
+}
+
+#[netstack3_core::context_ip_bounds(I, BindingsCtx)]
 #[netstack3_core::context_ip_bounds(I::OtherIp, BindingsCtx)]
 #[fixture::teardown(TestSetup::shutdown)]
 #[ip_test(I)]
@@ -1245,18 +1259,8 @@ async fn clear_entries<I: IpExt>() {
         .expect("clear_entries FIDL")
         .expect("clear_entries");
 
-    assert_matches!(
-        ctx.api()
-            .neighbor::<I, EthernetLinkDevice>()
-            .resolve_link_addr(&ethernet_device_id, &I::ADDR),
-        LinkResolutionResult::Pending(_)
-    );
-    assert_matches!(
-        ctx.api()
-           .neighbor::<I::OtherIp, EthernetLinkDevice>()
-           .resolve_link_addr(&ethernet_device_id, &I::OtherIp::ADDR),
-        LinkResolutionResult::Resolved(mac) => assert_eq!(mac.get(), MAC)
-    );
+    assert_eq!(resolve_neighbor_addr::<I>(&mut ctx, &ethernet_device_id), None);
+    assert_eq!(resolve_neighbor_addr::<I::OtherIp>(&mut ctx, &ethernet_device_id), Some(MAC));
 
     t
 }
