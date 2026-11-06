@@ -283,10 +283,12 @@ impl<Source: SequenceFileSource> DynamicFileState<Source> {
     }
 }
 
+const DEFAULT_INITIAL_BUF_CAPACITY: usize = 256;
+
 impl<Source: SequenceFileSource> DynamicFileState<Source> {
     fn reset(&mut self) {
         self.cursor = Some(Source::Cursor::default());
-        self.buf = DynamicFileBuf::default();
+        self.buf.0.clear();
         self.byte_offset = 0;
     }
 
@@ -308,13 +310,15 @@ impl<Source: SequenceFileSource> DynamicFileState<Source> {
             } else {
                 break;
             };
-            let mut buf = std::mem::take(&mut self.buf);
-            self.cursor = self.source.next_locked(current_task, cursor, &mut buf).map_err(|e| {
-                // Reset everything on failure
-                self.reset();
-                e
-            })?;
-            self.buf = buf;
+            if self.buf.0.capacity() == 0 {
+                self.buf.reserve(DEFAULT_INITIAL_BUF_CAPACITY);
+            }
+            self.cursor =
+                self.source.next_locked(current_task, cursor, &mut self.buf).map_err(|e| {
+                    // Reset everything on failure
+                    self.reset();
+                    e
+                })?;
 
             // If the seek pointer is ahead of our current byte offset, we will generate data that
             // needs to be thrown away. Calculation for that is here.
