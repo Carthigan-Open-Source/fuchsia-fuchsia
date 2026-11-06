@@ -15,6 +15,7 @@ fidl_library(
     srcs = ["types.test.fidl"],
     enable_hlcpp = True,
     visibility = [
+        "//build/bazel/rules/fidl/tests:__pkg__",
         "//sdk/lib/fidl/cpp/tests/coding:__pkg__",
         "//sdk/lib/fidl/cpp/tests/conversion:__pkg__",
         "//sdk/lib/fidl/cpp/tests/dispatcher:__pkg__",

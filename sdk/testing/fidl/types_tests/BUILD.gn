@@ -33,6 +33,7 @@ fidl("test.types") {
   enable_hlcpp = true
   visibility = [
     ":*",
+    "//build/bazel/rules/fidl/tests:*",
     "//sdk/lib/fidl/cpp/tests/coding:*",
     "//sdk/lib/fidl/cpp/tests/conversion:*",
     "//sdk/lib/fidl/cpp/tests/dispatcher:*",
