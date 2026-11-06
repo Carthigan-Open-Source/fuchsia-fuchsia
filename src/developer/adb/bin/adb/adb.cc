@@ -221,6 +221,8 @@ zx_status_t Adb::StartUsbAdbImpl() {
   auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server));
   if (!result.ok() || result->is_error()) {
     zx_status_t status = result.ok() ? result->error_value() : result.status();
+    // Callers report the failure: Init() fails adb startup and Reset() returns the error to
+    // StateController.SetSystemType().
     FX_PLOGS(WARNING, status) << "Could not call start for UsbAdbImpl";
     StopUsbAdbImpl();
     return status;

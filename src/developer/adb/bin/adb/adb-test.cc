@@ -25,6 +25,8 @@
 #include <gtest/gtest.h>
 #include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
+#include "src/developer/adb/bin/adb/state-controller.h"
+
 namespace adb {
 
 using namespace component_testing;
@@ -586,6 +588,48 @@ TEST_F(AdbTest, ResetWhenDriverClosesImplDuringStopTest) {
   EXPECT_TRUE(fake_driver_.expectations_empty());
 
   SendConnect();
+}
+
+TEST(StateControllerTest, SetSystemTypeHandlesResetError) {
+  auto restore_type = fit::defer([prev = get_system_type()] { set_system_type(prev); });
+  set_system_type(kCsRecovery);
+  std::atomic<zx_status_t> reset_status = ZX_ERR_PEER_CLOSED;
+  std::atomic<ConnectionState> expected_callback_state = kCsSideload;
+  std::atomic_uint32_t reset_count = 0;
+
+  StateControllerServer server;
+  server.set_reset_callback([&]() {
+    EXPECT_EQ(get_system_type(), expected_callback_state.load());
+    reset_count++;
+    return reset_status.load();
+  });
+
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_EQ(loop.StartThread("state-controller-test-thread"), ZX_OK);
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_hardware_adb::StateController>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(server_end), &server);
+  fidl::SyncClient<fuchsia_hardware_adb::StateController> client(std::move(client_end));
+
+  auto failed = client->SetSystemType({fuchsia_hardware_adb::SystemType::kSideload});
+  ASSERT_TRUE(failed.is_error());
+  ASSERT_TRUE(failed.error_value().is_domain_error());
+  EXPECT_EQ(failed.error_value().domain_error(), ZX_ERR_PEER_CLOSED);
+  EXPECT_EQ(get_system_type(), kCsRecovery);
+  EXPECT_EQ(reset_count.load(), 1u);
+
+  // Requesting the restored system type after a failed reset must still reset adb because
+  // UsbAdbImpl was stopped before StartUsbAdbImpl() failed.
+  reset_status = ZX_OK;
+  expected_callback_state = kCsRecovery;
+  EXPECT_TRUE(client->SetSystemType({fuchsia_hardware_adb::SystemType::kRecovery}).is_ok());
+  EXPECT_EQ(get_system_type(), kCsRecovery);
+  EXPECT_EQ(reset_count.load(), 2u);
+
+  // Repeating the active system type once healthy is a no-op.
+  EXPECT_TRUE(client->SetSystemType({fuchsia_hardware_adb::SystemType::kRecovery}).is_ok());
+  EXPECT_EQ(reset_count.load(), 2u);
+
+  loop.Shutdown();
 }
 
 // Integration tests
