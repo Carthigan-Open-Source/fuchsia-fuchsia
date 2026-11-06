@@ -72,6 +72,19 @@ class DriverUnderTestBase : public fdf::WireAsyncEventHandler<fuchsia_driver_fra
   // Returns the number of `OnHealthAlert` events currently queued without draining them.
   size_t PendingHealthAlertCount() const;
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  // Suspend the driver. This is an asynchronous operation.
+  // Use |DriverRuntime::RunToCompletion| to await the completion of the async task.
+  // The resulting zx::result is the result of the suspend operation.
+  DriverRuntime::AsyncTask<zx::result<>> Suspend();
+
+  // Resume the driver. This is an asynchronous operation.
+  // Use |DriverRuntime::RunToCompletion| to await the completion of the async task.
+  // The resulting zx::result is the result of the resume operation.
+  DriverRuntime::AsyncTask<zx::result<>> Resume(
+      std::optional<fuchsia_power_broker::LeaseToken> power_element_lease = std::nullopt);
+#endif
+
  protected:
   template <typename Driver>
 #if __cplusplus >= 202002l
@@ -89,6 +102,7 @@ class DriverUnderTestBase : public fdf::WireAsyncEventHandler<fuchsia_driver_fra
 
  private:
   fdf_dispatcher_t* driver_dispatcher_;
+  const void* driver_owner_;
   async::synchronization_checker checker_;
   DriverRegistration driver_registration_symbol_;
   std::optional<void*> token_;

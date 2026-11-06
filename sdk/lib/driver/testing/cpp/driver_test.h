@@ -225,6 +225,11 @@ class DriverTestCommon {
                   "Ensure |StopDriver| is only called once after a |StartDriver| call.");
 
     if (StartedSuccessfully()) {
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+      if (power_state_ == PowerState::kSuspended) {
+        std::ignore = ResumeDriver();
+      }
+#endif
       prepare_stop_result_ = StopDriverInner();
     } else {
       // Drivers that failed to stop don't receive a PrepareStop call. Set the result as ok so
@@ -234,6 +239,33 @@ class DriverTestCommon {
 
     return *prepare_stop_result_;
   }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  // Suspends the driver's dispatchers and calls the driver's SystemSuspend hook, waiting for it
+  // to complete.
+  zx::result<> SuspendDriver() {
+    ZX_ASSERT_MSG(StartedSuccessfully(), "Cannot suspend without having started successfully.");
+    ZX_ASSERT_MSG(!prepare_stop_result_.has_value(), "Cannot suspend after |StopDriver|.");
+    ZX_ASSERT_MSG(power_state_ == PowerState::kResumed,
+                  "Cannot call |SuspendDriver| when the driver is not in the resumed state.");
+    zx::result<> result = SuspendDriverInner();
+    power_state_ = result.is_ok() ? PowerState::kSuspended : PowerState::kTransitionFailed;
+    return result;
+  }
+
+  // Calls the driver's SystemResume hook, waits for it to complete, and then resumes the driver's
+  // dispatchers.
+  zx::result<> ResumeDriver(
+      std::optional<fuchsia_power_broker::LeaseToken> power_element_lease = std::nullopt) {
+    ZX_ASSERT_MSG(StartedSuccessfully(), "Cannot resume without having started successfully.");
+    ZX_ASSERT_MSG(!prepare_stop_result_.has_value(), "Cannot resume after |StopDriver|.");
+    ZX_ASSERT_MSG(power_state_ == PowerState::kSuspended,
+                  "Cannot call |ResumeDriver| when the driver is not suspended.");
+    zx::result<> result = ResumeDriverInner(std::move(power_element_lease));
+    power_state_ = result.is_ok() ? PowerState::kResumed : PowerState::kTransitionFailed;
+    return result;
+  }
+#endif
 
   // Shuts down the driver dispatchers fully, and then calls the driver's destroy hook.
   // Can be called multiple times, but it will only do the required work the first time.
@@ -255,6 +287,9 @@ class DriverTestCommon {
       // Reset the start_result_ and prepare_stop_result_ to allow another iteration of the driver.
       start_result_.reset();
       prepare_stop_result_.reset();
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+      power_state_ = PowerState::kResumed;
+#endif
     }
   }
 
@@ -305,8 +340,21 @@ class DriverTestCommon {
   }
 
  private:
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  enum class PowerState {
+    kResumed,
+    kSuspended,
+    kTransitionFailed,
+  };
+#endif
+
   virtual zx::result<> StartDriverInner(fuchsia_driver_framework::DriverStartArgs start_args) = 0;
   virtual zx::result<> StopDriverInner() = 0;
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  virtual zx::result<> SuspendDriverInner() = 0;
+  virtual zx::result<> ResumeDriverInner(
+      std::optional<fuchsia_power_broker::LeaseToken> power_element_lease) = 0;
+#endif
   virtual bool DriverExists() = 0;
   virtual void ShutdownAndDestroyDriverInner() = 0;
   virtual zx::result<fit::result<fuchsia_driver_framework::HealthCheckError,
@@ -341,6 +389,9 @@ class DriverTestCommon {
   fidl::ClientEnd<fuchsia_io::Directory> outgoing_directory_client_;
   std::optional<zx::result<>> start_result_;
   std::optional<zx::result<>> prepare_stop_result_;
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  PowerState power_state_ = PowerState::kResumed;
+#endif
 
   bool enable_service_connect_validation_ = false;
 };
@@ -400,7 +451,13 @@ class BackgroundDriverTest final : public internal::DriverTestCommon<Configurati
     }
 
     dut_dispatcher_ = this->runtime().StartBackgroundDispatcher();
-    dut_.emplace(dut_dispatcher_->async_dispatcher(), std::in_place, symbol);
+#if FUCHSIA_API_LEVEL_AT_LEAST(32)
+    async_dispatcher_t* dut_async_dispatcher =
+        dut_dispatcher_->GetAlwaysOnDispatcher()->async_dispatcher();
+#else
+    async_dispatcher_t* dut_async_dispatcher = dut_dispatcher_->async_dispatcher();
+#endif
+    dut_.emplace(dut_async_dispatcher, std::in_place, symbol);
 
     return this->runtime().RunToCompletion(dut_->SyncCall(
         &fdf_testing::internal::DriverUnderTest<DriverType>::Start, std::move(start_args)));
@@ -410,6 +467,20 @@ class BackgroundDriverTest final : public internal::DriverTestCommon<Configurati
     return this->runtime().RunToCompletion(
         dut_->SyncCall(&fdf_testing::internal::DriverUnderTest<DriverType>::PrepareStop));
   }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  zx::result<> SuspendDriverInner() override {
+    return this->runtime().RunToCompletion(
+        dut_->SyncCall(&fdf_testing::internal::DriverUnderTest<DriverType>::Suspend));
+  }
+
+  zx::result<> ResumeDriverInner(
+      std::optional<fuchsia_power_broker::LeaseToken> power_element_lease) override {
+    return this->runtime().RunToCompletion(
+        dut_->SyncCall(&fdf_testing::internal::DriverUnderTest<DriverType>::Resume,
+                       std::move(power_element_lease)));
+  }
+#endif
 
   bool DriverExists() override { return dut_.has_value(); }
 
@@ -560,6 +631,17 @@ class ForegroundDriverTest final : public internal::DriverTestCommon<Configurati
   zx::result<> StopDriverInner() override {
     return this->runtime().RunToCompletion(dut_->PrepareStop());
   }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  zx::result<> SuspendDriverInner() override {
+    return this->runtime().RunToCompletion(dut_->Suspend());
+  }
+
+  zx::result<> ResumeDriverInner(
+      std::optional<fuchsia_power_broker::LeaseToken> power_element_lease) override {
+    return this->runtime().RunToCompletion(dut_->Resume(std::move(power_element_lease)));
+  }
+#endif
 
   bool DriverExists() override { return dut_.has_value(); }
   void ShutdownAndDestroyDriverInner() override {

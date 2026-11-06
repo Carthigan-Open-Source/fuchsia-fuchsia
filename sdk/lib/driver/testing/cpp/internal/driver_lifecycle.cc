@@ -2,17 +2,46 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/internal/driver_lifecycle.h>
+#include <lib/fdf/env.h>
 
 namespace fdf_testing::internal {
 
+namespace {
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+struct SuspendCompleter : public fdf_env_suspend_completer_t {
+  explicit SuspendCompleter(fit::closure callback)
+      : fdf_env_suspend_completer_t{.handler = &SuspendCompleter::CallHandler},
+        callback(std::move(callback)) {}
+
+  static void CallHandler(fdf_env_suspend_completer_t* completer) {
+    auto* self = static_cast<SuspendCompleter*>(completer);
+    auto cb = std::move(self->callback);
+    delete self;
+    cb();
+  }
+
+  fit::closure callback;
+};
+#endif
+
+}  // namespace
+
 DriverUnderTestBase::DriverUnderTestBase(DriverRegistration driver_registration_symbol)
     : driver_dispatcher_(fdf::Dispatcher::GetCurrent()->get()),
+      driver_owner_(fdf_env_get_current_driver()),
       checker_(fdf_dispatcher_get_async_dispatcher(driver_dispatcher_)),
       driver_registration_symbol_(driver_registration_symbol) {
   auto [client_end, server_end] = fdf::Endpoints<fuchsia_driver_framework::Driver>::Create();
   void* token = driver_registration_symbol_.v1.initialize(server_end.TakeHandle().release());
-  driver_client_.Bind(std::move(client_end), driver_dispatcher_, this);
+#if FUCHSIA_API_LEVEL_AT_LEAST(32)
+  fdf_dispatcher_t* client_dispatcher = fdf_dispatcher_get_always_on_dispatcher(driver_dispatcher_);
+#else
+  fdf_dispatcher_t* client_dispatcher = driver_dispatcher_;
+#endif
+  driver_client_.Bind(std::move(client_end), client_dispatcher, this);
   token_.emplace(token);
 }
 
@@ -67,6 +96,11 @@ DriverRuntime::AsyncTask<zx::result<>> DriverUnderTestBase::Start(
 
 DriverRuntime::AsyncTask<zx::result<>> DriverUnderTestBase::PrepareStop() {
   std::lock_guard guard(checker_);
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  // Ensure the driver's dispatchers are resumed before calling Stop in case a previous suspend or
+  // resume transition failed and left them suspended.
+  fdf_env_driver_resume(driver_owner_);
+#endif
   fpromise::bridge<zx::result<>> bridge;
   stop_completer_.emplace(std::move(bridge.completer));
   fdf::Arena arena('STOP');
@@ -117,5 +151,68 @@ size_t DriverUnderTestBase::PendingHealthAlertCount() const {
   std::scoped_lock lock(health_alerts_mutex_);
   return health_alerts_.size();
 }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+DriverRuntime::AsyncTask<zx::result<>> DriverUnderTestBase::Suspend() {
+  std::lock_guard guard(checker_);
+  fpromise::bridge<zx::result<>> bridge;
+  fdf_dispatcher_t* always_on_dispatcher =
+      fdf_dispatcher_get_always_on_dispatcher(driver_dispatcher_);
+  auto* env_completer = new SuspendCompleter(
+      [this, always_on_dispatcher, completer = bridge.completer.bind()]() mutable {
+        async::PostTask(fdf_dispatcher_get_async_dispatcher(always_on_dispatcher),
+                        [this, completer = std::move(completer)]() mutable {
+                          std::lock_guard guard(checker_);
+                          fdf::Arena arena('SUSP');
+                          driver_client_.buffer(arena)->Suspend().Then(
+                              [completer = std::move(completer)](
+                                  fdf::WireUnownedResult<fuchsia_driver_framework::Driver::Suspend>&
+                                      result) mutable {
+                                if (!result.ok()) {
+                                  completer(zx::make_result(result.error().status()));
+                                  return;
+                                }
+
+                                if (result.value().is_error()) {
+                                  completer(result->take_error());
+                                  return;
+                                }
+
+                                completer(zx::ok());
+                              });
+                        });
+      });
+  fdf_env_driver_suspend(driver_owner_, env_completer);
+  return DriverRuntime::AsyncTask<zx::result<>>(bridge.consumer.promise());
+}
+
+DriverRuntime::AsyncTask<zx::result<>> DriverUnderTestBase::Resume(
+    std::optional<fuchsia_power_broker::LeaseToken> power_element_lease) {
+  std::lock_guard guard(checker_);
+  fdf::Arena arena('RESM');
+  fpromise::bridge<zx::result<>> bridge;
+  zx::eventpair lease =
+      power_element_lease.has_value() ? std::move(*power_element_lease) : zx::eventpair{};
+  driver_client_.buffer(arena)
+      ->Resume(std::move(lease))
+      .Then([this, completer = bridge.completer.bind()](
+                fdf::WireUnownedResult<fuchsia_driver_framework::Driver::Resume>& result) mutable {
+        if (!result.ok()) {
+          completer(zx::make_result(result.error().status()));
+          return;
+        }
+
+        if (result.value().is_error()) {
+          completer(result->take_error());
+          return;
+        }
+
+        fdf_env_driver_resume(driver_owner_);
+        completer(zx::ok());
+      });
+
+  return DriverRuntime::AsyncTask<zx::result<>>(bridge.consumer.promise());
+}
+#endif
 
 }  // namespace fdf_testing::internal
