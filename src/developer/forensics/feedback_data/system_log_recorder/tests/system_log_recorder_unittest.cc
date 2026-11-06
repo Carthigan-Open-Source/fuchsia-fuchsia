@@ -968,17 +968,9 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCacheP
   const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   ASSERT_TRUE(files::CreateDirectory(logs_dir));
 
-  const DiskBackedLogsMetadata initial_metadata(
-      {
-          {
-              SystemLogWriter::kFirstFileNumber,
-              LogStats(/*message_count=*/1, /*deduplicated_message_count=*/1,
-                       /*first_timestamp=*/zx::time_boot(zx::sec(15604).to_nsecs()),
-                       /*last_timestamp=*/zx::time_boot(zx::sec(15605).to_nsecs())),
-          },
-      },
-      SystemLogWriter::kFirstFileNumber);
-  ASSERT_TRUE(initial_metadata.ToFile(metadata_path));
+  ProductionEncoder encoder;
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(logs_dir, "0"),
+                               encoder.Encode("[15605.000][07559][07687][] INFO: initial\n")));
 
   const StorageSize kWriteSize = StorageSize::Kilobytes(1);
 

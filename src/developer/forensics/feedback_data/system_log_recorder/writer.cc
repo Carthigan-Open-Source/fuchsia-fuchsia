@@ -194,8 +194,8 @@ SystemLogWriter::FlushAndReadLogsResult SystemLogWriter::FlushAndReadLogs(
   return {
       .logs = fit::ok(Logs{
           .vmo = std::move(*vmo),
-          .first_timestamp = metadata_.FirstTimestamp(),
-          .last_timestamp = metadata_.LastTimestamp(),
+          .first_timestamp = uncompressed_log->first_timestamp,
+          .last_timestamp = uncompressed_log->last_timestamp,
       }),
       .cache_purged = cache_purged,
   };

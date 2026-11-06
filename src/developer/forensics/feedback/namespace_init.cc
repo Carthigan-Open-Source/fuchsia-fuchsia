@@ -11,6 +11,7 @@
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/version.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/reader.h"
+#include "src/developer/forensics/utils/cobalt/metrics.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
 #include "src/lib/fxl/strings/join_strings.h"
@@ -63,6 +64,7 @@ bool TestAndSetNotAFdr(const std::string& not_a_fdr_file) {
 }
 
 void CreatePreviousLogsFile(cobalt::Logger* cobalt, const StorageSize max_decompressed_size,
+                            const std::optional<zx::duration> last_boot_uptime,
                             const std::string& dir, const std::string& write_path) {
   // We read the set of /cache files into a single /tmp file.
   //
@@ -91,6 +93,36 @@ void CreatePreviousLogsFile(cobalt::Logger* cobalt, const StorageSize max_decomp
 
   cobalt->LogCount(feedback_data::system_log_recorder::ToCobalt(decoder.GetEncodingVersion()),
                    (uint64_t)(result->compression_ratio * 100));
+
+  if (result->last_timestamp.has_value() && last_boot_uptime.has_value()) {
+    const int64_t delta_ms =
+        (zx::time_boot(last_boot_uptime->get()) - *result->last_timestamp).to_msecs();
+
+    cobalt->LogEvent(cobalt::Event(
+        cobalt::EventType::kInteger, cobalt_registry::kPreviousBootLogLastTimestampDeltaMetricId,
+        {cobalt_registry::FeedbackMetricDimensionProvider::Feedback}, delta_ms));
+  }
+
+  if (result->is_at_capacity) {
+    cobalt->LogEvent(
+        cobalt::Event(cobalt::EventType::kInteger,
+                      cobalt_registry::kPreviousBootLogDeduplicatedMessageCountAtCapacityMetricId,
+                      {cobalt_registry::FeedbackMetricDimensionProvider::Feedback},
+                      result->deduplicated_message_count));
+
+    cobalt->LogEvent(cobalt::Event(cobalt::EventType::kInteger,
+                                   cobalt_registry::kPreviousBootLogMessageCountAtCapacityMetricId,
+                                   {cobalt_registry::FeedbackMetricDimensionProvider::Feedback},
+                                   result->message_count));
+
+    if (result->first_timestamp.has_value() && result->last_timestamp.has_value() &&
+        *result->last_timestamp >= *result->first_timestamp) {
+      const zx::duration duration = *result->last_timestamp - *result->first_timestamp;
+      cobalt->LogEvent(cobalt::Event(
+          cobalt::EventType::kInteger, cobalt_registry::kPreviousBootLogDurationAtCapacityMetricId,
+          {cobalt_registry::FeedbackMetricDimensionProvider::Feedback}, duration.to_mins()));
+    }
+  }
 
   // Clean up the /cache files now that they have been concatenated into a single /tmp file.
   files::DeletePath(dir, /*recursive=*/true);

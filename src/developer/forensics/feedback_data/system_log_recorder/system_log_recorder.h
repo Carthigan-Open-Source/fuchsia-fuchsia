@@ -79,7 +79,8 @@ class SystemLogRecorder : public fidl::Server<fuchsia_feedback_internal::SystemL
   const StorageSize fallback_buffer_size_;
 
   // `is_restart_` and `store_` must be declared (and thus initialized) before `writer_`, which
-  // asynchronously creates `logs_dir` and modifies `metadata_path` on `write_dispatcher`.
+  // asynchronously creates `logs_dir` and modifies `metadata_path` on `write_dispatcher` and takes
+  // ownership of `decoder`.
   const bool is_restart_;
   LogMessageStore store_;
   LogSource log_source_;

@@ -23,8 +23,6 @@
 #include "src/developer/forensics/feedback/namespace_init.h"
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 #include "src/developer/forensics/feedback/redactor_factory.h"
-#include "src/developer/forensics/feedback_data/system_log_recorder/disk_backed_logs_metadata.h"
-#include "src/developer/forensics/feedback_data/system_log_recorder/writer.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
 #include "src/developer/forensics/utils/component/component.h"
 #include "src/developer/forensics/utils/storage_size.h"
@@ -99,7 +97,6 @@ int main() {
     MoveFile(/*from=*/kCurrentSystemTimePath, /*to=*/kPreviousSystemTimePath);
     MoveFile(/*from=*/kCurrentDiskBackedLogsMetadataPath,
              /*to=*/kPreviousDiskBackedLogsMetadataPath);
-    CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size);
     MoveAndRecordBootId(uuid::Generate());
     if (std::string build_version; files::ReadFileToString(kBuildVersionPath, &build_version)) {
       MoveAndRecordBuildVersion(build_version, kPreviousBuildVersionPath, kCurrentBuildVersionPath);
@@ -131,13 +128,8 @@ int main() {
       redactor.get());
 
   if (component.IsFirstInstance()) {
-    const std::optional<feedback_data::system_log_recorder::DiskBackedLogsMetadata> metadata =
-        feedback_data::system_log_recorder::DiskBackedLogsMetadata::FromFile(
-            kPreviousDiskBackedLogsMetadataPath,
-            feedback_data::system_log_recorder::SystemLogWriter::kFirstFileNumber);
-    if (metadata.has_value()) {
-      metadata->LogToCobalt(*cobalt, reboot_log.GetFinalShutdownInfo().Uptime());
-    }
+    CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size,
+                           reboot_log.GetFinalShutdownInfo().Uptime());
     files::DeletePath(kPreviousDiskBackedLogsMetadataPath, /*recursive=*/false);
   }
 

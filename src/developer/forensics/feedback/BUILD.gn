@@ -62,7 +62,6 @@ source_set("main") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data/system_log_recorder:src",
     "//src/developer/forensics/utils/component",
     "//src/lib/files",
     "//src/lib/uuid",
