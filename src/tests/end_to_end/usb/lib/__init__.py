@@ -48,10 +48,12 @@ from .usb_config import (
     FUNCTION_PIDS,
     GOOGLE_USB_VID,
     KERNEL_LOG_RE,
+    UsbConfigParseError,
     build_config_matrix,
     get_usb_config,
     parse_get_config,
     parse_usb_config_functions,
+    read_usb_functions_over_serial,
     set_usb_config,
 )
 from .usb_power_hub_base_test import UsbPowerHubBaseTest
@@ -72,6 +74,7 @@ __all__ = [
     "LinuxVirtualUsbAuthorizePowerHub",
     "LinuxVirtualUsbResetPowerHub",
     "USB_CLI_END_TOKENS",
+    "UsbConfigParseError",
     "UsbPowerHubBaseTest",
     "UsbResetCapable",
     "assert_no_dwc3_unhandled_irq_storm",
@@ -91,6 +94,7 @@ __all__ = [
     "parse_dwc3_endpoints",
     "parse_get_config",
     "parse_usb_config_functions",
+    "read_usb_functions_over_serial",
     "reboot_to_fastboot_mode",
     "recover_to_fuchsia_mode",
     "reset_usb_link",
