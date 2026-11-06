@@ -344,14 +344,6 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 			targets.StopTargets(ctx, fuchsiaTargets)
 		}()
 
-		// Create a testbed config file. We have to do this after starting the
-		// targets so that we can get their IP addresses.
-		testbedConfig, testbedConfigPath, err := r.createTestbedConfig(baseTargets)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(testbedConfigPath)
-
 		if r.expectsSSH {
 			for _, t := range fuchsiaTargets {
 				t := t
@@ -512,6 +504,15 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 				}
 			}()
 		}
+
+		// Create a testbed config file after starting targets and establishing
+		// target connectivity so IP addresses and USB driver configuration are
+		// populated.
+		testbedConfig, testbedConfigPath, err := r.createTestbedConfig(baseTargets)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(testbedConfigPath)
 
 		err = r.runAgainstTarget(ctx, primaryTarget, testsPath, testbedConfig, testbedConfigPath)
 		// Cancel ctx to notify other goroutines that this routine has completed.

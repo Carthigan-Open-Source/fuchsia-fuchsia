@@ -39,11 +39,17 @@ type MockTarget struct {
 	serialSocketPath string
 	sshClientFunc    func(attempt int) (*sshutil.Client, error)
 	sshClientCalls   int
+	testConfigFunc   func(expectsSSH bool) (any, error)
 	addPkgRepoErr    error
 	addFFXPkgRepoErr error
 }
 
-func (m *MockTarget) TestConfig(expectsSSH bool) (any, error) { return nil, nil }
+func (m *MockTarget) TestConfig(expectsSSH bool) (any, error) {
+	if m.testConfigFunc != nil {
+		return m.testConfigFunc(expectsSSH)
+	}
+	return nil, nil
+}
 func (m *MockTarget) AddFFXPackageRepository(ctx context.Context, pkgRepoName string, pkgSrvPort int, useForward bool) (func(), error) {
 	if m.addFFXPkgRepoErr != nil {
 		return nil, m.addFFXPkgRepoErr
@@ -776,7 +782,6 @@ esac
 		}
 	})
 }
-
 func TestLogBotanistFailure(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -830,5 +835,53 @@ func TestLogBotanistFailure(t *testing.T) {
 				t.Errorf("log output unexpectedly contained %q; got:\n%s", tc.wantNoLog, logOutput)
 			}
 		})
+	}
+}
+
+func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv(testrunnerconstants.TestOutDirEnvKey, tmpDir)
+	target := newFFXTarget(t, tmpDir, "#!/bin/sh\nexit 0\n")
+	target.GetFFX().SetTarget("")
+
+	var ffxTargetDuringTestConfig string
+	var sshCallsDuringTestConfig int
+	target.testConfigFunc = func(expectsSSH bool) (any, error) {
+		ffxTargetDuringTestConfig = target.GetFFX().GetTarget()
+		target.mu.Lock()
+		sshCallsDuringTestConfig = target.sshClientCalls
+		target.mu.Unlock()
+		return targets.TestbedConfig(target, expectsSSH, nil)
+	}
+
+	cmd := &RunCommand{
+		ffxPath:           filepath.Join(tmpDir, "ffx"),
+		expectsSSH:        true,
+		productBundles:    "test-bundles",
+		productBundleName: "test-bundle-name",
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eg, egCtx := errgroup.WithContext(ctx)
+
+	cmd.dispatchTests(
+		egCtx,
+		cancel,
+		eg,
+		[]targets.Base{target},
+		[]targets.FuchsiaTarget{target},
+		target,
+		nil,
+		filepath.Join(tmpDir, "nonexistent-tests.json"),
+		make(botanist.Experiments),
+	)
+	_ = eg.Wait()
+
+	if sshCallsDuringTestConfig == 0 {
+		t.Error("expected SSH connection setup to run before TestConfig")
+	}
+	if ffxTargetDuringTestConfig != "127.0.0.1" {
+		t.Errorf("FFX target during TestConfig = %q, want %q", ffxTargetDuringTestConfig, "127.0.0.1")
 	}
 }
