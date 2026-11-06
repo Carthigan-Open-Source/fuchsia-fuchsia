@@ -100,7 +100,6 @@ hlcpp_visibility = [
   "//src/connectivity/bluetooth/examples/bt-beacon-reader:*",
   "//src/connectivity/bluetooth/examples/bt-le-heart-rate-peripheral:*",
   "//src/connectivity/bluetooth/fidl:*",
-  "//src/connectivity/bluetooth/hci/virtual:*",
   "//src/connectivity/bluetooth/tools/bt-hci-tool:*",
   "//src/connectivity/ethernet/drivers/asix-88179:*",
   "//src/connectivity/network/lib/net_interfaces/cpp:*",
