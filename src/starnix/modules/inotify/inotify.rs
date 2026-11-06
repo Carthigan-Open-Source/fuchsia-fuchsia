@@ -279,9 +279,12 @@ impl FileOps for InotifyFileObject {
     }
 
     fn extra_fdinfo(&self, file: &FileHandle, _current_task: &CurrentTask) -> Option<FsString> {
-        let state = self.state.lock();
+        let watches = {
+            let state = self.state.lock();
+            state.watches.values().cloned().collect::<Vec<_>>()
+        };
         let mut info = String::new();
-        for dir_entry in state.watches.values() {
+        for dir_entry in watches {
             let ino = dir_entry.node.ino;
             let sdev = dir_entry.node.fs().dev_id;
             if let Some(watcher) = dir_entry.node.ensure_watchers().get(&WeakKey::from(file)) {
