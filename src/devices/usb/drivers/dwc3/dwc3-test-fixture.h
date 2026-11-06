@@ -74,6 +74,7 @@ class Dwc3TestHelper {
     drv.ep0_.cur_speed = speed;
   }
   static uint64_t GetEp0SetupGeneration(const Dwc3& drv) { return drv.ep0_.setup_generation; }
+  static void StopEvents(Dwc3& drv) { drv.StopEvents(); }
   static void ResetUserEndpoints(Dwc3& drv) { drv.ResetUserEndpoints(); }
   static void StopActiveTransfers(Dwc3& drv) { drv.StopActiveTransfers(); }
   // Parks `callback` behind the user-endpoint idle barrier exactly like HandleResetEvent() /
@@ -267,6 +268,19 @@ class Dwc3TestHelper {
     }
     const auto* uep = const_cast<Dwc3&>(drv).get_user_endpoint(ep_num);
     return uep ? uep->ep.queued_trbs : 0;
+  }
+
+  static size_t EventFifoTotalSlots(const Dwc3& drv) { return drv.event_fifo_.TotalSlots(); }
+
+  static void AdvanceEventFifo(Dwc3& drv, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      drv.event_fifo_.WriteForTesting(0);
+    }
+    drv.event_fifo_.Advance(count);
+  }
+
+  static void PushEventToEventFifo(Dwc3& drv, uint32_t event) {
+    drv.event_fifo_.WriteForTesting(event);
   }
 
   static Dwc3::UserEndpoint* GetUserEndpoint(Dwc3& drv, uint8_t ep_num) {

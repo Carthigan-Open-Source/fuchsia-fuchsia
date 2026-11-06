@@ -546,8 +546,9 @@ class Dwc3 : public fdf::DriverBase2,
   void CmdEpTransferConfig(const Endpoint& ep);
   void CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys);
   void CmdEpUpdateTransfer(const Endpoint& ep);
-  // This method is safe to call with the core powered down.
+  // These methods are safe to call with the core powered down.
   bool CmdEpEndTransfer(const Endpoint& ep, bool cmd_ioc = true);
+  bool CmdEpEndTransfer(const Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc);
   void CmdEpSetStall(const Endpoint& ep);
   void CmdEpClearStall(const Endpoint& ep);
 

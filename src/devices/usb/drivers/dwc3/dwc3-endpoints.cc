@@ -629,9 +629,7 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
     Endpoint& ep0_dir = (ep_num == kEp0Out) ? ep0_.out : ep0_.in;
     if (ep0_dir.stale_starts_to_end > 0) {
       ep0_dir.stale_starts_to_end--;
-      Endpoint stale_ep(ep0_dir.ep_num);
-      stale_ep.rsrc_id = rsrc_id;
-      CmdEpEndTransfer(stale_ep, /*cmd_ioc=*/false);
+      CmdEpEndTransfer(ep0_dir, rsrc_id, /*cmd_ioc=*/false);
       ep0_.shared_fifo.SkipTrbs(1);
       ZX_DEBUG_ASSERT(ep0_dir.queued_trbs > 0);
       ep0_dir.queued_trbs--;
@@ -653,9 +651,7 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
       return;
     }
     if (ep0_dir.transfer_state != Endpoint::TransferState::kStartingSingle) {
-      Endpoint stale_ep(ep0_dir.ep_num);
-      stale_ep.rsrc_id = rsrc_id;
-      CmdEpEndTransfer(stale_ep, /*cmd_ioc=*/false);
+      CmdEpEndTransfer(ep0_dir, rsrc_id, /*cmd_ioc=*/false);
       return;
     }
     ep0_dir.rsrc_id = rsrc_id;
@@ -667,9 +663,7 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
   ZX_ASSERT(uep != nullptr);
   if (uep->ep.stale_starts_to_end > 0) {
     uep->ep.stale_starts_to_end--;
-    Endpoint stale_ep(uep->ep.ep_num);
-    stale_ep.rsrc_id = rsrc_id;
-    CmdEpEndTransfer(stale_ep, /*cmd_ioc=*/false);
+    CmdEpEndTransfer(uep->ep, rsrc_id, /*cmd_ioc=*/false);
     if (uep->ep.stale_starts_to_end == 0 && !uep->ep.enabled) {
       EpEnable(uep->ep, false);
     }
