@@ -9,7 +9,7 @@ pub(crate) mod sysfs;
 
 use crate::device::{
     USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_LOW, USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS,
-    USB_SPEED_UNKNOWN, UsbDevice, UsbDeviceFile,
+    USB_SPEED_UNKNOWN, UsbDevice, UsbDeviceFile, UsbfsMemoryBudget,
 };
 use crate::sysfs::build_usb_device_directory;
 use fidl::endpoints::Proxy;
@@ -97,6 +97,7 @@ pub struct UsbDeviceManager {
     pub(crate) bus: Bus,
     pub(crate) devices: Arc<LockDepMutex<BTreeMap<DeviceId, Arc<UsbDevice>>, UsbFsDevicesLock>>,
     pub(crate) allocator: Arc<LockDepMutex<DevNumAllocator, UsbfsDevNumAllocatorLock>>,
+    pub(crate) memory: Arc<UsbfsMemoryBudget>,
 }
 
 impl UsbDeviceManager {
@@ -105,6 +106,7 @@ impl UsbDeviceManager {
             bus,
             devices: Arc::new(LockDepMutex::new(BTreeMap::new())),
             allocator: Arc::new(LockDepMutex::new(DevNumAllocator::new())),
+            memory: Arc::default(),
         }
     }
 
@@ -355,6 +357,7 @@ async fn watch_usb_devices_from_service(
             UsbDevice::new(1, assigned_dev_num, speed, device_descriptor, config_descriptors);
         usb_device.state.get_mut().active_config = active_config;
         usb_device.sync_proxy = sync_proxy;
+        usb_device.memory = Arc::clone(&manager.memory);
         let usb_device = Arc::new(usb_device);
 
         let add_res = manager.add_device(&kernel, Arc::clone(&usb_device));
@@ -406,20 +409,29 @@ async fn watch_usb_devices_from_service(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::device::{
         DEFAULT_CANCEL_DRAIN_TIMEOUT, INVALID_USBDEVFS_BULK_SIZE, MAX_RETIRED_VMOS,
-        MAX_USBDEVFS_BULK_SIZE, MAX_USBDEVFS_CONTROL_SIZE, canonicalize_ioctl_request,
+        MAX_USBDEVFS_BULK_SIZE, MAX_USBDEVFS_CONTROL_SIZE, USBFS_XFER_MAX, UsbdevfsUrb32Header,
+        UsbdevfsUrbHeader, canonicalize_ioctl_request, is_arch32_ioctl_request,
     };
-    use fidl::endpoints::{Responder, ServerEnd, create_endpoints};
+    use fidl::endpoints::{ControlHandle, Responder, ServerEnd, create_endpoints};
+    use fidl_fuchsia_driver_test as fdt;
     use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
+    use fidl_fuchsia_hardware_usb_peripheral as fusb_peripheral;
     use fidl_fuchsia_hardware_usb_request as fusb_request;
+    use fidl_fuchsia_hardware_usb_virtual_bus as fusb_vbus;
+    use fidl_fuchsia_hardware_usb_virtualbustest as fvirtualbustest;
+    use fuchsia_component_test::{Capability, RealmBuilder};
+    use fuchsia_driver_test::{DriverTestRealmBuilder2, DriverTestRealmInstance2, Options2};
+    use futures::StreamExt;
     use starnix_core::device::DeviceListener;
     use starnix_core::device::kobject::{UEventAction, UEventContext};
     use starnix_core::fs::devtmpfs::DevTmpFs;
     use starnix_core::mm::syscalls::do_mmap;
-    use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
+    use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE, TaskMemoryAccessor};
     use starnix_core::signals::{SignalInfo, send_standard_signal};
     use starnix_core::task::{KernelFeatures, TaskFlags};
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
@@ -434,6 +446,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use starnix_uapi::uapi::arch32;
     use starnix_uapi::user_address::{UserAddress, UserRef};
+    use starnix_uapi::vfs::FdEvents;
     use starnix_uapi::{
         MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, USB_CLASS_HID, USB_CLASS_PRINTER,
         USB_CLASS_VENDOR_SPEC, USB_DIR_IN, USB_DIR_OUT, USB_DT_CONFIG, USB_DT_CONFIG_SIZE,
@@ -443,17 +456,22 @@ mod tests {
         USB_RECIP_INTERFACE, USB_REQ_CLEAR_FEATURE, USB_REQ_GET_DESCRIPTOR, USB_REQ_SET_INTERFACE,
         USB_TYPE_CLASS, USB_TYPE_STANDARD, USB_TYPE_VENDOR, USBDEVFS_BULK, USBDEVFS_CLAIMINTERFACE,
         USBDEVFS_CLEAR_HALT, USBDEVFS_CONNECT, USBDEVFS_CONNECTINFO, USBDEVFS_CONTROL,
-        USBDEVFS_DISCONNECT, USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER,
-        USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER, USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED,
-        USBDEVFS_GETDRIVER, USBDEVFS_IOCTL, USBDEVFS_RELEASEINTERFACE, USBDEVFS_RESET,
-        USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE, error, sigaction_t, uaddr,
-        usb_config_descriptor, usb_endpoint_descriptor, usb_interface_descriptor,
+        USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT, USBDEVFS_DISCONNECT_CLAIM,
+        USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER, USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER,
+        USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED, USBDEVFS_GETDRIVER, USBDEVFS_IOCTL,
+        USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY, USBDEVFS_RELEASEINTERFACE, USBDEVFS_RESET,
+        USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
+        USBDEVFS_URB_BULK_CONTINUATION, USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_SHORT_NOT_OK,
+        USBDEVFS_URB_TYPE_BULK, USBDEVFS_URB_TYPE_CONTROL, USBDEVFS_URB_TYPE_INTERRUPT,
+        USBDEVFS_URB_TYPE_ISO, USBDEVFS_URB_ZERO_PACKET, errno, error, sigaction_t, uaddr,
+        usb_config_descriptor, usb_ctrlrequest, usb_endpoint_descriptor, usb_interface_descriptor,
         usbdevfs_bulktransfer, usbdevfs_connectinfo, usbdevfs_ctrltransfer,
         usbdevfs_disconnect_claim, usbdevfs_getdriver, usbdevfs_ioctl, usbdevfs_setinterface,
     };
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::mem::{align_of, size_of};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
-    use zerocopy::{FromZeros, Immutable, IntoBytes};
+    use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
     const EP1_IN: u8 = 0x81;
     const EP1_OUT: u8 = 0x01;
@@ -637,9 +655,13 @@ mod tests {
         .unwrap()
     }
 
+    fn map_test_page(current_task: &CurrentTask) -> UserAddress {
+        map_test_buffer(current_task, *PAGE_SIZE as usize)
+    }
+
     /// Maps a page and returns the address of an ioctl argument and of a data buffer in it.
     fn map_test_buffers(current_task: &CurrentTask) -> (UserAddress, UserAddress) {
-        let arg = map_test_buffer(current_task, *PAGE_SIZE as usize);
+        let arg = map_test_page(current_task);
         (arg, (arg + TEST_DATA_OFFSET).unwrap())
     }
 
@@ -836,7 +858,9 @@ mod tests {
             async move |current_task| {
                 let kernel = current_task.kernel();
                 let manager = usbfs_init(kernel).expect("usbfs_init failed");
-                let device = Arc::new(build(current_task));
+                let mut device = build(current_task);
+                device.memory = Arc::clone(&manager.memory);
+                let device = Arc::new(device);
                 let registered =
                     manager.add_device(kernel, Arc::clone(&device)).expect("add_device failed");
                 test(current_task, &device);
@@ -959,6 +983,16 @@ mod tests {
         /// Completes the held requests successfully when the next requests are queued.
         complete_held_on_next_queue: AtomicBool,
         drop_endpoint_on_next_in: AtomicBool,
+        /// Closes the endpoint channel when serving `CancelAll`.
+        drop_endpoint_on_cancel: AtomicBool,
+        /// Closes the endpoint channel when serving `EnableEndpoint { enable: false }`.
+        close_endpoint_on_disable: AtomicBool,
+        endpoint_abort_senders: Mutex<
+            HashMap<
+                u8,
+                Vec<futures::channel::oneshot::Sender<futures::channel::oneshot::Sender<()>>>,
+            >,
+        >,
         /// Number of `QueueRequests` calls received while `ep_addr` was not in `enabled_endpoints`.
         invalid_queue_while_disabled: AtomicUsize,
         /// Optional hook invoked when serving `ConnectToEndpoint`.
@@ -1033,13 +1067,26 @@ mod tests {
         ep_addr: u8,
         ep: ServerEnd<fusb_endpoint::EndpointMarker>,
         state: Arc<MockUsbServerState>,
+        mut abort_rx: futures::channel::oneshot::Receiver<futures::channel::oneshot::Sender<()>>,
     ) {
         let mut ep_stream = ep.into_stream();
         let mut vmos: HashMap<u64, zx::Vmo> = HashMap::new();
         let mut held: Vec<fusb_request::Request> = Vec::new();
         let is_in = (ep_addr & (USB_DIR_IN as u8)) != 0;
-        while let Ok(Some(ep_req)) = ep_stream.try_next().await {
-            match ep_req {
+        loop {
+            let next_req = match futures::future::select(ep_stream.try_next(), &mut abort_rx).await
+            {
+                futures::future::Either::Left((Ok(Some(ep_req)), _)) => ep_req,
+                futures::future::Either::Left((_, _)) => break,
+                futures::future::Either::Right((Ok(done_tx), _)) => {
+                    drop(ep_stream);
+                    let _ = done_tx.send(());
+                    state.endpoint_unbound.signal();
+                    return;
+                }
+                futures::future::Either::Right((Err(_), _)) => break,
+            };
+            match next_req {
                 fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
                     let mut registered = Vec::new();
                     for info in vmo_ids {
@@ -1123,6 +1170,10 @@ mod tests {
                 }
                 fusb_endpoint::EndpointRequest::CancelAll { responder } => {
                     state.cancel_count.fetch_add(1, Ordering::SeqCst);
+                    if state.drop_endpoint_on_cancel.swap(false, Ordering::SeqCst) {
+                        state.enabled_endpoints.lock().remove(&ep_addr);
+                        return;
+                    }
                     let status = state.cancel_all_status.load(Ordering::SeqCst);
                     if status != zx::sys::ZX_OK {
                         let _ = responder.send(Err(status));
@@ -1260,11 +1311,13 @@ mod tests {
                             // Like the xHCI driver, enabling an enabled endpoint or disabling a
                             // disabled one fails.
                             let address = ep_desc.b_endpoint_address;
-                            let mut enabled = state_srv.enabled_endpoints.lock();
-                            let ok = if enable {
-                                enabled.insert(address)
-                            } else {
-                                enabled.remove(&address)
+                            let ok = {
+                                let mut enabled = state_srv.enabled_endpoints.lock();
+                                if enable {
+                                    enabled.insert(address)
+                                } else {
+                                    enabled.remove(&address)
+                                }
                             };
                             if ok {
                                 state_srv.enable_log.lock().push((
@@ -1277,6 +1330,22 @@ mod tests {
                                         .ss_companion_log
                                         .lock()
                                         .push((address, ss_com_desc.b_max_burst));
+                                } else if state_srv
+                                    .close_endpoint_on_disable
+                                    .swap(false, Ordering::SeqCst)
+                                {
+                                    let abort_senders = state_srv
+                                        .endpoint_abort_senders
+                                        .lock()
+                                        .remove(&address)
+                                        .unwrap_or_default();
+                                    for abort_tx in abort_senders {
+                                        let (done_tx, done_rx) =
+                                            futures::channel::oneshot::channel();
+                                        if abort_tx.send(done_tx).is_ok() {
+                                            let _ = done_rx.await;
+                                        }
+                                    }
                                 }
                                 let _ = responder.send(Ok(()));
                             } else {
@@ -1309,8 +1378,15 @@ mod tests {
                                 continue;
                             }
                             let ep_state = Arc::clone(&state_srv);
+                            let (abort_tx, abort_rx) = futures::channel::oneshot::channel();
+                            state_srv
+                                .endpoint_abort_senders
+                                .lock()
+                                .entry(ep_addr)
+                                .or_default()
+                                .push(abort_tx);
                             kernel_for_srv.kthreads.spawn_future(
-                                move || serve_mock_endpoint(ep_addr, ep, ep_state),
+                                move || serve_mock_endpoint(ep_addr, ep, ep_state, abort_rx),
                                 "mock_usb_ep_server",
                             );
                         }
@@ -1744,6 +1820,36 @@ mod tests {
         assert_eq!(std::mem::size_of::<usbdevfs_bulktransfer>(), 24);
         assert_eq!(std::mem::size_of::<usbdevfs_ioctl>(), 16);
         assert_eq!(canonicalize_ioctl_request(false, USBDEVFS_CONTROL), USBDEVFS_CONTROL);
+    }
+
+    #[::fuchsia::test]
+    fn test_native_requests_are_not_arch32_requests() {
+        // On x86_64, `uapi::arch32` aliases the native definitions, so a native request number
+        // must not be mistaken for a 32-bit compat one.
+        for request in [
+            USBDEVFS_CONTROL,
+            USBDEVFS_BULK,
+            starnix_uapi::USBDEVFS_DISCSIGNAL,
+            USBDEVFS_SUBMITURB,
+            USBDEVFS_REAPURB,
+            USBDEVFS_REAPURBNDELAY,
+            starnix_uapi::USBDEVFS_IOCTL,
+            USBDEVFS_CLAIMINTERFACE,
+        ] {
+            assert!(!is_arch32_ioctl_request(request), "request {request:#x}");
+        }
+        #[cfg(target_arch = "aarch64")]
+        for request in [
+            arch32::USBDEVFS_CONTROL,
+            arch32::USBDEVFS_BULK,
+            arch32::USBDEVFS_DISCSIGNAL,
+            arch32::USBDEVFS_SUBMITURB,
+            arch32::USBDEVFS_REAPURB,
+            arch32::USBDEVFS_REAPURBNDELAY,
+            arch32::USBDEVFS_IOCTL,
+        ] {
+            assert!(is_arch32_ioctl_request(request), "request {request:#x}");
+        }
     }
 
     #[::fuchsia::test]
@@ -2537,13 +2643,19 @@ mod tests {
             let file = open_device(current_task, DEV_NUM);
             let (arg, _) = map_test_buffers(current_task);
 
-            // None of the optional capabilities is implemented.
+            // Only the capabilities implemented by asynchronous URBs are advertised.
             assert_eq!(
                 ioctl_with(current_task, &file, USBDEVFS_GET_CAPABILITIES, arg, &0xffff_ffffu32),
                 Ok(SUCCESS)
             );
             let caps: u32 = current_task.read_object(UserRef::new(arg)).unwrap();
-            assert_eq!(caps, 0);
+            assert_eq!(
+                caps,
+                starnix_uapi::USBDEVFS_CAP_ZERO_PACKET
+                    | starnix_uapi::USBDEVFS_CAP_BULK_CONTINUATION
+                    | starnix_uapi::USBDEVFS_CAP_NO_PACKET_SIZE_LIM
+                    | starnix_uapi::USBDEVFS_CAP_REAP_AFTER_DISCONNECT
+            );
 
             let conn_info = connect_info(current_task, &file);
             assert_eq!(conn_info.devnum, u32::from(DEV_NUM));
@@ -2975,9 +3087,9 @@ mod tests {
         let mock = Arc::clone(mock);
         let (sender, receiver) = std::sync::mpsc::channel();
         let closure = move |task: &CurrentTask| {
-            while mock.bulk_in_queue_count.load(Ordering::SeqCst) < count {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_until("IN requests queued", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) >= count
+            });
             let _ = sender.send(f(task));
         };
         let request = SpawnRequestBuilder::new()
@@ -3479,43 +3591,392 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_reset_before_begin_transfer_returns_eshutdown() {
-        run_with_mock_device(hid_config(), |current_task, _device, mock| {
+        run_with_mock_device(hid_config(), |current_task, device, mock| {
             let file1 = open_device(current_task, DEV_NUM);
             let file2 = open_device(current_task, DEV_NUM);
 
-            // Thread 1 holds the endpoint transfer lock while waiting on an in-flight request.
+            // Thread 1 holds the endpoint transfer slot while waiting on an in-flight request.
             mock.hold_in_requests.store(true, Ordering::SeqCst);
             let file1_first = Arc::clone(&file1);
             let first = spawn_kernel_thread(current_task, move |task| {
                 let (arg1, data1) = map_test_buffers(task);
                 bulk(task, &file1_first, arg1, EP1_IN, 4, 0, data1)
             });
-            while mock.bulk_in_queue_count.load(Ordering::SeqCst) < 1 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_until("the first IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
 
-            // Thread 2 snapshots `expected_reset` in `bulk` and blocks on the endpoint transfer
-            // lock before entering `begin_transfer`.
-            let entered = Arc::new(AtomicBool::new(false));
-            let entered_clone = Arc::clone(&entered);
+            // Thread 2 blocks waiting for the endpoint transfer slot in `acquire_transfer`; an
+            // endpoint reset between `acquire_transfer` and `begin_transfer` is caught by
+            // `begin_transfer` and returns `ESHUTDOWN`.
+            let device_for_hook = Arc::clone(device);
+            device.set_on_before_begin_transfer(
+                EP1_IN,
+                Box::new(move || {
+                    device_for_hook.reset_endpoint_state(EP1_IN);
+                }),
+            );
             let file1_second = Arc::clone(&file1);
             let second = spawn_kernel_thread(current_task, move |task| {
                 let (arg2, data2) = map_test_buffers(task);
-                entered_clone.store(true, Ordering::SeqCst);
                 bulk(task, &file1_second, arg2, EP1_IN, 4, 1000, data2)
             });
-            while !entered.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            // Give Thread 2 a brief moment to reach `self.transfer.lock()`.
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            wait_until("second transfer waiting for slot", || {
+                device.endpoint_transfer_waiters(EP1_IN) == 1
+            });
 
-            // Resetting the device wakes Thread 1 and increments `reset_count`, so when Thread 2
-            // acquires `self.transfer.lock()`, `begin_transfer` sees the reset and returns
+            // Resetting the device aborts the in-flight Thread 1 transfer with `ESHUTDOWN`, and
+            // Thread 2 wakes up, hits the reset before `begin_transfer`, and also returns
             // `ESHUTDOWN`.
             assert_eq!(ioctl_no_arg(current_task, &file2, USBDEVFS_RESET), Ok(SUCCESS));
             assert_eq!(first.recv().unwrap(), error!(ESHUTDOWN));
             assert_eq!(second.recv().unwrap(), error!(ESHUTDOWN));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_compat32_urb_struct_layout() {
+        assert_eq!(size_of::<UsbdevfsUrbHeader>(), 56);
+        assert_eq!(align_of::<UsbdevfsUrbHeader>(), 8);
+
+        assert_eq!(size_of::<UsbdevfsUrb32Header>(), 44);
+        assert_eq!(align_of::<UsbdevfsUrb32Header>(), 4);
+    }
+
+    /// Size of the setup packet at the start of the buffer of a control URB.
+    const SETUP_PACKET_SIZE: usize = size_of::<usb_ctrlrequest>();
+
+    /// Offset of the `USBDEVFS_REAPURB` argument from the URB in the buffers of
+    /// `map_urb_buffers`.
+    const URB_REAP_ARG_OFFSET: usize = 128;
+
+    /// Configuration with bulk endpoints `EP1_IN` and `EP2_OUT` and interrupt endpoint `EP3_IN`
+    /// on interface 0, with a `wMaxPacketSize` of `URB_TEST_MAX_PACKET_SIZE`.
+    fn urb_test_config() -> Vec<u8> {
+        let max_packet_size = URB_TEST_MAX_PACKET_SIZE as u16;
+        build_config(
+            1,
+            &[alt(
+                0,
+                0,
+                vec![
+                    (EP1_IN, XFER_BULK, max_packet_size),
+                    (EP2_OUT, XFER_BULK, max_packet_size),
+                    (EP3_IN, XFER_INT, max_packet_size),
+                ],
+            )],
+        )
+    }
+
+    const URB_TEST_MAX_PACKET_SIZE: usize = 64;
+
+    /// Addresses of a URB, of a `USBDEVFS_REAPURB` argument, and of a data buffer, in a page.
+    struct UrbBuffers {
+        urb: UserAddress,
+        reap_arg: UserAddress,
+        data: UserAddress,
+    }
+
+    fn urb_buffers_at(page: UserAddress) -> UrbBuffers {
+        UrbBuffers {
+            urb: page,
+            reap_arg: (page + URB_REAP_ARG_OFFSET).unwrap(),
+            data: (page + TEST_DATA_OFFSET).unwrap(),
+        }
+    }
+
+    fn map_urb_buffers(current_task: &CurrentTask) -> UrbBuffers {
+        urb_buffers_at(map_test_page(current_task))
+    }
+
+    /// Returns a URB of type `urb_type` on `endpoint`, with a buffer of `length` bytes at
+    /// `buffer`.
+    fn urb_header(
+        urb_type: u32,
+        endpoint: u8,
+        buffer: UserAddress,
+        length: usize,
+    ) -> UsbdevfsUrbHeader {
+        UsbdevfsUrbHeader {
+            type_: urb_type as u8,
+            endpoint,
+            buffer: buffer.ptr() as u64,
+            buffer_length: length as i32,
+            ..Default::default()
+        }
+    }
+
+    /// Writes `urb` at `addr` and submits it.
+    fn submit_urb(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        addr: UserAddress,
+        urb: &UsbdevfsUrbHeader,
+    ) -> Result<SyscallResult, Errno> {
+        ioctl_with(current_task, file, USBDEVFS_SUBMITURB, addr, urb)
+    }
+
+    /// Returns a setup packet for a `TEST_REQUEST` request of type `request_type` with a data
+    /// stage of `length` bytes.
+    fn test_setup_packet(request_type: u32, value: u16, length: u16) -> usb_ctrlrequest {
+        usb_ctrlrequest {
+            bRequestType: request_type as u8,
+            bRequest: TEST_REQUEST,
+            wValue: value.to_le(),
+            wIndex: 0,
+            wLength: length.to_le(),
+        }
+    }
+
+    /// Writes `setup` to `buffers.data` and submits a control URB at `buffers.urb` with a
+    /// buffer of `buffer_length` bytes.
+    fn submit_control_urb(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        buffers: &UrbBuffers,
+        setup: usb_ctrlrequest,
+        buffer_length: usize,
+    ) -> Result<SyscallResult, Errno> {
+        current_task.write_object(UserRef::new(buffers.data), &setup).unwrap();
+        let urb = urb_header(USBDEVFS_URB_TYPE_CONTROL, 0, buffers.data, buffer_length);
+        submit_urb(current_task, file, buffers.urb, &urb)
+    }
+
+    /// Submits a control IN URB for `TEST_REQUEST` with a 3-byte data stage.
+    fn submit_test_control_urb(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        buffers: &UrbBuffers,
+        value: u16,
+    ) -> Result<SyscallResult, Errno> {
+        let setup = test_setup_packet(USB_DIR_IN | USB_TYPE_VENDOR, value, 3);
+        submit_control_urb(current_task, file, buffers, setup, SETUP_PACKET_SIZE + 3)
+    }
+
+    /// Reaps a URB with `USBDEVFS_REAPURB`, or `USBDEVFS_REAPURBNDELAY` unless `blocking`, and
+    /// returns its address.
+    fn reap_urb(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        reap_arg: UserAddress,
+        blocking: bool,
+    ) -> Result<UserAddress, Errno> {
+        let request = if blocking { USBDEVFS_REAPURB } else { USBDEVFS_REAPURBNDELAY };
+        file.ops().ioctl(file, current_task, request, reap_arg.into())?;
+        let addr: u64 = current_task.read_object(UserRef::new(reap_arg)).unwrap();
+        Ok(UserAddress::from(addr))
+    }
+
+    fn discard_urb(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+        addr: UserAddress,
+    ) -> Result<SyscallResult, Errno> {
+        file.ops().ioctl(file, current_task, USBDEVFS_DISCARDURB, addr.into())
+    }
+
+    fn read_urb(current_task: &CurrentTask, addr: UserAddress) -> UsbdevfsUrbHeader {
+        current_task.read_object(UserRef::new(addr)).unwrap()
+    }
+
+    /// Returns the URB status reporting `errno`.
+    fn status_of(errno: Errno) -> i32 {
+        -(errno.code.error_code() as i32)
+    }
+
+    /// Polls `condition` until it holds, failing the test after 10 seconds.
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(10));
+        while !condition() {
+            assert!(zx::MonotonicInstant::get() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Asynchronous version of `wait_until`, for tests running on an executor.
+    async fn wait_until_async(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(10));
+        while !condition() {
+            assert!(zx::MonotonicInstant::get() < deadline, "timed out waiting for {what}");
+            fuchsia_async::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    // Only architectures with 32-bit support have compat request numbers distinct from the native
+    // ones; on x86_64 `uapi::arch32` aliases the native definitions.
+    #[cfg(target_arch = "aarch64")]
+    #[::fuchsia::test]
+    async fn test_compat32_urb_ioctls() {
+        run_with_mock_device(hid_config(), |current_task, _device, _mock| {
+            let file = open_device(current_task, DEV_NUM);
+            // 32-bit URBs hold 32-bit pointers, so map the buffers below 4 GiB.
+            let page = do_mmap(
+                current_task,
+                UserAddress::from(0x3000_0000u64),
+                *PAGE_SIZE as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .unwrap();
+            let buffers = urb_buffers_at(page);
+            let reap =
+                |request| file.ops().ioctl(&file, current_task, request, buffers.reap_arg.into());
+
+            assert_eq!(reap(arch32::USBDEVFS_REAPURBNDELAY), error!(EAGAIN));
+
+            let setup = test_setup_packet(USB_DIR_IN | USB_TYPE_VENDOR, 0, 3);
+            current_task.write_object(UserRef::new(buffers.data), &setup).unwrap();
+            let urb32 = UsbdevfsUrb32Header {
+                type_: USBDEVFS_URB_TYPE_CONTROL as u8,
+                buffer: buffers.data.ptr() as u32,
+                buffer_length: (SETUP_PACKET_SIZE + 3) as i32,
+                usercontext: 0x1234,
+                ..Default::default()
+            };
+            assert_eq!(
+                ioctl_with(current_task, &file, arch32::USBDEVFS_SUBMITURB, buffers.urb, &urb32),
+                Ok(SUCCESS)
+            );
+
+            assert_eq!(reap(arch32::USBDEVFS_REAPURB), Ok(SUCCESS));
+            let reaped: u32 = current_task.read_object(UserRef::new(buffers.reap_arg)).unwrap();
+            assert_eq!(reaped, buffers.urb.ptr() as u32);
+            let urb32: UsbdevfsUrb32Header =
+                current_task.read_object(UserRef::new(buffers.urb)).unwrap();
+            assert_eq!(urb32.status, 0);
+            assert_eq!(urb32.actual_length, 3);
+            assert_eq!(urb32.usercontext, 0x1234);
+            let data_addr = (buffers.data + SETUP_PACKET_SIZE).unwrap();
+            assert_eq!(read_bytes::<3>(current_task, data_addr), [TEST_REQUEST, 0x00, 0xca]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poll_events_track_completed_urbs() {
+        run_with_mock_device(hid_config(), |current_task, device, _mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let path = format!("bus/usb/001/{:03}", DEV_NUM);
+            let ro_file =
+                open_dev_node(current_task, path.as_bytes().into(), OpenFlags::RDONLY).unwrap();
+            let buffers = map_urb_buffers(current_task);
+            let events = |file: &FileHandle| file.ops().query_events(file, current_task).unwrap();
+            let completed_events = FdEvents::POLLOUT | FdEvents::POLLWRNORM;
+            let disconnected_events = FdEvents::POLLHUP | FdEvents::POLLERR;
+
+            assert_eq!(events(&file), FdEvents::empty());
+            assert_eq!(events(&ro_file), FdEvents::empty());
+
+            // POLLOUT is reported while a completed URB waits to be reaped.
+            assert_eq!(submit_test_control_urb(current_task, &file, &buffers, 1), Ok(SUCCESS));
+            wait_until("a completed URB", || events(&file) == completed_events);
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(events(&file), FdEvents::empty());
+
+            // Completed URBs can still be reaped after the device is disconnected.
+            assert_eq!(submit_test_control_urb(current_task, &file, &buffers, 2), Ok(SUCCESS));
+            wait_until("a completed URB", || events(&file) == completed_events);
+            device.on_disconnect();
+            assert_eq!(events(&file), completed_events | disconnected_events);
+            assert_eq!(events(&ro_file), disconnected_events);
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(events(&file), disconnected_events);
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), error!(ENODEV));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), error!(ENODEV));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_blocking_reap_returns_urbs_pending_at_disconnect() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            // The blocking reap is woken up by the disconnection, and returns the URB, which
+            // completes with -ESHUTDOWN.
+            let device_to_disconnect = Arc::clone(device);
+            let disconnect = std::thread::spawn(move || {
+                wait_until("blocking reap waiter registered", || {
+                    device_to_disconnect.has_reap_waiter()
+                });
+                device_to_disconnect.on_disconnect();
+            });
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            disconnect.join().unwrap();
+            let urb = read_urb(current_task, buffers.urb);
+            assert_eq!(urb.status, status_of(errno!(ESHUTDOWN)));
+            assert_eq!(urb.actual_length, 0);
+
+            // Once all the URBs are reaped, reaping fails.
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), error!(ENODEV));
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_kills_pending_urbs() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+            // The first URB is running, the second one waits for it.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+            assert!(device.memory_used() > 0);
+
+            // Closing the file cancels the running request, and the URBs release their memory.
+            drop(file);
+            current_task.kernel().delayed_releaser.apply(current_task);
+            wait_until("the cancellation", || mock.cancel_count.load(Ordering::SeqCst) > 0);
+            wait_until("the release of the URB memory", || device.memory_used() == 0);
+            assert_eq!(mock.bulk_in_queue_count.load(Ordering::SeqCst), 1);
+
+            // The interface was released, and the endpoint can be used again.
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_multi_fd_teardown_isolation() {
+        run_with_mock_device(hid_config(), |current_task, device, _mock| {
+            let file1 = open_device(current_task, DEV_NUM);
+            let file2 = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            assert_eq!(claim(current_task, &file1, buffers.urb, 0), Ok(SUCCESS));
+
+            // Close file2 while one of its URBs waits to be reaped.
+            assert_eq!(submit_test_control_urb(current_task, &file2, &buffers, 1), Ok(SUCCESS));
+            wait_until("a completed URB", || {
+                file2.ops().query_events(&file2, current_task).unwrap().contains(FdEvents::POLLOUT)
+            });
+            drop(file2);
+            current_task.kernel().delayed_releaser.apply(current_task);
+
+            // file1 still holds its claim and its URBs work.
+            let file3 = open_device(current_task, DEV_NUM);
+            assert_eq!(claim(current_task, &file3, buffers.urb, 0), error!(EBUSY));
+            assert_eq!(submit_test_control_urb(current_task, &file1, &buffers, 2), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file1, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, 0);
+            assert_eq!(reap_urb(current_task, &file1, buffers.reap_arg, false), error!(EAGAIN));
+            assert_eq!(release(current_task, &file1, buffers.urb, 0), Ok(SUCCESS));
+            assert_eq!(device.memory_used(), 0);
         })
         .await;
     }
@@ -3626,6 +4087,171 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_submiturb_validation() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let submit =
+                |urb: UsbdevfsUrbHeader| submit_urb(current_task, &file, buffers.urb, &urb);
+            let bulk_in = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 4);
+
+            // Unknown flags, and ISO_ASAP on non-isochronous URBs.
+            assert_eq!(submit(UsbdevfsUrbHeader { flags: 0x1000, ..bulk_in }), error!(EINVAL));
+            let iso_asap = USBDEVFS_URB_ISO_ASAP;
+            assert_eq!(submit(UsbdevfsUrbHeader { flags: iso_asap, ..bulk_in }), error!(EINVAL));
+            // Invalid buffers.
+            assert_eq!(submit(UsbdevfsUrbHeader { buffer_length: -1, ..bulk_in }), error!(EINVAL));
+            let xfer_max = USBFS_XFER_MAX as i32;
+            assert_eq!(
+                submit(UsbdevfsUrbHeader { buffer_length: xfer_max, ..bulk_in }),
+                error!(EINVAL)
+            );
+            assert_eq!(submit(UsbdevfsUrbHeader { buffer: 0, ..bulk_in }), error!(EINVAL));
+            // Invalid endpoints.
+            assert_eq!(submit(UsbdevfsUrbHeader { endpoint: 0x10, ..bulk_in }), error!(EINVAL));
+            assert_eq!(submit(UsbdevfsUrbHeader { endpoint: 0x85, ..bulk_in }), error!(ENOENT));
+            assert_eq!(submit(UsbdevfsUrbHeader { endpoint: 0, ..bulk_in }), error!(ENOENT));
+            // URB types that do not match the endpoint.
+            for urb_type in
+                [USBDEVFS_URB_TYPE_CONTROL, USBDEVFS_URB_TYPE_INTERRUPT, USBDEVFS_URB_TYPE_ISO, 7]
+            {
+                let urb = UsbdevfsUrbHeader { type_: urb_type as u8, ..bulk_in };
+                assert_eq!(submit(urb), error!(EINVAL), "type {urb_type}");
+            }
+            // Completion signals are not supported.
+            assert_eq!(submit(UsbdevfsUrbHeader { signr: 34, ..bulk_in }), error!(EINVAL));
+            // URBs are limited by the memory available to usbfs.
+            let too_large = UsbdevfsUrbHeader { buffer_length: 16 << 20, ..bulk_in };
+            assert_eq!(submit(too_large), error!(ENOMEM));
+
+            // Invalid control URBs: buffer shorter than the setup packet or the data stage.
+            let setup = test_setup_packet(USB_DIR_IN | USB_TYPE_VENDOR, 0, 4);
+            assert_eq!(
+                submit_control_urb(current_task, &file, &buffers, setup, SETUP_PACKET_SIZE - 1),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                submit_control_urb(current_task, &file, &buffers, setup, SETUP_PACKET_SIZE + 3),
+                error!(EINVAL)
+            );
+            // Control URBs whose buffer extends past the end of user address space fail upfront
+            // with EFAULT even when wLength == 0 and buffer_length > SETUP_PACKET_SIZE.
+            let max_addr = current_task.maximum_valid_address().unwrap();
+            let last_page = UserAddress::from((max_addr.ptr() - *PAGE_SIZE as usize) as u64);
+            let mapped_last_page = do_mmap(
+                current_task,
+                last_page,
+                *PAGE_SIZE as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE | starnix_uapi::MAP_FIXED,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .unwrap();
+            let near_end = (mapped_last_page + (*PAGE_SIZE as usize - 16)).unwrap();
+            let setup_zero = test_setup_packet(USB_DIR_OUT | USB_TYPE_VENDOR, 0, 0);
+            current_task.write_object(UserRef::new(near_end), &setup_zero).unwrap();
+            let overflow_ctrl = UsbdevfsUrbHeader {
+                type_: USBDEVFS_URB_TYPE_CONTROL as u8,
+                endpoint: 0,
+                buffer: near_end.ptr() as u64,
+                buffer_length: 32,
+                ..Default::default()
+            };
+            assert_eq!(submit(overflow_ctrl), error!(EFAULT));
+            assert!(mock.request_types.lock().is_empty());
+            assert!(mock.ctrl_setups.lock().is_empty());
+
+            // Unlike USBDEVFS_CONTROL, control URBs may have a data stage longer than 4096
+            // bytes.
+            let large = MAX_USBDEVFS_CONTROL_SIZE + 1;
+            let large_buffers = urb_buffers_at(map_test_buffer(current_task, 2 * large));
+            let setup = test_setup_packet(USB_DIR_IN | USB_TYPE_VENDOR, 0, large as u16);
+            assert_eq!(
+                submit_control_urb(current_task, &file, &large_buffers, setup, large + 8),
+                Ok(SUCCESS)
+            );
+            let reaped = reap_urb(current_task, &file, large_buffers.reap_arg, true);
+            assert_eq!(reaped, Ok(large_buffers.urb));
+            let urb = read_urb(current_task, large_buffers.urb);
+            assert_eq!(urb.status, 0);
+            assert_eq!(urb.actual_length, 4);
+
+            // Bulk URBs on interrupt endpoints are interrupt transfers.
+            let interrupt = UsbdevfsUrbHeader { endpoint: EP3_IN, ..bulk_in };
+            assert_eq!(submit(interrupt), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, 0);
+            assert_eq!(*mock.request_types.lock(), vec![(EP3_IN, "interrupt")]);
+
+            // Like Linux, a URB can be submitted again before it completes; both are reaped.
+            assert_eq!(submit(bulk_in), Ok(SUCCESS));
+            assert_eq!(submit(bulk_in), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(discard_urb(current_task, &file, buffers.urb), error!(EINVAL));
+
+            // URBs on an interface claimed by another file description fail.
+            assert_eq!(claim(current_task, &file, buffers.reap_arg, 0), Ok(SUCCESS));
+            let file2 = open_device(current_task, DEV_NUM);
+            assert_eq!(submit_urb(current_task, &file2, buffers.urb, &bulk_in), error!(EBUSY));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_urb_memory_is_shared_by_outstanding_transfers() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let large_length = 10 << 20;
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, large_length);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            // Transfers fail while the pending URB uses most of the memory, including on a
+            // second device sharing the usbfs memory budget.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), error!(ENOMEM));
+            assert_eq!(
+                bulk(
+                    current_task,
+                    &file,
+                    buffers.reap_arg,
+                    EP2_OUT,
+                    large_length as u32,
+                    0,
+                    buffers.data
+                ),
+                error!(ENOMEM)
+            );
+            let (device_desc, _) = create_mock_hid_descriptors();
+            let mut device2 =
+                UsbDevice::new(1, DEV_NUM + 1, USB_SPEED_HIGH, device_desc, urb_test_config());
+            device2.sync_proxy = device.sync_proxy.clone();
+            device2.memory = Arc::clone(&device.memory);
+            let file2 = starnix_core::vfs::Anon::new_private_file(
+                current_task,
+                Box::new(UsbDeviceFile::new(Arc::new(device2))),
+                OpenFlags::RDWR,
+                "[usbfs]",
+            );
+            assert_eq!(submit_urb(current_task, &file2, buffers.urb, &urb), error!(ENOMEM));
+
+            // The memory is available again once the URB is reaped.
+            assert_eq!(discard_urb(current_task, &file, buffers.urb), Ok(SUCCESS));
+            assert!(device.memory_used() > 0);
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(device.memory_used(), 0);
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_concurrent_transfers_and_device_disconnect_stress() {
         run_with_mock_device(hid_config(), |current_task, device, mock| {
             let mut workers = Vec::new();
@@ -3642,7 +4268,11 @@ mod tests {
                 }));
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            wait_until("workers started transfers", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) > 0
+                    || !mock.received_bulk_out.lock().is_empty()
+                    || !mock.ctrl_setups.lock().is_empty()
+            });
             device.on_disconnect();
 
             for worker in workers {
@@ -3656,6 +4286,1178 @@ mod tests {
             let (arg, data) = map_test_buffers(current_task);
             assert_eq!(bulk(current_task, &file, arg, EP1_IN, 4, 1000, data), error!(ENODEV));
         })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_urbs_on_endpoint_complete_in_submission_order() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            const COUNT: usize = 8;
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = |i: usize| -> UserAddress { (page + (1024 + i * 16)).unwrap() };
+            let reap_arg = (page + 2048usize).unwrap();
+            let payloads: Vec<Vec<u8>> = (0..COUNT).map(|i| vec![i as u8; i + 1]).collect();
+            for (i, payload) in payloads.iter().enumerate() {
+                current_task.write_memory(data_addr(i), payload).unwrap();
+                let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP2_OUT, data_addr(i), payload.len());
+                assert_eq!(submit_urb(current_task, &file, urb_addr(i), &urb), Ok(SUCCESS));
+            }
+            for i in 0..COUNT {
+                assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(i)));
+                let urb = read_urb(current_task, urb_addr(i));
+                assert_eq!(urb.status, 0);
+                assert_eq!(urb.actual_length, payloads[i].len() as i32);
+            }
+            assert_eq!(*mock.received_bulk_out.lock(), payloads);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_discard_kills_only_the_discarded_urb() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = (page + 1024usize).unwrap();
+            let reap_arg = (page + 2048usize).unwrap();
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr, 64);
+            for i in 0..3 {
+                assert_eq!(submit_urb(current_task, &file, urb_addr(i), &urb), Ok(SUCCESS));
+            }
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            // Discarding a queued URB completes it right away.
+            assert_eq!(discard_urb(current_task, &file, urb_addr(1)), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, false), Ok(urb_addr(1)));
+            assert_eq!(read_urb(current_task, urb_addr(1)).status, status_of(errno!(ENOENT)));
+            assert_eq!(discard_urb(current_task, &file, urb_addr(1)), error!(EINVAL));
+
+            // Discarding the running URB waits for the cancellation of its request.
+            assert_eq!(discard_urb(current_task, &file, urb_addr(0)), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, false), Ok(urb_addr(0)));
+            let urb0 = read_urb(current_task, urb_addr(0));
+            assert_eq!(urb0.status, status_of(errno!(ENOENT)));
+            assert_eq!(urb0.actual_length, 0);
+
+            // The last URB was not cancelled: it runs next. If its request completes when it
+            // is discarded, its data is kept.
+            wait_until("the next IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 2
+            });
+            *mock.cancel_behavior.lock() = Some(CancelBehavior::CompleteSuccessfullyAfterReply);
+            assert_eq!(discard_urb(current_task, &file, urb_addr(2)), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, false), Ok(urb_addr(2)));
+            let urb2 = read_urb(current_task, urb_addr(2));
+            assert_eq!(urb2.status, 0);
+            assert_eq!(urb2.actual_length, DEFAULT_IN_DATA.len() as i32);
+            assert_eq!(read_bytes::<4>(current_task, data_addr), DEFAULT_IN_DATA);
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_discard_control_urb_completes_without_waiting_for_transfer() {
+        run_with_mock_device(hid_config(), |current_task, _device, mock| {
+            mock.hold_ctrl_transfers.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            assert_eq!(submit_test_control_urb(current_task, &file, &buffers, 1), Ok(SUCCESS));
+            mock.ctrl_held.wait_signaled();
+
+            // The control transfer cannot be cancelled, so the URB completes right away.
+            assert_eq!(discard_urb(current_task, &file, buffers.urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+
+            // The late result of the transfer is dropped, and the next URB runs once the
+            // transfer completes.
+            mock.hold_ctrl_transfers.store(false, Ordering::SeqCst);
+            assert_eq!(submit_test_control_urb(current_task, &file, &buffers, 2), Ok(SUCCESS));
+            for responder in mock.held_ctrl_responders.lock().drain(..) {
+                responder.send(Ok(&[1, 2, 3])).unwrap();
+            }
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            let urb = read_urb(current_task, buffers.urb);
+            assert_eq!(urb.status, 0);
+            assert_eq!(urb.actual_length, 3);
+            let data_addr = (buffers.data + SETUP_PACKET_SIZE).unwrap();
+            assert_eq!(read_bytes::<3>(current_task, data_addr), [TEST_REQUEST, 2, 0xca]);
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), error!(EAGAIN));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_zero_packet_urb_terminates_transfers_of_full_packets() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let full = 2 * URB_TEST_MAX_PACKET_SIZE;
+            let short = URB_TEST_MAX_PACKET_SIZE + 1;
+            let zero_packet = USBDEVFS_URB_ZERO_PACKET;
+            for (length, flags) in [(full, zero_packet), (short, zero_packet), (full, 0)] {
+                let urb = UsbdevfsUrbHeader {
+                    flags,
+                    ..urb_header(USBDEVFS_URB_TYPE_BULK, EP2_OUT, buffers.data, length)
+                };
+                assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+                assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+                let urb = read_urb(current_task, buffers.urb);
+                assert_eq!(urb.status, 0);
+                assert_eq!(urb.actual_length, length as i32);
+            }
+            let sizes: Vec<usize> = mock.received_bulk_out.lock().iter().map(Vec::len).collect();
+            assert_eq!(sizes, vec![full, 0, short, full]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_short_not_ok_urb_fails_and_rejects_continuations() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, _mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+            let submit = |flags: u32| {
+                submit_urb(current_task, &file, buffers.urb, &UsbdevfsUrbHeader { flags, ..urb })
+            };
+            let reap = || {
+                assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+                read_urb(current_task, buffers.urb)
+            };
+
+            // The device sends less data than requested, which fails the URB but keeps the
+            // data.
+            assert_eq!(submit(USBDEVFS_URB_SHORT_NOT_OK), Ok(SUCCESS));
+            let failed = reap();
+            assert_eq!(failed.status, status_of(errno!(EREMOTEIO)));
+            assert_eq!(failed.actual_length, DEFAULT_IN_DATA.len() as i32);
+            assert_eq!(read_bytes::<4>(current_task, buffers.data), DEFAULT_IN_DATA);
+
+            // Continuation URBs are rejected until a new transfer starts.
+            assert_eq!(submit(USBDEVFS_URB_BULK_CONTINUATION), error!(EREMOTEIO));
+            assert_eq!(submit(0), Ok(SUCCESS));
+            assert_eq!(reap().status, 0);
+            assert_eq!(submit(USBDEVFS_URB_BULK_CONTINUATION), Ok(SUCCESS));
+            assert_eq!(reap().status, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reset_kills_pending_urbs_which_can_be_resubmitted() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            assert_eq!(ioctl_no_arg(current_task, &file, USBDEVFS_RESET), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+
+            // The URB is submitted again with the same address, and discarded.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 2);
+            assert_eq!(discard_urb(current_task, &file, buffers.urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), error!(EAGAIN));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_release_interface_kills_its_urbs() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            assert_eq!(release(current_task, &file, buffers.reap_arg, 0), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_interface_kills_pending_and_queued_urbs() {
+        let config = build_config(
+            1,
+            &[alt(0, 0, vec![(EP1_IN, XFER_BULK, 64)]), alt(0, 1, vec![(EP1_IN, XFER_BULK, 64)])],
+        );
+        run_with_mock_device(config, |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = (page + 1024usize).unwrap();
+            let reap_arg = (page + 2048usize).unwrap();
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr, 64);
+
+            // Submit a running URB and a queued URB on EP1_IN.
+            assert_eq!(submit_urb(current_task, &file, urb_addr(0), &urb), Ok(SUCCESS));
+            assert_eq!(submit_urb(current_task, &file, urb_addr(1), &urb), Ok(SUCCESS));
+            wait_until("the IN request", || mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1);
+
+            // Switching alternate setting kills both the running and queued URBs with -ENOENT
+            // without queuing a request for the second URB onto the disabled endpoint.
+            assert_eq!(set_interface(current_task, &file, reap_arg, 0, 1), Ok(SUCCESS));
+            assert_eq!(mock.invalid_queue_while_disabled.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.bulk_in_queue_count.load(Ordering::SeqCst), 1);
+
+            let reaped0 = reap_urb(current_task, &file, reap_arg, false).unwrap();
+            let reaped1 = reap_urb(current_task, &file, reap_arg, false).unwrap();
+            assert!(
+                (reaped0 == urb_addr(0) && reaped1 == urb_addr(1))
+                    || (reaped0 == urb_addr(1) && reaped1 == urb_addr(0))
+            );
+            assert_eq!(read_urb(current_task, urb_addr(0)).status, status_of(errno!(ENOENT)));
+            assert_eq!(read_urb(current_task, urb_addr(1)).status, status_of(errno!(ENOENT)));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, false), error!(EAGAIN));
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_bulk_and_async_urb_contention_and_teardown() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 64);
+
+            // Start a synchronous USBDEVFS_BULK on EP1_IN without timeout so it holds the
+            // endpoint transfer slot.
+            let file_for_bulk = Arc::clone(&file);
+            let sync_bulk = spawn_kernel_thread(current_task, move |task| {
+                let (arg, data) = map_test_buffers(task);
+                bulk(task, &file_for_bulk, arg, EP1_IN, 4, 0, data)
+            });
+            wait_until("the sync bulk IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
+
+            // Submit an async URB on the same endpoint; its worker blocks waiting for the
+            // endpoint transfer slot.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("async URB waiting for transfer slot", || {
+                device.endpoint_transfer_waiters(EP1_IN) == 1
+            });
+
+            // 1. Discarding the async URB while the sync bulk holds the slot wakes the URB
+            // worker via UrbCancellation::wake and returns promptly without cancelling the sync
+            // bulk request.
+            assert_eq!(discard_urb(current_task, &file, buffers.urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+
+            // 2. Submit another async URB on EP1_IN and release the interface: drop_claim
+            // cancels the endpoint requests before waiting for the URB worker, so neither the
+            // sync bulk nor release_interface deadlocks.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("second async URB waiting for transfer slot", || {
+                device.endpoint_transfer_waiters(EP1_IN) == 1
+            });
+            assert_eq!(release(current_task, &file, buffers.reap_arg, 0), Ok(SUCCESS));
+            assert_eq!(sync_bulk.recv().unwrap(), error!(ESHUTDOWN));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, false), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clear_halt_with_queued_urbs_restarts_endpoint() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            mock.reset_endpoint_status.store(zx::sys::ZX_ERR_NOT_SUPPORTED, Ordering::Relaxed);
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = (page + 1024usize).unwrap();
+            let reap_arg = (page + 2048usize).unwrap();
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr, 4);
+
+            // Submit two URBs: URB 0 is in flight, URB 1 is queued behind it.
+            assert_eq!(submit_urb(current_task, &file, urb_addr(0), &urb), Ok(SUCCESS));
+            assert_eq!(submit_urb(current_task, &file, urb_addr(1), &urb), Ok(SUCCESS));
+            wait_until("the first IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
+
+            // When reset_endpoint returns ZX_ERR_NOT_SUPPORTED, clear_halt restarts the endpoint
+            // because URBs are pending on it.
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            assert_eq!(clear_halt(current_task, &file, reap_arg, u32::from(EP1_IN)), Ok(SUCCESS));
+            assert_eq!(mock.invalid_queue_while_disabled.load(Ordering::SeqCst), 0);
+
+            // URB 0 was aborted by the endpoint disable during clear_halt (-ESHUTDOWN), while
+            // URB 1 runs on the restarted endpoint and succeeds.
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(0)));
+            assert_eq!(read_urb(current_task, urb_addr(0)).status, status_of(errno!(ESHUTDOWN)));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(1)));
+            let urb1 = read_urb(current_task, urb_addr(1));
+            assert_eq!(urb1.status, 0);
+            assert_eq!(urb1.actual_length, DEFAULT_IN_DATA.len() as i32);
+            assert_eq!(
+                *mock.enable_log.lock(),
+                vec![(EP1_IN, true, 64), (EP1_IN, false, 64), (EP1_IN, true, 64)]
+            );
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_interrupt_urb_and_partial_transfer_and_error_races() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+
+            // 1. Explicit USBDEVFS_URB_TYPE_INTERRUPT submission and reap on EP3_IN.
+            let int_urb = urb_header(USBDEVFS_URB_TYPE_INTERRUPT, EP3_IN, buffers.data, 4);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &int_urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            let reaped_int = read_urb(current_task, buffers.urb);
+            assert_eq!(reaped_int.status, 0);
+            assert_eq!(reaped_int.actual_length, 4);
+
+            // 2. Submitting an IN URB whose buffer extends past the end of user address space
+            // fails upfront with EFAULT.
+            let invalid_in =
+                urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, UserAddress::from(u64::MAX - 8), 64);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &invalid_in), error!(EFAULT));
+
+            // 3. Multi-chunk async IN URB where chunk 1 succeeds and chunk 2 fails with EPIPE
+            // preserves actual_length and data from chunk 1.
+            let large_buf = map_test_buffer(current_task, 73_728);
+            {
+                let mut scripted = mock.bulk_in_scripted_packets.lock();
+                scripted.push_back((vec![0x33u8; 65_536], zx::sys::ZX_OK));
+                scripted.push_back((Vec::new(), zx::sys::ZX_ERR_IO_REFUSED));
+            }
+            let multi_in = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, large_buf, 70_000);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &multi_in), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            let reaped_multi = read_urb(current_task, buffers.urb);
+            assert_eq!(reaped_multi.status, status_of(errno!(EPIPE)));
+            assert_eq!(reaped_multi.actual_length, 65_536);
+            assert_eq!(read_bytes::<4>(current_task, large_buf), [0x33; 4]);
+
+            // 4. Control URB on a second file description discarded while an earlier control
+            // transfer holds the device control slot wakes immediately from
+            // `ControlTransferSlot::acquire` without hanging behind the stuck control transfer.
+            mock.hold_ctrl_transfers.store(true, Ordering::SeqCst);
+            let file2 = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let ctrl0 = urb_buffers_at(page);
+            let ctrl1 = UrbBuffers {
+                urb: (page + 64usize).unwrap(),
+                reap_arg: ctrl0.reap_arg,
+                data: (page + 512usize).unwrap(),
+            };
+            assert_eq!(submit_test_control_urb(current_task, &file, &ctrl0, 1), Ok(SUCCESS));
+            mock.ctrl_held.wait_signaled();
+            assert_eq!(submit_test_control_urb(current_task, &file2, &ctrl1, 2), Ok(SUCCESS));
+            assert_eq!(discard_urb(current_task, &file, ctrl0.urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, ctrl0.reap_arg, false), Ok(ctrl0.urb));
+            // ctrl1's worker on `file2` is blocked in `ControlTransferSlot::acquire` waiting for
+            // ctrl0's FIDL call; discarding ctrl1 wakes it via `UrbCancellation::wake`.
+            wait_until("ctrl1 waiting for control transfer slot", || {
+                device.control_transfer_waiters() == 1
+            });
+            assert_eq!(discard_urb(current_task, &file2, ctrl1.urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file2, ctrl1.reap_arg, false), Ok(ctrl1.urb));
+            mock.hold_ctrl_transfers.store(false, Ordering::SeqCst);
+            for responder in mock.held_ctrl_responders.lock().drain(..) {
+                let _ = responder.send(Ok(&[1, 2, 3]));
+            }
+            wait_until("release of control URB memory", || device.memory_used() == 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clear_halt_reset_endpoint_with_queued_urbs_and_bulk() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = |i: usize| -> UserAddress { (page + (1024 + i * 64)).unwrap() };
+            let reap_arg = (page + 2048usize).unwrap();
+            let urb1 = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr(1), 4);
+            let urb2 = UsbdevfsUrbHeader {
+                flags: USBDEVFS_URB_BULK_CONTINUATION,
+                ..urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr(2), 4)
+            };
+
+            // A synchronous USBDEVFS_BULK is in flight on EP1_IN; URB 1 and continuation URB 2
+            // are submitted behind it, so URB 1's worker waits in `acquire_transfer`.
+            let file_for_bulk = Arc::clone(&file);
+            let sync_bulk = spawn_kernel_thread(current_task, move |task| {
+                let (arg, data) = map_test_buffers(task);
+                bulk(task, &file_for_bulk, arg, EP1_IN, 4, 0, data)
+            });
+            wait_until("the first IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
+            assert_eq!(submit_urb(current_task, &file, urb_addr(1), &urb1), Ok(SUCCESS));
+            assert_eq!(submit_urb(current_task, &file, urb_addr(2), &urb2), Ok(SUCCESS));
+            wait_until("queued URB waiting for transfer slot", || {
+                device.endpoint_transfer_waiters(EP1_IN) == 1
+            });
+
+            // When reset_endpoint succeeds, clear_halt cancels the in-flight request (sync_bulk
+            // fails with ESHUTDOWN), while URB 1 waiting in `acquire_transfer` and continuation
+            // URB 2 wait for the restart and succeed without ESHUTDOWN/ECONNRESET.
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            assert_eq!(clear_halt(current_task, &file, reap_arg, u32::from(EP1_IN)), Ok(SUCCESS));
+            assert_eq!(sync_bulk.recv().unwrap(), error!(ESHUTDOWN));
+
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(1)));
+            let reaped1 = read_urb(current_task, urb_addr(1));
+            assert_eq!(reaped1.status, 0);
+            assert_eq!(reaped1.actual_length, DEFAULT_IN_DATA.len() as i32);
+
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(2)));
+            let reaped2 = read_urb(current_task, urb_addr(2));
+            assert_eq!(reaped2.status, 0);
+            assert_eq!(reaped2.actual_length, DEFAULT_IN_DATA.len() as i32);
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clear_halt_reconnects_closed_endpoint_for_queued_and_racing_urbs() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let page = map_test_page(current_task);
+            let urb_addr = |i: usize| -> UserAddress { (page + i * 64).unwrap() };
+            let data_addr = |i: usize| -> UserAddress { (page + (1024 + i * 64)).unwrap() };
+            let reap_arg = (page + 2048usize).unwrap();
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, data_addr(0), 4);
+
+            // Case 1: The driver closes the endpoint channel when CancelAll runs while URB 0 is
+            // in flight and URB 1 is queued behind it.
+            mock.reset_endpoint_status.store(zx::sys::ZX_ERR_NOT_SUPPORTED, Ordering::Relaxed);
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            mock.drop_endpoint_on_cancel.store(true, Ordering::SeqCst);
+            assert_eq!(submit_urb(current_task, &file, urb_addr(0), &urb), Ok(SUCCESS));
+            wait_until("the first IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
+            assert_eq!(submit_urb(current_task, &file, urb_addr(1), &urb), Ok(SUCCESS));
+
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            assert_eq!(clear_halt(current_task, &file, reap_arg, u32::from(EP1_IN)), Ok(SUCCESS));
+            assert_eq!(mock.connect_count.load(Ordering::SeqCst), 2);
+
+            // URB 0 fails from the channel closure, while queued URB 1 runs on the reconnected
+            // endpoint client and succeeds.
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(0)));
+            assert_ne!(read_urb(current_task, urb_addr(0)).status, 0);
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(1)));
+            let reaped1 = read_urb(current_task, urb_addr(1));
+            assert_eq!(reaped1.status, 0);
+            assert_eq!(reaped1.actual_length, DEFAULT_IN_DATA.len() as i32);
+
+            // Case 2: When reset_endpoint returns ZX_ERR_NOT_SUPPORTED and the driver closes the
+            // endpoint channel on enable_endpoint(false), clear_halt connects a fresh client and
+            // queued URB 1 succeeds on the new client.
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            mock.reset_endpoint_status.store(zx::sys::ZX_ERR_NOT_SUPPORTED, Ordering::Relaxed);
+            mock.close_endpoint_on_disable.store(true, Ordering::SeqCst);
+            assert_eq!(submit_urb(current_task, &file, urb_addr(0), &urb), Ok(SUCCESS));
+            wait_until("the third IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 3
+            });
+            assert_eq!(submit_urb(current_task, &file, urb_addr(1), &urb), Ok(SUCCESS));
+
+            mock.hold_in_requests.store(false, Ordering::SeqCst);
+            assert_eq!(clear_halt(current_task, &file, reap_arg, u32::from(EP1_IN)), Ok(SUCCESS));
+            assert_eq!(mock.connect_count.load(Ordering::SeqCst), 3);
+
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(0)));
+            assert_eq!(read_urb(current_task, urb_addr(0)).status, status_of(errno!(ESHUTDOWN)));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, true), Ok(urb_addr(1)));
+            let reaped1_case2 = read_urb(current_task, urb_addr(1));
+            assert_eq!(reaped1_case2.status, 0);
+            assert_eq!(reaped1_case2.actual_length, DEFAULT_IN_DATA.len() as i32);
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reapurb_overflow_checks_before_modifying_user_memory() {
+        run_with_mock_device(urb_test_config(), |current_task, _device, _mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let dev_file = file.downcast_file::<device::UsbDeviceFile>().unwrap();
+
+            // Map a page above 4 GiB so the URB address does not fit in a 32-bit pointer.
+            let high_page = do_mmap(
+                current_task,
+                UserAddress::from(0x1_0000_0000u64),
+                *PAGE_SIZE as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE | starnix_uapi::MAP_FIXED,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .unwrap();
+            let buffers = urb_buffers_at(high_page);
+            current_task.write_memory(buffers.data, &[0xaau8; 4]).unwrap();
+            let urb = UsbdevfsUrbHeader {
+                status: -999,
+                actual_length: -123,
+                ..urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 4)
+            };
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("completed URB ready to reap", || {
+                file.ops().query_events(&file, current_task).unwrap().contains(FdEvents::POLLOUT)
+            });
+
+            // A 32-bit reap on a >32-bit URB address must fail with EOVERFLOW before modifying
+            // the user data buffer or URB header.
+            assert_eq!(
+                dev_file.reap_urb(current_task, buffers.reap_arg.into(), true, false),
+                error!(EOVERFLOW)
+            );
+            assert_eq!(read_bytes::<4>(current_task, buffers.data), [0xaau8; 4]);
+            let untouched = read_urb(current_task, buffers.urb);
+            assert_eq!(untouched.status, -999);
+            assert_eq!(untouched.actual_length, -123);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_submiturb_revalidates_endpoint_across_set_interface_alt_switch() {
+        // Interface 0 alt 0 has EP2_OUT as XFER_BULK; alt 1 has EP2_OUT as XFER_INT.
+        let config = build_config(
+            1,
+            &[alt(0, 0, vec![(EP2_OUT, XFER_BULK, 64)]), alt(0, 1, vec![(EP2_OUT, XFER_INT, 64)])],
+        );
+        run_with_mock_device(config, |current_task, device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+
+            // Enable EP2_OUT in alt 0 first, then switch interface 0 to alt 1 right after
+            // `prepare_urb` releases the device state lock and copies the user buffer.
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP2_OUT, buffers.data, 4);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+
+            let file_for_hook = Arc::clone(&file);
+            let arg_for_hook = buffers.reap_arg;
+            device.state.lock().on_urb_prepared = Some(Box::new(move |task| {
+                assert_eq!(set_interface(task, &file_for_hook, arg_for_hook, 0, 1), Ok(SUCCESS));
+            }));
+
+            // In alt 1, EP2_OUT is an interrupt endpoint with a new endpoint client; the bulk
+            // URB prepared against alt 0's ParsedEndpoint must be rejected during post-copy
+            // re-validation.
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), error!(EINVAL));
+            assert_eq!(mock.invalid_queue_while_disabled.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_submiturb_revalidates_endpoint_across_clear_halt_fallback() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 4);
+
+            // Simulate non-halted clear_halt fallback that disables the endpoint while no URBs
+            // are pending yet.
+            mock.reset_endpoint_status.store(zx::sys::ZX_ERR_NOT_SUPPORTED, Ordering::Relaxed);
+            let file_for_hook = Arc::clone(&file);
+            let reap_arg = buffers.reap_arg;
+            device.state.lock().on_urb_prepared = Some(Box::new(move |task| {
+                assert_eq!(
+                    clear_halt(task, &file_for_hook, reap_arg, u32::from(EP1_IN)),
+                    Ok(SUCCESS)
+                );
+            }));
+
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            assert_eq!(reap_urb(current_task, &file, buffers.reap_arg, true), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_acquire_transfer_does_not_steal_wake_from_wait_for_completion() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            mock.hold_in_requests.store(true, Ordering::SeqCst);
+            mock.cancel_all_status.store(zx::sys::ZX_ERR_IO, Ordering::SeqCst);
+
+            let file = open_device(current_task, DEV_NUM);
+            let file_for_bulk = Arc::clone(&file);
+            let sync_bulk = spawn_kernel_thread(current_task, move |task| {
+                let (arg, data) = map_test_buffers(task);
+                bulk(task, &file_for_bulk, arg, EP1_IN, 4, 0, data)
+            });
+            wait_until("the sync bulk IN request", || {
+                mock.bulk_in_queue_count.load(Ordering::SeqCst) == 1
+            });
+
+            // Contender waits in acquire_transfer on EP1_IN.
+            let buffers = map_urb_buffers(current_task);
+            let urb = urb_header(USBDEVFS_URB_TYPE_BULK, EP1_IN, buffers.data, 4);
+            assert_eq!(submit_urb(current_task, &file, buffers.urb, &urb), Ok(SUCCESS));
+            wait_until("contender waiting in acquire_transfer", || {
+                device.endpoint_transfer_waiters(EP1_IN) == 1
+            });
+
+            // Resetting the device triggers cancel_all. CancelAll returns ZX_ERR_IO without
+            // completions, so the sync bulk relies on self.wake. Since acquire_transfer no longer
+            // waits on or clears self.wake, sync_bulk receives the wake signal and unblocks with
+            // ESHUTDOWN promptly rather than hanging forever.
+            let reap_arg = (buffers.urb + 128usize).unwrap();
+            assert_eq!(ioctl_no_arg(current_task, &file, USBDEVFS_RESET), Ok(SUCCESS));
+            assert_eq!(sync_bulk.recv().unwrap(), error!(ESHUTDOWN));
+            assert_eq!(reap_urb(current_task, &file, reap_arg, false), Ok(buffers.urb));
+            assert_eq!(read_urb(current_task, buffers.urb).status, status_of(errno!(ENOENT)));
+            assert_eq!(device.memory_used(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_restart_endpoint_without_proxy_does_not_leave_endpoint_restarting() {
+        run_with_mock_device(urb_test_config(), |current_task, device, mock| {
+            let file = open_device(current_task, DEV_NUM);
+            let (arg, data) = map_test_buffers(current_task);
+
+            // Connect EP1_IN, then test `restart_endpoint` when the device has no proxy.
+            assert_eq!(bulk(current_task, &file, arg, EP1_IN, 4, 1000, data), Ok(4.into()));
+            assert_eq!(
+                device.restart_endpoint_without_proxy_for_test(EP1_IN),
+                (error!(ENODEV), false)
+            );
+
+            // Subsequent transfers on EP1_IN must still complete instead of hanging forever in
+            // `acquire_transfer` because `state.restarting` was left set.
+            assert_eq!(bulk(current_task, &file, arg, EP1_IN, 4, 1000, data), Ok(4.into()));
+            assert_eq!(mock.bulk_in_queue_count.load(Ordering::SeqCst), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_usbfs_usb_virtual_bus_end_to_end() {
+        let builder = RealmBuilder::new().await.unwrap();
+        let exposes = vec![
+            Capability::service::<fusb_peripheral::ServiceMarker>().into(),
+            Capability::service::<fvirtualbustest::ExpectBusTestServiceMarker>().into(),
+            Capability::service::<fhardware_usb::UsbServiceMarker>().into(),
+        ];
+        let args = fdt::RealmArgs {
+            root_driver: Some("fuchsia-boot:///dtr#meta/usb-virtual-bus.cm".to_string()),
+            ..Default::default()
+        };
+        builder
+            .driver_test_realm_setup(Options2::new().driver_exposes(exposes), args)
+            .await
+            .unwrap();
+        let realm = builder.build().await.unwrap();
+        realm.wait_for_bootup().await.unwrap();
+
+        let dev = realm.driver_test_realm_connect_to_dev().unwrap();
+        let virtual_bus = device_watcher::recursive_wait_and_open::<fusb_vbus::BusMarker>(
+            &dev,
+            "usb-virtual-bus",
+        )
+        .await
+        .unwrap();
+        assert_eq!(virtual_bus.enable().await.unwrap(), zx::sys::ZX_OK);
+
+        let peripheral =
+            Service::open_from_dir(realm.root.get_exposed_dir(), fusb_peripheral::ServiceMarker)
+                .unwrap()
+                .watch_for_any()
+                .await
+                .unwrap()
+                .connect_to_device()
+                .unwrap();
+
+        // Clear any initial peripheral functions and wait for FunctionsCleared.
+        {
+            let (events_client, mut events_stream) =
+                fidl::endpoints::create_request_stream::<fusb_peripheral::EventsMarker>();
+            peripheral.set_state_change_listener(events_client).unwrap();
+            peripheral.clear_functions().await.unwrap();
+            while let Some(Ok(req)) = events_stream.next().await {
+                if let fusb_peripheral::EventsRequest::FunctionsCleared { control_handle } = req {
+                    control_handle.shutdown();
+                    break;
+                }
+            }
+        }
+
+        // Configure the peripheral device with virtual-bus-tester-function (USB_CLASS_VENDOR = 0xFF).
+        {
+            let (events_client, mut events_stream) =
+                fidl::endpoints::create_request_stream::<fusb_peripheral::EventsMarker>();
+            peripheral.set_state_change_listener(events_client).unwrap();
+            let device_desc = fusb_peripheral::DeviceDescriptor {
+                bcd_usb: 0x0200,
+                b_device_class: 0,
+                b_device_sub_class: 0,
+                b_device_protocol: 0,
+                b_max_packet_size0: 64,
+                id_vendor: 0x18d1,
+                id_product: 0x0002,
+                bcd_device: 0x0100,
+                manufacturer: "Google".to_string(),
+                product: "USB Virtual Bus Virtual Device".to_string(),
+                serial: "ebfd5ad49d2a".to_string(),
+                b_num_configurations: 1,
+            };
+            let function = fusb_peripheral::FunctionDescriptor {
+                interface_class: 0xff, // USB_CLASS_VENDOR
+                interface_subclass: 0,
+                interface_protocol: 0,
+            };
+            peripheral.set_configuration(&device_desc, &[vec![function]]).await.unwrap().unwrap();
+            while let Some(Ok(req)) = events_stream.next().await {
+                if let fusb_peripheral::EventsRequest::FunctionRegistered { responder } = req {
+                    let _ = responder.send();
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(virtual_bus.connect().await.unwrap(), zx::sys::ZX_OK);
+
+        let expect_bus_test = Service::open_from_dir(
+            realm.root.get_exposed_dir(),
+            fvirtualbustest::ExpectBusTestServiceMarker,
+        )
+        .unwrap()
+        .watch_for_any()
+        .await
+        .unwrap()
+        .connect_to_device()
+        .unwrap();
+
+        let usb_service =
+            Service::open_from_dir(realm.root.get_exposed_dir(), fhardware_usb::UsbServiceMarker)
+                .unwrap();
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+                let manager = usbfs_init(kernel).expect("usbfs_init failed");
+
+                let kernel_for_watcher = Arc::clone(kernel);
+                let manager_for_watcher = manager.clone();
+                let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+                let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+                kernel.kthreads.spawn_future(
+                    move || async move {
+                        let _ = futures::future::Abortable::new(
+                            watch_usb_devices_from_service(
+                                kernel_for_watcher,
+                                manager_for_watcher,
+                                usb_service,
+                            ),
+                            abort_registration,
+                        )
+                        .await;
+                        let _ = done_tx.send(());
+                    },
+                    "test_usbfs_virtual_bus_watcher",
+                );
+
+                // Wait for watch_usb_devices_from_service to discover and register /dev/bus/usb/001/002.
+                let open = |path: &str| {
+                    open_dev_node(current_task, path.as_bytes().into(), OpenFlags::RDWR)
+                };
+                wait_until_async("/dev/bus/usb/001/002", || open("bus/usb/001/002").is_ok()).await;
+                let file = open("bus/usb/001/002").unwrap();
+
+                // Verify devtmpfs node bus/usb/001/002 was created with expected major and minor
+                assert_eq!(file.name.entry.node.info().rdev.major(), USB_DEVICE_MAJOR);
+                assert_eq!(file.name.entry.node.info().rdev.minor(), 1);
+
+                // 1. Read raw descriptors from usbfs and verify VID/PID + extract endpoint addresses.
+                let mut output_buf = VecOutputBuffer::new(256);
+                let bytes_read = file.ops().read(&file, current_task, 0, &mut output_buf).unwrap();
+                let raw_desc = Vec::from(output_buf);
+                assert_eq!(bytes_read, raw_desc.len());
+                assert!(raw_desc.len() >= 18 + 9 + 9 + 7 + 7);
+                let parsed_dev_desc =
+                    usb_device_descriptor::read_from_bytes(&raw_desc[0..18]).unwrap();
+                assert_eq!(u16::from_le(parsed_dev_desc.idVendor), 0x18d1);
+                assert_eq!(u16::from_le(parsed_dev_desc.idProduct), 0x0002);
+
+                let mut bulk_out_ep: Option<u8> = None;
+                let mut bulk_in_ep: Option<u8> = None;
+                let mut pos = USB_DT_DEVICE_SIZE as usize;
+                while pos + 2 <= raw_desc.len() {
+                    let length = raw_desc[pos] as usize;
+                    let descriptor_type = raw_desc[pos + 1];
+                    if length < 2 || pos + length > raw_desc.len() {
+                        break;
+                    }
+                    if u32::from(descriptor_type) == USB_DT_ENDPOINT
+                        && length >= USB_DT_ENDPOINT_SIZE as usize
+                    {
+                        let ep_addr = raw_desc[pos + 2];
+                        if (u32::from(ep_addr) & USB_DIR_IN) != 0 {
+                            bulk_in_ep = Some(ep_addr);
+                        } else {
+                            bulk_out_ep = Some(ep_addr);
+                        }
+                    }
+                    pos += length;
+                }
+                let bulk_out_ep = bulk_out_ep.expect("bulk OUT endpoint descriptor present");
+                let bulk_in_ep = bulk_in_ep.expect("bulk IN endpoint descriptor present");
+
+                let page_addr = map_test_page(current_task);
+                let arg_addr = page_addr;
+                let data_addr = (page_addr + 256usize).unwrap();
+
+                // 2. Claim interface 0 via USBDEVFS_DISCONNECT_CLAIM.
+                let disconnect_claim_arg = usbdevfs_disconnect_claim::default();
+                current_task.write_object(UserRef::new(arg_addr), &disconnect_claim_arg).unwrap();
+                file.ops()
+                    .ioctl(&file, current_task, USBDEVFS_DISCONNECT_CLAIM, arg_addr.into())
+                    .unwrap();
+
+                // 3. USBDEVFS_CONTROL (OUT and IN) over usb-virtual-bus to virtual-bus-tester-function.
+                let expect_ctrl_out_fut = expect_bus_test.expect_control(false, &[]);
+                expect_bus_test.sync().await.unwrap();
+                let ctrl_out_payload = [0x10u8, 0x20, 0x30, 0x40, 0x50];
+                current_task.write_memory(data_addr, &ctrl_out_payload).unwrap();
+                let ctrl_out = usbdevfs_ctrltransfer {
+                    bRequestType: 0x01,
+                    bRequest: 0xff,
+                    wValue: 0x000a,
+                    wIndex: 0,
+                    wLength: ctrl_out_payload.len() as u16,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &ctrl_out).unwrap();
+                let result = file
+                    .ops()
+                    .ioctl(&file, current_task, USBDEVFS_CONTROL, arg_addr.into())
+                    .unwrap();
+                assert_eq!(result, ctrl_out_payload.len().into());
+                let received_ctrl_out = expect_ctrl_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_ctrl_out, ctrl_out_payload);
+
+                let expected_ctrl_in = vec![0xa1u8, 0xb2, 0xc3];
+                let expect_ctrl_in_fut = expect_bus_test.expect_control(true, &expected_ctrl_in);
+                expect_bus_test.sync().await.unwrap();
+                let ctrl_in = usbdevfs_ctrltransfer {
+                    bRequestType: 0x81,
+                    bRequest: 0xff,
+                    wValue: 0x000a,
+                    wIndex: 0,
+                    wLength: expected_ctrl_in.len() as u16,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &ctrl_in).unwrap();
+                let result = file
+                    .ops()
+                    .ioctl(&file, current_task, USBDEVFS_CONTROL, arg_addr.into())
+                    .unwrap();
+                assert_eq!(result, expected_ctrl_in.len().into());
+                assert_eq!(
+                    current_task.read_memory_to_vec(data_addr, expected_ctrl_in.len()).unwrap(),
+                    expected_ctrl_in
+                );
+                expect_ctrl_in_fut.await.unwrap().unwrap();
+
+                // 4. USBDEVFS_BULK (OUT and IN) over ConnectToEndpoint on usb-virtual-bus.
+                let expect_out_fut = expect_bus_test.expect_out();
+                expect_bus_test.sync().await.unwrap();
+                let bulk_out_payload = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+                current_task.write_memory(data_addr, &bulk_out_payload).unwrap();
+                let bulk_out = usbdevfs_bulktransfer {
+                    ep: bulk_out_ep as u32,
+                    len: bulk_out_payload.len() as u32,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &bulk_out).unwrap();
+                let result =
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()).unwrap();
+                assert_eq!(result, bulk_out_payload.len().into());
+                let received_bulk_out = expect_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_bulk_out, bulk_out_payload);
+
+                // Test Zero-Length Packet (ZLP) bulk OUT transfer
+                let expect_zlp_out_fut = expect_bus_test.expect_out();
+                expect_bus_test.sync().await.unwrap();
+                let zlp_bulk_out = usbdevfs_bulktransfer {
+                    ep: bulk_out_ep as u32,
+                    len: 0,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &zlp_bulk_out).unwrap();
+                let result =
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()).unwrap();
+                assert_eq!(result, 0.into());
+                let received_zlp_out = expect_zlp_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_zlp_out, Vec::<u8>::new());
+
+                let expected_bulk_in = vec![0xdeu8, 0xad, 0xbe, 0xef, 0x42];
+                let expect_in_fut = expect_bus_test.expect_in(&expected_bulk_in);
+                expect_bus_test.sync().await.unwrap();
+                let bulk_in = usbdevfs_bulktransfer {
+                    ep: bulk_in_ep as u32,
+                    len: expected_bulk_in.len() as u32,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &bulk_in).unwrap();
+                let result =
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()).unwrap();
+                assert_eq!(result, expected_bulk_in.len().into());
+                assert_eq!(
+                    current_task.read_memory_to_vec(data_addr, expected_bulk_in.len()).unwrap(),
+                    expected_bulk_in
+                );
+                let actual_in = expect_in_fut.await.unwrap().unwrap();
+                assert_eq!(actual_in, expected_bulk_in.len() as u64);
+
+                // 5. USBDEVFS_SUBMITURB + USBDEVFS_REAPURB over ConnectToEndpoint on usb-virtual-bus.
+                let expect_urb_out_fut = expect_bus_test.expect_out();
+                expect_bus_test.sync().await.unwrap();
+                let urb_out_payload = [0xcau8, 0xfe, 0xba, 0xbe];
+                current_task.write_memory(data_addr, &urb_out_payload).unwrap();
+                let urb_out = UsbdevfsUrbHeader {
+                    type_: USBDEVFS_URB_TYPE_BULK as u8,
+                    endpoint: bulk_out_ep,
+                    buffer: data_addr.ptr() as u64,
+                    buffer_length: urb_out_payload.len() as i32,
+                    ..Default::default()
+                };
+                current_task.write_object(UserRef::new(arg_addr), &urb_out).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_SUBMITURB, arg_addr.into()).unwrap();
+                let reap_addr = (page_addr + 512usize).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_REAPURB, reap_addr.into()).unwrap();
+                let reaped_ptr: u64 = current_task.read_object(UserRef::new(reap_addr)).unwrap();
+                assert_eq!(reaped_ptr, arg_addr.ptr() as u64);
+                let received_urb_out = expect_urb_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_urb_out, urb_out_payload);
+
+                let expected_urb_in = vec![0x55u8, 0x66, 0x77, 0x88, 0x99, 0xaa];
+                let expect_urb_in_fut = expect_bus_test.expect_in(&expected_urb_in);
+                expect_bus_test.sync().await.unwrap();
+                let urb_in = UsbdevfsUrbHeader {
+                    type_: USBDEVFS_URB_TYPE_BULK as u8,
+                    endpoint: bulk_in_ep,
+                    buffer: data_addr.ptr() as u64,
+                    buffer_length: expected_urb_in.len() as i32,
+                    ..Default::default()
+                };
+                current_task.write_object(UserRef::new(arg_addr), &urb_in).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_SUBMITURB, arg_addr.into()).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_REAPURB, reap_addr.into()).unwrap();
+                let updated_urb: UsbdevfsUrbHeader =
+                    current_task.read_object(UserRef::new(arg_addr)).unwrap();
+                assert_eq!(updated_urb.actual_length, expected_urb_in.len() as i32);
+                assert_eq!(
+                    current_task.read_memory_to_vec(data_addr, expected_urb_in.len()).unwrap(),
+                    expected_urb_in
+                );
+                let actual_urb_in = expect_urb_in_fut.await.unwrap().unwrap();
+                assert_eq!(actual_urb_in, expected_urb_in.len() as u64);
+
+                // 6. USBDEVFS_DISCARDURB and USBDEVFS_RESET of in-flight bulk IN URBs, which the
+                // virtual-bus-tester-function never completes, then USBDEVFS_CLEAR_HALT followed
+                // immediately by USBDEVFS_BULK on both OUT and IN endpoints.
+                let pending_urb_in = UsbdevfsUrbHeader {
+                    type_: USBDEVFS_URB_TYPE_BULK as u8,
+                    endpoint: bulk_in_ep,
+                    buffer: data_addr.ptr() as u64,
+                    buffer_length: 64,
+                    ..Default::default()
+                };
+                let killed_status = -(errno!(ENOENT).code.error_code() as i32);
+                current_task.write_object(UserRef::new(arg_addr), &pending_urb_in).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_SUBMITURB, arg_addr.into()).unwrap();
+                file.ops()
+                    .ioctl(&file, current_task, USBDEVFS_DISCARDURB, arg_addr.into())
+                    .unwrap();
+                assert_eq!(
+                    file.ops().ioctl(&file, current_task, USBDEVFS_DISCARDURB, arg_addr.into()),
+                    error!(EINVAL)
+                );
+                file.ops().ioctl(&file, current_task, USBDEVFS_REAPURB, reap_addr.into()).unwrap();
+                let reaped_ptr: u64 = current_task.read_object(UserRef::new(reap_addr)).unwrap();
+                assert_eq!(reaped_ptr, arg_addr.ptr() as u64);
+                let reaped_urb: UsbdevfsUrbHeader =
+                    current_task.read_object(UserRef::new(arg_addr)).unwrap();
+                assert_eq!(reaped_urb.status, killed_status, "Discarded URB must be killed");
+
+                current_task.write_object(UserRef::new(arg_addr), &pending_urb_in).unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_SUBMITURB, arg_addr.into()).unwrap();
+                file.ops()
+                    .ioctl(&file, current_task, USBDEVFS_RESET, UserAddress::NULL.into())
+                    .unwrap();
+                file.ops().ioctl(&file, current_task, USBDEVFS_REAPURB, reap_addr.into()).unwrap();
+                let reaped_urb: UsbdevfsUrbHeader =
+                    current_task.read_object(UserRef::new(arg_addr)).unwrap();
+                assert_eq!(reaped_urb.status, killed_status, "Reset must kill pending URBs");
+
+                let clear_halt_ep: u32 = bulk_in_ep as u32;
+                current_task.write_object(UserRef::new(arg_addr), &clear_halt_ep).unwrap();
+                file.ops()
+                    .ioctl(&file, current_task, USBDEVFS_CLEAR_HALT, arg_addr.into())
+                    .unwrap();
+
+                let expect_post_reset_out_fut = expect_bus_test.expect_out();
+                let expected_post_reset_in = vec![0xaau8, 0xbb, 0xcc, 0xdd];
+                let expect_post_reset_in_fut = expect_bus_test.expect_in(&expected_post_reset_in);
+                expect_bus_test.sync().await.unwrap();
+
+                let post_reset_out_payload = [0x11u8, 0x22, 0x33, 0x44];
+                current_task.write_memory(data_addr, &post_reset_out_payload).unwrap();
+                let post_reset_bulk_out = usbdevfs_bulktransfer {
+                    ep: bulk_out_ep as u32,
+                    len: post_reset_out_payload.len() as u32,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &post_reset_bulk_out).unwrap();
+                let result =
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()).unwrap();
+                assert_eq!(result, post_reset_out_payload.len().into());
+                let received_post_reset_out = expect_post_reset_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_post_reset_out, post_reset_out_payload);
+
+                let post_reset_bulk_in = usbdevfs_bulktransfer {
+                    ep: bulk_in_ep as u32,
+                    len: expected_post_reset_in.len() as u32,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &post_reset_bulk_in).unwrap();
+                let result =
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()).unwrap();
+                assert_eq!(result, expected_post_reset_in.len().into());
+                assert_eq!(
+                    current_task
+                        .read_memory_to_vec(data_addr, expected_post_reset_in.len())
+                        .unwrap(),
+                    expected_post_reset_in
+                );
+                let actual_post_reset_in = expect_post_reset_in_fut.await.unwrap().unwrap();
+                assert_eq!(actual_post_reset_in, expected_post_reset_in.len() as u64);
+
+                // 7. Simulate USB device unplug while usbfs file and Endpoint channels are still open.
+                assert_eq!(virtual_bus.disconnect().await.unwrap(), zx::sys::ZX_OK);
+                wait_until_async("removal of /dev/bus/usb/001/002", || {
+                    open("bus/usb/001/002").is_err()
+                })
+                .await;
+
+                // Verify ioctl on the open file handle after physical disconnect returns ENODEV.
+                assert_eq!(
+                    file.ops().ioctl(&file, current_task, USBDEVFS_BULK, arg_addr.into()),
+                    error!(ENODEV)
+                );
+                drop(file);
+
+                // 8. Simulate a second attach cycle and verify re-enumeration and bulk I/O.
+                assert_eq!(virtual_bus.connect().await.unwrap(), zx::sys::ZX_OK);
+                wait_until_async("/dev/bus/usb/001/003", || open("bus/usb/001/003").is_ok()).await;
+                let file2 = open("bus/usb/001/003").unwrap();
+                assert_eq!(file2.name.entry.node.info().rdev.major(), USB_DEVICE_MAJOR);
+                assert_eq!(file2.name.entry.node.info().rdev.minor(), 2);
+
+                current_task.write_object(UserRef::new(arg_addr), &disconnect_claim_arg).unwrap();
+                file2
+                    .ops()
+                    .ioctl(&file2, current_task, USBDEVFS_DISCONNECT_CLAIM, arg_addr.into())
+                    .unwrap();
+
+                let expect_replug_out_fut = expect_bus_test.expect_out();
+                expect_bus_test.sync().await.unwrap();
+                let replug_payload = [0x99u8, 0x88, 0x77, 0x66];
+                current_task.write_memory(data_addr, &replug_payload).unwrap();
+                let replug_bulk_out = usbdevfs_bulktransfer {
+                    ep: bulk_out_ep as u32,
+                    len: replug_payload.len() as u32,
+                    timeout: 5000,
+                    __bindgen_padding_0: [0; 4],
+                    data: uaddr { addr: data_addr.ptr() as u64 },
+                };
+                current_task.write_object(UserRef::new(arg_addr), &replug_bulk_out).unwrap();
+                let result = file2
+                    .ops()
+                    .ioctl(&file2, current_task, USBDEVFS_BULK, arg_addr.into())
+                    .unwrap();
+                assert_eq!(result, replug_payload.len().into());
+                let received_replug_out = expect_replug_out_fut.await.unwrap().unwrap();
+                assert_eq!(received_replug_out, replug_payload);
+                drop(file2);
+
+                // Disconnect second attach and wait for /dev/bus/usb/001/003 removal.
+                assert_eq!(virtual_bus.disconnect().await.unwrap(), zx::sys::ZX_OK);
+                wait_until_async("removal of /dev/bus/usb/001/003", || {
+                    open("bus/usb/001/003").is_err()
+                })
+                .await;
+
+                // Cleanly tear down virtual-bus peripheral functions before realm exit.
+                let (events_client, mut events_stream) =
+                    fidl::endpoints::create_request_stream::<fusb_peripheral::EventsMarker>();
+                peripheral.set_state_change_listener(events_client).unwrap();
+                peripheral.clear_functions().await.unwrap();
+                while let Some(Ok(req)) = events_stream.next().await {
+                    if let fusb_peripheral::EventsRequest::FunctionsCleared { control_handle } = req
+                    {
+                        control_handle.shutdown();
+                        break;
+                    }
+                }
+
+                // Stop the device watcher task and await its completion before disabling the bus.
+                abort_handle.abort();
+                let _ = done_rx.await;
+
+                assert_eq!(virtual_bus.disable().await.unwrap(), zx::sys::ZX_OK);
+                realm.destroy().await.expect("Failed to destroy the test realm");
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
         .await;
     }
 }
