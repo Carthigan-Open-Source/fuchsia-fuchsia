@@ -11,15 +11,15 @@ struct CustomSizeClassConfig {
   static const uptr NumBits = 7;
   static const uptr MinSizeLog = 4;
   static const uptr MidSizeLog = 7;
-  static const uptr MaxSizeLog = 16;
+  static const uptr MaxSizeLog = 17;
   static const u16 MaxNumCachedHint = 12;
   static const uptr MaxBytesCachedLog = 10;
 
   static constexpr uptr Classes[] = {
-      32,   48,   64,   80,   96,   112,   128,   144,   160,   192,   208,
-      224,  240,  256,  272,  320,  352,   384,   400,   448,   544,   576,
-      672,  784,  864,  1040, 1184, 1744,  2160,  2672,  3248,  3760,  4176,
-      5008, 6160, 7248, 8336, 9616, 12432, 16656, 18704, 25360, 29200, 65552,
+      32,   48,   64,   80,   96,    112,   128,   144,   160,   192,   208,
+      224,  240,  256,  272,  320,   352,   384,   400,   448,   544,   576,
+      672,  784,  864,  1040, 1184,  1744,  2160,  2672,  3760,  4176,  5008,
+      6160, 7248, 8336, 9616, 12432, 16656, 18704, 25360, 29200, 67600, 131088,
   };
   static const uptr SizeDelta = Chunk::getHeaderSize();
 };
