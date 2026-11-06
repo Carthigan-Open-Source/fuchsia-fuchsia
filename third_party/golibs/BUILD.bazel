@@ -33,6 +33,7 @@ go_library(
         "//third_party/golibs/vendor/golang.org/x/crypto/ssh",
         "//third_party/golibs/vendor/golang.org/x/exp/maps",
         "//third_party/golibs/vendor/golang.org/x/exp/slices",
+        "//third_party/golibs/vendor/golang.org/x/net/dns/dnsmessage",
         "//third_party/golibs/vendor/golang.org/x/net/ipv4",
         "//third_party/golibs/vendor/golang.org/x/net/ipv6",
         "//third_party/golibs/vendor/golang.org/x/sync/errgroup",
@@ -163,6 +164,11 @@ alias(
 alias(
     name = "golang.org/x/exp/slices",
     actual = "//third_party/golibs/vendor/golang.org/x/exp/slices",
+)
+
+alias(
+    name = "golang.org/x/net/dns/dnsmessage",
+    actual = "//third_party/golibs/vendor/golang.org/x/net/dns/dnsmessage",
 )
 
 alias(

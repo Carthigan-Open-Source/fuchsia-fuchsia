@@ -346,6 +346,14 @@ pub struct HostConfig {
     #[serde(default)]
     pub internet: bool,
 
+    /// Guest forwarding rules (`guestfwd=...`) for SLiRP user-mode networking.
+    #[serde(default)]
+    pub guestfwd: Vec<String>,
+
+    /// Host TCP address (`host:port`) for a companion `-netdev socket` attached to `hubid=0`.
+    #[serde(default)]
+    pub netdev_socket: Option<String>,
+
     /// Indicates the operating system the host system is running.
     pub os: OperatingSystem,
 

@@ -145,6 +145,8 @@ async fn apply_command_line_options(
     emu_config.host.gpu = GpuType::from_str(&cmd.gpu(ctx)?)?;
     emu_config.host.networking = NetworkingMode::from_str(&cmd.net(ctx)?)?;
     emu_config.host.internet = cmd.internet;
+    emu_config.host.guestfwd = cmd.guestfwd.clone();
+    emu_config.host.netdev_socket = cmd.netdev_socket.clone();
 
     if let Some(log) = &cmd.log {
         // It'd be nice to canonicalize this path, to clean up relative bits like "..", but the

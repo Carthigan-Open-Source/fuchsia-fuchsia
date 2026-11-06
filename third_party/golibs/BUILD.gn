@@ -2003,6 +2003,8 @@ go_library("golang.org/x/net") {
     "bpf/setter.go",
     "bpf/vm.go",
     "bpf/vm_instructions.go",
+    "dns/dnsmessage/message.go",
+    "dns/dnsmessage/svcb.go",
     "http/httpguts/guts.go",
     "http/httpguts/httplex.go",
     "http2/ascii.go",
@@ -2417,6 +2419,15 @@ go_library("golang.org/x/net/internal/socket") {
     "zsys_openbsd_riscv64.go",
     "zsys_solaris_amd64.go",
     "zsys_zos_s390x.go",
+  ]
+}
+
+go_library("golang.org/x/net/dns/dnsmessage") {
+  name = "golang.org/x/net/dns/dnsmessage"
+  source_dir = "vendor/golang.org/x/net/dns/dnsmessage"
+  sources = [
+    "message.go",
+    "svcb.go",
   ]
 }
 

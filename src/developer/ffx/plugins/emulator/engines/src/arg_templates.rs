@@ -1612,8 +1612,13 @@ mod tests {
         );
 
         // When internet = true, TAP networking should bridge tap0 and user0 (with restrict=on)
-        // via hubport onto net0.
+        // via hubport onto net0, and include guestfwd and netdev_socket when specified.
         config.host.internet = true;
+        config.host.guestfwd = vec![
+            "tcp:10.0.2.100:443-cmd:/bin/proxy 443".to_string(),
+            "tcp:10.0.2.100:80-cmd:/bin/proxy 80".to_string(),
+        ];
+        config.host.netdev_socket = Some("127.0.0.1:12345".to_string());
         let actual_internet = process_flag_template(&config).expect("ok processing");
         assert!(
             actual_internet
@@ -1626,12 +1631,24 @@ mod tests {
                 .contains(&"type=hubport,id=hubport0,hubid=0,netdev=tap0".to_string())
         );
         assert!(
-            actual_internet.args.contains(&"type=user,id=user0,restrict=on,ipv6=off".to_string())
+            actual_internet.args.contains(
+                &"type=user,id=user0,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:443-cmd:/bin/proxy 443,guestfwd=tcp:10.0.2.100:80-cmd:/bin/proxy 80".to_string()
+            )
         );
         assert!(
             actual_internet
                 .args
                 .contains(&"type=hubport,id=hubport1,hubid=0,netdev=user0".to_string())
+        );
+        assert!(
+            actual_internet
+                .args
+                .contains(&"type=socket,id=netproxy0,connect=127.0.0.1:12345".to_string())
+        );
+        assert!(
+            actual_internet
+                .args
+                .contains(&"type=hubport,id=hubport2,hubid=0,netdev=netproxy0".to_string())
         );
         assert!(actual_internet.args.contains(&"type=hubport,id=net0,hubid=0".to_string()));
     }

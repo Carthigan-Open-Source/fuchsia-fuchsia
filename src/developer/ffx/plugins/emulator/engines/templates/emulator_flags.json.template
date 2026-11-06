@@ -215,16 +215,23 @@
                         and SLiRP user-mode network (for guest outbound IPv4 internet) onto
                         the single virtio-net-pci NIC via hubid=0, because Starnix/Cuttlefish
                         product netcfg configs (https://fxbug.dev/419096678) only provision the
-                        primary PCI slot (00:04.0) for FuchsiaNetworkProvider. Set ipv6=off
-                        on user0 so SLiRP does not emit IPv6 RAs onto the TAP interface. }}
+                        primary PCI slot (00:04.0) for FuchsiaNetworkProvider. Set restrict=on
+                        and ipv6=off on user0 so SLiRP blocks direct host/internet access
+                        (only allowing guestfwd rules) and does not emit IPv6 RAs onto TAP. }}
                     "-netdev",
                     "type=tap,ifname=qemu,id=tap0,script=no,downscript=no",
                     "-netdev",
                     "type=hubport,id=hubport0,hubid=0,netdev=tap0",
                     "-netdev",
-                    "type=user,id=user0,restrict=on,ipv6=off",
+                    "type=user,id=user0,restrict=on,ipv6=off{{~#each host.guestfwd~}},guestfwd={{this}}{{~/each~}}",
                     "-netdev",
                     "type=hubport,id=hubport1,hubid=0,netdev=user0",
+                    {{#if host.netdev_socket}}
+                        "-netdev",
+                        "type=socket,id=netproxy0,connect={{host.netdev_socket}}",
+                        "-netdev",
+                        "type=hubport,id=hubport2,hubid=0,netdev=netproxy0",
+                    {{/if}}
                     "-netdev",
                     "type=hubport,id=net0,hubid=0",
                 {{else}}
