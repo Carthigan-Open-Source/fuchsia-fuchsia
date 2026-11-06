@@ -212,7 +212,7 @@ class CodecImplFailures : public gtest::RealLoopFixture {
 
     codec_impl_ = std::make_unique<CodecImpl>(
         fidl::ClientEnd<fuchsia_sysmem2::Allocator>(sysmem.TakeChannel()), nullptr, dispatcher(),
-        thrd_current(), CreateDecoderParams(), std::move(request));
+        CreateDecoderParams(), std::move(request));
 
     auto codec_adapter = CreateCodecAdapter();
     if (configure_adapter) {

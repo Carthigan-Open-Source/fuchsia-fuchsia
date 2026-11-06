@@ -71,9 +71,9 @@ class CodecImplLifetime : public gtest::RealLoopFixture {
     admission_control_.TryAddCodec(
         true, [this, bind, delete_async, params = std::move(params),
                &codec_impl](std::unique_ptr<CodecAdmission> codec_admission) mutable {
-          codec_impl = std::make_unique<CodecImpl>(
-              std::move(sysmem_client_), std::move(codec_admission), dispatcher(), thrd_current(),
-              std::move(params), std::move(codec_request_));
+          codec_impl = std::make_unique<CodecImpl>(std::move(sysmem_client_),
+                                                   std::move(codec_admission), dispatcher(),
+                                                   std::move(params), std::move(codec_request_));
           auto fake_codec_adapter =
               std::make_unique<FakeCodecAdapter>(codec_impl->lock(), codec_impl.get());
           fake_codec_adapter_ = fake_codec_adapter.get();

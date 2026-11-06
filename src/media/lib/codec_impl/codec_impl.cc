@@ -573,6 +573,13 @@ CodecImpl::CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
                      async_dispatcher_t* shared_fidl_dispatcher, thrd_t shared_fidl_thread,
                      StreamProcessorParams params,
                      fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request)
+    : CodecImpl(std::move(sysmem), std::move(codec_admission), shared_fidl_dispatcher,
+                std::move(params), std::move(request)) {}
+
+CodecImpl::CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
+                     std::unique_ptr<CodecAdmission> codec_admission,
+                     async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
+                     fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request)
     // The parameters to CodecAdapter constructor here aren't important.
     : CodecAdapter(lock_, this),
       codec_admission_(std::move(codec_admission)),

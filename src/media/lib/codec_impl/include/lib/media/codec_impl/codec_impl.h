@@ -167,9 +167,6 @@ class CodecImpl final : public fuchsia::media::StreamProcessor,
   // connection.  The sysmem connection should be set up to use the
   // shared_fidl_dispatcher.
   //
-  // The shared_fidl_thread parameter is deprecated and ignored and may be
-  // thrd_t{} or just {} at the call site.
-  //
   // The shared_fidl_dispatcher must be a single-threaded dispatcher (such as
   // async::Loop::dispatcher()) or a synchronized dispatcher (such as
   // fdf::SynchronizedDispatcher::async_dispatcher()), meaning it will only run
@@ -183,6 +180,12 @@ class CodecImpl final : public fuchsia::media::StreamProcessor,
   //
   // The calling thread must be running under the shared_fidl_dispatcher
   // (sequence/thread).
+  CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
+            std::unique_ptr<CodecAdmission> codec_admission,
+            async_dispatcher_t* shared_fidl_dispatcher, StreamProcessorParams params,
+            fidl::InterfaceRequest<fuchsia::media::StreamProcessor> request);
+
+  // Deprecated; use the constructor overload without shared_fidl_thread.
   CodecImpl(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem,
             std::unique_ptr<CodecAdmission> codec_admission,
             async_dispatcher_t* shared_fidl_dispatcher, thrd_t shared_fidl_thread,

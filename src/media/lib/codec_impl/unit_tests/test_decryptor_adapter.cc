@@ -210,7 +210,7 @@ class DecryptorAdapterTest : public gtest::RealLoopFixture {
     ZX_ASSERT(allocator_result.is_ok());
     auto allocator = std::move(allocator_result.value());
     codec_impl_ =
-        std::make_unique<CodecImpl>(std::move(allocator), nullptr, dispatcher(), thrd_current(),
+        std::make_unique<CodecImpl>(std::move(allocator), nullptr, dispatcher(),
                                     CreateDecryptorParams(is_secure), decryptor_.NewRequest());
     auto adapter = std::make_unique<DecryptorAdapterT>(
         codec_impl_->lock(), codec_impl_.get(), inspector_.GetRoot().CreateChild("decryptor"));
