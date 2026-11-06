@@ -671,9 +671,7 @@ pub fn sys_setresgid(
 }
 
 pub fn sys_exit(current_task: &CurrentTask, code: i32) -> Result<(), Errno> {
-    // Only change the current exit status if this has not been already set by exit_group, as
-    // otherwise it has priority.
-    current_task.write().set_exit_status_if_not_already(ExitStatus::Exit(code as u8));
+    current_task.write().set_exiting(ExitStatus::Exit(code as u8));
     Ok(())
 }
 

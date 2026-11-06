@@ -1149,6 +1149,7 @@ impl CpusetOps for Cgroup {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::task::ExitStatus;
     use crate::testing::spawn_kernel_and_run;
     use assert_matches::assert_matches;
     use starnix_uapi::signals::SIGCHLD;
@@ -1279,7 +1280,7 @@ mod test {
 
             // Simulate a sibling thread that has already entered teardown (marked EXITED) while
             // still registered in the ThreadGroup prior to final removal.
-            exited_worker.write().set_flags(TaskFlags::EXITED, true);
+            exited_worker.write().set_exiting(ExitStatus::Exit(0));
 
             cgroup.freeze();
             assert_matches!(
