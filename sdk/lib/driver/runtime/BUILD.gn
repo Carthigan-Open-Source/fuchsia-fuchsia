@@ -121,11 +121,8 @@ sdk_source_set("driver_runtime_env") {
   visibility = [
     ":*",
     "//sdk/lib/driver/runtime/*",
-    "//sdk/lib/fidl_driver/tests/transport/*",
     "//src/devices/bin/driver_runtime/*",
     "//src/devices/tee/drivers/optee:*",
-    "//src/devices/testing/driver-runtime-main/*",
-    "//src/lib/fidl/llcpp/tests/integration:*",
     "//src/tests/benchmarks/fidl/driver_cpp:*",
     "//src/tests/benchmarks/fidl/driver_llcpp:*",
   ]
@@ -172,10 +169,7 @@ sdk_source_set("driver_runtime_testing") {
     ":*",
     "//sdk/lib/driver/runtime/*",
     "//sdk/lib/driver/testing/*",
-    "//sdk/lib/fidl_driver/tests/transport/*",
     "//src/devices/bin/driver_runtime/*",
-    "//src/devices/testing/driver-runtime-main/*",
-    "//src/lib/fidl/llcpp/tests/integration:*",
     "//src/tests/benchmarks/fidl/driver_cpp/*",
     "//src/tests/benchmarks/fidl/driver_llcpp/*",
   ]

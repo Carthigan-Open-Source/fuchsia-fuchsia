@@ -100,12 +100,9 @@ idk_cc_source_library(
         "//sdk/lib/driver/runtime:__subpackages__",
         "//src/devices/bin/driver_runtime:__subpackages__",
         "//src/devices/tee/drivers/optee:__pkg__",
-        "//src/devices/testing/driver-runtime-main:__subpackages__",
 
         # These can be removed when the tests stop using the
         # fdf_env_register_driver_entry/exit calls.
-        "//sdk/lib/fidl_driver/tests/transport:__subpackages__",
-        "//src/lib/fidl/llcpp/tests/integration:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
         "//src/tests/benchmarks/fidl/driver_llcpp:__pkg__",
     ],
@@ -152,10 +149,7 @@ idk_cc_source_library(
     visibility = [
         "//sdk/lib/driver/runtime:__subpackages__",
         "//sdk/lib/driver/testing:__subpackages__",
-        "//sdk/lib/fidl_driver/tests/transport:__subpackages__",
         "//src/devices/bin/driver_runtime:__subpackages__",
-        "//src/devices/testing/driver-runtime-main:__subpackages__",
-        "//src/lib/fidl/llcpp/tests/integration:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__subpackages__",
         "//src/tests/benchmarks/fidl/driver_llcpp:__subpackages__",
     ],
