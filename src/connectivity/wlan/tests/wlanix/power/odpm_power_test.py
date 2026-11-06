@@ -15,11 +15,14 @@ with different levels of traffic, suspend mode, scanning, and firmware power sav
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any, List
 
 import fidl_fuchsia_wlan_wlanix as fidl_wlanix
 import fuchsia_wlan_base_test
 import wlanix_testing
+from honeydew.utils import power
+from honeydew.utils.deadline import Deadline
 from legacy_access_point.access_point import AccessPoint, setup_ap
 from legacy_access_point.ap_lib.hostapd_security import (
     Security as DeprecatedSecurity,
@@ -97,6 +100,10 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
     async def setup_test(self) -> None:
         await super().setup_test()
+        # Ensure the device is fully awake. Turning the display on prevents the device
+        # from starting in suspend or unexpectedly suspending mid-test due to inherited
+        # screen-off states, which would artificially lower power measurements.
+        self._set_display_power(power_on=True)
         await self.chip.destroy_all_sta_ifaces()
         self.iface = await self.chip.create_sta_iface()
         self.wlanix_proxy = self.wlanix.proxy
@@ -262,7 +269,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             # Stop ODPM trace and process metrics
             results = await odpm_utils.stop_trace_and_save_metrics(
                 tracing=self.dut.tracing,
-                test_case_path=self.log_path,
+                test_case_path=self.current_test_info.output_path,
                 test_name=self.current_test_info.name,
                 rail=odpm_utils.ODPM_WLAN_RAIL,
             )
@@ -296,7 +303,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         # Stop ODPM trace and process metrics
         results = await odpm_utils.stop_trace_and_save_metrics(
             tracing=self.dut.tracing,
-            test_case_path=self.log_path,
+            test_case_path=self.current_test_info.output_path,
             test_name=self.current_test_info.name,
             rail=odpm_utils.ODPM_WLAN_RAIL,
         )
@@ -318,31 +325,157 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         # Start an iperf3 server on the Host/AP, and an iperf3 client on the DUT
         ap = self.access_point
-        ap.iperf_server.start()
-        iperf_server_addr = ap.iperf_server.get_addr()
+        try:
+            ap.iperf_server.start()
+            iperf_server_addr = ap.iperf_server.get_addr()
 
-        # Start capturing ODPM power metrics
+            # Start capturing ODPM power metrics
+            await odpm_utils.start_trace(self.dut.tracing)
+            _LOGGER.info(
+                "ODPM trace started, waiting for steady state power measurement..."
+            )
+
+            # Run iperf3 Tx on the device (async to prevent blocking tracing loop)
+            await asyncio.to_thread(
+                self.dut.ffx.run_ssh_cmd,
+                f"iperf3 -c {iperf_server_addr} -u -b 50M -t {DURATION_WLAN_TX_SEC}",
+            )
+
+            # Stop ODPM trace and process metrics
+            results = await odpm_utils.stop_trace_and_save_metrics(
+                tracing=self.dut.tracing,
+                test_case_path=self.current_test_info.output_path,
+                test_name=self.current_test_info.name,
+                rail=odpm_utils.ODPM_WLAN_RAIL,
+            )
+
+            self._assert_power_budget(results, BUDGET_WLAN_TX_W)
+        finally:
+            ap.iperf_server.stop()
+
+    async def test_connected_suspend_no_traffic_power(self) -> None:
+        """Measure power impact of connected (associated) suspend with no traffic."""
+
+        ap = self.access_point
+        if not ap:
+            raise signals.TestSkip(
+                "No Access Point available in environment. Skipping connected suspend test."
+            )
+
+        # Connect to the AP using the wlanix Supplicant interface
+        ssid, password = self._setup_ap_and_get_credentials()
+        await self._connect_via_wlanix(ssid, password)
+
+        self._set_display_power(power_on=False)
+
+        # Start tracing before suspending. We cannot start the ODPM trace
+        # while the system is suspended because the testbed drops USB power to trigger S3.
         await odpm_utils.start_trace(self.dut.tracing)
         _LOGGER.info(
             "ODPM trace started, waiting for steady state power measurement..."
         )
 
-        # Run iperf3 Tx on the device (async to prevent blocking tracing loop)
-        await asyncio.to_thread(
-            self.dut.ffx.run_ssh_cmd,
-            f"iperf3 -c {iperf_server_addr} -u -b 50M -t {DURATION_WLAN_TX_SEC}",
+        _LOGGER.info(
+            f"Suspending device via USB cutoff for {DURATION_SUSPEND_SEC}s..."
         )
+
+        try:
+            await power.suspend_resume(
+                self.dut,
+                deadline=Deadline.from_timeout(timedelta(minutes=2)),
+                base_idle_duration=timedelta(seconds=DURATION_SUSPEND_SEC),
+            )
+        except Exception as e:
+            _LOGGER.error(f"Failed to suspend/resume: {e}")
+            raise
+        finally:
+            ap.iperf_server.stop()  # type: ignore
+            # Explicitly kill iperf3 on the device to avoid hanging tests
+            try:
+                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+            except Exception:
+                pass
 
         # Stop ODPM trace and process metrics
         results = await odpm_utils.stop_trace_and_save_metrics(
             tracing=self.dut.tracing,
-            test_case_path=self.log_path,
+            test_case_path=self.current_test_info.output_path,
             test_name=self.current_test_info.name,
             rail=odpm_utils.ODPM_WLAN_RAIL,
         )
-        ap.iperf_server.stop()
 
-        self._assert_power_budget(results, BUDGET_WLAN_TX_W)
+        self._assert_power_budget(results, BUDGET_SUSPEND_W)
+
+    async def test_connected_suspend_traffic_power(self) -> None:
+        """Measure power impact of connected (associated) suspend with active background traffic."""
+
+        ap = self.access_point
+        if not ap:
+            raise signals.TestSkip(
+                "No Access Point available in environment. Skipping connected suspend test."
+            )
+
+        # Connect to the AP using the wlanix Supplicant interface
+        ssid, password = self._setup_ap_and_get_credentials()
+        await self._connect_via_wlanix(ssid, password)
+
+        self._set_display_power(power_on=False)
+
+        try:
+            # Start an iperf3 server on the Host/AP
+            ap.iperf_server.start()  # type: ignore
+            iperf_server_addr = ap.iperf_server.get_addr()  # type: ignore
+
+            # Start traffic in the background
+            _LOGGER.info("Starting background iperf3 traffic...")
+            traffic_duration = DURATION_SUSPEND_SEC + 60
+            traffic_task = asyncio.create_task(
+                asyncio.to_thread(
+                    self.dut.ffx.run_ssh_cmd,
+                    f"iperf3 -c {iperf_server_addr} -u -b 50M -t {traffic_duration}",
+                )
+            )
+            # Wait for traffic to start
+            await asyncio.sleep(1)
+
+            # Start tracing before suspending. We cannot start the ODPM trace
+            # while the system is suspended because the testbed drops USB power to trigger S3.
+            await odpm_utils.start_trace(self.dut.tracing)
+            _LOGGER.info(
+                "ODPM trace started, waiting for steady state power measurement..."
+            )
+
+            _LOGGER.info(
+                f"Suspending device via USB cutoff for {DURATION_SUSPEND_SEC}s with active traffic..."
+            )
+
+            await power.suspend_resume(
+                self.dut,
+                deadline=Deadline.from_timeout(timedelta(minutes=2)),
+                base_idle_duration=timedelta(seconds=DURATION_SUSPEND_SEC),
+            )
+        except Exception as e:
+            _LOGGER.error(f"Failed to suspend/resume: {e}")
+            raise
+        finally:
+            _LOGGER.info("Cleaning up background traffic...")
+            if "traffic_task" in locals() and not traffic_task.done():
+                traffic_task.cancel()
+            try:
+                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+            except Exception:
+                pass
+            ap.iperf_server.stop()  # type: ignore
+
+        # Stop ODPM trace and process metrics
+        results = await odpm_utils.stop_trace_and_save_metrics(
+            tracing=self.dut.tracing,
+            test_case_path=self.current_test_info.output_path,
+            test_name=self.current_test_info.name,
+            rail=odpm_utils.ODPM_WLAN_RAIL,
+        )
+
+        self._assert_power_budget(results, BUDGET_SUSPEND_W)
 
 
 if __name__ == "__main__":
