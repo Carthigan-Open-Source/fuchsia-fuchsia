@@ -36,6 +36,7 @@ idk_cc_source_library(
         "//examples/fidl/cpp/services/server:__pkg__",
         "//sdk/lib:__subpackages__",
         "//src:__subpackages__",
+        "//zircon:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         "//sdk/lib/fidl_base",
