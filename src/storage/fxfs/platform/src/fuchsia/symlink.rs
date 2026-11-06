@@ -17,6 +17,7 @@ use fxfs::object_store::{
     AttributeId, AttributeKey, DirType, FSCRYPT_KEY_ID, HandleOptions, ObjectAttributes,
     ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, StoreObjectHandle,
 };
+use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,6 +202,27 @@ impl FxSymlink {
     pub fn to_be_purged(&self) -> bool {
         (self.open_count.load(Ordering::Relaxed) & TO_BE_PURGED) != 0
     }
+
+    async fn fscrypt_wrapping_key_id(&self) -> Result<Option<WrappingKeyId>, zx::Status> {
+        let store = self.handle.store();
+        if !store.is_encrypted() {
+            return Ok(None);
+        }
+        match store
+            .tree()
+            .find_map(&ObjectKey::keys(self.object_id()), |item| match item.value {
+                ObjectValue::Keys(keys) => {
+                    Ok(keys.get(FSCRYPT_KEY_ID).and_then(|k| k.wrapping_key_id()))
+                }
+                _ => Err(zx::Status::IO_DATA_INTEGRITY),
+            })
+            .await
+            .map_err(map_to_status)?
+        {
+            Some(res) => res,
+            None => Ok(None),
+        }
+    }
 }
 
 impl Symlink for FxSymlink {
@@ -286,6 +308,9 @@ impl Node for FxSymlink {
                 .acquire_context_for_replace(None, &name, false, &extra_keys)
                 .await
                 .map_err(map_to_status)?;
+            if dir.directory().wrapping_key_id().is_some() {
+                dir.check_fscrypt_policy_equivalence(self.fscrypt_wrapping_key_id().await?)?;
+            }
             if self.to_be_purged() {
                 return Err(zx::Status::NOT_FOUND);
             }
@@ -310,6 +335,9 @@ impl Node for FxSymlink {
                 )
                 .await
                 .map_err(map_to_status)?;
+            if dir.directory().wrapping_key_id().is_some() {
+                dir.check_fscrypt_policy_equivalence(self.fscrypt_wrapping_key_id().await?)?;
+            }
             if self.to_be_purged() {
                 return Err(zx::Status::NOT_FOUND);
             }
