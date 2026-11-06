@@ -176,6 +176,11 @@ impl_rcu_droppable!(zx::BootTimeline, zx::Koid, zx::MonotonicTimeline, zx::Right
 #[cfg(target_os = "fuchsia")]
 unsafe impl RcuDroppable for zx::Vmo {}
 
+// SAFETY: Dropping `zx::Profile` closes the underlying Zircon kernel handle, which is non-blocking
+// and has no thread affinity.
+#[cfg(target_os = "fuchsia")]
+unsafe impl RcuDroppable for zx::Profile {}
+
 // SAFETY: Dropping `zx::Clock` closes the underlying Zircon kernel handle, which is non-blocking
 // and has no thread affinity. The timeline parameters `T` and `U` are phantom markers with no
 // drop side effects.

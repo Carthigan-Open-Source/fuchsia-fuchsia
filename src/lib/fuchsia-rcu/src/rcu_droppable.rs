@@ -81,6 +81,7 @@ mod tests {
         assert_rcu_droppable::<zx::MonotonicInstant>();
         assert_rcu_droppable::<zx::MonotonicTicks>();
         assert_rcu_droppable::<zx::MonotonicTimeline>();
+        assert_rcu_droppable::<zx::Profile>();
         assert_rcu_droppable::<zx::Rights>();
         assert_rcu_droppable::<zx::Vmo>();
     }
