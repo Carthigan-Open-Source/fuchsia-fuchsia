@@ -77,6 +77,11 @@ If a file you need is missing on disk (sparse checkout), read it with
   correctness. Verify claims, edge cases, and error paths against the code.
 - Confirm each finding against the post-change code. Drop speculative findings
   ("make sure that ...") and issues already handled elsewhere.
+- If a finding depends on an external peer (firmware, hardware, a remote
+  component) behaving a certain way, confirm that the peer can do so before
+  reporting it. Use a domain skill's contract or source pointers when one is
+  provided, and cite the peer code in `comment`. Don't add handling for peer
+  behavior you can't show is possible.
 
 ## Step 4: Write the result
 

@@ -19,6 +19,7 @@ Your prompt gives you:
 - An intent summary of the change.
 - A JSON file of deduplicated Round-1 candidate findings
   (`draft_findings.json`), where each entry has a `finding_index`.
+- The resolved domain `skill_path`s for this repository (may be empty).
 - Your output file path (`evaluations.json`).
 
 ## Step 1: Inspect the diff and surrounding code
@@ -63,6 +64,28 @@ codebase and diff:
 1.  **Speculative or low-signal nitpick**: Is the comment speculative ("make
     sure...", "if a future caller..."), pure formatting trivia, or personal
     preference not backed by `AGENTS.md` or the cited skill rule?
+1.  **Unreachable peer behavior**: Does the failure only happen if an external
+    peer (firmware, hardware, a remote component or service) behaves a certain
+    way, such as sending an unexpected message, repeating a handshake,
+    replying out of order, or returning an undocumented status? If so, check
+    whether the peer can actually do that:
+    - If a resolved domain skill describes the peer's contract or tells you
+      where the peer's source lives, follow its instructions. Check once
+      whether the peer's source is readable (for example with one `cs`
+      query). If it is, you **must** confirm against the source and cite the
+      file and function you read, even when the reviewer only cited the
+      skill's summary. If it isn't, use the skill's contract, cite the entry,
+      and say the check was against the contract only.
+    - If the peer cannot produce the behavior, **reject** (`confidence` 0-30)
+      and cite the peer code or contract entry in `rebuttal`.
+    - If the peer can produce it, say where in `rebuttal` and continue the
+      challenge normally.
+    - If you cannot determine the peer's behavior, treat the finding as
+      speculative (`confidence` at most 79) unless the change itself
+      introduces the dependency on that behavior.
+    - Faults on our own side stay in scope: our bugs, our process or driver
+      restarting while the peer keeps running, and resets that take down
+      both sides.
 
 ## Step 3: Score confidence (0-100) and assign verdict
 
@@ -72,8 +95,9 @@ joined onto the candidate finding) to every candidate finding:
 
 - **0-50 (Disproven / Unrelated pre-existing / Invalid)**: Factually wrong,
   prevented by caller/type invariants, untouched pre-existing code (not moved or
-  newly exposed), pre-existing nitpicks in moved code, or formatting trivia
-  handled by `fx format-code` -> `verdict: "reject"`.
+  newly exposed), pre-existing nitpicks in moved code, peer behavior the peer
+  cannot produce, or formatting trivia handled by `fx format-code` ->
+  `verdict: "reject"`.
 - **51-79 (Ambiguous / Speculative / Low-value nitpick)**: Plausible only under
   hypothetical future changes, redundant with a stronger finding, or minor
   stylistic preference below the bar for interrupting a developer ->

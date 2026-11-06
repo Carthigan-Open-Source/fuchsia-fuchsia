@@ -34,8 +34,9 @@ named `review` so that `/review` in a Fuchsia checkout runs it.
 1.  **Adversarial Challenger Pass (Round 2, `standard` & `deep`)**: Deduplicates
     Round-1 candidate findings and runs `fuchsia_code_challenger`
     (`references/challenger.md`) to score confidence (`0-100`, keeping `>= 80`),
-    prune false positives, and tag exposed legacy bugs as `[Pre-existing]`
-    non-blocking suggestions.
+    prune false positives (including findings that depend on peer firmware or
+    hardware behavior the peer cannot produce), and tag exposed legacy bugs as
+    `[Pre-existing]` non-blocking suggestions.
 1.  **Merge & Render**: Writes verified findings, `effort`, and `skipped_files`
     to `review.json` and renders the Markdown report via `render_report.py`.
 
@@ -156,8 +157,10 @@ If `define_subagent` and `invoke_subagent` are available:
     follow `.agents/skills/review/references/challenger.md`. Invoke one
     `fuchsia_code_challenger` per repository in parallel with its repository
     root, VCS, target scope and commit hash(es), effort level (`standard` or
-    `deep`), intent summary, `<out_dir>/draft_findings_<repo>.json`, and output
-    file `<out_dir>/evaluations_<repo>.json`.
+    `deep`), intent summary, `<out_dir>/draft_findings_<repo>.json`, every
+    resolved `skill_path` for that repository (so it can check peer contracts
+    for `general` findings too), and output file
+    `<out_dir>/evaluations_<repo>.json`.
 1.  Join `<out_dir>/evaluations_<repo>.json` back onto the candidate findings by
     `finding_index`: keep only findings where `verdict == "accept"` and
     `confidence >= 80`, set `confidence` and `pre_existing` (`true` or `false`,
