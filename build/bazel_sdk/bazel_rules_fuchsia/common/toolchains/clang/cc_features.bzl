@@ -206,6 +206,7 @@ _flag_configs = struct(
         cflags = [
             "-g3",
             "-gdwarf-5",
+            "-gpubnames",
             "-gz=zstd",
             "-Xclang",
             "-debug-info-kind=constructor",
@@ -214,6 +215,7 @@ _flag_configs = struct(
             "-g3",
             "-gdwarf-5",
             "-gz=zstd",
+            "-Wl,--debug-names",
         ],
         combine_cflags_with_ldflags = False,
     ),

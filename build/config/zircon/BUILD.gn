@@ -497,6 +497,11 @@ compiler_config("no-synthetic-sections") {
     "--no-eh-frame-hdr",  # Don't generate .eh_frame_hdr section.
     "--no-dynamic-linker",  # Don't generate .interp section.
   ]
+  if (!is_gcc) {
+    linker_flags += [
+      "--no-debug-names",  # Don't generate .debug_names section when using -r.
+    ]
+  }
 }
 
 # LINT.ThenChange(BUILD.bazel:hermetic-code-blob)

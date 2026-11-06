@@ -684,10 +684,18 @@ config("debuginfo_debug") {
 # LINT.ThenChange(BUILD.bazel:debuginfo_configs)
 
 # LINT.IfChange(dwarf_version)
-config("dwarf_version") {
-  cflags = [ "-gdwarf-${dwarf_version}" ]
-  asmflags = cflags
-  ldflags = cflags
+compiler_config("dwarf_version") {
+  c_family_flags = [ "-gdwarf-${dwarf_version}" ]
+  rustflags = [ "-Cdwarf-version=${dwarf_version}" ]
+  if (dwarf_version >= 5 && !is_gcc) {
+    # TODO(https://fxbug.dev/578487101): Remove once upstream Clang and
+    # rustc enable .debug_names and pass --debug-names to LLD by default
+    # for -gdwarf-5.
+    cflags = [ "-gpubnames" ]
+    if (is_elf) {
+      linker_flags = [ "--debug-names" ]
+    }
+  }
 }
 
 # LINT.ThenChange(
@@ -727,10 +735,8 @@ compiler_config("default_debuginfo") {
   linker_flags = []
   configs = [ ":debuginfo_${debuginfo}" ]
   if (is_dwarf) {
-    configs += [
-      ":dwarf_version",
-      ":compress_debuginfo",
-    ]
+    compiler_configs = [ ":dwarf_version" ]
+    configs += [ ":compress_debuginfo" ]
     if (!is_gcc) {
       # This option forces Clang to only emit class type information when
       # constructors are emitted which can significantly reduce debug info
