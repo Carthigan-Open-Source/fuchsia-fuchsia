@@ -829,6 +829,9 @@ async fn create_container(
             }
         }
     }
+    // Consume `/tmp_lifecycle` from the container namespace so it is not retained in the kernel.
+    let tmp_lifecycle_channel =
+        start_info.container_namespace.remove_namespace_channel("/tmp_lifecycle").ok();
     if features.android_bootreason {
         let bootloader_file_bootreason = match get_bootloader_file_bootreason().await {
             Ok(Some(reason)) => {
@@ -846,13 +849,8 @@ async fn create_container(
         let android_provided_bootreason = devicetree_bootreason.or(bootloader_file_bootreason);
         kernel_cmdline.extend(b" androidboot.bootreason=");
 
-        let tmp_channel = start_info.container_namespace.get_namespace_channel("/tmp_lifecycle");
-        let tmp_proxy = match tmp_channel {
-            Ok(channel) => {
-                Some(fio::DirectoryProxy::new(fidl::AsyncChannel::from_channel(channel)))
-            }
-            _ => None,
-        };
+        let tmp_proxy = tmp_lifecycle_channel
+            .map(|channel| fio::DirectoryProxy::new(fidl::AsyncChannel::from_channel(channel)));
 
         match get_or_init_android_bootreason(tmp_proxy, android_provided_bootreason).await {
             Ok(reason) => {
