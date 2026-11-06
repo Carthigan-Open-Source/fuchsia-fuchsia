@@ -1154,7 +1154,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
     /// the mappings are not available within this time.
     async fn read_port_mappings(&mut self) -> Result<()> {
         // Check if there are any ports not already mapped.
-        if !self.emu_config().host.port_map.values().any(|m| m.host.is_none()) {
+        if !self.emu_config().host.port_map.values().any(|m| m.host.is_none_or(|h| h == 0)) {
             log::debug!("No unmapped ports found.");
             return Ok(());
         }
@@ -1212,7 +1212,12 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                         // If the mapping was updated and there are no more unmapped ports,
                         // save and return.
                         if modified
-                            && !self.emu_config().host.port_map.values().any(|m| m.host.is_none())
+                            && !self
+                                .emu_config()
+                                .host
+                                .port_map
+                                .values()
+                                .any(|m| m.host.is_none_or(|h| h == 0))
                         {
                             return Ok(());
                         }
@@ -2464,7 +2469,7 @@ pub(crate) mod tests {
         data.get_emulator_configuration_mut()
             .host
             .port_map
-            .insert("http".into(), PortMapping { guest: 80, host: None });
+            .insert("http".into(), PortMapping { guest: 80, host: Some(0) });
         data.get_emulator_configuration_mut()
             .host
             .port_map
@@ -2640,6 +2645,10 @@ pub(crate) mod tests {
           TCP[HOST_FORWARD]  83               * 43265       10.0.2.15  2345     0     0\r
           TCP[HOST_FORWARD]  80               * 38989       10.0.2.15  5353     0     0\r
           TCP[HOST_FORWARD]  79               * 43751       10.0.2.15    22     0     0\r"#;
+        let qemu_hub_expected = r#"Hub -1 (net0):
+          Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ
+          TCP[HOST_FORWARD]  12               * 44417       10.0.2.15    22     0     0
+          TCP[HOST_FORWARD]  11               * 33519       10.0.2.15    80     0     0"#;
 
         let testdata: Vec<(&str, Result<Vec<PortPair>>)> = vec![
             ("", Ok(vec![])),
@@ -2672,6 +2681,10 @@ pub(crate) mod tests {
                     PortPair { guest: 5353, host: 38989 },
                     PortPair { guest: 22, host: 43751 },
                 ]),
+            ),
+            (
+                qemu_hub_expected,
+                Ok(vec![PortPair { guest: 22, host: 44417 }, PortPair { guest: 80, host: 33519 }]),
             ),
         ];
 

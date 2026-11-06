@@ -1511,4 +1511,46 @@ mod tests {
         let actual_efi = process_flag_template(&efi_config).expect("ok processing");
         assert_eq!(actual_efi.envs.get("ANDROID_EMU_LAVAPIPE_GL_MODE_SWIFTSHADER"), None);
     }
+
+    #[fuchsia::test]
+    fn test_templates_user_networking_port_forwarding() {
+        let mut config = networked_config(
+            sdk_metadata::CpuArchitecture::X64,
+            emulator_instance::EngineType::Qemu,
+            NetworkingMode::User,
+        );
+        config
+            .host
+            .port_map
+            .insert("ssh".to_string(), emulator_instance::PortMapping { host: None, guest: 22 });
+        config.host.port_map.insert(
+            "zero".to_string(),
+            emulator_instance::PortMapping { host: Some(0), guest: 2345 },
+        );
+        config.host.port_map.insert(
+            "fixed".to_string(),
+            emulator_instance::PortMapping { host: Some(8022), guest: 80 },
+        );
+
+        let flags = process_flag_template(&config).expect("ok processing default template");
+        let netdev = flag_value(&flags, "-netdev");
+        assert!(netdev.starts_with("type=user,id=net0,restrict=off,"), "netdev: {netdev}");
+        assert!(netdev.contains(",hostfwd=tcp::0-:22"), "netdev: {netdev}");
+        assert!(netdev.contains(",hostfwd=tcp::0-:2345"), "netdev: {netdev}");
+        assert!(netdev.contains(",hostfwd=tcp::8022-:80"), "netdev: {netdev}");
+        assert!(!netdev.contains("hostfwd=tcp::-:"), "netdev: {netdev}");
+
+        config.guest.kernel_image = Some(PathBuf::from("/path/to/some.efi"));
+        assert!(config.guest.is_efi());
+        let efi_flags = process_flag_template(&config).expect("ok processing efi template");
+        let efi_netdev = flag_value(&efi_flags, "-netdev");
+        assert!(
+            efi_netdev.starts_with("type=user,id=net0,restrict=off,"),
+            "efi_netdev: {efi_netdev}"
+        );
+        assert!(efi_netdev.contains(",hostfwd=tcp::0-:22"), "efi_netdev: {efi_netdev}");
+        assert!(efi_netdev.contains(",hostfwd=tcp::0-:2345"), "efi_netdev: {efi_netdev}");
+        assert!(efi_netdev.contains(",hostfwd=tcp::8022-:80"), "efi_netdev: {efi_netdev}");
+        assert!(!efi_netdev.contains("hostfwd=tcp::-:"), "efi_netdev: {efi_netdev}");
+    }
 }

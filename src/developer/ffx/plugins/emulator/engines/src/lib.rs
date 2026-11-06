@@ -20,8 +20,7 @@ use errors::ffx_bail;
 use ffx_config::EnvironmentContext;
 use ffx_emulator_common::config::EMU_SERIAL_ENABLED;
 use ffx_emulator_config::EmulatorEngine;
-use fho::{Result, bug, return_bug, return_user_error};
-use port_picker::{is_free_tcp_port, pick_unused_port};
+use fho::{Result, bug, return_user_error};
 use qemu_based::crosvm::CrosvmEngine;
 use qemu_based::femu::FemuEngine;
 use qemu_based::qemu::QemuEngine;
@@ -289,61 +288,6 @@ pub fn process_flags_from_str_with_context(
         .map_err(|e| bug!("Error processing flags: {e}"))
 }
 
-/// Ensures all ports are mapped with available port values, assigning free ports any that are
-/// missing, and making sure there are no conflicts within the map.
-pub(crate) fn finalize_port_mapping(emu_config: &mut EmulatorConfiguration) -> Result<()> {
-    let port_map = &mut emu_config.host.port_map;
-    let mut used_ports = Vec::new();
-    for (name, port) in port_map {
-        let mut need_allocation = true;
-        if let Some(value) = port.host {
-            if value != 0 {
-                if used_ports.contains(&value) {
-                    return_user_error!("Host port {} was mapped to multiple guest ports.", value);
-                }
-                if is_free_tcp_port(value).is_none() {
-                    return_user_error!("Host port {} is already in use by another process.", value);
-                }
-                // This port is good, so we claim it to make sure there are no conflicts later.
-                used_ports.push(value);
-                need_allocation = false;
-            }
-        }
-        if need_allocation {
-            log::warn!(
-                "No host-side port specified for '{:?}', a host port will be dynamically \
-                assigned. Check `ffx emu show {}` to see which port is assigned.",
-                name,
-                emu_config.runtime.name
-            );
-
-            // There have been some incidents in automated tests of the same port
-            // being returned multiple times.
-            // So we'll try multiple times and avoid duplicates.
-            let mut assigned = false;
-            for _ in 0..10 {
-                if let Some(value) = pick_unused_port() {
-                    if !used_ports.contains(&value) {
-                        port.host = Some(value);
-                        used_ports.push(value);
-                        assigned = true;
-                        break;
-                    } else {
-                        log::warn!("pick unused port returned: {} multiple times\n", value);
-                    }
-                } else {
-                    log::warn!("pick unused port returned: None\n");
-                }
-            }
-            if !assigned {
-                return_bug!("Unable to assign a host port for '{}'. Terminating emulation.", name);
-            }
-        }
-    }
-    log::debug!("Port map finalized: {:?}\n", emu_config.host.port_map);
-    Ok(())
-}
-
 fn generate_serial() -> String {
     format!("EM-{:09X}", rand::random::<u64>() & 0xFFFFFFFFF)
 }
@@ -378,25 +322,6 @@ pub fn update_serial_number(config: &mut EmulatorConfiguration, serial_enabled: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emulator_instance::PortMapping;
-
-    #[test]
-    fn test_finalize_port_mapping_zero() {
-        let mut emu_config = EmulatorConfiguration::default();
-        emu_config
-            .host
-            .port_map
-            .insert("test_port".to_string(), PortMapping { host: Some(0), guest: 2222 });
-
-        let result = finalize_port_mapping(&mut emu_config);
-        assert!(result.is_ok(), "Expected OK, got {:?}", result);
-
-        let mapping = emu_config.host.port_map.get("test_port").unwrap();
-        assert!(mapping.host.is_some());
-        let host_port = mapping.host.unwrap();
-        assert_ne!(host_port, 0, "Host port should not be 0 after finalization");
-        assert_eq!(mapping.guest, 2222);
-    }
 
     #[fuchsia::test]
     async fn test_serial_number_generation() {

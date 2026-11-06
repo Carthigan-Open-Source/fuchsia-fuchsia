@@ -12,7 +12,7 @@ use crate::qemu_based::QemuBasedEngine;
 use crate::qemu_based::comms::QemuSocket;
 use emulator_instance::{
     CpuArchitecture, DiskImage, EmulatorConfiguration, EmulatorInstanceData, EmulatorInstanceInfo,
-    EmulatorInstances, EngineState, EngineType, NetworkingMode, PointingDevice, write_to_disk,
+    EmulatorInstances, EngineState, EngineType, PointingDevice, write_to_disk,
 };
 use ffx_config::EnvironmentContext;
 use ffx_emulator_common::config::QEMU_TOOL;
@@ -246,25 +246,6 @@ impl EmulatorEngine for QemuEngine {
         } else {
             self.validate_configuration()
         };
-        // QEMU 9+ does not support auto-assignment of host ports
-        // for the guest ports which are forwarded with user-mode
-        // networking, so the host ports which are still unassigned
-        // are picked here, and the ones which were asked for
-        // explicitly are checked to be free. This is done in
-        // configure() rather than stage() because an instance
-        // which is reused is not staged again, but is configured
-        // again with the port map of the new invocation. That map
-        // replaces the saved one, so the host ports of the previous
-        // run are not kept: unassigned ports are picked afresh, and
-        // a port which another process has taken since is either
-        // avoided or reported as in use.
-        let result = result.and_then(|()| {
-            if self.emu_config().host.networking == NetworkingMode::User {
-                crate::finalize_port_mapping(self.emu_config_mut())
-            } else {
-                Ok(())
-            }
-        });
         if result.is_ok() {
             self.data.set_engine_state(EngineState::Configured);
         } else {
@@ -864,7 +845,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_configure_assigns_host_ports() {
+    fn test_configure_leaves_unassigned_host_ports_for_qmp() {
         let env = ffx_config::test_init().unwrap();
         let mut cfg = EmulatorConfiguration::default();
         cfg.host.networking = NetworkingMode::User;
@@ -875,13 +856,13 @@ mod tests {
         let mut engine =
             QemuEngine::new(&env.context, data, EmulatorInstances::new(PathBuf::new()));
 
-        // QEMU needs a host port for every port which is forwarded to the guest. An instance
-        // which is reused is configured, but not staged, so they have to be assigned here.
+        // Unassigned host ports are passed to QEMU as port 0 and discovered via QMP at runtime
+        // rather than pre-allocated during configure().
         engine.configure().expect("configure engine");
 
         let ssh = engine.emu_config().host.port_map.get("ssh").expect("ssh port mapping");
         assert_eq!(ssh.guest, 22);
-        assert!(ssh.host.is_some_and(|port| port != 0), "no host port assigned: {ssh:?}");
+        assert_eq!(ssh.host, None);
         assert_eq!(engine.engine_state(), EngineState::Configured);
     }
 
