@@ -2,17 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use emulator_instance::EmulatorInstances;
 use ffx_config::EnvironmentContext;
-use ffx_config::keys::EMU_INSTANCE_ROOT_DIR;
 use ffx_emulator_config::{EmulatorEngine, SnapshotInfo};
 use ffx_emulator_engines::EngineBuilder;
 use ffx_emulator_snapshot_args::{SnapshotCommand, SnapshotSubCommand};
 use ffx_writer::VerifiedMachineWriter;
-use fho::{FfxMain, FfxTool, Result, bug, return_user_error, user_error};
+use fho::{FfxMain, FfxTool, Result, return_user_error, user_error};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::path::PathBuf;
 
 /// The result of a successful `ffx emu snapshot` subcommand.
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -53,9 +50,7 @@ impl FfxMain for EmuSnapshotTool {
 impl EmuSnapshotTool {
     /// Returns the engine of the emulator instance which the command applies to.
     fn get_engine(&self) -> Result<Box<dyn EmulatorEngine>> {
-        let instance_dir: PathBuf =
-            self.context.get(EMU_INSTANCE_ROOT_DIR).map_err(|e| bug!("{e}"))?;
-        let builder = EngineBuilder::new(&self.context, EmulatorInstances::new(instance_dir));
+        let builder = EngineBuilder::from_env(&self.context)?;
 
         let mut name = match &self.cmd.subcommand {
             SnapshotSubCommand::Delete(cmd) => cmd.name.clone(),

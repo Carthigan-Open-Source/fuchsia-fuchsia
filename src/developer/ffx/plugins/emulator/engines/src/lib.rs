@@ -77,6 +77,13 @@ impl EngineBuilder {
         }
     }
 
+    /// Create a new EngineBuilder using the emulator instance directories from `context`.
+    pub fn from_env(context: &EnvironmentContext) -> Result<Self> {
+        let dirs: Vec<PathBuf> =
+            context.get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR).map_err(|e| bug!("{e}"))?;
+        Ok(Self::new(context, EmulatorInstances::from(dirs)))
+    }
+
     /// Set the configuration to use when building a new engine.
     pub fn config(mut self, config: EmulatorConfiguration) -> EngineBuilder {
         self.emulator_configuration = config;
@@ -142,21 +149,11 @@ impl EngineBuilder {
         // Set up the instance directory, now that we have enough information.
         let name = self.emulator_configuration.runtime.name.clone();
         self.emulator_configuration.runtime.engine_type = self.engine_type;
-        let instance_dir =
-            self.emu_instances.get_instance_dir(&name, true).map_err(anyhow::Error::from)?;
-        self.emulator_configuration.runtime.instance_directory = instance_dir.clone();
-
-        self.configure_short_sockets(&instance_dir);
-
-        let serial_enabled = self
-            .serial_enabled
-            .unwrap_or_else(|| self.context.get(EMU_SERIAL_ENABLED).unwrap_or(true));
-        update_serial_number(&mut self.emulator_configuration, serial_enabled);
 
         // Make sure we don't overwrite an existing instance.
-        if let Ok(EngineOption::DoesExist(instance_data)) =
-            read_from_disk(&self.emulator_configuration.runtime.instance_directory)
-        {
+        let existing_dir =
+            self.emu_instances.get_instance_dir(&name, false).map_err(anyhow::Error::from)?;
+        if let Ok(EngineOption::DoesExist(instance_data)) = read_from_disk(&existing_dir) {
             if instance_data.is_running() {
                 return_user_error!(
                     "An emulator named {} is already running. \
@@ -167,6 +164,17 @@ impl EngineBuilder {
                 );
             }
         }
+
+        let instance_dir =
+            self.emu_instances.get_instance_dir(&name, true).map_err(anyhow::Error::from)?;
+        self.emulator_configuration.runtime.instance_directory = instance_dir.clone();
+
+        self.configure_short_sockets(&instance_dir);
+
+        let serial_enabled = self
+            .serial_enabled
+            .unwrap_or_else(|| self.context.get(EMU_SERIAL_ENABLED).unwrap_or(true));
+        update_serial_number(&mut self.emulator_configuration, serial_enabled);
 
         // Build and complete configuration on the engine, then pass it back to the caller.
         let instance_data = EmulatorInstanceData::new(

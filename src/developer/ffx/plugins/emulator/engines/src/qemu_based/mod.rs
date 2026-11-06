@@ -347,16 +347,14 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
     ) -> Result<GuestConfig> {
         let mut updated_guest = emu_config.guest.clone();
 
-        // Create the data directory if needed.
+        // Create the data directory if needed. Images are always staged in the
+        // primary (first) instance root; the other roots are only used for
+        // reading existing instances. This uses `get` rather than `get_file`,
+        // which would skip the primary root if it doesn't exist yet.
         let mut instance_root: PathBuf = env
-            .query(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)
-            .build()
-            .get_file(env)
+            .get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)
             .map_err(|e| bug!("Error reading config for instance root: {e}"))?;
-        // This should really just be part of the conversion, but the structure of the config file
-        // makes it awkward to do. The `file_check` function doesn't allow for returning an error,
-        // for example, and the `get_file` function has to support returning a `Vec` in addition to
-        // a `PathBuf`.
+        // An `emu.instance_dir` override may be a relative path.
         if !instance_root.has_root() {
             instance_root = std::fs::canonicalize(instance_root).bug()?;
         }

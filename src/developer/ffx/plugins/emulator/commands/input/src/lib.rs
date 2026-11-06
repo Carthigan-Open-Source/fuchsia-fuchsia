@@ -4,9 +4,7 @@
 
 //! `ffx emu input`: injects input events into a running emulator.
 
-use emulator_instance::EmulatorInstances;
 use ffx_config::EnvironmentContext;
-use ffx_config::keys::EMU_INSTANCE_ROOT_DIR;
 use ffx_emulator_config::{
     EmulatorEngine, InputAxis, InputEvent, InputStep, MouseInputButton, PressState,
 };
@@ -19,7 +17,6 @@ use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxMain, FfxTool, Result as FhoResult, bug, return_user_error, user_error};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::path::PathBuf;
 use std::time::Duration;
 
 mod keymap;
@@ -63,10 +60,7 @@ impl FfxMain for InputTool {
 
 impl InputTool {
     async fn get_engine(&self) -> FhoResult<Box<dyn EmulatorEngine>> {
-        let instance_dir: PathBuf =
-            self.context.get(EMU_INSTANCE_ROOT_DIR).map_err(|e| bug!("{e}"))?;
-        let emu_instances = EmulatorInstances::new(instance_dir);
-        let builder = EngineBuilder::new(&self.context, emu_instances);
+        let builder = EngineBuilder::from_env(&self.context)?;
 
         let mut name = self.cmd.name.clone();
         builder

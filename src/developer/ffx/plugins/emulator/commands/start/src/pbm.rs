@@ -259,8 +259,11 @@ async fn apply_command_line_options(
     emu_config.runtime.hidpi_scaling = cmd.hidpi_scaling;
     emu_config.runtime.addl_kernel_args = cmd.kernel_args.clone();
     emu_config.runtime.name = cmd.name(ctx)?;
+    // Don't create the instance directory here: `ffx emu start` hasn't yet checked whether an
+    // instance with this name is already running. `EngineBuilder::build` creates it after that
+    // check.
     emu_config.runtime.instance_directory =
-        emu_instances.get_instance_dir(&emu_config.runtime.name, true)?;
+        emu_instances.get_instance_dir(&emu_config.runtime.name, false)?;
     emu_config.runtime.reuse = cmd.reuse;
     emu_config.runtime.snapshots_enabled = cmd.enable_snapshots;
     emu_config.runtime.from_snapshot = cmd.from_snapshot.clone();

@@ -142,9 +142,9 @@ impl TryFromEnv for EngineOperationsData {
     type Error = fho::Error;
     async fn try_from_env(env: &fho::FhoEnvironment) -> std::result::Result<Self, Self::Error> {
         let context = env.environment_context();
-        let instance_dir: PathBuf =
+        let dirs: Vec<PathBuf> =
             context.get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR).map_err(|e| bug!("{e}"))?;
-        Ok(Self { context: context.clone(), emu_instances: EmulatorInstances::new(instance_dir) })
+        Ok(Self { context: context.clone(), emu_instances: EmulatorInstances::from(dirs) })
     }
 }
 
