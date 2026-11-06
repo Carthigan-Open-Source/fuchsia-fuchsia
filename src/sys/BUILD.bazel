@@ -28,6 +28,7 @@ test_suite(
         "//src/sys/fuzzing/realmfuzzer/coverage/tests",
         "//src/sys/fuzzing/registry:fuzz-registry-unittests",
         "//src/sys/fuzzing/registry/tests:registry-integration-tests",
+        "//src/sys/instrumentation_data_processor:instrumentation_data_processor_tests",
         "//src/sys/lib/component_debug:component_debug_unittests",
         "//src/sys/lib/elf_runner/tests/environ:elf_runner_environ_test",
         "//src/sys/lib/socket-to-stdio:socket-to-stdio-tests",

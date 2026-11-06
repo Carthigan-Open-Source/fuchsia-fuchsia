@@ -8,7 +8,6 @@ group("sys") {
   testonly = true
   deps = [
     "cache_manager",
-    "instrumentation_data_processor",
     "pkg",
     "time/timekeeper",
   ]
@@ -22,7 +21,6 @@ group("tests") {
     "component_manager:tests",
     "early_boot_instrumentation:tests",
     "fuzzing:tests",
-    "instrumentation_data_processor:tests",
     "lib:tests",
     "pkg:tests",
     "process-resolver:tests",

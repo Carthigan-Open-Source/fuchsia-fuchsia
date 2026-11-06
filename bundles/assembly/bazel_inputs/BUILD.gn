@@ -163,15 +163,6 @@ group("bootstrap") {
     "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
   ]
-
-  # Enabling profiling fundamentally changes how the platform is
-  # compiled and requires the addition of instrumentation_data_processor
-  # package in bootfs packages to collect and process profiles.
-  #
-  # This needs to always be included as a GN dep to satisfy the GN->Bazel
-  # bridge mechanics, which can't quite figure out that it's only needed when
-  # `is_profile` is true.
-  deps += [ "//bundles/assembly/bazel_inputs/src/sys/instrumentation_data_processor:instrumentation_data_processor_pkg" ]
 }
 
 group("base_drivers_storage") {

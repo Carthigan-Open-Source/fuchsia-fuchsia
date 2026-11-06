@@ -209,7 +209,7 @@ assembly_input_bundle(
         # compiled and requires the addition of instrumentation_data_processor
         # package in bootfs packages to collect and process profiles.
         "//build/bazel/config/select/is_profile:true": _BOOTSTRAP_AIB_BOOTSTRAP_PKGS + [
-            "//bundles/assembly/bazel_inputs/src/sys/instrumentation_data_processor:instrumentation_data_processor_pkg",
+            "//src/sys/instrumentation_data_processor:instrumentation_data_processor_pkg",
         ],
     }),
     bootstrap_shards = select({
