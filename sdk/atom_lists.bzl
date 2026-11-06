@@ -56,6 +56,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/stdcompat:stdcompat_idk",
     "//sdk/lib/sys/component/cpp/testing:cpp_library_idk",
     "//sdk/lib/sys/cpp:cpp_idk",
+    "//sdk/lib/sys/cpp/testing:cpp_idk",
     "//sdk/lib/sys/service/cpp:cpp_idk",
     "//sdk/lib/syslog/cpp:cpp_idk",
     "//sdk/lib/syslog/structured_backend:structured_backend_idk",
