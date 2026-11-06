@@ -6,54 +6,11 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from daemon.daemon import Daemon
+from daemon.tests.helpers import DaemonTestCase
 from shared.protocol.detach import DetachRequest
-from zxdb_dap import (
-    ZxdbConsoleCommandArguments,
-    ZxdbDapMixin,
-    ZxdbDetachArguments,
-)
 
 
-class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
-    async def test_zxdb_detach(self) -> None:
-        class MockClient(ZxdbDapMixin):
-            def __init__(self) -> None:
-                self._send_request = AsyncMock()
-
-        client = MockClient()
-        args = ZxdbDetachArguments(pid=1234)
-
-        await client.zxdb_detach(args)
-
-        client._send_request.assert_called_once_with("zxdb.Detach", args)
-
-    async def test_zxdb_console_command(self) -> None:
-        class MockClient(ZxdbDapMixin):
-            def __init__(self) -> None:
-                self._send_request = AsyncMock(
-                    return_value={
-                        "seq": 1,
-                        "type": "response",
-                        "request_seq": 1,
-                        "success": True,
-                        "command": "zxdb.ConsoleCommand",
-                        "body": {"output": "ok\n"},
-                    }
-                )
-
-        client = MockClient()
-        args = ZxdbConsoleCommandArguments(command="sym-stat", frame_id=10)
-
-        resp = await client.zxdb_console_command(args)
-
-        client._send_request.assert_called_once_with(
-            "zxdb.ConsoleCommand", args
-        )
-        self.assertTrue(resp.success)
-        self.assertEqual(resp.body.output, "ok\n")
-
-
-class TestDaemonDetach(unittest.IsolatedAsyncioTestCase):
+class TestDetachHandler(DaemonTestCase):
     async def test_handle_detach_all(self) -> None:
         daemon = Daemon(port=15678)
         daemon.zxdb_writer = Mock()

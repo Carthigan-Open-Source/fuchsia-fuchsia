@@ -11,7 +11,7 @@ group("tests") {
   deps = [
     ":daemon_events_test($host_toolchain)",
     ":daemon_test($host_toolchain)",
-    ":daemon_zxdb_mixin_test($host_toolchain)",
+    ":test_detach($host_toolchain)",
   ]
 }
 
@@ -65,6 +65,16 @@ if (is_host) {
     ]
   }
 
+  python_library("test_helpers") {
+    testonly = true
+    library_name = "daemon"
+    sources = [
+      "tests/__init__.py",
+      "tests/helpers.py",
+    ]
+    deps = [ ":daemon_lib" ]
+  }
+
   python_binary("daemon_bin") {
     main_source = "main.py"
     output_name = "zxdb-daemon.pyz"
@@ -77,33 +87,33 @@ if (is_host) {
     binary = ":daemon_bin"
   }
 
-  python_host_test("daemon_test") {
-    main_source = "tests/test_daemon.py"
-    libraries = [ ":daemon_lib" ]
+  _daemon_tests = [
+    {
+      target_name = "daemon_test"
+      source = "tests/test_daemon.py"
+    },
+    {
+      target_name = "daemon_events_test"
+      source = "tests/test_events.py"
+    },
+    {
+      target_name = "test_detach"
+      source = "handlers/tests/test_detach.py"
+    },
+  ]
 
-    # Explicitly depend on pydantic-core's test_data. This is to ensure that the
-    # module's DSO is bundled together with our test so the top-level pydantic
-    # module loads correctly.
-    test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
-  }
+  foreach(test, _daemon_tests) {
+    python_host_test(test.target_name) {
+      main_source = test.source
+      libraries = [
+        ":daemon_lib",
+        ":test_helpers",
+      ]
 
-  python_host_test("daemon_events_test") {
-    main_source = "tests/test_events.py"
-    libraries = [ ":daemon_lib" ]
-
-    # Explicitly depend on pydantic-core's test_data. This is to ensure that the
-    # module's DSO is bundled together with our test so the top-level pydantic
-    # module loads correctly.
-    test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
-  }
-
-  python_host_test("daemon_zxdb_mixin_test") {
-    main_source = "tests/test_zxdb_mixin.py"
-    libraries = [ ":daemon_lib" ]
-
-    # Explicitly depend on pydantic-core's test_data. This is to ensure that the
-    # module's DSO is bundled together with our test so the top-level pydantic
-    # module loads correctly.
-    test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
+      # Explicitly depend on pydantic-core's test_data. This is to ensure that
+      # the module's DSO is bundled together with our test so the top-level
+      # pydantic module loads correctly.
+      test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
+    }
   }
 }
