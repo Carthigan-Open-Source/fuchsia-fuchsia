@@ -10,6 +10,7 @@ use fidl_fuchsia_scheduler::{
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuBox, RcuReadScope};
 use starnix_logging::{impossible_error, log_debug, log_error, log_warn, track_stub};
+use starnix_rcu::RcuHashMap;
 use starnix_sync::{LockDepMutex, ProfileHandleCacheLock, SystemModeLock};
 use starnix_task_command::TaskCommand;
 use starnix_uapi::errors::Errno;
@@ -17,7 +18,7 @@ use starnix_uapi::{
     SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RESET_ON_FORK,
     SCHED_RR, errno, error, sched_param,
 };
-use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Maximum Linux utilization clamp value (`SCHED_CAPACITY_SCALE`, 1024 = 100% capacity).
 pub const SCHED_CAPACITY_SCALE: u32 = 1024;
@@ -28,10 +29,16 @@ pub(super) const DEFAULT_SYSTEM_MODE: &str = "NOMINAL";
 /// Bounded timeout for synchronous `fuchsia.scheduler.RoleManager` FIDL calls.
 const ROLE_MANAGER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
+/// `zx::Profile` handles for the roles that have been applied so far, keyed by role name.
+///
+/// Lookups are lock-free, so threads changing roles do not serialize on this cache. Entries are
+/// only ever added: a role's profile does not change once `RoleManager` has returned it.
+type ProfileHandleCache = RcuHashMap<String, Arc<zx::Profile>, ProfileHandleCacheLock>;
+
 pub struct SchedulerManager {
     role_manager: Option<RoleManagerSynchronousProxy>,
     role_overrides: RoleOverrides,
-    profile_handle_cache: LockDepMutex<HashMap<String, zx::Profile>, ProfileHandleCacheLock>,
+    profile_handle_cache: ProfileHandleCache,
     system_mode: RcuBox<String>,
     system_mode_update_lock: LockDepMutex<(), SystemModeLock>,
 }
@@ -41,7 +48,7 @@ impl Default for SchedulerManager {
         Self {
             role_manager: None,
             role_overrides: RoleOverrides::default(),
-            profile_handle_cache: Default::default(),
+            profile_handle_cache: ProfileHandleCache::new(),
             system_mode: RcuBox::new(DEFAULT_SYSTEM_MODE.to_string()),
             system_mode_update_lock: Default::default(),
         }
@@ -52,7 +59,7 @@ impl SchedulerManager {
     /// Create a new SchedulerManager which will apply any provided `role_overrides` before
     /// computing a role name based on a Task's scheduler state.
     pub fn new(role_overrides: RoleOverrides) -> SchedulerManager {
-        let profile_handle_cache = Default::default();
+        let profile_handle_cache = ProfileHandleCache::new();
         let role_manager = fuchsia_runtime::with_thread_self(|thread| {
             let role_manager = connect_to_protocol_sync::<RoleManagerMarker>().unwrap();
             if let Err(e) = Self::set_zx_thread_role(
@@ -292,7 +299,7 @@ impl SchedulerManager {
         role_manager: &RoleManagerSynchronousProxy,
         thread: &zx::Thread,
         role_name: &str,
-        cache: &LockDepMutex<HashMap<String, zx::Profile>, ProfileHandleCacheLock>,
+        cache: &ProfileHandleCache,
     ) -> Result<(), Errno> {
         Self::set_zx_thread_role_with_profile_setter(
             role_manager,
@@ -307,16 +314,13 @@ impl SchedulerManager {
         role_manager: &RoleManagerSynchronousProxy,
         thread: &zx::Thread,
         role_name: &str,
-        cache: &LockDepMutex<HashMap<String, zx::Profile>, ProfileHandleCacheLock>,
+        cache: &ProfileHandleCache,
         set_profile: impl FnOnce(&zx::Profile) -> Result<(), zx::Status>,
     ) -> Result<(), Errno> {
         log_debug!(role_name; "setting thread role");
 
-        {
-            let params = cache.lock();
-            if let Some(profile) = params.get(role_name) {
-                return Self::set_zx_thread_profile(role_name, profile, set_profile);
-            }
+        if let Some(profile) = Self::get_cached_profile(cache, role_name) {
+            return Self::set_zx_thread_profile(role_name, &profile, set_profile);
         }
 
         let request = RoleManagerGetProfileForRoleRequest {
@@ -333,9 +337,8 @@ impl SchedulerManager {
                     return error!(EINVAL);
                 };
 
-                let mut params = cache.lock();
-                let profile = params.entry(role_name.to_string()).or_insert(profile);
-                Self::set_zx_thread_profile(role_name, profile, set_profile)
+                let profile = Self::cache_profile(cache, role_name, profile);
+                Self::set_zx_thread_profile(role_name, &profile, set_profile)
             }
             Ok(Err(status)) if status == zx::Status::TIMED_OUT.into_raw() => {
                 log_warn!(status:%; "GetRole returned TIMED_OUT");
@@ -371,6 +374,22 @@ impl SchedulerManager {
 
     fn map_role_manager_status(status: i32) -> Errno {
         if status == zx::Status::TIMED_OUT.into_raw() { errno!(ETIMEDOUT) } else { errno!(EINVAL) }
+    }
+
+    /// Returns the cached profile for `role_name`, if any.
+    fn get_cached_profile(cache: &ProfileHandleCache, role_name: &str) -> Option<Arc<zx::Profile>> {
+        let scope = RcuReadScope::new();
+        cache.get(&scope, role_name).cloned()
+    }
+
+    /// Caches `profile` for `role_name`, unless another thread cached one first, and returns the
+    /// cached profile.
+    fn cache_profile(
+        cache: &ProfileHandleCache,
+        role_name: &str,
+        profile: zx::Profile,
+    ) -> Arc<zx::Profile> {
+        cache.lock().entry(role_name.to_string()).or_insert_with(|| Arc::new(profile)).get()
     }
 
     /// Applies `profile` to the target thread via `set_profile`.
@@ -414,9 +433,9 @@ impl SchedulerManager {
     fn prewarm_role_profile(
         role_manager: &RoleManagerSynchronousProxy,
         role_name: &str,
-        cache: &LockDepMutex<HashMap<String, zx::Profile>, ProfileHandleCacheLock>,
+        cache: &ProfileHandleCache,
     ) -> Result<(), Errno> {
-        if cache.lock().contains_key(role_name) {
+        if Self::get_cached_profile(cache, role_name).is_some() {
             return Ok(());
         }
         let request = RoleManagerGetProfileForRoleRequest {
@@ -432,7 +451,7 @@ impl SchedulerManager {
                     log_warn!(role_name; "GetRole returned success but no profile handle");
                     return error!(EINVAL);
                 };
-                cache.lock().entry(role_name.to_string()).or_insert(profile);
+                Self::cache_profile(cache, role_name, profile);
                 Ok(())
             }
             Ok(Err(status)) if status == zx::Status::NOT_SUPPORTED.into_raw() => Ok(()),
@@ -1386,10 +1405,7 @@ mod tests {
             });
         });
 
-        let cache = LockDepMutex::new(HashMap::from([(
-            "cached_role".to_string(),
-            invalid_profile_for_test(),
-        )]));
+        let cache = cache_with_profile_for_test("cached_role");
         // Roles already present in `cache` short-circuit without issuing a FIDL RPC.
         assert_eq!(
             SchedulerManager::prewarm_role_profile(&role_manager, "cached_role", &cache),
@@ -1425,6 +1441,22 @@ mod tests {
 
         let _ = stop_tx.send(());
         server_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn prewarm_role_profile_cached_role_does_not_wait_for_cache_lock() {
+        let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
+        // Drop the server endpoint so any fallback FIDL call would fail with PEER_CLOSED.
+        drop(server_end);
+
+        let cache = cache_with_profile_for_test("cached_role");
+
+        run_while_holding_cache_lock(&cache, || {
+            assert_eq!(
+                SchedulerManager::prewarm_role_profile(&role_manager, "cached_role", &cache),
+                Ok(())
+            );
+        });
     }
 
     #[fuchsia::test]
@@ -1530,6 +1562,22 @@ mod tests {
         zx::Profile::from(zx::NullableHandle::from(client))
     }
 
+    fn cache_with_profile_for_test(role_name: &str) -> ProfileHandleCache {
+        let cache = ProfileHandleCache::new();
+        cache.insert(role_name.to_string(), Arc::new(invalid_profile_for_test()));
+        cache
+    }
+
+    /// Runs `f` on another thread while the current thread holds `cache`'s lock.
+    ///
+    /// If `f` waits for the cache lock, it never returns and the test times out.
+    fn run_while_holding_cache_lock(cache: &ProfileHandleCache, f: impl FnOnce() + Send) {
+        let _guard = cache.lock();
+        thread::scope(|scope| {
+            scope.spawn(f);
+        });
+    }
+
     #[fuchsia::test]
     async fn commit_thread_role_failure_does_not_update_committed_role_name() {
         spawn_kernel_and_run_sync(|current_task| {
@@ -1539,10 +1587,7 @@ mod tests {
 
             let manager = SchedulerManager {
                 role_manager: Some(role_manager),
-                profile_handle_cache: LockDepMutex::new(HashMap::from([(
-                    "fuchsia.starnix.fair.16".to_string(),
-                    invalid_profile_for_test(),
-                )])),
+                profile_handle_cache: cache_with_profile_for_test("fuchsia.starnix.fair.16"),
                 ..Default::default()
             };
 
@@ -1573,10 +1618,7 @@ mod tests {
         // Drop the server endpoint so any fallback FIDL call would fail with PEER_CLOSED.
         drop(server_end);
 
-        let cache = LockDepMutex::new(HashMap::from([(
-            "fuchsia.starnix.fair.16".to_string(),
-            invalid_profile_for_test(),
-        )]));
+        let cache = cache_with_profile_for_test("fuchsia.starnix.fair.16");
 
         fuchsia_runtime::with_thread_self(|thread| {
             let mut called = false;
@@ -1596,15 +1638,39 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn set_zx_thread_role_cached_profile_does_not_wait_for_cache_lock() {
+        let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
+        // Drop the server endpoint so any fallback FIDL call would fail with PEER_CLOSED.
+        drop(server_end);
+
+        let cache = cache_with_profile_for_test("fuchsia.starnix.fair.16");
+
+        run_while_holding_cache_lock(&cache, || {
+            fuchsia_runtime::with_thread_self(|thread| {
+                let mut called = false;
+                let result = SchedulerManager::set_zx_thread_role_with_profile_setter(
+                    &role_manager,
+                    thread,
+                    "fuchsia.starnix.fair.16",
+                    &cache,
+                    |_| {
+                        called = true;
+                        Ok(())
+                    },
+                );
+                assert_eq!(result, Ok(()));
+                assert!(called);
+            });
+        });
+    }
+
+    #[fuchsia::test]
     fn set_zx_thread_role_cached_profile_bad_state_is_ignored() {
         let (role_manager, server_end) = fidl::endpoints::create_sync_proxy::<RoleManagerMarker>();
         // Drop the server endpoint so any fallback FIDL call to RoleManager would fail.
         drop(server_end);
 
-        let cache = LockDepMutex::new(HashMap::from([(
-            "fuchsia.starnix.fair.16".to_string(),
-            invalid_profile_for_test(),
-        )]));
+        let cache = cache_with_profile_for_test("fuchsia.starnix.fair.16");
 
         fuchsia_runtime::with_thread_self(|thread| {
             let result = SchedulerManager::set_zx_thread_role_with_profile_setter(
@@ -1633,10 +1699,7 @@ mod tests {
             signals.contains(zx::Signals::CHANNEL_READABLE)
         });
 
-        let cache = LockDepMutex::new(HashMap::from([(
-            "fuchsia.starnix.fair.16".to_string(),
-            invalid_profile_for_test(),
-        )]));
+        let cache = cache_with_profile_for_test("fuchsia.starnix.fair.16");
 
         fuchsia_runtime::with_thread_self(|thread| {
             let result = SchedulerManager::set_zx_thread_role(
