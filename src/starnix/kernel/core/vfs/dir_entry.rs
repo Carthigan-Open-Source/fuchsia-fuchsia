@@ -946,11 +946,27 @@ impl DirEntry {
     /// Remove the child with the given name from the children cache.  The child must not have any
     /// mounts.
     pub fn remove_child(&self, name: &FsStr, mounts: &Mounts) {
+        self.remove_child_if(name, mounts, |_| true);
+    }
+
+    /// Removes the child with the given name from the children cache if `predicate` returns `true`
+    /// while holding the children write lock. The child must not have any mounts.
+    pub fn remove_child_if(
+        &self,
+        name: &FsStr,
+        mounts: &Mounts,
+        predicate: impl FnOnce(&DirEntryHandle) -> bool,
+    ) {
+        // Declare `child` before `children` so any last reference drops after releasing the lock.
+        let child;
         let mut children = self.children.write();
-        let child = children.remove(name).and_then(|weak| weak.upgrade());
-        if let Some(child) = child {
+        child = children.get(name).and_then(|weak| weak.upgrade());
+        if child.as_ref().is_none_or(predicate) {
+            children.remove(name);
             std::mem::drop(children);
-            child.destroy(mounts);
+            if let Some(child) = child {
+                child.destroy(mounts);
+            }
         }
     }
 

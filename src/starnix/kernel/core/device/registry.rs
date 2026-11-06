@@ -6,7 +6,7 @@ use crate::device::kobject::{
     Bus, Class, Device, DeviceMetadata, DeviceSubsystem, UEventAction, UEventContext,
 };
 use crate::device::kobject_store::KObjectStore;
-use crate::fs::devtmpfs::{devtmpfs_create_device, devtmpfs_remove_path};
+use crate::fs::devtmpfs::{devtmpfs_create_device, devtmpfs_remove_device};
 use crate::fs::sysfs::build_device_directory;
 use crate::task::{CurrentTask, Kernel, register_delayed_release};
 use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
@@ -23,7 +23,7 @@ use starnix_uapi::as_any::AsAny;
 use starnix_uapi::device_id::{DYN_MAJOR_RANGE, DeviceId, MISC_DYNANIC_MINOR_RANGE, MISC_MAJOR};
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::file_mode::mode;
+use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::{Deref, Range};
@@ -56,6 +56,14 @@ impl DeviceMode {
     /// The range of minor device numbers available for this device mode.
     pub fn minor_range(&self) -> Range<u32> {
         0..self.minor_count()
+    }
+
+    /// The `FileMode` file-type bits (`IFCHR` or `IFBLK`) for this device mode.
+    pub fn file_type(&self) -> FileMode {
+        match self {
+            Self::Char => FileMode::IFCHR,
+            Self::Block => FileMode::IFBLK,
+        }
     }
 }
 
@@ -290,10 +298,10 @@ struct DeviceRegistryListeners {
     /// Listeners notified when device uevents are dispatched by the registry.
     listeners: BTreeMap<u64, Box<dyn DeviceListener>>,
 
-    /// The next identifier to use for a listener.
+    /// Next identifier to use for a listener.
     next_listener_id: u64,
 
-    /// The next event identifier to use when notifying listeners.
+    /// Next event identifier to use when notifying listeners.
     next_event_id: u64,
 }
 
@@ -663,7 +671,7 @@ impl DeviceRegistry {
     pub fn remove_device(&self, current_task: &CurrentTask, device: Device) {
         if let Some(metadata) = device.metadata() {
             if current_task.kernel().features.devtmpfs {
-                if let Err(err) = devtmpfs_remove_path(current_task, metadata.devname.as_ref()) {
+                if let Err(err) = devtmpfs_remove_device(current_task, metadata) {
                     log_error!("Cannot remove device {:?} ({:?})", device, err);
                 }
             }
@@ -716,7 +724,7 @@ impl DeviceRegistry {
     /// If you register an entire major device, use [`Self::add_major_device`] and
     /// [`Self::remove_device`] to manage the `sysfs` and `devtmpfs` entries for each minor device
     /// rather than registering individual minor devices.
-    pub fn register_major<'a>(
+    pub fn register_major(
         &self,
         name: FsString,
         mode: DeviceMode,
@@ -728,7 +736,7 @@ impl DeviceRegistry {
     }
 
     /// Allocate an anonymous device identifier.
-    pub fn next_anonymous_dev_id<'a>(&self) -> DeviceId {
+    pub fn next_anonymous_dev_id(&self) -> DeviceId {
         let mut state = self.state.lock();
         let id = DeviceId::new(0, state.next_anon_minor);
         state.next_anon_minor += 1;
@@ -736,10 +744,7 @@ impl DeviceRegistry {
     }
 
     /// Registers a listener for device uevents and returns its [`DeviceListenerKey`].
-    pub fn register_listener<'a>(
-        &self,
-        listener: impl DeviceListener + 'static,
-    ) -> DeviceListenerKey {
+    pub fn register_listener(&self, listener: impl DeviceListener + 'static) -> DeviceListenerKey {
         let mut listeners = self.listeners.lock();
         let key = listeners.next_listener_id;
         listeners.next_listener_id += 1;
@@ -748,13 +753,13 @@ impl DeviceRegistry {
     }
 
     /// Unregisters a listener previously registered via [`Self::register_listener`].
-    pub fn unregister_listener<'a>(&self, key: &DeviceListenerKey) {
+    pub fn unregister_listener(&self, key: &DeviceListenerKey) {
         self.listeners.lock().listeners.remove(key);
     }
 
     /// Dispatches a uevent with the next monotonic sequence number for `device` to all registered
     /// listeners.
-    pub fn dispatch_uevent<'a>(&self, action: UEventAction, device: Device) {
+    pub fn dispatch_uevent(&self, action: UEventAction, device: Device) {
         let mut listeners = self.listeners.lock();
         let event_id = listeners.next_event_id;
         listeners.next_event_id += 1;
@@ -802,7 +807,7 @@ impl Default for DeviceRegistry {
     }
 }
 
-/// An allocator for `DeviceId`
+/// Allocator for [`DeviceId`] ranges.
 struct DeviceIdAllocator {
     /// Total ranges of device identifiers managed by this allocator.
     ranges: Vec<Range<DeviceId>>,
@@ -847,7 +852,7 @@ impl DeviceIdAllocator {
         let Some(next) = id.next_minor() else {
             return;
         };
-        if self.freelist.iter().any(|range| range.start <= id && id < range.end) {
+        if self.freelist.iter().any(|range| range.contains(&id)) {
             return;
         };
         // Coalesce with any immediately adjacent free ranges to prevent freelist fragmentation
@@ -1392,7 +1397,7 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn registry_listener_can_query_registry_and_devtmpfs_collision_does_not_fail_add() {
+    async fn registry_listener_can_query_registry() {
         spawn_kernel_with_features_and_run(
             async |current_task| {
                 let kernel = current_task.kernel();
@@ -1415,29 +1420,92 @@ mod tests {
                     },
                 );
 
-                // First device creates `/dev/colliding_dev` in `devtmpfs`.
-                let dev1 = registry
-                    .add_misc_device(kernel, "colliding_dev".into(), simple_device_ops::<DevNull>)
-                    .expect("add first misc device");
-                // Second device with a colliding `devtmpfs` name still succeeds and dispatches Add.
-                let dev2 = registry
-                    .add_misc_device(kernel, "colliding_dev".into(), simple_device_ops::<DevNull>)
-                    .expect("add second misc device despite devtmpfs collision");
-
-                registry.remove_device(&current_task, dev2);
-                registry.remove_device(&current_task, dev1);
+                let dev = registry
+                    .add_misc_device(
+                        kernel,
+                        "test_misc_listener".into(),
+                        simple_device_ops::<DevNull>,
+                    )
+                    .expect("add misc device");
+                registry.remove_device(&current_task, dev);
 
                 assert_eq!(
                     std::mem::take(&mut *observed.lock()),
-                    vec![
-                        (UEventAction::Add, true),
-                        (UEventAction::Add, true),
-                        (UEventAction::Remove, false),
-                        (UEventAction::Remove, false),
-                    ]
+                    vec![(UEventAction::Add, true), (UEventAction::Remove, false)]
                 );
 
                 registry.unregister_listener(&key);
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn devtmpfs_collision_does_not_fail_add_and_preserves_existing_node_on_remove() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let kernel = current_task.kernel();
+                let registry = &kernel.device_registry;
+                let class = registry.objects.get_or_create_class("test_devtmpfs_class".into());
+
+                // First device creates `/dev/colliding_dev` in `devtmpfs`.
+                let dev1 = registry
+                    .add_dyn_device_with_devname(
+                        kernel,
+                        "dev1".into(),
+                        "colliding_dev".into(),
+                        class.clone(),
+                        build_device_directory,
+                        simple_device_ops::<DevNull>,
+                    )
+                    .expect("add first dyn device");
+                let dev1_devt = dev1.metadata().expect("dev1 metadata").devt;
+                // Second device with a distinct `sysfs` name and a colliding `devtmpfs` `devname`
+                // still succeeds and does not overwrite `/dev/colliding_dev`.
+                let dev2 = registry
+                    .add_dyn_device_with_devname(
+                        kernel,
+                        "dev2".into(),
+                        "colliding_dev".into(),
+                        class,
+                        build_device_directory,
+                        simple_device_ops::<DevNull>,
+                    )
+                    .expect("add second dyn device despite devtmpfs collision");
+
+                let devtmpfs_root =
+                    crate::fs::devtmpfs::DevTmpFs::from_kernel(kernel).root().clone();
+                let has_colliding_dev_for = |expected_devt| {
+                    devtmpfs_root.get_children(|children| {
+                        children
+                            .get("colliding_dev".into())
+                            .and_then(|weak| weak.upgrade())
+                            .is_some_and(|child| child.node.info().rdev == expected_devt)
+                    })
+                };
+                assert!(has_colliding_dev_for(dev1_devt));
+
+                // Removing `dev2` must not unlink `dev1`'s `/dev/colliding_dev` node.
+                registry.remove_device(&current_task, dev2);
+                assert!(has_colliding_dev_for(dev1_devt));
+
+                // Removing a block device with the same `devname` and `rdev` must also preserve
+                // `dev1`'s character device node.
+                let blk_dev = registry.add_device(
+                    kernel,
+                    "blk_colliding".into(),
+                    DeviceMetadata::new("colliding_dev".into(), dev1_devt, DeviceMode::Block),
+                    registry.objects.get_or_create_class("test_devtmpfs_blk".into()),
+                    simple_device_ops::<DevNull>,
+                );
+                registry.remove_device(&current_task, blk_dev);
+                assert!(has_colliding_dev_for(dev1_devt));
+
+                registry.remove_device(&current_task, dev1);
+                assert!(devtmpfs_root.get_children(|children| {
+                    children.get("colliding_dev".into()).and_then(|weak| weak.upgrade()).is_none()
+                }));
             },
             KernelFeatures { devtmpfs: true, ..Default::default() },
         )
