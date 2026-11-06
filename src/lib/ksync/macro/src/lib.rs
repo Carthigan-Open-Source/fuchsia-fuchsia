@@ -22,7 +22,7 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Fields, Ident, ItemStruct, Type, TypePath, parse_macro_input};
+use syn::{Fields, Ident, ItemStruct, Type, TypePath};
 
 struct MutexField {
     ident: Ident,
@@ -3256,6 +3256,8 @@ struct SingletonLockInput {
     lock_type: Option<Type>,
     /// Optional placement of the singleton's static storage.
     placement: Option<SingletonPlacement>,
+    /// Optional extra lockdep flags OR'd into `LockClassRegistration::with_flags`.
+    flags: Option<syn::Expr>,
 }
 
 impl syn::parse::Parse for SingletonLockInput {
@@ -3270,10 +3272,26 @@ impl syn::parse::Parse for SingletonLockInput {
         let name = input.parse::<Ident>()?;
         let mut lock_type = None;
         let mut placement = None;
+        let mut flags = None;
         while input.peek(syn::Token![,]) {
             let _: syn::Token![,] = input.parse()?;
             if input.is_empty() {
                 break;
+            }
+            if input.peek(Ident) && input.peek2(syn::Token![=]) {
+                let key = input.parse::<Ident>()?;
+                if key != "flags" {
+                    return Err(syn::Error::new(key.span(), "expected `flags = <expr>`"));
+                }
+                if flags.is_some() {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "duplicate `flags` argument in `declare_singleton_lock!`",
+                    ));
+                }
+                let _: syn::Token![=] = input.parse()?;
+                flags = Some(input.parse::<syn::Expr>()?);
+                continue;
             }
             // A placement keyword is a bare identifier followed by a comma or the end of the
             // input. Anything else must be the lock type.
@@ -3294,34 +3312,47 @@ impl syn::parse::Parse for SingletonLockInput {
                 placement = Some(p);
                 continue;
             }
-            if lock_type.is_some() || placement.is_some() {
+            if lock_type.is_some() || placement.is_some() || flags.is_some() {
                 return Err(input.error(
-                    "expected `cpu_align` or `cpu_align_exclusive` (the lock type must come \
-                     right after the name)",
+                    "expected `cpu_align`, `cpu_align_exclusive`, or `flags = <expr>` \
+                     (the lock type must come right after the name)",
                 ));
             }
             lock_type = Some(input.parse::<Type>()?);
         }
-        Ok(SingletonLockInput { attrs, vis, _struct_token, name, lock_type, placement })
+        Ok(SingletonLockInput { attrs, vis, _struct_token, name, lock_type, placement, flags })
     }
 }
 
 /// Declares a singleton lock class and its statically initialized lock.
 ///
-/// Syntax: `declare_singleton_lock!([#[attrs]] [vis] Name, RawLockType [, placement] [,])`.
+/// Syntax:
+/// `declare_singleton_lock!([#[attrs]] [vis] Name, RawLockType [, placement]`
+/// `[, flags = <expr>] [,])`.
 ///
 /// `RawLockType` is required: `ksync` has no default raw lock type, since it cannot name the
-/// kernel's `TrackedMutex`. The optional `placement` controls the singleton's static storage,
-/// mirroring the C++ kernel's `<align.h>`:
+/// kernel's `TrackedMutex`. Passing an untracked storage type (such as `SpinLock`) omits
+/// lockdep class registration and per-acquisition tracking state. The optional `placement`
+/// controls the singleton's static storage, mirroring the C++ kernel's `<align.h>`:
 ///
 /// - `cpu_align`: like C++ `__CPU_ALIGN`, aligns the static to a cache line (64 bytes, the kernel's
 ///   `MAX_CACHE_LINE` on every supported architecture) and pads its size to a multiple of it.
 /// - `cpu_align_exclusive`: like C++ `__CPU_ALIGN_EXCLUSIVE`, `cpu_align` plus placing the static
 ///   in `.data.cpu_align_exclusive`, so that the lock has exclusive use of its cache line(s).
+///
+/// The optional `flags = <expr>` argument specifies additional lockdep flags to OR into
+/// `LockClassRegistration::with_flags`.
 #[proc_macro]
 pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
-    let SingletonLockInput { attrs, vis, name, lock_type, placement, .. } =
-        parse_macro_input!(input as SingletonLockInput);
+    declare_singleton_lock_impl(input.into()).into()
+}
+
+fn declare_singleton_lock_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    let SingletonLockInput { attrs, vis, name, lock_type, placement, flags, .. } =
+        match syn::parse2::<SingletonLockInput>(input) {
+            Ok(parsed) => parsed,
+            Err(err) => return err.to_compile_error(),
+        };
 
     let Some(raw_lock) = lock_type else {
         return syn::Error::new(
@@ -3330,15 +3361,28 @@ pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
              `declare_singleton_lock!(Name, TrackedMutex)` (kernel) or \
              `declare_singleton_lock!(Name, RawMutex)` (host)",
         )
-        .to_compile_error()
-        .into();
+        .to_compile_error();
     };
+    let raw_lock_tokens = quote! { #raw_lock };
+    let is_untracked = is_untracked_storage_type(&raw_lock_tokens);
+    if is_untracked && flags.is_some() {
+        return syn::Error::new(
+            name.span(),
+            "untracked singleton locks cannot specify lockdep flags",
+        )
+        .to_compile_error();
+    }
+
     let name_str = name.to_string();
     let name_upper = name_str.to_ascii_uppercase();
     let string_reg_ident = format_ident!("{}_STRING_REG", name_upper);
     let reg_ident = format_ident!("{}_REGISTRATION", name_upper);
+    let extra_flags = match flags {
+        Some(flags) => quote! { | (#flags) },
+        None => quote! {},
+    };
 
-    let lock_methods = if is_monitored_spinlock_type(&quote! { #raw_lock }) {
+    let lock_methods = if is_monitored_spinlock_type(&raw_lock_tokens) {
         quote! {
             /// Acquires the singleton monitored spinlock using the default policy and source tag.
             #[inline]
@@ -3386,8 +3430,14 @@ pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
         }
     };
 
-    let singleton_init = quote! {
-        ::ksync::KMutex::new(<#raw_lock>::const_init(<#name as ::ksync::LockClass>::ID))
+    let singleton_init = if is_untracked {
+        quote! {
+            ::ksync::KMutex::new(<#raw_lock as ::ksync::ConstRawLock>::INIT)
+        }
+    } else {
+        quote! {
+            ::ksync::KMutex::new(<#raw_lock>::const_init(<#name as ::ksync::LockClass>::ID))
+        }
     };
     let section_attr = (placement == Some(SingletonPlacement::CpuAlignExclusive))
         .then(|| quote! { #[unsafe(link_section = ".data.cpu_align_exclusive")] });
@@ -3408,29 +3458,43 @@ pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
         }
     };
 
+    let class_registration = if is_untracked {
+        quote! {
+            impl ::ksync::LockClass for #name {
+                const ID: *mut ::core::ffi::c_void = ::core::ptr::null_mut();
+                const FLAGS: ::ksync::LockFlags = ::ksync::LOCK_FLAGS_NONE;
+            }
+        }
+    } else {
+        quote! {
+            const _: () = {
+                ::ksync::declare_interned_string!(#string_reg_ident, #name_str);
+
+                #[unsafe(link_section = "rust_lock_classes")]
+                #[used]
+                static #reg_ident: ::ksync::LockClassRegistration =
+                    ::ksync::LockClassRegistration::with_flags(
+                        &#string_reg_ident,
+                        <#name as ::ksync::LockClass>::FLAGS,
+                    );
+
+                impl ::ksync::LockClass for #name {
+                    const ID: *mut ::core::ffi::c_void = #reg_ident.get();
+                    const FLAGS: ::ksync::LockFlags =
+                        <#raw_lock>::LOCK_FLAGS
+                            | ::ksync::LOCK_FLAGS_SINGLETON_LOCK
+                            #extra_flags;
+                }
+            };
+        }
+    };
+
     quote! {
         #(#attrs)*
         #[derive(Debug, Copy, Clone)]
         #vis struct #name;
 
-        const _: () = {
-            ::ksync::declare_interned_string!(#string_reg_ident, #name_str);
-
-            #[unsafe(link_section = "rust_lock_classes")]
-            #[used]
-            static #reg_ident: ::ksync::LockClassRegistration =
-                ::ksync::LockClassRegistration::with_flags(
-                    &#string_reg_ident,
-                    <#name as ::ksync::LockClass>::FLAGS,
-                );
-
-            impl ::ksync::LockClass for #name {
-                const ID: *mut ::core::ffi::c_void = #reg_ident.get();
-                const FLAGS: ::ksync::LockFlags =
-                    <#raw_lock>::LOCK_FLAGS
-                        | ::ksync::LOCK_FLAGS_SINGLETON_LOCK;
-            }
-        };
+        #class_registration
 
         impl #name {
             /// Returns a reference to the global singleton mutex.
@@ -3449,7 +3513,6 @@ pub fn declare_singleton_lock(input: TokenStream) -> TokenStream {
             #lock_methods
         }
     }
-    .into()
 }
 
 #[cfg(test)]
@@ -4161,5 +4224,59 @@ mod tests {
         .to_string();
         assert!(!ok.contains("compile_error"), "unexpected error: {ok}");
         assert!(ok.contains("KMutex < ExplicitKMutexMuClass , RawMutex >"), "unexpected: {ok}");
+    }
+
+    #[test]
+    fn test_declare_singleton_lock_flags_and_untracked() {
+        let with_flags = declare_singleton_lock_impl(quote! {
+            pub MyTrackedLock, RawSpinlock, cpu_align, flags = ::ksync::LOCK_FLAGS_NESTABLE
+        })
+        .to_string();
+        assert!(!with_flags.contains("compile_error"), "unexpected error: {with_flags}");
+        assert!(with_flags.contains("MYTRACKEDLOCK_REGISTRATION"), "unexpected: {with_flags}");
+        assert!(
+            with_flags.contains("| (:: ksync :: LOCK_FLAGS_NESTABLE)"),
+            "missing extra flags: {with_flags}"
+        );
+        assert!(with_flags.contains("__KsyncCpuAligned"), "missing cpu_align: {with_flags}");
+
+        let dup_flags = declare_singleton_lock_impl(quote! {
+            MyDupFlagsLock,
+            RawSpinlock,
+            flags = ::ksync::LOCK_FLAGS_NESTABLE,
+            flags = ::ksync::LOCK_FLAGS_MULTI_ACQUIRE,
+        })
+        .to_string();
+        assert!(
+            dup_flags.contains("compile_error")
+                && dup_flags.contains("duplicate `flags` argument in `declare_singleton_lock!`"),
+            "unexpected output: {dup_flags}"
+        );
+
+        let untracked = declare_singleton_lock_impl(quote! {
+            IpiTaskLock, crate::kernel::spinlock::SpinLock, cpu_align_exclusive,
+        })
+        .to_string();
+        assert!(!untracked.contains("compile_error"), "unexpected error: {untracked}");
+        assert!(!untracked.contains("rust_lock_classes"), "unexpected registration: {untracked}");
+        assert!(
+            untracked.contains("ConstRawLock > :: INIT")
+                && untracked.contains(".data.cpu_align_exclusive")
+                && untracked.contains("null_mut ()"),
+            "unexpected untracked expansion: {untracked}"
+        );
+
+        let untracked_with_flags = declare_singleton_lock_impl(quote! {
+            BadUntrackedFlags,
+            SpinLock,
+            flags = ::ksync::LOCK_FLAGS_TRACKING_DISABLED,
+        })
+        .to_string();
+        assert!(
+            untracked_with_flags.contains("compile_error")
+                && untracked_with_flags
+                    .contains("untracked singleton locks cannot specify lockdep flags"),
+            "unexpected output: {untracked_with_flags}"
+        );
     }
 }
