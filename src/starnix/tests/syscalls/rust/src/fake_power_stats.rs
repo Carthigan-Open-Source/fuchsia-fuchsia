@@ -70,6 +70,25 @@ fn reports() -> Vec<fpowerstats::Stats> {
             ],
         },
         fpowerstats::Stats {
+            entity: "blockers_deep_sleep".to_string(),
+            state_residency_data: vec![
+                fpowerstats::StateResidency {
+                    id: 0,
+                    name: "Kernel blocker".to_string(),
+                    entry_count: 5,
+                    total_time_ms: 0,
+                    last_entry_timestamp_ms: 2,
+                },
+                fpowerstats::StateResidency {
+                    id: 1,
+                    name: "Hardware blocker".to_string(),
+                    entry_count: 4,
+                    total_time_ms: 120,
+                    last_entry_timestamp_ms: 3,
+                },
+            ],
+        },
+        fpowerstats::Stats {
             entity: "cap_power_state".to_string(),
             state_residency_data: vec![
                 fpowerstats::StateResidency {

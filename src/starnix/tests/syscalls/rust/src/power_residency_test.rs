@@ -13,7 +13,10 @@ const CAP_SYSFS_DEVICE: &str = "cap_sysfs";
 
 /// Each device and the files expected under it, in sorted order.
 const DEVICES: [(&str, &[&str]); 2] = [
-    (RESIDENCY_DEVICE, &["lpcm_gmc0", "platform_power_residency", "pwrblk_dpu"]),
+    (
+        RESIDENCY_DEVICE,
+        &["blockers_deep_sleep", "lpcm_gmc0", "platform_power_residency", "pwrblk_dpu"],
+    ),
     (CAP_SYSFS_DEVICE, &["dvfs_stats_clk_dsu", "dvfs_stats_clk_lit", "power_state_stats"]),
 ];
 
@@ -92,6 +95,18 @@ fn platform_power_residency_is_reported() {
          last_entry_timestamp_ticks: 38400\nlast_exit_timestamp_ticks: 0\n\n\
          power_state: IDLE\nentry_count: 0\ntime_in_state_ms: 0\n\
          last_entry_timestamp_ticks: 0\nlast_exit_timestamp_ticks: 0\n\n"
+    );
+}
+
+#[test]
+fn power_state_blockers_are_reported() {
+    assert_eq!(
+        read(RESIDENCY_DEVICE, "blockers_deep_sleep"),
+        "\n[DEEP_SLEEP]\n\n\
+         Blocker: Kernel blocker\nBlocked Count: 5\n\
+         Last Blocked Timestamp (ticks): 76800\nBlocked Time (ms): 0\n\n\
+         Blocker: Hardware blocker\nBlocked Count: 4\n\
+         Last Blocked Timestamp (ticks): 115200\nBlocked Time (ms): 120\n\n"
     );
 }
 

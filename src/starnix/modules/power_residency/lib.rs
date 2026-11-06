@@ -34,6 +34,10 @@ const PERF_STATE_FILE_PREFIX: &str = "lpcm_";
 /// of the same name.
 const POWER_DOMAIN_FILE_PREFIX: &str = "pwrblk_";
 
+/// Power entities whose names start with this prefix, followed by the name of a platform power
+/// state, are served as power state blocker files of the same name.
+const POWER_STATE_BLOCKERS_FILE_PREFIX: &str = "blockers_";
+
 /// Power entity served as the platform power state residency file.
 const PLATFORM_POWER_ENTITY: &str = "soc_power_state";
 
@@ -231,6 +235,8 @@ fn residency_file_spec(entity: &str) -> Option<ResidencyFileSpec> {
         (RESIDENCY_DEVICE_NAME, entity.to_string(), format_performance_states)
     } else if prefixed(POWER_DOMAIN_FILE_PREFIX) {
         (RESIDENCY_DEVICE_NAME, entity.to_string(), format_power_domain_states)
+    } else if prefixed(POWER_STATE_BLOCKERS_FILE_PREFIX) {
+        (RESIDENCY_DEVICE_NAME, entity.to_string(), format_power_state_blockers)
     } else if entity == PLATFORM_POWER_ENTITY {
         (RESIDENCY_DEVICE_NAME, PLATFORM_POWER_FILE.to_string(), format_platform_power_states)
     } else if prefixed(DVFS_STATS_ENTITY_PREFIX) {
@@ -331,6 +337,36 @@ fn format_platform_power_states(stats: &fpowerstats::Stats) -> String {
         let _ = writeln!(out, "time_in_state_ms: {}", state.total_time_ms);
         let _ = writeln!(out, "last_entry_timestamp_ticks: {last_entry_ticks}");
         let _ = writeln!(out, "last_exit_timestamp_ticks: 0\n");
+    }
+    out
+}
+
+/// Formats `stats` as a header naming the blocked platform power state (the entity's name after
+/// [`POWER_STATE_BLOCKERS_FILE_PREFIX`], in upper case), followed by a `Blocker` record for each
+/// state of the entity, which is a blocker of that power state.
+///
+/// Each blocker's entry count, residency, and last entry timestamp are the number of times it
+/// blocked the power state, the time it blocked it for, and when it last started blocking it.
+///
+/// States whose names contain control characters, such as newlines, are left out, as their names
+/// would break the line-based layout.
+fn format_power_state_blockers(stats: &fpowerstats::Stats) -> String {
+    let power_state =
+        stats.entity.strip_prefix(POWER_STATE_BLOCKERS_FILE_PREFIX).unwrap_or(&stats.entity);
+    let mut out = String::new();
+    // The power stats API does not report which blockers are currently blocking, so unlike the
+    // Linux files, there is no current blockers list and no `Currently blocking` lines.
+    let _ = writeln!(out, "\n[{}]\n", power_state.to_ascii_uppercase());
+    for state in safe_states(stats) {
+        let last_blocked_ticks =
+            state.last_entry_timestamp_ms.saturating_mul(TIMESTAMP_TICKS_PER_MS);
+        let _ = writeln!(out, "Blocker: {}", state.name);
+        let _ = writeln!(out, "Blocked Count: {}", state.entry_count);
+        let _ = writeln!(out, "Last Blocked Timestamp (ticks): {last_blocked_ticks}");
+        // The power stats API reports a residency for every state, so every record has a
+        // `Blocked Time (ms)` line, unlike the Linux files, where the records of blockers tracked
+        // by the kernel have none.
+        let _ = writeln!(out, "Blocked Time (ms): {}\n", state.total_time_ms);
     }
     out
 }
@@ -593,6 +629,13 @@ mod tests {
                     )],
                 ),
                 stats(
+                    "blockers_a",
+                    vec![state(
+                        /* id = */ 0, /* entry_count = */ 2,
+                        /* total_time_ms = */ 30,
+                    )],
+                ),
+                stats(
                     POWER_STATE_STATS_ENTITY,
                     vec![state(
                         /* id = */ 0, /* entry_count = */ 6,
@@ -726,6 +769,30 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    fn power_state_blockers_are_formatted_per_blocker() {
+        let kernel = fpowerstats::StateResidency {
+            name: "Kernel blocker".to_string(),
+            last_entry_timestamp_ms: 2,
+            ..state(/* id = */ 0, /* entry_count = */ 5, /* total_time_ms = */ 0)
+        };
+        let hardware = fpowerstats::StateResidency {
+            name: "Hardware blocker".to_string(),
+            last_entry_timestamp_ms: 3,
+            ..state(/* id = */ 1, /* entry_count = */ 4, /* total_time_ms = */ 120)
+        };
+        let stats = stats("blockers_deep_sleep", vec![kernel, hardware]);
+
+        assert_eq!(
+            format_power_state_blockers(&stats),
+            "\n[DEEP_SLEEP]\n\n\
+             Blocker: Kernel blocker\nBlocked Count: 5\n\
+             Last Blocked Timestamp (ticks): 76800\nBlocked Time (ms): 0\n\n\
+             Blocker: Hardware blocker\nBlocked Count: 4\n\
+             Last Blocked Timestamp (ticks): 115200\nBlocked Time (ms): 120\n\n"
+        );
+    }
+
+    #[::fuchsia::test]
     fn power_state_stats_are_formatted_per_state() {
         let cluster_off = fpowerstats::StateResidency {
             name: "Cluster 0 off".to_string(),
@@ -777,6 +844,7 @@ mod tests {
         assert_eq!(format_platform_power_states(&stats), "");
         assert_eq!(format_power_state_stats(&stats), "");
         assert_eq!(format_dvfs_stats(&stats), "---\nclock_domain: a\nper_op_level_stats: \n");
+        assert_eq!(format_power_state_blockers(&stats), "\n[A]\n\n");
     }
 
     #[::fuchsia::test]
@@ -806,11 +874,18 @@ mod tests {
             "---\nstate: 1\nlast_entry_ts_ticks: 0\nlast_exit_ts_ticks: 0\n\
              total_state_residency_ms: 2\nlast_state_entry_counts: 2\n"
         );
+        assert_eq!(
+            format_power_state_blockers(&stats),
+            "\n[A]\n\nBlocker: 1\nBlocked Count: 2\n\
+             Last Blocked Timestamp (ticks): 0\nBlocked Time (ms): 2\n\n"
+        );
     }
 
     #[::fuchsia::test]
     fn only_served_entities_with_safe_names_are_mapped_to_files() {
-        for prefix in [PERF_STATE_FILE_PREFIX, POWER_DOMAIN_FILE_PREFIX] {
+        for prefix in
+            [PERF_STATE_FILE_PREFIX, POWER_DOMAIN_FILE_PREFIX, POWER_STATE_BLOCKERS_FILE_PREFIX]
+        {
             let names = [
                 format!("{prefix}a"),
                 format!("{prefix}b_1"),
