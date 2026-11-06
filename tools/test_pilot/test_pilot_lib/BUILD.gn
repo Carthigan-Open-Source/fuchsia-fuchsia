@@ -45,7 +45,6 @@ if (is_host) {
       ":*",
       "//src/developer/ffx/plugins/test:*",
       "//tools/test_pilot:*",
-      "//tools/test_pilot/post_processing/resummarize:*",
     ]
     deps = [
       "//third_party/rust_crates:serde",

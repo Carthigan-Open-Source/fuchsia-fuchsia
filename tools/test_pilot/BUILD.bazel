@@ -30,7 +30,6 @@ rustc_binary_host_tool(
         "src/std_writer.rs",
         "src/test_config.rs",
     ],
-    data = ["//tools/test_pilot/post_processing/resummarize"],
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [

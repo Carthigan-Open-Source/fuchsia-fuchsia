@@ -20,7 +20,6 @@ rustc_library(
     visibility = [
         "//src/developer/ffx/plugins/test:__pkg__",
         "//tools/test_pilot:__pkg__",
-        "//tools/test_pilot/post_processing/resummarize:__pkg__",
     ],
     deps = [
         "//third_party/rust_crates/vendor:serde",
