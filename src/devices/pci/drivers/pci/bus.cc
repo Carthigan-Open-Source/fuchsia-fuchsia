@@ -7,13 +7,11 @@
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/natural_types.h>
-#include <fidl/fuchsia.io/cpp/wire.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/device.h>
-#include <lib/ddk/driver.h>
-#include <lib/ddk/metadata.h>
-#include <lib/ddk/platform-defs.h>
+#include <lib/driver/compat/cpp/logging.h>
+#include <lib/driver/component/cpp/node_offers.h>
+#include <lib/driver/metadata/cpp/metadata.h>
 #include <lib/driver/mmio/cpp/mmio.h>
+#include <lib/fit/defer.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
 #include <lib/stdcompat/span.h>
@@ -37,90 +35,84 @@
 
 namespace pci {
 
-zx_status_t pci_bus_bind(void* ctx, zx_device_t* parent) { return Bus::Create(parent); }
+zx::result<> Bus::Start(fdf::DriverContext context) {
+  dispatcher_ = dispatcher();
 
-zx_status_t Bus::Create(zx_device_t* parent) {
   zx::result root_client_end =
-      PciBusType::DdkConnectFidlProtocol<fuchsia_hardware_pci_root::RootService::Root>(parent);
+      context.incoming().Connect<fuchsia_hardware_pci_root::RootService::Root>();
   if (root_client_end.is_error()) {
     zxlogf(ERROR, "failed to connect to RootService: %s", root_client_end.status_string());
-    return root_client_end.status_value();
+    return root_client_end.take_error();
   }
+  root_client_ = fidl::WireSyncClient<fuchsia_hardware_pci_root::Root>(std::move(*root_client_end));
 
-  fidl::WireSyncClient<fuchsia_hardware_pci_root::Root> root_client(std::move(*root_client_end));
-  auto info_result = root_client->GetPlatformInfo();
+  auto info_result = root_client_->GetPlatformInfo();
   if (!info_result.ok()) {
     zxlogf(ERROR, "failed to send GetPlatformInfo request: %s", info_result.status_string());
-    return info_result.status();
+    return zx::error(info_result.status());
   }
   if (info_result->is_error()) {
     zxlogf(ERROR, "failed to obtain platform information from Root: %s",
            zx_status_get_string(info_result->error_value()));
-    return info_result->error_value();
+    return zx::error(info_result->error_value());
   }
 
-  fuchsia_hardware_pci_root::PlatformInfo info = fidl::ToNatural(info_result->value()->info);
+  info_ = fidl::ToNatural(info_result->value()->info);
 
-  auto cam_result = root_client->GetCam();
+  auto cam_result = root_client_->GetCam();
   if (!cam_result.ok()) {
     zxlogf(ERROR, "failed to send GetCam request: %s", cam_result.status_string());
-    return cam_result.status();
+    return zx::error(cam_result.status());
   }
 
-  fbl::AllocChecker ac;
-  std::unique_ptr<pci::Bus> bus;
   if (cam_result->is_ok()) {
     zx::result mmio_result = pci::Bus::MapConfigRegion(std::move(cam_result->value()->vmo));
     if (mmio_result.is_error()) {
       zxlogf(ERROR, "failed to map cam vmo: %s", mmio_result.status_string());
-      return mmio_result.status_value();
+      return mmio_result.take_error();
     }
-    bus.reset(new (&ac) pci::Bus(parent, root_client.TakeClientEnd(), std::move(info),
-                                 std::move(*mmio_result), cam_result->value()->is_extended));
+    ecam_ = std::move(*mmio_result);
+    is_extended_ = cam_result->value()->is_extended;
   } else if (cam_result->error_value() == ZX_ERR_NOT_SUPPORTED) {
     zx::result config_client_end =
-        PciBusType::DdkConnectFidlProtocol<fuchsia_hardware_pci_root::ConfigService::Config>(
-            parent);
+        context.incoming().Connect<fuchsia_hardware_pci_root::ConfigService::Config>();
     if (config_client_end.is_error()) {
       zxlogf(ERROR, "failed to connect to ConfigService: %s", config_client_end.status_string());
-      return config_client_end.status_value();
+      return config_client_end.take_error();
     }
-    bus.reset(new (&ac) pci::Bus(parent, root_client.TakeClientEnd(), std::move(info),
-                                 std::move(*config_client_end)));
+    config_client_.Bind(std::move(*config_client_end));
   } else {
     zxlogf(ERROR, "failed to get cam from Root: %s",
            zx_status_get_string(cam_result->error_value()));
-    return cam_result->error_value();
-  }
-  if (!ac.check()) {
-    zxlogf(ERROR, "failed to allocate bus object");
-    return ZX_ERR_NO_MEMORY;
+    return zx::error(cam_result->error_value());
   }
 
-  if (zx_status_t status = bus->Initialize(); status != ZX_OK) {
-    zxlogf(ERROR, "failed to initialize driver: %s", zx_status_get_string(status));
-    if (bus->zxdev() != nullptr) {
-      bus->DdkAsyncRemove();
-    } else {
-      zxlogf(INFO, "initialization never assigned device, skipping removal");
+  zx::result composite_manager =
+      context.incoming().Connect<fuchsia_driver_framework::CompositeNodeManager>();
+  if (composite_manager.is_error()) {
+    zxlogf(ERROR, "failed to connect to CompositeNodeManager: %s",
+           composite_manager.status_string());
+    return composite_manager.take_error();
+  }
+  composite_manager_ = fidl::SyncClient(std::move(*composite_manager));
+
+  if (zx::result result =
+          fdf_metadata::GetMetadataIfExists<PciFidl::BoardConfiguration>(context.incoming());
+      result.is_ok()) {
+    if (std::optional config = std::move(result.value()); config.has_value()) {
+      board_config_ = std::move(*config);
     }
-    return status;
   }
 
-  // The DDK owns the object if we've made it this far.
-  [[maybe_unused]] void* released_ptr = bus.release();
-  return ZX_OK;
+  zx_status_t status = Initialize();
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok();
 }
 
 zx_status_t Bus::Initialize() {
-  zx_status_t status = DdkAdd(ddk::DeviceAddArgs("bus").set_flags(DEVICE_ADD_NON_BINDABLE));
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "failed to add bus driver: %s", zx_status_get_string(status));
-    return status;
-  }
-
-  dispatcher_ = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-  zx::result result = DdkAddService<fuchsia_hardware_pci::DebugService>(
+  zx::result result = outgoing()->AddService<fuchsia_hardware_pci::DebugService>(
       fuchsia_hardware_pci::DebugService::InstanceHandler({
           .debug = bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure),
       }));
@@ -129,11 +121,11 @@ zx_status_t Bus::Initialize() {
     return result.status_value();
   }
 
-  if (zx::result<std::optional<PciFidl::BoardConfiguration>> result =
-          ddk::GetMetadataIfExists<PciFidl::BoardConfiguration>(parent_);
-      result.is_ok() && result.value().has_value()) {
-    board_config_ = std::move(result.value().value());
+  zx::result bus_node = AddOwnedChild("bus");
+  if (bus_node.is_error()) {
+    return bus_node.status_value();
   }
+  bus_node_ = std::move(*bus_node);
 
   // Pass the root client to the allocators provided by Pci(e)Root. The initial root is
   // created to manage the start of the bus id range given to us by RootService.
@@ -145,7 +137,11 @@ zx_status_t Bus::Initialize() {
   }
 
   // Begin our bus scan starting at our root
-  ScanDownstream();
+  zx_status_t status = ScanDownstream();
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "failed to scan downstream: %s", zx_status_get_string(status));
+    return status;
+  }
   status = ConfigureLegacyIrqs();
   if (status != ZX_OK) {
     zxlogf(ERROR, "error configuring legacy IRQs, they will be unavailable: %s",
@@ -155,6 +151,77 @@ zx_status_t Bus::Initialize() {
   root_->ConfigureDownstreamDevices();
 
   return ZX_OK;
+}
+
+zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> Bus::AddDeviceNode(
+    std::string_view name, fuchsia_hardware_pci::Service::InstanceHandler handler,
+    std::span<const fuchsia_driver_framework::NodeProperty2> props,
+    const fuchsia_driver_framework::BusInfo& bus_info,
+    std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec) {
+  zx::result service_result =
+      outgoing()->AddService<fuchsia_hardware_pci::Service>(std::move(handler), name);
+  if (service_result.is_error()) {
+    zxlogf(ERROR, "Failed to add Service to outgoing directory: %s",
+           service_result.status_string());
+    return service_result.take_error();
+  }
+
+  auto cleanup = fit::defer([this, name] { RemoveDeviceService(name); });
+
+  auto endpoints = fidl::CreateEndpoints<fuchsia_driver_framework::NodeController>();
+  if (endpoints.is_error()) {
+    return endpoints.take_error();
+  }
+
+  std::vector<fuchsia_driver_framework::NodeProperty2> properties{props.begin(), props.end()};
+  std::vector<fuchsia_driver_framework::Offer> offers{
+      fdf::MakeOffer2<fuchsia_hardware_pci::Service>(name),
+  };
+
+  fuchsia_driver_framework::NodeAddArgs args{{
+      .name = {std::string(name)},
+      .offers2 = std::move(offers),
+      .bus_info = bus_info,
+      .properties2 = std::move(properties),
+  }};
+
+  ZX_DEBUG_ASSERT(bus_node_.has_value());
+  fidl::Result<fuchsia_driver_framework::Node::AddChild> result =
+      fidl::Call(bus_node_->node_)->AddChild({std::move(args), std::move(endpoints->server), {}});
+  if (result.is_error()) {
+    zxlogf(ERROR, "Failed to add child node %.*s: %s", static_cast<int>(name.size()), name.data(),
+           result.error_value().FormatDescription().c_str());
+    return zx::error(result.error_value().is_framework_error()
+                         ? result.error_value().framework_error().status()
+                         : ZX_ERR_INTERNAL);
+  }
+
+  if (composite_spec.has_value()) {
+    auto spec_result = composite_manager_->AddSpec(*std::move(composite_spec));
+    if (spec_result.is_error()) {
+      if (spec_result.error_value().is_framework_error()) {
+        zxlogf(ERROR, "Failed to add composite node spec: %s",
+               spec_result.error_value().FormatDescription().c_str());
+        [[maybe_unused]] auto _ = fidl::Call(endpoints->client)->Remove();
+        return zx::error(spec_result.error_value().framework_error().status());
+      }
+      // Domain errors leave the device's node and service in place so its fragment and lspci
+      // entry survive, as they did under DFv1. kAlreadyExists is expected when bus-pci restarts,
+      // because specs outlive the driver that added them and can't be removed.
+      if (spec_result.error_value().domain_error() !=
+          fuchsia_driver_framework::CompositeNodeSpecError::kAlreadyExists) {
+        zxlogf(WARNING, "Failed to add composite node spec: %s",
+               spec_result.error_value().FormatDescription().c_str());
+      }
+    }
+  }
+
+  cleanup.cancel();
+  return zx::ok(std::move(endpoints->client));
+}
+
+void Bus::RemoveDeviceService(std::string_view name) {
+  [[maybe_unused]] auto result = outgoing()->RemoveService<fuchsia_hardware_pci::Service>(name);
 }
 
 // Maps a vmo as an mmio_buffer to be used as this Bus driver's ECAM region
@@ -265,7 +332,7 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
         char addr[ZX_MAX_NAME_LEN];
         strncpy(addr, config->addr(), sizeof(addr));
         zx_status_t status =
-            Bridge::Create(zxdev(), std::move(config.value()), upstream, this, mbus_id, &bridge);
+            Bridge::Create(std::move(config.value()), upstream, this, mbus_id, &bridge);
         if (status != ZX_OK) {
           zxlogf(ERROR, "failed to create Bridge at %s: %s", addr, zx_status_get_string(status));
           continue;
@@ -299,7 +366,7 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
       char addr[ZX_MAX_NAME_LEN];
       strncpy(addr, config->addr(), sizeof(addr));
       zx_status_t status =
-          pci::Device::Create(zxdev(), std::move(config.value()), upstream, this,
+          pci::Device::Create(std::move(config.value()), upstream, this,
                               /*has_acpi=*/DeviceHasAcpi(config->bdf()),
                               /*has_devicetree=*/DeviceHasDevicetree(config->bdf()));
       if (status != ZX_OK) {
@@ -464,14 +531,21 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
   return ZX_OK;
 }
 
-Bus::~Bus() {
+void Bus::Stop(fdf::StopCompleter completer) {
+  Teardown();
+  completer(zx::ok());
+}
+
+void Bus::Teardown() {
   if (root_) {
     root_->DisableDownstream();
     root_->UnplugDownstream();
+    root_.reset();
   }
-  // Pending async::Irq and async::Wait objects are automatically canceled
-  // by their respective destructors as shared_irqs_ is cleared.
+  bus_node_.reset();
 }
+
+Bus::~Bus() { Teardown(); }
 
 void Bus::HandleDeviceLegacyIrqUntriggered(async_dispatcher_t* /*dispatcher*/,
                                            async::Wait* /*wait*/, zx_status_t status,

@@ -4,16 +4,23 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_BUS_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_BUS_H_
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/wire.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/zx/event.h>
 #include <lib/zx/msi.h>
 #include <lib/zx/resource.h>
 
+#include <fbl/auto_lock.h>
+#include <fbl/mutex.h>
+#include <fbl/ref_ptr.h>
 #include <hwreg/bitfields.h>
 
 #include "src/devices/pci/drivers/pci/bus.h"
+#include "src/devices/pci/drivers/pci/bus_device_interface.h"
+#include "src/devices/pci/drivers/pci/device.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_ecam.h"
 
 namespace pci {
@@ -94,6 +101,43 @@ class FakeBus : public BusDeviceInterface {
   }
   zx_status_t RemoveFromSharedIrqList(pci::Device* device, uint32_t vector) final { return ZX_OK; }
 
+  zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> AddDeviceNode(
+      std::string_view name, fuchsia_hardware_pci::Service::InstanceHandler handler,
+      std::span<const fuchsia_driver_framework::NodeProperty2> props,
+      const fuchsia_driver_framework::BusInfo& bus_info,
+      std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec) final {
+    if (composite_spec.has_value()) {
+      composite_spec_count_++;
+    }
+
+    if (outgoing_) {
+      zx::result result =
+          outgoing_->AddService<fuchsia_hardware_pci::Service>(std::move(handler), name);
+      if (result.is_error()) {
+        return result.take_error();
+      }
+    }
+
+    return zx::ok(fidl::ClientEnd<fuchsia_driver_framework::NodeController>{});
+  }
+
+  void RemoveDeviceService(std::string_view name) final {
+    if (outgoing_) {
+      [[maybe_unused]] auto result = outgoing_->RemoveService<fuchsia_hardware_pci::Service>(name);
+    }
+  }
+
+  // Publishes device services to |outgoing| and serves their bindings on |dispatcher|. Unit tests
+  // that never connect to a device service leave both unset.
+  void SetDriverContext(fdf::OutgoingDirectory* outgoing, async_dispatcher_t* dispatcher) {
+    outgoing_ = outgoing;
+    dispatcher_ = dispatcher;
+  }
+
+  async_dispatcher_t* binding_dispatcher() override { return dispatcher_; }
+
+  uint32_t composite_spec_count() const { return composite_spec_count_; }
+
   pci::Device& get_device(fuchsia_hardware_pci::wire::Bdf bdf) { return *devices_.at(bdf); }
 
   // For use with Devices that need to link to a Bus.
@@ -111,6 +155,9 @@ class FakeBus : public BusDeviceInterface {
   uint16_t segment_group_;
   bool use_non_kernel_msi_allocation_ __TA_GUARDED(devices_lock_) = false;
   uint64_t non_kernel_msi_target_addr_ __TA_GUARDED(devices_lock_) = kDefaultNonKernelMsiTargetAddr;
+  fdf::OutgoingDirectory* outgoing_ = nullptr;
+  async_dispatcher_t* dispatcher_ = nullptr;
+  uint32_t composite_spec_count_ = 0;
 };
 
 }  // namespace pci

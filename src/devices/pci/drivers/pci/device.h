@@ -5,11 +5,10 @@
 #define SRC_DEVICES_PCI_DRIVERS_PCI_DEVICE_H_
 
 #include <assert.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/wire_types.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/fdf/cpp/dispatcher.h>
 #include <lib/pci/constants.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/result.h>
@@ -20,8 +19,6 @@
 #include <limits>
 #include <tuple>
 
-#include <ddktl/device.h>
-#include <ddktl/unbind-txn.h>
 #include <fbl/macros.h>
 #include <fbl/mutex.h>
 #include <fbl/ref_ptr.h>
@@ -52,8 +49,7 @@ class BusDeviceInterface;
 // is fulfill the PCI protocol for the driver downstream operating the PCI
 // device this corresponds to.
 class Device;
-using DeviceType = ddk::Device<pci::Device, ddk::Unbindable>;
-class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::Device> {
+class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
  public:
   // This structure contains all bookkeeping and state for a device's
   // configured IRQ mode. It is initialized to fpci::InterruptMode::kDisabled.
@@ -114,10 +110,9 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   }
 
   // Create, but do not initialize, a device.
-  static zx_status_t Create(zx_device_t* parent, std::unique_ptr<Config>&& config,
-                            UpstreamNode* upstream, BusDeviceInterface* bdi, bool has_acpi,
-                            bool has_devicetree);
-  virtual ~Device();
+  static zx_status_t Create(std::unique_ptr<Config>&& config, UpstreamNode* upstream,
+                            BusDeviceInterface* bdi, bool has_acpi, bool has_devicetree);
+  ~Device() override;
 
   // Bridge or DeviceImpl will need to implement refcounting
   PCI_REQUIRE_REFCOUNTED;
@@ -174,6 +169,7 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   uint8_t bus_id() const { return cfg_->bdf().bus_id; }
   uint8_t dev_id() const { return cfg_->bdf().device_id; }
   uint8_t func_id() const { return cfg_->bdf().function_id; }
+  const char* node_name() const { return node_name_; }
   uint16_t segment_group() const { return segment_group_; }
   uint32_t bar_count() const { return bar_count_; }
   const Capabilities& capabilities() const { return caps_; }
@@ -214,12 +210,6 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   void DisableLegacyIrq() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
 
   zx::result<PowerManagementCapability::PowerState> GetPowerState() __TA_EXCLUDES(dev_lock_);
-
-  // DDK device lifecycle methods
-  void DdkRelease();
-  void DdkUnbind(ddk::UnbindTxn txn);
-
-  void Bind(fidl::ServerEnd<fuchsia_hardware_pci::Device> request);
 
   // fidl::WireServer<fuchsia_hardware_pci::Device> implementations
   void GetDeviceInfo(GetDeviceInfoCompleter::Sync& completer) override;
@@ -262,8 +252,8 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   // as in a list for roots/bridges to track their downstream children. These
   // traits facilitate that for us.
  protected:
-  Device(zx_device_t* parent, std::unique_ptr<Config>&& config, UpstreamNode* upstream,
-         BusDeviceInterface* bdi, bool is_bridge, bool has_acpi, bool has_devicetree);
+  Device(std::unique_ptr<Config>&& config, UpstreamNode* upstream, BusDeviceInterface* bdi,
+         bool is_bridge, bool has_acpi, bool has_devicetree);
 
   zx_status_t Init() __TA_EXCLUDES(dev_lock_);
   zx_status_t InitLocked() __TA_REQUIRES(dev_lock_);
@@ -338,6 +328,7 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   uint8_t subclass_;        // The device's subclass, as read from config.
   uint8_t prog_if_;         // The device's programming interface (from cfg).
   uint8_t rev_id_;          // The device's revision ID (from cfg).
+  char node_name_[8];
 
   // State related to lifetime management.
   bool plugged_in_ __TA_GUARDED(dev_lock_) = false;
@@ -348,7 +339,7 @@ class Device : public DeviceType, public fidl::WireServer<fuchsia_hardware_pci::
   Capabilities caps_ __TA_GUARDED(dev_lock_){};
   Irqs irqs_ __TA_GUARDED(dev_lock_){.mode = fuchsia_hardware_pci::InterruptMode::kDisabled};
 
-  std::optional<component::OutgoingDirectory> outgoing_dir_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> node_controller_;
   fidl::ServerBindingGroup<fuchsia_hardware_pci::Device> bindings_;
 };
 

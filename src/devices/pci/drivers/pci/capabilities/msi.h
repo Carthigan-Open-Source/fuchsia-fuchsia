@@ -4,7 +4,7 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_CAPABILITIES_MSI_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_CAPABILITIES_MSI_H_
 
-#include <lib/ddk/debug.h>
+#include <lib/driver/compat/cpp/logging.h>
 #include <zircon/assert.h>
 
 #include <utility>

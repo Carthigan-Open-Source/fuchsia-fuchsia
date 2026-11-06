@@ -25,17 +25,17 @@
 namespace pci {
 
 // Bridges rely on most of the protected Device members when they can
-Bridge::Bridge(zx_device_t* parent, std::unique_ptr<Config>&& config, UpstreamNode* upstream,
-               BusDeviceInterface* bdi, uint8_t mbus_id)
-    : pci::Device(parent, std::move(config), upstream, bdi, /*is_bridge=*/true,
+Bridge::Bridge(std::unique_ptr<Config>&& config, UpstreamNode* upstream, BusDeviceInterface* bdi,
+               uint8_t mbus_id)
+    : pci::Device(std::move(config), upstream, bdi, /*is_bridge=*/true,
                   /*has_acpi=*/false, /*has_devicetree=*/false),
       UpstreamNode(UpstreamNode::Type::BRIDGE, mbus_id) {}
 
-zx_status_t Bridge::Create(zx_device_t* parent, std::unique_ptr<Config>&& config,
-                           UpstreamNode* upstream, BusDeviceInterface* bdi, uint8_t managed_bus_id,
+zx_status_t Bridge::Create(std::unique_ptr<Config>&& config, UpstreamNode* upstream,
+                           BusDeviceInterface* bdi, uint8_t managed_bus_id,
                            fbl::RefPtr<pci::Bridge>* out_bridge) {
   fbl::AllocChecker ac;
-  auto raw_bridge = new (&ac) Bridge(parent, std::move(config), upstream, bdi, managed_bus_id);
+  auto raw_bridge = new (&ac) Bridge(std::move(config), upstream, bdi, managed_bus_id);
   if (!ac.check()) {
     return ZX_ERR_NO_MEMORY;
   }
@@ -56,7 +56,7 @@ zx_status_t Bridge::Create(zx_device_t* parent, std::unique_ptr<Config>&& config
 zx_status_t Bridge::Init() {
   fbl::AutoLock dev_lock(&dev_lock_);
 
-  // Sanity checks of bus allocation before registering the device with the DDK.
+  // Sanity checks of bus allocation before publishing the device node.
   //
   // TODO(cja) : Strengthen sanity checks around bridge topology and
   // handle the need to reconfigure bridge topology if a bridge happens to be

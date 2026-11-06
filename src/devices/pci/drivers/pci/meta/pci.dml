@@ -3,10 +3,9 @@
 // found in the LICENSE file.
 {
     name: "bus-pci",
-    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
-        compat: "driver/bus-pci.so",
         colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { service: "fuchsia.hardware.pci.root.RootService" },
     },
     capabilities: [
@@ -17,8 +16,8 @@
         {
             name: "default",
             service: "fuchsia.hardware.pci.BoardConfiguration",
-            availability: "optional",
             generate_bind_rule: false,
+            availability: "optional",
         },
         {
             name: "default",
@@ -29,6 +28,10 @@
             name: "default",
             service: "fuchsia.hardware.pci.root.ConfigService",
             availability: "optional",
+            generate_bind_rule: false,
+        },
+        {
+            protocol: "fuchsia.driver.framework.CompositeNodeManager",
             generate_bind_rule: false,
         },
     ],

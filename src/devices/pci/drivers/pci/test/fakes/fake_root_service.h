@@ -31,36 +31,64 @@ namespace pci {
 
 class FakeConfigServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_root::Config> {
  public:
-  explicit FakeConfigServer(FakeEcam& ecam) : ecam_(ecam) {}
+  explicit FakeConfigServer(FakeEcam& ecam) : ecam_(&ecam) {}
+
+  void set_ecam(FakeEcam& ecam) { ecam_ = &ecam; }
 
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
 
   void Read8(Read8RequestView request, Read8Completer::Sync& completer) override {
-    completer.ReplySuccess(ecam_.get_config_view(request->address).Read<uint8_t>(request->offset));
+    if (!ecam_->is_extended() && request->offset + sizeof(uint8_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    completer.ReplySuccess(ecam_->get_config_view(request->address).Read<uint8_t>(request->offset));
   }
 
   void Read16(Read16RequestView request, Read16Completer::Sync& completer) override {
-    completer.ReplySuccess(ecam_.get_config_view(request->address).Read<uint16_t>(request->offset));
+    if (!ecam_->is_extended() && request->offset + sizeof(uint16_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    completer.ReplySuccess(
+        ecam_->get_config_view(request->address).Read<uint16_t>(request->offset));
   }
 
   void Read32(Read32RequestView request, Read32Completer::Sync& completer) override {
-    completer.ReplySuccess(ecam_.get_config_view(request->address).Read<uint32_t>(request->offset));
+    if (!ecam_->is_extended() && request->offset + sizeof(uint32_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    completer.ReplySuccess(
+        ecam_->get_config_view(request->address).Read<uint32_t>(request->offset));
   }
 
   void Write8(Write8RequestView request, Write8Completer::Sync& completer) override {
-    ecam_.get_config_view(request->address).Write<uint8_t>(request->value, request->offset);
+    if (!ecam_->is_extended() && request->offset + sizeof(uint8_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    ecam_->get_config_view(request->address).Write<uint8_t>(request->value, request->offset);
     completer.ReplySuccess();
   }
 
   void Write16(Write16RequestView request, Write16Completer::Sync& completer) override {
-    ecam_.get_config_view(request->address).Write<uint16_t>(request->value, request->offset);
+    if (!ecam_->is_extended() && request->offset + sizeof(uint16_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    ecam_->get_config_view(request->address).Write<uint16_t>(request->value, request->offset);
     completer.ReplySuccess();
   }
 
   void Write32(Write32RequestView request, Write32Completer::Sync& completer) override {
-    ecam_.get_config_view(request->address).Write<uint32_t>(request->value, request->offset);
+    if (!ecam_->is_extended() && request->offset + sizeof(uint32_t) > pci::kBaseConfigSize) {
+      completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+      return;
+    }
+    ecam_->get_config_view(request->address).Write<uint32_t>(request->value, request->offset);
     completer.ReplySuccess();
   }
 
@@ -70,7 +98,7 @@ class FakeConfigServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci
   }
 
  private:
-  FakeEcam& ecam_;
+  FakeEcam* ecam_;
 };
 
 class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_root::Root> {
@@ -101,6 +129,10 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   }
 
   void GetCam(GetCamCompleter::Sync& completer) override {
+    if (cam_status_ != ZX_OK) {
+      completer.ReplyError(cam_status_);
+      return;
+    }
     if (!enable_cam_ || !ecam_) {
       completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
       return;
@@ -220,7 +252,9 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   void set_platform_info_fn(std::function<fuchsia_hardware_pci_root::PlatformInfo()> fn) {
     platform_info_fn_ = std::move(fn);
   }
+  void set_ecam(FakeEcam* ecam) { ecam_ = ecam; }
   void set_enable_cam(bool enable) { enable_cam_ = enable; }
+  void set_cam_status(zx_status_t status) { cam_status_ = status; }
   void set_io_type(fuchsia_hardware_pci_root::AddressSpace io_type) { io_type_ = io_type; }
   void set_get_legacy_interrupt_status(std::optional<zx_status_t> status) {
     get_legacy_interrupt_status_ = status;
@@ -238,6 +272,7 @@ class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_r
   std::optional<zx_status_t> get_legacy_interrupt_status_;
 
   bool enable_cam_ = true;
+  zx_status_t cam_status_ = ZX_OK;
 };
 
 }  // namespace pci

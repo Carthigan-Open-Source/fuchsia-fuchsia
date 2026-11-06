@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
 #include <lib/zx/vmo.h>
@@ -76,6 +77,7 @@ class PciCapabilityTests : public ::testing::Test {
   void TearDown() final { mmio_->reset(); }
 
  private:
+  fdf_testing::ScopedGlobalLogger logger_;
   std::optional<fdf::MmioBuffer> mmio_;
 };
 

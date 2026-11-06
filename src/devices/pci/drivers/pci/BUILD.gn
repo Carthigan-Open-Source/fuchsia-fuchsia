@@ -33,26 +33,27 @@ source_set("user_pci") {
   ]
 
   deps = [
-    "//sdk/lib/driver/legacy-bind-constants",
     "//sdk/lib/driver/metadata/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
+    "//sdk/lib/stdcompat",
     "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
+    "//src/zircon/lib/zircon:zircon-headers",
   ]
 
   public_deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
     "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/async:async-cpp",
-    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/compat/cpp:logging",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/legacy-bind-constants",
+    "//sdk/lib/driver/outgoing/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
     "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
-    "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/pci/lib/cpp:headers",
-    "//src/devices/pci/lib/pci",
-    "//src/lib/ddk",
-    "//src/lib/ddktl",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/pretty",
@@ -81,16 +82,11 @@ driver_bind_rules("pci_bind") {
   bind_output = "bus-pci.bindbc"
   dml_label = ":pci-dml"
   tests = "meta/pci_bind_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.pci",
-    "//src/devices/bind/fuchsia.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 # bus-pci is used on boards that enable user space PCI support.
 fuchsia_cc_driver("bus-pci-driver") {
-  legacy = true
   output_name = "bus-pci"
   configs += [
     "//build/config:all_source",
@@ -104,7 +100,6 @@ fuchsia_cc_driver("bus-pci-driver") {
   deps = [
     ":pci_bind",
     ":user_pci",
-    "//src/devices/lib/driver",
   ]
 }
 

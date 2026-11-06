@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/time.h>
 #include <unistd.h>
@@ -27,7 +28,6 @@
 #include "src/devices/pci/lib/cpp/capabilities/pci_express.h"
 #include "src/devices/pci/lib/cpp/capabilities/power_management.h"
 #include "src/devices/pci/lib/cpp/config.h"
-#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace pci {
@@ -45,23 +45,23 @@ class PciDeviceTests : public ::testing::Test {
   FakeBus& bus() { return bus_; }
   FakeUpstreamNode& upstream() { return upstream_; }
 
-  Device& CreateTestDevice(zx_device_t* parent) {
+  Device& CreateTestDevice() {
     auto& ecam = bus_.ecam();
     auto mmio_cfg = ecam.CreateMmioConfig(bdf());
     auto view = mmio_cfg->get_view();
     EXPECT_TRUE(view.is_ok());
     auto fake_cfg = std::make_unique<FakeMmioConfig>(bdf(), std::move(view.value()));
-    EXPECT_OK(Device::Create(parent, std::move(fake_cfg), &upstream(), &bus(),
+    // Create and initialize the fake device.
+    EXPECT_OK(Device::Create(std::move(fake_cfg), &upstream(), &bus(),
                              /*has_acpi=*/false, /*has_devicetree=*/false));
     return bus().get_device(bdf());
   }
-  Device& CreateTestDevice(zx_device_t* parent, const uint8_t* cfg_buf, size_t cfg_size) {
+  Device& CreateTestDevice(const uint8_t* cfg_buf, size_t cfg_size) {
     bus_.ecam().get_config_view(bdf()).WriteBuffer(0, cfg_buf, cfg_size);
-    return CreateTestDevice(parent);
+    return CreateTestDevice();
   }
   void ConfigureDownstreamDevices() { return upstream_.ConfigureDownstreamDevices(); }
 
-  // TODO(https://fxbug.dev/42075363): Migrate test to use dispatcher integration.
   PciDeviceTests()
       : bus_(/*bus_start=*/0, /*bus_end=*/2, /*is_extended=*/IsExtended),
         upstream_(UpstreamType, 0) {}
@@ -71,6 +71,7 @@ class PciDeviceTests : public ::testing::Test {
   }
 
  private:
+  fdf_testing::ScopedGlobalLogger logger_;
   FakeBus bus_;
   FakeUpstreamNode upstream_;
 };
@@ -78,22 +79,6 @@ class PciDeviceTests : public ::testing::Test {
 using PciDeviceTestsCam = PciDeviceTests<false>;
 using PciDeviceTestsExtendedCam = PciDeviceTests<true>;
 using PciDeviceTestExtendedCamBridge = PciDeviceTests<true, UpstreamNode::Type::BRIDGE>;
-
-// Counts how many composite node specs the bus driver has published. Tests
-// reset this before exercising a code path and inspect it afterwards. It has
-// external linkage so bus_tests.cc can share it (both are linked into the same
-// pci-unit binary alongside the device_add_composite_spec mock below).
-int g_pci_composite_spec_add_count = 0;
-
-extern "C" {
-// MockDevice does not cover adding composite devices within a driver, but
-// BanjoDevice:Create only needs to think it succeeded.
-__EXPORT zx_status_t device_add_composite_spec(zx_device_t* dev, const char* name,
-                                               const composite_node_spec_t* spec) {
-  ++g_pci_composite_spec_add_count;
-  return ZX_OK;
-}
-}
 
 // All tests below
 
@@ -112,8 +97,8 @@ TEST_F(PciDeviceTestsExtendedCam, CreationTest) {
   auto view = mmio_cfg->get_view();
   EXPECT_TRUE(view.is_ok());
   auto fake_cfg = std::make_unique<FakeMmioConfig>(bdf(), std::move(view.value()));
-  ASSERT_OK(Device::Create(MockDevice::FakeRootParent().get(), std::move(fake_cfg), &upstream(),
-                           &bus(), /*has_acpi=*/false, /*has_devicetree=*/false));
+  ASSERT_OK(Device::Create(std::move(fake_cfg), &upstream(), &bus(), /*has_acpi=*/false,
+                           /*has_devicetree=*/false));
 
   upstream().fake_mmio_regions().FailNextAllocation(true);
   upstream().fake_pf_mmio_regions().FailNextAllocation(true);
@@ -125,14 +110,15 @@ TEST_F(PciDeviceTestsExtendedCam, CreationTest) {
   ASSERT_EQ(bdf().device_id, dev.dev_id());
   ASSERT_EQ(bdf().function_id, dev.func_id());
   ASSERT_EQ(0u, dev.segment_group());
+  EXPECT_STREQ("01_02_3", dev.node_name());
+  EXPECT_STREQ("01:02.3", dev.config()->addr());
 }
 
 // Verify BARs are allocated in size-descending order so that a large BAR
 // cannot be blocked by a small BAR fragmenting the available address window.
 TEST_F(PciDeviceTestsExtendedCam, BarAllocationSizeDescendingOrder) {
   [[maybe_unused]] auto& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   ASSERT_EQ(false, HasNonfatalFailure());
   ConfigureDownstreamDevices();
 
@@ -156,7 +142,7 @@ TEST_F(PciDeviceTestsCam, StdCapabilityTest) {
   ecam.get_config_view(bdf()).WriteBuffer(0, kFakeVirtioInputDeviceConfig.data(),
                                           kFakeVirtioInputDeviceConfig.max_size());
   auto cfg = ecam.CreateMmioConfig(bdf());
-  ASSERT_OK(Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg), &upstream(), &bus(),
+  ASSERT_OK(Device::Create(std::move(cfg), &upstream(), &bus(),
                            /*has_acpi=*/false, /*has_devicetree=*/false));
   auto& dev = bus().get_device(bdf());
 
@@ -184,10 +170,9 @@ TEST_F(PciDeviceTestsCam, DevicetreeDeviceSkipsCompositeSpec) {
                                           kFakeVirtioInputDeviceConfig.max_size());
   auto cfg = ecam.CreateMmioConfig(bdf());
 
-  g_pci_composite_spec_add_count = 0;
-  ASSERT_OK(Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg), &upstream(), &bus(),
+  ASSERT_OK(Device::Create(std::move(cfg), &upstream(), &bus(),
                            /*has_acpi=*/false, /*has_devicetree=*/true));
-  EXPECT_EQ(g_pci_composite_spec_add_count, 0);
+  EXPECT_EQ(bus().composite_spec_count(), 0u);
 }
 
 // A device that is not described by the devicetree gets its composite from the
@@ -198,16 +183,14 @@ TEST_F(PciDeviceTestsCam, NonDevicetreeDeviceAddsCompositeSpec) {
                                           kFakeVirtioInputDeviceConfig.max_size());
   auto cfg = ecam.CreateMmioConfig(bdf());
 
-  g_pci_composite_spec_add_count = 0;
-  ASSERT_OK(Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg), &upstream(), &bus(),
+  ASSERT_OK(Device::Create(std::move(cfg), &upstream(), &bus(),
                            /*has_acpi=*/false, /*has_devicetree=*/false));
-  EXPECT_EQ(g_pci_composite_spec_add_count, 1);
+  EXPECT_EQ(bus().composite_spec_count(), 1u);
 }
 
 // Test an extended capability chain
 TEST_F(PciDeviceTestsExtendedCam, ExtendedCapabilityTest) {
-  auto& dev = CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                               kFakeQuadroDeviceConfig.max_size());
+  auto& dev = CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   ASSERT_EQ(false, HasNonfatalFailure());
 
   // Since this is a dump of an emulated device we that it should have:
@@ -253,9 +236,8 @@ TEST_F(PciDeviceTestsCam, InvalidPtrCapabilityTest) {
 
   auto cfg = MmioConfig::Create(bdf(), ecam.mmio(), ecam.bus_start(), 2, ecam.is_extended());
   ASSERT_OK(cfg.status_value());
-  EXPECT_EQ(ZX_ERR_OUT_OF_RANGE,
-            Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg.value()), &upstream(),
-                           &bus, /*has_acpi=*/false, /*has_devicetree=*/false));
+  EXPECT_EQ(ZX_ERR_OUT_OF_RANGE, Device::Create(std::move(cfg.value()), &upstream(), &bus,
+                                                /*has_acpi=*/false, /*has_devicetree=*/false));
 
   // Ensure no device was added.
   EXPECT_TRUE(bus.devices().empty());
@@ -287,9 +269,8 @@ TEST_F(PciDeviceTestsCam, PtrCycleCapabilityTest) {
   raw_cfg.Write(kCap1, kCap3 + 1);
 
   auto cfg = bus().ecam().CreateMmioConfig(bdf());
-  EXPECT_EQ(ZX_ERR_BAD_STATE,
-            Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg), &upstream(), &bus(),
-                           /*has_acpi=*/false, /*has_devicetree=*/false));
+  EXPECT_EQ(ZX_ERR_BAD_STATE, Device::Create(std::move(cfg), &upstream(), &bus(),
+                                             /*has_acpi=*/false, /*has_devicetree=*/false));
 
   // Ensure no device was added.
   EXPECT_TRUE(bus().devices().empty());
@@ -322,9 +303,8 @@ TEST_F(PciDeviceTestsCam, DuplicateFixedCapabilityTest) {
   raw_cfg.Write8(0, kCap3 + 1);
 
   auto cfg = bus().ecam().CreateMmioConfig(bdf());
-  EXPECT_EQ(ZX_ERR_BAD_STATE,
-            Device::Create(MockDevice::FakeRootParent().get(), std::move(cfg), &upstream(), &bus(),
-                           /*has_acpi=*/false, /*has_devicetree=*/false));
+  EXPECT_EQ(ZX_ERR_BAD_STATE, Device::Create(std::move(cfg), &upstream(), &bus(),
+                                             /*has_acpi=*/false, /*has_devicetree=*/false));
 
   // Ensure no device was added.
   EXPECT_TRUE(bus().devices().empty());
@@ -333,8 +313,7 @@ TEST_F(PciDeviceTestsCam, DuplicateFixedCapabilityTest) {
 // Ensure we parse MSI capabilities properly in the Quadro device.
 // lspci output: Capabilities: [68] MSI: Enable+ Count=1/4 Maskable- 64bit+
 TEST_F(PciDeviceTestsExtendedCam, MsiCapabilityTest) {
-  auto& dev = CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                               kFakeQuadroDeviceConfig.max_size());
+  auto& dev = CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   ASSERT_EQ(false, HasNonfatalFailure());
   ASSERT_NE(nullptr, dev.capabilities().msi);
 
@@ -352,9 +331,8 @@ TEST_F(PciDeviceTestsExtendedCam, MsiCapabilityTest) {
 
 // Ensure we parse MSIX capabilities properly in the Virtio-input device.
 TEST_F(PciDeviceTestsExtendedCam, MsixCapabilityTest) {
-  auto& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeVirtioInputDeviceConfig.data(),
-                       kFakeVirtioInputDeviceConfig.max_size());
+  auto& dev = CreateTestDevice(kFakeVirtioInputDeviceConfig.data(),
+                               kFakeVirtioInputDeviceConfig.max_size());
   ASSERT_EQ(false, HasNonfatalFailure());
   ASSERT_NE(nullptr, dev.capabilities().msix);
 
@@ -374,8 +352,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsixCapabilityTest) {
 
 TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsi) {
   pci::Device& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsi;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
 
@@ -391,8 +368,7 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsi) {
 
 TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsiX) {
   pci::Device& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   ConfigureDownstreamDevices();
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsiX;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
@@ -409,8 +385,7 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsiX) {
 TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
   bus().set_use_non_kernel_msi_allocation(true);
   pci::Device& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   ConfigureDownstreamDevices();
 
   // Enable MSI, map an interrupt, disable MSI, and re-enable MSI (as happens across endpoint
@@ -450,8 +425,7 @@ TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
 // the correct state.
 TEST_F(PciDeviceTestsExtendedCam, PowerStateTransitions) {
   pci::Device& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   pci::Config& cfg = *dev.config();
 
   auto power = PowerManagementCapability(*dev.config(), kFakeQuadroPowerManagementCapabilityOffset);
@@ -500,8 +474,7 @@ TEST_F(PciDeviceTestsExtendedCam, PowerStateTransitions) {
 // pending PME. The fake config space stores writes as-is, so a cleared bit shows the value written.
 TEST_F(PciDeviceTestsExtendedCam, PowerStatePreservesPmeStatus) {
   pci::Device& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   pci::Config& cfg = *dev.config();
 
   auto power = PowerManagementCapability(cfg, kFakeQuadroPowerManagementCapabilityOffset);
@@ -521,8 +494,7 @@ TEST_F(PciDeviceTestsExtendedCam, PowerStatePreservesPmeStatus) {
 // MMIO window when PF-MMIO allocation fails.
 TEST_F(PciDeviceTestExtendedCamBridge, PrefetchableBridgeBarMmioFallback) {
   [[maybe_unused]] auto& dev =
-      CreateTestDevice(MockDevice::FakeRootParent().get(), kFakeQuadroDeviceConfig.data(),
-                       kFakeQuadroDeviceConfig.max_size());
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
 
   // BAR 0 of |kFakeQuadroDeviceConfig| is non-prefetchable and allocates from the regular MMIO
   // window. BAR 1 of |kFakeQuadroDeviceConfig| is the first prefetchable BAR, so it will be the
@@ -553,8 +525,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsixInvalidBir) {
     auto cfg_buf = kFakeVirtioInputDeviceConfig;
     cfg_buf[kFakeVirtioInputMsixCapabilityOffset + MsixCapability::kMsixTableRegisterOffset] =
         kMaxBarCount;
-    pci::Device& dev =
-        CreateTestDevice(MockDevice::FakeRootParent().get(), cfg_buf.data(), cfg_buf.max_size());
+    pci::Device& dev = CreateTestDevice(cfg_buf.data(), cfg_buf.max_size());
     ConfigureDownstreamDevices();
     {
       fbl::AutoLock lock(dev.dev_lock());
@@ -569,8 +540,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsixInvalidBir) {
     auto cfg_buf = kFakeVirtioInputDeviceConfig;
     cfg_buf[kFakeVirtioInputMsixCapabilityOffset + MsixCapability::kMsixPbaRegisterOffset] =
         kMaxBarCount;
-    pci::Device& dev =
-        CreateTestDevice(MockDevice::FakeRootParent().get(), cfg_buf.data(), cfg_buf.max_size());
+    pci::Device& dev = CreateTestDevice(cfg_buf.data(), cfg_buf.max_size());
     ConfigureDownstreamDevices();
     {
       fbl::AutoLock lock(dev.dev_lock());
@@ -584,8 +554,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsixInvalidBir) {
   {
     auto cfg_buf = kFakeVirtioInputDeviceConfig;
     cfg_buf[kFakeVirtioInputMsixCapabilityOffset + MsixCapability::kMsixTableRegisterOffset] = 0;
-    pci::Device& dev =
-        CreateTestDevice(MockDevice::FakeRootParent().get(), cfg_buf.data(), cfg_buf.max_size());
+    pci::Device& dev = CreateTestDevice(cfg_buf.data(), cfg_buf.max_size());
     ConfigureDownstreamDevices();
     {
       fbl::AutoLock lock(dev.dev_lock());
@@ -609,7 +578,7 @@ TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
     msi.ctrl().ReadFrom(mmio_cfg.get()).set_is_64bit_capable(0).WriteTo(mmio_cfg.get());
 
     bus().set_use_non_kernel_msi_allocation(true, kAbove4GiBAddress);
-    pci::Device& dev = CreateTestDevice(MockDevice::FakeRootParent().get());
+    pci::Device& dev = CreateTestDevice();
     ConfigureDownstreamDevices();
 
     {
@@ -634,7 +603,7 @@ TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
     msi.ctrl().ReadFrom(mmio_cfg.get()).set_is_64bit_capable(0).WriteTo(mmio_cfg.get());
 
     bus().set_use_non_kernel_msi_allocation(true, kAbove4GiBAddress);
-    pci::Device& dev = CreateTestDevice(MockDevice::FakeRootParent().get());
+    pci::Device& dev = CreateTestDevice();
     ConfigureDownstreamDevices();
 
     {

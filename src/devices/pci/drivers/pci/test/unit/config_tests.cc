@@ -5,6 +5,7 @@
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/result.h>
 #include <zircon/limits.h>
 
@@ -55,6 +56,7 @@ class PciConfigTests : public ::testing::Test {
   }
 
  private:
+  fdf_testing::ScopedGlobalLogger logger_;
   async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
   FakeEcam ecam_{/*bus_start=*/0, /*bus_cnt=*/2, IsExtended};
   FakeConfigServer config_server_{ecam_};

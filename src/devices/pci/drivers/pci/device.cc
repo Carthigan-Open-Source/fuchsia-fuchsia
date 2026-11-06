@@ -7,10 +7,9 @@
 #include <assert.h>
 #include <err.h>
 #include <fidl/fuchsia.hardware.pci/cpp/common_types.h>
-#include <fidl/fuchsia.io/cpp/wire.h>
 #include <inttypes.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/driver.h>
+#include <lib/driver/compat/cpp/logging.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
 #include <lib/fit/defer.h>
 #include <lib/pci/constants.h>
@@ -55,19 +54,14 @@
 
 namespace fpci = ::fuchsia_hardware_pci;
 
-namespace fdf {
-using namespace fuchsia_driver_framework;
-}
-
 namespace pci {
 
 namespace {  // anon namespace.  Externals do not need to know about DeviceImpl
 
 class DeviceImpl : public Device {
  public:
-  static zx_status_t Create(zx_device_t* parent, std::unique_ptr<Config>&& cfg,
-                            UpstreamNode* upstream, BusDeviceInterface* bdi, bool has_acpi,
-                            bool has_devicetree);
+  static zx_status_t Create(std::unique_ptr<Config>&& cfg, UpstreamNode* upstream,
+                            BusDeviceInterface* bdi, bool has_acpi, bool has_devicetree);
 
   // Implement ref counting, do not let derived classes override.
   PCI_IMPLEMENT_REFCOUNTED;
@@ -76,20 +70,18 @@ class DeviceImpl : public Device {
   DISALLOW_COPY_ASSIGN_AND_MOVE(DeviceImpl);
 
  protected:
-  DeviceImpl(zx_device_t* parent, std::unique_ptr<Config>&& cfg, UpstreamNode* upstream,
-             BusDeviceInterface* bdi, bool has_acpi, bool has_devicetree)
-      : Device(parent, std::move(cfg), upstream, bdi, /*is_bridge=*/false, has_acpi,
-               has_devicetree) {}
+  DeviceImpl(std::unique_ptr<Config>&& cfg, UpstreamNode* upstream, BusDeviceInterface* bdi,
+             bool has_acpi, bool has_devicetree)
+      : Device(std::move(cfg), upstream, bdi, /*is_bridge=*/false, has_acpi, has_devicetree) {}
 };
 
-zx_status_t DeviceImpl::Create(zx_device_t* parent, std::unique_ptr<Config>&& cfg,
-                               UpstreamNode* upstream, BusDeviceInterface* bdi, bool has_acpi,
-                               bool has_devicetree) {
+zx_status_t DeviceImpl::Create(std::unique_ptr<Config>&& cfg, UpstreamNode* upstream,
+                               BusDeviceInterface* bdi, bool has_acpi, bool has_devicetree) {
   fbl::AllocChecker ac;
-  auto raw_dev =
-      new (&ac) DeviceImpl(parent, std::move(cfg), upstream, bdi, has_acpi, has_devicetree);
+  const char* addr = cfg->addr();
+  auto raw_dev = new (&ac) DeviceImpl(std::move(cfg), upstream, bdi, has_acpi, has_devicetree);
   if (!ac.check()) {
-    zxlogf(ERROR, "[%s] Out of memory attempting to create PCIe device.", cfg->addr());
+    zxlogf(ERROR, "[%s] Out of memory attempting to create PCIe device.", addr);
     return ZX_ERR_NO_MEMORY;
   }
 
@@ -107,16 +99,17 @@ zx_status_t DeviceImpl::Create(zx_device_t* parent, std::unique_ptr<Config>&& cf
 
 }  // namespace
 
-Device::Device(zx_device_t* parent, std::unique_ptr<Config>&& config, UpstreamNode* upstream,
-               BusDeviceInterface* bdi, bool is_bridge, bool has_acpi, bool has_devicetree)
-    : DeviceType(parent),
-      cfg_(std::move(config)),
+Device::Device(std::unique_ptr<Config>&& config, UpstreamNode* upstream, BusDeviceInterface* bdi,
+               bool is_bridge, bool has_acpi, bool has_devicetree)
+    : cfg_(std::move(config)),
       upstream_(upstream),
       bdi_(bdi),
       bar_count_(is_bridge ? kBarRegsPerBridge : kMaxBarCount),
       is_bridge_(is_bridge),
       has_acpi_(has_acpi),
-      has_devicetree_(has_devicetree) {}
+      has_devicetree_(has_devicetree) {
+  snprintf(node_name_, sizeof(node_name_), "%02x_%02x_%01x", bus_id(), dev_id(), func_id());
+}
 
 Device::~Device() {
   // We should already be unlinked from the bus's device tree.
@@ -127,14 +120,14 @@ Device::~Device() {
   // disabled and disable IRQs.
   DisableInterrupts();
   SetBusMastering(false);
+  bindings_.CloseAll(ZX_OK);
   // TODO(cja/https://fxbug.dev/42108123): Remove this after porting is finished.
   zxlogf(TRACE, "%s [%s] dtor finished", is_bridge() ? "bridge" : "device", cfg_->addr());
 }
 
-zx_status_t Device::Create(zx_device_t* parent, std::unique_ptr<Config>&& config,
-                           UpstreamNode* upstream, BusDeviceInterface* bdi, bool has_acpi,
-                           bool has_devicetree) {
-  return DeviceImpl::Create(parent, std::move(config), upstream, bdi, has_acpi, has_devicetree);
+zx_status_t Device::Create(std::unique_ptr<Config>&& config, UpstreamNode* upstream,
+                           BusDeviceInterface* bdi, bool has_acpi, bool has_devicetree) {
+  return DeviceImpl::Create(std::move(config), upstream, bdi, has_acpi, has_devicetree);
 }
 
 zx_status_t Device::Init() {
@@ -235,99 +228,62 @@ zx_status_t Device::InitLocked() {
     }
   }
 
-  auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-  if (endpoints.is_error()) {
-    return endpoints.status_value();
-  }
-
   auto pci_bind_topo = static_cast<uint32_t>(BIND_PCI_TOPO_PACK(bus_id(), dev_id(), func_id()));
 
-  zx_device_str_prop_t pci_device_props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::PCI_VID, static_cast<uint32_t>(vendor_id())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_DID, static_cast<uint32_t>(device_id())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_CLASS, static_cast<uint32_t>(class_id())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_SUBCLASS, static_cast<uint32_t>(subclass())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_INTERFACE, static_cast<uint32_t>(prog_if())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_REVISION, static_cast<uint32_t>(rev_id())),
-      ddk::MakeStrProperty(bind_fuchsia::PCI_TOPO, pci_bind_topo),
-      ddk::MakeStrProperty(bind_fuchsia_pci::SEGMENT, static_cast<uint32_t>(segment_group())),
-  };
-  std::array offers = {
-      fpci::Service::Name,
+  const std::vector<fuchsia_driver_framework::NodeProperty2> pci_device_props = {
+      fdf::MakeProperty2(bind_fuchsia::PCI_VID, static_cast<uint32_t>(vendor_id())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_DID, static_cast<uint32_t>(device_id())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_CLASS, static_cast<uint32_t>(class_id())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_SUBCLASS, static_cast<uint32_t>(subclass())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_INTERFACE, static_cast<uint32_t>(prog_if())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_REVISION, static_cast<uint32_t>(rev_id())),
+      fdf::MakeProperty2(bind_fuchsia::PCI_TOPO, pci_bind_topo),
+      fdf::MakeProperty2(bind_fuchsia_pci::SEGMENT, static_cast<uint32_t>(segment_group())),
   };
 
-  auto bus_info = std::make_unique<fdf::BusInfo>(fdf::BusInfo{{
-      .bus = fdf::BusType::kPci,
-      .address = fdf::DeviceAddress::WithArrayIntValue({bus_id(), dev_id(), func_id()}),
+  fuchsia_driver_framework::BusInfo bus_info{{
+      .bus = fuchsia_driver_framework::BusType::kPci,
+      .address = fuchsia_driver_framework::DeviceAddress::WithArrayIntValue(
+          {bus_id(), dev_id(), func_id()}),
       // TODO(surajmalhotra): Determine if device is soldered on or removable. For now we only
       // really run on devices with where everything on the pci bus is pretty much permanent.
-      .address_stability = fdf::DeviceAddressStability::kStable,
-  }});
+      .address_stability = fuchsia_driver_framework::DeviceAddressStability::kStable,
+  }};
 
-  outgoing_dir_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher());
-  zx::result result = outgoing_dir_->AddService<fuchsia_hardware_pci::Service>(
-      fuchsia_hardware_pci::Service::InstanceHandler({
-          .device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                            fidl::kIgnoreBindingClosure),
-      }));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to add Service to the outgoing directory: %s", result.status_string());
-    return result.status_value();
-  }
+  auto handler = fuchsia_hardware_pci::Service::InstanceHandler({
+      .device =
+          bindings_.CreateHandler(this, bdi()->binding_dispatcher(), fidl::kIgnoreBindingClosure),
+  });
 
-  result = outgoing_dir_->Serve(std::move(endpoints->server));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to service the outgoing directory: %s", result.status_string());
-    return result.status_value();
-  }
-
-  const auto name = std::string(config()->addr());
-  zx_status_t status = DdkAdd(ddk::DeviceAddArgs(name.c_str())
-                                  .set_str_props(pci_device_props)
-                                  .set_bus_info(std::move(bus_info))
-                                  .set_flags(DEVICE_ADD_MUST_ISOLATE)
-                                  .set_outgoing_dir(endpoints->client.TakeChannel())
-                                  .set_fidl_service_offers(offers));
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to create pci device %s: %s", config()->addr(),
-           zx_status_get_string(status));
-    return status;
-  }
-
-  // In DFv1, the DDK manages device lifecycle without RefPtr. Increment our
-  // reference count to account for DDK ownership until DdkRelease is called.
-  this->AddRef();
-
+  std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec;
   // Devices described by the devicetree get their composite from the devicetree
   // (pci-child-visitor), which already aggregates this fragment with the
   // device's sideband resources. Publishing a composite here too would race the
   // devicetree's composite for the same device, so we stop at the fragment.
-  if (has_devicetree()) {
-    disable.cancel();
-    return ZX_OK;
+  if (!has_devicetree()) {
+    auto pci_info = CompositeInfo{
+        .vendor_id = vendor_id(),
+        .device_id = device_id(),
+        .class_id = class_id(),
+        .subclass = subclass(),
+        .program_interface = prog_if(),
+        .revision_id = rev_id(),
+        .bus_id = bus_id(),
+        .dev_id = dev_id(),
+        .func_id = func_id(),
+        .has_acpi = has_acpi(),
+    };
+
+    composite_spec = CreateCompositeNodeSpec(node_name(), pci_info);
   }
 
-  auto pci_info = CompositeInfo{
-      .vendor_id = vendor_id(),
-      .device_id = device_id(),
-      .class_id = class_id(),
-      .subclass = subclass(),
-      .program_interface = prog_if(),
-      .revision_id = rev_id(),
-      .bus_id = bus_id(),
-      .dev_id = dev_id(),
-      .func_id = func_id(),
-      .has_acpi = has_acpi(),
-  };
-
-  char spec_name[8];
-  snprintf(spec_name, sizeof(spec_name), "%02x_%02x_%01x", bus_id(), dev_id(), func_id());
-  status = DdkAddCompositeNodeSpec(spec_name, CreateCompositeNodeSpec(pci_info));
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] Failed to add pci composite spec: %s", config()->addr(),
-           zx_status_get_string(status));
-    return status;
+  zx::result node_res = bdi()->AddDeviceNode(node_name(), std::move(handler), pci_device_props,
+                                             bus_info, std::move(composite_spec));
+  if (node_res.is_error()) {
+    zxlogf(ERROR, "[%s] Failed to add device node: %s", config()->addr(), node_res.status_string());
+    return node_res.status_value();
   }
+  node_controller_ = std::move(*node_res);
 
   disable.cancel();
   return ZX_OK;
@@ -739,28 +695,17 @@ void Device::Unplug() {
   // Disable should have been called before Unplug and would have disabled
   // everything in the command register
   ZX_DEBUG_ASSERT(disabled_);
+  if (node_controller_.is_valid()) {
+    [[maybe_unused]] auto result = fidl::Call(node_controller_)->Remove();
+    node_controller_.reset();
+  }
+  bdi_->RemoveDeviceService(node_name());
   upstream_->UnlinkDevice(this);
   // After unplugging from the Bus there should be no further references to this
   // device and the dtor will be called.
   bdi_->UnlinkDevice(this);
   plugged_in_ = false;
   zxlogf(TRACE, "device [%s] unplugged", cfg_->addr());
-}
-
-void Device::DdkUnbind(ddk::UnbindTxn txn) { txn.Reply(); }
-
-void Device::DdkRelease() {
-  bindings_.CloseAll(ZX_OK);
-  outgoing_dir_.reset();
-  // Release the reference held for DDK ownership and destroy the device if no
-  // other references remain.
-  if (Release()) {
-    delete this;
-  }
-}
-
-void Device::Bind(fidl::ServerEnd<fuchsia_hardware_pci::Device> request) {
-  fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(request), this);
 }
 
 void Device::GetDeviceInfo(GetDeviceInfoCompleter::Sync& completer) {

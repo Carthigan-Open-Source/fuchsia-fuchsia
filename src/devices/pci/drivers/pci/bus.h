@@ -4,17 +4,14 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_BUS_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_BUS_H_
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
-#include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
-#include <fidl/fuchsia.hardware.pci/cpp/natural_types.h>
-#include <fidl/fuchsia.hardware.pci/cpp/wire.h>
+#include <fidl/fuchsia.hardware.pci/cpp/fidl.h>
 #include <lib/async/cpp/irq.h>
 #include <lib/async/cpp/wait.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/ddk/device.h>
+#include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/fidl/cpp/wire/channel.h>
-#include <lib/stdcompat/span.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/msi.h>
 #include <lib/zx/thread.h>
@@ -27,11 +24,6 @@
 #include <optional>
 #include <unordered_map>
 #include <vector>
-
-#include <ddktl/device.h>
-#include <ddktl/fidl.h>
-#include <ddktl/metadata_server.h>
-#include <ddktl/protocol/empty-protocol.h>
 
 #include "src/devices/pci/drivers/pci/bus_device_interface.h"
 #include "src/devices/pci/drivers/pci/device.h"
@@ -70,28 +62,19 @@ namespace PciFidl = fuchsia_hardware_pci;
 using DeviceTree =
     std::map<fuchsia_hardware_pci::wire::Bdf, fbl::RefPtr<pci::Device>, Device::BdfCompare>;
 
-class Bus;
-using PciBusType = ddk::Device<Bus, ddk::Messageable<PciFidl::Debug>::Mixin>;
-class Bus : public PciBusType,
-            public ddk::EmptyProtocol<ZX_PROTOCOL_PCI>,
+// NOLINTNEXTLINE(misc-multiple-inheritance)
+class Bus : public fdf::DriverBase2,
+            public fidl::WireServer<fuchsia_hardware_pci::Debug>,
             public BusDeviceInterface {
  public:
-  static zx_status_t Create(zx_device_t* parent);
-  Bus(zx_device_t* parent, fidl::ClientEnd<fuchsia_hardware_pci_root::Root> root_client,
-      fuchsia_hardware_pci_root::PlatformInfo info, fdf::MmioBuffer ecam, bool is_extended)
-      : PciBusType(parent),  // fulfills the DDK mixins
-        root_client_(std::move(root_client)),
-        info_(std::move(info)),
-        ecam_(std::move(ecam)),
-        is_extended_(is_extended) {}
-  Bus(zx_device_t* parent, fidl::ClientEnd<fuchsia_hardware_pci_root::Root> root_client,
-      fuchsia_hardware_pci_root::PlatformInfo info,
-      fidl::ClientEnd<fuchsia_hardware_pci_root::Config> config_client)
-      : PciBusType(parent),  // fulfills the DDK mixins
-        root_client_(std::move(root_client)),
-        info_(std::move(info)),
-        config_client_(std::move(config_client)) {}
+  static constexpr std::string_view kDriverName = "bus-pci";
+
+  explicit Bus() : fdf::DriverBase2(kDriverName) {}
   ~Bus() override;
+
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
+
   // Map an ecam VMO for Bus and Config use.
   static zx::result<fdf::MmioBuffer> MapConfigRegion(zx::vmo cam_vmo);
 
@@ -114,8 +97,15 @@ class Bus : public PciBusType,
   zx_status_t RemoveFromSharedIrqList(pci::Device* device, uint32_t vector)
       __TA_EXCLUDES(devices_lock_) final;
 
-  // All methods related to the fuchsia.hardware.pci service and the DDK.
-  void DdkRelease() { delete this; }
+  zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> AddDeviceNode(
+      std::string_view name, fuchsia_hardware_pci::Service::InstanceHandler handler,
+      std::span<const fuchsia_driver_framework::NodeProperty2> props,
+      const fuchsia_driver_framework::BusInfo& bus_info,
+      std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec) override;
+  void RemoveDeviceService(std::string_view name) override;
+  async_dispatcher_t* binding_dispatcher() override { return dispatcher_; }
+
+  // fidl::WireServer<fuchsia_hardware_pci::Debug> implementation
   void GetDevices(GetDevicesCompleter::Sync& completer) final;
   void GetHostBridgeInfo(GetHostBridgeInfoCompleter::Sync& completer) final;
   void ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer) final;
@@ -134,8 +124,6 @@ class Bus : public PciBusType,
                                                pci::Device* device);
 
  private:
-  // Map an ecam VMO for Bus and Config use.
-  zx_status_t MapConfigRegion();
   // Creates a Config object for accessing the config space of the device at |bdf|.
   zx::result<std::unique_ptr<Config>> MakeConfig(fuchsia_hardware_pci::wire::Bdf bdf);
   // Scan all buses downstream from the root within the start and end
@@ -158,11 +146,17 @@ class Bus : public PciBusType,
   // Creates and binds interrupts to the async dispatcher and sets up Shared IRQ handler lists.
   zx_status_t SetUpLegacyIrqHandlers() __TA_REQUIRES(devices_lock_);
 
+  void Teardown();
+
   // members
+  // TODO(https://fxbug.dev/582472845): Remove the intermediate "bus" node once
+  // pciroot-banjo-adapter is removed.
+  std::optional<fdf::OwnedChildNode> bus_node_;
+  fidl::SyncClient<fuchsia_driver_framework::CompositeNodeManager> composite_manager_;
   fidl::WireSyncClient<fuchsia_hardware_pci_root::Root> root_client_;
-  const fuchsia_hardware_pci_root::PlatformInfo info_;
+  fuchsia_hardware_pci_root::PlatformInfo info_{};
   std::optional<fdf::MmioBuffer> ecam_;
-  const bool is_extended_ = false;
+  bool is_extended_{false};
   fidl::WireSyncClient<fuchsia_hardware_pci_root::Config> config_client_;
   PciFidl::BoardConfiguration board_config_;
 
@@ -178,8 +172,6 @@ class Bus : public PciBusType,
 
   fidl::ServerBindingGroup<fuchsia_hardware_pci::Debug> bindings_;
 };
-
-zx_status_t pci_bus_bind(void* ctx, zx_device_t* parent);
 
 }  // namespace pci
 

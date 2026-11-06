@@ -4,6 +4,7 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/result.h>
 #include <zircon/limits.h>
 #include <zircon/syscalls.h>
@@ -58,6 +59,7 @@ class PciAllocationTests : public ::testing::Test {
   }
 
  private:
+  fdf_testing::ScopedGlobalLogger logger_;
   async::Loop loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
   FakeRootServer root_server_;
   fidl::WireSyncClient<fuchsia_hardware_pci_root::Root> root_client_;
@@ -168,6 +170,7 @@ TEST_F(PciAllocationTests, MmioBackedIoType) {
 
 // A PciRegionAllocator has no type until it is given a backing allocation and should assert.
 TEST(PciAllocationTest, RegionTypeNone) {
+  fdf_testing::ScopedGlobalLogger logger;
   PciRegionAllocator allocator;
   ASSERT_DEATH(allocator.type(), "");
 

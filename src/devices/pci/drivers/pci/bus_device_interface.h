@@ -1,16 +1,23 @@
-
 // Copyright 2018 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_BUS_DEVICE_INTERFACE_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_BUS_DEVICE_INTERFACE_H_
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
+#include <fidl/fuchsia.hardware.pci/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/msi.h>
+#include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
 #include <stdint.h>
 #include <zircon/errors.h>
+
+#include <optional>
+#include <span>
+#include <string_view>
 
 #include <fbl/ref_ptr.h>
 
@@ -47,6 +54,20 @@ class BusDeviceInterface {
   virtual zx_status_t AddToSharedIrqList(pci::Device* device, uint32_t vector,
                                          zx::unowned_interrupt irq_handle) = 0;
   virtual zx_status_t RemoveFromSharedIrqList(pci::Device* device, uint32_t vector) = 0;
+
+  // Publishes the PCI device's fuchsia.hardware.pci.Service instance, adds its child node,
+  // and optionally registers its composite node spec.
+  virtual zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> AddDeviceNode(
+      std::string_view name, fuchsia_hardware_pci::Service::InstanceHandler handler,
+      std::span<const fuchsia_driver_framework::NodeProperty2> props,
+      const fuchsia_driver_framework::BusInfo& bus_info,
+      std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec) = 0;
+
+  // Removes the PCI device's fuchsia.hardware.pci.Service instance when unplugged.
+  virtual void RemoveDeviceService(std::string_view name) = 0;
+
+  // Dispatcher on which per-device FIDL bindings are served.
+  virtual async_dispatcher_t* binding_dispatcher() = 0;
 };
 
 }  // namespace pci
