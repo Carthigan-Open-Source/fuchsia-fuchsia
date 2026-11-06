@@ -36,6 +36,18 @@ auto CreateDecryptorParams() {
   return params;
 }
 
+void ExpectFormatDetailsFidlValid(const fuchsia::media::FormatDetails& format_details) {
+  fuchsia::media::FormatDetails copy = fidl::Clone(format_details);
+  fidl::BodyEncoder encoder(fidl::internal::WireFormatVersion::kV2);
+  size_t offset = encoder.Alloc(
+      fidl::EncodingInlineSize<fuchsia::media::FormatDetails, fidl::Encoder>(&encoder));
+  fidl::Encode(&encoder, &copy, offset);
+  const char* error_msg = nullptr;
+  EXPECT_EQ(ZX_OK, encoder.GetBody().Validate(fidl::internal::WireFormatVersion::kV2,
+                                              fuchsia::media::FormatDetails::FidlType, &error_msg))
+      << (error_msg ? error_msg : "");
+}
+
 }  // namespace
 
 class CodecImplLifetime : public gtest::RealLoopFixture {
@@ -490,6 +502,252 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
   }
 }
 
+TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
+  {
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(1);
+    format_details.set_mime_type("audio/raw");
+
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+    pcm_v1.bits_per_sample = 16;
+    pcm_v1.frames_per_second = 48000;
+    pcm_v1.channel_map = {
+        fuchsia::media::AudioChannelId::LF, fuchsia::media::AudioChannelId::RF,
+        fuchsia::media::AudioChannelId::CF, fuchsia::media::AudioChannelId::LFE,
+        fuchsia::media::AudioChannelId::LR, fuchsia::media::AudioChannelId::RR,
+        fuchsia::media::AudioChannelId::LS, fuchsia::media::AudioChannelId::RS,
+        fuchsia::media::AudioChannelId::CS,
+    };
+    format_details.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+
+    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+
+    ASSERT_TRUE(format_details.has_pcm_format());
+    const auto& pcm_v2 = format_details.pcm_format();
+    ASSERT_TRUE(pcm_v2.has_pcm_mode());
+    EXPECT_EQ(pcm_v2.pcm_mode(), fuchsia::media::AudioPcmMode2::LINEAR);
+    ASSERT_TRUE(pcm_v2.has_bits_per_sample());
+    EXPECT_EQ(pcm_v2.bits_per_sample(), 16u);
+    ASSERT_TRUE(pcm_v2.has_frames_per_second());
+    EXPECT_EQ(pcm_v2.frames_per_second(), 48000u);
+    ASSERT_TRUE(pcm_v2.has_channel_map());
+    std::vector<fuchsia::media::AudioChannelId2> expected_v2 = {
+        fuchsia::media::AudioChannelId2::FL, fuchsia::media::AudioChannelId2::FR,
+        fuchsia::media::AudioChannelId2::FC, fuchsia::media::AudioChannelId2::LFE,
+        fuchsia::media::AudioChannelId2::BL, fuchsia::media::AudioChannelId2::BR,
+        fuchsia::media::AudioChannelId2::SL, fuchsia::media::AudioChannelId2::SR,
+        fuchsia::media::AudioChannelId2::BC,
+    };
+    EXPECT_EQ(pcm_v2.channel_map(), expected_v2);
+    ExpectFormatDetailsFidlValid(format_details);
+  }
+
+  {
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(2);
+    format_details.set_mime_type("audio/raw");
+
+    auto* pcm_v2 = format_details.mutable_pcm_format();
+    pcm_v2->set_pcm_mode(fuchsia::media::AudioPcmMode2::LINEAR);
+    pcm_v2->set_bits_per_sample(24);
+    pcm_v2->set_frames_per_second(96000);
+    pcm_v2->set_channel_map({
+        fuchsia::media::AudioChannelId2::FL,
+        fuchsia::media::AudioChannelId2::FR,
+        fuchsia::media::AudioChannelId2::BC,
+    });
+
+    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    ExpectFormatDetailsFidlValid(format_details);
+
+    ASSERT_TRUE(format_details.has_domain());
+    ASSERT_TRUE(format_details.domain().is_audio());
+    ASSERT_TRUE(format_details.domain().audio().is_uncompressed());
+    ASSERT_TRUE(format_details.domain().audio().uncompressed().is_pcm());
+    const auto& pcm_v1 = format_details.domain().audio().uncompressed().pcm();
+    EXPECT_EQ(pcm_v1.pcm_mode, fuchsia::media::AudioPcmMode::LINEAR);
+    EXPECT_EQ(pcm_v1.bits_per_sample, 24u);
+    EXPECT_EQ(pcm_v1.frames_per_second, 96000u);
+    std::vector<fuchsia::media::AudioChannelId> expected_v1 = {
+        fuchsia::media::AudioChannelId::LF,
+        fuchsia::media::AudioChannelId::RF,
+        fuchsia::media::AudioChannelId::CS,
+    };
+    EXPECT_EQ(pcm_v1.channel_map, expected_v1);
+
+    // Mutating `pcm_format` on an already-bridged `FormatDetails` updates `domain`.
+    format_details.mutable_pcm_format()->set_frames_per_second(44100);
+    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    ExpectFormatDetailsFidlValid(format_details);
+    EXPECT_EQ(format_details.domain().audio().uncompressed().pcm().frames_per_second, 44100u);
+  }
+
+  {
+    // Spatial channels (e.g. TFL) that cannot be represented in legacy AudioChannelId
+    // should not synthesize a legacy PcmFormat.
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(3);
+    format_details.set_mime_type("audio/raw");
+
+    auto* pcm_v2 = format_details.mutable_pcm_format();
+    pcm_v2->set_pcm_mode(fuchsia::media::AudioPcmMode2::LINEAR);
+    pcm_v2->set_bits_per_sample(16);
+    pcm_v2->set_frames_per_second(48000);
+    pcm_v2->set_channel_map({
+        fuchsia::media::AudioChannelId2::FL,
+        fuchsia::media::AudioChannelId2::FR,
+        fuchsia::media::AudioChannelId2::TFL,
+    });
+
+    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    EXPECT_FALSE(format_details.has_domain());
+    ExpectFormatDetailsFidlValid(format_details);
+  }
+
+  {
+    // Extended V2 channel IDs `[MIN_EXTENDED_AUDIO_CHANNEL_ID2, MAX_AUDIO_CHANNEL_ID2]` are
+    // V2-only and must not synthesize a legacy `PcmFormat` (which uses a `strict enum` that rejects
+    // unlisted extended values on FIDL wire validation).
+    for (uint32_t raw_id : {
+             fuchsia::media::MIN_EXTENDED_AUDIO_CHANNEL_ID2,
+             fuchsia::media::MIN_EXTENDED_AUDIO_CHANNEL_ID2 + 1,
+             fuchsia::media::MAX_AUDIO_CHANNEL_ID2 - 1,
+             fuchsia::media::MAX_AUDIO_CHANNEL_ID2,
+         }) {
+      fuchsia::media::FormatDetails format_details;
+      format_details.set_format_details_version_ordinal(3);
+      format_details.set_mime_type("audio/raw");
+
+      auto* pcm_v2 = format_details.mutable_pcm_format();
+      pcm_v2->set_pcm_mode(fuchsia::media::AudioPcmMode2::LINEAR);
+      pcm_v2->set_bits_per_sample(16);
+      pcm_v2->set_frames_per_second(48000);
+      pcm_v2->set_channel_map({
+          fuchsia::media::AudioChannelId2::FL,
+          static_cast<fuchsia::media::AudioChannelId2>(raw_id),
+      });
+
+      CodecImpl::EnsureFormatDetailsBridged(&format_details);
+      EXPECT_FALSE(format_details.has_domain()) << "raw_id=0x" << std::hex << raw_id;
+      EXPECT_TRUE(format_details.has_pcm_format()) << "raw_id=0x" << std::hex << raw_id;
+      ExpectFormatDetailsFidlValid(format_details);
+    }
+  }
+
+  {
+    // Non-role legacy `AudioChannelId` range markers (`END_DEFINED`, `EXTENDED_CHANNEL_ID_BASE`,
+    // `MAX`) and unlisted values do not populate `pcm_format`.
+    for (fuchsia::media::AudioChannelId sentinel : {
+             fuchsia::media::AudioChannelId::END_DEFINED,
+             fuchsia::media::AudioChannelId::EXTENDED_CHANNEL_ID_BASE,
+             fuchsia::media::AudioChannelId::MAX,
+         }) {
+      fuchsia::media::FormatDetails format_details;
+      format_details.set_format_details_version_ordinal(3);
+      format_details.set_mime_type("audio/raw");
+      fuchsia::media::PcmFormat pcm_v1;
+      pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+      pcm_v1.bits_per_sample = 16;
+      pcm_v1.frames_per_second = 48000;
+      pcm_v1.channel_map = {sentinel};
+      format_details.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+
+      CodecImpl::EnsureFormatDetailsBridged(&format_details);
+      EXPECT_FALSE(format_details.has_pcm_format());
+      ExpectFormatDetailsFidlValid(format_details);
+    }
+
+    fuchsia::media::FormatDetails v1_unlisted;
+    v1_unlisted.set_format_details_version_ordinal(3);
+    v1_unlisted.set_mime_type("audio/raw");
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+    pcm_v1.bits_per_sample = 16;
+    pcm_v1.frames_per_second = 48000;
+    pcm_v1.channel_map = {
+        static_cast<fuchsia::media::AudioChannelId>(fuchsia::media::MIN_EXTENDED_AUDIO_CHANNEL_ID2 +
+                                                    1),
+    };
+    v1_unlisted.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+    CodecImpl::EnsureFormatDetailsBridged(&v1_unlisted);
+    EXPECT_FALSE(v1_unlisted.has_pcm_format());
+  }
+
+  {
+    // Compressed audio `mime_type` synthesizes `domain.audio.compressed`.
+    fuchsia::media::FormatDetails compressed_audio;
+    compressed_audio.set_format_details_version_ordinal(4);
+    compressed_audio.set_mime_type("audio/aac");
+
+    CodecImpl::EnsureFormatDetailsBridged(&compressed_audio);
+    ASSERT_TRUE(compressed_audio.has_domain());
+    ASSERT_TRUE(compressed_audio.domain().is_audio());
+    EXPECT_TRUE(compressed_audio.domain().audio().is_compressed());
+    ExpectFormatDetailsFidlValid(compressed_audio);
+  }
+
+  {
+    // Legacy V1 24-bit `PcmFormat` paired with `encoder_settings.lc3` bridges to explicit
+    // `bytes_per_sample == 4` and stays idempotent on repeated calls.
+    fuchsia::media::FormatDetails lc3_v1;
+    lc3_v1.set_format_details_version_ordinal(5);
+    lc3_v1.set_mime_type("audio/raw");
+    lc3_v1.mutable_encoder_settings()->set_lc3({});
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+    pcm_v1.bits_per_sample = 24;
+    pcm_v1.frames_per_second = 48000;
+    pcm_v1.channel_map = {fuchsia::media::AudioChannelId::LF};
+    lc3_v1.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+
+    CodecImpl::EnsureFormatDetailsBridged(&lc3_v1);
+    ASSERT_TRUE(lc3_v1.has_pcm_format());
+    ASSERT_TRUE(lc3_v1.pcm_format().has_bytes_per_sample());
+    EXPECT_EQ(lc3_v1.pcm_format().bytes_per_sample(), 4u);
+    EXPECT_EQ(lc3_v1.pcm_format().channel_map()[0], fuchsia::media::AudioChannelId2::FL);
+    ASSERT_TRUE(lc3_v1.has_domain());
+    ExpectFormatDetailsFidlValid(lc3_v1);
+
+    fuchsia::media::FormatDetails bridged_once = fidl::Clone(lc3_v1);
+    CodecImpl::EnsureFormatDetailsBridged(&lc3_v1);
+    EXPECT_TRUE(fidl::Equals(bridged_once, lc3_v1));
+
+    // Packed 24-bit LC3 (`bytes_per_sample == 3` or omitted) cannot be represented in legacy V1
+    // `PcmFormat` (where 24-bit LC3 implied 4-byte containers), so `domain` must be cleared.
+    fuchsia::media::FormatDetails lc3_packed_explicit = fidl::Clone(lc3_v1);
+    lc3_packed_explicit.mutable_pcm_format()->set_bytes_per_sample(3);
+    CodecImpl::EnsureFormatDetailsBridged(&lc3_packed_explicit);
+    EXPECT_FALSE(lc3_packed_explicit.has_domain());
+    EXPECT_TRUE(lc3_packed_explicit.has_pcm_format());
+    ExpectFormatDetailsFidlValid(lc3_packed_explicit);
+
+    fuchsia::media::FormatDetails lc3_packed_implicit = fidl::Clone(lc3_v1);
+    lc3_packed_implicit.mutable_pcm_format()->clear_bytes_per_sample();
+    CodecImpl::EnsureFormatDetailsBridged(&lc3_packed_implicit);
+    EXPECT_FALSE(lc3_packed_implicit.has_domain());
+    EXPECT_TRUE(lc3_packed_implicit.has_pcm_format());
+    ExpectFormatDetailsFidlValid(lc3_packed_implicit);
+  }
+
+  {
+    // Oversized in-process V1 `PcmFormat.channel_map` (> 16 channels) must not populate
+    // `pcm_format`.
+    fuchsia::media::FormatDetails oversized_v1;
+    oversized_v1.set_format_details_version_ordinal(6);
+    oversized_v1.set_mime_type("audio/raw");
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+    pcm_v1.bits_per_sample = 16;
+    pcm_v1.frames_per_second = 48000;
+    pcm_v1.channel_map.assign(17, fuchsia::media::AudioChannelId::SKIP);
+    oversized_v1.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+
+    CodecImpl::EnsureFormatDetailsBridged(&oversized_v1);
+    EXPECT_FALSE(oversized_v1.has_pcm_format());
+  }
+}
+
 TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
   {
     // Display-only V1 metadata with default/zero coded dimensions, stride, and INVALID color space
@@ -527,6 +785,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
     fuchsia::media::FormatDetails bridged_once = fidl::Clone(format_details);
     CodecImpl::EnsureFormatDetailsBridged(&format_details);
     EXPECT_TRUE(fidl::Equals(bridged_once, format_details));
+    ExpectFormatDetailsFidlValid(format_details);
   }
 
   {
@@ -553,6 +812,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
     ASSERT_TRUE(v2.has_size());
     EXPECT_EQ(v2.size().width, 1280u);
     EXPECT_EQ(v2.size().height, 720u);
+    ExpectFormatDetailsFidlValid(format_details);
   }
 }
 
@@ -569,6 +829,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     v2->set_display_rect({.x = 0, .y = 0, .width = 1280, .height = 720});
     CodecImpl::EnsureFormatDetailsBridged(&base_video);
     ASSERT_TRUE(base_video.has_domain());
+    ExpectFormatDetailsFidlValid(base_video);
 
     // Non-zero `display_rect.x` clears stale `domain`.
     fuchsia::media::FormatDetails cropped_x = fidl::Clone(base_video);
@@ -577,6 +838,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     CodecImpl::EnsureFormatDetailsBridged(&cropped_x);
     EXPECT_FALSE(cropped_x.has_domain());
     EXPECT_TRUE(cropped_x.has_image_format());
+    ExpectFormatDetailsFidlValid(cropped_x);
 
     // Non-zero `display_rect.y` clears stale `domain`.
     fuchsia::media::FormatDetails cropped_y = fidl::Clone(base_video);
@@ -584,12 +846,14 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
         {.x = 0, .y = 2, .width = 1280, .height = 718});
     CodecImpl::EnsureFormatDetailsBridged(&cropped_y);
     EXPECT_FALSE(cropped_y.has_domain());
+    ExpectFormatDetailsFidlValid(cropped_y);
 
     // V2-only `PixelFormat::P010` clears stale `domain`.
     fuchsia::media::FormatDetails p010 = fidl::Clone(base_video);
     p010.mutable_image_format()->set_pixel_format(fuchsia::images2::PixelFormat::P010);
     CodecImpl::EnsureFormatDetailsBridged(&p010);
     EXPECT_FALSE(p010.has_domain());
+    ExpectFormatDetailsFidlValid(p010);
 
     // V2-only `ColorSpace` clears stale `domain`.
     fuchsia::media::FormatDetails unknown_cs = fidl::Clone(base_video);
@@ -597,5 +861,100 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
         static_cast<fuchsia::images2::ColorSpace>(100));
     CodecImpl::EnsureFormatDetailsBridged(&unknown_cs);
     EXPECT_FALSE(unknown_cs.has_domain());
+    ExpectFormatDetailsFidlValid(unknown_cs);
+  }
+
+  // Audio: start from a bridged V2+V1 FormatDetails, then mutate `pcm_format` to V2-only values.
+  {
+    fuchsia::media::FormatDetails base_audio;
+    base_audio.set_format_details_version_ordinal(1);
+    base_audio.set_mime_type("audio/raw");
+    auto* pcm_v2 = base_audio.mutable_pcm_format();
+    pcm_v2->set_pcm_mode(fuchsia::media::AudioPcmMode2::LINEAR);
+    pcm_v2->set_bits_per_sample(24);
+    pcm_v2->set_frames_per_second(48000);
+    pcm_v2->set_channel_map({
+        fuchsia::media::AudioChannelId2::FL,
+        fuchsia::media::AudioChannelId2::FR,
+        fuchsia::media::AudioChannelId2::FC,
+    });
+    CodecImpl::EnsureFormatDetailsBridged(&base_audio);
+    ASSERT_TRUE(base_audio.has_domain());
+    ExpectFormatDetailsFidlValid(base_audio);
+
+    // Packed 24-bit (`bytes_per_sample == 3`) remains representable in V1.
+    fuchsia::media::FormatDetails packed_24 = fidl::Clone(base_audio);
+    packed_24.mutable_pcm_format()->set_bytes_per_sample(3);
+    CodecImpl::EnsureFormatDetailsBridged(&packed_24);
+    EXPECT_TRUE(packed_24.has_domain());
+    ExpectFormatDetailsFidlValid(packed_24);
+
+    // 24-in-32 padded (`bits_per_sample == 24`, `bytes_per_sample == 4`) clears stale `domain`.
+    fuchsia::media::FormatDetails padded_24_in_32 = fidl::Clone(base_audio);
+    padded_24_in_32.mutable_pcm_format()->set_bytes_per_sample(4);
+    CodecImpl::EnsureFormatDetailsBridged(&padded_24_in_32);
+    EXPECT_FALSE(padded_24_in_32.has_domain());
+    EXPECT_TRUE(padded_24_in_32.has_pcm_format());
+    ExpectFormatDetailsFidlValid(padded_24_in_32);
+
+    // Wide spatial channels (`FWL` / `FWR`) clear stale `domain`.
+    fuchsia::media::FormatDetails wide_channels = fidl::Clone(base_audio);
+    wide_channels.mutable_pcm_format()->set_channel_map({
+        fuchsia::media::AudioChannelId2::FL,
+        fuchsia::media::AudioChannelId2::FR,
+        fuchsia::media::AudioChannelId2::FWL,
+        fuchsia::media::AudioChannelId2::FWR,
+    });
+    CodecImpl::EnsureFormatDetailsBridged(&wide_channels);
+    EXPECT_FALSE(wide_channels.has_domain());
+    ExpectFormatDetailsFidlValid(wide_channels);
+
+    // Extended channel IDs `[MIN_EXTENDED_AUDIO_CHANNEL_ID2, MAX_AUDIO_CHANNEL_ID2]` clear stale
+    // `domain` and remain FIDL-valid.
+    for (uint32_t raw_id : {
+             fuchsia::media::MIN_EXTENDED_AUDIO_CHANNEL_ID2,
+             fuchsia::media::MIN_EXTENDED_AUDIO_CHANNEL_ID2 + 1,
+             fuchsia::media::MAX_AUDIO_CHANNEL_ID2,
+         }) {
+      fuchsia::media::FormatDetails extended_channel = fidl::Clone(base_audio);
+      extended_channel.mutable_pcm_format()->set_channel_map({
+          fuchsia::media::AudioChannelId2::FL,
+          static_cast<fuchsia::media::AudioChannelId2>(raw_id),
+      });
+      CodecImpl::EnsureFormatDetailsBridged(&extended_channel);
+      EXPECT_FALSE(extended_channel.has_domain()) << "raw_id=0x" << std::hex << raw_id;
+      EXPECT_TRUE(extended_channel.has_pcm_format()) << "raw_id=0x" << std::hex << raw_id;
+      ExpectFormatDetailsFidlValid(extended_channel);
+    }
+
+    // > 16 channels clears stale `domain`.
+    fuchsia::media::FormatDetails seventeen_channels = fidl::Clone(base_audio);
+    seventeen_channels.mutable_pcm_format()->set_channel_map(
+        std::vector<fuchsia::media::AudioChannelId2>(17, fuchsia::media::AudioChannelId2::SKIP));
+    CodecImpl::EnsureFormatDetailsBridged(&seventeen_channels);
+    EXPECT_FALSE(seventeen_channels.has_domain());
+    ExpectFormatDetailsFidlValid(seventeen_channels);
+
+    // `AudioPcmMode2::FLOAT` clears stale `domain`.
+    fuchsia::media::FormatDetails float_pcm = fidl::Clone(base_audio);
+    float_pcm.mutable_pcm_format()->set_pcm_mode(fuchsia::media::AudioPcmMode2::FLOAT);
+    float_pcm.mutable_pcm_format()->set_bits_per_sample(32);
+    CodecImpl::EnsureFormatDetailsBridged(&float_pcm);
+    EXPECT_FALSE(float_pcm.has_domain());
+    ExpectFormatDetailsFidlValid(float_pcm);
+
+    // Missing required field clears stale `domain`.
+    fuchsia::media::FormatDetails missing_fps = fidl::Clone(base_audio);
+    missing_fps.mutable_pcm_format()->clear_frames_per_second();
+    CodecImpl::EnsureFormatDetailsBridged(&missing_fps);
+    EXPECT_FALSE(missing_fps.has_domain());
+    ExpectFormatDetailsFidlValid(missing_fps);
+
+    // `bits_per_sample == 0` clears stale `domain`.
+    fuchsia::media::FormatDetails zero_bits = fidl::Clone(base_audio);
+    zero_bits.mutable_pcm_format()->set_bits_per_sample(0);
+    CodecImpl::EnsureFormatDetailsBridged(&zero_bits);
+    EXPECT_FALSE(zero_bits.has_domain());
+    ExpectFormatDetailsFidlValid(zero_bits);
   }
 }

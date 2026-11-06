@@ -29,6 +29,13 @@ fn cvsd_test_suite() -> Result<()> {
                     channel_map: vec![AudioChannelId::Lf],
                 }),
             ))),
+            pcm_format: Some(PcmFormat2 {
+                pcm_mode: Some(AudioPcmMode2::Linear),
+                bits_per_sample: Some(16),
+                frames_per_second: Some(64000),
+                channel_map: Some(vec![AudioChannelId2::Fl]),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 

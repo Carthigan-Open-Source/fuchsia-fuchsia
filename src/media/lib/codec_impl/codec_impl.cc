@@ -151,6 +151,82 @@ CodecImpl::StreamProcessorParams EnsureInitialInputFormatDetailsVersionOrdinal(
 }
 
 constexpr uint32_t kIntelYTiledHeightAlignment = 32u;
+// Matches legacy `PcmFormat.channel_map`'s `vector<AudioChannelId>:16` FIDL bound (rather than the
+// unused `MAX_PCM_CHANNEL_COUNT = 8` constant).
+constexpr size_t kMaxLegacyPcmChannelCount = 16;
+
+std::optional<fuchsia::media::AudioPcmMode2> ToAudioPcmMode2(fuchsia::media::AudioPcmMode v1) {
+  switch (v1) {
+    case fuchsia::media::AudioPcmMode::LINEAR:
+      return fuchsia::media::AudioPcmMode2::LINEAR;
+    case fuchsia::media::AudioPcmMode::ALAW:
+      return fuchsia::media::AudioPcmMode2::ALAW;
+    case fuchsia::media::AudioPcmMode::MULAW:
+      return fuchsia::media::AudioPcmMode2::MULAW;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<fuchsia::media::AudioPcmMode> ToAudioPcmModeV1(fuchsia::media::AudioPcmMode2 v2) {
+  switch (v2) {
+    case fuchsia::media::AudioPcmMode2::LINEAR:
+      return fuchsia::media::AudioPcmMode::LINEAR;
+    case fuchsia::media::AudioPcmMode2::ALAW:
+      return fuchsia::media::AudioPcmMode::ALAW;
+    case fuchsia::media::AudioPcmMode2::MULAW:
+      return fuchsia::media::AudioPcmMode::MULAW;
+    default:
+      return std::nullopt;
+  }
+}
+
+#define AUDIO_CHANNEL_ID_V1_V2_MAPPING_LIST(V) \
+  V(SKIP, SKIP)                                \
+  V(LF, FL)                                    \
+  V(RF, FR)                                    \
+  V(CF, FC)                                    \
+  V(LS, SL)                                    \
+  V(RS, SR)                                    \
+  V(LFE, LFE)                                  \
+  V(CS, BC)                                    \
+  V(LR, BL)                                    \
+  V(RR, BR)
+
+// Legacy `AudioChannelId` originally predated `strict` vs. `flexible` FIDL enums and was later
+// migrated from unqualified `enum` to `strict enum`, so its intended
+// `[EXTENDED_CHANNEL_ID_BASE, MAX]` subrange cannot carry unlisted extended values over FIDL
+// (they fail strict-enum wire validation), leaving `END_DEFINED`, `EXTENDED_CHANNEL_ID_BASE`,
+// and `MAX` as range-bound markers rather than speaker roles. Treat
+// `[MIN_EXTENDED_AUDIO_CHANNEL_ID2, MAX_AUDIO_CHANNEL_ID2]` as V2-only (callers needing
+// extended channel IDs must use `pcm_format`).
+std::optional<fuchsia::media::AudioChannelId2> ToAudioChannelId2(
+    fuchsia::media::AudioChannelId v1) {
+  switch (v1) {
+#define CASE_V1_TO_V2(v1_name, v2_name)         \
+  case fuchsia::media::AudioChannelId::v1_name: \
+    return fuchsia::media::AudioChannelId2::v2_name;
+    AUDIO_CHANNEL_ID_V1_V2_MAPPING_LIST(CASE_V1_TO_V2)
+#undef CASE_V1_TO_V2
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<fuchsia::media::AudioChannelId> ToAudioChannelIdV1(
+    fuchsia::media::AudioChannelId2 v2) {
+  switch (v2) {
+#define CASE_V2_TO_V1(v1_name, v2_name)          \
+  case fuchsia::media::AudioChannelId2::v2_name: \
+    return fuchsia::media::AudioChannelId::v1_name;
+    AUDIO_CHANNEL_ID_V1_V2_MAPPING_LIST(CASE_V2_TO_V1)
+#undef CASE_V2_TO_V1
+    default:
+      return std::nullopt;
+  }
+}
+
+#undef AUDIO_CHANNEL_ID_V1_V2_MAPPING_LIST
 
 // `sysmem::V1CopyFromV2ImageFormat` uses an unchecked `static_cast` from flexible
 // `fuchsia.images2.PixelFormat` / `ColorSpace` into strict `fuchsia.sysmem` V1 enums, which fail
@@ -503,6 +579,97 @@ void EnsureVideoFormatBridged(fuchsia::media::FormatDetails* format_details) {
   }
 }
 
+void PopulatePcmFormatV2FromV1(const fuchsia::media::PcmFormat& pcm_v1,
+                               fuchsia::media::FormatDetails* format_details) {
+  if (pcm_v1.bits_per_sample == 0 || pcm_v1.channel_map.size() > kMaxLegacyPcmChannelCount) {
+    return;
+  }
+  auto mode_v2 = ToAudioPcmMode2(pcm_v1.pcm_mode);
+  if (!mode_v2.has_value()) {
+    return;
+  }
+  std::vector<fuchsia::media::AudioChannelId2> channel_map_v2;
+  channel_map_v2.reserve(pcm_v1.channel_map.size());
+  for (const auto& ch_v1 : pcm_v1.channel_map) {
+    auto ch_v2 = ToAudioChannelId2(ch_v1);
+    if (!ch_v2.has_value()) {
+      return;
+    }
+    channel_map_v2.push_back(ch_v2.value());
+  }
+  auto* pcm_v2 = format_details->mutable_pcm_format();
+  pcm_v2->set_pcm_mode(mode_v2.value());
+  pcm_v2->set_bits_per_sample(pcm_v1.bits_per_sample);
+  pcm_v2->set_frames_per_second(pcm_v1.frames_per_second);
+  pcm_v2->set_channel_map(std::move(channel_map_v2));
+  if (pcm_v1.bits_per_sample == 24 && format_details->has_encoder_settings() &&
+      format_details->encoder_settings().is_lc3()) {
+    // Legacy V1 `PcmFormat` had no `bytes_per_sample` field and implicitly represented LC3 24-bit
+    // input as 24-bit samples padded in 4-byte containers (`bytes_per_sample == 4`).
+    pcm_v2->set_bytes_per_sample(4);
+  }
+}
+
+void EnsurePcmFormatBridged(fuchsia::media::FormatDetails* format_details) {
+  // Treat `pcm_format` as authoritative when present (either when `domain` is unset or when
+  // `domain` already holds uncompressed audio that may be stale after mutating `pcm_format`).
+  if (format_details->has_pcm_format() &&
+      (!format_details->has_domain() || (format_details->domain().is_audio() &&
+                                         format_details->domain().audio().is_uncompressed()))) {
+    const auto& pcm_v2 = format_details->pcm_format();
+    if (!pcm_v2.has_pcm_mode() || !pcm_v2.has_bits_per_sample() || pcm_v2.bits_per_sample() == 0 ||
+        !pcm_v2.has_frames_per_second() || !pcm_v2.has_channel_map() ||
+        pcm_v2.channel_map().size() > kMaxLegacyPcmChannelCount) {
+      format_details->clear_domain();
+      return;
+    }
+    const uint64_t min_packed_bytes = (static_cast<uint64_t>(pcm_v2.bits_per_sample()) + 7) / 8;
+    const uint64_t effective_bytes_per_sample =
+        pcm_v2.has_bytes_per_sample() ? pcm_v2.bytes_per_sample() : min_packed_bytes;
+    const bool is_lc3_24bit = pcm_v2.bits_per_sample() == 24 &&
+                              format_details->has_encoder_settings() &&
+                              format_details->encoder_settings().is_lc3();
+    // Legacy V1 `PcmFormat` had no `bytes_per_sample` field: it implied packed containers
+    // (`min_packed_bytes`) everywhere except LC3 24-bit encoding, where V1 implied 4-byte
+    // (`24-in-32`) containers.
+    const uint64_t v1_implied_bytes_per_sample = is_lc3_24bit ? 4 : min_packed_bytes;
+    if (effective_bytes_per_sample != v1_implied_bytes_per_sample) {
+      format_details->clear_domain();
+      return;
+    }
+    auto mode_v1 = ToAudioPcmModeV1(pcm_v2.pcm_mode());
+    if (!mode_v1.has_value()) {
+      format_details->clear_domain();
+      return;
+    }
+    std::vector<fuchsia::media::AudioChannelId> channel_map_v1;
+    channel_map_v1.reserve(pcm_v2.channel_map().size());
+    for (const auto& ch_v2 : pcm_v2.channel_map()) {
+      auto ch_v1 = ToAudioChannelIdV1(ch_v2);
+      if (!ch_v1.has_value()) {
+        format_details->clear_domain();
+        return;
+      }
+      channel_map_v1.push_back(ch_v1.value());
+    }
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = mode_v1.value();
+    pcm_v1.bits_per_sample = pcm_v2.bits_per_sample();
+    pcm_v1.frames_per_second = pcm_v2.frames_per_second();
+    pcm_v1.channel_map = std::move(channel_map_v1);
+    format_details->mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+    return;
+  }
+
+  // Audio uncompressed PCM: legacy `domain.audio.uncompressed.pcm` -> `pcm_format`.
+  if (!format_details->has_pcm_format() && format_details->has_domain() &&
+      format_details->domain().is_audio() && format_details->domain().audio().is_uncompressed() &&
+      format_details->domain().audio().uncompressed().is_pcm()) {
+    PopulatePcmFormatV2FromV1(format_details->domain().audio().uncompressed().pcm(),
+                              format_details);
+  }
+}
+
 }  // namespace
 
 // static
@@ -512,16 +679,29 @@ void CodecImpl::EnsureFormatDetailsBridged(fuchsia::media::FormatDetails* format
   }
 
   EnsureVideoFormatBridged(format_details);
+  EnsurePcmFormatBridged(format_details);
 
-  // Synthesize legacy compressed `domain` marker from `mime_type` when neither `domain` nor
-  // `image_format` is set.
+  // Synthesize legacy compressed `domain` marker from `mime_type` when neither `domain` nor any
+  // uncompressed format table is set.
   if (!format_details->has_domain() && !format_details->has_image_format() &&
-      format_details->has_mime_type()) {
+      !format_details->has_pcm_format() && format_details->has_mime_type()) {
     const std::string& mime = format_details->mime_type();
     if (mime.starts_with("video/") && mime != "video/raw") {
       fuchsia::media::VideoCompressedFormat compressed;
       compressed.set_temp_field_todo_remove(0);
       format_details->mutable_domain()->video().set_compressed(std::move(compressed));
+    } else if (mime == "audio/aac" || mime == "audio/aac-adts" || mime == "audio/aac-latm") {
+      format_details->mutable_domain()->audio().compressed().set_aac(
+          fuchsia::media::AudioCompressedFormatAac());
+    } else if (mime == "audio/sbc" || mime == "audio/msbc") {
+      format_details->mutable_domain()->audio().compressed().set_sbc(
+          fuchsia::media::AudioCompressedFormatSbc());
+    } else if (mime == "audio/cvsd") {
+      format_details->mutable_domain()->audio().compressed().set_cvsd(
+          fuchsia::media::AudioCompressedFormatCvsd());
+    } else if (mime == "audio/lc3") {
+      format_details->mutable_domain()->audio().compressed().set_lc3(
+          fuchsia::media::AudioCompressedFormatLc3());
     }
   }
 }

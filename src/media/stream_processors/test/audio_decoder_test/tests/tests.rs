@@ -52,6 +52,13 @@ fn sbc_decode() -> Result<()> {
                 channel_map: vec![AudioChannelId::Lf],
             },
         )))),
+        pcm_format: Some(PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(44100),
+            channel_map: Some(vec![AudioChannelId2::Fl]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -95,6 +102,13 @@ fn sbc_decode_large_input_chunk() -> Result<()> {
                 channel_map: vec![AudioChannelId::Lf],
             },
         )))),
+        pcm_format: Some(PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(44100),
+            channel_map: Some(vec![AudioChannelId2::Fl]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -138,6 +152,13 @@ fn cvsd_simple_decode() -> Result<()> {
                 channel_map: vec![AudioChannelId::Lf],
             },
         )))),
+        pcm_format: Some(PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(64000),
+            channel_map: Some(vec![AudioChannelId2::Fl]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -191,6 +212,13 @@ fn lc3_simple_decode() -> Result<()> {
                 channel_map: vec![AudioChannelId::Lf],
             },
         )))),
+        pcm_format: Some(PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(BITS_PER_SAMPLE),
+            frames_per_second: Some(FRAMES_PER_SECOND),
+            channel_map: Some(vec![AudioChannelId2::Fl]),
+            ..Default::default()
+        }),
         ..FormatDetails::default()
     };
 
