@@ -215,7 +215,12 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
   }
 }
 
-bool Recorder::RecordAllocation(void* address, size_t size, uint64_t sampling_interval) {
+// `RecordAllocation` and `ForgetAllocation` are marked `noinline` so LTO does
+// not inline their large stack buffers (backtrace buffer, FIDL arena) into the
+// Scudo hooks, which would otherwise force stack-clash probes, stack-protector
+// canaries, and extra register spills onto every allocation and deallocation.
+[[gnu::noinline]] bool Recorder::RecordAllocation(void* address, size_t size,
+                                                  uint64_t sampling_interval) {
   if (is_disabled_.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -328,7 +333,7 @@ void Recorder::MaybeForgetAllocation(void* address) {
   ForgetAllocation(address);
 }
 
-void Recorder::ForgetAllocation(void* address) {
+[[gnu::noinline]] void Recorder::ForgetAllocation(void* address) {
   if (is_disabled_.load(std::memory_order_relaxed)) {
     return;
   }

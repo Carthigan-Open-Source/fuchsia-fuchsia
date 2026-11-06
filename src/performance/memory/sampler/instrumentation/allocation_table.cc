@@ -6,7 +6,10 @@
 
 namespace memory_sampler {
 
-void AllocationTable::Insert(void* address) {
+// Marked `noinline` because this only runs on sampled allocations; keeping its
+// overflow fallback out of `__scudo_allocate_hook` avoids stack-protector setup
+// and extra register spills on the unsampled fast path.
+[[gnu::noinline]] void AllocationTable::Insert(void* address) {
   if (address == nullptr) {
     return;
   }
