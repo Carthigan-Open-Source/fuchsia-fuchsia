@@ -13,6 +13,7 @@ test_suite(
         "//tools/gn_desc/bin:gn_desc_test",
         "//tools/gn_desc/gn_graph:gn_graph_tests",
         "//tools/gn_desc/gn_json:gn_json_tests",
+        "//tools/gn_desc/tests:host_tests",
     ],
     visibility = ["//tools:__pkg__"],
 )

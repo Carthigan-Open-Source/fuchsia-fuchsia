@@ -44,14 +44,4 @@ if (is_host) {
     ]
     outputs = [ "gn_desc" ]
   }
-
-  # All the tests.
-  group("host_tests") {
-    testonly = true
-    deps = [
-      "gn_graph:gn_graph_tests",
-      "gn_json:gn_json_tests",
-      "tests",
-    ]
-  }
 }
