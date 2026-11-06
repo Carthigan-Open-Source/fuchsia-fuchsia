@@ -81,24 +81,16 @@ mod fuchsia {
         crate::file::read_file_with_on_open_event(file).await
     }
 
-    /// Atomically creates `path` with `contents`.
+    /// Atomically writes `contents` into `path` within `parent`.
     ///
-    /// This is done by opening an unnamed temporary file, writing the contents into it, and linking
-    /// to `$(path).__tmp`, and then renaming the temporary file to `path`.
-    ///
-    /// Note that power failure after the temporary file was created, but before it was renamed,
-    /// will result in the temporary file existing in the filesystem.  This function will always try
-    /// to remove that file first, but if this function is never called, the temp file will never be
-    /// removed.
-    ///
-    /// TODO(https://fxbug.dev/444270977): It would be preferable if we could avoid creating the
-    /// named temporary file, but a limitation in Node/LinkInto prevents this.  Once that limitation
-    /// is resolved, directly LinkInto over the target file, avoiding the need to clean up on poewr
-    /// failure.
+    /// This is done by opening an unnamed temporary file, writing and syncing `contents` into it,
+    /// and linking it directly to `path` using `LinkInto` with `REPLACE_EXISTING`. Callers that
+    /// require the directory entry update itself to be durable across power loss should sync the
+    /// target directory afterwards.
     ///
     /// Note that not all filesystems support this feature.
     ///
-    /// Available at HEAD since FLAG_CREATE_AS_UNNAMED_TEMPORARY is available at HEAD
+    /// Available at HEAD since `FLAG_CREATE_AS_UNNAMED_TEMPORARY` is available at HEAD.
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
     pub async fn atomic_write_file(
         parent: &fio::DirectoryProxy,
@@ -108,31 +100,33 @@ mod fuchsia {
         use crate::file::WriteError;
         let (dir, filename) = split_path(parent, path).await?;
         let dir = dir.as_ref().unwrap_or(parent);
-        let tmp_filename = format!("{filename}.__tmp");
-        // Clean up `tmp_filename` in case it still existed from a previous attempt.  Safe to ignore
-        // errors.
-        let _ = dir.unlink(&tmp_filename, &fio::UnlinkOptions::default()).await?;
-        {
-            let flags = fio::Flags::FLAG_SEND_REPRESENTATION
-                | fio::Flags::PROTOCOL_FILE
-                | fio::PERM_READABLE
-                | fio::PERM_WRITABLE
-                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY;
-            let tmp = open_file_async(dir, ".", flags).map_err(WriteError::Open)?;
-            crate::file::write_file_with_on_open_event(&tmp, contents).await?;
-            tmp.sync()
-                .await
-                .map_err(WriteError::Fidl)?
-                .map_err(|s| WriteError::WriteError(zx::Status::err_from_raw(s)))?;
-            let (status, token) = dir.deprecated_get_token().await.map_err(WriteError::Fidl)?;
-            zx::ok(status).map_err(WriteError::Link)?;
-            let token = zx::Event::from(token.unwrap());
-            tmp.link_into(token, &tmp_filename, &fio::LinkIntoOptions::default())
-                .await
-                .map_err(WriteError::Fidl)?
-                .map_err(|s| WriteError::Link(zx::Status::err_from_raw(s)))?;
-        }
-        rename(dir, &tmp_filename, filename).await.map_err(|err| WriteError::Rename(err))
+        let flags = fio::Flags::FLAG_SEND_REPRESENTATION
+            | fio::Flags::PROTOCOL_FILE
+            | fio::PERM_READABLE
+            | fio::PERM_WRITABLE
+            | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY;
+        let tmp = open_file_async(dir, ".", flags).map_err(WriteError::Open)?;
+        crate::file::write_file_with_on_open_event(&tmp, contents).await?;
+        tmp.sync()
+            .await
+            .map_err(WriteError::Fidl)?
+            .map_err(|s| WriteError::WriteError(zx::Status::err_from_raw(s)))?;
+        let token = dir
+            .get_token()
+            .await
+            .map_err(WriteError::Fidl)?
+            .map_err(|s| WriteError::Link(zx::Status::err_from_raw(s)))?;
+        tmp.link_into(
+            token,
+            filename,
+            &fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(WriteError::Fidl)?
+        .map_err(|s| WriteError::Link(zx::Status::err_from_raw(s)))
     }
 }
 
@@ -1712,13 +1706,19 @@ mod tests {
         let contents = b"atomic write contents";
         match atomic_write_file(&proxy, "atomic-file", contents).await {
             Ok(_) => (),
-            // Don't assume that the filesystem running on the system supports unnamed temp files.
-            Err(WriteError::Open(OpenError::OpenError(zx::Status::NOT_SUPPORTED))) => return,
+            // Don't assume that the filesystem running on the system supports unnamed temp files
+            // or LinkInto.
+            Err(WriteError::Open(OpenError::OpenError(zx_status::Status::NOT_SUPPORTED)))
+            | Err(WriteError::Link(zx_status::Status::NOT_SUPPORTED)) => return,
             Err(err) => panic!("atomic_write_file failed: {err:?}"),
         };
 
         let file_contents = read_file(&proxy, "atomic-file").await.unwrap();
         assert_eq!(file_contents, contents);
+        assert_eq!(
+            readdir(&proxy).await.unwrap(),
+            vec![DirEntry { name: "atomic-file".to_string(), kind: DirentKind::File }]
+        );
     }
 
     #[fasync::run_singlethreaded(test)]
@@ -1728,8 +1728,10 @@ mod tests {
         let initial_contents = b"initial contents";
         match atomic_write_file(&proxy, "atomic-file", initial_contents).await {
             Ok(_) => (),
-            // Don't assume that the filesystem running on the system supports unnamed temp files.
-            Err(WriteError::Open(OpenError::OpenError(zx::Status::NOT_SUPPORTED))) => return,
+            // Don't assume that the filesystem running on the system supports unnamed temp files
+            // or LinkInto.
+            Err(WriteError::Open(OpenError::OpenError(zx_status::Status::NOT_SUPPORTED)))
+            | Err(WriteError::Link(zx_status::Status::NOT_SUPPORTED)) => return,
             Err(err) => panic!("atomic_write_file failed: {err:?}"),
         };
 
@@ -1738,6 +1740,14 @@ mod tests {
 
         let file_contents = read_file(&proxy, "atomic-file").await.unwrap();
         assert_eq!(file_contents, new_contents);
+
+        atomic_write_file(&proxy, "atomic-file", b"").await.unwrap();
+        let empty_contents = read_file(&proxy, "atomic-file").await.unwrap();
+        assert!(empty_contents.is_empty());
+        assert_eq!(
+            readdir(&proxy).await.unwrap(),
+            vec![DirEntry { name: "atomic-file".to_string(), kind: DirentKind::File }]
+        );
     }
 
     #[fasync::run_singlethreaded(test)]
@@ -1748,12 +1758,29 @@ mod tests {
         create_directory(&proxy, "dir", fio::PERM_READABLE | fio::PERM_WRITABLE).await.unwrap();
         match atomic_write_file(&proxy, "dir/atomic-file", contents).await {
             Ok(_) => (),
-            // Don't assume that the filesystem running on the system supports unnamed temp files.
-            Err(WriteError::Open(OpenError::OpenError(zx::Status::NOT_SUPPORTED))) => return,
+            // Don't assume that the filesystem running on the system supports unnamed temp files
+            // or LinkInto.
+            Err(WriteError::Open(OpenError::OpenError(zx_status::Status::NOT_SUPPORTED)))
+            | Err(WriteError::Link(zx_status::Status::NOT_SUPPORTED)) => return,
             Err(err) => panic!("atomic_write_file failed: {err:?}"),
         };
 
         let file_contents = read_file(&proxy, "dir/atomic-file").await.unwrap();
         assert_eq!(file_contents, contents);
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    async fn atomic_write_file_fails_overwriting_directory() {
+        let (_tmp, proxy) = open_data();
+        create_directory(&proxy, "dir", fio::PERM_READABLE | fio::PERM_WRITABLE).await.unwrap();
+        match atomic_write_file(&proxy, "dir", b"contents").await {
+            Err(WriteError::Link(zx_status::Status::NOT_FILE)) => (),
+            // Don't assume that the filesystem running on the system supports unnamed temp files
+            // or LinkInto.
+            Err(WriteError::Open(OpenError::OpenError(zx_status::Status::NOT_SUPPORTED)))
+            | Err(WriteError::Link(zx_status::Status::NOT_SUPPORTED)) => return,
+            other => panic!("unexpected result: {other:?}"),
+        };
     }
 }
