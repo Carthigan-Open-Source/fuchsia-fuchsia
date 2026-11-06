@@ -551,6 +551,7 @@ test_suite(
         "//src/sys/component_manager/tests/collections:collections_integration_test",
         "//src/sys/component_manager/tests/component-time:component-v1-time-unittests",
         "//src/sys/component_manager/tests/component-time:component-v2-time-unittests",
+        "//src/sys/component_manager/tests/controller:tests",
         "//src/sys/component_manager/tests/crash_introspect:crash-introspect-test",
         "//src/sys/component_manager/tests/destruction:destruction_integration_test",
         "//src/sys/component_manager/tests/dictionaries:dictionaries_integration_test",

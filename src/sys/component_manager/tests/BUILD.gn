@@ -17,7 +17,6 @@ group("hermetic_tests") {
   deps = [
     "attributed_logging:attributed-logging-test",
     "boot:tests",
-    "controller:tests",
     "crash_introspect:tests",
     "diagnostics:tests",
     "exit_code:tests",
