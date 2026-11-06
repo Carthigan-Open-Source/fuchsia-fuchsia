@@ -510,6 +510,250 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies removing a dependency of an element: only that dependency is removed, the required
+    /// element is lowered right away without affecting the lease on the dependent element, and
+    /// removing a dependency that is not valid, or that the element does not have, fails.
+    #[fuchsia::test]
+    fn test_remove_dependency() -> Result<()> {
+        let mut executor = fasync::TestExecutor::new();
+        let realm = executor.run_singlethreaded(async { build_power_broker_realm().await })?;
+
+        let topology: TopologyProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
+
+        // Create Required element.
+        let required_token = zx::Event::create();
+        let (required_runner_client, required_runner_server) =
+            create_endpoints::<ElementRunnerMarker>();
+        let mut required_runner = required_runner_server.into_stream();
+        let (required_control, required_control_server) = create_proxy::<ElementControlMarker>();
+
+        executor.run_singlethreaded(async {
+            topology
+                .add_element(ElementSchema {
+                    element_name: Some("Required".into()),
+                    initial_current_level: Some(0),
+                    valid_levels: Some(vec![0, 1, 2]),
+                    element_control: Some(required_control_server),
+                    element_runner: Some(required_runner_client),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+
+            required_control
+                .register_dependency_token(
+                    required_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        let required_status = {
+            let (client, server) = create_proxy::<StatusMarker>();
+            required_control.open_status_channel(server).unwrap();
+            client
+        };
+
+        // Create Dependent element.
+        let (dependent_runner_client, dependent_runner_server) =
+            create_endpoints::<ElementRunnerMarker>();
+        let mut dependent_runner = dependent_runner_server.into_stream();
+        let (dependent_lessor, dependent_lessor_server) = create_proxy::<LessorMarker>();
+        let (dependent_control, dependent_control_server) = create_proxy::<ElementControlMarker>();
+
+        executor.run_singlethreaded(async {
+            topology
+                .add_element(ElementSchema {
+                    element_name: Some("Dependent".into()),
+                    initial_current_level: Some(0),
+                    valid_levels: Some(vec![0, 1, 2]),
+                    lessor_channel: Some(dependent_lessor_server),
+                    element_control: Some(dependent_control_server),
+                    element_runner: Some(dependent_runner_client),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        let dependent_status = {
+            let (client, server) = create_proxy::<StatusMarker>();
+            dependent_control.open_status_channel(server).unwrap();
+            client
+        };
+
+        // Initialize levels to 0.
+        executor.run_singlethreaded(async {
+            let req_current =
+                assert_set_level_required_eq_and_return_responder(required_runner.try_next(), 0)
+                    .await;
+            let dep_current =
+                assert_set_level_required_eq_and_return_responder(dependent_runner.try_next(), 0)
+                    .await;
+            req_current.send().unwrap();
+            dep_current.send().unwrap();
+
+            assert_eq!(required_status.watch_power_level().await.unwrap(), Ok(0));
+            assert_eq!(dependent_status.watch_power_level().await.unwrap(), Ok(0));
+        });
+
+        // Lease Dependent at 1.
+        let lease = executor.run_singlethreaded(async {
+            let lease = dependent_lessor.lease(1).await.unwrap().unwrap().into_proxy();
+            (assert_set_level_required_eq_and_return_responder(dependent_runner.try_next(), 1)
+                .await)
+                .send()
+                .unwrap();
+            assert_eq!(dependent_status.watch_power_level().await.unwrap(), Ok(1));
+            assert_eq!(
+                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
+                LeaseStatus::Satisfied
+            );
+            lease
+        });
+
+        // The lease's status should remain Satisfied throughout this process.
+        let mut lease_status_fut = Box::pin(lease.watch_status(LeaseStatus::Satisfied));
+
+        // Add a dependency that is used: Dependent at 1 requires Required at 1. Since Dependent is
+        // already at level 1, the call waits for Required to go to 1.
+        let mut add_dep_fut = Box::pin(dependent_control.add_dependency(fpb::LevelDependency {
+            dependent_level: Some(1),
+            requires_token: Some(required_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            requires_level_by_preference: Some(vec![1]),
+            ..Default::default()
+        }));
+        assert!(executor.run_until_stalled(&mut add_dep_fut).is_pending());
+        executor.run_singlethreaded(async {
+            assert_set_level_required_eq_and_return_responder(required_runner.try_next(), 1)
+                .await
+                .send()
+                .unwrap();
+            assert_eq!(required_status.watch_power_level().await.unwrap(), Ok(1));
+            add_dep_fut.await.unwrap().unwrap();
+        });
+        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+
+        // Add another dependency on Required that the lease does not use: Dependent at 2 requires
+        // Required at 2.
+        executor.run_singlethreaded(async {
+            dependent_control
+                .add_dependency(fpb::LevelDependency {
+                    dependent_level: Some(2),
+                    requires_token: Some(
+                        required_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                    ),
+                    requires_level_by_preference: Some(vec![2]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+
+        // The dependency of Dependent at `dependent_level` upon Required at `requires_level`.
+        let dependency = |dependent_level, requires_level| fpb::LevelDependency {
+            dependent_level: Some(dependent_level),
+            requires_token: Some(required_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+            requires_level_by_preference: Some(vec![requires_level]),
+            ..Default::default()
+        };
+
+        // Removing a dependency fails if it is not valid, if the token is not registered, or if
+        // the element does not have the dependency.
+        executor.run_singlethreaded(async {
+            // The dependent level is missing.
+            let invalid_resp = dependent_control
+                .remove_dependency(fpb::LevelDependency {
+                    dependent_level: None,
+                    ..dependency(1, 1)
+                })
+                .await;
+            assert_matches!(invalid_resp, Ok(Err(fpb::ModifyDependencyError::Invalid)));
+
+            // The token is not registered.
+            let not_authorized_resp = dependent_control
+                .remove_dependency(fpb::LevelDependency {
+                    requires_token: Some(zx::Event::create()),
+                    ..dependency(1, 1)
+                })
+                .await;
+            assert_matches!(
+                not_authorized_resp,
+                Ok(Err(fpb::ModifyDependencyError::NotAuthorized))
+            );
+
+            // Required does not have a dependency upon Dependent, only the other way around.
+            let dependent_token = zx::Event::create();
+            dependent_control
+                .register_dependency_token(
+                    dependent_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let not_found_resp = required_control
+                .remove_dependency(fpb::LevelDependency {
+                    requires_token: Some(
+                        dependent_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                    ),
+                    ..dependency(1, 1)
+                })
+                .await;
+            assert_matches!(not_found_resp, Ok(Err(fpb::ModifyDependencyError::NotFound)));
+
+            // Dependent has dependencies upon Required, but neither at level 1 upon level 2, nor
+            // at level 2 upon level 1.
+            for (dependent_level, requires_level) in [(1, 2), (2, 1)] {
+                let not_found_resp = dependent_control
+                    .remove_dependency(dependency(dependent_level, requires_level))
+                    .await;
+                assert_matches!(not_found_resp, Ok(Err(fpb::ModifyDependencyError::NotFound)));
+            }
+        });
+
+        // None of the failures changed anything.
+        let mut required_runner_next = required_runner.try_next();
+        assert!(executor.run_until_stalled(&mut required_runner_next).is_pending());
+        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+
+        // Remove the dependency that the lease does not use. The other one, which the lease does
+        // use, is not affected, so Required is not lowered.
+        executor.run_singlethreaded(async {
+            dependent_control.remove_dependency(dependency(2, 2)).await.unwrap().unwrap();
+        });
+        assert!(executor.run_until_stalled(&mut required_runner_next).is_pending());
+        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+
+        // Remove the dependency that the lease uses. It does not wait for Required to be lowered,
+        // which happens regardless of the lease on Dependent.
+        executor.run_singlethreaded(async {
+            dependent_control.remove_dependency(dependency(1, 1)).await.unwrap().unwrap();
+        });
+        executor.run_singlethreaded(async {
+            assert_set_level_required_eq_and_return_responder(required_runner_next, 0)
+                .await
+                .send()
+                .unwrap();
+            assert_eq!(required_status.watch_power_level().await.unwrap(), Ok(0));
+        });
+
+        // Dependent stays at 1, and the lease is still satisfied.
+        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+
+        // Both of the dependencies were removed, so there is none left to remove.
+        executor.run_singlethreaded(async {
+            let not_found_resp = dependent_control.remove_dependency(dependency(1, 1)).await;
+            assert_matches!(not_found_resp, Ok(Err(fpb::ModifyDependencyError::NotFound)));
+        });
+
+        Ok(())
+    }
+
     /// Verifies that `Topology.Lease` blocks until the requested lease dependencies are satisfied
     /// when `should_return_pending_lease` is false.
     #[fuchsia::test]

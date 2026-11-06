@@ -69,6 +69,11 @@ class FakeElementControl : public fidl::Server<fuchsia_power_broker::ElementCont
     }
   }
 
+  void RemoveDependency(RemoveDependencyRequest&,
+                        RemoveDependencyCompleter::Sync& completer) override {
+    completer.Reply(fit::ok());
+  }
+
   // Simulates Power Broker removing the dependency on the element that |token| belongs to. Power
   // Broker does this when the element is removed (e.g. when its node restarts), because the
   // dependency is added with |remove_with_required_element|.

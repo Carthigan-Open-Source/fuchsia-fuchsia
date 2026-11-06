@@ -350,6 +350,18 @@ impl BrokerSvc {
                 responder.send(res.map_err(Into::into)).context("send failed")?;
                 Ok(())
             }
+            ElementControlRequest::RemoveDependency { payload, responder } => {
+                fuchsia_trace::duration!(c"power-broker", c"ElementControl::RemoveDependency");
+                let dep = payload;
+                log::debug!(
+                    "{debug_info}: RemoveDependency({:?}, {:?}, {:?})",
+                    dep.dependent_level,
+                    dep.requires_token,
+                    dep.requires_level_by_preference
+                );
+                let res = self.broker.borrow_mut().remove_dependency(element_id, &dep);
+                responder.send(res.map_err(Into::into)).context("send failed")
+            }
             ElementControlRequest::_UnknownMethod { ordinal, .. } => {
                 log::warn!("{debug_info}: Received unknown ElementControlRequest: {ordinal}");
                 todo!()
