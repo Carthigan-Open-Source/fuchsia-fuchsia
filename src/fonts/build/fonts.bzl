@@ -16,6 +16,7 @@ load(
     "cipd_prebuilt_directory",
     "cipd_prebuilt_file",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 visibility([
     "//src/fonts/...",
@@ -499,5 +500,49 @@ def font_collection(
             ":" + asset_font_manifest_label,
         ],
         testonly = testonly,
+        visibility = visibility,
+    )
+
+def font_packages(name = "packages", visibility = None):
+    """Generates a single-font `fx_package` for every entry in `FONT_PKG_PATHS`.
+
+    Mirrors `//src/fonts/packages/BUILD.gn`.
+
+    Args:
+        name: Name of the aggregate filegroup target (default `"packages"`).
+        visibility: Visibility applied to the generated packages and aggregate group.
+    """
+    all_packages = []
+    for file_name, path_prefix in FONT_PKG_PATHS.items():
+        safe_name = file_name.lower().replace(".", "-")
+        prebuilt_target = "_prebuilt_" + file_name
+        if not native.existing_rule(prebuilt_target):
+            cipd_prebuilt_file(
+                name = prebuilt_target,
+                out = "assets/" + file_name,
+                path = "//prebuilt/third_party/fonts/" + path_prefix + file_name,
+                visibility = ["//visibility:private"],
+            )
+
+        resource_target = "resource-" + safe_name
+        resource(
+            name = resource_target,
+            src = ":" + prebuilt_target,
+            dest = "%s/%s" % (_ASSETS_RELATIVE_PATH, file_name),
+            visibility = ["//visibility:private"],
+        )
+
+        package_name = "font-package-" + safe_name
+        all_packages.append(":" + package_name)
+        fx_package(
+            name = package_name,
+            package_name = package_name,
+            resources = [":" + resource_target],
+            visibility = visibility,
+        )
+
+    native.filegroup(
+        name = name,
+        srcs = all_packages,
         visibility = visibility,
     )
