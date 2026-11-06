@@ -36,6 +36,7 @@ rustc_library("battery_manager_test_harness") {
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-component-test",
     "//src/lib/fuchsia-sync",
+    "//src/power/lib/governor",
     "//src/power/testing/fake-hardware-power-control:test.hardwarepowercontrol_rust",
     "//src/sys/lib/cm_rust",
     "//third_party/rust_crates:anyhow",

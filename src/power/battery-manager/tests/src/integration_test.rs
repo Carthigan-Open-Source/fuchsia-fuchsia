@@ -1495,6 +1495,50 @@ async fn test_governor_votes_attributed_by_name() -> Result<()> {
     wait_for_inspect_match(&moniker, &assertion).await
 }
 
+/// Verifies that battery-manager applies a governor's votes to the charger driver's `Controller`
+/// and replays them when a new `Controller` instance appears.
+#[fuchsia::test]
+async fn test_governor_votes_reach_charger_driver() -> Result<()> {
+    let fake_charger = FakeCharger::default_usb_charging();
+    let (realm, _lease_events) = setup_realm_with_config(
+        FidlRouteMode::NewOnly,
+        false,
+        Some(fake_charger.clone()),
+        Some(governor_config_json(FAKE_GOVERNOR_URL)?),
+    )
+    .await?;
+
+    // Connecting starts battery-manager, which then launches its configured governors.
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+    let _ = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_source == Some(fpower::ChargeSource::Usb)
+    })
+    .await?;
+
+    let expected = fcharger::ControlOptions {
+        operating_mode: Some(FAKE_GOVERNOR_OPERATING_MODE),
+        charge_current_limit_ua: Some(FAKE_GOVERNOR_CHARGE_CURRENT_LIMIT_UA),
+        ..Default::default()
+    };
+    fake_charger.wait_for_controls(&expected).await;
+
+    // Disconnecting resets FakeCharger's recorded controls; once battery-manager observes the
+    // disconnection, publishing a new instance verifies that it rebinds `Controller` and replays
+    // the active governor votes.
+    fake_charger.disconnect();
+    let _ = wait_for_matching_battery_info(&mut watcher_stream, |info| {
+        info.charge_source == Some(fpower::ChargeSource::AcAdapter)
+    })
+    .await?;
+    fake_charger.publish_instance("reconnected");
+    fake_charger.wait_for_controls(&expected).await;
+    Ok(())
+}
+
 /// Returns an assertion that the fake telemetry governor's vote reflects `level_percent`.
 fn telemetry_vote_assertion(level_percent: f32) -> TreeAssertion {
     let expected_limit = u64::from(charge_current_limit_ua_for_level(level_percent));
