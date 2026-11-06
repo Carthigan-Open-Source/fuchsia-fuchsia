@@ -17,6 +17,7 @@ test_suite(
         "//src/camera/bin/camera-gym/controller_parser:camera_gym_controller_parser_unittest",
         "//src/camera/lib/actor:actor_base_unittest",
         "//src/camera/lib/fake_camera:fake_camera_unittest_test",
+        "//src/camera/lib/raw_formats:tests",
         "//src/camera/lib/tokens:tokens-unittest",
     ],
 )
