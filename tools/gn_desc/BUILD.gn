@@ -49,9 +49,8 @@ if (is_host) {
   group("host_tests") {
     testonly = true
     deps = [
-      "bin:tests",
-      "gn_graph:tests",
-      "gn_json:tests",
+      "gn_graph:gn_graph_tests",
+      "gn_json:gn_json_tests",
       "tests",
     ]
   }

@@ -279,7 +279,6 @@ regex_visibility = [
   "//third_party/tcpdump/tests:*",
   "//tools/fidl/example-tester:*",
   "//tools/fidl/fidldoc:*",
-  "//tools/gn_desc/bin:*",
   "//tools/pretty_serial:*",
   "//tools/shush:*",
 

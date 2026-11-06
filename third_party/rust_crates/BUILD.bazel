@@ -119,6 +119,7 @@ package_group(
         "//src/sys/pkg/lib/fuchsia-pkg",
         "//tools/doc_checker",
         "//tools/fidl/fidldoc",
+        "//tools/gn_desc/bin",
         "//tools/gtest_test_parser",
         "//tools/pretty_serial",
         "//tools/zedmon/client",
