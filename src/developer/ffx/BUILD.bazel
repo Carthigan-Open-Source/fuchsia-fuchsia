@@ -209,6 +209,7 @@ test_suite(
         "//src/developer/ffx/plugins/target/list/target_formatter:host_tests",
         "//src/developer/ffx/plugins/target/log-message:ffx_target_log_message_test",
         "//src/developer/ffx/plugins/target/off:ffx_off_test",
+        "//src/developer/ffx/plugins/target/package/explore:host_tests",
         "//src/developer/ffx/plugins/target/package/resolve:ffx_target_package_resolve_test",
         "//src/developer/ffx/plugins/target/remove:ffx_target_remove_test",
         "//src/developer/ffx/plugins/target/repository/deregister:ffx_target_repository_deregister_test",
