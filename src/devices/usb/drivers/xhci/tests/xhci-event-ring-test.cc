@@ -918,6 +918,126 @@ TEST_F(EventRingHarness, Ring0BringupStopsScanAfterSuccessWhenControllerNotRunni
   EXPECT_FALSE(HasCommand());
 }
 
+class StallEventHandler : public fidl::SyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+ public:
+  void OnCompletion(
+      fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override {
+    completions = std::move(event.completion());
+  }
+
+  std::vector<fuchsia_hardware_usb_endpoint::Completion> completions;
+};
+
+TEST_F(EventRingHarness, FidlRequestStallCompletesWithIoRefused) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState()[0];
+  ASSERT_TRUE(state);
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* expected_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                  std::move(endpoints.server), state);
+    expected_trb = state->GetEndpoint(0).transfer_ring().PhysToVirt(kFakeTrb);
+  }
+
+  TRB* start = trb();
+  TRB stall_trb{};
+  stall_trb.ptr = kFakeTrb;
+  Control::FromTRB(&stall_trb).set_Type(Control::TransferEvent).ToTrb(&stall_trb);
+  auto* evt = static_cast<TransferEvent*>(&stall_trb);
+  evt->set_SlotID(1);
+  evt->set_EndpointID(2);
+  evt->set_CompletionCode(CommandCompletionEvent::StallError);
+  evt->set_TransferLength(0);
+  AddTRB(stall_trb);
+
+  usb::FidlRequest fidl_req(usb::EndpointType::BULK);
+  fidl_req->defer_completion() = false;
+
+  auto ctx = AllocateContext();
+  ctx->trb = start;
+  ctx->request.emplace(std::move(fidl_req));
+  AddContext(std::move(ctx));
+  SetCompletion(expected_trb);
+
+  Interrupt();
+
+  StallEventHandler handler;
+  ASSERT_TRUE(handler.HandleOneEvent(endpoints.client).ok());
+  ASSERT_EQ(handler.completions.size(), 1u);
+  EXPECT_EQ(handler.completions[0].status(), ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(handler.completions[0].transfer_size(), 0u);
+  EXPECT_FALSE(HasCommand());
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_TRUE(state->GetEndpoint(0).transfer_ring().stalled());
+  }
+
+  endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, FidlControlRequestStallCompletesWithIoRefused) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState()[0];
+  ASSERT_TRUE(state);
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* expected_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_OK(state->GetEndpoint().Init(nullptr, nullptr));
+    state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                 std::move(endpoints.server), state);
+    expected_trb = state->GetEndpoint().transfer_ring().PhysToVirt(kFakeTrb);
+  }
+
+  TRB* start = trb();
+  TRB stall_trb{};
+  stall_trb.ptr = kFakeTrb;
+  Control::FromTRB(&stall_trb).set_Type(Control::TransferEvent).ToTrb(&stall_trb);
+  auto* evt = static_cast<TransferEvent*>(&stall_trb);
+  evt->set_SlotID(1);
+  evt->set_EndpointID(1);
+  evt->set_CompletionCode(CommandCompletionEvent::StallError);
+  evt->set_TransferLength(0);
+  AddTRB(stall_trb);
+
+  usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+  fidl_req->defer_completion() = false;
+  fidl_req->information()->control()->setup(
+      fdescriptor::UsbSetup()
+          .bm_request_type(kStandardDeviceIn)
+          .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+          .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier))
+          .w_index(0)
+          .w_length(sizeof(usb_device_qualifier_descriptor_t)));
+
+  auto ctx = AllocateContext();
+  ctx->trb = start;
+  ctx->request.emplace(std::move(fidl_req));
+  AddContext(std::move(ctx));
+  SetCompletion(expected_trb);
+
+  Interrupt();
+
+  StallEventHandler handler;
+  ASSERT_TRUE(handler.HandleOneEvent(endpoints.client).ok());
+  ASSERT_EQ(handler.completions.size(), 1u);
+  EXPECT_EQ(handler.completions[0].status(), ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(handler.completions[0].transfer_size(), 0u);
+  EXPECT_FALSE(HasCommand());
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_TRUE(state->GetEndpoint().transfer_ring().stalled());
+  }
+
+  endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
 }  // namespace
 
 }  // namespace usb_xhci

@@ -512,7 +512,9 @@ void EventRing::ClearPendingPortStatusChanges() {
 }
 
 bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context) {
-  ZX_ASSERT(std::holds_alternative<Request>(*context->request));
+  if (!context->request.has_value() || !std::holds_alternative<Request>(*context->request)) {
+    return false;
+  }
   // Workaround for full-speed hub issue in Gateway keyboard
   auto request = std::get<Request>(*context->request).request();
   if ((request->header.ep_address == 0) &&
@@ -923,14 +925,18 @@ void EventRing::HandleTransferInterrupt() {
           return;
         }
       }
-      ep->RequestComplete(ZX_ERR_IO_REFUSED, 0, std::move(*context->request));
+      if (context->request.has_value()) {
+        ep->RequestComplete(ZX_ERR_IO_REFUSED, 0, std::move(*context->request));
+      }
     }
     while (true) {
       auto completion = completions.pop_front();
       if (!completion) {
         break;
       }
-      ep->RequestComplete(ZX_ERR_IO_REFUSED, 0, std::move(*completion->request));
+      if (completion->request.has_value()) {
+        ep->RequestComplete(ZX_ERR_IO_REFUSED, 0, std::move(*completion->request));
+      }
     }
     return;
   }
