@@ -11,7 +11,20 @@ group("tests") {
   deps = [
     ":daemon_events_test($host_toolchain)",
     ":daemon_test($host_toolchain)",
+    ":test_async_backtrace($host_toolchain)",
+    ":test_attach($host_toolchain)",
+    ":test_breakpoints($host_toolchain)",
     ":test_detach($host_toolchain)",
+    ":test_diagnose_hang($host_toolchain)",
+    ":test_driver_list($host_toolchain)",
+    ":test_evaluate_and_console($host_toolchain)",
+    ":test_execution($host_toolchain)",
+    ":test_process_inspection($host_toolchain)",
+    ":test_stack_trace($host_toolchain)",
+    ":test_start($host_toolchain)",
+    ":test_threads_and_state($host_toolchain)",
+    ":test_tracepoint($host_toolchain)",
+    ":test_variables($host_toolchain)",
   ]
 }
 
@@ -97,8 +110,60 @@ if (is_host) {
       source = "tests/test_events.py"
     },
     {
+      target_name = "test_async_backtrace"
+      source = "handlers/tests/test_async_backtrace.py"
+    },
+    {
+      target_name = "test_attach"
+      source = "handlers/tests/test_attach.py"
+    },
+    {
+      target_name = "test_breakpoints"
+      source = "handlers/tests/test_breakpoints.py"
+    },
+    {
       target_name = "test_detach"
       source = "handlers/tests/test_detach.py"
+    },
+    {
+      target_name = "test_diagnose_hang"
+      source = "handlers/tests/test_diagnose_hang.py"
+    },
+    {
+      target_name = "test_driver_list"
+      source = "handlers/tests/test_driver_list.py"
+    },
+    {
+      target_name = "test_evaluate_and_console"
+      source = "handlers/tests/test_evaluate_and_console.py"
+    },
+    {
+      target_name = "test_execution"
+      source = "handlers/tests/test_execution.py"
+    },
+    {
+      target_name = "test_process_inspection"
+      source = "handlers/tests/test_process_inspection.py"
+    },
+    {
+      target_name = "test_stack_trace"
+      source = "handlers/tests/test_stack_trace.py"
+    },
+    {
+      target_name = "test_start"
+      source = "handlers/tests/test_start.py"
+    },
+    {
+      target_name = "test_threads_and_state"
+      source = "handlers/tests/test_threads_and_state.py"
+    },
+    {
+      target_name = "test_tracepoint"
+      source = "handlers/tests/test_tracepoint.py"
+    },
+    {
+      target_name = "test_variables"
+      source = "handlers/tests/test_variables.py"
     },
   ]
 
