@@ -67,8 +67,11 @@ if (is_host) {
       # Plugins migrated to Bazel define standalone unit test targets that are
       # not aggregated by `:ffx_target_tests`.
       "add:tests",
+      "bootloader:tests",
       "discover:tests",
       "echo:tests",
+      "fastboot:tests",
+      "flash:tests",
       "get-time:tests",
       "list:tests",
       "log-message:tests",
