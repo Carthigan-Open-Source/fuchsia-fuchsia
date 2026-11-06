@@ -17,8 +17,8 @@ from typing import Any, Dict, Iterator, List, Self
 import test_data
 from perf_publish import publish
 
-TEST_SUITE = "fuchsia.memory.bootfs"
-EXPECTED_METRICS_FILENAME = "fuchsia.memory.bootfs.txt"
+TEST_SUITE = "fuchsia.bootfs.memory"
+EXPECTED_METRICS_FILENAME = "fuchsia.bootfs.memory.txt"
 EXPORTED_GROUPS = ("bin", "blob", "config", "data", "lib", "zircon")
 OTHER_GROUP = "other"
 
