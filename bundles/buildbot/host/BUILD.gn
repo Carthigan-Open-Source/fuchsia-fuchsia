@@ -32,6 +32,7 @@ group("no_e2e") {
   deps = [
     "//build/assembly:host_tests($host_toolchain)",
     "//build/python:host_tests($host_toolchain)",
+    "//examples:host_tests($host_toolchain)",
     "//src/lib/assembly:host_tests($host_toolchain)",
     "//src/security:host_tests($host_toolchain)",
     "//src/sys/pkg:host_tests($host_toolchain)",

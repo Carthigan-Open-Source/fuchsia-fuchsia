@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
 package(default_applicable_licenses = ["//:license"])
 
 # Example device tests defined in Bazel. These are exported to `fx test` and
@@ -26,5 +28,15 @@ test_suite(
         "//examples/testing/unittests/cpp:reverser_library_unittest",
         "//examples/testing/unittests/rust:reverser_rust_unittest",
         "//examples/tests/rust:tests",
+    ],
+)
+
+# Example host tests defined in Bazel. These are exported to `fx test` and
+# infra builders through the `bazel_tests` target in //examples/BUILD.gn.
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//examples/fidl/rust/persistence:host_tests",
     ],
 )

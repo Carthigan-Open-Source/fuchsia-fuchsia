@@ -55,12 +55,13 @@ if (is_fuchsia) {
 }
 
 bazel_test_suite("bazel_tests") {
+  host_tests = [ "//examples:host_tests" ]
   target_tests = [ "//examples:target_tests" ]
 }
 
 if (is_host) {
   group("host_tests") {
     testonly = true
-    deps = []
+    deps = [ ":bazel_tests" ]
   }
 }
