@@ -16,15 +16,12 @@ set -uo pipefail
 #   2. gn_build_dependents:    `fx build <labels>` for any remaining GN dependents
 #                              if gn_build ran a full product build. Skipped when
 #                              gn_build is target-scoped or fails.
-#   3. shac_check:             `fx host-tool shac check --fail-level warning`,
-#                              which runs shac static checks on the change (failing
-#                              on both errors and warnings, including `verify_bazel2gn`
-#                              for BUILD.gn/BUILD.bazel drift, buildifier,
-#                              gn_format, fidl_gn2bazel_migration_check, and
-#                              check_licenses), building
-#                              `fx build --host //bundles/buildbot/static_checks`
-#                              and retrying if a host static-check tool is
-#                              missing or out of date.
+#   3. shac_check:             `fx lint --fail-level=warning`, which builds
+#                              `//bundles/buildbot/static_checks` and runs shac
+#                              static checks on the change (failing on both errors
+#                              and warnings, including `verify_bazel2gn` for
+#                              BUILD.gn/BUILD.bazel drift, buildifier, gn_format,
+#                              fidl_gn2bazel_migration_check, and check_licenses).
 #   4. bazel_build_fuchsia:    `fx bazel build --config=fuchsia_platform
 #                              --noexpand_test_suites //<dir>:all`
 #                              for every changed directory with a BUILD.bazel
@@ -1141,10 +1138,9 @@ steps = [
     ("gn_build", [fx, "build"]),
     ("gn_build_dependents", None),  # Labels are computed once gn_build has regenerated the GN graph.
 ]
-# TODO(https://fxbug.dev/538640644): Replace with fx lint once it runs these shac checks.
-# `shac check` without file arguments finds and checks all modified files itself;
-# `--fail-level warning` makes `shac check` fail on warnings as well as errors.
-steps.append(("shac_check", [fx, "host-tool", "shac", "check", "--fail-level", "warning"]))
+# `fx lint` without file arguments finds and checks all modified files itself;
+# `--fail-level=warning` makes `shac check` fail on warnings as well as errors.
+steps.append(("shac_check", [fx, "lint", "--fail-level=warning"]))
 fuchsia_bazel_dirs = [
     d for d in bazel_dirs if d in test_bazel_dirs_set and has_non_suite_bazel_targets(d)
 ]
@@ -1172,7 +1168,6 @@ def build_bazel_step_cmd(step_name):
             + host_test_targets
         )
     return None
-
 
 if fuchsia_bazel_dirs:
     steps.append(("bazel_build_fuchsia", build_bazel_step_cmd("bazel_build_fuchsia")))
@@ -1207,12 +1202,11 @@ SHAC_FINDING = re.compile(
     r"(?:Commit\s+([0-9a-f]{7,40})|([\w./+-]+))(?:\((\d+)\))?:\s*([^\n]*)",
     re.M,
 )
-SHAC_MISSING_TOOL = re.compile(
-    r"(//bundles/buildbot/static_checks|fx build --host|tool_paths\.json|"
-    r"has not been built yet|out of date|flag provided but not defined|"
-    r"unknown flag|unrecognized option|no such file or directory|"
-    r"subcommand .* exited with code|bazel2gn failed:)",
-    re.I,
+_FX_LINT_CALLED_PROCESS_TRACEBACK = re.compile(
+    r"\n*Traceback \(most recent call last\):\n"
+    r'  File "[^"]*tools/devshell/lint\.py"[\s\S]*?'
+    r"^subprocess\.CalledProcessError:[^\n]*\n?",
+    re.M,
 )
 
 
@@ -1289,13 +1283,12 @@ REMEDIATION = {
                            "`gn_dep_parity` findings and \"Keep Every GN Dependency Label and Edge Kind\" in the coder "
                            "instructions), re-run `fx bazel2gn -d <dir>` and `fx build <failing label>`. Never edit sources "
                            "or the dependents' BUILD files to make it pass.",
-    "shac_check": "Fix the `shac check` findings above: if BUILD.gn is out of sync with BUILD.bazel (`verify_bazel2gn`), "
+    "shac_check": "Fix the `fx lint` (`shac check`) findings above: if BUILD.gn is out of sync with BUILD.bazel (`verify_bazel2gn`), "
                   "run `fx bazel2gn -d <dir>` for every dual-build directory you touched (never hand-edit below the "
                   "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code`); if "
                   "`third_party_readme_update` failed on build-only `third_party/` edits, add "
                   "`Skip-Readme-Check: No version change, Bazel build files only.` to the contiguous commit footer "
-                  "block (do not edit `README.fuchsia`); if a host static-check tool is missing or out of date, run "
-                  "`fx build --host //bundles/buildbot/static_checks`; then re-run this check.",
+                  "block (do not edit `README.fuchsia`); then re-run this check.",
     "bazel_build_fuchsia": (
         "Fix BUILD.bazel so the `bazel_build_fuchsia` command passes. Never edit `.rs`/`.cc`/`.h` "
         "source files; if an unreferenced unit test from a GN template fails due to pre-existing "
@@ -1682,12 +1675,11 @@ if has_local_commit and not worktree_dirty_vs_head:
                 f"Commit message has {len(test_footer_lines)} `Test:` footer lines (at most 3 allowed). "
                 "Per-package incremental build or query lines clutter the commit message when more than 3 `Test:` lines are present."
             ),
-            # TODO(https://fxbug.dev/538640644): Replace with fx lint once it runs these shac checks.
             "remediation": (
                 "Consolidate the commit message `Test:` footers (and `CoderReport.test_footers`) to at most 3 lines: "
                 "one `fx bazel test|build --config=fuchsia_platform @//<dir>:<test>` line for the migrated test targets, "
                 "one `fx bazel test --config=host @//<dir>:<host test>` line when host tests exist, and "
-                "`fx host-tool shac check` last; "
+                "`fx lint` last; "
                 "remove redundant per-package `fx build` / `fx bazel build` / `fx bazel query` lines."
             ),
         })
@@ -2012,7 +2004,7 @@ def check_ext_repo_failed_test_footers(step_items, footer_lines, target_pkg_dirs
                         f"Amend the commit message and `CoderReport.test_footers` to "
                         f"replace `{m_line}` with runnable verification command(s) that "
                         "exit 0 (such as `Test: fx build //<dir>:tests`, "
-                        "`Test: fx host-tool shac check`, or "
+                        "`Test: fx lint`, or "
                         "`Test: fx bazel build --config=host` for host-compatible "
                         "targets), note the pre-existing upstream/prerequisite build "
                         "limitation in the commit body, and report with "
@@ -2435,7 +2427,7 @@ def external_repo_bazel_failure(output):
         "under `third_party/` cannot be edited in a scoped package migration CL "
         "(`scoping_changelists.md`). Keep the migrated `BUILD.bazel` targets, set "
         "`disputed_findings` to `[]`, and list only exit-0 commands in commit `Test:` "
-        "footers and `CoderReport.test_footers` (such as `Test: fx host-tool shac check` "
+        "footers and `CoderReport.test_footers` (such as `Test: fx lint` "
         "or `Test: fx bazel build --config=host` when host-compatible)."
     )
 
@@ -2955,7 +2947,7 @@ def unrelated_shac_failure(output):
             "predates the change (e.g. upstream verify_bazel2gn drift or parent commit). "
             "Do not edit unrelated packages or report this pre-existing failure in "
             "`disputed_findings` (set `disputed_findings` to `[]` in `CoderReport` and "
-            "omit `fx host-tool shac check` from `Test:` footers when it exits non-zero); "
+            "omit `fx lint` from `Test:` footers when it exits non-zero); "
             "the changed packages are still verified by the remaining steps."
         )
     if unchanged_line_warnings and not unrelated_items:
@@ -3084,14 +3076,14 @@ def append_workspace_write_error(pdir, err):
     msg = (
         f"Filesystem write failed during writability probe in `{pdir}` ({err}). "
         "The checkout, `.git`, or build directory mount is rejecting file writes "
-        "(for example a degraded FUSE/casfs mount), so `fx build`, `shac check`, "
+        "(for example a degraded FUSE/casfs mount), so `fx build`, `fx lint`, "
         "and `fx bazel` cannot run."
     )
     rem = (
         "This is a workspace filesystem/mount write failure, not a BUILD.bazel or "
         "BUILD.gn defect. Do not edit build files to work around it; stop retrying "
         "failing build or `git commit` write commands, set `test_footers` to "
-        "`[\"fx host-tool shac check\"]` and `disputed_findings` to `[]` in "
+        "`[\"fx lint\"]` and `disputed_findings` to `[]` in "
         "`CoderReport` (an empty `test_footers` fails `test_verifier` with "
         "`missing_test_footer`, while `fx bazel`/`fx build`/`fx test` target "
         "commands trigger spurious `test_verifier` query errors on an unwritable "
@@ -3105,11 +3097,6 @@ def append_workspace_write_error(pdir, err):
         "remediation": rem,
     })
 
-
-GIT_LOCK_WRITE_ERROR = re.compile(
-    r"(?:\.git/[^\s'\"]*\.lock['\"]?\s+write error:|Unable to create '[^']*\.git/[^\s']*\.lock')",
-    re.I,
-)
 
 if not dry_run:
     upfront_write_err = workspace_write_probe_error()
@@ -3257,45 +3244,13 @@ for name, cmd in steps:
                 output += f"\n(timed out after {timeout}s)"
     if code == 0:
         continue
+    if name == "shac_check":
+        output = _FX_LINT_CALLED_PROCESS_TRACEBACK.sub("", output)
     mid_write_err = workspace_write_probe_error()
     if mid_write_err is not None:
         failed.add(name)
         append_workspace_write_error(*mid_write_err)
         break
-    if (
-        name == "shac_check"
-        and code != "timeout"
-        and not unrelated_shac_failure(output)
-        and SHAC_MISSING_TOOL.search(output)
-        and not GIT_LOCK_WRITE_ERROR.search(output)
-    ):
-        static_checks_cmd = [fx, "build", "--host", "//bundles/buildbot/static_checks"]
-        try:
-            sc_proc = subprocess.run(
-                static_checks_cmd,
-                cwd=workdir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-            )
-            sc_code, sc_output = sc_proc.returncode, sc_proc.stdout
-        except subprocess.TimeoutExpired as e:
-            sc_code = "timeout"
-            sc_output = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            sc_output += f"\n(timed out after {timeout}s)"
-        if sc_code == 0:
-            try:
-                proc = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-                code, output = proc.returncode, proc.stdout
-            except subprocess.TimeoutExpired as e:
-                code = "timeout"
-                output = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-                output += f"\n(timed out after {timeout}s)"
-            if code == 0:
-                continue
-        else:
-            output += f"\n\n`{fmt_cmd(static_checks_cmd)}` also failed ({sc_code}):\n{sc_output}"
     if name == "shac_check":
         note = planter_banner_only_shac_failure(output) or unrelated_shac_failure(output)
         if note:

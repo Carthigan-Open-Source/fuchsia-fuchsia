@@ -3077,7 +3077,7 @@ if any(f["category"] == "workspace_write_error" for f in blocking_findings):
     print(
         "NOTE: workspace filesystem/mount write failure detected (`workspace_write_error`). "
         "Stop retrying build or `git commit` write commands, set `test_footers` to "
-        "`[\"fx host-tool shac check\"]` and `disputed_findings` to `[]` in `CoderReport` "
+        "`[\"fx lint\"]` and `disputed_findings` to `[]` in `CoderReport` "
         "(empty `test_footers` fails `test_verifier` with `missing_test_footer`, while "
         "target-bearing `Test:` commands trigger spurious query errors on an unwritable "
         "mount), and report the mount write failure in `summary`."

@@ -12,8 +12,7 @@
 #            its parent migrates nothing: INFO instead of subject findings.
 #   Test: footers: `fx bazel` commands need --config=..., Bazel labels start
 #            with @//, no redundant //a/b:b labels, shac/bazel2gn verification is
-#            the single line `Test: fx host-tool shac check`, listed last.
-#            TODO(https://fxbug.dev/538640644): Replace with fx lint once it runs these shac checks.
+#            the single line `Test: fx lint`, listed last.
 # Validates HEAD when it is the task's commit, and flags uncommitted target migrations
 # without Bazel-Migration-Target: footers during full check runs.
 
@@ -838,18 +837,25 @@ if head and base_rev and head != base_rev:
                     add("test_footer_redundant_label", ln,
                         f"`Test:` footer label `//{pkg}:{name}` repeats the package name.",
                         f"Write `//{pkg}` instead of `//{pkg}:{name}`.")
-        # TODO(https://fxbug.dev/538640644): Replace with fx lint once it runs these shac checks.
         if (
             re.search(r"\bfx bazel2gn\b", cmd)
             or re.search(r"verify_bazel2gn", cmd)
+            or re.search(r"\bshac\s+check\b", cmd)
             or (
-                re.search(r"\bshac\s+check\b", cmd)
-                and cmd not in ("fx host-tool shac check", "fx host-tool shac check --fail-level warning")
+                re.search(r"\bfx\s+lint\b", cmd)
+                and cmd
+                not in (
+                    "fx lint",
+                    "fx lint --fail-level warning",
+                    "fx lint --fail-level=warning",
+                    "fx lint -- --fail-level warning",
+                    "fx lint -- --fail-level=warning",
+                )
             )
         ):
             add("test_footer_bazel2gn_form", ln,
                 f"`Test:` footer `{cmd}` verifies bazel2gn/shac in a narrower or indirect form.",
-                "Use the single line `Test: fx host-tool shac check` (runs `verify_bazel2gn` and all other shac checks).")
+                "Use the single line `Test: fx lint` (runs `verify_bazel2gn` and all other shac checks).")
         # Reject `:all` in `fx bazel build` footers: `:all` silently skips incompatible
         # targets (such as host-only `ffx_plugin`/`ffx_tool`/`HOST_OS_CONSTRAINTS` targets
         # under `--config=fuchsia_platform`) instead of verifying explicit migrated targets.
@@ -2117,11 +2123,11 @@ if head and base_rev and head != base_rev:
                     f"Refer to the target by name and give the crate name separately, e.g. target \"{tgt}\" "
                     f"(crate name \"{crate}\"), and say which attribute generates \"{tgt}_test\".")
                 break
-    b2g = [ln for ln, l in test_lines if re.search(r"\bfx bazel2gn\b|verify_bazel2gn|\bshac\s+check\b", l)]
+    b2g = [ln for ln, l in test_lines if re.search(r"\bfx bazel2gn\b|verify_bazel2gn|\bshac\s+check\b|\bfx\s+lint\b", l)]
     if b2g and test_lines and b2g[-1] != test_lines[-1][0]:
         add("test_footer_bazel2gn_not_last", b2g[-1],
             "The shac/bazel2gn verification `Test:` line is not last.",
-            "Group build/test commands together and put `Test: fx host-tool shac check` last.")
+            "Group build/test commands together and put `Test: fx lint` last.")
     # Bazel-Migration-Target: footers (required for every non-empty migration commit).
     # Scan both primary target_dir packages and any other BUILD.bazel packages modified
     # in the commit so co-migrated targets are recognized when target_dir only updates
@@ -2377,7 +2383,7 @@ if head and base_rev and head != base_rev:
             "`Bazel-Migration-Target:` and `fx bazel build` `Test:` footers are not required.",
             "Describe the blocker in the body and summary, drop `Bazel-Migration-Target:` footers, "
             "and keep only `Test:` footers for what was actually verified "
-            "(e.g. `Test: fx host-tool shac check`).",
+            "(e.g. `Test: fx lint`).",
             severity="info",
         )
     if not is_empty:
@@ -3359,7 +3365,7 @@ def suppress_unamendable_findings_on_write_error():
     )
     rem = (
         "Stop retrying `git commit --amend` or build commands while the mount rejects "
-        "writes; set `test_footers` to `[\"fx host-tool shac check\"]` and "
+        "writes; set `test_footers` to `[\"fx lint\"]` and "
         "`disputed_findings` to `[]` in `CoderReport` and report "
         "`workspace_write_error` in `summary`."
     )

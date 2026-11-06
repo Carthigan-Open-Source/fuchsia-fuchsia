@@ -261,7 +261,7 @@ if gn_files and stale_prebuilt:
         f"Local GN prebuilt '{gn_rel}' is at revision '{local_rev or 'unknown'}', "
         f"but manifests/jiri.lock (on {'origin/main' if upstream_gn_roll else 'HEAD'}) "
         f"pins '{pinned_version}'. Because `prebuilt/` is gitignored, `git rebase origin/main` "
-        "does not update the GN binary; running `fx bazel2gn` or `fx host-tool shac check` "
+        "does not update the GN binary; running `fx bazel2gn` or `fx lint` "
         "with the stale binary produces `BUILD.gn` files that fail `gn_format` and "
         "`verify_bazel2gn` in CQ."
     )

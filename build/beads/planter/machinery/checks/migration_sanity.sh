@@ -1901,7 +1901,7 @@ for pkg_dir in sorted(candidate_dirs):
                     f"migrate only completely unblocked in-scope child packages under "
                     f"`{pkg_dir}/` (if any), or leave '{pkg_dir}' unmigrated "
                     "(`modified_files: []`, `disputed_findings: []`, and "
-                    "`test_footers: [\"fx host-tool shac check\"]` so `test_verifier` "
+                    "`test_footers: [\"fx lint\"]` so `test_verifier` "
                     "does not query a missing `BUILD.bazel`) and list the blocking "
                     "packages in `CoderReport.summary`."
                 )

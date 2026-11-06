@@ -330,7 +330,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    waiver): one entry per `(source, category, file)` covering every affected finding, dropping stale
    prior-round entries (except `expanded_empty_test_suite`), each with a concise technical `reason`
    for the human Gerrit reviewer (no `$PLANTER_PROJECT_DIR` refs).
-4. **`test_footers` / `Test:`**: Use `["fx host-tool shac check"]` if `<dir>` is unmigrated
+4. **`test_footers` / `Test:`**: Use `["fx lint"]` if `<dir>` is unmigrated
    (`modified_files: []`) or the mount is unwritable. Else follow Task Note `Test:` overrides, or
    `fx test //<dir>:<test>` only if `fx test --dry` finds it; else `fx bazel test --config=host @//<dir>:<test>`
    or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>:<target>`. Every footer must

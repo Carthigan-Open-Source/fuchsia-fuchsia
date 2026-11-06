@@ -847,7 +847,7 @@ def report_workspace_write_error(stage, error):
         "This is a workspace filesystem/mount write failure, not a BUILD.bazel or "
         "BUILD.gn defect. Do not edit build files to work around it; stop retrying "
         "failing build or `git commit` write commands, set `test_footers` to "
-        '`["fx host-tool shac check"]` and `disputed_findings` to `[]` in '
+        '`["fx lint"]` and `disputed_findings` to `[]` in '
         "`CoderReport` (an empty `test_footers` fails `test_verifier` with "
         "`missing_test_footer`, while `fx bazel`/`fx build`/`fx test` target "
         "commands trigger spurious `test_verifier` query errors on an unwritable "

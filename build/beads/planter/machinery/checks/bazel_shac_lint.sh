@@ -44,7 +44,7 @@ REMEDIATION_BY_RULE = {
 }
 DEFAULT_REMEDIATION = (
     "Fix the reported Bazel lint finding in the file (the same rule fails CQ\n"
-    "static-checks); run `fx host-tool shac check --only <rule> <file>` to confirm."
+    "static-checks); run `fx lint --only=<rule> <file>` to confirm."
 )
 
 

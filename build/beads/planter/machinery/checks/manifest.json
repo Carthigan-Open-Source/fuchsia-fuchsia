@@ -112,7 +112,7 @@
         },
         {
             "name": "build_verification",
-            "description": "Runs `fx build`, GN rdeps, `shac check`, `fx bazel build`, and host tests (build_failure_<step>, preexisting_failure_<step>).",
+            "description": "Runs `fx build`, GN rdeps, `fx lint`, `fx bazel build`, and host tests (build_failure_<step>, preexisting_failure_<step>).",
             "script_file": "build_verification.sh",
             "enabled": true
         },
