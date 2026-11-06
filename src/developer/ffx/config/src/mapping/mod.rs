@@ -100,7 +100,9 @@ fn to_utf8_path(path: Option<PathBuf>) -> Result<Option<String>, MappingError> {
 /// single scan. Escaped dollar signs (`$$`) are converted to a literal `$`.
 ///
 /// Substituted variable values are appended directly to the output buffer without being
-/// rescanned, preventing second-order macro injection.
+/// rescanned, preventing second-order macro injection. Returns `Ok(None)` if any referenced
+/// built-in macro cannot be resolved or if any referenced environment variable is unset, empty,
+/// or whitespace-only.
 fn expand_string_with_source(
     ctx: &EnvironmentContext,
     s: &str,
@@ -159,7 +161,7 @@ fn expand_string_with_source(
         } else {
             let expanded = match BuiltinMacro::parse(var_name) {
                 Some(m) => m.resolve(ctx)?,
-                None => ctx.env_var(var_name).ok(),
+                None => ctx.env_var(var_name).ok().filter(|v| !v.trim().is_empty()),
             };
 
             match expanded {
@@ -363,10 +365,14 @@ mod tests {
 
     #[test]
     fn test_expand_macros_unresolvable_returns_none() {
-        let ctx = isolated_env(&[]);
+        let ctx = isolated_env(&[("EMPTY_VAR", ""), ("WS_VAR", "   ")]);
 
         for input in [
             "$NONEXISTENT_VAR",
+            "$EMPTY_VAR/file",
+            "$WS_VAR/file",
+            "$DATA/$EMPTY_VAR",
+            "$DATA/$WS_VAR",
             "$BUILD_DIR/file",
             "$FIND_WORKSPACE_ROOT/file",
             "$DATA/$NONEXISTENT_VAR",
