@@ -42,6 +42,7 @@ host_test_data_files(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/developer/ffx/plugins/repository/server/start:__pkg__",
+        "//src/developer/ffx/plugins/target/update:__pkg__",
         "//tools/pbtool:__pkg__",
     ],
 )

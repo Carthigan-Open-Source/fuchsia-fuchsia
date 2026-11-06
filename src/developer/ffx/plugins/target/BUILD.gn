@@ -76,11 +76,13 @@ if (is_host) {
       "list:tests",
       "log-message:tests",
       "off:tests",
+      "reboot:tests",
       "remove:tests",
       "screenshot:tests",
       "show:tests",
       "snapshot:tests",
       "ssh:tests",
+      "update:tests",
       "wipe:tests",
     ]
   }
