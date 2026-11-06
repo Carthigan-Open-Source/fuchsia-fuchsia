@@ -26,6 +26,7 @@ use qemu_based::femu::FemuEngine;
 use qemu_based::qemu::QemuEngine;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 /// The EngineBuilder is used to create and configure an EmulatorEngine, while ensuring the
 /// configuration will result in a valid emulation instance.
@@ -145,40 +146,7 @@ impl EngineBuilder {
             self.emu_instances.get_instance_dir(&name, true).map_err(anyhow::Error::from)?;
         self.emulator_configuration.runtime.instance_directory = instance_dir.clone();
 
-        // UNIX domain socket paths are limited to 108 characters on Linux (sockaddr_un.sun_path).
-        // In isolated test environments (e.g. on LUCI builders), the instance directory path
-        // can be extremely deep, exceeding this limit and causing QEMU to fail to bind its
-        // sockets.
-        // To prevent this, we generate unique socket paths in the system temporary directory
-        // (which is typically short and writeable) and store them in the emulator configuration
-        // (engine.json). Clients read this configuration to connect directly to the short paths,
-        // completely bypassing the limit without requiring fragile symlinks. We use a hash of
-        // the instance directory and the user's UID to ensure the socket paths are unique and
-        // do not conflict between multiple users or different emulator instances.
-        let mut hasher = DefaultHasher::new();
-        instance_dir.hash(&mut hasher);
-        nix::unistd::getuid().hash(&mut hasher);
-        let hash_val = hasher.finish();
-        let short_socket_path =
-            |prefix: &str| std::env::temp_dir().join(format!("femu_{prefix}_{:x}", hash_val));
-        let uart_enabled = qemu_based::is_uart_enabled(&self.emulator_configuration);
-        let runtime = &mut self.emulator_configuration.runtime;
-        if uart_enabled && runtime.serial_socket.as_os_str().is_empty() {
-            runtime.serial_socket = short_socket_path("s");
-        }
-        // Custom flag templates may place the QEMU control sockets anywhere (typically in the
-        // instance directory), so only the built-in templates use the short paths.
-        if runtime.template.is_none() {
-            if runtime.monitor_socket.as_os_str().is_empty() {
-                runtime.monitor_socket = short_socket_path("m");
-            }
-            if runtime.qmp_socket.as_os_str().is_empty() {
-                runtime.qmp_socket = short_socket_path("q");
-            }
-            if runtime.console_socket.as_os_str().is_empty() {
-                runtime.console_socket = short_socket_path("c");
-            }
-        }
+        self.configure_short_sockets(&instance_dir);
 
         let serial_enabled = self
             .serial_enabled
@@ -219,6 +187,56 @@ impl EngineBuilder {
         engine.save_to_disk().await?;
 
         Ok(engine)
+    }
+
+    fn configure_short_sockets(&mut self, instance_dir: &Path) {
+        // UNIX domain socket paths are limited to 108 characters on Linux (sockaddr_un.sun_path).
+        // In isolated test environments (e.g. on LUCI builders), the instance directory path
+        // can be extremely deep, exceeding this limit and causing the emulator to fail to bind
+        // its sockets.
+        // To prevent this, we generate unique socket paths in the system temporary directory
+        // (which is typically short and writeable) and store them in the emulator configuration
+        // (engine.json). Clients read this configuration to connect directly to the short paths,
+        // completely bypassing the limit without requiring fragile symlinks. We use a hash of
+        // the instance directory and the user's UID to ensure the socket paths are unique and
+        // do not conflict between multiple users or different emulator instances.
+        let mut hasher = DefaultHasher::new();
+        instance_dir.hash(&mut hasher);
+        nix::unistd::getuid().hash(&mut hasher);
+        let hash_val = hasher.finish();
+        let set_short_socket = |socket: &mut PathBuf, prefix: &str| {
+            if socket.as_os_str().is_empty() {
+                *socket = std::env::temp_dir().join(format!("femu_{prefix}_{hash_val:x}"));
+            }
+        };
+
+        let uart_enabled = qemu_based::is_uart_enabled(&self.emulator_configuration);
+        let runtime = &mut self.emulator_configuration.runtime;
+        match self.engine_type {
+            EngineType::Qemu | EngineType::Femu => {
+                if uart_enabled {
+                    set_short_socket(&mut runtime.serial_socket, "s");
+                }
+                // Custom flag templates may place the QEMU control sockets anywhere (typically
+                // in the instance directory), so only the built-in templates use the short paths.
+                if runtime.template.is_none() {
+                    for (socket, prefix) in [
+                        (&mut runtime.monitor_socket, "m"),
+                        (&mut runtime.qmp_socket, "q"),
+                        (&mut runtime.console_socket, "c"),
+                    ] {
+                        set_short_socket(socket, prefix);
+                    }
+                }
+            }
+            EngineType::Crosvm => {
+                // Custom flag templates pass their own flags; only built-in staging uses
+                // `control_socket`.
+                if runtime.template.is_none() {
+                    set_short_socket(&mut runtime.control_socket, "ctrl");
+                }
+            }
+        }
     }
 
     /// Returns the EmulatorEngine instance based on the name.
@@ -365,6 +383,7 @@ mod tests {
             let short_prefix = std::env::temp_dir().join(prefix);
             assert!(socket.to_string_lossy().starts_with(&*short_prefix.to_string_lossy()));
         }
+        assert!(runtime.control_socket.as_os_str().is_empty());
 
         // Custom flag templates choose their own socket paths, so these stay unset.
         let mut cfg_template = EmulatorConfiguration::default();
@@ -454,5 +473,54 @@ mod tests {
             engine_custom.emu_config().runtime.serial_number,
             SerialMode::Enabled("custom-serial".to_string())
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_crosvm_control_socket_paths() {
+        use tempfile::tempdir;
+
+        let builder = ffx_config::test_env();
+        let builder = crate::qemu_based::tests::make_fake_sdk(builder).await;
+        let env = builder.build().expect("test env");
+        let temp_dir = tempdir().expect("cannot get tempdir");
+        let emu_instances = EmulatorInstances::new(temp_dir.path().to_path_buf());
+
+        let mut cfg = EmulatorConfiguration::default();
+        cfg.runtime.name = "test-crosvm".to_string();
+        cfg.runtime.config_override = true;
+        let engine = EngineBuilder::new(&env.context, emu_instances.clone())
+            .config(cfg)
+            .engine_type(EngineType::Crosvm)
+            .build()
+            .await
+            .expect("crosvm engine built");
+
+        let runtime = &engine.emu_config().runtime;
+        let short_prefix = std::env::temp_dir().join("femu_ctrl_");
+        assert!(
+            runtime.control_socket.to_string_lossy().starts_with(&*short_prefix.to_string_lossy())
+        );
+        assert!(runtime.serial_socket.as_os_str().is_empty());
+        assert!(runtime.monitor_socket.as_os_str().is_empty());
+        assert!(runtime.qmp_socket.as_os_str().is_empty());
+        assert!(runtime.console_socket.as_os_str().is_empty());
+
+        let template_path = temp_dir.path().join("custom.json.template");
+        std::fs::write(
+            &template_path,
+            r#"{"args": [], "envs": {}, "features": [], "kernel_args": [], "options": []}"#,
+        )
+        .expect("write template");
+        let mut cfg_template = EmulatorConfiguration::default();
+        cfg_template.runtime.name = "test-crosvm-template".to_string();
+        cfg_template.runtime.config_override = true;
+        cfg_template.runtime.template = Some(template_path);
+        let engine_template = EngineBuilder::new(&env.context, emu_instances)
+            .config(cfg_template)
+            .engine_type(EngineType::Crosvm)
+            .build()
+            .await
+            .expect("custom template crosvm engine built");
+        assert!(engine_template.emu_config().runtime.control_socket.as_os_str().is_empty());
     }
 }

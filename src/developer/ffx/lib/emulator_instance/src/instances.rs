@@ -50,6 +50,7 @@ impl EmulatorInstances {
                     &runtime.monitor_socket,
                     &runtime.qmp_socket,
                     &runtime.console_socket,
+                    &runtime.control_socket,
                 ] {
                     let _ = std::fs::remove_file(socket_path);
                 }
@@ -294,12 +295,15 @@ mod tests {
         let _ = File::create(&monitor_socket)?;
         let qmp_socket = instance_root.join("femu_q_external");
         let _ = File::create(&qmp_socket)?;
+        let control_socket = instance_root.join("femu_ctrl_external");
+        let _ = File::create(&control_socket)?;
 
         let mut instance_data = EmulatorInstanceData::new_with_state("path4", EngineState::Staged);
         instance_data.emulator_configuration.runtime.instance_directory = path4.clone();
         instance_data.emulator_configuration.runtime.serial_socket = external_socket.clone();
         instance_data.emulator_configuration.runtime.monitor_socket = monitor_socket.clone();
         instance_data.emulator_configuration.runtime.qmp_socket = qmp_socket.clone();
+        instance_data.emulator_configuration.runtime.control_socket = control_socket.clone();
         write_to_disk(&instance_data, &path4)?;
 
         emu_instances.clean_up_instance_dir("path4").expect("cleanup path4");
@@ -307,6 +311,7 @@ mod tests {
         assert!(!external_socket.exists());
         assert!(!monitor_socket.exists());
         assert!(!qmp_socket.exists());
+        assert!(!control_socket.exists());
         Ok(())
     }
 

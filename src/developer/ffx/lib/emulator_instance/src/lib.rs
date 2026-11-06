@@ -417,6 +417,11 @@ pub struct RuntimeConfig {
     #[serde(default, skip_serializing_if = "is_empty_path")]
     pub console_socket: PathBuf,
 
+    /// Path to the crosvm control UNIX domain socket. When empty, the socket is
+    /// `control.sock` inside `instance_directory`.
+    #[serde(default, skip_serializing_if = "is_empty_path")]
+    pub control_socket: PathBuf,
+
     /// The verbosity level of the logs for this instance.
     pub log_level: LogLevel,
 
@@ -472,6 +477,7 @@ const DEFAULT_SERIAL_SOCKET_NAME: &str = "serial_transport";
 const DEFAULT_MONITOR_SOCKET_NAME: &str = "monitor";
 const DEFAULT_QMP_SOCKET_NAME: &str = "qmp";
 const DEFAULT_CONSOLE_SOCKET_NAME: &str = "serial";
+const DEFAULT_CONTROL_SOCKET_NAME: &str = "control.sock";
 
 fn is_empty_path(path: &PathBuf) -> bool {
     path.as_os_str().is_empty()
@@ -506,6 +512,11 @@ impl RuntimeConfig {
     /// Returns the path to the UNIX domain socket for the guest's console.
     pub fn get_console_socket_path(&self) -> PathBuf {
         self.socket_path_or_default(&self.console_socket, DEFAULT_CONSOLE_SOCKET_NAME)
+    }
+
+    /// Returns the path to the crosvm control UNIX domain socket.
+    pub fn get_control_socket_path(&self) -> PathBuf {
+        self.socket_path_or_default(&self.control_socket, DEFAULT_CONTROL_SOCKET_NAME)
     }
 }
 
@@ -800,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_qemu_socket_paths() {
+    fn test_get_control_socket_paths() {
         let mut config = RuntimeConfig {
             instance_directory: PathBuf::from("/tmp/emu_instance"),
             ..Default::default()
@@ -808,26 +819,37 @@ mod tests {
         assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/emu_instance/monitor"));
         assert_eq!(config.get_qmp_socket_path(), PathBuf::from("/tmp/emu_instance/qmp"));
         assert_eq!(config.get_console_socket_path(), PathBuf::from("/tmp/emu_instance/serial"));
+        assert_eq!(
+            config.get_control_socket_path(),
+            PathBuf::from("/tmp/emu_instance/control.sock")
+        );
 
         config.monitor_socket = PathBuf::from("/tmp/femu_m_12345");
         config.qmp_socket = PathBuf::from("/tmp/femu_q_12345");
         config.console_socket = PathBuf::from("/tmp/femu_c_12345");
+        config.control_socket = PathBuf::from("/tmp/femu_ctrl_12345");
         assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/femu_m_12345"));
         assert_eq!(config.get_qmp_socket_path(), PathBuf::from("/tmp/femu_q_12345"));
         assert_eq!(config.get_console_socket_path(), PathBuf::from("/tmp/femu_c_12345"));
+        assert_eq!(config.get_control_socket_path(), PathBuf::from("/tmp/femu_ctrl_12345"));
     }
 
     #[test]
-    fn test_runtime_config_without_qemu_sockets_deserializes() {
-        // engine.json files written before the QEMU socket fields existed don't have them.
+    fn test_runtime_config_without_control_sockets_deserializes() {
+        // engine.json files written before the control socket fields existed don't have them.
         let mut value = serde_json::to_value(RuntimeConfig::default()).unwrap();
         let fields = value.as_object_mut().unwrap();
         assert!(!fields.contains_key("monitor_socket"));
         assert!(!fields.contains_key("qmp_socket"));
         assert!(!fields.contains_key("console_socket"));
+        assert!(!fields.contains_key("control_socket"));
         fields.insert("instance_directory".into(), "/tmp/emu_instance".into());
 
         let config: RuntimeConfig = serde_json::from_value(value).unwrap();
         assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/emu_instance/monitor"));
+        assert_eq!(
+            config.get_control_socket_path(),
+            PathBuf::from("/tmp/emu_instance/control.sock")
+        );
     }
 }

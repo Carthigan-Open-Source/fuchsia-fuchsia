@@ -61,6 +61,59 @@ impl CrosvmEngine {
     fn validate_staging(&self) -> Result<()> {
         self.check_required_files(&self.emu_config().guest)
     }
+
+    fn build_args(&self) -> Result<Vec<String>> {
+        let emu_config = self.emu_config();
+        // Fall back to 4 cores if cpu_count isn't specified.
+        let cpu_count = emu_config.device.cpu.count;
+        let cpu_count = if cpu_count > 0 { cpu_count } else { 4 };
+        let control_socket = emu_config
+            .runtime
+            .get_control_socket_path()
+            .to_str()
+            .ok_or_else(|| bug!("Control socket path is not valid UTF-8"))?
+            .to_string();
+        // TODO(https://fxbug.dev/371614411): Move these into a template.
+        let mut args = vec![
+            "--extended-status".to_string(),
+            "--log-level=debug".to_string(),
+            "run".to_string(),
+            "--disable-sandbox".to_string(),
+            "-s".to_string(),
+            control_socket,
+            "--mem".to_string(),
+            emu_config.device.memory.quantity.to_string(),
+            "--cpus".to_string(),
+            cpu_count.to_string(),
+            "--serial".to_string(),
+            "type=stdout,stdin,hardware=serial,earlycon".to_string(),
+            emu_config.guest.kernel_image.clone().unwrap().to_str().unwrap().into(),
+        ];
+        if let Some(ramdisk) = &emu_config.guest.ramdisk {
+            args.extend(vec!["--initrd".to_string(), ramdisk.path.to_str().unwrap().into()]);
+        }
+        if let Some(vsock) = &emu_config.device.vsock {
+            if vsock.enabled {
+                args.extend(vec!["--vsock".to_string(), format!("cid={}", vsock.cid)]);
+            }
+        }
+        if let Some(image) = &emu_config.guest.disk_image {
+            args.extend(vec!["--block".to_string(), image.to_str().unwrap().into()]);
+        }
+        if emu_config.host.networking == NetworkingMode::Tap {
+            args.extend(vec![
+                "--net".to_string(),
+                format!("tap-name=qemu,mac={}", emu_config.runtime.mac_address),
+            ]);
+        }
+        Ok(args)
+    }
+
+    fn build_stop_cmd(&self) -> Command {
+        let mut cmd = Command::new(&self.data.get_emulator_binary());
+        cmd.arg("stop").arg(self.emu_config().runtime.get_control_socket_path());
+        cmd
+    }
 }
 
 impl EmulatorEngine for CrosvmEngine {
@@ -85,43 +138,7 @@ impl EmulatorEngine for CrosvmEngine {
                 }
             }
 
-            let emu_config = self.emu_config();
-            // Fall back to 4 core is cpu_count isn't specified.
-            let cpu_count = emu_config.device.cpu.count;
-            let cpu_count = if cpu_count > 0 { cpu_count } else { 4 };
-            // TODO(https://fxbug.dev/371614411): Move these into a template.
-            let mut args = vec![
-                "--extended-status".to_string(),
-                "--log-level=debug".to_string(),
-                "run".to_string(),
-                "--disable-sandbox".to_string(),
-                "-s".to_string(),
-                format!("{}/control.sock", emu_config.runtime.instance_directory.to_str().unwrap()),
-                "--mem".to_string(),
-                emu_config.device.memory.quantity.to_string(),
-                "--cpus".to_string(),
-                cpu_count.to_string(),
-                "--serial".to_string(),
-                "type=stdout,stdin,hardware=serial,earlycon".to_string(),
-                emu_config.guest.kernel_image.clone().unwrap().to_str().unwrap().into(),
-            ];
-            if let Some(ramdisk) = &emu_config.guest.ramdisk {
-                args.extend(vec!["--initrd".to_string(), ramdisk.path.to_str().unwrap().into()]);
-            }
-            if let Some(vsock) = &emu_config.device.vsock {
-                if vsock.enabled {
-                    args.extend(vec!["--vsock".to_string(), format!("cid={}", vsock.cid)]);
-                }
-            }
-            if let Some(image) = &emu_config.guest.disk_image {
-                args.extend(vec!["--block".to_string(), image.to_str().unwrap().into()]);
-            }
-            if emu_config.host.networking == NetworkingMode::Tap {
-                args.extend(vec![
-                    "--net".to_string(),
-                    format!("tap-name=qemu,mac={}", emu_config.runtime.mac_address),
-                ]);
-            }
+            let args = self.build_args()?;
             self.emu_config_mut().flags.args = args;
             // We don't care about several of these fields filled out via the qemu specific
             // template.
@@ -150,12 +167,8 @@ impl EmulatorEngine for CrosvmEngine {
             if self.is_running().await {
                 log::info!("Terminating running instance {:?}", self.get_pid());
 
-                let result = Command::new(&self.data.get_emulator_binary())
-                    .arg("stop")
-                    .arg(format!(
-                        "{}/control.sock",
-                        self.emu_config().runtime.instance_directory.to_str().unwrap()
-                    ))
+                let result = self
+                    .build_stop_cmd()
                     .output()
                     .map_err(|e| bug!("Failed to spawn crosvm stop command: {e}"))
                     .and_then(|Output { status, stdout: _, stderr }| {
@@ -417,5 +430,53 @@ mod tests {
         ];
 
         assert_eq!(actual, expected)
+    }
+
+    #[fuchsia::test]
+    async fn test_control_socket_short_path() {
+        let builder = ffx_config::test_env();
+        let builder = make_fake_sdk(builder).await;
+        let env = builder.build().unwrap();
+        let temp = tempdir().expect("cannot get tempdir");
+        // Nest deeply so `{instance_directory}/control.sock` would exceed sun_path (108 bytes).
+        let deep_root = temp.path().join("a".repeat(50)).join("b".repeat(50));
+        let emu_instances = EmulatorInstances::new(deep_root);
+
+        let mut cfg = EmulatorConfiguration::default();
+        cfg.runtime.name = "fuchsia-5254-1234-1234".to_string();
+        cfg.runtime.config_override = true;
+        cfg.guest.kernel_image = Some(temp.path().join("kernel"));
+        let built = EngineBuilder::new(&env.context, emu_instances.clone())
+            .config(cfg)
+            .engine_type(EngineType::Crosvm)
+            .build()
+            .await
+            .expect("engine built");
+
+        let engine =
+            CrosvmEngine::new(&env.context, built.get_instance_data().clone(), emu_instances);
+        let control_socket = &engine.emu_config().runtime.control_socket;
+        assert!(control_socket.as_os_str().len() < 108, "socket path too long: {control_socket:?}");
+
+        let args = engine.build_args().expect("build args");
+        let s_pos = args.iter().position(|a| a == "-s").expect("-s arg present");
+        assert_eq!(Path::new(&args[s_pos + 1]), control_socket.as_path());
+
+        let stop_cmd = engine.build_stop_cmd();
+        let stop_args: Vec<_> = stop_cmd.get_args().collect();
+        assert_eq!(stop_args, vec![std::ffi::OsStr::new("stop"), control_socket.as_os_str()]);
+    }
+
+    #[fuchsia::test]
+    fn test_stop_cmd_legacy_fallback() {
+        let env = ffx_config::test_env().build().expect("test env");
+        let mut cfg = EmulatorConfiguration::default();
+        cfg.runtime.instance_directory = PathBuf::from("/some/instance/dir");
+        let data = EmulatorInstanceData::new(cfg, EngineType::Crosvm, EngineState::Running);
+        let engine = CrosvmEngine::new(&env.context, data, EmulatorInstances::new(PathBuf::new()));
+
+        let stop_cmd = engine.build_stop_cmd();
+        let stop_args: Vec<_> = stop_cmd.get_args().collect();
+        assert_eq!(stop_args, vec!["stop", "/some/instance/dir/control.sock"]);
     }
 }
