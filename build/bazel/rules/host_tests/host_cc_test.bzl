@@ -14,6 +14,7 @@ def legacy_host_cc_test(
         test_label = None,
         test_args = [],
         test_data = [],
+        target_compatible_with = None,
         visibility = None,
         **kwargs):
     """Define a host test for a C/C++ test binary that can be used with Fuchsia test runners.
@@ -44,6 +45,8 @@ def legacy_host_cc_test(
       test_label: Optional test label to appear in tests.json.
       test_args: Arguments to pass to the test binary. Do not use `args`.
       test_data: Optional. The data dependencies for the test target itself.
+      target_compatible_with: Optional. Platform constraints for the generated targets.
+        Defaults to HOST_OS_CONSTRAINTS.
       visibility: Optional. Visibility of the top-level test target, the leaf
         fx_cc_test_binary() target will have private visibility instead.
       **kwargs: Arguments to pass to `fx_cc_test_binary()`, e.g. `srcs`, `deps`,
@@ -53,10 +56,12 @@ def legacy_host_cc_test(
         fail("Use `test_args` to pass test arguments instead of `args`")
 
     binary_name = binary_name if binary_name else name + "_bin"
+    if target_compatible_with == None:
+        target_compatible_with = HOST_OS_CONSTRAINTS
 
     fx_cc_test_binary(
         name = binary_name,
-        target_compatible_with = HOST_OS_CONSTRAINTS,
+        target_compatible_with = target_compatible_with,
         visibility = ["//visibility:private"],
         **kwargs
     )
@@ -67,7 +72,7 @@ def legacy_host_cc_test(
         test_label = test_label,
         test_args = test_args,
         data = test_data,
-        target_compatible_with = HOST_OS_CONSTRAINTS,
+        target_compatible_with = target_compatible_with,
         visibility = visibility,
     )
 

@@ -16,6 +16,7 @@ def legacy_host_go_test(
         test_data = [],
         tags = [],
         timeout = "5m",
+        target_compatible_with = None,
         visibility = None,
         **kwargs):
     """Define a host test wrapping a Go binary that can be used with Fuchsia test runners.
@@ -44,21 +45,27 @@ def legacy_host_go_test(
          such as "300ms", "1.5h" or "2h45m". See
          https://golang.org/cmd/go/#hdr-Testing_flags for details on timeout. See
          https://golang.org/pkg/time/#ParseDuration for duration format.
+      target_compatible_with: Optional. Platform constraints for the generated targets.
+         Defaults to HOST_OS_CONSTRAINTS.
       visibility: Optional. Standard Bazel visibility applied to both `<name>` and `<binary_name>`.
       **kwargs: Arguments to pass to `go_test`.
     """
     if "args" in kwargs:
         fail("Use `test_args` to pass test arguments instead of `args`")
     binary_name = binary_name if binary_name else name + "_bin"
+    if target_compatible_with == None:
+        target_compatible_with = HOST_OS_CONSTRAINTS
 
     binary_as_test_data = binary_name + ".test_data"
 
+    tags = (tags or [])
     if "manual" not in tags:
         tags = tags + ["manual"]
 
     go_test(
         name = binary_name,
         tags = tags,
+        target_compatible_with = target_compatible_with,
         visibility = visibility,
         **kwargs
     )
@@ -66,6 +73,7 @@ def legacy_host_go_test(
     host_test_data_files(
         name = binary_as_test_data,
         srcs = [":" + binary_name],
+        target_compatible_with = target_compatible_with,
         testonly = True,
     )
 
@@ -87,7 +95,7 @@ def legacy_host_go_test(
         binary = wrapper_script,
         test_args = test_args,
         data = test_data,
-        target_compatible_with = HOST_OS_CONSTRAINTS,
+        target_compatible_with = target_compatible_with,
         visibility = visibility,
     )
 
@@ -99,6 +107,7 @@ def _host_go_test_impl(
         test_data = [],
         tags = [],
         timeout = "5m",
+        target_compatible_with = None,
         **kwargs):
     legacy_host_go_test(
         name = name,
@@ -107,6 +116,7 @@ def _host_go_test_impl(
         test_data = test_data,
         tags = tags,
         timeout = timeout,
+        target_compatible_with = target_compatible_with,
         visibility = visibility,
         **kwargs
     )
