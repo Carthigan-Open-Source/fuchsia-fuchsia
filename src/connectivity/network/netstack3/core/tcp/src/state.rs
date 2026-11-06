@@ -35,6 +35,7 @@ use crate::internal::buffer::{
 };
 use crate::internal::congestion::{
     CongestionControl, CongestionControlSendOutcome, LossRecoveryMode, LossRecoverySegment,
+    NewDataLimit,
 };
 use crate::internal::counters::TcpCountersRefs;
 use crate::internal::rtt::{Estimator, MeasuredSampler, Rto, SamplingStrategy};
@@ -1780,7 +1781,15 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             congestion_limit,
             congestion_window,
             loss_recovery,
-        } = congestion_control.poll_send(*snd_una, *snd_nxt, *snd_wnd, readable_bytes)?;
+        } = congestion_control.poll_send(
+            *snd_una,
+            *snd_nxt,
+            *snd_wnd,
+            readable_bytes,
+            // TODO(https://fxbug.dev/565891068): Allow multi-MSS new-data sends
+            // when GSO is enabled.
+            NewDataLimit::SingleMss,
+        )?;
 
         // First calculate the unused window, note that if our peer has shrank
         // their window (it is strongly discouraged), the following conversion

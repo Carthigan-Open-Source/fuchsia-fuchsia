@@ -392,6 +392,10 @@ impl<I: Instant> CongestionControl<I> {
     ///   after `snd_una`.
     /// - `available_bytes` is the total number of bytes in the send buffer,
     ///   starting at `snd_una`.
+    /// - `new_data_limit` specifies whether segments outside active loss
+    ///   recovery are clamped to one MSS or allowed up to the available
+    ///   congestion window. Active loss-recovery segments are always clamped to
+    ///   one MSS.
     ///
     /// Returns `None` if no segment should be sent right now.
     pub(super) fn poll_send(
@@ -400,6 +404,7 @@ impl<I: Instant> CongestionControl<I> {
         snd_nxt: SeqNum,
         snd_wnd: WindowSize,
         available_bytes: usize,
+        new_data_limit: NewDataLimit,
     ) -> Option<CongestionControlSendOutcome> {
         let Self { params, algorithm: _, loss_recovery, sack_scoreboard } = self;
         let cwnd = params.rounded_cwnd();
@@ -409,7 +414,7 @@ impl<I: Instant> CongestionControl<I> {
                 let pipe = sack_scoreboard.pipe();
                 let congestion_window = cwnd.cwnd();
                 let available_window = congestion_window.saturating_sub(pipe);
-                let congestion_limit = available_window.min(cwnd.mss().into());
+                let congestion_limit = new_data_limit.apply(available_window, cwnd.mss());
                 Some(CongestionControlSendOutcome {
                     next_seg: snd_nxt,
                     congestion_limit,
@@ -418,7 +423,7 @@ impl<I: Instant> CongestionControl<I> {
                 })
             }
             Some(LossRecovery::FastRecovery(fast_recovery)) => {
-                Some(fast_recovery.poll_send(cwnd, sack_scoreboard.pipe(), snd_nxt))
+                Some(fast_recovery.poll_send(cwnd, sack_scoreboard.pipe(), snd_nxt, new_data_limit))
             }
             Some(LossRecovery::SackRecovery(sack_recovery)) => sack_recovery.poll_send(
                 cwnd,
@@ -427,7 +432,32 @@ impl<I: Instant> CongestionControl<I> {
                 snd_wnd,
                 available_bytes,
                 sack_scoreboard,
+                new_data_limit,
             ),
+        }
+    }
+}
+
+/// How [`CongestionControl::poll_send`] bounds segments outside active loss
+/// recovery within the available congestion window.
+///
+/// Active loss-recovery segments are always clamped to one MSS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewDataLimit {
+    /// Clamp segments to one MSS.
+    SingleMss,
+    /// Allow segments up to the available congestion window.
+    // TODO(https://fxbug.dev/565891068): Use in SendInner::poll_send when GSO
+    // is enabled.
+    #[cfg_attr(not(test), expect(dead_code))]
+    AvailableWindow,
+}
+
+impl NewDataLimit {
+    fn apply(self, available_window: u32, mss: EffectiveMss) -> u32 {
+        match self {
+            Self::SingleMss => available_window.min(mss.into()),
+            Self::AvailableWindow => available_window,
         }
     }
 }
@@ -473,7 +503,8 @@ pub(super) struct CongestionControlSendOutcome {
     ///
     /// This limit does not account for the unused/open window on the receiver.
     ///
-    /// This is limited by the current congestion limit and the sender MSS.
+    /// This is limited by the current congestion window and, unless
+    /// [`NewDataLimit::AvailableWindow`] applies, the sender MSS.
     pub congestion_limit: u32,
     /// The congestion window used to calculate `congestion limit`.
     ///
@@ -548,6 +579,7 @@ impl FastRecovery {
         cwnd: CongestionWindow,
         used_congestion_window: u32,
         snd_nxt: SeqNum,
+        new_data_limit: NewDataLimit,
     ) -> CongestionControlSendOutcome {
         let Self { fast_retransmit, dup_acks } = self;
         // Per RFC 3042 (https://www.rfc-editor.org/rfc/rfc3042#section-2): ...
@@ -588,11 +620,15 @@ impl FastRecovery {
                 cwnd.mss().into(),
             ),
             // There's no fast retransmit pending, use snd_nxt applying the used
-            // congestion window.
+            // congestion window. Callers poll in a loop to drain the available
+            // window, so `NewDataLimit::AvailableWindow` only coalesces
+            // contiguous unsent segments that would already be sent
+            // back-to-back.
             None => (
                 snd_nxt,
                 LossRecoverySegment::No,
-                congestion_window.saturating_sub(used_congestion_window).min(cwnd.mss().into()),
+                new_data_limit
+                    .apply(congestion_window.saturating_sub(used_congestion_window), cwnd.mss()),
             ),
         };
         CongestionControlSendOutcome {
@@ -846,6 +882,7 @@ impl SackRecovery {
         snd_wnd: WindowSize,
         available_bytes: usize,
         sack_scoreboard: &SackScoreboard,
+        new_data_limit: NewDataLimit,
     ) -> Option<CongestionControlSendOutcome> {
         let Self { dup_acks: _, recovery } = self;
 
@@ -864,14 +901,19 @@ impl SackRecovery {
         //  HighData to reflect this transmission, then return to (3.2).
         let SackInRecoveryState { recovery_point, high_rxt, rescue_rxt } = match recovery {
             SackRecoveryState::InRecovery(sack_in_recovery_state) => sack_in_recovery_state,
-            SackRecoveryState::PostRto { recovery_point: _ } | SackRecoveryState::NotInRecovery => {
-                if available_window < cwnd.mss().into() {
+            SackRecoveryState::NotInRecovery | SackRecoveryState::PostRto { recovery_point: _ } => {
+                // Round `available_window` down to a multiple of `mss` so
+                // `NewDataLimit::AvailableWindow` upholds RFC 6675 step (3.3)'s
+                // `(cwnd - pipe) >= 1 SMSS` requirement for every segment in a
+                // coalesced burst.
+                let mss_u32 = u32::from(cwnd.mss());
+                let available_window = available_window / mss_u32 * mss_u32;
+                if available_window == 0 {
                     return None;
                 }
-                let congestion_limit = cwnd.mss().into();
                 return Some(CongestionControlSendOutcome {
                     next_seg: snd_nxt,
-                    congestion_limit,
+                    congestion_limit: new_data_limit.apply(available_window, cwnd.mss()),
                     congestion_window,
                     loss_recovery: LossRecoverySegment::No,
                 });
@@ -1149,6 +1191,286 @@ mod test {
         Range { start, end }
     }
 
+    #[test_case(NewDataLimit::SingleMss)]
+    #[test_case(NewDataLimit::AvailableWindow)]
+    fn poll_send_new_data_limit(new_data_limit: NewDataLimit) {
+        let mss = MSS_1;
+        let mss_len = u32::from(mss);
+        let mut congestion_control = CongestionControl::<FakeInstant>::cubic_with_mss(mss);
+        let cwnd = congestion_control.inspect_cwnd().cwnd();
+        assert!(cwnd > mss_len, "{cwnd} <= {mss_len}");
+        let snd_una = SeqNum::new(0);
+        let snd_wnd = WindowSize::MAX;
+
+        // `NewDataLimit::SingleMss` clamps previously unsent data to one MSS,
+        // while `NewDataLimit::AvailableWindow` allows up to the full available
+        // congestion window.
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => cwnd,
+        };
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_una, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+
+        // When the remaining available window is smaller than one MSS (`pipe`
+        // is not MSS-aligned), both variants return the sub-MSS remainder.
+        let half_mss = mss_len / 2;
+        assert!(half_mss > 0);
+        congestion_control.on_will_send_segment(cwnd - half_mss);
+        assert_eq!(
+            congestion_control.poll_send(
+                snd_una,
+                snd_una + (cwnd - half_mss),
+                snd_wnd,
+                usize::MAX,
+                new_data_limit,
+            ),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una + (cwnd - half_mss),
+                congestion_limit: half_mss,
+                congestion_window: cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+    }
+
+    #[test_case(NewDataLimit::SingleMss)]
+    #[test_case(NewDataLimit::AvailableWindow)]
+    fn poll_send_new_data_limit_fast_recovery(new_data_limit: NewDataLimit) {
+        let mss = MSS_1;
+        let mss_len = u32::from(mss);
+        let mut congestion_control = CongestionControl::<FakeInstant>::cubic_with_mss(mss);
+        let cwnd = congestion_control.inspect_cwnd().cwnd();
+        let snd_una = SeqNum::new(0);
+        let in_flight = 4 * mss_len;
+        let snd_nxt = snd_una + in_flight;
+        let snd_wnd = WindowSize::MAX;
+        congestion_control.on_will_send_segment(in_flight);
+
+        // Before reaching `DUP_ACK_THRESHOLD`, Limited Transmit inflates the
+        // window and respects `NewDataLimit`.
+        assert_eq!(congestion_control.on_dup_ack(snd_una, snd_nxt), None);
+        let limited_transmit_cwnd = cwnd + mss_len;
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => limited_transmit_cwnd - in_flight,
+        };
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_nxt,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: limited_transmit_cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+
+        assert_eq!(congestion_control.on_dup_ack(snd_una, snd_nxt), None);
+        assert_eq!(
+            congestion_control.on_dup_ack(snd_una, snd_nxt),
+            Some(LossRecoveryMode::FastRecovery)
+        );
+        // Inflate `cwnd` with additional duplicate ACKs so available window
+        // exceeds 1 MSS after `fast_retransmit` is consumed.
+        for _ in 0..4 {
+            assert_eq!(congestion_control.on_dup_ack(snd_una, snd_nxt), None);
+        }
+        let recovery_cwnd = congestion_control.inspect_cwnd().cwnd();
+        assert!(recovery_cwnd - in_flight > mss_len);
+
+        // The fast retransmission itself must be clamped to 1 MSS regardless of
+        // `NewDataLimit`.
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una,
+                congestion_limit: mss_len,
+                congestion_window: recovery_cwnd,
+                loss_recovery: LossRecoverySegment::Yes {
+                    rearm_retransmit: false,
+                    mode: LossRecoveryMode::FastRecovery,
+                },
+            })
+        );
+
+        // Subsequent new-data transmissions under the inflated Fast Recovery
+        // window respect `NewDataLimit`.
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => recovery_cwnd - in_flight,
+        };
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_nxt,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: recovery_cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+    }
+
+    #[test_case(NewDataLimit::SingleMss)]
+    #[test_case(NewDataLimit::AvailableWindow)]
+    fn poll_send_new_data_limit_sack_recovery(new_data_limit: NewDataLimit) {
+        let mss = MSS_1;
+        let mss_len = u32::from(mss);
+        let mut congestion_control = CongestionControl::<FakeInstant>::cubic_with_mss(mss);
+        let snd_una = SeqNum::new(0);
+        let snd_nxt = snd_una + 4 * mss_len;
+        let snd_wnd = WindowSize::MAX;
+
+        // `SackRecoveryState::NotInRecovery`: 1 SACK block leaves `pipe = 3 * MSS`
+        // and respects `NewDataLimit` for new-data sends.
+        let sack_1 = SackBlock::try_from(nth_segment_from(snd_una, mss, 1)).unwrap();
+        assert_eq!(
+            congestion_control.preprocess_ack(snd_una, snd_nxt, &[sack_1].into_iter().collect()),
+            Some(true)
+        );
+        assert_eq!(congestion_control.on_dup_ack(snd_una, snd_nxt), None);
+        let cwnd = congestion_control.inspect_cwnd().cwnd();
+        let pipe = 3 * mss_len;
+        assert!(cwnd - (pipe + mss_len) > mss_len);
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => cwnd - pipe,
+        };
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_nxt,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+        // When `pipe` leaves a fractional MSS remainder, `SackRecovery` rounds
+        // `available_window` down to a multiple of `mss` per RFC 6675 step
+        // (3.3).
+        let half_mss = mss_len / 2;
+        assert!(half_mss > 0);
+        congestion_control.on_will_send_segment(half_mss);
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => cwnd - (pipe + mss_len),
+        };
+        assert_eq!(
+            congestion_control.poll_send(
+                snd_una,
+                snd_nxt + half_mss,
+                snd_wnd,
+                usize::MAX,
+                new_data_limit,
+            ),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_nxt + half_mss,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+
+        // Enter `SackRecoveryState::InRecovery` with 3 SACKed segments so `pipe`
+        // is 0 (segment 0 is considered lost) and `cwnd > 2 * MSS`.
+        congestion_control.inflate_cwnd(10 * mss_len);
+        let sacks = [
+            SackBlock::try_from(nth_segment_from(snd_una, mss, 1)).unwrap(),
+            SackBlock::try_from(nth_segment_from(snd_una, mss, 2)).unwrap(),
+            SackBlock::try_from(nth_segment_from(snd_una, mss, 3)).unwrap(),
+        ];
+        assert_eq!(
+            congestion_control.preprocess_ack(snd_una, snd_nxt, &sacks.into_iter().collect()),
+            Some(true)
+        );
+        assert_eq!(
+            congestion_control.on_dup_ack(snd_una, snd_nxt),
+            Some(LossRecoveryMode::SackRecovery)
+        );
+        congestion_control.inflate_cwnd(2 * mss_len);
+        let recovery_cwnd = congestion_control.inspect_cwnd().cwnd();
+        assert!(recovery_cwnd > 2 * mss_len);
+
+        // Step (4.3) / Rule 1 retransmission during `InRecovery` is clamped to
+        // 1 MSS regardless of `NewDataLimit`.
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una,
+                congestion_limit: mss_len,
+                congestion_window: recovery_cwnd,
+                loss_recovery: LossRecoverySegment::Yes {
+                    rearm_retransmit: true,
+                    mode: LossRecoveryMode::SackRecovery,
+                },
+            })
+        );
+        congestion_control.on_will_send_segment(mss_len);
+
+        // Rule 2 new-data transmission during `InRecovery` is also clamped to
+        // 1 MSS regardless of `NewDataLimit`.
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_nxt, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_nxt,
+                congestion_limit: mss_len,
+                congestion_window: recovery_cwnd,
+                loss_recovery: LossRecoverySegment::Yes {
+                    rearm_retransmit: false,
+                    mode: LossRecoveryMode::SackRecovery,
+                },
+            })
+        );
+
+        // After an RTO (`SackRecoveryState::PostRto`), `poll_send` respects
+        // `NewDataLimit` and rounds `available_window` down to a multiple of
+        // `mss` just like `NotInRecovery`.
+        let recovery_point = snd_nxt + mss_len;
+        congestion_control.on_retransmission_timeout(recovery_point);
+        congestion_control.inflate_cwnd(3 * mss_len);
+        let post_rto_cwnd = congestion_control.inspect_cwnd().cwnd();
+        assert!(post_rto_cwnd > 2 * mss_len);
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => post_rto_cwnd,
+        };
+        assert_eq!(
+            congestion_control.poll_send(snd_una, snd_una, snd_wnd, usize::MAX, new_data_limit),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: post_rto_cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+        congestion_control.on_will_send_segment(half_mss);
+        let expected_congestion_limit = match new_data_limit {
+            NewDataLimit::SingleMss => mss_len,
+            NewDataLimit::AvailableWindow => post_rto_cwnd - mss_len,
+        };
+        assert_eq!(
+            congestion_control.poll_send(
+                snd_una,
+                snd_una + half_mss,
+                snd_wnd,
+                usize::MAX,
+                new_data_limit,
+            ),
+            Some(CongestionControlSendOutcome {
+                next_seg: snd_una + half_mss,
+                congestion_limit: expected_congestion_limit,
+                congestion_window: post_rto_cwnd,
+                loss_recovery: LossRecoverySegment::No,
+            })
+        );
+    }
+
     #[test]
     fn no_recovery_before_reaching_threshold() {
         let mut congestion_control = CongestionControl::cubic_with_mss(MSS_1);
@@ -1334,7 +1656,15 @@ mod test {
         for i in 0..wnd_available {
             let snd_nxt = snd_nxt + i * u32::from(mss);
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg: snd_nxt,
                     congestion_limit: mss.into(),
@@ -1355,7 +1685,8 @@ mod test {
                 snd_nxt + (wnd_used + 1) * u32::from(mss),
                 snd_wnd,
                 available_bytes,
-                &scoreboard
+                &scoreboard,
+                NewDataLimit::SingleMss,
             ),
             None
         );
@@ -1407,7 +1738,15 @@ mod test {
         for i in 0..(lost_segments - 1).max(1) {
             let next_seg = snd_una + i * u32::from(mss);
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg,
                     congestion_limit: mss.into(),
@@ -1432,7 +1771,15 @@ mod test {
         }
         // Ran out of CWND.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
     }
@@ -1482,7 +1829,15 @@ mod test {
             let snd_wnd = WindowSize::from_u32(baseline + snd_wnd).unwrap();
             let available_bytes = usize::try_from(baseline + available_bytes).unwrap();
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 None
             );
             assert_eq!(recovery.recovery, SackRecoveryState::InRecovery(state_snapshot));
@@ -1493,7 +1848,15 @@ mod test {
         let available_bytes = usize::try_from(baseline).unwrap();
         for _ in 0..expect_send {
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg: snd_nxt,
                     congestion_limit: mss.into(),
@@ -1512,7 +1875,15 @@ mod test {
         let snd_wnd = WindowSize::MAX;
         let available_bytes = usize::MAX;
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
         assert_eq!(recovery.recovery, SackRecoveryState::InRecovery(state_snapshot));
@@ -1577,7 +1948,15 @@ mod test {
         // we set up our congestion window to stop only rule 3.
         for i in 0..first_lost_block {
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg: nth_segment_from(snd_una, mss, i).start,
                     congestion_limit: mss.into(),
@@ -1599,7 +1978,15 @@ mod test {
         for i in 0..expect_send {
             let next_seg = snd_una + (first_sacked_range.end + i) * u32::from(mss);
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg,
                     congestion_limit: mss.into(),
@@ -1621,7 +2008,15 @@ mod test {
         }
         // Ran out of CWND.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
     }
@@ -1672,7 +2067,15 @@ mod test {
         for i in 0..lost_segments {
             let next_seg = snd_una + i * u32::from(mss);
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg,
                     congestion_limit: mss.into(),
@@ -1696,7 +2099,15 @@ mod test {
         // Rule 4 should only hit after we receive an ACK past the first
         // RescueRxt value that was set.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
         // Acknowledge up to the sacked range, with one new sack block.
@@ -1713,7 +2124,15 @@ mod test {
         assert_eq!(recovery.recovery, SackRecoveryState::InRecovery(expect_recovery));
         // Rule 3 will hit once here because we have a single not lost segment.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: snd_una,
                 congestion_limit: mss.into(),
@@ -1731,7 +2150,15 @@ mod test {
         // Now we should hit Rule 4, as long as we have unacknowledged data.
         if right_edge_segments > 0 {
             assert_eq!(
-                recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+                recovery.poll_send(
+                    cwnd,
+                    snd_una,
+                    snd_nxt,
+                    snd_wnd,
+                    available_bytes,
+                    &scoreboard,
+                    NewDataLimit::SingleMss,
+                ),
                 Some(CongestionControlSendOutcome {
                     next_seg: snd_nxt - u32::from(mss),
                     congestion_limit: mss.into(),
@@ -1753,7 +2180,15 @@ mod test {
 
         // Once we've done the rescue it can't happen again.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
     }
@@ -1819,7 +2254,15 @@ mod test {
 
         // Hit Rule 1.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: snd_una,
                 congestion_limit: u32::from(mss),
@@ -1836,7 +2279,15 @@ mod test {
 
         // Hit Rule 2.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: snd_nxt,
                 congestion_limit: u32::from(mss),
@@ -1854,7 +2305,15 @@ mod test {
 
         // Hit Rule 3.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: nth_segment_from(snd_una, mss, first_sacked_range.end).start,
                 congestion_limit: u32::from(mss),
@@ -1873,7 +2332,15 @@ mod test {
 
         // Hit Rule 4.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: snd_nxt - u32::from(mss),
                 congestion_limit: u32::from(mss),
@@ -1892,7 +2359,15 @@ mod test {
 
         // Hit all the rules. Nothing to send even if we still have cwnd.
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
         assert!(cwnd.cwnd() - scoreboard.pipe() >= u32::from(mss));
@@ -1932,7 +2407,13 @@ mod test {
         // While in RTO held off state, we always send next data as if we were
         // not in recovery.
         assert_eq!(
-            congestion_control.poll_send(snd_una, snd_nxt, WindowSize::ZERO, 0),
+            congestion_control.poll_send(
+                snd_una,
+                snd_nxt,
+                WindowSize::ZERO,
+                0,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: snd_nxt,
                 congestion_limit: u32::from(mss),
@@ -2006,7 +2487,15 @@ mod test {
         let available_bytes = 0;
 
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: nth_segment_from(snd_una, mss, 100).start,
                 congestion_limit: mss.into(),
@@ -2018,7 +2507,15 @@ mod test {
             })
         );
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             Some(CongestionControlSendOutcome {
                 next_seg: nth_segment_from(snd_una, mss, 110).start,
                 congestion_limit: mss.into(),
@@ -2067,7 +2564,15 @@ mod test {
         let available_bytes = 0;
 
         assert_eq!(
-            recovery.poll_send(cwnd, snd_una, snd_nxt, snd_wnd, available_bytes, &scoreboard),
+            recovery.poll_send(
+                cwnd,
+                snd_una,
+                snd_nxt,
+                snd_wnd,
+                available_bytes,
+                &scoreboard,
+                NewDataLimit::SingleMss,
+            ),
             None
         );
     }
