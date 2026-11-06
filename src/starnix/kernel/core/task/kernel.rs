@@ -827,13 +827,18 @@ impl Kernel {
         let own_koid = fuchsia_runtime::process_self().koid().unwrap();
 
         log_info!("waiting for this to be the only process in the job");
+        let mut terminated_pids = HashSet::from([own_koid]);
         loop {
             let mut remaining_processes = kernel_job
                 .processes()
                 .unwrap()
                 .into_iter()
-                // Don't wait for ourselves to exit.
-                .filter(|pid| pid != &own_koid)
+                // Don't wait for ourselves or already-terminated processes to exit.
+                // In Zircon, a dying process asserts `ZX_PROCESS_TERMINATED` before removing
+                // itself from its parent job's process list (`ProcessDispatcher::FinishDeadTransition`),
+                // so `kernel_job.processes()` can briefly still return a process whose
+                // `PROCESS_TERMINATED` signal has already been awaited.
+                .filter(|pid| terminated_pids.insert(*pid))
                 .peekable();
             if remaining_processes.peek().is_none() {
                 log_info!("No stray Zircon processes.");
