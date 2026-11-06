@@ -55,9 +55,12 @@ class NavListener : public fuchsia::web::NavigationEventListener {
     if (nav_state.has_is_main_document_loaded()) {
       FX_LOGS(INFO) << "nav_state.is_main_document_loaded = "
                     << nav_state.is_main_document_loaded();
+      is_main_document_loaded_ = nav_state.is_main_document_loaded();
     }
     send_ack();
   }
+
+  bool is_main_document_loaded_ = false;
 };
 
 // Implements a simple web app, which responds to touch events.
@@ -94,6 +97,12 @@ class WebApp : public fuchsia::ui::app::ViewProvider {
       } else {
         FX_LOGS(INFO) << "Loaded about:blank";
       }
+    });
+
+    // Wait for navigation to finish loading "about:blank" before injecting JS,
+    // so the completing navigation cannot overwrite the injected document.
+    RunLoopUntil([&navigation_event_listener] {
+      return navigation_event_listener.is_main_document_loaded_;
     });
 
     FX_LOGS(INFO) << "Running javascript to inject html: " << web_client_config.html();

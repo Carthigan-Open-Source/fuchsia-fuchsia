@@ -86,8 +86,6 @@ source_set("semantics_integration_test_fixture") {
     "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_hlcpp",
     "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_hlcpp",
-    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
-    "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_hlcpp",
     "//sdk/fidl/fuchsia.process:fuchsia.process_hlcpp",
     "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
     "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_hlcpp",
@@ -160,7 +158,6 @@ fuchsia_test_package("web-semantics-test") {
     "//src/testing/fidl/intl_property_manager:intl_property_manager_component",
     "//src/ui/a11y/lib/semantics/tests/web_client:component",
     "//src/ui/a11y/lib/semantics/tests/web_client:web_client_default_config",
-    "//src/ui/bin/text:text_manager_comp",
   ]
   subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {

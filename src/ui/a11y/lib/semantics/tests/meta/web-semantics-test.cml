@@ -33,11 +33,6 @@
             to: "#realm_builder",
         },
         {
-            directory: "root-ssl-certificates",
-            from: "parent",
-            to: "#realm_builder",
-        },
-        {
             directory: "tzdata-icu",
             from: "parent",
             to: "#realm_builder",

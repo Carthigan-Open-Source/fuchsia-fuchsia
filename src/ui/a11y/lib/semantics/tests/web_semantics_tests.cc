@@ -104,9 +104,6 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
   static constexpr auto kFontsProvider = "fonts_provider";
   static constexpr auto kFontsProviderUrl = "#meta/font_provider_hermetic_for_test.cm";
 
-  static constexpr auto kTextManager = "text_manager";
-  static constexpr auto kTextManagerUrl = "#meta/text_manager.cm";
-
   static constexpr auto kIntl = "intl";
   static constexpr auto kIntlUrl = "#meta/intl_property_manager.cm";
 
@@ -133,7 +130,6 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
     // First, add all child components of this test suite.
     realm()->AddChild(kWebView, kWebViewUrl);
     realm()->AddChild(kFontsProvider, kFontsProviderUrl);
-    realm()->AddChild(kTextManager, kTextManagerUrl);
     realm()->AddChild(kIntl, kIntlUrl);
     realm()->AddChild(kMemoryPressureSignaler, kMemoryPressureSignalerUrl);
     realm()->AddChild(kNetstack, kNetstackUrl);
@@ -154,9 +150,6 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
                                         Directory{.name = "config-data"}},
                        .source = ParentRef(),
                        .targets = {ChildRef{kFontsProvider}}});
-    realm()->AddRoute({.capabilities = {Protocol{fuchsia::ui::input::ImeService::Name_}},
-                       .source = ChildRef{kTextManager},
-                       .targets = {ChildRef{kWebView}}});
     realm()->AddRoute({.capabilities = {Protocol{fuchsia::memorypressure::Provider::Name_}},
                        .source = ChildRef{kMemoryPressureSignaler},
                        .targets = {ChildRef{kWebView}}});
@@ -166,7 +159,8 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
     realm()->AddRoute({.capabilities = {Protocol{fuchsia::kernel::VmexResource::Name_},
                                         Protocol{fuchsia::logger::LogSink::Name_},
                                         Protocol{fuchsia::ui::composition::Allocator::Name_},
-                                        Protocol{fuchsia::ui::composition::Flatland::Name_}},
+                                        Protocol{fuchsia::ui::composition::Flatland::Name_},
+                                        Protocol{fuchsia::ui::input::ImeService::Name_}},
                        .source = ParentRef(),
                        .targets = {ChildRef{kWebView}}});
     realm()->AddRoute({.capabilities = {Protocol{fuchsia::web::ContextProvider::Name_}},
@@ -174,7 +168,7 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
                        .targets = {ChildRef{kWebView}}});
     realm()->AddRoute({.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
                        .source = ParentRef(),
-                       .targets = {ChildRef{kFontsProvider}, ChildRef{kWebContextProvider}}});
+                       .targets = {ChildRef{kWebContextProvider}}});
     realm()->AddRoute(
         {.capabilities = {Protocol{fuchsia::metrics::MetricEventLoggerFactory::Name_}},
          .source = ChildRef{kFakeCobalt},
@@ -201,10 +195,6 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
     realm()->AddRoute({.capabilities =
                            {
                                Directory{
-                                   .name = "root-ssl-certificates",
-                                   .type = fuchsia::component::decl::DependencyType::STRONG,
-                               },
-                               Directory{
                                    .name = "tzdata-icu",
                                    .type = fuchsia::component::decl::DependencyType::STRONG,
                                },
@@ -226,15 +216,15 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
     realm()->InitMutableConfigToEmpty(kWebView);
     realm()->SetConfigValue(kWebView, "html", HtmlForTestCase());
 
-    FX_LOGS(INFO) << "OVerrode html config";
+    FX_LOGS(INFO) << "Overrode html config";
   }
 
   void SetUp() override {
     SemanticsIntegrationTestV2::SetUp();
 
-    SetupScene();
-
     view_manager()->SetSemanticsEnabled(true);
+
+    SetupScene();
 
     FX_LOGS(INFO) << "Wait for root node";
     RunLoopUntil([this] {
@@ -243,14 +233,17 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
     });
   }
 
-  bool NodeExistsWithLabel(std::string label) {
+  const Node* FindNodeWithLabel(std::string label) {
     auto root = view_manager()->GetSemanticNode(view_ref_koid(), 0u);
     if (!root) {
-      return false;
+      return nullptr;
     }
 
-    auto node = FindNodeWithLabel(root, view_ref_koid(), label);
-    return node != nullptr;
+    return SemanticsIntegrationTestV2::FindNodeWithLabel(root, view_ref_koid(), std::move(label));
+  }
+
+  bool NodeExistsWithLabel(std::string label) {
+    return FindNodeWithLabel(std::move(label)) != nullptr;
   }
 
   void RunLoopUntilNodeExistsWithLabel(std::string label) {
@@ -295,11 +288,9 @@ TEST_F(StaticHtmlTest, HitTesting) {
   WaitForScaleFactor();
   FX_LOGS(INFO) << "Received scale factor";
 
-  auto root = view_manager()->GetSemanticNode(view_ref_koid(), 0u);
-
   // Hit test the plain text
   RunLoopUntilNodeExistsWithLabel("Paragraph");
-  auto node = FindNodeWithLabel(root, view_ref_koid(), "Paragraph");
+  auto node = FindNodeWithLabel("Paragraph");
   ASSERT_TRUE(node);
   auto hit_node = HitTest(
       view_ref_koid(), CalculateCenterOfSemanticNodeBoundingBoxCoordinate(view_ref_koid(), node));
@@ -308,7 +299,7 @@ TEST_F(StaticHtmlTest, HitTesting) {
 
   // Hit test the button
   RunLoopUntilNodeExistsWithLabel("Button");
-  node = FindNodeWithLabel(root, view_ref_koid(), "Button");
+  node = FindNodeWithLabel("Button");
   ASSERT_TRUE(node);
   hit_node = HitTest(view_ref_koid(),
                      CalculateCenterOfSemanticNodeBoundingBoxCoordinate(view_ref_koid(), node));
@@ -331,8 +322,7 @@ TEST_F(DynamicHtmlTest, PerformAction) {
   EXPECT_FALSE(NodeExistsWithLabel("1"));
 
   // Trigger the button's default action
-  auto root = view_manager()->GetSemanticNode(view_ref_koid(), 0u);
-  auto node = FindNodeWithLabel(root, view_ref_koid(), "Increment");
+  auto node = FindNodeWithLabel("Increment");
   ASSERT_TRUE(node);
   EXPECT_TRUE(node->has_role() && node->role() == fuchsia::accessibility::semantics::Role::BUTTON);
   bool callback_handled = PerformAccessibilityAction(
@@ -355,11 +345,9 @@ TEST_F(ScrollingHtmlTest, ScrollToMakeVisible) {
   WaitForScaleFactor();
   FX_LOGS(INFO) << "Received scale factor";
 
-  auto root = view_manager()->GetSemanticNode(view_ref_koid(), 0u);
-
   // The offscreen node should be off-screen.
   RunLoopUntilNodeExistsWithLabel("offscreen node");
-  auto node = FindNodeWithLabel(root, view_ref_koid(), "offscreen node");
+  auto node = FindNodeWithLabel("offscreen node");
   ASSERT_TRUE(node);
 
   bool callback_handled = PerformAccessibilityAction(
@@ -372,7 +360,7 @@ TEST_F(ScrollingHtmlTest, ScrollToMakeVisible) {
   // more clearly written as waiting for notification of an update then checking the tree.
   RunLoopUntil([this /*&node_corner*/] {
     auto root = view_manager()->GetSemanticNode(view_ref_koid(), 0u);
-    return root->has_states() && root->states().has_viewport_offset() &&
+    return root && root->has_states() && root->states().has_viewport_offset() &&
            root->states().viewport_offset().y != 0;
   });
 }

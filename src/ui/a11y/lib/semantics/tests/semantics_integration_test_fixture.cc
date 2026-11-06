@@ -10,8 +10,6 @@
 #include <fuchsia/intl/cpp/fidl.h>
 #include <fuchsia/kernel/cpp/fidl.h>
 #include <fuchsia/memorypressure/cpp/fidl.h>
-#include <fuchsia/net/interfaces/cpp/fidl.h>
-#include <fuchsia/posix/socket/cpp/fidl.h>
 #include <fuchsia/process/cpp/fidl.h>
 #include <fuchsia/scheduler/cpp/fidl.h>
 #include <fuchsia/sysmem/cpp/fidl.h>
@@ -72,14 +70,11 @@ void SemanticsIntegrationTestV2::SetUp() {
   config.use_scene_owner = true;
   config.accessibility_owner = ui_testing::UITestRealm::AccessibilityOwnerType::FAKE;
   config.ui_to_client_services = {fuchsia::ui::composition::Allocator::Name_,
-                                  fuchsia::ui::composition::Flatland::Name_};
+                                  fuchsia::ui::composition::Flatland::Name_,
+                                  fuchsia::ui::input::ImeService::Name_};
   config.passthrough_capabilities = {
       Protocol{fuchsia::kernel::VmexResource::Name_},
       Protocol{fuchsia::process::Launcher::Name_},
-      Directory{
-          .name = "root-ssl-certificates",
-          .type = fuchsia::component::decl::DependencyType::STRONG,
-      },
   };
   ui_test_manager_.emplace(config);
 
