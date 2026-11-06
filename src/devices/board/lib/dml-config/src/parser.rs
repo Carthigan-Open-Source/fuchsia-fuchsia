@@ -2,17 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{AggregateEntry, BoardConfig, Device, Iommu, IommuType, ResourceEntry};
+use crate::{AggregateEntry, BoardConfig, Device, ResourceEntry};
 use anyhow::{Context, anyhow, bail};
-use fdf_fidl::DriverChannel;
+#[cfg(not(target_os = "fuchsia"))]
+use fidl_fuchsia_driver_framework_common as fdf_framework;
 use fidl_fuchsia_driver_metadata_common as fdr;
+#[cfg(not(target_os = "fuchsia"))]
+use fidl_fuchsia_hardware_platform_bus_common as fpbus;
+#[cfg(not(target_os = "fuchsia"))]
+use fidl_fuchsia_hardware_power_common as fpower;
+#[cfg(target_os = "fuchsia")]
 use fidl_next_fuchsia_driver_framework as fdf_framework;
+#[cfg(target_os = "fuchsia")]
 use fidl_next_fuchsia_hardware_platform_bus as fpbus;
+#[cfg(target_os = "fuchsia")]
 use fidl_next_fuchsia_hardware_power as fpower;
-use futures::future::try_join_all;
 use phf;
 use std::collections::{HashMap, HashSet};
-use zx;
+
+#[cfg(target_os = "fuchsia")]
+pub use fuchsia::*;
 
 pub const BIND_PROTOCOL_DEVICE: u32 = 85; // 0x55
 pub const BIND_PLATFORM_DEV_VID_GENERIC: u32 = 0;
@@ -158,6 +167,13 @@ pub struct ServiceBindConfig {
     pub bind_id: bool,
 }
 
+/// Service bind config for singleton services whose provider node does not set a `fuchsia.ID`
+/// property (`bind_id: false`).
+///
+/// Note: [`generate_parent_spec_generic`] falls back to [`DEFAULT_ID_SERVICE_BIND_CONFIG`]
+/// (`bind_id: true`) when a service is not in `parser_config.service_configs` or
+/// [`STANDARD_SERVICE_CONFIGS`], so boards must explicitly map ID-less services to
+/// [`DEFAULT_SERVICE_BIND_CONFIG`].
 pub const DEFAULT_SERVICE_BIND_CONFIG: ServiceBindConfig = ServiceBindConfig {
     transport: TransportType::Zircon,
     rules: &[],
@@ -165,6 +181,8 @@ pub const DEFAULT_SERVICE_BIND_CONFIG: ServiceBindConfig = ServiceBindConfig {
     bind_id: false,
 };
 
+/// Default fallback service bind config used when a service is not listed in
+/// `parser_config.service_configs` or [`STANDARD_SERVICE_CONFIGS`] (`bind_id: true`).
 pub const DEFAULT_ID_SERVICE_BIND_CONFIG: ServiceBindConfig =
     ServiceBindConfig { bind_id: true, ..DEFAULT_SERVICE_BIND_CONFIG };
 
@@ -463,7 +481,7 @@ pub fn generate_parent_spec_generic(
 }
 
 /// A device ready to publish: its name, its composite node spec, and its platform bus node.
-type PreparedDevice = (String, Option<fdf_framework::CompositeNodeSpec>, Option<fpbus::Node>);
+pub type PreparedDevice = (String, Option<fdf_framework::CompositeNodeSpec>, Option<fpbus::Node>);
 
 /// Returns the indices of `devices` in the order they should be published.
 ///
@@ -499,7 +517,19 @@ fn publish_order(devices: &[Device], providers_by_device: &[Vec<usize>]) -> Vec<
     order
 }
 
-fn prepare_dml_devices(
+/// Computes a deterministic non-zero 32-bit FNV-1a instance ID from a device's name so that
+/// adding, removing, or reordering devices in board DML shards does not shift other devices'
+/// `BIND_PLATFORM_DEV_INSTANCE_ID` values.
+pub fn compute_instance_id(name: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for byte in name.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    hash.max(1)
+}
+
+pub fn prepare_dml_devices(
     config: &BoardConfig,
     parser_config: &DmlParserConfig,
     driver_metadata: Option<&DriverSpecificMetadata>,
@@ -546,6 +576,12 @@ fn prepare_dml_devices(
             aggregates_by_node.entry(node_name).or_default().push((agg, res));
         }
     }
+    // Sort each node's aggregate entries by `(provider, service)` (stable sort preserves the
+    // relative order of offers from the same provider and service) so that adding an offer in an
+    // earlier shard does not reorder `CompositeNodeSpec.parents2` on unrelated devices.
+    for list in aggregates_by_node.values_mut() {
+        list.sort_by_key(|(agg, _)| (agg.provider.as_deref(), agg.service.as_deref()));
+    }
 
     let mut prepared_devices: Vec<Option<PreparedDevice>> = devices.iter().map(|_| None).collect();
     let mut providers_by_device = vec![Vec::new(); devices.len()];
@@ -558,7 +594,7 @@ fn prepare_dml_devices(
         if dev.disabled.unwrap_or(false) {
             log::info!("Publishing disabled DML device '{}' due to runtime override", dev_name);
         }
-        let instance_id = idx as u32 + 1;
+        let instance_id = compute_instance_id(dev_name);
         let mut node = fpbus::Node {
             name: dev.name.clone(),
             vid: Some(0),
@@ -819,64 +855,6 @@ fn prepare_dml_devices(
     Ok(order.into_iter().filter_map(|idx| prepared_devices[idx].take()).collect())
 }
 
-pub async fn publish_dml_devices(
-    pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
-    composite_manager: &fidl_next::Client<fdf_framework::CompositeNodeManager, zx::Channel>,
-    config: &BoardConfig,
-    parser_config: &DmlParserConfig,
-    driver_metadata: Option<&DriverSpecificMetadata>,
-    driver_power_configs: Option<&DriverSpecificPowerConfigs>,
-    enabled_nodes: &[String],
-) -> anyhow::Result<()> {
-    register_iommus(pbus, config.iommus.as_deref()).await.context("Failed to register IOMMUs")?;
-
-    let prepared_devices = prepare_dml_devices(
-        config,
-        parser_config,
-        driver_metadata,
-        driver_power_configs,
-        enabled_nodes,
-    )?;
-
-    let mut spec_futures = Vec::with_capacity(prepared_devices.len());
-    let mut node_futures = Vec::with_capacity(prepared_devices.len());
-
-    for (dev_name, spec_opt, node_opt) in prepared_devices {
-        if let Some(spec) = spec_opt {
-            let dev_name = dev_name.clone();
-            spec_futures.push(async move {
-                log::debug!(
-                    "DML-CONFIG: Adding composite spec: name={:?}, parents2={:?}",
-                    spec.name,
-                    spec.parents2
-                );
-                composite_manager
-                    .add_spec_with(spec)
-                    .await
-                    .with_context(|| format!("AddSpec request failed for {dev_name}"))?
-                    .map_err(|e| anyhow!("AddSpec failed for {dev_name}: {e:?}"))?;
-                Ok::<(), anyhow::Error>(())
-            });
-        }
-
-        if let Some(node) = node_opt {
-            node_futures.push(async move {
-                log::debug!("DML-CONFIG: Adding node: {}", dev_name);
-                pbus.node_add(node)
-                    .await
-                    .with_context(|| format!("NodeAdd request failed for {dev_name}"))?
-                    .with_context(|| format!("NodeAdd failed for {dev_name}"))?;
-                Ok::<(), anyhow::Error>(())
-            });
-        }
-    }
-
-    try_join_all(spec_futures).await?;
-    try_join_all(node_futures).await?;
-
-    Ok(())
-}
-
 /// Generates composite parent specifications for distinct userspace interrupt controllers
 /// referenced by a device's interrupts, in first-reference order.
 fn generate_interrupt_controller_parents(
@@ -899,46 +877,116 @@ fn generate_interrupt_controller_parents(
         .collect()
 }
 
-/// Registers `iommus` with the `pbus`.
-async fn register_iommus(
-    pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
-    iommus: Option<&[Iommu]>,
-) -> anyhow::Result<()> {
-    let Some(iommus) = iommus else {
-        return Ok(());
-    };
+#[cfg(target_os = "fuchsia")]
+mod fuchsia {
+    use super::*;
+    use crate::{Iommu, IommuType};
+    use fdf_fidl::DriverChannel;
+    use futures::future::try_join_all;
+    use zx;
 
-    let futures = iommus
-        .iter()
-        .map(|iommu| {
-            let iommu_name = iommu.name.as_deref().unwrap_or("unnamed");
-            let iommu_id = iommu.id.with_context(|| format!("IOMMU {iommu_name:?} missing id"))?;
-            let fpbus_iommu = match &iommu.iommu_type {
-                Some(IommuType::ArmSmmu(arm_smmu)) => {
-                    fpbus::Iommu::ArmSmmu(fpbus::ArmSmmu { base_address: arm_smmu.base_address })
-                }
-                Some(IommuType::StubIommu(_)) | None => fpbus::Iommu::StubIommu(()),
-                _ => {
-                    bail!("Unsupported IOMMU type for IOMMU {iommu_name:?}");
-                }
-            };
-            let future = async move {
-                log::info!("Registering IOMMU '{iommu_name}' (id: {iommu_id})");
-                pbus.register_iommu(iommu_id, &fpbus_iommu)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to send RegisterIommu FIDL request for IOMMU {iommu_name:?}"
-                        )
-                    })?
-                    .with_context(|| format!("Failed to register IOMMU {iommu_name:?}"))?;
-                Ok::<(), anyhow::Error>(())
-            };
-            Ok(future)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    try_join_all(futures).await?;
-    Ok(())
+    pub async fn publish_dml_devices(
+        pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
+        composite_manager: &fidl_next::Client<fdf_framework::CompositeNodeManager, zx::Channel>,
+        config: &BoardConfig,
+        parser_config: &DmlParserConfig,
+        driver_metadata: Option<&DriverSpecificMetadata>,
+        driver_power_configs: Option<&DriverSpecificPowerConfigs>,
+        enabled_nodes: &[String],
+    ) -> anyhow::Result<()> {
+        register_iommus(pbus, config.iommus.as_deref())
+            .await
+            .context("Failed to register IOMMUs")?;
+
+        let prepared_devices = prepare_dml_devices(
+            config,
+            parser_config,
+            driver_metadata,
+            driver_power_configs,
+            enabled_nodes,
+        )?;
+
+        let mut spec_futures = Vec::with_capacity(prepared_devices.len());
+        let mut node_futures = Vec::with_capacity(prepared_devices.len());
+
+        for (dev_name, spec_opt, node_opt) in prepared_devices {
+            if let Some(spec) = spec_opt {
+                let dev_name = dev_name.clone();
+                spec_futures.push(async move {
+                    log::debug!(
+                        "DML-CONFIG: Adding composite spec: name={:?}, parents2={:?}",
+                        spec.name,
+                        spec.parents2
+                    );
+                    composite_manager
+                        .add_spec_with(spec)
+                        .await
+                        .with_context(|| format!("AddSpec request failed for {dev_name}"))?
+                        .map_err(|e| anyhow!("AddSpec failed for {dev_name}: {e:?}"))?;
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+
+            if let Some(node) = node_opt {
+                node_futures.push(async move {
+                    log::debug!("DML-CONFIG: Adding node: {}", dev_name);
+                    pbus.node_add(node)
+                        .await
+                        .with_context(|| format!("NodeAdd request failed for {dev_name}"))?
+                        .with_context(|| format!("NodeAdd failed for {dev_name}"))?;
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+        }
+
+        try_join_all(spec_futures).await?;
+        try_join_all(node_futures).await?;
+
+        Ok(())
+    }
+
+    /// Registers `iommus` with the `pbus`.
+    async fn register_iommus(
+        pbus: &fidl_next::Client<fpbus::PlatformBus, DriverChannel>,
+        iommus: Option<&[Iommu]>,
+    ) -> anyhow::Result<()> {
+        let Some(iommus) = iommus else {
+            return Ok(());
+        };
+
+        let futures = iommus
+            .iter()
+            .map(|iommu| {
+                let iommu_name = iommu.name.as_deref().unwrap_or("unnamed");
+                let iommu_id =
+                    iommu.id.with_context(|| format!("IOMMU {iommu_name:?} missing id"))?;
+                let fpbus_iommu = match &iommu.iommu_type {
+                    Some(IommuType::ArmSmmu(arm_smmu)) => fpbus::Iommu::ArmSmmu(fpbus::ArmSmmu {
+                        base_address: arm_smmu.base_address,
+                    }),
+                    Some(IommuType::StubIommu(_)) | None => fpbus::Iommu::StubIommu(()),
+                    _ => {
+                        bail!("Unsupported IOMMU type for IOMMU {iommu_name:?}");
+                    }
+                };
+                let future = async move {
+                    log::info!("Registering IOMMU '{iommu_name}' (id: {iommu_id})");
+                    pbus.register_iommu(iommu_id, &fpbus_iommu)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Failed to send RegisterIommu FIDL request for IOMMU {iommu_name:?}"
+                            )
+                        })?
+                        .with_context(|| format!("Failed to register IOMMU {iommu_name:?}"))?;
+                    Ok::<(), anyhow::Error>(())
+                };
+                Ok(future)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        try_join_all(futures).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1210,11 +1258,11 @@ mod tests {
 
         assert_eq!(prepared.len(), 2);
 
-        // First device: gpio-controller (idx 0 -> instance_id 1)
+        // First device: gpio-controller
         let (name0, spec0_opt, node0_opt) = &prepared[0];
         assert_eq!(name0, "gpio-controller");
         let node0 = node0_opt.as_ref().expect("should have node");
-        assert_eq!(node0.instance_id, Some(1));
+        assert_eq!(node0.instance_id, Some(compute_instance_id("gpio-controller")));
         assert_eq!(node0.interrupt_controller_id, Some(290));
         let mmios0 = node0.mmio.as_ref().expect("should have mmio");
         assert_eq!(mmios0.len(), 1);
@@ -1223,11 +1271,11 @@ mod tests {
         let spec0 = spec0_opt.as_ref().expect("should have spec");
         assert_eq!(spec0.parents2.as_ref().expect("should have parents").len(), 1);
 
-        // Second device: consumer-dev (idx 2 -> instance_id 3, since idx 1 was disabled)
+        // Second device: consumer-dev (idx 1 was disabled)
         let (name1, spec1_opt, node1_opt) = &prepared[1];
         assert_eq!(name1, "consumer-dev");
         let node1 = node1_opt.as_ref().expect("should have node");
-        assert_eq!(node1.instance_id, Some(3));
+        assert_eq!(node1.instance_id, Some(compute_instance_id("consumer-dev")));
         let mmios1 = node1.mmio.as_ref().expect("should have mmio");
         assert_eq!(mmios1.len(), 1);
         assert_eq!(mmios1[0].base, Some(0x2000));
@@ -1243,13 +1291,16 @@ mod tests {
         let spec1 = spec1_opt.as_ref().expect("should have spec");
         let parents1 = spec1.parents2.as_ref().expect("should have parents");
         // Expected parents:
-        // 0: primary pdev parent (instance_id = 3)
+        // 0: primary pdev parent
         // 1: gpio-reset aggregate parent (with CONTROLLER_ID = 42 and ID = 7; disabled-dev offer skipped)
         // 2: interrupt-controller-0 parent (ID = 290)
         assert_eq!(parents1.len(), 3);
         assert!(parents1[0].bind_rules.iter().any(|r| {
             r.key == "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID"
-                && r.values == vec![fdf_framework::NodePropertyValue::IntValue(3)]
+                && r.values
+                    == vec![fdf_framework::NodePropertyValue::IntValue(compute_instance_id(
+                        "consumer-dev",
+                    ))]
         }));
         assert!(parents1[1].properties.iter().any(|p| {
             p.key == "fuchsia.NAME"
@@ -1346,7 +1397,7 @@ mod tests {
         let names: Vec<&str> = prepared.iter().map(|(name, _, _)| name.as_str()).collect();
         assert_eq!(names, ["cycle", "gpio", "irq-ctrl", "storage", "usb", "low"]);
 
-        // Reordering must not change the instance IDs, which are based on config order.
+        // Reordering must not change the instance IDs, which are hashed from device names.
         let instance_id = |name: &str| {
             prepared
                 .iter()
@@ -1354,8 +1405,8 @@ mod tests {
                 .and_then(|(_, _, node)| node.as_ref())
                 .and_then(|node| node.instance_id)
         };
-        assert_eq!(instance_id("low"), Some(1));
-        assert_eq!(instance_id("storage"), Some(2));
-        assert_eq!(instance_id("usb"), Some(6));
+        assert_eq!(instance_id("low"), Some(compute_instance_id("low")));
+        assert_eq!(instance_id("storage"), Some(compute_instance_id("storage")));
+        assert_eq!(instance_id("usb"), Some(compute_instance_id("usb")));
     }
 }

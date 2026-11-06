@@ -216,7 +216,7 @@ pub struct DmlOffer {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(flatten, default)]
-    pub extra: HashMap<String, Value>,
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -257,7 +257,7 @@ pub struct DriverMetadataSchemaDef {
     #[serde(default)]
     pub schema: Option<Value>,
     #[serde(flatten, default)]
-    pub extra: HashMap<String, Value>,
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl DriverMetadataSchemaDef {

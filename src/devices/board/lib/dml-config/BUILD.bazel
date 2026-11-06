@@ -5,7 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,6 +22,7 @@ fidl_library(
 rustc_library(
     name = "dml-config",
     srcs = [
+        "src/dump.rs",
         "src/lib.rs",
         "src/parser.rs",
     ],
@@ -34,7 +35,10 @@ rustc_library(
     deps = [
         ":fuchsia.board.dml.config_rust_common",
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
+        "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:phf",
     ] + select({
         "@platforms//os:fuchsia": [
             # This target is only built on host in Bazel (via
@@ -55,11 +59,29 @@ rustc_library(
             "//sdk/rust/zx",
             "//src/lib/fidl/rust_next/fidl_next",
             "//third_party/rust_crates/vendor:futures",
-            "//third_party/rust_crates/vendor:log",
-            "//third_party/rust_crates/vendor:phf",
         ],
-        "//conditions:default": [],
+        "//conditions:default": [
+            "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_common",
+            "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust_common",
+            "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_rust_common",
+        ],
     }),
+)
+
+rustc_binary(
+    name = "dml-dump-parsed",
+    srcs = ["src/dump_main.rs"],
+    crate_root = "src/dump_main.rs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/devices:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":dml-config",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
 )
 
 # @bazel2gn:skip

@@ -347,7 +347,7 @@ fn extract_offer_config_val(offer: &DmlOffer) -> Value {
             return props.clone();
         }
         if !meta.extra.is_empty() {
-            return Value::Object(meta.extra.clone().into_iter().collect());
+            return Value::Object(meta.extra.clone());
         }
         return Value::Object(serde_json::Map::new());
     }
@@ -355,7 +355,7 @@ fn extract_offer_config_val(offer: &DmlOffer) -> Value {
         return props.clone();
     }
     if !offer.extra.is_empty() {
-        return Value::Object(offer.extra.clone().into_iter().collect());
+        return Value::Object(offer.extra.clone());
     }
     Value::Object(serde_json::Map::new())
 }

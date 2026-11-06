@@ -211,7 +211,7 @@ pub fn is_device_disabled(dev: &Device, enabled_nodes: &[String]) -> bool {
 #[cfg(target_os = "fuchsia")]
 pub use board_structured_config::Config as StructuredConfig;
 
-#[cfg(target_os = "fuchsia")]
+pub mod dump;
 pub mod parser;
 
 #[cfg(test)]
