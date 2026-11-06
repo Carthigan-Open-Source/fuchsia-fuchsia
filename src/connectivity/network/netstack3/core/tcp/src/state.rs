@@ -1697,6 +1697,26 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         }: &SocketOptions,
         gso: Gso,
     ) -> Option<TxSegment<S::Payload<'_>>> {
+        let BufferLimits { capacity: _, len: readable_bytes } = self.buffer.limits();
+        let (zero_window_probe, override_sws) = match self.poll_timers(
+            now,
+            fin_queued,
+            readable_bytes,
+            keep_alive,
+            user_timeout,
+            counters,
+        ) {
+            PollTimersOutcome::SendKeepAlive => {
+                // Per RFC 9293 Section 3.8.4:
+                //   Such a segment generally contains SEG.SEQ = SND.NXT-1
+                return Some(TxSegment::without_gso(rcv.make_ack(self.max - 1, now)));
+            }
+            PollTimersOutcome::WaitForZeroWindowProbe => return None,
+            PollTimersOutcome::Proceed { zero_window_probe, override_sws } => {
+                (zero_window_probe, override_sws)
+            }
+        };
+
         let Self {
             nxt: snd_nxt,
             max: snd_max,
@@ -1714,95 +1734,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             wnd_max: snd_wnd_max,
             last_data_sent,
         } = self;
-        let BufferLimits { capacity: _, len: readable_bytes } = buffer.limits();
         let mss = congestion_control.mss();
-        let mut zero_window_probe = false;
-        let mut override_sws = false;
-
-        match timer {
-            Some(SendTimer::Retrans(retrans_timer)) => {
-                if retrans_timer.at <= now {
-                    // Per https://tools.ietf.org/html/rfc6298#section-5:
-                    //   (5.4) Retransmit the earliest segment that has not
-                    //         been acknowledged by the TCP receiver.
-                    //   (5.5) The host MUST set RTO <- RTO * 2 ("back off
-                    //         the timer").  The maximum value discussed in
-                    //         (2.5) above may be used to provide an upper
-                    //         bound to this doubling operation.
-                    //   (5.6) Start the retransmission timer, such that it
-                    //         expires after RTO seconds (for the value of
-                    //         RTO after the doubling operation outlined in
-                    //         5.5).
-
-                    // NB: congestion control needs to know the value of SND.NXT
-                    // before we rewind it.
-                    congestion_control.on_retransmission_timeout(*snd_nxt);
-                    *snd_nxt = *snd_una;
-                    retrans_timer.backoff(now);
-                    counters.increment(|c| &c.timeouts);
-                }
-            }
-            Some(SendTimer::ZeroWindowProbe(retrans_timer)) => {
-                debug_assert!(readable_bytes > 0 || fin_queued);
-                if retrans_timer.at <= now {
-                    zero_window_probe = true;
-                    *snd_nxt = *snd_una;
-                    // Per RFC 9293 Section 3.8.6.1:
-                    //   [...] SHOULD increase exponentially the interval
-                    //   between successive probes.
-                    retrans_timer.backoff(now);
-                }
-            }
-            Some(SendTimer::KeepAlive(keep_alive_timer)) => {
-                // Per RFC 9293 Section 3.8.4:
-                //   Keep-alive packets MUST only be sent when no sent data is
-                //   outstanding, and no data or acknowledgment packets have
-                //   been received for the connection within an interval.
-                if keep_alive.enabled && !fin_queued && readable_bytes == 0 {
-                    if keep_alive_timer.poll_send(now, keep_alive, user_timeout) {
-                        // Per RFC 9293 Section 3.8.4:
-                        //   Such a segment generally contains SEG.SEQ = SND.NXT-1
-                        return Some(TxSegment::without_gso(rcv.make_ack(*snd_max - 1, now)));
-                    }
-                } else {
-                    log::debug!("resetting the keep alive timer");
-                    *timer = None;
-                }
-            }
-            Some(SendTimer::SWSProbe { at }) => {
-                if *at <= now {
-                    override_sws = true;
-                    *timer = None;
-                }
-            }
-            None => {}
-        };
-
-        // If there's an empty advertised window but we want to send data, we
-        // need to start Zero Window Probing, overwriting any previous timer.
-        if *snd_wnd == WindowSize::ZERO && readable_bytes > 0 {
-            match timer {
-                Some(SendTimer::ZeroWindowProbe(_)) => {}
-                _ => {
-                    *timer = Some(SendTimer::ZeroWindowProbe(RetransTimer::new(
-                        now,
-                        rtt_estimator.rto(),
-                        *user_timeout,
-                        DEFAULT_MAX_RETRIES,
-                    )));
-
-                    // RFC 9293 3.8.6.1:
-                    //   The transmitting host SHOULD send the first zero-window
-                    //   probe when a zero window has existed for the
-                    //   retransmission timeout period (SHLD-29)
-                    //
-                    // We'll only end up here if the peer sent a zero window
-                    // advertisement. In that case, we have not yet waited, and
-                    // so should immedaitely return.
-                    return None;
-                }
-            }
-        }
 
         // TODO(https://fxbug.dev/565891068): Support GSO in SendInner::poll_send.
         assert_eq!(gso, Gso::Disabled);
@@ -2334,10 +2266,136 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         ShouldRetransmit::Yes
     }
 
+    /// Polls active send timers and arms initial zero-window probing if needed.
+    fn poll_timers(
+        &mut self,
+        now: I,
+        fin_queued: bool,
+        readable_bytes: usize,
+        keep_alive: &KeepAlive,
+        user_timeout: &Option<NonZeroDuration>,
+        counters: &TcpCountersRefs<'_>,
+    ) -> PollTimersOutcome {
+        let Self {
+            nxt: snd_nxt,
+            max: _,
+            una: snd_una,
+            wnd: snd_wnd,
+            buffer: _,
+            wl1: _,
+            wl2: _,
+            last_push: _,
+            rtt_sampler: _,
+            rtt_estimator,
+            timer,
+            congestion_control,
+            wnd_scale: _,
+            wnd_max: _,
+            last_data_sent: _,
+        } = self;
+        let mut zero_window_probe = false;
+        let mut override_sws = false;
+
+        match timer {
+            Some(SendTimer::Retrans(retrans_timer)) => {
+                if retrans_timer.at <= now {
+                    // Per https://tools.ietf.org/html/rfc6298#section-5:
+                    //   (5.4) Retransmit the earliest segment that has not
+                    //         been acknowledged by the TCP receiver.
+                    //   (5.5) The host MUST set RTO <- RTO * 2 ("back off
+                    //         the timer").  The maximum value discussed in
+                    //         (2.5) above may be used to provide an upper
+                    //         bound to this doubling operation.
+                    //   (5.6) Start the retransmission timer, such that it
+                    //         expires after RTO seconds (for the value of
+                    //         RTO after the doubling operation outlined in
+                    //         5.5).
+
+                    // NB: congestion control needs to know the value of SND.NXT
+                    // before we rewind it.
+                    congestion_control.on_retransmission_timeout(*snd_nxt);
+                    *snd_nxt = *snd_una;
+                    retrans_timer.backoff(now);
+                    counters.increment(|c| &c.timeouts);
+                }
+            }
+            Some(SendTimer::ZeroWindowProbe(retrans_timer)) => {
+                debug_assert!(readable_bytes > 0 || fin_queued);
+                if retrans_timer.at <= now {
+                    zero_window_probe = true;
+                    *snd_nxt = *snd_una;
+                    // Per RFC 9293 Section 3.8.6.1:
+                    //   [...] SHOULD increase exponentially the interval
+                    //   between successive probes.
+                    retrans_timer.backoff(now);
+                }
+            }
+            Some(SendTimer::KeepAlive(keep_alive_timer)) => {
+                // Per RFC 9293 Section 3.8.4:
+                //   Keep-alive packets MUST only be sent when no sent data is
+                //   outstanding, and no data or acknowledgment packets have
+                //   been received for the connection within an interval.
+                if keep_alive.enabled && !fin_queued && readable_bytes == 0 {
+                    if keep_alive_timer.poll_send(now, keep_alive, user_timeout) {
+                        return PollTimersOutcome::SendKeepAlive;
+                    }
+                } else {
+                    log::debug!("resetting the keep alive timer");
+                    *timer = None;
+                }
+            }
+            Some(SendTimer::SWSProbe { at }) => {
+                if *at <= now {
+                    override_sws = true;
+                    *timer = None;
+                }
+            }
+            None => {}
+        }
+
+        // If there's an empty advertised window but we want to send data, we
+        // need to start Zero Window Probing, overwriting any previous timer.
+        if *snd_wnd == WindowSize::ZERO && readable_bytes > 0 {
+            match timer {
+                Some(SendTimer::ZeroWindowProbe(_)) => {}
+                _ => {
+                    *timer = Some(SendTimer::ZeroWindowProbe(RetransTimer::new(
+                        now,
+                        rtt_estimator.rto(),
+                        *user_timeout,
+                        DEFAULT_MAX_RETRIES,
+                    )));
+
+                    // RFC 9293 3.8.6.1:
+                    //   The transmitting host SHOULD send the first zero-window
+                    //   probe when a zero window has existed for the
+                    //   retransmission timeout period (SHLD-29)
+                    //
+                    // We'll only end up here if the peer sent a zero window
+                    // advertisement. In that case, we have not yet waited, and
+                    // so should immediately return.
+                    return PollTimersOutcome::WaitForZeroWindowProbe;
+                }
+            }
+        }
+
+        PollTimersOutcome::Proceed { zero_window_probe, override_sws }
+    }
+
     #[cfg(test)]
     pub(crate) fn congestion_control(&self) -> &CongestionControl<I> {
         &self.congestion_control
     }
+}
+
+/// Outcome of [`SendInner::poll_timers`] before polling for data segments.
+enum PollTimersOutcome {
+    /// A keep-alive probe should be sent immediately.
+    SendKeepAlive,
+    /// Zero-window probing was just armed; wait for its timer before sending.
+    WaitForZeroWindowProbe,
+    /// Proceed with polling for a segment to send.
+    Proceed { zero_window_probe: bool, override_sws: bool },
 }
 
 impl<I: Instant, S: SendBuffer> Send<I, S, { FinQueued::NO }> {
