@@ -58,18 +58,6 @@ inline constexpr uint16_t kExtCapabilityPtrMask     = static_cast<uint16_t>(~(kC
 inline constexpr size_t kMaxStdCapabilities         = (kBaseConfigSize - kConfigHeaderSize) / kCapabilityAlignment;
 inline constexpr uint16_t kInvalidExtCapabilityId   = 0xFFFF;
 
-/*
- * PCI BAR register masks
- */
-inline constexpr uint32_t kBarIoTypeMask           = 0x00000001;
-inline constexpr uint32_t kBarIoTypeMmio           = 0x00000000;
-inline constexpr uint32_t kBarIoTypePio            = 0x00000001;
-inline constexpr uint32_t kBarMmioTypeMask         = 0x00000006;
-inline constexpr uint32_t kBarMmioType64Bit        = 0x00000004;
-inline constexpr uint32_t kBarMmioPrefetchMask     = 0x00000008;
-inline constexpr uint32_t kBarMmioAddrMask         = 0xFFFFFFF0;
-inline constexpr uint32_t kBarPioAddrMask          = 0xFFFFFFFC;
-
 // clang-format on
 
 }  // namespace pci

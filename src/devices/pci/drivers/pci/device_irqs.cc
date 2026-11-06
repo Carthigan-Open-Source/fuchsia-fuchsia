@@ -27,7 +27,7 @@ zx::result<uint32_t> Device::QueryIrqMode(fpci::InterruptMode mode) {
   const fbl::AutoLock dev_lock(&dev_lock_);
   switch (mode) {
     case fpci::InterruptMode::kLegacy:
-      if (cfg_->Read(Config::kInterruptLine) != 0) {
+      if (config::InterruptLine.ReadFrom(cfg_.get()).reg_value() != 0) {
         return zx::ok(kLegacyInterruptCount);
       }
       break;
@@ -52,7 +52,7 @@ fuchsia_hardware_pci::wire::InterruptModes Device::GetInterruptModes() {
   const fbl::AutoLock dev_lock(&dev_lock_);
   fuchsia_hardware_pci::wire::InterruptModes modes{};
 
-  if (cfg_->Read(Config::kInterruptLine) != 0) {
+  if (config::InterruptLine.ReadFrom(cfg_.get()).reg_value() != 0) {
     modes.has_legacy = true;
   }
   if (caps_.msi) {
@@ -192,14 +192,12 @@ zx_status_t Device::SignalLegacyIrq(zx_instant_boot_t timestamp) {
 }
 
 void Device::EnableLegacyIrq() {
-  fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-  CommandRegLocked().ReadFrom(cfg_.get()).set_interrupt_disable(false).WriteTo(cfg_.get());
+  config::Command.ReadFrom(cfg_.get()).set_interrupt_disable(false).WriteTo(cfg_.get());
   irqs_.legacy_disabled = false;
 }
 
 void Device::DisableLegacyIrq() {
-  fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-  CommandRegLocked().ReadFrom(cfg_.get()).set_interrupt_disable(true).WriteTo(cfg_.get());
+  config::Command.ReadFrom(cfg_.get()).set_interrupt_disable(true).WriteTo(cfg_.get());
   irqs_.legacy_disabled = true;
 }
 
@@ -219,7 +217,7 @@ zx::result<std::pair<zx::msi, fpci_root::wire::MsiAllocationInfo>> Device::Alloc
 }
 
 zx_status_t Device::EnableLegacy() {
-  irqs_.legacy_vector = cfg_->Read(Config::kInterruptLine);
+  irqs_.legacy_vector = config::InterruptLine.ReadFrom(cfg_.get()).reg_value();
   if (irqs_.legacy_vector == 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
@@ -234,7 +232,7 @@ zx_status_t Device::EnableLegacy() {
 
   EnableLegacyIrq();
   irqs_.mode = fpci::InterruptMode::kLegacy;
-  irqs_.legacy_pin = cfg_->Read(Config::kInterruptPin);
+  irqs_.legacy_pin = config::InterruptPin.ReadFrom(cfg_.get()).reg_value();
   return ZX_OK;
 }
 
@@ -249,11 +247,7 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  bool was_bus_mastering;
-  {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    was_bus_mastering = CommandRegLocked().ReadFrom(cfg_.get()).bus_master();
-  }
+  bool was_bus_mastering = config::Command.ReadFrom(cfg_.get()).bus_master();
   // Bus mastering must be enabled to generate MSI messages.
   const zx_status_t status = SetBusMastering(true);
   if (status != ZX_OK) {
@@ -277,11 +271,13 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
       return ZX_ERR_NOT_SUPPORTED;
     }
     auto ctrl = caps_.msi->ctrl().ReadFrom(cfg_.get());
-    cfg_->Write(caps_.msi->tgt_addr(), static_cast<uint32_t>(info.target_addr));
+    caps_.msi->tgt_addr().FromValue(static_cast<uint32_t>(info.target_addr)).WriteTo(cfg_.get());
     if (caps_.msi->is_64bit()) {
-      cfg_->Write(caps_.msi->tgt_addr_upper(), static_cast<uint32_t>(info.target_addr >> 32u));
+      caps_.msi->tgt_addr_upper()
+          .FromValue(static_cast<uint32_t>(info.target_addr >> 32u))
+          .WriteTo(cfg_.get());
     }
-    cfg_->Write(caps_.msi->tgt_data(), info.target_data);
+    caps_.msi->tgt_data().FromValue(static_cast<uint16_t>(info.target_data)).WriteTo(cfg_.get());
     if (ctrl.mm_capable()) {
       ctrl.set_mm_enable(MsiCapability::CountToMmc(irq_cnt));
     }

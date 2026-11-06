@@ -19,41 +19,41 @@ zx::result<std::unique_ptr<Config>> ProxyConfig::Create(
   return zx::ok(std::unique_ptr<ProxyConfig>(new ProxyConfig(bdf, client)));
 }
 
-uint8_t ProxyConfig::Read(const PciReg8 addr) const {
-  const fidl::WireResult result = client_->Read8(bdf(), addr.offset());
+uint8_t ProxyConfig::Read8(uint16_t offset) const {
+  const fidl::WireResult result = client_->Read8(bdf(), offset);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
   return result->value()->value;
 }
 
-uint16_t ProxyConfig::Read(const PciReg16 addr) const {
-  const fidl::WireResult result = client_->Read16(bdf(), addr.offset());
+uint16_t ProxyConfig::Read16(uint16_t offset) const {
+  const fidl::WireResult result = client_->Read16(bdf(), offset);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
   return result->value()->value;
 }
 
-uint32_t ProxyConfig::Read(const PciReg32 addr) const {
-  const fidl::WireResult result = client_->Read32(bdf(), addr.offset());
+uint32_t ProxyConfig::Read32(uint16_t offset) const {
+  const fidl::WireResult result = client_->Read32(bdf(), offset);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
   return result->value()->value;
 }
 
-void ProxyConfig::Write(PciReg8 addr, uint8_t val) const {
-  const fidl::WireResult result = client_->Write8(bdf(), addr.offset(), val);
+void ProxyConfig::Write8(uint8_t val, uint16_t offset) const {
+  const fidl::WireResult result = client_->Write8(bdf(), offset, val);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
 }
 
-void ProxyConfig::Write(PciReg16 addr, uint16_t val) const {
-  const fidl::WireResult result = client_->Write16(bdf(), addr.offset(), val);
+void ProxyConfig::Write16(uint16_t val, uint16_t offset) const {
+  const fidl::WireResult result = client_->Write16(bdf(), offset, val);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
 }
 
-void ProxyConfig::Write(PciReg32 addr, uint32_t val) const {
-  const fidl::WireResult result = client_->Write32(bdf(), addr.offset(), val);
+void ProxyConfig::Write32(uint32_t val, uint16_t offset) const {
+  const fidl::WireResult result = client_->Write32(bdf(), offset, val);
   ZX_ASSERT(result.ok());
   ZX_ASSERT(result->is_ok());
 }

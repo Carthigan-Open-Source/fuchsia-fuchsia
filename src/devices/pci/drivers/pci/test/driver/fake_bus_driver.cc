@@ -56,8 +56,8 @@ zx_status_t FakeBusDriver::CreateDevice(fuchsia_hardware_pci::wire::Bdf bdf, uin
   }
 
   std::unique_ptr<Config> cfg = std::make_unique<FakeMmioConfig>(bdf, std::move(view));
-  cfg->Write(Config::kVendorId, vid);
-  cfg->Write(Config::kDeviceId, did);
+  config::VendorId.FromValue(vid).WriteTo(cfg.get());
+  config::DeviceId.FromValue(did).WriteTo(cfg.get());
   return pci::Device::Create(std::move(cfg), &upstream(), bus().bdi(),
                              /*has_acpi=*/false, /*has_devicetree=*/false);
 }

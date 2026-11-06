@@ -48,7 +48,7 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
 
     fidl::VectorView<uint8_t> config(allocator, pci::kBaseConfigSize);
     for (uint16_t cfg_idx = 0; cfg_idx < pci::kBaseConfigSize; cfg_idx++) {
-      config[cfg_idx] = cfg->Read(PciReg8(static_cast<uint8_t>(cfg_idx)));
+      config[cfg_idx] = cfg->Read<uint8_t>(cfg_idx);
     }
 
     size_t bar_cnt = device->bar_count();
@@ -61,10 +61,13 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
         bars[i].is_64bit = bar->is_64bit;
         bars[i].size = bar->size;
         // Read the currently configured address in the bar.
-        bars[i].address =
-            cfg->Read(Config::kBar(i)) & (bar->is_mmio ? kBarMmioAddrMask : kBarPioAddrMask);
+        auto reg = config::BaseAddress(static_cast<uint32_t>(i)).ReadFrom(cfg.get());
+        bars[i].address = bar->is_mmio ? reg.mmio().base_address() : reg.io().base_address();
         if (bar->is_64bit) {
-          bars[i].address |= static_cast<uint64_t>(cfg->Read(Config::kBar(i + 1))) << 32;
+          bars[i].address |=
+              static_cast<uint64_t>(
+                  config::BaseAddress(static_cast<uint32_t>(i + 1)).ReadFrom(cfg.get()).reg_value())
+              << 32u;
         }
         bars[i].id = bar->bar_id;
       }

@@ -65,8 +65,8 @@ zx_status_t Bridge::Init() {
   // taken care of bridge configuration.  In the short term, it would be good
   // to add some protection against cycles in the bridge configuration which
   // could lead to infinite recursion.
-  uint8_t primary_id = cfg_->Read(Config::kPrimaryBusId);
-  uint8_t secondary_id = cfg_->Read(Config::kSecondaryBusId);
+  uint8_t primary_id = config::PrimaryBusId.ReadFrom(cfg_.get()).reg_value();
+  uint8_t secondary_id = config::SecondaryBusId.ReadFrom(cfg_.get()).reg_value();
 
   if (primary_id == secondary_id) {
     fdf::error(
@@ -118,34 +118,41 @@ zx_status_t Bridge::ParseBusWindowsLocked() {
   //
   // See The PCI-to-PCI Bridge Architecture Specification Revision 1.2,
   // section 3.2.5 and chapter 4 for detail.
-  uint32_t base, limit;
 
   // I/O window
-  base = cfg_->Read(Config::kIoBase);
-  limit = cfg_->Read(Config::kIoLimit);
+  auto io_base = config::IoBase.ReadFrom(cfg_.get());
+  auto io_limit = config::IoLimit.ReadFrom(cfg_.get());
 
-  supports_32bit_pio_ = ((base & 0xF) == 0x1) && ((base & 0xF) == (limit & 0xF));
-  io_base_ = (base & ~0xF) << 8;
-  io_limit_ = (limit << 8) | 0xFFF;
+  supports_32bit_pio_ =
+      (io_base.address_type() == 0x1) && (io_base.address_type() == io_limit.address_type());
+  io_base_ = static_cast<uint32_t>(io_base.address()) << 12u;
+  io_limit_ = (static_cast<uint32_t>(io_limit.address()) << 12u) | 0xFFFu;
   if (supports_32bit_pio_) {
-    io_base_ |= static_cast<uint32_t>(cfg_->Read(Config::kIoBaseUpper)) << 16;
-    io_limit_ |= static_cast<uint32_t>(cfg_->Read(Config::kIoLimitUpper)) << 16;
+    io_base_ |= static_cast<uint32_t>(config::IoBaseUpper.ReadFrom(cfg_.get()).reg_value()) << 16u;
+    io_limit_ |= static_cast<uint32_t>(config::IoLimitUpper.ReadFrom(cfg_.get()).reg_value())
+                 << 16u;
   }
 
   // Non-prefetchable memory window
-  mem_base_ = (static_cast<uint32_t>(cfg_->Read(Config::kMemoryBase)) << 16) & ~0xFFFFF;
-  mem_limit_ = (static_cast<uint32_t>(cfg_->Read(Config::kMemoryLimit)) << 16) | 0xFFFFF;
+  mem_base_ = static_cast<uint32_t>(config::MemoryBase.ReadFrom(cfg_.get()).address()) << 20u;
+  mem_limit_ =
+      (static_cast<uint32_t>(config::MemoryLimit.ReadFrom(cfg_.get()).address()) << 20u) | 0xFFFFFu;
 
   // Prefetchable memory window
-  base = cfg_->Read(Config::kPrefetchableMemoryBase);
-  limit = cfg_->Read(Config::kPrefetchableMemoryLimit);
+  auto pf_base = config::PrefetchableMemoryBase.ReadFrom(cfg_.get());
+  auto pf_limit = config::PrefetchableMemoryLimit.ReadFrom(cfg_.get());
 
-  bool supports_64bit_pf_mem = ((base & 0xF) == 0x1) && ((base & 0xF) == (limit & 0xF));
-  pf_mem_base_ = (base & ~0xF) << 16;
-  pf_mem_limit_ = (limit << 16) | 0xFFFFF;
+  bool supports_64bit_pf_mem =
+      (pf_base.address_type() == 0x1) && (pf_base.address_type() == pf_limit.address_type());
+  pf_mem_base_ = static_cast<uint64_t>(pf_base.address()) << 20u;
+  pf_mem_limit_ = (static_cast<uint64_t>(pf_limit.address()) << 20u) | 0xFFFFFu;
   if (supports_64bit_pf_mem) {
-    pf_mem_base_ |= static_cast<uint64_t>(cfg_->Read(Config::kPrefetchableMemoryBaseUpper)) << 32;
-    pf_mem_limit_ |= static_cast<uint64_t>(cfg_->Read(Config::kPrefetchableMemoryLimitUpper)) << 32;
+    pf_mem_base_ |=
+        static_cast<uint64_t>(config::PrefetchableMemoryBaseUpper.ReadFrom(cfg_.get()).reg_value())
+        << 32u;
+    pf_mem_limit_ |=
+        static_cast<uint64_t>(config::PrefetchableMemoryLimitUpper.ReadFrom(cfg_.get()).reg_value())
+        << 32u;
   }
 
   return ZX_OK;
@@ -218,8 +225,7 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
     fdf::trace("[{}] Error configuring I/O window ({}), I/O bars downstream will be unavailable!",
                cfg_->addr(), result);
   } else if (io_base_ <= io_limit_) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().ReadFrom(cfg_.get()).set_io_space(true).WriteTo(cfg_.get());
+    config::Command.ReadFrom(cfg_.get()).set_io_space(true).WriteTo(cfg_.get());
   }
   result =
       configure_window(upstream_->mmio_regions(), mmio_regions_, mem_base_, mem_limit_, "mmio");
@@ -227,8 +233,7 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
     fdf::trace("[{}] Error configuring MMIO window ({}), MMIO bars downstream will be unavailable!",
                cfg_->addr(), result);
   } else if (mem_base_ <= mem_limit_) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
+    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
   }
   result = configure_window(upstream_->pf_mmio_regions(), pf_mmio_regions_, pf_mem_base_,
                             pf_mem_limit_, "pf_mmio");
@@ -238,8 +243,7 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
         "unavailable!",
         cfg_->addr(), result);
   } else if (pf_mem_base_ <= pf_mem_limit_) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
+    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
   }
 
   return zx::ok();
@@ -290,13 +294,14 @@ void Bridge::Disable() {
   {
     fbl::AutoLock dev_lock(&dev_lock_);
 
-    // Disable the device portion of ourselves. This clears kCommandIoEn,
-    // kCommandMemEn, and kCommandBusMasterEn in hardware config space, which
-    // stops the bridge from decoding or forwarding any I/O or memory
-    // transactions. Because the PCI bus driver does not dynamically reprogram
-    // bridge windows on startup and instead relies on ParseBusWindowsLocked()
-    // reading the firmware- or root-complex-configured windows from config
-    // space, do not overwrite the hardware window base and limit registers.
+    // Disable the device portion of ourselves. This clears the command
+    // register's I/O space, memory space, and bus mastering bits in hardware
+    // config space, which stops the bridge from decoding or forwarding any I/O
+    // or memory transactions. Because the PCI bus driver does not dynamically
+    // reprogram bridge windows on startup and instead relies on
+    // ParseBusWindowsLocked() reading the firmware- or root-complex-configured
+    // windows from config space, do not overwrite the hardware window base and
+    // limit registers.
     Device::DisableLocked();
 
     // Update the internal bookkeeping to indicate that the windows are closed.

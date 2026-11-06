@@ -18,7 +18,7 @@ MsixCapability::MsixCapability(const Config& cfg, uint8_t base)
       ctrl_(static_cast<uint16_t>(base + kMsixControlRegisterOffset)),
       table_reg_(static_cast<uint16_t>(base + kMsixTableRegisterOffset)),
       pba_reg_(static_cast<uint16_t>(base + kMsixPbaRegisterOffset)) {
-  uint8_t header_type = cfg.Read(Config::kHeaderType) & kHeaderTypeMask;
+  uint8_t header_type = config::HeaderType.ReadFrom(&cfg).type();
   max_bars_ = (header_type == kHeaderTypePciBridge) ? kBarRegsPerBridge : kMaxBarCount;
 
   auto ctrl = ctrl_.ReadFrom(&cfg);

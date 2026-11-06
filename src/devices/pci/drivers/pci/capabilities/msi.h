@@ -26,6 +26,16 @@ struct MsiControlReg : public hwreg::RegisterBase<MsiControlReg, uint16_t> {
   DEF_BIT(10, ext_msg_data_enable);
 };
 
+struct MsiTargetAddrReg : public hwreg::RegisterBase<MsiTargetAddrReg, uint32_t> {};
+
+struct MsiTargetAddrUpperReg : public hwreg::RegisterBase<MsiTargetAddrUpperReg, uint32_t> {};
+
+struct MsiTargetDataReg : public hwreg::RegisterBase<MsiTargetDataReg, uint16_t> {};
+
+struct MsiMaskBitsReg : public hwreg::RegisterBase<MsiMaskBitsReg, uint32_t> {};
+
+struct MsiPendingBitsReg : public hwreg::RegisterBase<MsiPendingBitsReg, uint32_t> {};
+
 // PCI Local Bus Spec 6.8.1: MSI Capability Structure.
 class MsiCapability : public Capability {
  public:
@@ -48,6 +58,8 @@ class MsiCapability : public Capability {
         return 16;
       case 0b101:
         return 32;
+      default:
+        break;
     }
     fdf::error("Invalid mm_capable value read: {:#x}", reg_value);
     return 1;
@@ -75,9 +87,9 @@ class MsiCapability : public Capability {
   MsiCapability(const Config& cfg, uint8_t base)
       : Capability(std::to_underlying(Capability::Id::kMsi), base, cfg.addr()),
         ctrl_(static_cast<uint16_t>(base + 0x2)),
-        tgt_addr_(PciReg32(static_cast<uint16_t>(base + 0x4))),
+        tgt_addr_(static_cast<uint16_t>(base + 0x4)),
         // In all 64 bit layouts the upper address bits are at base + 0x8
-        tgt_addr_upper_(PciReg32(static_cast<uint16_t>(base + 0x8))) {
+        tgt_addr_upper_(static_cast<uint16_t>(base + 0x8)) {
     // MSI has a structure layout that varies based on whether it supports
     // 64 bit address writes and per vector masking. Since there are four
     // possible layouts we need to determine the register offsets via probing.
@@ -87,36 +99,38 @@ class MsiCapability : public Capability {
     is_64bit_ = ctrl.is_64bit_capable();
 
     if (is_64bit_) {
-      tgt_data_ = PciReg16(static_cast<uint16_t>(base + 0xC));
+      tgt_data_addr_ = static_cast<uint16_t>(base + 0xC);
       if (supports_pvm_) {
-        mask_bits_ = PciReg32(static_cast<uint16_t>(base + 0x10));
-        pending_bits_ = PciReg32(static_cast<uint16_t>(base + 0x14));
+        mask_bits_addr_ = static_cast<uint16_t>(base + 0x10);
+        pending_bits_addr_ = static_cast<uint16_t>(base + 0x14);
       }
     } else {
-      tgt_data_ = PciReg16(static_cast<uint16_t>(base + 0x8));
+      tgt_data_addr_ = static_cast<uint16_t>(base + 0x8);
       if (supports_pvm_) {
-        mask_bits_ = PciReg32(static_cast<uint16_t>(base + 0xC));
-        pending_bits_ = PciReg32(static_cast<uint16_t>(base + 0x10));
+        mask_bits_addr_ = static_cast<uint16_t>(base + 0xC);
+        pending_bits_addr_ = static_cast<uint16_t>(base + 0x10);
       }
     }
   }
 
   hwreg::RegisterAddr<MsiControlReg> ctrl() const { return ctrl_; }
-  PciReg32 tgt_addr() { return tgt_addr_; }
-  PciReg32 tgt_addr_upper() {
+  hwreg::RegisterAddr<MsiTargetAddrReg> tgt_addr() const { return tgt_addr_; }
+  hwreg::RegisterAddr<MsiTargetAddrUpperReg> tgt_addr_upper() const {
     ZX_DEBUG_ASSERT(is_64bit_);
     return tgt_addr_upper_;
   }
-  PciReg16 tgt_data() { return tgt_data_; }
-
-  PciReg32 mask_bits() {
-    ZX_DEBUG_ASSERT(supports_pvm_);
-    return mask_bits_;
+  hwreg::RegisterAddr<MsiTargetDataReg> tgt_data() const {
+    return hwreg::RegisterAddr<MsiTargetDataReg>(tgt_data_addr_);
   }
 
-  PciReg32 pending_bits() {
+  hwreg::RegisterAddr<MsiMaskBitsReg> mask_bits() const {
     ZX_DEBUG_ASSERT(supports_pvm_);
-    return pending_bits_;
+    return hwreg::RegisterAddr<MsiMaskBitsReg>(mask_bits_addr_);
+  }
+
+  hwreg::RegisterAddr<MsiPendingBitsReg> pending_bits() const {
+    ZX_DEBUG_ASSERT(supports_pvm_);
+    return hwreg::RegisterAddr<MsiPendingBitsReg>(pending_bits_addr_);
   }
 
   uint8_t vectors_avail() const { return vectors_avail_; }
@@ -125,15 +139,15 @@ class MsiCapability : public Capability {
 
  private:
   const hwreg::RegisterAddr<MsiControlReg> ctrl_;
-  const PciReg32 tgt_addr_;
-  const PciReg32 tgt_addr_upper_;
+  const hwreg::RegisterAddr<MsiTargetAddrReg> tgt_addr_;
+  const hwreg::RegisterAddr<MsiTargetAddrUpperReg> tgt_addr_upper_;
   // These values can only be determined at runtime based on the capability layout.
-  PciReg16 tgt_data_;
-  PciReg32 mask_bits_;
-  PciReg32 pending_bits_;
-  uint8_t vectors_avail_;
-  bool supports_pvm_;
-  bool is_64bit_;
+  uint16_t tgt_data_addr_ = 0;
+  uint16_t mask_bits_addr_ = 0;
+  uint16_t pending_bits_addr_ = 0;
+  uint8_t vectors_avail_ = 0;
+  bool supports_pvm_ = false;
+  bool is_64bit_ = false;
 };
 
 }  // namespace pci

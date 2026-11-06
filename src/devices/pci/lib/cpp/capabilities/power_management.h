@@ -95,8 +95,7 @@ class PowerManagementCapability : public Capability {
   PowerManagementCapability(const Config& cfg, uint8_t base)
       : Capability(std::to_underlying(Capability::Id::kPciPowerManagement), base),
         pmc_(static_cast<uint16_t>(base + 0x2)),
-        pmcsr_(static_cast<uint16_t>(base + 0x4)),
-        data_(PciReg8(static_cast<uint16_t>(base + 0x7))) {}
+        pmcsr_(static_cast<uint16_t>(base + 0x4)) {}
 
   static void WaitForTransitionRecovery(PowerState old_state, PowerState new_state) {
     zx::duration wait_time = kStateRecoveryTime[old_state][new_state];
@@ -145,7 +144,6 @@ class PowerManagementCapability : public Capability {
  private:
   const hwreg::RegisterAddr<PmcReg> pmc_;      // Power Management Capabilities
   const hwreg::RegisterAddr<PmcsrReg> pmcsr_;  // Power Management Control/Status Register
-  [[maybe_unused]] PciReg8 data_;              // Data
 };
 
 }  // namespace pci

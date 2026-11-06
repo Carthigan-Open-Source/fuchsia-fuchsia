@@ -27,13 +27,15 @@ class ProxyConfig final : public Config {
   static zx::result<std::unique_ptr<Config>> Create(
       fuchsia_hardware_pci::wire::Bdf bdf,
       const fidl::WireSyncClient<fuchsia_hardware_pci_root::Config>& client);
-  uint8_t Read(PciReg8 addr) const final;
-  uint16_t Read(PciReg16 addr) const final;
-  uint32_t Read(PciReg32 addr) const final;
-  void Write(PciReg8 addr, uint8_t val) const final;
-  void Write(PciReg16 addr, uint16_t val) const final;
-  void Write(PciReg32 addr, uint32_t val) const final;
   const char* type() const final;
+
+ protected:
+  uint8_t Read8(uint16_t offset) const final;
+  uint16_t Read16(uint16_t offset) const final;
+  uint32_t Read32(uint16_t offset) const final;
+  void Write8(uint8_t val, uint16_t offset) const final;
+  void Write16(uint16_t val, uint16_t offset) const final;
+  void Write32(uint32_t val, uint16_t offset) const final;
 
  private:
   ProxyConfig(fuchsia_hardware_pci::wire::Bdf bdf,

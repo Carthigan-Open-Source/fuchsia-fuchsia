@@ -319,7 +319,7 @@ class PciBusTests : public ::testing::Test {
       ecam.get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
           ->set_vendor_id(0x8086)
           .set_device_id(idx++)
-          .set_header_type(kHeaderTypeMultiFn);
+          .set_header_type(config::HeaderType.FromValue(0).set_multi_function(1).reg_value());
       ecam.get_device({.bus_id = 0, .device_id = 0, .function_id = 1})
           ->set_vendor_id(0x8086)
           .set_device_id(idx++);
@@ -335,7 +335,7 @@ class PciBusTests : public ::testing::Test {
       ecam.get_device({.bus_id = 1, .device_id = 0, .function_id = 0})
           ->set_vendor_id(0x8086)
           .set_device_id(idx++)
-          .set_header_type(kHeaderTypeMultiFn);
+          .set_header_type(config::HeaderType.FromValue(0).set_multi_function(1).reg_value());
       ecam.get_device({.bus_id = 1, .device_id = 0, .function_id = 1})
           ->set_vendor_id(0x8086)
           .set_device_id(idx);
@@ -350,11 +350,14 @@ class PciBusTests : public ::testing::Test {
       ecam.get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
           ->set_vendor_id(0x8086)
           .set_device_id(idx++)
-          .set_header_type(kHeaderTypeMultiFn);
+          .set_header_type(config::HeaderType.FromValue(0).set_multi_function(1).reg_value());
       ecam.get_bridge({.bus_id = 0, .device_id = 0, .function_id = 1})
           ->set_vendor_id(0x8086)
           .set_device_id(idx++)
-          .set_header_type(kHeaderTypePciBridge | kHeaderTypeMultiFn)
+          .set_header_type(config::HeaderType.FromValue(0)
+                               .set_type(kHeaderTypePciBridge)
+                               .set_multi_function(1)
+                               .reg_value())
           .set_io_base(0x10)
           .set_io_limit(0x0FFF)
           .set_memory_base(0x1000)
@@ -1111,7 +1114,7 @@ TEST_F(PciBusTests, ObeysHeaderTypeMultiFn) {
       .get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
       ->set_vendor_id(0x8086)
       .set_device_id(1)
-      .set_header_type(kHeaderTypeMultiFn);
+      .set_header_type(config::HeaderType.FromValue(0).set_multi_function(1).reg_value());
   ecam()
       .get_device({.bus_id = 0, .device_id = 0, .function_id = 1})
       ->set_vendor_id(0x8086)

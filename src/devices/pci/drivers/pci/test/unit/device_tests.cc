@@ -15,9 +15,11 @@
 #include <utility>
 #include <vector>
 
+#include <fbl/auto_lock.h>
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
+#include "src/devices/pci/drivers/pci/bridge.h"
 #include "src/devices/pci/drivers/pci/device.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_allocator.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_bus.h"
@@ -62,6 +64,20 @@ class PciDeviceTests : public ::testing::Test {
   }
   void ConfigureDownstreamDevices() { return upstream_.ConfigureDownstreamDevices(); }
 
+  void ExpectMsiState(const Device& dev, bool enabled) {
+    auto* msi = dev.capabilities().msi;
+    ASSERT_NE(msi, nullptr);
+    EXPECT_EQ(msi->ctrl().ReadFrom(dev.config().get()).enable(), enabled ? 1u : 0u);
+  }
+
+  void ExpectMsixCtrl(const Device& dev, bool enabled, bool function_mask) {
+    auto* msix = dev.capabilities().msix;
+    ASSERT_NE(msix, nullptr);
+    auto msix_ctrl = msix->ctrl().ReadFrom(dev.config().get());
+    EXPECT_EQ(msix_ctrl.enable(), enabled ? 1u : 0u);
+    EXPECT_EQ(msix_ctrl.function_mask(), function_mask ? 1u : 0u);
+  }
+
   PciDeviceTests()
       : bus_(/*bus_start=*/0, /*bus_end=*/2, /*is_extended=*/IsExtended),
         upstream_(UpstreamType, 0) {}
@@ -81,6 +97,7 @@ using PciDeviceTestsExtendedCam = PciDeviceTests<true>;
 using PciDeviceTestExtendedCamBridge = PciDeviceTests<true, UpstreamNode::Type::BRIDGE>;
 
 // All tests below
+namespace {
 
 TEST_F(PciDeviceTestsExtendedCam, CreationTest) {
   auto& ecam = bus().ecam();
@@ -133,6 +150,72 @@ TEST_F(PciDeviceTestsExtendedCam, BarAllocationSizeDescendingOrder) {
       {.size = kTestDeviceBars[2].size, .succeeded = true},
   };
   EXPECT_EQ(allocation_log, expected);
+}
+TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
+  auto& ecam = bus().ecam();
+  ecam.get_config_view(bdf()).WriteBuffer(0, kFakeQuadroDeviceConfig.data(),
+                                          kFakeQuadroDeviceConfig.max_size());
+  auto mmio_cfg = ecam.CreateMmioConfig(bdf());
+  // Configure BAR 3 (64-bit prefetchable MMIO, size 32M) with a preassigned 64-bit address
+  // (0x1E0000000) while BAR 0 (32-bit MMIO @ 0x800000) and BAR 5 (I/O @ 0x2000) are already
+  // preassigned in kFakeQuadroDeviceConfig with I/O and memory decoding enabled.
+  config::BaseAddress(3)
+      .FromValue(0)
+      .mmio()
+      .set_base_address(0xE0000000)
+      .set_type(config::MmioBaseAddressReg::kType64Bit)
+      .set_is_prefetchable(1)
+      .WriteTo(mmio_cfg.get());
+  config::BaseAddress(4).FromValue(0x00000001).WriteTo(mmio_cfg.get());
+
+  auto& dev = CreateTestDevice();
+  ConfigureDownstreamDevices();
+
+  fbl::AutoLock dev_lock(dev.dev_lock());
+
+  const auto& bar0_info = dev.bars()[0];
+  ASSERT_TRUE(bar0_info.has_value());
+  EXPECT_TRUE(bar0_info->is_mmio);
+  EXPECT_FALSE(bar0_info->is_64bit);
+  EXPECT_FALSE(bar0_info->is_prefetchable);
+  EXPECT_EQ(bar0_info->address, 0x00800000u);
+  EXPECT_EQ(bar0_info->size, kTestDeviceBars[0].size);
+
+  const auto& bar3_info = dev.bars()[3];
+  ASSERT_TRUE(bar3_info.has_value());
+  EXPECT_FALSE(dev.bars()[4].has_value());
+  EXPECT_TRUE(bar3_info->is_mmio);
+  EXPECT_TRUE(bar3_info->is_64bit);
+  EXPECT_TRUE(bar3_info->is_prefetchable);
+  EXPECT_EQ(bar3_info->address, 0x00000001E0000000ULL);
+  EXPECT_EQ(bar3_info->size, kTestDeviceBars[3].size);
+
+  const auto& bar5_info = dev.bars()[5];
+  ASSERT_TRUE(bar5_info.has_value());
+  EXPECT_FALSE(bar5_info->is_mmio);
+  EXPECT_FALSE(bar5_info->is_64bit);
+  EXPECT_FALSE(bar5_info->is_prefetchable);
+  EXPECT_EQ(bar5_info->address, 0x2000u);
+  EXPECT_EQ(bar5_info->size, kTestDeviceBars[5].size);
+
+  auto bar0 = config::BaseAddress(0).ReadFrom(dev.config().get());
+  EXPECT_FALSE(bar0.is_io_space());
+  EXPECT_EQ(bar0.mmio().base_address(), 0x00800000u);
+
+  auto bar3 = config::BaseAddress(3).ReadFrom(dev.config().get());
+  EXPECT_FALSE(bar3.is_io_space());
+  EXPECT_EQ(bar3.mmio().type(), config::MmioBaseAddressReg::kType64Bit);
+  EXPECT_TRUE(bar3.mmio().is_prefetchable());
+  EXPECT_EQ(bar3.mmio().base_address(), 0xE0000000u);
+  EXPECT_EQ(config::BaseAddress(4).ReadFrom(dev.config().get()).reg_value(), 0x00000001u);
+
+  auto bar5 = config::BaseAddress(5).ReadFrom(dev.config().get());
+  EXPECT_TRUE(bar5.is_io_space());
+  EXPECT_EQ(bar5.io().base_address(), 0x2000u);
+
+  auto cmd = config::Command.ReadFrom(dev.config().get());
+  EXPECT_TRUE(cmd.memory_space());
+  EXPECT_TRUE(cmd.io_space());
 }
 
 // Test a normal capability chain
@@ -319,7 +402,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsiCapabilityTest) {
 
   auto& msi = *dev.capabilities().msi;
   EXPECT_EQ(0x68u, msi.base());
-  EXPECT_EQ(static_cast<uint8_t>(Capability::Id::kMsi), msi.id());
+  EXPECT_EQ(std::to_underlying(Capability::Id::kMsi), msi.id());
   EXPECT_EQ(true, msi.is_64bit());
   EXPECT_EQ(4u, msi.vectors_avail());
   EXPECT_EQ(false, msi.supports_pvm());
@@ -338,7 +421,7 @@ TEST_F(PciDeviceTestsExtendedCam, MsixCapabilityTest) {
 
   auto& msix = *dev.capabilities().msix;
   EXPECT_EQ(0x98u, msix.base());
-  EXPECT_EQ(static_cast<uint8_t>(Capability::Id::kMsiX), msix.id());
+  EXPECT_EQ(std::to_underlying(Capability::Id::kMsiX), msix.id());
   EXPECT_EQ(1u, msix.table_bar());
   EXPECT_EQ(0u, msix.table_offset());
   EXPECT_EQ(2u, msix.table_size());
@@ -350,11 +433,22 @@ TEST_F(PciDeviceTestsExtendedCam, MsixCapabilityTest) {
   EXPECT_EQ(0u, ctrl.enable());
 }
 
+TEST_F(PciDeviceTestsExtendedCam, PciExpressCapabilityTest) {
+  auto& dev = CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
+  ASSERT_EQ(false, HasNonfatalFailure());
+  ASSERT_NE(nullptr, dev.capabilities().pcie);
+
+  const auto& pcie = *dev.capabilities().pcie;
+  EXPECT_EQ(0x78u, pcie.base());
+  EXPECT_EQ(std::to_underlying(Capability::Id::kPciExpress), pcie.id());
+}
+
 TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsi) {
   pci::Device& dev =
       CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsi;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
+  ExpectMsiState(dev, true);
 
   auto result = dev.MapInterrupt(0);
   ASSERT_TRUE(result.is_ok());
@@ -364,6 +458,7 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsi) {
                 dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
   result.value().reset();
   EXPECT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
+  ExpectMsiState(dev, false);
 }
 
 TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsiX) {
@@ -372,14 +467,17 @@ TEST_F(PciDeviceTestsExtendedCam, MapInterruptMsiX) {
   ConfigureDownstreamDevices();
   const auto mode = fuchsia_hardware_pci::InterruptMode::kMsiX;
   ASSERT_OK(dev.SetIrqMode(mode, 1));
+  ExpectMsixCtrl(dev, /*enabled=*/true, /*function_mask=*/true);
 
   auto result = dev.MapInterrupt(0);
   ASSERT_TRUE(result.is_ok());
   EXPECT_TRUE(result.value().is_valid());
+  ExpectMsixCtrl(dev, /*enabled=*/true, /*function_mask=*/false);
   EXPECT_STATUS(ZX_ERR_BAD_STATE,
                 dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
   result.value().reset();
   EXPECT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
+  ExpectMsixCtrl(dev, /*enabled=*/false, /*function_mask=*/true);
 }
 
 TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
@@ -394,17 +492,21 @@ TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
   ASSERT_NE(dev.capabilities().msi, nullptr);
   auto& msi = *dev.capabilities().msi;
   // Write non-zero to tgt_addr_upper to simulate stale firmware state.
-  dev.config()->Write(msi.tgt_addr_upper(), 0xA5A5A5A5u);
+  msi.tgt_addr_upper().FromValue(0xA5A5A5A5u).WriteTo(dev.config().get());
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1));
+  ExpectMsiState(dev, true);
   {
-    EXPECT_EQ(FakeBus::kDefaultNonKernelMsiTargetAddr, dev.config()->Read(msi.tgt_addr()));
-    EXPECT_EQ(0u, dev.config()->Read(msi.tgt_addr_upper()));
+    EXPECT_EQ(FakeBus::kDefaultNonKernelMsiTargetAddr,
+              msi.tgt_addr().ReadFrom(dev.config().get()).reg_value());
+    EXPECT_EQ(0u, msi.tgt_addr_upper().ReadFrom(dev.config().get()).reg_value());
     auto irq = dev.MapInterrupt(0);
     ASSERT_OK(irq.status_value());
     EXPECT_TRUE(irq->is_valid());
   }
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
+  ExpectMsiState(dev, false);
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1));
+  ExpectMsiState(dev, true);
   {
     auto irq = dev.MapInterrupt(0);
     ASSERT_OK(irq.status_value());
@@ -413,12 +515,15 @@ TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
 
   // Also verify MSI-X disable and re-enable with a non-kernel MSI allocation.
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsiX, 1));
+  ExpectMsixCtrl(dev, /*enabled=*/true, /*function_mask=*/true);
   {
     auto irq = dev.MapInterrupt(0);
     ASSERT_OK(irq.status_value());
     EXPECT_TRUE(irq->is_valid());
+    ExpectMsixCtrl(dev, /*enabled=*/true, /*function_mask=*/false);
   }
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
+  ExpectMsixCtrl(dev, /*enabled=*/false, /*function_mask=*/true);
 }
 
 // Verify that power state transitions wait the necessary amount of time, and that they end up in
@@ -619,4 +724,89 @@ TEST_F(PciDeviceTestsExtendedCam, Msi32BitAddressLimit) {
   }
 }
 
+TEST_F(PciDeviceTestsExtendedCam, BridgeWindowDecode) {
+  auto& ecam = bus().ecam();
+  constexpr fuchsia_hardware_pci::wire::Bdf kBridgeBdf = {
+      .bus_id = 0, .device_id = 1, .function_id = 0};
+  ecam.get_bridge(kBridgeBdf)
+      ->set_vendor_id(0x8086)
+      .set_device_id(1)
+      .set_header_type(kHeaderTypePciBridge)
+      .set_io_base(0x11)
+      .set_io_limit(0xF1)
+      .set_io_base_upper(0x0002)
+      .set_io_limit_upper(0x0004)
+      .set_memory_base(0x1000)
+      .set_memory_limit(0xBFFF)
+      .set_prefetchable_memory_base(0x2001)
+      .set_prefetchable_memory_limit(0x3FF1)
+      .set_prfetchable_memory_base_upper(0x00000001)
+      .set_prfetchable_memory_limit_upper(0x00000002)
+      .set_primary_bus_number(0)
+      .set_secondary_bus_number(1)
+      .set_subordinate_bus_number(1);
+  auto bridge_mmio_cfg = ecam.CreateMmioConfig(kBridgeBdf);
+  auto bridge_view = bridge_mmio_cfg->get_view();
+  ASSERT_OK(bridge_view.status_value());
+  auto bridge_cfg = std::make_unique<FakeMmioConfig>(kBridgeBdf, std::move(bridge_view.value()));
+  fbl::RefPtr<pci::Bridge> bridge;
+  ASSERT_OK(Bridge::Create(std::move(bridge_cfg), &upstream(), &bus(), 1, &bridge));
+
+  EXPECT_EQ(bridge->io_base(), 0x00021000u);
+  EXPECT_EQ(bridge->io_limit(), 0x0004FFFFu);
+  EXPECT_EQ(bridge->mem_base(), 0x10000000u);
+  EXPECT_EQ(bridge->mem_limit(), 0xBFFFFFFFu);
+  EXPECT_EQ(bridge->pf_mem_base(), 0x0000000120000000ULL);
+  EXPECT_EQ(bridge->pf_mem_limit(), 0x000000023FFFFFFFULL);
+
+  ConfigureDownstreamDevices();
+  EXPECT_TRUE(config::Command.ReadFrom(bridge->config().get()).io_space());
+  EXPECT_TRUE(config::Command.ReadFrom(bridge->config().get()).memory_space());
+}
+
+TEST_F(PciDeviceTestsExtendedCam, CommandRegister) {
+  pci::Device& dev =
+      CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
+  EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).interrupt_disable());
+
+  ConfigureDownstreamDevices();
+  auto cmd = config::Command.ReadFrom(dev.config().get());
+  EXPECT_TRUE(cmd.memory_space());
+  EXPECT_TRUE(cmd.io_space());
+  EXPECT_TRUE(cmd.interrupt_disable());
+
+  {
+    fbl::AutoLock lock(dev.dev_lock());
+    ASSERT_OK(dev.SetBusMastering(true));
+  }
+  cmd = config::Command.ReadFrom(dev.config().get());
+  EXPECT_TRUE(cmd.bus_master());
+  EXPECT_TRUE(cmd.memory_space());
+  EXPECT_TRUE(cmd.io_space());
+  EXPECT_TRUE(cmd.interrupt_disable());
+
+  {
+    fbl::AutoLock lock(dev.dev_lock());
+    ASSERT_OK(dev.SetBusMastering(false));
+  }
+  cmd = config::Command.ReadFrom(dev.config().get());
+  EXPECT_FALSE(cmd.bus_master());
+  EXPECT_TRUE(cmd.memory_space());
+  EXPECT_TRUE(cmd.io_space());
+  EXPECT_TRUE(cmd.interrupt_disable());
+
+  ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kLegacy, 1));
+  EXPECT_FALSE(config::Command.ReadFrom(dev.config().get()).interrupt_disable());
+  ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kDisabled, 0));
+  EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).interrupt_disable());
+
+  upstream().DisableDownstream();
+  cmd = config::Command.ReadFrom(dev.config().get());
+  EXPECT_FALSE(cmd.io_space());
+  EXPECT_FALSE(cmd.memory_space());
+  EXPECT_FALSE(cmd.bus_master());
+  EXPECT_TRUE(cmd.interrupt_disable());
+}
+
+}  // namespace
 }  // namespace pci

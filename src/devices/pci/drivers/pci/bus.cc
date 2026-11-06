@@ -302,34 +302,34 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
         continue;
       }
 
+      auto header_type = config::HeaderType.ReadFrom((*config).get());
       if (func_id == 0) {
         // Check if this device is multi-function. If it is, scan all 8 functions, otherwise, just
         // scan 1.
-        if (config->Read(Config::kHeaderType) & kHeaderTypeMultiFn) {
+        if (header_type.multi_function()) {
           max_functions = kMaxFunctionsPerDevice;
         }
       }
 
       // Check that the device is valid by verifying the vendor and device ids.
-      if (config->Read(Config::kVendorId) == kInvalidVendorId) {
+      uint16_t vendor_id = config::VendorId.ReadFrom((*config).get()).reg_value();
+      if (vendor_id == kInvalidVendorId) {
         continue;
       }
 
-      bool is_bridge =
-          ((config->Read(Config::kHeaderType) & kHeaderTypeMask) == kHeaderTypePciBridge);
+      bool is_bridge = (header_type.type() == kHeaderTypePciBridge);
       fdf::trace("\tfound {} at {:02x}:{:02x}.{:01x} VID {:#04x} DID {:#04x}",
-                 is_bridge ? "bridge" : "device", bus_id, dev_id, func_id,
-                 config->Read(Config::kVendorId), config->Read(Config::kDeviceId));
+                 is_bridge ? "bridge" : "device", bus_id, dev_id, func_id, vendor_id,
+                 config::DeviceId.ReadFrom((*config).get()).reg_value());
 
       // If we found a bridge, add it to our bridge list and initialize /
       // enumerate it after we finish scanning this bus
       if (is_bridge) {
         fbl::RefPtr<Bridge> bridge;
-        uint8_t mbus_id = config->Read(Config::kSecondaryBusId);
+        uint8_t mbus_id = config::SecondaryBusId.ReadFrom((*config).get()).reg_value();
         char addr[ZX_MAX_NAME_LEN];
         strncpy(addr, config->addr(), sizeof(addr));
-        zx_status_t status =
-            Bridge::Create(std::move(config.value()), upstream, this, mbus_id, &bridge);
+        zx_status_t status = Bridge::Create(std::move(*config), upstream, this, mbus_id, &bridge);
         if (status != ZX_OK) {
           fdf::error("failed to create Bridge at {}: {}", addr, zx_status_get_string(status));
           continue;
@@ -363,7 +363,7 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
       char addr[ZX_MAX_NAME_LEN];
       strncpy(addr, config->addr(), sizeof(addr));
       zx_status_t status =
-          pci::Device::Create(std::move(config.value()), upstream, this,
+          pci::Device::Create(std::move(*config), upstream, this,
                               /*has_acpi=*/DeviceHasAcpi(config->bdf()),
                               /*has_devicetree=*/DeviceHasDevicetree(config->bdf()));
       if (status != ZX_OK) {
@@ -466,7 +466,7 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
   // changes can be made to the Bus topology, ensuring the lifetimes of the
   // upstream paths and config accesses.
   for (const auto& [bdf, device] : devices_) {
-    uint8_t pin = device->config()->Read(Config::kInterruptPin);
+    uint8_t pin = config::InterruptPin.ReadFrom(device->config().get()).reg_value();
     // If a device has no pin configured in the InterruptPin register then it
     // has no legacy interrupt. PCI Local Bus Spec v3 Section 2.2.6.
     if (pin == 0 && board_config_.use_intx_workaround().has_value()) {
@@ -517,7 +517,7 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
     auto found = std::find_if(info_.irq_routing().begin(), info_.irq_routing().end(), find_fn);
     if (found != std::end(info_.irq_routing())) {
       uint8_t vector = found->pins()[pin - 1];
-      device->config()->Write(Config::kInterruptLine, vector);
+      config::InterruptLine.FromValue(vector).WriteTo(device->config().get());
       fdf::debug("[{}] pin {} mapped to {:#x}", device->config()->addr(), pin, vector);
     } else {
       fdf::debug("[{}] no legacy routing entry found for device", device->config()->addr());

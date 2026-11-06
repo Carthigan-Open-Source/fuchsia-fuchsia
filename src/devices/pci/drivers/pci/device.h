@@ -85,16 +85,16 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // Templated helpers to assist with differently sized protocol reads and writes.
   // TODO(91513): Move these back to a .cc after we no longer have both Banjo and FIDL callers for
   // them.
-  template <typename V, typename R>
+  template <typename V>
   zx::result<V> ReadConfig(uint16_t offset) {
     if (offset + sizeof(V) > pci::kExtendedConfigSize) {
       return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
 
-    return zx::ok(cfg_->Read(R(offset)));
+    return zx::ok(cfg_->Read<V>(offset));
   }
 
-  template <typename V, typename R>
+  template <typename V>
   zx_status_t WriteConfig(uint16_t offset, V value) {
     // Don't permit writes inside the config header.
     if (offset < pci::kConfigHeaderSize) {
@@ -105,7 +105,7 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
       return ZX_ERR_OUT_OF_RANGE;
     }
 
-    cfg_->Write(R(offset), value);
+    cfg_->Write<V>(value, offset);
     return ZX_OK;
   }
 
@@ -131,19 +131,7 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // @param enable If true, allow the device to access main system memory as a bus
   // master.
   // @return A zx_status_t indicating success or failure of the operation.
-  zx_status_t SetBusMastering(bool enabled) __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
-
-  // Enable or disable PIO access in a device's configuration.
-  //
-  // @param enable If true, allow the device to access its PIO mapped registers.
-  // @return A zx_status_t indicating success or failure of the operation.
-  zx_status_t EnablePio(bool enabled) __TA_EXCLUDES(dev_lock_);
-
-  // Enable or disable MMIO access in a device's configuration.
-  //
-  // @param enable If true, allow the device to access its MMIO mapped registers.
-  // @return A zx_status_t indicating success or failure of the operation.
-  zx_status_t EnableMmio(bool enabled) __TA_EXCLUDES(dev_lock_);
+  zx_status_t SetBusMastering(bool enabled) __TA_REQUIRES(dev_lock_);
 
   // Requests a device unplug itself from its UpstreamNode and the Bus list.
   virtual void Unplug() __TA_EXCLUDES(dev_lock_);
@@ -206,8 +194,8 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // Signals the device's zx::interrupt, effectively triggering an interrupt for the device
   // driver.
   zx_status_t SignalLegacyIrq(zx_instant_boot_t timestamp) __TA_REQUIRES(dev_lock_);
-  void EnableLegacyIrq() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
-  void DisableLegacyIrq() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
+  void EnableLegacyIrq() __TA_REQUIRES(dev_lock_);
+  void DisableLegacyIrq() __TA_REQUIRES(dev_lock_);
 
   zx::result<PowerManagementCapability::PowerState> GetPowerState() __TA_EXCLUDES(dev_lock_);
 
@@ -257,11 +245,7 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
 
   zx_status_t Init() __TA_EXCLUDES(dev_lock_);
   zx_status_t InitLocked() __TA_REQUIRES(dev_lock_);
-  zx_status_t InitInterrupts() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
-
-  // Returns the Command register address, requiring cmd_reg_lock_ to be held.
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-  auto CommandRegLocked() const __TA_REQUIRES(cmd_reg_lock_) { return config::Command; }
+  zx_status_t InitInterrupts() __TA_REQUIRES(dev_lock_);
 
   zx_status_t ProbeCapabilities() __TA_REQUIRES(dev_lock_);
   zx_status_t ParseCapabilities() __TA_REQUIRES(dev_lock_);
@@ -275,26 +259,24 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // Probes a BAR's configuration. If it is already allocated it will try to
   // reserve the existing address window for it so that devices configured by system
   // firmware can be maintained as much as possible.
-  zx::result<> ProbeBar(uint8_t bar_id) __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
+  zx::result<> ProbeBar(uint8_t bar_id) __TA_REQUIRES(dev_lock_);
   void ProbeBars() __TA_REQUIRES(dev_lock_);
   // Allocates address space for a BAR out of any suitable allocators.
   zx::result<std::unique_ptr<PciAllocation>> AllocateFromUpstream(const Bar& bar,
                                                                   std::optional<zx_paddr_t> base)
       __TA_REQUIRES(dev_lock_);
-  void WriteBar(uint8_t bar_id, uint32_t low, std::optional<uint32_t> high = std::nullopt)
-      __TA_REQUIRES(dev_lock_);
-  zx_status_t WriteBarInformation(const Bar& bar) __TA_REQUIRES(dev_lock_)
-      __TA_EXCLUDES(cmd_reg_lock_);
+  void WriteBar(const Bar& bar, uint64_t address) __TA_REQUIRES(dev_lock_);
+  zx_status_t WriteBarInformation(const Bar& bar) __TA_REQUIRES(dev_lock_);
   // Allocates address space for a BAR if it does not already exist.
   zx::result<> AllocateBar(uint8_t bar_id) __TA_REQUIRES(dev_lock_);
-  void AllocatePreassignedBarsLocked() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
+  void AllocatePreassignedBarsLocked() __TA_REQUIRES(dev_lock_);
   void AllocatePreassignedBars() __TA_EXCLUDES(dev_lock_);
   // Called a device to configure (probe/allocate) its BARs
   zx::result<> AllocateBarsLocked() __TA_REQUIRES(dev_lock_);
   // Called by an UpstreamNode to configure the BARs of a device downstream.
   // Bridge implements it so it can allocate its bridge windows and own BARs before
   // configuring downstream BARs..
-  virtual zx::result<> AllocateBars() __TA_EXCLUDES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
+  virtual zx::result<> AllocateBars() __TA_EXCLUDES(dev_lock_);
   zx::result<> ConfigureCapabilities() __TA_EXCLUDES(dev_lock_);
   zx::result<std::pair<zx::msi, fuchsia_hardware_pci_root::wire::MsiAllocationInfo>> AllocateMsi(
       uint32_t irq_cnt) __TA_REQUIRES(dev_lock_);
@@ -305,10 +287,9 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
   // only in a read only fashion).  BAR windows, bus mastering, and interrupts
   // will all be disabled.
   virtual void Disable() __TA_EXCLUDES(dev_lock_);
-  void DisableLocked() __TA_REQUIRES(dev_lock_) __TA_EXCLUDES(cmd_reg_lock_);
+  void DisableLocked() __TA_REQUIRES(dev_lock_);
 
   mutable fbl::Mutex dev_lock_;
-  mutable fbl::Mutex cmd_reg_lock_;    // Protection for access to the command register.
   const std::unique_ptr<Config> cfg_;  // Pointer to the device's config interface.
   UpstreamNode* upstream_;             // The upstream node in the device graph.
   BusDeviceInterface* bdi_ __TA_GUARDED(dev_lock_);

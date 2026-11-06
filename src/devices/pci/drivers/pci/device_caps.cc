@@ -89,15 +89,14 @@ zx::result<> Device::ConfigureCapabilities() {
 
 zx_status_t Device::ParseCapabilities() {
   // Our starting point comes from the Capability Pointer in the config header.
-  struct CapabilityHdr hdr;
-  auto cap_offset = cfg_->Read(Config::kCapabilitiesPtr);
+  uint8_t cap_offset = config::CapabilitiesPtr.ReadFrom(cfg_.get()).reg_value();
   if (!cap_offset) {
     return ZX_OK;
   }
 
   // Walk the pointer list for the standard capabilities table. Check for
   // cycles and invalid pointers.
-  while (ReadCapability(*cfg_, cap_offset, &hdr)) {
+  while (auto hdr = ReadCapability(*cfg_, cap_offset)) {
     if (CapabilityCycleExists<Capability>(*cfg_, caps_.list, cap_offset)) {
       fdf::error("{} capability cycle detected", cfg_->addr());
       return ZX_ERR_BAD_STATE;
@@ -108,7 +107,7 @@ zx_status_t Device::ParseCapabilities() {
     // things like MSI & PCIE we'll cache a raw pointer to it for fast
     // access, but otherwise everything is found via the capability list.
     zx_status_t st;
-    switch (static_cast<Capability::Id>(hdr.id)) {
+    switch (static_cast<Capability::Id>(hdr->id)) {
       case Capability::Id::kPciPowerManagement:
         st = AllocateCapability<PowerManagementCapability>(cap_offset, *cfg_, &caps_.power,
                                                            &caps_.list);
@@ -161,11 +160,11 @@ zx_status_t Device::ParseCapabilities() {
       case Capability::Id::kAdvancedFeatures:
       case Capability::Id::kEnhancedAllocation:
       case Capability::Id::kFlatteningPortalBridge:
-        caps_.list.push_back(std::make_unique<Capability>(hdr.id, cap_offset));
+        caps_.list.push_back(std::make_unique<Capability>(hdr->id, cap_offset));
         break;
     }
 
-    cap_offset = hdr.ptr;
+    cap_offset = hdr->ptr;
     if (cap_offset && (cap_offset < kCapPtrMinValid || cap_offset > kCapPtrMaxValid)) {
       fdf::error("{} capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),
                  cap_offset);
@@ -179,12 +178,11 @@ zx_status_t Device::ParseCapabilities() {
 zx_status_t Device::ParseExtendedCapabilities() {
   // Extended capabilities always start at offset 256, the first byte in extended
   // configuration space.
-  struct ExtCapabilityHdr hdr;
   uint16_t cap_offset = kPcieExtCapBasePtr;
 
   // Walk the pointer list for the standard capabilities table. Check for
   // cycles and invalid pointers.
-  while (ReadExtCapability(*cfg_, cap_offset, &hdr)) {
+  while (auto hdr = ReadExtCapability(*cfg_, cap_offset)) {
     if (CapabilityCycleExists<ExtCapability>(*cfg_, caps_.ext_list, cap_offset)) {
       fdf::trace("{} ext_capability cycle detected", cfg_->addr());
       return ZX_ERR_BAD_STATE;
@@ -194,7 +192,7 @@ zx_status_t Device::ParseExtendedCapabilities() {
     // appropriate type and add it to the bookkeeping tree. For important
     // things like MSI & PCIE we'll cache a raw pointer to it for fast
     // access, but otherwise everything is found via the capability list.
-    switch (static_cast<ExtCapability::Id>(hdr.id)) {
+    switch (static_cast<ExtCapability::Id>(hdr->id)) {
       case ExtCapability::Id::kNull:
       case ExtCapability::Id::kAdvancedErrorReporting:
       case ExtCapability::Id::kVirtualChannelNoMFVC:
@@ -240,11 +238,12 @@ zx_status_t Device::ParseExtendedCapabilities() {
       case ExtCapability::Id::kPhysicalLayer32:
       case ExtCapability::Id::kAlternateProtocol:
       case ExtCapability::Id::kSystemFirmwareIntermediary:
-        caps_.ext_list.push_back(std::make_unique<ExtCapability>(hdr.id, hdr.version, cap_offset));
+        caps_.ext_list.push_back(
+            std::make_unique<ExtCapability>(hdr->id, hdr->version, cap_offset));
         break;
     }
 
-    cap_offset = hdr.ptr;
+    cap_offset = hdr->ptr;
     if (cap_offset &&
         (cap_offset < kPcieExtCapPtrMinValid || cap_offset > kPcieExtCapPtrMaxValid)) {
       fdf::error("{} ext_capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),

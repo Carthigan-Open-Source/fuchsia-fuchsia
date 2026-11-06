@@ -66,48 +66,56 @@ class Capability {
 using CapabilityList = std::vector<std::unique_ptr<Capability>>;
 static_assert(std::to_underlying(Capability::Id::kFlatteningPortalBridge) == 0x15);
 
+struct CapabilityHeaderReg : public hwreg::RegisterBase<CapabilityHeaderReg, uint16_t> {
+  DEF_FIELD(15, 8, next_ptr);
+  DEF_FIELD(7, 0, id);
+
+  static constexpr auto Get(uint8_t offset) {
+    return hwreg::RegisterAddr<CapabilityHeaderReg>(offset);
+  }
+};
+
 struct CapabilityHdr {
   uint8_t id;
   uint8_t ptr;
 };
 
-inline bool ReadCapability(const Config& cfg, uint8_t offset, CapabilityHdr* header) {
+inline std::optional<CapabilityHdr> ReadCapability(const Config& cfg, uint8_t offset) {
   offset &= kCapabilityPtrMask;
   // Reject a capability starting in the last DWORD as a guard against overrunning config space.
   if (offset == 0 || offset == kCapPtrMaxValid) {
-    return false;
+    return std::nullopt;
   }
 
   // Read the id (at offset + 0x0) and pointer to the next cap (at offset + 1).
   // The lower two bits must be masked off per PCI Local Bus Spec 6.7.
-  // In the case of PCIe, the ptr field also contains the revision number of
-  // the capability and that is handled by the extended capability parsing
-  // code.
-  header->id = cfg.Read(PciReg8(offset));
-  header->ptr = cfg.Read(PciReg8(static_cast<uint16_t>(offset + 1u))) & kCapabilityPtrMask;
-  return true;
+  auto reg = CapabilityHeaderReg::Get(offset).ReadFrom(&cfg);
+  return CapabilityHdr{
+      .id = static_cast<uint8_t>(reg.id()),
+      .ptr = static_cast<uint8_t>(reg.next_ptr() & kCapabilityPtrMask),
+  };
 }
 
 inline std::optional<uint8_t> FindCapability(const Config& cfg, Capability::Id id) {
   if (!config::Status.ReadFrom(&cfg).has_capabilities_list()) {
     return std::nullopt;
   }
-  CapabilityHdr hdr{};
   uint8_t cap_offset =
-      static_cast<uint8_t>(cfg.Read(Config::kCapabilitiesPtr) & kCapabilityPtrMask);
+      static_cast<uint8_t>(config::CapabilitiesPtr.ReadFrom(&cfg).reg_value() & kCapabilityPtrMask);
   // Bounded by kMaxStdCapabilities (the maximum number of 4-byte aligned standard capabilities
   // in 192 bytes) to guard against capability pointer cycles.
   for (size_t i = 0; i < kMaxStdCapabilities && cap_offset != 0; ++i) {
     if (cap_offset < kCapPtrMinValid || cap_offset > kCapPtrMaxValid) {
       return std::nullopt;
     }
-    if (!ReadCapability(cfg, cap_offset, &hdr)) {
+    auto hdr = ReadCapability(cfg, cap_offset);
+    if (!hdr.has_value()) {
       return std::nullopt;
     }
-    if (hdr.id == std::to_underlying(id)) {
+    if (hdr->id == std::to_underlying(id)) {
       return cap_offset;
     }
-    cap_offset = hdr.ptr;
+    cap_offset = hdr->ptr;
   }
   return std::nullopt;
 }
@@ -200,26 +208,30 @@ struct ExtCapabilityHdr {
   uint8_t version;
 };
 
-inline bool ReadExtCapability(const Config& cfg, uint16_t offset, ExtCapabilityHdr* header) {
+inline std::optional<ExtCapabilityHdr> ReadExtCapability(const Config& cfg, uint16_t offset) {
   // Reject an extended capability starting in the last DWORD as a guard against overrunning
   // extended config space.
   if (offset == 0 || (offset & kExtCapabilityPtrMask) == kPcieExtCapPtrMaxValid) {
-    return false;
+    return std::nullopt;
+  }
+  if (auto view = cfg.get_view(); view.is_ok() && offset + sizeof(uint32_t) > view->get_size()) {
+    return std::nullopt;
   }
 
   auto reg = ExtCapabilityIdReg::Get(offset).ReadFrom(&cfg);
   uint16_t id = static_cast<uint16_t>(reg.id());
   if (id == kInvalidExtCapabilityId) {
-    return false;
+    return std::nullopt;
   }
 
   // Extended capabilities start with a 16 bit id, followed by a 4 bit version
   // and a 12 bit pointer to the next offset. Like standard capabilities, the bottom
-  // 2 bits off the offset must be masked off.
-  header->id = id;
-  header->ptr = static_cast<uint16_t>(reg.offset() & kExtCapabilityPtrMask);
-  header->version = static_cast<uint8_t>(reg.version());
-  return true;
+  // 2 bits of the offset must be masked off.
+  return ExtCapabilityHdr{
+      .id = id,
+      .ptr = static_cast<uint16_t>(reg.offset() & kExtCapabilityPtrMask),
+      .version = static_cast<uint8_t>(reg.version()),
+  };
 }
 
 }  // namespace pci

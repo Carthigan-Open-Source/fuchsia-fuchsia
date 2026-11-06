@@ -139,7 +139,7 @@ TEST_F(PciCapabilityTests, InitInvalidBars) {
   }
   // Type 1 bridge: Table BIR (2) exceeds kBarRegsPerBridge (2), even with populated bars[2].
   {
-    cfg.Write(Config::kHeaderType, kHeaderTypePciBridge);
+    config::HeaderType.ReadFrom(&cfg).set_type(kHeaderTypePciBridge).WriteTo(&cfg);
     ConfigureMsixCapability(cfg, /*tbar=*/2, /*pbar=*/1, /*toffset=*/0x0, /*poffset=*/0x0,
                             /*vectors=*/8, /*base=*/0x20);
     MsixCapability msix(cfg, 0x20);
@@ -147,7 +147,7 @@ TEST_F(PciCapabilityTests, InitInvalidBars) {
   }
   // Type 1 bridge: PBA BIR (2) exceeds kBarRegsPerBridge (2), even with populated bars[2].
   {
-    cfg.Write(Config::kHeaderType, kHeaderTypePciBridge);
+    config::HeaderType.ReadFrom(&cfg).set_type(kHeaderTypePciBridge).WriteTo(&cfg);
     ConfigureMsixCapability(cfg, /*tbar=*/1, /*pbar=*/2, /*toffset=*/0x0, /*poffset=*/0x0,
                             /*vectors=*/8, /*base=*/0x20);
     MsixCapability msix(cfg, 0x20);
@@ -155,14 +155,14 @@ TEST_F(PciCapabilityTests, InitInvalidBars) {
   }
   // Unimplemented BAR (std::nullopt at index 3).
   {
-    cfg.Write(Config::kHeaderType, 0);
+    config::HeaderType.ReadFrom(&cfg).set_type(kHeaderTypeStandard).WriteTo(&cfg);
     ConfigureMsixCapability(cfg, /*tbar=*/3, /*pbar=*/1, /*toffset=*/0x0, /*poffset=*/0x0);
     MsixCapability msix(cfg, 0);
     EXPECT_EQ(msix.Init(bars), ZX_ERR_BAD_STATE);
   }
   // Unallocated BAR (bars[0] has no allocation).
   {
-    cfg.Write(Config::kHeaderType, 0);
+    config::HeaderType.ReadFrom(&cfg).set_type(kHeaderTypeStandard).WriteTo(&cfg);
     ConfigureMsixCapability(cfg, /*tbar=*/0, /*pbar=*/1, /*toffset=*/0x0, /*poffset=*/0x0);
     MsixCapability msix(cfg, 0);
     EXPECT_EQ(msix.Init(bars), ZX_ERR_BAD_STATE);

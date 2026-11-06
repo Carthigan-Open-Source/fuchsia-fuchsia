@@ -159,10 +159,7 @@ zx_status_t Device::InitInterrupts() {
   // Disable all interrupt modes until a driver enables the preferred method.
   // The legacy interrupt is disabled by hand because our Enable/Disable methods
   // for doing so need to interact with the Shared IRQ lists in Bus.
-  {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().ReadFrom(cfg_.get()).set_interrupt_disable(true).WriteTo(cfg_.get());
-  }
+  config::Command.ReadFrom(cfg_.get()).set_interrupt_disable(true).WriteTo(cfg_.get());
   irqs_.legacy_vector = 0;
 
   if (caps_.msi) {
@@ -187,12 +184,12 @@ zx_status_t Device::InitInterrupts() {
 
 zx_status_t Device::InitLocked() {
   // Cache basic device info
-  vendor_id_ = cfg_->Read(Config::kVendorId);
-  device_id_ = cfg_->Read(Config::kDeviceId);
-  class_id_ = cfg_->Read(Config::kBaseClass);
-  subclass_ = cfg_->Read(Config::kSubClass);
-  prog_if_ = cfg_->Read(Config::kProgramInterface);
-  rev_id_ = cfg_->Read(Config::kRevisionId);
+  vendor_id_ = config::VendorId.ReadFrom(cfg_.get()).reg_value();
+  device_id_ = config::DeviceId.ReadFrom(cfg_.get()).reg_value();
+  class_id_ = config::BaseClass.ReadFrom(cfg_.get()).reg_value();
+  subclass_ = config::SubClass.ReadFrom(cfg_.get()).reg_value();
+  prog_if_ = config::ProgramInterface.ReadFrom(cfg_.get()).reg_value();
+  rev_id_ = config::RevisionId.ReadFrom(cfg_.get()).reg_value();
   segment_group_ = bdi()->GetSegmentGroup();
 
   // Disable the device in event of a failure initializing. TA is disabled
@@ -305,10 +302,12 @@ void Device::DisableLocked() {
   // off device initiated accesses to the bus, disable legacy interrupts.
   // Basically, prevent the device from doing anything from here on out.
   disabled_ = true;
-  {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().FromValue(0).set_interrupt_disable(true).WriteTo(cfg_.get());
-  }
+  config::Command.ReadFrom(cfg_.get())
+      .set_io_space(false)
+      .set_memory_space(false)
+      .set_bus_master(false)
+      .set_interrupt_disable(true)
+      .WriteTo(cfg_.get());
 
   // Release all BAR allocations back into the pool they came from.
   for (auto& bar : bars_) {
@@ -322,17 +321,21 @@ zx_status_t Device::SetBusMastering(bool enabled) {
     return ZX_ERR_BAD_STATE;
   }
 
-  {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked().ReadFrom(cfg_.get()).set_bus_master(enabled).WriteTo(cfg_.get());
-  }
+  config::Command.ReadFrom(cfg_.get()).set_bus_master(enabled).WriteTo(cfg_.get());
   return upstream_->SetBusMasteringUpstream(enabled);
 }
 
-void Device::WriteBar(uint8_t bar_id, uint32_t low, std::optional<uint32_t> high) {
-  cfg_->Write(Config::kBar(bar_id), low);
-  if (high) {
-    cfg_->Write(Config::kBar(bar_id + 1), *high);
+void Device::WriteBar(const Bar& bar, uint64_t address) {
+  auto reg = config::BaseAddress(bar.bar_id).ReadFrom(cfg_.get());
+  if (bar.is_mmio) {
+    reg.mmio().set_base_address(static_cast<uint32_t>(address)).WriteTo(cfg_.get());
+  } else {
+    reg.io().set_base_address(static_cast<uint32_t>(address)).WriteTo(cfg_.get());
+  }
+  if (bar.is_64bit) {
+    config::BaseAddress(bar.bar_id + 1)
+        .FromValue(static_cast<uint32_t>(address >> 32))
+        .WriteTo(cfg_.get());
   }
 }
 
@@ -341,21 +344,16 @@ void Device::WriteBar(uint8_t bar_id, uint32_t low, std::optional<uint32_t> high
 zx_status_t Device::WriteBarInformation(const Bar& bar) {
   // Now write the allocated address space to the BAR.
   // Figure out the IO type of the bar and disable that while we adjust the bar address.
-  fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-  auto cmd_backup = CommandRegLocked().ReadFrom(cfg_.get());
+  auto cmd_backup = config::Command.ReadFrom(cfg_.get());
+  auto cmd = cmd_backup;
   if (bar.is_mmio) {
-    CommandRegLocked()
-        .FromValue(cmd_backup.reg_value())
-        .set_memory_space(false)
-        .WriteTo(cfg_.get());
+    cmd.set_memory_space(false);
   } else {
-    CommandRegLocked().FromValue(cmd_backup.reg_value()).set_io_space(false).WriteTo(cfg_.get());
+    cmd.set_io_space(false);
   }
+  cmd.WriteTo(cfg_.get());
 
-  const uint32_t addr_mask = (bar.is_mmio) ? kBarMmioAddrMask : kBarPioAddrMask;
-  const uint32_t type_bits = cfg_->Read(Config::kBar(bar.bar_id)) & ~addr_mask;
-  WriteBar(bar.bar_id, (static_cast<uint32_t>(bar.address) & addr_mask) | type_bits,
-           bar.is_64bit ? std::optional(static_cast<uint32_t>(bar.address >> 32)) : std::nullopt);
+  WriteBar(bar, bar.address);
   cmd_backup.WriteTo(cfg_.get());
   return ZX_OK;
 }
@@ -366,21 +364,12 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
   }
 
   Bar bar{};
-  const uint32_t orig_bar_val = cfg_->Read(Config::kBar(bar_id));
-  uint32_t bar_val = orig_bar_val;
-  auto reg = config::BaseAddress(bar_id).FromValue(bar_val);
+  auto reg = config::BaseAddress(bar_id).ReadFrom(cfg_.get());
 
   bar.bar_id = bar_id;
   bar.is_mmio = !reg.is_io_space();
-  if (bar.is_mmio) {
-    bar.is_64bit = (reg.mmio().type() == config::MmioBaseAddressReg::kType64Bit);
-    bar.is_prefetchable = reg.mmio().is_prefetchable();
-  } else {
-    bar.is_64bit = false;
-    bar.is_prefetchable = false;
-  }
-  const uint32_t addr_mask = (bar.is_mmio) ? kBarMmioAddrMask : kBarPioAddrMask;
-  const uint32_t type_bits = orig_bar_val & ~addr_mask;
+  bar.is_64bit = bar.is_mmio && (reg.mmio().type() == config::MmioBaseAddressReg::kType64Bit);
+  bar.is_prefetchable = bar.is_mmio && reg.mmio().is_prefetchable();
 
   // Check the read-only configuration of the BAR. If it's invalid then don't add it to our BAR
   // list.
@@ -404,14 +393,10 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
   // until the probe operation has been completed. Hopefully these special
   // systems are quiescent at this point in time, otherwise they might see
   // some minor glitching while access is disabled.
-  fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-  auto cmd_backup = CommandRegLocked().ReadFrom(cfg_.get());
+  auto cmd_backup = config::Command.ReadFrom(cfg_.get());
   bool enabled = bar.is_mmio ? cmd_backup.memory_space() : cmd_backup.io_space();
-  CommandRegLocked()
-      .FromValue(cmd_backup.reg_value())
-      .set_memory_space(false)
-      .set_io_space(false)
-      .WriteTo(cfg_.get());
+  auto cmd = cmd_backup;
+  cmd.set_memory_space(false).set_io_space(false).WriteTo(cfg_.get());
   auto restore_cmd = fit::defer([this, &cmd_backup] { cmd_backup.WriteTo(cfg_.get()); });
   if (enabled) {
     // For enabled devices save the original address in the BAR. If the device
@@ -419,14 +404,16 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
     // attempt to retain the BAR allocation.
     bar.address = bar.is_mmio ? reg.mmio().base_address() : reg.io().base_address();
     if (bar.is_mmio && bar.is_64bit) {
-      bar.address |= static_cast<uint64_t>(cfg_->Read(Config::kBar(bar_id + 1))) << 32;
+      bar.address |=
+          static_cast<uint64_t>(config::BaseAddress(bar_id + 1).ReadFrom(cfg_.get()).reg_value())
+          << 32u;
     }
   }
 
   // Write ones to figure out the size of the BAR
-  cfg_->Write(Config::kBar(bar_id), UINT32_MAX);
-  bar_val = cfg_->Read(Config::kBar(bar_id));
-  auto size_reg = config::BaseAddress(bar_id).FromValue(bar_val);
+  config::BaseAddress(bar_id).FromValue(UINT32_MAX).WriteTo(cfg_.get());
+  auto size_reg = config::BaseAddress(bar_id).ReadFrom(cfg_.get());
+  uint32_t bar_val = size_reg.reg_value();
   uint32_t size_base = bar.is_mmio ? size_reg.mmio().base_address() : size_reg.io().base_address();
   // BARs that are not wired up return all zeroes on read after probing.
   if (bar_val == 0 || (!bar.is_64bit && size_base == 0)) {
@@ -437,11 +424,12 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
   if (bar.is_mmio && bar.is_64bit) {
     // Get the high 32 bits of size for the 64 bit BAR by repeating the
     // steps of writing 1s and then reading the value of the next BAR.
-    cfg_->Write(Config::kBar(bar_id + 1), UINT32_MAX);
-    size_mask |= static_cast<uint64_t>(~cfg_->Read(Config::kBar(bar_id + 1))) << 32;
+    config::BaseAddress(bar_id + 1).FromValue(UINT32_MAX).WriteTo(cfg_.get());
+    size_mask |=
+        static_cast<uint64_t>(~config::BaseAddress(bar_id + 1).ReadFrom(cfg_.get()).reg_value())
+        << 32u;
     if (size_mask == std::numeric_limits<uint64_t>::max()) {
-      WriteBar(bar.bar_id, (static_cast<uint32_t>(bar.address) & addr_mask) | type_bits,
-               static_cast<uint32_t>(bar.address >> 32));
+      WriteBar(bar, bar.address);
       return zx::ok();
     }
   } else if (!bar.is_mmio && !(bar_val & (UINT16_MAX << 16))) {
@@ -455,8 +443,7 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
 
   // Restore the original address value we had before probing; |restore_cmd| will
   // restore the command register when probing is complete.
-  WriteBar(bar.bar_id, (static_cast<uint32_t>(bar.address) & addr_mask) | type_bits,
-           bar.is_64bit ? std::optional(static_cast<uint32_t>(bar.address >> 32)) : std::nullopt);
+  WriteBar(bar, bar.address);
 
   bars_[bar_id] = std::move(bar);
   return zx::ok();
@@ -589,17 +576,12 @@ void Device::AllocatePreassignedBarsLocked() {
       // The firmware-assigned address could not be reserved. Disable decoding
       // and clear the BAR register now so it cannot conflict with allocations
       // made for other devices before this BAR is reallocated.
-      {
-        fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-        if (bar.is_mmio) {
-          CommandRegLocked().ReadFrom(cfg_.get()).set_memory_space(false).WriteTo(cfg_.get());
-        } else {
-          CommandRegLocked().ReadFrom(cfg_.get()).set_io_space(false).WriteTo(cfg_.get());
-        }
+      if (bar.is_mmio) {
+        config::Command.ReadFrom(cfg_.get()).set_memory_space(false).WriteTo(cfg_.get());
+      } else {
+        config::Command.ReadFrom(cfg_.get()).set_io_space(false).WriteTo(cfg_.get());
       }
-      const uint32_t addr_mask = (bar.is_mmio) ? kBarMmioAddrMask : kBarPioAddrMask;
-      const uint32_t type_bits = cfg_->Read(Config::kBar(bar.bar_id)) & ~addr_mask;
-      WriteBar(bar.bar_id, type_bits, bar.is_64bit ? std::optional(0u) : std::nullopt);
+      WriteBar(bar, 0);
       bar.address = 0;
     }
   }
@@ -615,8 +597,7 @@ zx::result<> Device::AllocateBars() {
   bool enable_mmio = false;
   bool enable_pio = false;
   if (is_bridge()) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    auto cmd = CommandRegLocked().ReadFrom(cfg_.get());
+    auto cmd = config::Command.ReadFrom(cfg_.get());
     enable_mmio = cmd.memory_space();
     enable_pio = cmd.io_space();
   }
@@ -641,9 +622,7 @@ zx::result<> Device::AllocateBars() {
   // Allocate BARs for the device while keeping decoding disabled so that
   // command register decode bits are only enabled once all BARs are programmed.
   if (!bar_allocation_order.empty()) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    CommandRegLocked()
-        .ReadFrom(cfg_.get())
+    config::Command.ReadFrom(cfg_.get())
         .set_memory_space(false)
         .set_io_space(false)
         .WriteTo(cfg_.get());
@@ -665,8 +644,7 @@ zx::result<> Device::AllocateBars() {
     }
   }
   if (enable_mmio || enable_pio) {
-    fbl::AutoLock cmd_lock(&cmd_reg_lock_);
-    auto cmd = CommandRegLocked().ReadFrom(cfg_.get());
+    auto cmd = config::Command.ReadFrom(cfg_.get());
     if (enable_mmio) {
       cmd.set_memory_space(true);
     }
@@ -817,7 +795,7 @@ void Device::GetInterruptModes(GetInterruptModesCompleter::Sync& completer) {
 }
 
 void Device::ReadConfig8(ReadConfig8RequestView request, ReadConfig8Completer::Sync& completer) {
-  auto result = ReadConfig<uint8_t, PciReg8>(request->offset);
+  auto result = ReadConfig<uint8_t>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
     RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
@@ -828,7 +806,7 @@ void Device::ReadConfig8(ReadConfig8RequestView request, ReadConfig8Completer::S
 }
 
 void Device::ReadConfig16(ReadConfig16RequestView request, ReadConfig16Completer::Sync& completer) {
-  auto result = ReadConfig<uint16_t, PciReg16>(request->offset);
+  auto result = ReadConfig<uint16_t>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
     RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
@@ -839,7 +817,7 @@ void Device::ReadConfig16(ReadConfig16RequestView request, ReadConfig16Completer
 }
 
 void Device::ReadConfig32(ReadConfig32RequestView request, ReadConfig32Completer::Sync& completer) {
-  auto result = ReadConfig<uint32_t, PciReg32>(request->offset);
+  auto result = ReadConfig<uint32_t>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
     RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
@@ -850,7 +828,7 @@ void Device::ReadConfig32(ReadConfig32RequestView request, ReadConfig32Completer
 }
 
 void Device::WriteConfig8(WriteConfig8RequestView request, WriteConfig8Completer::Sync& completer) {
-  zx_status_t status = WriteConfig<uint8_t, PciReg8>(request->offset, request->value);
+  zx_status_t status = WriteConfig<uint8_t>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
     RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
@@ -862,7 +840,7 @@ void Device::WriteConfig8(WriteConfig8RequestView request, WriteConfig8Completer
 
 void Device::WriteConfig16(WriteConfig16RequestView request,
                            WriteConfig16Completer::Sync& completer) {
-  zx_status_t status = WriteConfig<uint16_t, PciReg16>(request->offset, request->value);
+  zx_status_t status = WriteConfig<uint16_t>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
     RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
@@ -874,7 +852,7 @@ void Device::WriteConfig16(WriteConfig16RequestView request,
 
 void Device::WriteConfig32(WriteConfig32RequestView request,
                            WriteConfig32Completer::Sync& completer) {
-  zx_status_t status = WriteConfig<uint32_t, PciReg32>(request->offset, request->value);
+  zx_status_t status = WriteConfig<uint32_t>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
     RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
