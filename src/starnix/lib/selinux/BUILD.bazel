@@ -154,6 +154,7 @@ rustc_library(
             "//third_party/rust_crates/vendor:parking_lot",
         ],
         "//conditions:default": [
+            "//sdk/rust/zx",
             "//src/starnix/lib/starnix_sync",
         ],
     }),
