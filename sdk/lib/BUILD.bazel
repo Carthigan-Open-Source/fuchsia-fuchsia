@@ -2,7 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests_host_test",
+    ],
+)
 
 test_suite(
     name = "target_tests",
@@ -23,7 +33,15 @@ test_suite(
         "//sdk/lib/driver/resource/rust:tests",
         "//sdk/lib/fdio/tests/getaddrinfo:getaddrinfo_tests",
         "//sdk/lib/fidl/cpp/tests/coding:fidl_cpp_natural_coding_tests",
+        "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests",
+        "//sdk/lib/fidl/cpp/tests/dispatcher:fidl_cpp_dispatcher_tests",
+        "//sdk/lib/fidl/cpp/tests/dispatcher:fidl_cpp_messaging_public_api_tests",
         "//sdk/lib/fidl/cpp/tests/formatter:fidl_cpp_formatter_tests",
+        "//sdk/lib/fidl/cpp/tests/hlcpp_conversion:fidl_hlcpp_conversion_tests",
+        "//sdk/lib/fidl/cpp/tests/integration:fidl_cpp_binding_group_tests",
+        "//sdk/lib/fidl/cpp/tests/integration:fidl_cpp_gen_api_tests",
+        "//sdk/lib/fidl/cpp/tests/integration:fidl_cpp_unknown_interactions_tests",
+        "//sdk/lib/fidl/cpp/tests/integration:fidl_cpp_wire_interop_tests",
         "//sdk/lib/fidl/cpp/tests/natural_ostream:fidl_cpp_natural_ostream_tests",
         "//sdk/lib/fidl/cpp/tests/natural_types:fidl_cpp_natural_type_api_tests",
         "//sdk/lib/fuchsia-mem-ext/tests:fuchsia-mem-ext-test-package",

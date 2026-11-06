@@ -163,6 +163,8 @@ def _is_exempt_from_linting(package, excluded_checks):
     # It's possible subdirectories of the packages below will need to be added.
     _fidl_test_packages = [
         "//sdk/lib/fidl/cpp/tests",
+        "//sdk/lib/fidl/cpp/tests/hlcpp_conversion/fidl",
+        "//sdk/lib/fidl/cpp/tests/integration",
         "//sdk/testing/fidl",
         "//sdk/testing/fidl/protocols_tests",
         "//sdk/testing/fidl/types_tests",
@@ -170,6 +172,9 @@ def _is_exempt_from_linting(package, excluded_checks):
         "//src/lib/fidl/c/coding_tables_tests",
         "//src/lib/fidl/c/walker_tests",
         "//src/lib/fidl/llcpp/tests",
+        "//src/lib/fidl/llcpp/tests/integration",
+        "//src/lib/fidl/llcpp/tests/message_container",
+        "//src/lib/fidl/llcpp/tests/transport",
         "//src/lib/fidl/rust/external_tests",
         "//src/tests/benchmarks/fidl/benchmark_suite",
         "//src/tests/fidl",

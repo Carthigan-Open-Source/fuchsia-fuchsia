@@ -35,6 +35,7 @@ idk_cc_source_library_zx(
         "//sdk/lib/sys/service/cpp:__pkg__",
         "//src/connectivity/location/gnss:__pkg__",
         "//src/lib/callback:__pkg__",
+        "//src/lib/fidl/llcpp/tests/dispatcher:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/lib/timekeeper:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
