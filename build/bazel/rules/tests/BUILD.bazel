@@ -132,6 +132,7 @@ filegroup(
 
         # Aspect and component rule tests
         "//build/bazel/aspects/tests",
+        "//build/bazel/aspects/tests:build_only_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/rust/tests",
     ],
@@ -225,6 +226,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//build/bazel/aspects/tests:host_tests",
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
     ],

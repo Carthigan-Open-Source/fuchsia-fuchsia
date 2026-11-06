@@ -36,6 +36,12 @@ exports_files(
     visibility = ["//build/bazel/rules/host_tests:__pkg__"],
 )
 
+# Used by pyrefly_aspect() to configure static Python type checking hermetically.
+exports_files(
+    ["pyproject.toml"],
+    visibility = ["//build/bazel/aspects:__pkg__"],
+)
+
 # Executed by some shac tests, rather than mocked.
 exports_files(
     glob(["prebuilt/third_party/keep-sorted/*/keep-sorted"]),
