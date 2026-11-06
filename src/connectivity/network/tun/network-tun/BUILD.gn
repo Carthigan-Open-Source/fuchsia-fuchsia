@@ -62,6 +62,10 @@ fuchsia_component("component") {
   component_name = "network-tun"
   manifest = "meta/network-tun.cml"
   deps = [ ":bin" ]
+  visibility = [
+    ":*",
+    "//src/connectivity/network/testing/netemul/service:*",
+  ]
 }
 
 fuchsia_package("network-tun") {
