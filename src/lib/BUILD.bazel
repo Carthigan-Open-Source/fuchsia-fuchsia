@@ -34,6 +34,7 @@ test_suite(
         "//src/lib/test_diagnostics/rust:test_diagnostics_host_unittests",
         "//src/lib/testing/temp_test_env:lib_test",
         "//src/lib/transfer_manifest:transfer_manifest_test",
+        "//src/lib/utf_conversion:host_tests",
         "//src/lib/zxc/tests:zxc_host_unittests",
     ],
 )
@@ -101,6 +102,7 @@ test_suite(
         "//src/lib/rust_url:rust_url_unittests",
         "//src/lib/test_diagnostics/rust:test_diagnostics_unittests",
         "//src/lib/ui/carnelian:carnelian-tests",
+        "//src/lib/utf_conversion:tests",
         "//src/lib/watch_handler:watch-handler-tests",
         "//src/lib/zxc/tests:zxc-tests",
     ],
