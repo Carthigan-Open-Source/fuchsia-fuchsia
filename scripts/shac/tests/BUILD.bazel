@@ -21,6 +21,7 @@ test_suite(
         ":confusing_characters_test",
         ":docs_test",
         ":fidl_test",
+        ":fx_host_tools_test",
         ":gn_test",
         ":keep_sorted_test",
         ":mirror_blocklists_test",
@@ -93,6 +94,12 @@ host_shac_test(
 host_shac_test(
     name = "fidl_test",
     src = "fidl_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "fx_host_tools_test",
+    src = "fx_host_tools_test.star",
     data = ["//scripts/shac:starlark_files"],
 )
 

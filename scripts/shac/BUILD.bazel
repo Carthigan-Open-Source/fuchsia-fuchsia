@@ -26,6 +26,7 @@ filegroup(
         "dml.star",
         "docs.star",
         "fidl.star",
+        "fx_host_tools.star",
         "gn.star",
         "go.star",
         "json.star",

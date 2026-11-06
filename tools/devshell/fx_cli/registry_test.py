@@ -647,6 +647,77 @@ class FxRegistryToolTests(unittest.TestCase):
                 passed_env_with_dir["PYTHONHOME"], "/hermetic/python"
             )
 
+    def test_global_fuchsia_dir_flag_before_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = Path(td)
+            reg_dir = fuchsia_dir / "tools" / "devshell"
+            reg_dir.mkdir(parents=True)
+            reg_path = reg_dir / "fx_host_tools.json"
+            reg_path.write_text("{}", encoding="utf-8")
+
+            rc = registry.main(["--fuchsia-dir", str(fuchsia_dir), "check"])
+            self.assertEqual(rc, 0)
+
+            reg_path.write_text("[]", encoding="utf-8")
+            with mock.patch.object(sys, "stderr", new=io.StringIO()):
+                rc_invalid = registry.main(
+                    ["--fuchsia-dir", str(fuchsia_dir), "check"]
+                )
+            self.assertEqual(rc_invalid, 1)
+
+    def test_check_with_vendor_and_registry_file_preserves_vendor_validation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = Path(td)
+            pkg_dir = fuchsia_dir / "tools" / "foo"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "BUILD.bazel").write_text("# build\n", encoding="utf-8")
+
+            custom_reg = fuchsia_dir / "custom_vendor_fx_host_tools.json"
+            custom_reg.write_text(
+                json.dumps({"bad_vendor_tool": "//tools/foo:bar"}, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", new=stderr_buf):
+                rc = registry.main(
+                    [
+                        "check",
+                        "--fuchsia-dir",
+                        str(fuchsia_dir),
+                        "--vendor",
+                        "acme",
+                        "--registry-file",
+                        str(custom_reg),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn(
+                "must have target or script starting with '//vendor/acme/'",
+                stderr_buf.getvalue(),
+            )
+            self.assertEqual(
+                registry._infer_vendor_from_path(
+                    fuchsia_dir
+                    / "vendor"
+                    / "acme"
+                    / "scripts"
+                    / "devshell"
+                    / "fx_host_tools.json",
+                    fuchsia_dir,
+                ),
+                "acme",
+            )
+            self.assertIsNone(
+                registry._infer_vendor_from_path(
+                    fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json",
+                    fuchsia_dir,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

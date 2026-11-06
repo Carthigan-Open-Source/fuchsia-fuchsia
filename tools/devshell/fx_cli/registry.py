@@ -210,7 +210,8 @@ def discover_registry_files(
     registry_file: str | None = None,
 ) -> list[tuple[str, Path]]:
     if registry_file:
-        return [("custom", Path(registry_file))]
+        label = f"vendor/{vendor}" if vendor else "custom"
+        return [(label, Path(registry_file))]
     if vendor:
         path = resolve_registry_path(fuchsia_dir, vendor=vendor)
         return [(f"vendor/{vendor}", path)]
@@ -642,27 +643,32 @@ def validate_registry_file(
     return errors
 
 
+def _infer_vendor_from_path(path: Path, fuchsia_dir: Path) -> str | None:
+    try:
+        rel = path.resolve().relative_to(fuchsia_dir)
+        parts = rel.parts
+        if len(parts) >= 2 and parts[0] == "vendor":
+            return parts[1]
+    except ValueError:
+        pass
+    return None
+
+
 def _cmd_check(args: argparse.Namespace, fuchsia_dir: Path) -> int:
     files_to_check: list[tuple[str | None, Path]] = []
     if args.files:
         for f in args.files:
             p = Path(f).resolve()
-            vendor = None
-            try:
-                rel = p.relative_to(fuchsia_dir)
-                parts = rel.parts
-                if len(parts) >= 2 and parts[0] == "vendor":
-                    vendor = parts[1]
-            except ValueError:
-                pass
-            files_to_check.append((vendor, p))
+            files_to_check.append((_infer_vendor_from_path(p, fuchsia_dir), p))
     else:
         discovered = discover_registry_files(
             fuchsia_dir, vendor=args.vendor, registry_file=args.registry_file
         )
         for label, path in discovered:
             vendor = (
-                label[len("vendor/") :] if label.startswith("vendor/") else None
+                label[len("vendor/") :]
+                if label.startswith("vendor/")
+                else _infer_vendor_from_path(path, fuchsia_dir)
             )
             files_to_check.append((vendor, path))
 
@@ -681,11 +687,18 @@ def _cmd_check(args: argparse.Namespace, fuchsia_dir: Path) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     common_parent = argparse.ArgumentParser(add_help=False)
     common_parent.add_argument(
+        "--fuchsia-dir",
+        default=argparse.SUPPRESS,
+        help="Path to Fuchsia source checkout root.",
+    )
+    common_parent.add_argument(
         "--vendor",
+        default=argparse.SUPPRESS,
         help="Operate on vendor/<VENDOR>/scripts/devshell/fx_host_tools.json.",
     )
     common_parent.add_argument(
         "--registry-file",
+        default=argparse.SUPPRESS,
         help="Explicit path to an fx_host_tools.json registry file.",
     )
 
@@ -813,7 +826,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    fuchsia_dir = resolve_fuchsia_dir()
+    for attr in ("fuchsia_dir", "vendor", "registry_file"):
+        if not hasattr(args, attr):
+            setattr(args, attr, None)
+    fuchsia_dir = (
+        Path(args.fuchsia_dir).resolve()
+        if args.fuchsia_dir
+        else resolve_fuchsia_dir()
+    )
     try:
         if args.subcommand in (None, "list"):
             if args.subcommand is None:
