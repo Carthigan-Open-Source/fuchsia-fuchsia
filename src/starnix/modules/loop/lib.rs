@@ -22,7 +22,7 @@ use starnix_core::vfs::{
 };
 use starnix_ext::map_ext::EntryExt;
 use starnix_logging::track_stub;
-use starnix_sync::{LockDepMutex, LoopDeviceStateLock, LoopDevicesLock};
+use starnix_sync::{LockDepMutex, LoopDeviceStateLock, LoopDevicesLock, allow_subclass};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::{DeviceId, LOOP_MAJOR};
@@ -386,11 +386,11 @@ impl FileOps for LoopDeviceFile {
             } else {
                 data
             };
-            let r = backing_file.write_at(
-                current_task,
-                self.device.offset_for_backing_file(offset),
-                data,
-            );
+            let backing_offset = self.device.offset_for_backing_file(offset);
+            // Safe because LoopDevice::validate_backing_file ensures the loop backing chain is
+            // acyclic.
+            let _token = allow_subclass();
+            let r = backing_file.write_at(current_task, backing_offset, data);
             r
         } else {
             error!(ENOSPC)

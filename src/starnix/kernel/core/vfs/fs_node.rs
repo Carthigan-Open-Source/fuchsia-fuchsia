@@ -28,8 +28,9 @@ use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
 use starnix_logging::{log_error, track_stub};
 use starnix_sync::{
-    DynamicLockDepRwLock, FsNodeAppend, FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel,
-    FsNodeInfoRecursiveLevel, FsNodeWriteGuardStateLock, FuseFsNodeInfoLevel, LockDepMutex,
+    BlockDeviceFsNodeAppendLevel, DynamicLockDepRwLock, FsNodeAppend, FsNodeAppendRecursive,
+    FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel, FsNodeInfoRecursiveLevel,
+    FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel, FuseFsNodeInfoLevel, LockDepMutex,
     LockDepReadGuard, allow_subclass,
 };
 use starnix_types::ownership::{Releasable, ReleaseGuard};
@@ -71,8 +72,8 @@ impl Default for FsNodeLinkBehavior {
     }
 }
 
-pub type AppendLockGuard<'a> = RwQueueReadGuard<'a, FsNodeAppend>;
-pub type AppendLockWriteGuard<'a> = RwQueueWriteGuard<'a, FsNodeAppend>;
+pub type AppendLockGuard<'a> = RwQueueReadGuard<'a>;
+pub type AppendLockWriteGuard<'a> = RwQueueWriteGuard<'a>;
 
 bitflags! {
     pub struct FsNodeFlags: u8 {
@@ -101,7 +102,7 @@ pub struct FsNode {
     /// FileObjects writing with O_APPEND should grab a write() lock on this
     /// field to ensure they operate sequentially. FileObjects writing without
     /// O_APPEND should grab read() lock so that they can operate in parallel.
-    pub append_lock: RwQueue<FsNodeAppend>,
+    pub append_lock: RwQueue,
 
     /// Mutable information about this node.
     ///
@@ -1226,6 +1227,7 @@ impl FsNode {
         let mut info = info;
         ops.initial_info(&mut info);
 
+        let is_blk = info.mode.is_blk();
         let fs_lockdep_type =
             fs.upgrade().map(|fs| fs.fs_lockdep_type()).unwrap_or(FsLockDepType::Normal);
         let info_lock = match fs_lockdep_type {
@@ -1233,30 +1235,27 @@ impl FsNode {
             FsLockDepType::Fuse => DynamicLockDepRwLock::new::<FuseFsNodeInfoLevel>(info),
             FsLockDepType::Recursive => DynamicLockDepRwLock::new::<FsNodeInfoRecursiveLevel>(info),
         };
-
-        // The linter will fail in non test mode as it will not see the lock check.
-        #[allow(clippy::let_and_return)]
-        {
-            let result = Self {
-                ino,
-                flags,
-                ops,
-                fs,
-                info: info_lock,
-                append_lock: Default::default(),
-                rare_data: Default::default(),
-                write_guard_state: Default::default(),
-                fsverity: Default::default(),
-                security_state: Default::default(),
-            };
-            #[cfg(any(test, debug_assertions))]
-            {
-                let _l1 = result.append_lock.read_for_lock_ordering();
-                let _l2 = result.info.read();
-                let _l3 = result.write_guard_state.lock();
-                let _l4 = result.fsverity.lock();
+        let append_lock = if is_blk {
+            RwQueue::new::<BlockDeviceFsNodeAppendLevel>()
+        } else {
+            match fs_lockdep_type {
+                FsLockDepType::Normal => RwQueue::new::<FsNodeAppend>(),
+                FsLockDepType::Fuse => RwQueue::new::<FuseFsNodeAppendLevel>(),
+                FsLockDepType::Recursive => RwQueue::new::<FsNodeAppendRecursive>(),
             }
-            result
+        };
+
+        Self {
+            ino,
+            flags,
+            ops,
+            fs,
+            info: info_lock,
+            append_lock,
+            rare_data: Default::default(),
+            write_guard_state: Default::default(),
+            fsverity: Default::default(),
+            security_state: Default::default(),
         }
     }
 

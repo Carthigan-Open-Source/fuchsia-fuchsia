@@ -25,7 +25,7 @@ use starnix_core::vfs::{
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
-    DynamicLockDepRwLock, FsNodeAppend, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
+    DynamicLockDepRwLock, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
     OverlayFsDirEntriesLock, OverlayFsStateLock,
 };
 use starnix_uapi::auth::{Credentials, FsCred};
@@ -824,7 +824,7 @@ impl FsNodeOps for OverlayNodeOps {
         &'a self,
         node: &'a FsNode,
         current_task: &CurrentTask,
-    ) -> Result<RwQueueReadGuard<'a, FsNodeAppend>, Errno> {
+    ) -> Result<RwQueueReadGuard<'a>, Errno> {
         self.node.as_mounter(current_task, || {
             let upper_node = self.node.ensure_upper(current_task, &node.fs())?.entry.node.as_ref();
             upper_node.ops().append_lock_read(upper_node, current_task)
@@ -835,7 +835,7 @@ impl FsNodeOps for OverlayNodeOps {
         &'a self,
         node: &'a FsNode,
         current_task: &CurrentTask,
-    ) -> Result<RwQueueWriteGuard<'a, FsNodeAppend>, Errno> {
+    ) -> Result<RwQueueWriteGuard<'a>, Errno> {
         self.node.as_mounter(current_task, || {
             let upper_node = self.node.ensure_upper(current_task, &node.fs())?.entry.node.as_ref();
             upper_node.ops().append_lock_write(upper_node, current_task)
