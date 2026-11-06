@@ -29,6 +29,8 @@ cml_shard(
     includes = [":realm_builder_no_diagnostics.shard"],
     shard = "realm_builder.shard.cml",
     visibility = [
+        "//src/hwinfo/mock/integration/testing/realm-factory:__pkg__",
+        "//src/hwinfo/mock/integration/tests:__pkg__",
         "//src/lib/fuchsia-component-test:__pkg__",
         "//src/lib/fuchsia-rseq:__pkg__",
         "//src/starnix/modules/usbfs:__pkg__",
