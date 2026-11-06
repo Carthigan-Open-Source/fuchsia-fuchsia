@@ -3579,7 +3579,9 @@ mod tests {
             task_builder,
             move |worker_task| {
                 let result = f(worker_task);
-                worker_task.write().set_exiting(starnix_core::task::ExitStatus::Exit(0));
+                worker_task
+                    .write()
+                    .set_exit_status_if_not_already(starnix_core::task::ExitStatus::Exit(0));
                 let _ = sender.send(result);
                 error!(EHWPOISON)
             },

@@ -1854,9 +1854,8 @@ mod tests {
                 }
 
                 assert!(has_line("State:\tR (running)"));
-                // Like Linux, an exiting task keeps reporting its run state until it has exited.
-                target_task.write().set_exiting(ExitStatus::Exit(0));
-                assert!(has_line("State:\tR (running)"));
+                target_task.write().set_exit_status(ExitStatus::Exit(0));
+                assert!(has_line("State:\tZ (zombie)"));
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )

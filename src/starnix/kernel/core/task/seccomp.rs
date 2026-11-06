@@ -644,10 +644,10 @@ impl SeccompState {
                 let mut task_state = current_task.write();
 
                 if is_last_thread {
-                    task_state.set_exiting(ExitStatus::CoreDump(SIGSYS));
+                    task_state.set_exit_status_if_not_already(ExitStatus::CoreDump(SIGSYS));
                     task_state.core_dump_signal = Some(SignalInfo::kernel(SIGSYS));
                 } else {
-                    task_state.set_exiting(ExitStatus::Kill(SIGSYS));
+                    task_state.set_exit_status_if_not_already(ExitStatus::Kill(SIGSYS));
                 }
                 Some(Err(errno_from_code!(0)))
             }

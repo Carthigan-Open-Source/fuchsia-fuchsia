@@ -187,7 +187,7 @@ pub mod tests {
             }
             OwnedRef::take(&mut self.proc).release(&self.kernel);
             if let Some(task) = self.task.as_ref() {
-                task.write().set_exiting(ExitStatus::Exit(0));
+                task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
             }
         }
     }
@@ -5229,7 +5229,7 @@ pub mod tests {
                 )
                 .expect("BINDER_FREEZE after BINDER_THREAD_EXIT");
 
-            worker_task.write().set_exiting(ExitStatus::Exit(0));
+            worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -6758,9 +6758,9 @@ pub mod tests {
             // Clean up auxiliary tasks and threads.
             worker_thread.release(current_task.kernel());
             for churn_task in &churn_tasks {
-                churn_task.write().set_exiting(ExitStatus::Exit(0));
+                churn_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
             }
-            worker_task.write().set_exiting(ExitStatus::Exit(0));
+            worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -6831,7 +6831,7 @@ pub mod tests {
             // waiting for the reply.
             client.proc.unregister_thread(client.task().kernel(), &client.thread.tid);
             let leader_task = client.task.take().expect("client leader task");
-            leader_task.write().set_exiting(ExitStatus::Exit(0));
+            leader_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
             drop(leader_task);
 
             assert!(client.proc.key.get_task().is_err());
@@ -6850,7 +6850,7 @@ pub mod tests {
             assert_received_fd_reply(&aux_thread, &aux_task, FD_COOKIE, &file);
 
             aux_thread.release(current_task.kernel());
-            aux_task.write().set_exiting(ExitStatus::Exit(0));
+            aux_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -8093,7 +8093,7 @@ pub mod tests {
 
             reregistered.release(current_task.kernel());
             proc_fixture.proc.unregister_thread(current_task.kernel(), &aux_task.tid);
-            aux_task.write().set_exiting(ExitStatus::Exit(0));
+            aux_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -8161,7 +8161,7 @@ pub mod tests {
 
             assert_eq!(proc_fixture.proc.lock().auxiliary_threads_count, 0);
             for worker_task in worker_tasks {
-                worker_task.write().set_exiting(ExitStatus::Exit(0));
+                worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
             }
         })
         .await;
@@ -8491,7 +8491,7 @@ pub mod tests {
             assert!(receiver.proc.available_threads.is_empty());
             assert_eq!(receiver.proc.lock().command_queue.len(), 1);
 
-            dead_task.write().set_exiting(ExitStatus::Exit(0));
+            dead_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -8536,7 +8536,7 @@ pub mod tests {
 
             second.release(kernel);
             receiver.proc.unregister_thread(kernel, &second_task.tid);
-            second_task.write().set_exiting(ExitStatus::Exit(0));
+            second_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
         })
         .await;
     }
@@ -8786,7 +8786,7 @@ pub mod tests {
                         wake_epoch.fetch_add(1, Ordering::Release);
                         wake_epoch.wake_all();
 
-                        worker_task.write().set_exiting(ExitStatus::Exit(0));
+                        worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
                         let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
                             thread.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup thread")
                         });
@@ -8950,7 +8950,7 @@ pub mod tests {
 
                         proc.unregister_thread(worker_task.kernel(), &worker_task.tid);
                         proc.release(worker_task.kernel());
-                        worker_task.write().set_exiting(ExitStatus::Exit(0));
+                        worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
                         let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
                             thread.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup thread")
                         });
@@ -9051,7 +9051,7 @@ pub mod tests {
 
                         proc.unregister_thread(worker_task.kernel(), &worker_task.tid);
                         proc.release(worker_task.kernel());
-                        worker_task.write().set_exiting(ExitStatus::Exit(0));
+                        worker_task.write().set_exit_status_if_not_already(ExitStatus::Exit(0));
                         let thread_handle = fuchsia_runtime::with_thread_self(|thread| {
                             thread.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup thread")
                         });
