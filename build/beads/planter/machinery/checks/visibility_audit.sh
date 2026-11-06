@@ -1241,17 +1241,7 @@ for rel_path in sorted(candidate_files):
             and is_public_lib_rule
             and (func_name.startswith("idk_") or rl.is_public_sdk_or_ulib_pkg(pkg_path))
         )
-        allow_unrestricted_gn_subpkgs = (
-            is_unrestricted_public_lib
-            or (
-                not is_test_rule
-                and target_name not in test_rule_targets
-                and target_name not in package_targets
-                and target_name not in orig_gn_vis_map
-                and target_name in orig_gn_unrestricted_targets
-                and len(target_rdeps) > 0
-            )
-        )
+        allow_unrestricted_gn_subpkgs = is_unrestricted_public_lib
         narrow_vis = rl.recommend_narrow_visibility(target_rdeps, pkg_path)
         area_rollup_vis = rl.recommend_area_rollup_visibility(target_rdeps, pkg_path)
         rec_target_vis = rl.recommend_visibility(
@@ -1268,6 +1258,8 @@ for rel_path in sorted(candidate_files):
             idk_targets=idk_targets,
         )
         is_globally_used = rl.is_globally_used_target(target_rdeps, pkg_path)
+        if pkg_path.startswith("src/lib/assembly/"):
+            is_globally_used = False
         preserved_gn_vis = (
             None
             if is_test_rule or is_globally_used

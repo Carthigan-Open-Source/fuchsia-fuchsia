@@ -2376,6 +2376,21 @@ for rel_path, full_path in bazel_files:
                 continue
             break
 
+
+    # Flag TODO comments missing the required fxbug.dev link format.
+    for idx_l, raw_l in enumerate(src_lines, start=1):
+        if re.search(r"^\s*#.*?\bTODO\b", raw_l):
+            if "https://fxbug.dev/" not in raw_l:
+                _emit(
+                    findings,
+                    "invalid_todo_format",
+                    "error",
+                    rel_path,
+                    idx_l,
+                    f"Line contains a TODO comment without the required tracking bug format.",
+                    f"Update the TODO in '{rel_path}' to use the `TODO(https://fxbug.dev/<id>)` format.",
+                )
+
     # Flag WLAN-only tracking bug 543568916 when cited in non-WLAN packages.
     if pkg_dir and not pkg_dir.startswith("src/connectivity/wlan"):
         for idx_l, raw_l in enumerate(src_lines, start=1):
@@ -4320,6 +4335,23 @@ for rel_path, full_path in bazel_files:
                             "instead of restricting the target with `target_compatible_with`.", f"Set `srcs` directly to the source list on '{target_name}', replace the "
                             f"`select()` + `# @bazel2gn:raw_overwrite` workaround with "
                             f"`target_compatible_with = [\"{cond}\"]`, and re-run `fx bazel2gn`.")
+
+
+        if rule_name == "build_flags" and "test" in target_name.lower():
+            has_testonly = any(
+                kw.arg == "testonly" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            )
+            if not has_testonly:
+                _emit(
+                    findings,
+                    "missing_testonly_on_test_build_flags",
+                    "error",
+                    rel_path,
+                    getattr(node, "lineno", 1),
+                    f"`build_flags` target '{target_name}' appears to mirror a test-specific GN config but is missing `testonly = True`.",
+                    f"Add `testonly = True` to `build_flags(name = \"{target_name}\", ...)` in '{rel_path}'."
+                )
 
         # 6. genrule commands added or changed by the migration build paths and arguments from
         #    Bazel's predefined variables and Starlark values, not from shell command substitution

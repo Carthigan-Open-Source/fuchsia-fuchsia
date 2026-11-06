@@ -34,7 +34,7 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
      such as `//sdk/lib/...` or `//sdk/fidl/...` are still needed when they depend on the target).
    - Omit `":__pkg__"` (implicit; bazel2gn adds GN `":*"` itself, so never add it via
      `raw_attribute`), never use `"//visibility:public"` outside `//build/bazel_sdk/...`,
-     and expose vendor callers via `"//vendor/google:__subpackages__"`.
+     and expose vendor callers via `"//vendor/google:__subpackages__"`. Do NOT default to `visibility = ["//:__subpackages__"]` just because GN omitted `visibility`. When a target has a few callers (e.g. <= 5 or within 1-2 subsystems), list the exact consumer packages (e.g. `//caller:__pkg__`) instead of `//:__subpackages__`.
    - A target that re-exports another (e.g. `fx_cc_library("<dir>")` with `deps = [":headers"]`)
      needs the re-exported target's `visibility` (never broader), even with no external rdeps;
      omitting it makes the GN copy public and bypasses the narrower list.
@@ -46,7 +46,7 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
 new custom test `.cml` when required). Never edit `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
 `<sdk/lib/...>` include fixes, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
-updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
+updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Every `TODO` comment in `BUILD.bazel` must include an issue link (e.g., `TODO(https://fxbug.dev/<id>)`). Omit unbuilt template
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
@@ -84,7 +84,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`. For angled
   workspace-root `#include <src/...>`, set documented `copts = ["-I."]` (with `# @bazel2gn:skip` in
   dual builds). `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
-  in `summary`.
+  in `summary` (always set `testonly = True` on `build_flags` targets mirroring a test-specific GN config).
 
 ### 2. Rust (`rustc_*`), Go (`go_*`), FIDL & `.gni` Build Args
 - **Rust**: Load `rustc_library`, `rustc_binary`, `rustc_proc_macro`, `rustc_test` from
@@ -163,8 +163,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `includes` (reuse the shard's existing `exports_files`/`cml_shard`, adding your package to its
   `visibility`; otherwise prefer a new `cml_shard`). Wrap binaries in
   `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
-  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). Never add
-  `tags = ["manual"]` to any target, except a target that a Fuchsia package wrapper in the same
+  `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). GN `resource()` targets cannot be translated natively; leave them above the sentinel in `BUILD.gn` and wrap them with `# @bazel2gn:skip` in `BUILD.bazel`. Never add
+  `tags = ["manual"]` to `fx_cc_test_binary` or package targets, except an inner unpacked `rustc_test` target that a Fuchsia package wrapper in the same
   `BUILD.bazel` wraps (`fx_unittest_package(unit_tests)`, `fx_unittest_component(binary)`, or
   `fx_packaged_binary(binary)`), a binary (`rustc_binary`, `rust_binary`, `fx_cc_binary`,
   `cc_binary`), or any target of a Bazel-only package (no `## BAZEL2GN SENTINEL` in `BUILD.gn`).

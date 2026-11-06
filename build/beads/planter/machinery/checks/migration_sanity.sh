@@ -2283,6 +2283,21 @@ for pkg_dir in sorted(candidate_dirs):
                     "and format with `fx format-code`."
                 ))
 
+    def check_ifttt_on_bridge_files(g_info, grel):
+        if not g_info or not g_info.get("pre_targets"):
+            return
+        for gname, (gtmpl, _, gbody) in g_info["pre_targets"].items():
+            if gtmpl == "bazel_fuchsia_package" and "LINT.IfChange" in gbody:
+                gline = g_info["pre_text"].count("\n", 0, g_info["pre_text"].find(gbody)) + 1
+                msg = (
+                    f"`bazel_fuchsia_package(\"{gname}\")` in '{grel}' contains a `# LINT.IfChange` "
+                    "directive, which is unnecessary and triggers `sentinel_drift` warnings."
+                )
+                rem = (
+                    f"Remove `# LINT.IfChange` / `# LINT.ThenChange(...)` from `{gname}` in '{grel}'."
+                )
+                _emit(findings, "unnecessary_lint_guard_on_bridge", "error", grel, gline, msg, rem)
+
     # Check whether an out-of-target package only adds a minimal `# @bazel2gn:skip`
     # bridge-stub BUILD.bazel while leaving its existing BUILD.gn untouched.
     def is_untouched_gn_bridge_stub_pkg(cur_pkg_dir, grel, g_info, b_targets):
@@ -2300,6 +2315,27 @@ for pkg_dir in sorted(candidate_dirs):
         continue
 
     check_unused_gn_imports(gn_info, gn_rel, pkg_dir)
+
+    def check_unsupported_zircon_only_library(g_info, b_targets):
+        if not g_info or not pkg_dir:
+            return
+        if not pkg_dir.startswith("zircon/"):
+            return
+        for t in b_targets:
+            if "library" in t.get("kind", ""):
+                _emit(
+                    findings,
+                    "unsupported_zircon_only_library",
+                    "error",
+                    f"{pkg_dir}/BUILD.bazel",
+                    t.get("line", 1),
+                    f"Library target '{t.get('name', '')}' in zircon/ might only be used inside zircon/. Do not migrate libraries only used inside zircon/kernel or zircon/ unless transitively used outside it.",
+                    f"Verify the library has callers outside zircon/. If not, revert its migration."
+                )
+
+    check_unsupported_zircon_only_library(gn_info, bazel_targets)
+
+    check_ifttt_on_bridge_files(gn_info, gn_rel)
 
     if gn_info and gn_info["has_sentinel"]:
         bazel_names = {t["name"] for t in bazel_targets}
