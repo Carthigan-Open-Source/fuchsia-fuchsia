@@ -95,8 +95,7 @@ int main() {
              /*to=*/kLegacyPreviousGracefulRebootReasonFile);
     MoveFile(/*from=*/kCurrentGracefulShutdownInfoFile, /*to=*/kPreviousGracefulShutdownInfoFile);
     MoveFile(/*from=*/kCurrentSystemTimePath, /*to=*/kPreviousSystemTimePath);
-    MoveFile(/*from=*/kCurrentDiskBackedLogsMetadataPath,
-             /*to=*/kPreviousDiskBackedLogsMetadataPath);
+    files::DeletePath(kLegacyDiskBackedLogsMetadataPath, /*recursive=*/false);
     MoveAndRecordBootId(uuid::Generate());
     if (std::string build_version; files::ReadFileToString(kBuildVersionPath, &build_version)) {
       MoveAndRecordBuildVersion(build_version, kPreviousBuildVersionPath, kCurrentBuildVersionPath);
@@ -130,7 +129,6 @@ int main() {
   if (component.IsFirstInstance()) {
     CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size,
                            reboot_log.GetFinalShutdownInfo().Uptime());
-    files::DeletePath(kPreviousDiskBackedLogsMetadataPath, /*recursive=*/false);
   }
 
   std::optional<std::string> local_device_id_path = kDeviceIdPath;

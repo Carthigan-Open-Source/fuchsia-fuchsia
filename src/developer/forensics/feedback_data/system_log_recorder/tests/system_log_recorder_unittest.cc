@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #include "src/developer/forensics/feedback_data/constants.h"
-#include "src/developer/forensics/feedback_data/system_log_recorder/disk_backed_logs_metadata.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/identity_decoder.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/identity_encoder.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
@@ -138,7 +137,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
 
@@ -149,8 +147,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SmokeTest) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -295,7 +291,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SingleThreaded_Flush) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const std::string kFlushStr = "FLUSH\n";
 
@@ -309,8 +304,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, SingleThreaded_Flush) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -385,7 +378,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, MultipleFlushes) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const std::string kFlushStr1 = "FLUSH 1\n";
   const std::string kFlushStr2 = "FLUSH 2\n";
@@ -400,8 +392,6 @@ TEST_F(SystemLogRecorderSingleDispatcherTest, MultipleFlushes) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -460,7 +450,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RecordsLogs) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const StorageSize kWriteSize = kMaxLogLineSize * 2;
 
@@ -471,8 +460,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RecordsLogs) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -516,7 +503,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogs) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
 
@@ -527,8 +513,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogs) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -578,7 +562,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsEmptyLogs) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
 
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
 
@@ -589,8 +572,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsEmptyLogs) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -647,7 +628,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsFallbackToArchivi
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
   SystemLogRecorder recorder(dispatcher(), write_loop->dispatcher(), services(),
                              SystemLogRecorder::WriteParameters{
@@ -656,8 +636,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsFallbackToArchivi
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -727,7 +705,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsFallbackToArchivi
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
 
   SystemLogRecorder recorder(dispatcher(), write_loop->dispatcher(), services(),
@@ -737,8 +714,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, GetCurrentBootLogsFallbackToArchivi
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -793,7 +768,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, ResumesPersistingAfterCachePurge) {
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   const StorageSize kWriteSize = kMaxLogLineSize * 2 + kDroppedFormatStrSize;
   SystemLogRecorder recorder(dispatcher(), write_loop->dispatcher(), services(),
                              SystemLogRecorder::WriteParameters{
@@ -802,8 +776,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, ResumesPersistingAfterCachePurge) {
                                  .logs_dir = logs_dir,
                                  .max_num_files = 2u,
                                  .total_log_size = 2u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -830,7 +802,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, ResumesPersistingAfterCachePurge) {
   // Persistence should have resumed into file 0.
   EXPECT_TRUE(files::IsDirectory(logs_dir));
   EXPECT_TRUE(files::IsFile(files::JoinPath(logs_dir, "0")));
-  EXPECT_TRUE(files::IsFile(metadata_path));
 
   ProductionDecoder decoder;
   const fit::result<ReaderError, ConcatenateResult> result =
@@ -872,7 +843,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   const StorageSize kWriteSize = StorageSize::Kilobytes(1);
 
   {
@@ -883,8 +853,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
                                    .logs_dir = logs_dir,
                                    .max_num_files = 4u,
                                    .total_log_size = 4u * kWriteSize,
-                                   .metadata_path = metadata_path,
-                                   .enable_periodic_metadata_writes = true,
                                    .fallback_buffer_size = kFallbackLogBufferSize,
                                },
                                std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -907,8 +875,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
                                    .logs_dir = logs_dir,
                                    .max_num_files = 4u,
                                    .total_log_size = 4u * kWriteSize,
-                                   .metadata_path = metadata_path,
-                                   .enable_periodic_metadata_writes = true,
                                    .fallback_buffer_size = kFallbackLogBufferSize,
                                },
                                std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
@@ -930,12 +896,8 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartWritesMessageAndAppendsLogs)
 [15606.000][07559][07687][] INFO: line 2
 [15607.000][07559][07687][] INFO: line 3
 )");
-
-  const std::optional<DiskBackedLogsMetadata> metadata =
-      DiskBackedLogsMetadata::FromFile(metadata_path, SystemLogWriter::kFirstFileNumber);
-  ASSERT_TRUE(metadata.has_value());
-  EXPECT_EQ(metadata->MessageCount(), 4u);
-  EXPECT_EQ(metadata->DeduplicatedMessageCount(), 4u);
+  EXPECT_EQ(result->message_count, 4u);
+  EXPECT_EQ(result->deduplicated_message_count, 4u);
 }
 
 TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCachePurge) {
@@ -965,7 +927,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCacheP
 
   files::ScopedTempDir temp_dir;
   const std::string logs_dir = files::JoinPath(temp_dir.path(), "logs");
-  const std::string metadata_path = files::JoinPath(temp_dir.path(), "metadata.json");
   ASSERT_TRUE(files::CreateDirectory(logs_dir));
 
   ProductionEncoder encoder;
@@ -981,8 +942,6 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCacheP
                                  .logs_dir = logs_dir,
                                  .max_num_files = 4u,
                                  .total_log_size = 4u * kWriteSize,
-                                 .metadata_path = metadata_path,
-                                 .enable_periodic_metadata_writes = true,
                                  .fallback_buffer_size = kFallbackLogBufferSize,
                              },
                              std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
