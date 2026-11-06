@@ -108,6 +108,10 @@ pub enum ValidateError {
     UndefinedCommonSymbol { name: BString },
     #[error("unexpected extended permission rule in conditional node")]
     UnexpectedConditionalXpermRule,
+    #[error("invalid type alias target or properties for Id {id}")]
+    InvalidTypeAlias { id: u32 },
+    #[error("invalid or cyclic typebounds hierarchy for Id {id}")]
+    InvalidTypeBounds { id: u32 },
     #[error("undefined {kind} Id value {id}")]
     UnknownId { kind: &'static str, id: u32 },
 }

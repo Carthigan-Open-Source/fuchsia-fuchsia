@@ -403,8 +403,12 @@ impl<T> AsRef<[T]> for SymbolArray<T> {
     }
 }
 
-#[cfg(test)]
 impl<T> SymbolArray<T> {
+    pub(super) fn primary_names_count(&self) -> u32 {
+        self.primary_names_count
+    }
+
+    #[cfg(test)]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.items
     }

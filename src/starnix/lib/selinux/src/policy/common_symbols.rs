@@ -7,6 +7,7 @@ use std::num::NonZeroU16;
 use selinux_policy_derive::{HasName, HasPolicyId, Parse, Serialize};
 
 use super::Policy;
+use super::access_vector::AccessVector;
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
 use super::indexed::IdAndNameIndexed;
@@ -53,8 +54,10 @@ impl Parse for CommonSymbol {
 
         let name = Box::from(cursor.read_bytes(header.name_len as usize)?);
 
-        let permissions =
-            IdAndNameIndexed::new(cursor.parse_elements(header.permissions_count as usize)?)?;
+        let permissions = IdAndNameIndexed::new(
+            cursor.parse_elements(header.permissions_count as usize)?,
+            AccessVector::MAX_PERMISSIONS,
+        )?;
 
         let id = CommonSymbolId::from_u32(header.id)
             .ok_or(ParseError::InvalidId { value: header.id })?;

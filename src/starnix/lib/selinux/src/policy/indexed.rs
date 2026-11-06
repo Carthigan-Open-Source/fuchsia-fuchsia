@@ -95,20 +95,23 @@ where
     C: AsSlice,
     C::Item: HasPolicyId + HasName,
 {
-    /// Constructs a new [`IdAndNameIndexed`] wrapping the supplied `container`.
+    /// Constructs a new [`IdAndNameIndexed`] wrapping the supplied `container`, with 1-based IDs
+    /// bounded by `max_id`.
     ///
-    /// Returns an error if `container` contains more than `U24Index::MAX` items.
-    pub(super) fn new(container: C) -> Result<Self, ParseError> {
+    /// Returns an error if `container` contains more than `U24Index::MAX` items or if any item ID
+    /// is outside `1..=max_id`.
+    pub(super) fn new(container: C, max_id: usize) -> Result<Self, ParseError> {
         let items = container.as_slice();
-        let mut id_to_index = Vec::with_capacity(items.len() + 1);
+        let mut id_to_index = vec![None; max_id + 1].into_boxed_slice();
         let hasher = rapidhash::RapidBuildHasher::default();
         let mut name_to_index: HashTable<U24Index> = HashTable::with_capacity(items.len());
 
         for (index, item) in items.iter().enumerate() {
             let id = item.id().as_u32() as usize;
-            if id >= id_to_index.len() {
-                id_to_index.resize(id + 1, None);
-            } else if id_to_index[id].is_some() {
+            if id == 0 || id > max_id {
+                return Err(ParseError::InvalidId { value: item.id().as_u32() });
+            }
+            if id_to_index[id].is_some() {
                 return Err(ParseError::DuplicateId { id: item.id().as_u32() });
             }
             let u24_idx: U24Index = index.try_into()?;
@@ -126,10 +129,9 @@ where
             entry.insert(u24_idx);
         }
 
-        id_to_index.shrink_to_fit();
         name_to_index.shrink_to_fit(|&idx| hash_name(&hasher, items[idx].name()));
 
-        Ok(Self { container, id_to_index: id_to_index.into_boxed_slice(), name_to_index, hasher })
+        Ok(Self { container, id_to_index, name_to_index, hasher })
     }
 
     /// Returns a reference to the item with the specified `id`, if it exists.
@@ -177,14 +179,20 @@ impl<C: Debug> Debug for IdAndNameIndexed<C> {
     }
 }
 
-impl<C> Parse for IdAndNameIndexed<C>
+impl<T> Parse for IdAndNameIndexed<SymbolArray<T>>
 where
-    C: Parse + AsSlice,
-    C::Item: HasPolicyId + HasName,
+    T: Parse + HasPolicyId + HasName,
 {
     fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
-        let container = C::parse(cursor)?;
-        Self::new(container)
+        let container = SymbolArray::<T>::parse(cursor)?;
+        let primary_names_count = container.primary_names_count();
+        if primary_names_count > container.as_slice().len() as u32 {
+            return Err(ParseError::InvalidPrimaryNamesCount {
+                expected_at_most: container.as_slice().len() as u32,
+                found: primary_names_count,
+            });
+        }
+        Self::new(container, primary_names_count as usize)
     }
 }
 
@@ -229,10 +237,17 @@ mod tests {
         }
     }
 
+    impl Parse for TestItem {
+        fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
+            let id = u16::parse(cursor)?;
+            Ok(Self { id: TestId::for_test(id.into()), name: "parsed" })
+        }
+    }
+
     #[test]
     fn test_indexed_empty() {
         let items: &[TestItem] = &[];
-        let indexed = IdAndNameIndexed::new(items).unwrap();
+        let indexed = IdAndNameIndexed::new(items, 0).unwrap();
         assert!(indexed.get_by_id(TestId::for_test(1)).is_none());
         assert!(indexed.get_by_name(b"foo").is_none());
     }
@@ -243,7 +258,7 @@ mod tests {
             TestItem { id: TestId::for_test(1), name: "foo" },
             TestItem { id: TestId::for_test(2), name: "bar" },
         ];
-        let indexed = IdAndNameIndexed::new(items).unwrap();
+        let indexed = IdAndNameIndexed::new(items, items.len()).unwrap();
 
         assert_eq!(
             indexed.get_by_id(TestId::for_test(1)),
@@ -272,7 +287,7 @@ mod tests {
             TestItem { id: TestId::for_test(1), name: "foo" },
             TestItem { id: TestId::for_test(1), name: "bar" },
         ];
-        let result = IdAndNameIndexed::new(items);
+        let result = IdAndNameIndexed::new(items, items.len());
         assert!(matches!(result, Err(ParseError::DuplicateId { id: 1 })));
     }
 
@@ -282,7 +297,29 @@ mod tests {
             TestItem { id: TestId::for_test(1), name: "foo" },
             TestItem { id: TestId::for_test(2), name: "foo" },
         ];
-        let result = IdAndNameIndexed::new(items);
+        let result = IdAndNameIndexed::new(items, items.len());
         assert!(matches!(result, Err(ParseError::DuplicateName { name }) if name == b"foo"));
+    }
+
+    #[test]
+    fn test_indexed_rejects_excessive_sparse_id() {
+        let items: &[TestItem] = &[TestItem { id: TestId::for_test(1000), name: "sparse" }];
+        let result = IdAndNameIndexed::new(items, items.len());
+        assert!(matches!(result, Err(ParseError::InvalidId { value: 1000 })));
+    }
+
+    #[test]
+    fn test_symbol_array_parse_rejects_excessive_primary_names_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // primary_names_count = 2
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // items count = 1
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // TestItem id = 1
+
+        let mut cursor = PolicyCursor::new(&bytes);
+        let result = IdAndNameIndexed::<SymbolArray<TestItem>>::parse(&mut cursor);
+        assert!(matches!(
+            result,
+            Err(ParseError::InvalidPrimaryNamesCount { expected_at_most: 1, found: 2 })
+        ));
     }
 }

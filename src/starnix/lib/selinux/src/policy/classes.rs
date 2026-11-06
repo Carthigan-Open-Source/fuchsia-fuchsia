@@ -8,6 +8,7 @@ use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{HasName, HasPolicyId, Parse, Serialize, Validate};
 
 use super::Policy;
+use super::access_vector::AccessVector;
 use super::constraints::{Constraint, ConstraintTerm};
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
@@ -142,7 +143,10 @@ impl Parse for Class {
         let common_name = Box::from(cursor.read_bytes(common_name_len)?);
 
         let permissions_count = metadata.permission_count as usize;
-        let permissions = IdAndNameIndexed::new(cursor.parse_elements(permissions_count)?)?;
+        let permissions = IdAndNameIndexed::new(
+            cursor.parse_elements(permissions_count)?,
+            AccessVector::MAX_PERMISSIONS,
+        )?;
 
         let constraint_count = metadata.constraint_count as usize;
         let constraints = cursor.parse_elements(constraint_count)?;

@@ -71,7 +71,14 @@ impl Policy {
 
     /// Returns true if `bounded` is bounded by `parent` in the policy.
     pub fn is_bounded_by(&self, bounded: TypeId, parent: TypeId) -> bool {
-        self.types.get_by_id(bounded).unwrap().bounded_by() == Some(parent)
+        let mut current = self.types.get_by_id(bounded).unwrap().bounded_by();
+        while let Some(bound_id) = current {
+            if bound_id == parent {
+                return true;
+            }
+            current = self.types.get_by_id(bound_id).unwrap().bounded_by();
+        }
+        false
     }
 
     /// Returns true if the policy has marked the type/domain for permissive checks.
@@ -637,5 +644,62 @@ impl Policy {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::metadata::PolicyVersion;
+    use crate::policy::parser::{PolicyCursor, PolicyWriter};
+    use crate::policy::traits::{Parse, Serialize, Validate};
+    use crate::policy::types::{Type, TypeKind, Types};
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn test_is_bounded_by_single_and_multi_hop() {
+        let mut policy = Policy::parse(include_bytes!(
+            "../../testdata/composite_policies/compiled/minimal_policy"
+        ))
+        .unwrap();
+
+        let a_id = TypeId::new(NonZeroU16::new(1).unwrap());
+        let b_id = TypeId::new(NonZeroU16::new(2).unwrap());
+        let c_id = TypeId::new(NonZeroU16::new(3).unwrap());
+        let d_id = TypeId::new(NonZeroU16::new(4).unwrap());
+
+        // Construct hierarchy: C -> B -> A, and unrelated D.
+        let mut bytes = Vec::new();
+        let mut writer = PolicyWriter::new(PolicyVersion::V33, &mut bytes);
+        4u32.serialize(&mut writer).unwrap();
+        4u32.serialize(&mut writer).unwrap();
+        for (id, name, bounds) in [
+            (a_id, b"a_t".as_slice(), None),
+            (b_id, b"b_t".as_slice(), Some(a_id)),
+            (c_id, b"c_t".as_slice(), Some(b_id)),
+            (d_id, b"d_t".as_slice(), None),
+        ] {
+            Type::new_for_test(id, name, TypeKind::Type, bounds).serialize(&mut writer).unwrap();
+        }
+        let mut cursor = PolicyCursor::new(&bytes);
+        let types = Types::parse(&mut cursor).unwrap();
+        types.validate(&policy).unwrap();
+        policy.types = types;
+
+        // Direct (single-hop) bounds.
+        assert!(policy.is_bounded_by(b_id, a_id));
+        assert!(policy.is_bounded_by(c_id, b_id));
+
+        // Transitive (multi-hop) bounds: C -> B -> A.
+        assert!(policy.is_bounded_by(c_id, a_id));
+
+        // Reflexive, reverse, and unrelated pairs are not bounded.
+        assert!(!policy.is_bounded_by(a_id, a_id));
+        assert!(!policy.is_bounded_by(b_id, b_id));
+        assert!(!policy.is_bounded_by(a_id, b_id));
+        assert!(!policy.is_bounded_by(a_id, c_id));
+        assert!(!policy.is_bounded_by(b_id, c_id));
+        assert!(!policy.is_bounded_by(c_id, d_id));
+        assert!(!policy.is_bounded_by(d_id, a_id));
     }
 }

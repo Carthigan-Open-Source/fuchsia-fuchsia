@@ -8,6 +8,7 @@ use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{HasName, HasPolicyId, Validate};
 
 use super::Policy;
+use super::access_vector::AccessVector;
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
 use super::parser::{PolicyCursor, PolicyWriter};
@@ -32,9 +33,9 @@ impl Parse for Permission {
         let length = u32::parse(cursor)? as usize;
         let id_val = u32::parse(cursor)?;
 
-        // Validate permission ID range (1..=32) during parsing.
+        // Validate permission ID range (1..=AccessVector::MAX_PERMISSIONS) during parsing.
         let id = PermissionId::from_u32(id_val)
-            .filter(|id| id.as_u32() <= 32)
+            .filter(|id| (id.as_u32() as usize) <= AccessVector::MAX_PERMISSIONS)
             .ok_or(ParseError::InvalidId { value: id_val })?;
 
         let name = Box::from(cursor.read_bytes(length)?);

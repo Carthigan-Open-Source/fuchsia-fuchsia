@@ -32,6 +32,8 @@ pub struct AccessVector(u32);
 impl AccessVector {
     pub const NONE: Self = Self(0);
     pub const ALL: Self = Self(u32::MAX);
+    /// Maximum number of permissions in an object class (and bit width of an [`AccessVector`]).
+    pub const MAX_PERMISSIONS: usize = u32::BITS as usize;
 
     /// Returns the raw access vector value.
     #[inline]
