@@ -73,6 +73,7 @@ test_suite(
         "//src/lib/fuchsia-image-format:fuchsia-image-format-tests",
         "//src/lib/fuchsia/tests/log_return_value:log_return_value_tests",
         "//src/lib/inet:libinet_tests",
+        "//src/lib/intl/unicode_utils/char_collection:tests",
         "//src/lib/json_parser:json_parser_unittests",
         "//src/lib/kprint:tests",
         "//src/lib/listnode:listnode-package",
