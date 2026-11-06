@@ -184,6 +184,9 @@ def fuchsia_component_manifest(*, name, tags = ["manual"], **kwargs):
 
 def _ensure_compiled_component_manifest_impl(ctx):
     if FuchsiaComponentManifestInfo in ctx.attr.dep:
+        if ctx.attr.component_name:
+            fail("`component_name` must not be set when `manifest` is a `fuchsia_component_manifest` target.")
+
         # This is already a compiled manifest so just return the providers.
         return [
             ctx.attr.dep[DefaultInfo],
@@ -193,7 +196,7 @@ def _ensure_compiled_component_manifest_impl(ctx):
         return _compile_component_manifest(
             ctx,
             ctx.file.dep,
-            _component_name_from_cml_file(ctx.file.dep),
+            ctx.attr.component_name or _component_name_from_cml_file(ctx.file.dep),
             [],
         )
 
@@ -210,6 +213,9 @@ ensure_compiled_component_manifest = rule(
         "dep": attr.label(
             doc = "The dependency to check. This should either be a plain cml file or a fuchsia_component_manifest target.",
             allow_single_file = [".cml", ".cm"],
+        ),
+        "component_name": attr.string(
+            doc = "The name of the component when `dep` is a plain cml file. Must not be set when `dep` is a `fuchsia_component_manifest` target.",
         ),
     } | COMPATIBILITY.HOST_ATTRS | _COMMON_CMC_ATTRIBUTES,
     provides = [FuchsiaComponentManifestInfo],

@@ -409,10 +409,6 @@ _COMMON_COMPONENT_ATTRS = {
     # Set from `test_type`, which only `fx_test_component()` accepts.
     "test_realm": None,
 
-    # Component names are set on `fx_component_manifest()` rather than
-    # overridden on the component rule.
-    "component_name": None,
-
     # TODO(https://fxbug.dev/520207779): Determine whether we need these attributes for platform
     # packages and update the implementation and `fuchsia_component_common()`'s documentation of
     # these attributes as appropriate.
