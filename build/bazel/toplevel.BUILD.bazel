@@ -297,3 +297,18 @@ filegroup(
     srcs = ["third_party/pciids/pci.ids"],
     visibility = ["//src/devices/pci/bin/lspci:__pkg__"],
 )
+
+# d3_v3 assets, compiled into //src/developer/ffx/plugins/assembly with include_str!().
+# scripts/third_party/d3_v3 has no BUILD.bazel file, so these targets give Bazel
+# packages root package labels without a slash.
+filegroup(
+    name = "d3_v3_js",
+    srcs = ["scripts/third_party/d3_v3/d3.js"],
+    visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
+)
+
+filegroup(
+    name = "d3_v3_license",
+    srcs = ["scripts/third_party/d3_v3/LICENSE"],
+    visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
+)
