@@ -1181,7 +1181,7 @@ rustc_library(
                 # @bazel2gn:skip
                 test_suite(
                     name = "tests",
-                    tests = [],  # Include all tests in the package.
+                    tests = [":pkg_test"],
                     visibility = ["//src/area:__pkg__"],
                 )
 
@@ -1658,7 +1658,7 @@ rustc_library(
 
                 test_suite(
                     name = "tests",
-                    tests = [],  # Include all tests in the package.
+                    tests = [":bar_test"],
                     visibility = ["//src/foo/tests:__pkg__"],
                 )
 
@@ -1733,7 +1733,7 @@ rustc_library(
 
                 test_suite(
                     name = "tests",
-                    tests = [],  # Include all tests in the package.
+                    tests = [":leaf_test"],
                 )
 
                 rustc_test(
@@ -1751,9 +1751,9 @@ rustc_library(
             self.assertIn("per_package_bazel_test_suite", leaf_cats)
             self.assertIn("bazel_test_suite_only_build_gn", leaf_cats)
 
-    def test_empty_test_suite_missing_comment(self):
+    def test_explicit_test_suite_targets_and_expanded_empty_suite(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
-        ann_sh = os.path.join(checks_dir, "cc_header_deps_and_annotations.sh")
+        layout_sh = os.path.join(checks_dir, "test_suite_layout.sh")
         cq_reach_sh = os.path.join(checks_dir, "cq_reachability.sh")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1811,9 +1811,19 @@ rustc_library(
             write(
                 "src/area/preexisting/BUILD.bazel",
                 """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
                 test_suite(
-                    name = "legacy_tests",
+                    name = "tests",
                     tests = [],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+
+                rustc_test(
+                    name = "second_test",
                 )
                 """,
             )
@@ -1843,87 +1853,94 @@ rustc_library(
             env.pop("PLANTER_CHANGED_FILES", None)
             env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
 
-            def run_empty_comment_check(target_dir="src/area/pkg"):
+            def run_layout_check(target_dir="src/area/pkg"):
                 local_env = dict(env)
                 local_env["PLANTER_TARGET_DIR"] = target_dir
                 local_env["PLANTER_TARGET_DIRS"] = target_dir
                 out = subprocess.check_output(
-                    [ann_sh], env=local_env, text=True
+                    [layout_sh], env=local_env, text=True
                 )
-                return [
-                    f
-                    for f in json.loads(out)
-                    if f.get("category") == "empty_test_suite_missing_comment"
-                ]
+                return json.loads(out)
 
-            # 1. tests = [] without the comment triggers ERROR.
+            # 1. tests = [] (even with a comment) triggers implicit_test_suite ERROR.
             write(
                 "src/area/pkg/BUILD.bazel",
                 """
-                test_suite(
-                    name = "tests",
-                    tests = [],
-                    visibility = ["//src/area:__pkg__"],
-                )
-                """,
-            )
-            f1 = run_empty_comment_check()
-            self.assertEqual(len(f1), 1)
-            self.assertEqual(f1[0]["severity"], "ERROR")
-            self.assertIn(
-                "# Include all tests in the package.", f1[0]["remediation"]
-            )
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
 
-            # 2. Omitting tests triggers ERROR.
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
-                test_suite(
-                    name = "tests",
-                    visibility = ["//src/area:__pkg__"],
-                )
-                """,
-            )
-            f2 = run_empty_comment_check()
-            self.assertEqual(len(f2), 1)
-            self.assertEqual(f2[0]["severity"], "ERROR")
-            self.assertIn(
-                "# Include all tests in the package.", f2[0]["remediation"]
-            )
-
-            # 3. tests = [] with `# Include all tests in the package.` passes.
-            write(
-                "src/area/pkg/BUILD.bazel",
-                """
                 test_suite(
                     name = "tests",
                     tests = [],  # Include all tests in the package.
                     visibility = ["//src/area:__pkg__"],
                 )
+
+                rustc_test(
+                    name = "foo_test",
+                )
                 """,
             )
-            self.assertEqual(run_empty_comment_check(), [])
+            f1 = [
+                f
+                for f in run_layout_check()
+                if f.get("category") == "implicit_test_suite"
+            ]
+            self.assertEqual(len(f1), 1)
+            self.assertEqual(f1[0]["severity"], "error")
+            self.assertIn('tests = [":foo_test"]', f1[0]["remediation"])
 
-            # 4. Explicit tests = [":foo_test"] and pre-existing legacy_tests pass.
+            # 2. Omitting tests triggers implicit_test_suite ERROR.
             write(
                 "src/area/pkg/BUILD.bazel",
                 """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                rustc_test(
+                    name = "foo_test",
+                )
+                """,
+            )
+            f2 = [
+                f
+                for f in run_layout_check()
+                if f.get("category") == "implicit_test_suite"
+            ]
+            self.assertEqual(len(f2), 1)
+            self.assertEqual(f2[0]["severity"], "error")
+            self.assertIn('tests = [":foo_test"]', f2[0]["remediation"])
+
+            # 3. Explicit tests = [":foo_test"] on a new test_suite passes cleanly.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
                 test_suite(
                     name = "tests",
                     tests = [":foo_test"],
                     visibility = ["//src/area:__pkg__"],
                 )
+
+                rustc_test(
+                    name = "foo_test",
+                )
                 """,
             )
-            self.assertEqual(run_empty_comment_check(), [])
+            self.assertEqual(run_layout_check(), [])
 
+            # 4. Untouched pre-existing test_suite(tests = []) passes when only
+            # a non-test target is added/modified and no tests change.
             write(
                 "src/area/preexisting/BUILD.bazel",
                 """
-                load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
 
                 test_suite(
-                    name = "legacy_tests",
+                    name = "tests",
                     tests = [],
                 )
 
@@ -1931,13 +1948,172 @@ rustc_library(
                     name = "preexisting",
                     srcs = ["lib.rs"],
                 )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+
+                rustc_test(
+                    name = "second_test",
+                )
                 """,
             )
+            self.assertEqual(run_layout_check("src/area/preexisting"), [])
+
+            # 5. Adding a new test to a package with an existing empty test_suite:
+            # (a) leaving tests = [] fails with implicit_test_suite.
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+
+                rustc_test(
+                    name = "second_test",
+                )
+
+                rustc_test(
+                    name = "new_test",
+                )
+                """,
+            )
+            f5a = run_layout_check("src/area/preexisting")
             self.assertEqual(
-                run_empty_comment_check("src/area/preexisting"), []
+                [f["category"] for f in f5a], ["implicit_test_suite"]
+            )
+            self.assertIn(
+                'tests = [":existing_test", ":new_test", ":second_test"]',
+                f5a[0]["remediation"],
             )
 
-            # 5. cq_reachability remediation includes `# Include all tests in the package.`.
+            # (b) listing only `:new_test` while omitting `:existing_test` and `:second_test`
+            # fails with implicit_test_suite naming the missing existing tests.
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":new_test"],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+
+                rustc_test(
+                    name = "second_test",
+                )
+
+                rustc_test(
+                    name = "new_test",
+                )
+                """,
+            )
+            f5b = run_layout_check("src/area/preexisting")
+            self.assertEqual(
+                [f["category"] for f in f5b], ["implicit_test_suite"]
+            )
+            self.assertIn(":existing_test", f5b[0]["message"])
+            self.assertIn(":second_test", f5b[0]["message"])
+
+            # (c) including all existing tests plus `:new_test` emits expanded_empty_test_suite
+            # instructing the coder to raise a disputed_findings comment for a human reviewer
+            # that agents must not resolve.
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [
+                        ":existing_test",
+                        ":new_test",
+                        ":second_test",
+                    ],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+
+                rustc_test(
+                    name = "second_test",
+                )
+
+                rustc_test(
+                    name = "new_test",
+                )
+                """,
+            )
+            f5c = run_layout_check("src/area/preexisting")
+            self.assertEqual(
+                [f["category"] for f in f5c], ["expanded_empty_test_suite"]
+            )
+            self.assertIn(
+                "CoderReport.disputed_findings", f5c[0]["remediation"]
+            )
+            self.assertIn("Agents must NEVER resolve", f5c[0]["remediation"])
+
+            # 6. Removing a test from a package with an existing empty test_suite:
+            # (a) keeping the removed test in tests = [...] fails with implicit_test_suite.
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [
+                        ":existing_test",
+                        ":second_test",
+                    ],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+                """,
+            )
+            f6a = run_layout_check("src/area/preexisting")
+            self.assertEqual(
+                [f["category"] for f in f6a], ["implicit_test_suite"]
+            )
+            self.assertIn(":second_test", f6a[0]["message"])
+
+            # (b) starting from the existing tests and removing `:second_test` emits
+            # expanded_empty_test_suite.
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":existing_test"],
+                )
+
+                rustc_test(
+                    name = "existing_test",
+                )
+                """,
+            )
+            f6b = run_layout_check("src/area/preexisting")
+            self.assertEqual(
+                [f["category"] for f in f6b], ["expanded_empty_test_suite"]
+            )
+
+            # 7. cq_reachability remediation specifies explicit tests = [":foo_test"].
             write(
                 "src/area/pkg/BUILD.bazel",
                 """
@@ -1958,8 +2134,47 @@ rustc_library(
                 if f.get("category") == "unexported_bazel_test"
             ]
             self.assertEqual(len(unexp), 1)
-            self.assertIn(
-                "# Include all tests in the package.", unexp[0]["remediation"]
+            self.assertIn('tests = [":foo_test"]', unexp[0]["remediation"])
+            self.assertNotIn("tests = []", unexp[0]["remediation"])
+
+            # 8. Test binary wrapped by fuchsia_test_component + fuchsia_test_package
+            # is recognized as a packaged helper and does not require listing the
+            # private binary in test_suite(name = "tests").
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_test_component", "fuchsia_test_package")
+                load("//build/bazel/rules/cc:defs.bzl", "cc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":pkg_test"],
+                    visibility = ["//src/area:__pkg__"],
+                )
+
+                cc_test(
+                    name = "pkg_test_bin",
+                    srcs = ["test.cc"],
+                )
+
+                fuchsia_test_component(
+                    name = "pkg_test_cmp",
+                    deps = [":pkg_test_bin"],
+                )
+
+                fuchsia_test_package(
+                    name = "pkg_test",
+                    test_components = [":pkg_test_cmp"],
+                )
+                """,
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in run_layout_check("src/area/pkg")
+                    if f["file"] == "src/area/pkg/BUILD.bazel"
+                ],
+                [],
             )
 
 

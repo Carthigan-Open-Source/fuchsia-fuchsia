@@ -19,7 +19,7 @@ Based on the migrated target type, review the changes against the corresponding 
 
 ## 3. Update Status
 
-1. After completing the review, refer to [Bazel Migration Review Result Template](../assets/review_result_template.md) to generate review result and use "fuchsia-gerrit-cli" skill to post the result to the reviewed CLs as resolved.
+1. After completing the review, refer to [Bazel Migration Review Result Template](../assets/review_result_template.md) to generate review result and use "fuchsia-gerrit-cli" skill to post the result to the reviewed CLs as resolved. **Never resolve any Gerrit comment requesting that a human verify that all relevant test targets in a package have been included in a `test_suite()` (`expanded_empty_test_suite`)**; only a human reviewer may resolve that comment.
 
 2. Use the "gsheets" skill: In the **control table**, write the URL of the reviewed CL (e.g., `https://fuchsia-review.googlesource.com/c/fuchsia/+/<CL number>`) to the "Fuchsia Gerrit CL" column of each package of the **migration group** of the reviewed CL.
    * If it fails to update the **control table**, ignore the failure.

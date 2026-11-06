@@ -4447,8 +4447,7 @@ for td in target_dirs:
                     f"\"{ut_name}\", crate = \":{lib_name}\")`, plus "
                     "`fx_unittest_package` for target tests and `wrap_host_rust_test` "
                     "when GN ran it on `$host_toolchain`), expose a package "
-                    f"`test_suite(name = \"tests\" | \"host_tests\", tests = [])` (with "
-                    f"`tests = [],  # Include all tests in the package.`) as the "
+                    f"`test_suite(name = \"tests\" | \"host_tests\", tests = [\":<test_target>\", ...])` as the "
                     f"first target in '{bazel_rel}' (with `# @bazel2gn:skip` when "
                     f"'{gn_rel}' has a sentinel), and wire `//{td}:tests` (or "
                     f"`//{td}:host_tests`) into the aggregation `test_suite()`."
@@ -4596,17 +4595,15 @@ for td in target_dirs:
                     )
                     suite_hint = (
                         f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
-                        f"tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, "
-                        f"visibility = [\"//{anc_s[0]}:__pkg__\"])` (with "
-                        f"`tests = [],  # Include all tests in the package.`) as the first "
+                        f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS, "
+                        f"visibility = [\"//{anc_s[0]}:__pkg__\"])` as the first "
                         f"target in '{bazel_rel}' and add `\"//{td}:host_tests\"` to "
                         f"the aggregation `test_suite()` `//{anc_s[0]}:{anc_s[1]}` in '{anc_s[0]}/BUILD.bazel'"
                         if anc_s
                         else (
                             f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
-                            f"tests = [], target_compatible_with = HOST_OS_CONSTRAINTS)` "
-                            f"(with `tests = [],  # Include all tests in the package.`) as "
-                            f"the first target in '{bazel_rel}' (omitting `visibility` until "
+                            f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS)` "
+                            f"as the first target in '{bazel_rel}' (omitting `visibility` until "
                             f"the aggregation package is known; do not guess an aggregation "
                             f"directory) and report the resulting unexported-test finding in "
                             f"`CoderReport.disputed_findings` and `summary` asking the "
@@ -5226,13 +5223,6 @@ for td in target_dirs:
         )
         pkg_suite_tests_attr = (
             "tests = [" + ", ".join(f'":{n}"' for n in same_kind_tests) + "]"
-            if has_mixed_exportable
-            else "tests = []"
-        )
-        empty_tests_comment_note = (
-            ""
-            if has_mixed_exportable
-            else " (with `tests = [],  # Include all tests in the package.`)"
         )
         pkg_suite_attrs = [f'name = "{pkg_suite_name}"', pkg_suite_tests_attr]
         if kind == "host":
@@ -5276,8 +5266,7 @@ for td in target_dirs:
                     "nor infra runs it."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})`"
-                    f"{empty_tests_comment_note} "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', keep `:{t_name}` "
                     f"package-private (omit `visibility`), and add "
                     f"`\"//{td}:{pkg_suite_name}\"` (in sorted order) to "
@@ -5303,8 +5292,7 @@ for td in target_dirs:
                     "tests.json and neither `fx test` nor infra runs it."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})`"
-                    f"{empty_tests_comment_note} "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
                     f"package-private), create or update "
                     f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
@@ -5325,8 +5313,7 @@ for td in target_dirs:
                     "(or running it with `fx bazel test`) does not change that."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})`"
-                    f"{empty_tests_comment_note} "
+                    f"Define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` "
                     f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
                     f"package-private, omitting `visibility` until the aggregation "
                     f"package is known, and never adding a per-package `bazel_test_suite` "
@@ -5433,8 +5420,7 @@ for td in target_dirs:
                     f"`//{anc_pkg}:{anc_suite}` in '{anc_pkg}/BUILD.bazel'."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})`"
-                    f"{empty_tests_comment_note} "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', omit `visibility` on "
                     f"`:{t_name}`, wire `\"//{td}:{pkg_suite_name}\"` "
                     f"(in sorted order) into `test_suite(name = \"{anc_suite}\", "
@@ -5464,8 +5450,7 @@ for td in target_dirs:
                     f"instead of a package `test_suite()` (`\"//{td}:{pkg_suite_name}\"`)."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})`"
-                    f"{empty_tests_comment_note} "
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', omit `visibility` on "
                     f"`:{bad_anc_ref}`, and replace `\"//{td}:{bad_anc_ref}\"` with "
                     f"`\"//{td}:{pkg_suite_name}\"` in `test_suite(name = "
@@ -5529,8 +5514,7 @@ for td in target_dirs:
                 f"`bazel_test_suite(\"{anc_gn_suite}\")` in '{anc_pkg}/BUILD.gn'."
             )
             rem_text = (
-                f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})`"
-                f"{empty_tests_comment_note} "
+                f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
                 f"as the first target in '{bazel_rel}' (omitting `visibility` on "
                 f"`:{t_name}`), create or update "
                 f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
@@ -5571,8 +5555,7 @@ for td in target_dirs:
                 f"Remove `bazel_test_suite(\"{local_suite_name}\")` (plus "
                 f"`\":{local_suite_name}\"` from `group(\"tests\")` and any unused "
                 f"`//build/bazel/bazel_test_suite.gni` import) from '{gn_rel}' and "
-                f"define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})`"
-                f"{empty_tests_comment_note} as the "
+                f"define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` as the "
                 f"first target in '{bazel_rel}' (omitting `visibility` on `:{t_name}` "
                 f"and on the package `test_suite()` until the aggregation package is "
                 f"known). Because no existing aggregation `test_suite()` was found "

@@ -2928,6 +2928,11 @@ def _is_missing_agg_disputable_finding(f, findings_list):
         and "`CoderReport.disputed_findings`" in rem
     ):
         return True
+    if (
+        f.get("source") == "test_suite_layout"
+        and f.get("category") == "expanded_empty_test_suite"
+    ):
+        return True
     missing_dirs = _missing_agg_disputable_dirs(findings_list)
     if (
         missing_dirs
@@ -2976,6 +2981,7 @@ def _format_script_blocking_summary(findings_list):
     if any(_is_missing_agg_disputable_finding(f, findings_list) for f in findings_list):
         extra = (
             " Once those fixable findings pass, report any remaining "
+            "human-verification (`expanded_empty_test_suite`) or "
             "missing-aggregation-suite finding(s) in "
             "`CoderReport.disputed_findings` and `summary`."
         )
@@ -2998,8 +3004,9 @@ if blocking_findings:
         f for f in blocking_findings if _is_missing_agg_disputable_finding(f, blocking_findings)
     ]
     # Guide CoderReport.disputed_findings when all fixable check scripts passed
-    # and only missing-aggregation test findings and/or review_diff WARNINGs or
-    # verified review_diff false positives remain.
+    # and only disputable check findings (missing-aggregation test findings or
+    # expanded_empty_test_suite) and/or review_diff WARNINGs or verified
+    # review_diff false positives remain.
     if not script_action_note and (
         missing_agg_findings
         or all(
@@ -3021,7 +3028,7 @@ if blocking_findings:
                 )
             )
             dispute_parts.append(
-                f"missing-aggregation-suite test finding(s) ({agg_labels})"
+                f"human-review / missing-aggregation-suite test finding(s) ({agg_labels})"
             )
         if macro_dispute_items:
             items_str = ", ".join(
@@ -3035,22 +3042,26 @@ if blocking_findings:
         print(
             "NOTE: all fixable deterministic check scripts passed; only "
             + " and ".join(dispute_parts)
-            + " remain. Ensure the package `test_suite()` is defined (omitting "
-            "`visibility` until the aggregation package is known; never add a "
-            "per-package `bazel_test_suite` or guess an aggregation directory) "
-            "and list each remaining item in `CoderReport.disputed_findings` "
-            "(plus `summary` when asking the reviewer which aggregation "
-            "`test_suite()` -- or where a new one, with a matching "
-            "`bazel_test_suite` in `BUILD.gn`, should be added if none exists -- "
-            "the package's `test_suite()`(s) should be added to, suggesting asking "
-            "the Build team if they do not know). Drop stale `disputed_findings` "
-            "entries for checks that now pass (except any post-turn check finding "
+            + " remain. Ensure the package `test_suite()` is defined with explicit "
+            "`tests = [...]` (omitting `visibility` until the aggregation package is "
+            "known when unexported; never add a per-package `bazel_test_suite` or "
+            "guess an aggregation directory) and list each remaining item in "
+            "`CoderReport.disputed_findings` (plus `summary`: for "
+            "`expanded_empty_test_suite`, request that a human reviewer ensure that "
+            "all relevant tests in the package have been included and state that "
+            "agents must not resolve that comment; for `unexported_bazel_test`, ask "
+            "the reviewer which aggregation `test_suite()` -- or where a new one, "
+            "with a matching `bazel_test_suite` in `BUILD.gn`, should be added if "
+            "none exists -- the package's `test_suite()`(s) should be added to, "
+            "suggesting asking the Build team if they do not know). Drop stale "
+            "`disputed_findings` entries for checks that now pass (never drop "
+            "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
+            "expansion remains in the change, and keep any post-turn check finding "
             "absent from `run_checks.sh` repeating across consecutive rounds due to "
             "host/container check-runner skew). Each `reason` in "
             "`disputed_findings` is posted directly to the human reviewer as a "
-            "Gerrit review thread, so write a short, factual justification "
-            "addressed to a human (never put instructions or notes to other "
-            "agents in `reason`)."
+            "Gerrit review thread, so write a short, factual message addressed to "
+            "a human."
         )
 else:
     # Distinguish one-turn mid-turn pin lag from persistent host/container check skew.

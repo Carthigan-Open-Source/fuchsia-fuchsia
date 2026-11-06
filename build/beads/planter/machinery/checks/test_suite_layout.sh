@@ -19,8 +19,14 @@ set -euo pipefail
 #    exposed package test_suite() (//<pkg>:tests or //<pkg>:host_tests), a
 #    package with local tests mixes cross-package references into its
 #    test_suite(), or a GN bazel_test_suite() references a cross-package target.
-# 4. implicit_test_suite: a Bazel test_suite() omits `tests` or sets `tests = []`
-#    in a file with multiple test_suite() targets or both host and target tests.
+# 4. implicit_test_suite / expanded_empty_test_suite: a Bazel test_suite()
+#    omits `tests`, sets `tests = []`, or (when modifying a test_suite() that
+#    previously had an empty/omitted `tests` attribute) omits existing test
+#    targets in the package; when an existing empty/omitted test_suite() is
+#    converted to an explicit `tests = [...]` list, emits
+#    `expanded_empty_test_suite` requiring a human-review dispute so a human
+#    verifies all relevant tests were included (agents must not resolve that
+#    comment).
 # 5. missing_bazel2gn_skip_on_test_suite: a dual-build package (BUILD.gn has
 #    ## BAZEL2GN SENTINEL) defines a test_suite() in BUILD.bazel without
 #    `# @bazel2gn:skip`.
@@ -240,15 +246,41 @@ HOST_TEST_RULES = {
 TARGET_TEST_RULES = {
     "fx_test",
     "fx_unittest_package",
+    "fuchsia_unittest_package",
+    "fuchsia_test_package",
     "fx_test_package",
-    "fx_test_component",
-    "fx_unittest_component",
     "rustc_test",
     "rust_test",
     "cc_test",
-    "fx_cc_test_binary",
     "go_test",
 }
+PACKAGING_HELPER_RULES = {
+    "fx_unittest_package",
+    "fuchsia_unittest_package",
+    "fuchsia_test_package",
+    "fuchsia_package",
+    "fx_test_package",
+    "fx_test",
+    "fx_package",
+    "fx_test_component",
+    "fuchsia_test_component",
+    "fuchsia_component",
+    "fx_unittest_component",
+    "fx_packaged_binary",
+    "wrap_host_rust_test",
+    "host_test",
+}
+PACKAGING_DEP_ATTRS = (
+    "unit_tests",
+    "binary",
+    "binary_name",
+    "unstripped_binary",
+    "test_components",
+    "components",
+    "package",
+    "compiled_manifest",
+    "deps",
+)
 
 
 def _has_host_constraints(kws):
@@ -259,7 +291,11 @@ def _has_host_constraints(kws):
         src = ast.unparse(tcw)
     except Exception:
         src = ""
-    return "HOST_OS_CONSTRAINTS" in src or "@platforms//os:linux" in src
+    return (
+        "HOST_OS_CONSTRAINTS" in src
+        or "HOST_CONSTRAINTS" in src
+        or "@platforms//os:linux" in src
+    )
 
 
 def _call_has_bazel2gn_skip(src_lines, start_lineno, end_lineno):
@@ -280,14 +316,32 @@ def _call_has_bazel2gn_skip(src_lines, start_lineno, end_lineno):
     return False
 
 
+def _extract_local_refs(node):
+    if node is None:
+        return []
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        if not val.startswith("//") and not val.startswith("@"):
+            return [val.lstrip(":")]
+        return []
+    return [
+        s.lstrip(":")
+        for s in list_strings(node)
+        if not s.startswith("//") and not s.startswith("@")
+    ]
+
+
 def parse_bazel_file_info(src_text, rel_path=""):
-    """Return dict with suites, suite_vis, suite_skip, target_tests, host_tests."""
+    """Return dict with suites, suite_vis, suite_skip, suite_host, suite_src, target_tests, host_tests, all_targets."""
     info = {
         "suites": {},
         "suite_vis": {},
         "suite_skip": {},
+        "suite_host": {},
+        "suite_src": {},
         "target_tests": set(),
         "host_tests": set(),
+        "all_targets": set(),
     }
     if not src_text.strip():
         return info
@@ -296,6 +350,7 @@ def parse_bazel_file_info(src_text, rel_path=""):
     except Exception:
         return info
     src_lines = src_text.splitlines()
+    wrapped_local_targets = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -316,8 +371,14 @@ def parse_bazel_file_info(src_text, rel_path=""):
         ):
             continue
         t_name = name_node.value
+        info["all_targets"].add(t_name)
         lineno = getattr(node, "lineno", 1)
         end_lineno = getattr(node, "end_lineno", lineno)
+        if fn in PACKAGING_HELPER_RULES:
+            for attr_nm in PACKAGING_DEP_ATTRS:
+                for ref_nm in _extract_local_refs(kws.get(attr_nm)):
+                    if ref_nm != t_name:
+                        wrapped_local_targets.add(ref_nm)
         if fn == "test_suite":
             tests_node = kws.get("tests")
             tests_val = None if tests_node is None else list_strings(tests_node)
@@ -328,11 +389,17 @@ def parse_bazel_file_info(src_text, rel_path=""):
             info["suite_skip"][t_name] = _call_has_bazel2gn_skip(
                 src_lines, lineno, end_lineno
             )
+            info["suite_host"][t_name] = (
+                "host" in t_name or _has_host_constraints(kws)
+            )
+            info["suite_src"][t_name] = (
+                ast.get_source_segment(src_text, node) or ""
+            ).strip()
         elif fn in HOST_TEST_RULES or (
             fn.startswith("host_") and fn.endswith("_test")
         ):
             info["host_tests"].add(t_name)
-        elif fn in TARGET_TEST_RULES or fn.endswith("_test"):
+        elif fn in TARGET_TEST_RULES or fn.endswith("_test") or fn.endswith("_test_suite"):
             if _has_host_constraints(kws):
                 info["host_tests"].add(t_name)
             else:
@@ -340,13 +407,24 @@ def parse_bazel_file_info(src_text, rel_path=""):
         else:
             wut = kws.get("with_unit_tests")
             if isinstance(wut, ast.Constant) and wut.value is True:
-                if fn.startswith("host_") or _has_host_constraints(kws):
-                    info["host_tests"].add(f"{t_name}_test")
+                ut_target = f"{t_name}_test"
+                info["all_targets"].add(ut_target)
+                if (
+                    fn.startswith("host_")
+                    or fn.endswith("_host_tool")
+                    or fn == "ffx_plugin"
+                    or _has_host_constraints(kws)
+                ):
+                    info["host_tests"].add(ut_target)
                 else:
-                    info["target_tests"].add(f"{t_name}_test")
+                    info["target_tests"].add(ut_target)
             whut = kws.get("with_host_unit_tests")
             if isinstance(whut, ast.Constant) and whut.value is True:
-                info["host_tests"].add(f"{t_name}_test")
+                ut_target = f"{t_name}_test"
+                info["all_targets"].add(ut_target)
+                info["host_tests"].add(ut_target)
+    info["target_tests"] -= wrapped_local_targets
+    info["host_tests"] -= wrapped_local_targets
     return info
 
 
@@ -547,6 +625,7 @@ def check_per_package_bazel_test_suite(gn_rel):
                     )
                     rem = (
                         f"Define a package `test_suite(name = \"{pkg_suite_name}\", "
+                        f"tests = [\":{t_name}\"], "
                         f"visibility = [\"//{anc_pkg}:__pkg__\"])`{skip_note} as the "
                         f"first target in '{pkg_dir}/BUILD.bazel', keep individual "
                         f"test targets private (omit `visibility`), add "
@@ -566,7 +645,8 @@ def check_per_package_bazel_test_suite(gn_rel):
                     rem = (
                         f"Remove the per-package `bazel_test_suite(\"{s_name}\")` "
                         f"from '{gn_rel}' and define a package `test_suite(name = "
-                        f"\"{pkg_suite_name}\")`{skip_note} as the first target in "
+                        f"\"{pkg_suite_name}\", tests = [\":{t_name}\"])`{skip_note} "
+                        f"as the first target in "
                         f"'{pkg_dir}/BUILD.bazel' (keeping individual test targets "
                         f"private and omitting `visibility` until the aggregation "
                         f"package is known). Because no existing aggregation "
@@ -670,7 +750,8 @@ def check_bazel_test_suite_only_build_gn(gn_rel):
         )
         rem = (
             f"Expose the package's tests via `test_suite(name = "
-            f"\"{pkg_suite_name}\", visibility = [\"//{anc_pkg}:__pkg__\"])` "
+            f"\"{pkg_suite_name}\", tests = [...], visibility = "
+            f"[\"//{anc_pkg}:__pkg__\"])` "
             f"as the first target in '{pkg_dir}/BUILD.bazel' (keeping "
             f"individual test targets private), wire "
             f"`\"//{pkg_dir}:{pkg_suite_name}\"` into the aggregation `test_suite()` "
@@ -686,7 +767,7 @@ def check_bazel_test_suite_only_build_gn(gn_rel):
         )
         rem = (
             f"Expose the package's tests via `test_suite(name = "
-            f"\"{pkg_suite_name}\")` as the first target in "
+            f"\"{pkg_suite_name}\", tests = [...])` as the first target in "
             f"'{pkg_dir}/BUILD.bazel' (keeping individual test targets private "
             f"and omitting `visibility` until the aggregation package is known) "
             f"and delete '{gn_rel}' (`git rm {gn_rel}`). Because no existing "
@@ -800,6 +881,7 @@ def check_nested_test_suite_in_bazel(bz_rel):
                     )
                     rem = (
                         f"Define a package `test_suite(name = \"{m_suite_name}\", "
+                        f"tests = [\":{m_name}\"], "
                         f"visibility = [\"//{pkg_dir}:__pkg__\"])`{skip_note} as "
                         f"the first target in '{m_pkg}/BUILD.bazel', omit "
                         f"`visibility` on `:{m_name}`, and replace "
@@ -869,7 +951,7 @@ def check_nested_test_suite_in_gn(gn_rel):
                     })
 
 
-# --- Check 4: implicit_test_suite ---
+# --- Check 4: implicit_test_suite & expanded_empty_test_suite ---
 
 
 def check_implicit_test_suite(bz_rel):
@@ -878,40 +960,123 @@ def check_implicit_test_suite(bz_rel):
     cur_suites = pkg_info["suites"]
     if not cur_suites:
         return
-    base_suites = base_bazel_suites_of(pkg_dir)
-    has_target_tests = bool(pkg_info["target_tests"])
-    has_host_tests = bool(pkg_info["host_tests"])
+    base_info = base_bazel_info_of(pkg_dir)
+    base_suites = base_info["suites"]
+    cur_target_tests = pkg_info["target_tests"]
+    cur_host_tests = pkg_info["host_tests"]
+    base_target_tests = base_info["target_tests"]
+    base_host_tests = base_info["host_tests"]
+    has_target_tests = bool(cur_target_tests)
+    has_host_tests = bool(cur_host_tests)
     has_mixed_platforms = has_target_tests and has_host_tests
     has_multiple_suites = len(cur_suites) > 1
-    if not (has_multiple_suites or has_mixed_platforms):
-        return
+    tests_changed_in_pkg = (
+        cur_target_tests != base_target_tests
+        or cur_host_tests != base_host_tests
+    )
+
     for s_name, (lineno, members) in cur_suites.items():
-        if s_name in base_suites:
-            old_members = base_suites[s_name][1]
-            if not old_members:
+        in_base = s_name in base_suites
+        old_members = base_suites[s_name][1] if in_base else None
+        was_empty_in_base = in_base and (
+            old_members is None or len(old_members) == 0
+        )
+        suite_call_modified = (not in_base) or (
+            pkg_info["suite_src"].get(s_name)
+            != base_info["suite_src"].get(s_name)
+        )
+
+        covered_by_other_suites = set()
+        for other_s, (_, other_m) in cur_suites.items():
+            if other_s == s_name or not other_m:
                 continue
+            for lbl in other_m:
+                sp = split_label(lbl, pkg_dir)
+                if sp and sp[0] == pkg_dir:
+                    covered_by_other_suites.add(sp[1])
+
+        is_host_suite = pkg_info["suite_host"].get(s_name, False)
+        has_other_host_suite = any(
+            pkg_info["suite_host"].get(other_s, False)
+            for other_s in cur_suites
+            if other_s != s_name
+        )
+        has_other_target_suite = any(
+            not pkg_info["suite_host"].get(other_s, False)
+            for other_s in cur_suites
+            if other_s != s_name
+        )
+        if is_host_suite and (has_other_target_suite or has_host_tests):
+            expected_local_for_suite = cur_host_tests - covered_by_other_suites
+        elif not is_host_suite and (
+            has_other_host_suite or (has_target_tests and not has_host_tests)
+        ):
+            expected_local_for_suite = (
+                cur_target_tests - covered_by_other_suites
+            )
+        else:
+            expected_local_for_suite = (
+                cur_target_tests | cur_host_tests
+            ) - covered_by_other_suites
+
+        if expected_local_for_suite:
+            suggested_tests_str = (
+                "tests = ["
+                + ", ".join(f'":{t}"' for t in sorted(expected_local_for_suite))
+                + "]"
+            )
+        else:
+            suggested_tests_str = 'tests = [":<test_target>", ...]'
+
         if members is None or len(members) == 0:
+            if was_empty_in_base and not (
+                suite_call_modified
+                or tests_changed_in_pkg
+                or has_multiple_suites
+                or has_mixed_platforms
+            ):
+                continue
             detail = (
                 "omits the `tests` attribute"
                 if members is None
                 else "sets an empty `tests = []` list"
             )
-            if has_mixed_platforms:
-                reason = (
-                    "this package defines both Fuchsia target tests and host "
-                    "tests"
+            if was_empty_in_base:
+                msg = (
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' {detail}, "
+                    f"which implicitly expands to every test target in the "
+                    f"package; `test_suite()` targets must always explicitly "
+                    f"list their test targets in `tests = [...]` (and when "
+                    f"modifying a `test_suite()` with an empty `tests` attribute "
+                    f"or adding/removing tests in its package, all existing test "
+                    f"targets in the package must be added to `tests = [...]` in "
+                    f"addition to any added tests, or started from the existing "
+                    f"list before removing entries)."
+                )
+                rem = (
+                    f"Update `test_suite(name = \"{s_name}\")` in '{bz_rel}' to "
+                    f"specify explicit targets (`{suggested_tests_str}`), "
+                    f"ensuring all existing test targets in '{pkg_dir}' are "
+                    f"included in addition to any newly added tests (or starting "
+                    f"from the existing list and removing only deleted entries). "
+                    f"Then report the resulting "
+                    f"`test_suite_layout/expanded_empty_test_suite` finding in "
+                    f"`CoderReport.disputed_findings` and `summary` requesting "
+                    f"that a human reviewer ensure that all relevant tests have "
+                    f"been included (do not allow agents to resolve that comment)."
                 )
             else:
-                reason = "this package defines multiple `test_suite()` targets"
-            msg = (
-                f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' {detail}, "
-                f"which implicitly expands to every test target in the package, "
-                f"but {reason}."
-            )
-            rem = (
-                f"Pass an explicit non-empty `tests = [\"...\"]` list to "
-                f"`test_suite(name = \"{s_name}\")` in '{bz_rel}'."
-            )
+                msg = (
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' {detail}, "
+                    f"which implicitly expands to every test target in the "
+                    f"package; `test_suite()` targets must always explicitly "
+                    f"list their test targets in `tests = [...]`."
+                )
+                rem = (
+                    f"Pass an explicit non-empty `{suggested_tests_str}` list to "
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' (never "
+                    f"omit `tests` or use `tests = []`)."
+                )
             findings.append({
                 "source": "test_suite_layout",
                 "category": "implicit_test_suite",
@@ -921,6 +1086,132 @@ def check_implicit_test_suite(bz_rel):
                 "message": msg,
                 "remediation": rem,
             })
+        elif was_empty_in_base:
+            listed_local = set()
+            for lbl in members:
+                sp = split_label(lbl, pkg_dir)
+                if sp and sp[0] == pkg_dir:
+                    listed_local.add(sp[1])
+            expanded_listed_local = set(listed_local)
+            for m_nm in list(listed_local):
+                if m_nm in cur_suites and cur_suites[m_nm][1]:
+                    for sub_lbl in cur_suites[m_nm][1]:
+                        sp = split_label(sub_lbl, pkg_dir)
+                        if sp and sp[0] == pkg_dir:
+                            expanded_listed_local.add(sp[1])
+
+            missing_local = sorted(
+                expected_local_for_suite - expanded_listed_local
+            )
+            removed_still_listed = sorted(
+                (expanded_listed_local & (base_target_tests | base_host_tests))
+                - pkg_info["all_targets"]
+            )
+            if missing_local:
+                missing_fmt = ", ".join(f'":{t}"' for t in missing_local)
+                full_list_fmt = ", ".join(
+                    f'":{t}"'
+                    for t in sorted(
+                        (expanded_listed_local | expected_local_for_suite)
+                        - set(removed_still_listed)
+                    )
+                )
+                msg = (
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' was "
+                    f"modified from an empty (or omitted) `tests` attribute to "
+                    f"an explicit `tests` list, but omits package test "
+                    f"target(s) {missing_fmt}. When modifying a `test_suite()` "
+                    f"with an empty `tests` attribute, all existing test targets "
+                    f"in the package must be added to `tests` in addition to any "
+                    f"newly added tests (or started from the existing list "
+                    f"before removing entries)."
+                )
+                rem = (
+                    f"Add {missing_fmt} to `tests` on `test_suite(name = "
+                    f"\"{s_name}\")` in '{bz_rel}' (`tests = [{full_list_fmt}]`), "
+                    f"and then report the resulting "
+                    f"`test_suite_layout/expanded_empty_test_suite` finding in "
+                    f"`CoderReport.disputed_findings` and `summary` requesting "
+                    f"that a human reviewer ensure that all relevant tests have "
+                    f"been included (do not allow agents to resolve that comment)."
+                )
+                findings.append({
+                    "source": "test_suite_layout",
+                    "category": "implicit_test_suite",
+                    "severity": "error",
+                    "file": bz_rel,
+                    "line": lineno,
+                    "message": msg,
+                    "remediation": rem,
+                })
+            elif removed_still_listed:
+                removed_fmt = ", ".join(f'":{t}"' for t in removed_still_listed)
+                full_list_fmt = ", ".join(
+                    f'":{t}"'
+                    for t in sorted(
+                        expanded_listed_local - set(removed_still_listed)
+                    )
+                )
+                msg = (
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' was "
+                    f"modified from an empty (or omitted) `tests` attribute to "
+                    f"an explicit `tests` list, but still lists removed test "
+                    f"target(s) {removed_fmt} that no longer exist in '{bz_rel}'."
+                )
+                rem = (
+                    f"Start from the existing test targets in '{bz_rel}' and "
+                    f"remove {removed_fmt} from `tests` on `test_suite(name = "
+                    f"\"{s_name}\")` (`tests = [{full_list_fmt}]`), then report "
+                    f"the resulting `test_suite_layout/expanded_empty_test_suite` "
+                    f"finding in `CoderReport.disputed_findings` and `summary` "
+                    f"requesting that a human reviewer ensure that all relevant "
+                    f"tests have been included (do not allow agents to resolve "
+                    f"that comment)."
+                )
+                findings.append({
+                    "source": "test_suite_layout",
+                    "category": "implicit_test_suite",
+                    "severity": "error",
+                    "file": bz_rel,
+                    "line": lineno,
+                    "message": msg,
+                    "remediation": rem,
+                })
+            else:
+                findings.append({
+                    "source": "test_suite_layout",
+                    "category": "expanded_empty_test_suite",
+                    "severity": "error",
+                    "file": bz_rel,
+                    "line": lineno,
+                    "message": (
+                        f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' was "
+                        f"modified from an empty (or omitted) `tests` attribute "
+                        f"to an explicit `tests = {json.dumps(members)}` list. "
+                        f"A human reviewer must ensure that all relevant test "
+                        f"targets in '{pkg_dir}' (including any macro-generated "
+                        f"tests) have been included in `tests`, and agents must "
+                        f"not resolve that review comment."
+                    ),
+                    "remediation": (
+                        f"Verify that `tests = [...]` on `test_suite(name = "
+                        f"\"{s_name}\")` in '{bz_rel}' includes all existing "
+                        f"test targets in '{pkg_dir}' in addition to any added "
+                        f"tests (or starts from the existing list of all test "
+                        f"targets in the package and removes only deleted "
+                        f"entries). Once verified, report this finding in "
+                        f"`CoderReport.disputed_findings` (`source: "
+                        f"\"test_suite_layout\"`, `category: "
+                        f"\"expanded_empty_test_suite\"`, `file: \"{bz_rel}\"`) "
+                        f"and `summary` with a `reason` requesting that a human "
+                        f"reviewer ensure that all relevant tests in the package "
+                        f"have been included in `test_suite(name = \"{s_name}\")` "
+                        f"and stating: \"Do not resolve this comment "
+                        f"automatically; a human reviewer must verify and "
+                        f"resolve it.\" Agents must NEVER resolve this comment "
+                        f"or drop this dispute."
+                    ),
+                })
 
 
 # --- Check 5: missing_bazel2gn_skip_on_test_suite ---

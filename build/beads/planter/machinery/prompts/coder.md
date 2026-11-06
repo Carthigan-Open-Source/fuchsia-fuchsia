@@ -222,15 +222,20 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `host_test_data`, and update `#[cfg(test)]`/test-file `../../<dir>/...` or `current_exe()` paths
   to one `<dest_dir>/...` path (no `.exists()` fallback).
 - **Exporting to CQ**: In every `BUILD.bazel` that defines test targets, define a package
-  `test_suite(name = "tests" | "host_tests", tests = [], visibility = ["//<aggregation_dir>:__pkg__"])`
-  as the **first** target in `BUILD.bazel`, where `tests = []` must always include the inline
-  comment `tests = [],  # Include all tests in the package.` (per
-  `docs/development/languages/bazel/style/tests.md#packages`; list explicit `tests = [":..."]`
-  instead when the package defines both `"tests"` and `"host_tests"`; add
-  `target_compatible_with = HOST_OS_CONSTRAINTS` on `"host_tests"`; annotate the `test_suite` with
-  `# @bazel2gn:skip` when `BUILD.gn` has `## BAZEL2GN SENTINEL`). Keep individual `*_test` targets
-  (and any optional local sub-suites ending in `_tests` included in `"tests"` or `"host_tests"`)
-  package-private (omit `visibility`).
+  `test_suite(name = "tests" | "host_tests", tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])`
+  as the **first** target in `BUILD.bazel`, always listing explicit test targets in `tests = [...]`
+  (never omit `tests` or set `tests = []`; add `target_compatible_with = HOST_OS_CONSTRAINTS` on
+  `"host_tests"`; annotate the `test_suite` with `# @bazel2gn:skip` when `BUILD.gn` has
+  `## BAZEL2GN SENTINEL`). If modifying an existing `test_suite()` that had an empty (or omitted)
+  `tests` attribute, add all existing test targets in the package to `tests = [...]` in addition to
+  any targets being added (or in the case of removal, start from the existing test targets in the
+  package and remove the deleted entries), and report `test_suite_layout/expanded_empty_test_suite`
+  in `CoderReport.disputed_findings` (`source: "test_suite_layout"`,
+  `category: "expanded_empty_test_suite"`, `file: "<dir>/BUILD.bazel"`) and `summary` requesting
+  that a human reviewer ensure that all relevant tests in the package have been included and stating
+  that agents must not resolve that comment (never drop or resolve that dispute/comment in follow-up
+  rounds). Keep individual `*_test` targets (and any optional local sub-suites ending in `_tests`
+  included in `"tests"` or `"host_tests"`) package-private (omit `visibility`).
   Add `"//<dir>:tests"` or `"//<dir>:host_tests"` to the area's aggregation `test_suite()` (when a
   package defines both `"tests"` and `"host_tests"`, reference both in aggregation `test_suite()`
   targets in the same aggregation package -- the same `BUILD.bazel` file -- adding the companion
@@ -301,13 +306,16 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    non-`review_diff` check fails, an unverified `ERROR` remains, `--skip-build`/`--only` ran, in a
    per-leaf pass, or budget expires (never dispute `INFO`/`Waiver:` notes, `outside_changes`, or
    `task_prompt`). Only when zero other blocking findings remain, dispute check contradictions, runner
-   skew, unresolved missing-aggregation-`test_suite()` findings requiring human target selection
+   skew, `test_suite_layout/expanded_empty_test_suite` findings requesting human verification that all
+   relevant tests in the package were included when expanding an empty `test_suite()` (stating that
+   agents must not resolve the comment, and never dropping this dispute on follow-up rounds),
+   unresolved missing-aggregation-`test_suite()` findings requiring human target selection
    (including `cq_reachability/unexported_bazel_test` and any paired
    `tests_json_parity/test_dropped_from_tests_json`),
    or active verified `review_diff` false positives that still block (even if a check printed a
    waiver): one entry per `(source, category, file)` covering every affected finding, dropping stale
-   prior-round entries, each with a concise technical `reason` for the human Gerrit reviewer (no
-   agent notes or `$PLANTER_PROJECT_DIR` refs).
+   prior-round entries (except `expanded_empty_test_suite`), each with a concise technical `reason`
+   for the human Gerrit reviewer (no `$PLANTER_PROJECT_DIR` refs).
 4. **`test_footers` / `Test:`**: Use `["fx host-tool shac check"]` if `<dir>` is unmigrated
    (`modified_files: []`) or the mount is unwritable. Else follow Task Note `Test:` overrides, or
    `fx test //<dir>:<test>` only if `fx test --dry` finds it; else `fx bazel test --config=host @//<dir>:<test>`

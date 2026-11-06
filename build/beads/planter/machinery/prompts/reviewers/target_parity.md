@@ -17,8 +17,14 @@ emit findings to re-litigate rules owned by passing checks:
 - **Lint config mechanics & dict reuse** (`lint_config_parity`, `shared_config_reuse`): Defer to
   checks on `rust_lint_config` wrapper detection, exported `.bzl` dict reuse, and `LINT.ThenChange`
   pairing.
-- **CQ & `tests.json` plumbing** (`cq_reachability`, `tests_json_parity`): Defer to checks on
-  aggregation `test_suite()` vs. `bazel_test_suite` wiring and `tests.json` reachability.
+- **CQ & `tests.json` plumbing** (`cq_reachability`, `tests_json_parity`, `test_suite_layout`):
+  Defer to checks on aggregation `test_suite()` vs. `bazel_test_suite` wiring, explicit `tests = [...]`
+  lists on `test_suite()` targets, and `tests.json` reachability. When an existing `test_suite()`
+  with an empty `tests` attribute is modified to list explicit targets in `tests = [...]`, verify
+  that all existing test targets in the package are included (or in the case of removal, that it
+  started from the existing list and removed the deleted entries) and leave the
+  `test_suite_layout/expanded_empty_test_suite` dispute/comment unresolved for a human reviewer
+  (agents must never resolve that comment).
 - **Test component template parity** (`gn_target_type_parity`, `migration_sanity`): When these
   checks pass, do not reject `fuchsia_test_component` below `## BAZEL2GN SENTINEL` replacing an
   original `testonly` `fuchsia_component` for a component listed in `fx_package(test_components = [...])`

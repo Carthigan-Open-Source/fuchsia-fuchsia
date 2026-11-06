@@ -290,16 +290,23 @@ re-uploading).
 5.  **Wire package `test_suite()` targets into an aggregation `test_suite()`
     (never add per-package `bazel_test_suite()`).**
     * Every package that defines Bazel test targets exposes them via a package
-      `test_suite(name = "tests" | "host_tests", ...)` as the first target in
-      `BUILD.bazel` (with `tests = [],  # Include all tests in the package.`
-      when every test in the package belongs to the suite or explicit `tests =
-      [":..."]` when defining both `"tests"` and `"host_tests"`, `#
-      @bazel2gn:skip` in dual-build packages, and package-private individual
-      `*_test` targets) and wires `"//<pkg>:tests"` or `"//<pkg>:host_tests"`
-      into the area's aggregation `test_suite()`. When a package defines both
-      `"tests"` and `"host_tests"`, reference both in aggregation `test_suite()`
-      targets in the same aggregation package (same `BUILD.bazel` file), adding
-      the companion aggregation `test_suite()` there and in its `BUILD.gn`
+      `test_suite(name = "tests" | "host_tests", tests = [":<test_target>",
+      ...], ...)` as the first target in `BUILD.bazel` (always listing explicit
+      test targets in `tests = [...]`, never `tests = []` or omitting `tests`,
+      with `# @bazel2gn:skip` in dual-build packages and package-private
+      individual `*_test` targets) and wires `"//<pkg>:tests"` or
+      `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`. If
+      modifying an existing `test_suite()` that had an empty (or omitted)
+      `tests` attribute, add all existing test targets in the package to `tests
+      = [...]` in addition to any targets being added (or in the case of
+      removal, start from the existing test targets in the package and remove
+      the deleted entries), and raise a dispute/comment
+      (`test_suite_layout/expanded_empty_test_suite`) requesting that a human
+      ensure that all relevant tests have been included (agents must never
+      resolve that comment). When a package defines both `"tests"` and
+      `"host_tests"`, reference both in aggregation `test_suite()` targets in
+      the same aggregation package (same `BUILD.bazel` file), adding the
+      companion aggregation `test_suite()` there and in its `BUILD.gn`
       `bazel_test_suite()` if only one type exists yet.
     * Never add a per-package `bazel_test_suite("bazel_tests")` in an individual
       package's `BUILD.gn`. If no existing aggregation `test_suite()` can be

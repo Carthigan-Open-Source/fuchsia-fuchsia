@@ -55,11 +55,6 @@ set -euo pipefail
 #    fx_cc_test / rustc_test targets is reported by bazel_minimality
 #    cc_binary_raw_output_name_annotation / rustc_test_raw_output_name_annotation.)
 #
-# 10. empty_test_suite_missing_comment: a newly added or modified `test_suite()`
-#     target that sets `tests = []` (or omits `tests`) must include the inline
-#     comment `# Include all tests in the package.` (`tests = [],  # Include all
-#     tests in the package.`, per docs/development/languages/bazel/style/tests.md#packages).
-#
 # A new directive that check 7, bazel_minimality (raw_attribute:output_name) or
 # migration_sanity (redundant_bazel2gn_skip on a noGNEquivalent rule) asks to
 # remove is not also flagged by check 1.
@@ -1322,136 +1317,6 @@ def check_orphaned_library_test_env_todo(d, rel, text):
         )
 
 
-def _has_all_package_tests_comment(lines, start_idx, end_idx):
-    comment_parts = []
-    for idx in range(max(0, start_idx), min(len(lines), end_idx + 1)):
-        ln = lines[idx]
-        if "#" in ln:
-            inline_c = ln.split("#", 1)[1]
-            if not DIRECTIVE_RE.search("#" + inline_c):
-                comment_parts.append(inline_c)
-    j = start_idx - 1
-    while j >= 0 and lines[j].strip().startswith("#"):
-        if not is_directive_only(lines[j]):
-            comment_parts.append(lines[j].lstrip().lstrip("#"))
-        j -= 1
-    combined = " ".join(comment_parts)
-    return bool(
-        re.search(r"\ball\b", combined, re.I)
-        and re.search(r"\bpackage\b", combined, re.I)
-    )
-
-
-def _iter_empty_or_omitted_test_suites(src):
-    if not src:
-        return
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return
-    lines = src.splitlines()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = (
-            node.func.id
-            if isinstance(node.func, ast.Name)
-            else (
-                node.func.attr
-                if isinstance(node.func, ast.Attribute)
-                else ""
-            )
-        )
-        if fn != "test_suite":
-            continue
-        kws = {kw.arg: kw for kw in node.keywords if kw.arg}
-        name_kw = kws.get("name")
-        tname = (
-            name_kw.value.value
-            if name_kw is not None
-            and isinstance(name_kw.value, ast.Constant)
-            and isinstance(name_kw.value.value, str)
-            else "?"
-        )
-        tests_kw = kws.get("tests")
-        if tests_kw is None:
-            yield tname, "omitted", node.lineno, False
-        elif isinstance(tests_kw.value, ast.List) and len(tests_kw.value.elts) == 0:
-            start_idx = tests_kw.lineno - 1
-            end_idx = getattr(tests_kw.value, "end_lineno", tests_kw.lineno) - 1
-            has_comment = _has_all_package_tests_comment(lines, start_idx, end_idx)
-            yield tname, "empty", tests_kw.lineno, has_comment
-
-
-def _uncommented_empty_test_suite_names(src):
-    return {
-        tname
-        for tname, _, _, has_comment in _iter_empty_or_omitted_test_suites(src)
-        if not has_comment
-    }
-
-
-# Check that newly added or modified test_suite() targets with tests = []
-# include the `# Include all tests in the package.` comment (and do not omit `tests`).
-def check_empty_test_suite_comment(d, rel, text):
-    base_src = base_text(rel)
-    if not base_src:
-        try:
-            base_src = subprocess.run(
-                ["git", "-C", workdir, "show", f"origin/main:{rel}"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-        except subprocess.CalledProcessError:
-            base_src = ""
-    preexisting_uncommented = _uncommented_empty_test_suite_names(base_src)
-    for tname, kind, line_no, has_comment in _iter_empty_or_omitted_test_suites(text):
-        if has_comment or tname in preexisting_uncommented:
-            continue
-        if kind == "omitted":
-            msg = (
-                f'`test_suite(name = "{tname}")` in `{rel}` omits `tests` instead '
-                "of specifying `tests = [],  # Include all tests in the package.` "
-                '(or an explicit `tests = [":..."]` list, per '
-                "`docs/development/languages/bazel/style/tests.md#packages`)."
-            )
-            rem = (
-                f'In `{rel}`, add `tests = [],  # Include all tests in the package.` '
-                f'to `test_suite(name = "{tname}")` when every test in the package '
-                "belongs to this suite (per "
-                "`docs/development/languages/bazel/style/tests.md#packages`), or "
-                'list each test explicitly in `tests = [":..."]` when the package '
-                'defines multiple `test_suite()` targets (such as both `"tests"` '
-                'and `"host_tests"`).'
-            )
-        else:
-            msg = (
-                f'`test_suite(name = "{tname}")` in `{rel}` sets `tests = []` '
-                "without the required `# Include all tests in the package.` "
-                "comment (`tests = [],  # Include all tests in the package.`, per "
-                "`docs/development/languages/bazel/style/tests.md#packages`)."
-            )
-            rem = (
-                f'In `{rel}`, annotate `tests = []` on `test_suite(name = "{tname}")` '
-                "with `# Include all tests in the package.`:\n"
-                "    tests = [],  # Include all tests in the package.\n"
-                "(per `docs/development/languages/bazel/style/tests.md#packages`), "
-                'or list each test explicitly in `tests = [":..."]` when the '
-                "package defines multiple `test_suite()` targets (such as both "
-                '`"tests"` and `"host_tests"`).'
-            )
-        _emit(
-            findings,
-            "empty_test_suite_missing_comment",
-            "ERROR",
-            rel,
-            line_no,
-            msg,
-            rem,
-        )
-
-
 BUILTIN_LABEL_MAP = load_builtin_label_map()
 
 SHARED_DOCUMENTED_DIRECTIVE_KEYS = set()
@@ -1478,7 +1343,6 @@ for d, rel, text in _LOADED_BAZEL_TEXTS:
     check_stale_gn_retention_comments(d, rel, text)
     check_gn_template_generated_comments(d, rel, text)
     check_orphaned_library_test_env_todo(d, rel, text)
-    check_empty_test_suite_comment(d, rel, text)
 
 print(json.dumps(findings, indent=2))
 PYEOF

@@ -13,9 +13,13 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
   "Tests" in the coder prompt, using `fx_unittest_package` / `fx_unittest_component`
   (for unit tests without custom manifests) or explicit `meta/<component>.cml` and
   `fx_test`. Expose them via a package `test_suite(name = "tests" | "host_tests",
-  visibility = ["//<aggregation_dir>:__pkg__"])` with `tests = [],  # Include all tests in the package.`
-  when every test in the package belongs to the suite (or explicit `tests = [":..."]` when defining
-  both `"tests"` and `"host_tests"`) as the first target in `BUILD.bazel` (keeping individual test
+  tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
+  explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`; if modifying an
+  existing `test_suite()` that had an empty `tests` attribute, add all existing package test targets
+  to `tests = [...]` or start from the existing list and remove entries, and report
+  `test_suite_layout/expanded_empty_test_suite` in `CoderReport.disputed_findings` and `summary`
+  requesting that a human ensure all relevant tests have been included without allowing agents to
+  resolve the comment) as the first target in `BUILD.bazel` (keeping individual test
   targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the
   area's aggregation `test_suite()` (referencing `"tests"` and `"host_tests"` from the same
   package in the same aggregation package / `BUILD.bazel` file, adding the companion aggregation

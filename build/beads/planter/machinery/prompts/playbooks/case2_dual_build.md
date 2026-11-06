@@ -22,9 +22,13 @@ Use when the package retains `BUILD.gn`.
   may be proposed directly for Gerrit review without prior human sign-off, including when
   dual-running device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
 - **Wiring tests**: Define `# @bazel2gn:skip` `test_suite(name = "tests" | "host_tests",
-  visibility = ["//<aggregation_dir>:__pkg__"])` with `tests = [],  # Include all tests in the package.`
-  when every test in the package belongs to the suite (or explicit `tests = [":..."]` when defining
-  both `"tests"` and `"host_tests"`, and keeping individual test targets private) as the first
+  tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
+  explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`, and keeping
+  individual test targets private; if modifying an existing `test_suite()` that had an empty `tests`
+  attribute, add all existing package test targets to `tests = [...]` or start from the existing
+  list and remove entries, and report `test_suite_layout/expanded_empty_test_suite` in
+  `CoderReport.disputed_findings` and `summary` requesting that a human ensure all relevant tests
+  have been included without allowing agents to resolve the comment) as the first
   target in `BUILD.bazel`, wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the area's aggregation
   `test_suite()` (referencing `"tests"` and `"host_tests"` from the same package in the same
   aggregation package / `BUILD.bazel` file, adding the companion aggregation `test_suite()` there

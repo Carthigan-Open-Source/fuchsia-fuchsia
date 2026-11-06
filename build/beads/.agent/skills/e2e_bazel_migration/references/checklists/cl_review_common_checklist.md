@@ -37,6 +37,7 @@ This checklist defines the universal review criteria and standards for code chan
   - `deps` -> `implementation_deps` or `deps`
   - C/C++ dependencies of Rust targets -> `link_deps` (Rust rules only allow Rust targets in `deps`)
 * [ ] **Boolean Capitalization:** Boolean values in Starlark are capitalized (`True` / `False`).
+* [ ] **Explicit `test_suite()` `tests` Attribute:** `test_suite()` targets always specify explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`). If an existing `test_suite()` with an empty `tests` attribute was modified, verify that all existing test targets in the package were added to `tests = [...]` in addition to any added tests (or in the case of removal, that it started from the existing list and removed the deleted entries), and ensure the Gerrit comment requesting human verification that all relevant tests have been included remains unresolved (agents must never resolve that comment).
 * [ ] **Value Parity:** Mapped attribute values match between GN and Bazel configurations.
 * [ ] **No Extra Attributes:** Extra attributes (except for `visibility` and platform compatibility constraints) are not added to `BUILD.bazel` if not present in `BUILD.gn`.
 * [ ] **No Disallowed Workspace Root Package Labels:**
