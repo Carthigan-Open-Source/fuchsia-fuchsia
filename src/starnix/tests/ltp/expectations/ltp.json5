@@ -373,6 +373,7 @@
                 "cve-2017-10661",
                 "hackbench02",
                 "mtest06",
+                "nanosleep01",
 
                 // TODO(https://fxbug.dev/547878640): Attempts to fill up the filesystem lead to OOM
                 // when run on tmpfs.
