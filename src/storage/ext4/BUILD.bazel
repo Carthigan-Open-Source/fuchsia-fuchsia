@@ -12,6 +12,16 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "test_files/1file.img",
+        "test_files/dac_attributes.img",
+        "test_files/nest.img",
+        "test_files/symlink.img",
+    ],
+    visibility = ["//src/storage/ext4/lib/parser:__pkg__"],
+)
+
 rustc_library(
     name = "ext4-lib",
     srcs = [
