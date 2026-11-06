@@ -511,7 +511,7 @@ impl FileOps for AttrNode {
     ) -> Result<usize, Errno> {
         let task = self.target.get_task()?;
         let response = security::get_procattr(current_task, &task, self.attr)?;
-        data.write(&response[offset..])
+        data.write_tail(&response, offset)
     }
 
     fn write(

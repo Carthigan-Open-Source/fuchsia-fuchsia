@@ -307,12 +307,7 @@ impl FileOps for PolicyFile {
     ) -> Result<usize, Errno> {
         let policy = self.binary_policy.as_ref().ok_or_else(|| errno!(EINVAL))?;
         let policy_bytes: &[u8] = policy.deref();
-
-        if offset >= policy_bytes.len() {
-            return Ok(0);
-        }
-
-        data.write(&policy_bytes[offset..])
+        data.write_tail(policy_bytes, offset)
     }
 
     fn write(
@@ -1220,7 +1215,7 @@ impl<T: SeLinuxApiOps + Sync + Send + 'static> FileOps for SeLinuxApi<T> {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         let response = self.ops.api_read()?;
-        data.write(&response[offset..])
+        data.write_tail(&response, offset)
     }
 
     fn write(

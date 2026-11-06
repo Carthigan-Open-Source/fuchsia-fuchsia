@@ -241,6 +241,25 @@ TEST(SeLinuxFsContext, ReadUpdatesSeekPosition) {
   EXPECT_THAT(RemoveTrailingNul(result), SyscallResultIsOk(kMinimumValidContext));
 }
 
+TEST(SeLinuxFsContext, PreadPastEof) {
+  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  ASSERT_THAT(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)),
+              SyscallSucceedsWithValue(sizeof(kMinimumValidContext)));
+
+  char buf[256] = {};
+  ssize_t initial = pread(api_fd.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(initial, SyscallSucceedsWithValue(sizeof(kMinimumValidContext)));
+  ASSERT_LT(static_cast<size_t>(initial), sizeof(buf));
+
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), initial), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), initial + 1), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), 4096), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), 1 << 20), SyscallSucceedsWithValue(0));
+}
+
 TEST(SeLinuxFsContext, ValidatesRequiredFieldsPresent) {
   // Contexts that have too few colons to provide user, role, type & sensitivity are rejected.
   EXPECT_THAT(ValidateContext("test_selinuxfs_u"), SyscallResultIsErrno(EINVAL));

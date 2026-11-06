@@ -92,6 +92,23 @@ TEST(ProcAttrTest, AttrsAreSeekable) {
   EXPECT_EQ(RemoveTrailingNul(context), "unconfined_r:unconfined_t:s0");
 }
 
+TEST(ProcAttrTest, PreadPastEof) {
+  auto current_attr = fbl::unique_fd(open("/proc/self/attr/current", O_RDONLY));
+  ASSERT_TRUE(current_attr.is_valid()) << strerror(errno);
+
+  char buf[256] = {};
+  ssize_t initial = pread(current_attr.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(initial, SyscallSucceeds());
+  ASSERT_GT(initial, 0);
+  ASSERT_LT(static_cast<size_t>(initial), sizeof(buf));
+
+  EXPECT_THAT(pread(current_attr.get(), buf, sizeof(buf), initial), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(current_attr.get(), buf, sizeof(buf), initial + 1),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(current_attr.get(), buf, sizeof(buf), 4096), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(current_attr.get(), buf, sizeof(buf), 1 << 20), SyscallSucceedsWithValue(0));
+}
+
 // Writable attributes validate the contexts written to them.
 TEST(ProcAttrTest, WritableAttrsValidateContexts) {
   // Write a valid context and verify that it was set.

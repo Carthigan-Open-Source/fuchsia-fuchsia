@@ -183,6 +183,16 @@ pub trait OutputBuffer: Buffer {
         })
     }
 
+    /// Write the content of `buffer[offset..]` into this buffer, or return `Ok(0)` if `offset` is
+    /// at or past the end of `buffer`.
+    #[inline]
+    fn write_tail(&mut self, buffer: &[u8], offset: usize) -> Result<usize, Errno> {
+        if offset >= buffer.len() {
+            return Ok(0);
+        }
+        self.write(&buffer[offset..])
+    }
+
     /// Write the content of `buffer` into this buffer. It is an error to pass a buffer larger than
     /// the number of bytes available in this buffer. In that case, the content of the buffer after
     /// the operation is unspecified.
