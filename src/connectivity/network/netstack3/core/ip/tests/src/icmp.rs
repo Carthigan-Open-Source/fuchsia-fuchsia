@@ -310,7 +310,10 @@ fn test_protocol_unreachable(test_mark_reflection: bool) {
     for proto in 0u8..=255 {
         let v4proto = Ipv4Proto::from(proto);
         match v4proto {
-            Ipv4Proto::Other(_) | Ipv4Proto::Proto(IpProto::Reserved) => {
+            Ipv4Proto::Other(_)
+            | Ipv4Proto::Proto(IpProto::Ipv4Encap)
+            | Ipv4Proto::Proto(IpProto::Ipv6Encap)
+            | Ipv4Proto::Proto(IpProto::Reserved) => {
                 let mut counter_expects =
                     CounterExpectations::<Ipv4>::default_receive_deliver_send();
                 counter_expects.icmp_tx.dest_unreachable.dest_protocol_unreachable = 1;
@@ -359,6 +362,8 @@ fn test_protocol_unreachable(test_mark_reflection: bool) {
             | Ipv6Proto::Proto(IpProto::Udp)
             | Ipv6Proto::Proto(IpProto::Tcp)
             | Ipv6Proto::Other(_)
+            | Ipv6Proto::Proto(IpProto::Ipv4Encap)
+            | Ipv6Proto::Proto(IpProto::Ipv6Encap)
             | Ipv6Proto::Proto(IpProto::Esp)
             | Ipv6Proto::Proto(IpProto::Reserved) => {}
         }

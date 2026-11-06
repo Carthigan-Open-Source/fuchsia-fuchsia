@@ -594,8 +594,8 @@ impl<B: SplitByteSlice> Ipv4Packet<B> {
                 Nat64TranslationResult::Forward(v6_pkt_builder.wrap_body(common_serializer))
             }
 
-            Ipv4Proto::Proto(IpProto::Esp) => {
-                let v6_pkt_builder = v6_builder(Ipv6Proto::Proto(IpProto::Esp));
+            Ipv4Proto::Proto(proto @ (IpProto::Ipv4Encap | IpProto::Ipv6Encap | IpProto::Esp)) => {
+                let v6_pkt_builder = v6_builder(Ipv6Proto::Proto(proto));
                 let common_serializer = Nat64Serializer::Other(self.body().into_serializer());
                 Nat64TranslationResult::Forward(v6_pkt_builder.wrap_body(common_serializer))
             }
