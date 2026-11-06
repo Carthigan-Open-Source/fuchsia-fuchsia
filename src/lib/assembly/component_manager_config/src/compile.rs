@@ -600,8 +600,8 @@ fn translate_capability_policy(
         .map(|e| component_internal::CapabilityAllowlistEntry {
             source_moniker: e.source_moniker.clone(),
             source_name: e.source_name.clone(),
-            source: e.source.clone().map_or_else(|| None, |t| Some(t.into())),
-            capability: e.capability.clone().map_or_else(|| None, |t| Some(t.into())),
+            source: e.source.clone().map(|t| t.into()),
+            capability: e.capability.clone().map(|t| t.into()),
             target_monikers: e.target_monikers.clone(),
             ..Default::default()
         })
@@ -619,7 +619,7 @@ fn translate_debug_registration_policy(
         .iter()
         .map(|e| component_internal::DebugRegistrationAllowlistEntry {
             name: e.name.clone(),
-            debug: e.debug.clone().map_or_else(|| None, |t| Some(t.into())),
+            debug: e.debug.clone().map(|t| t.into()),
             moniker: e.moniker.clone(),
             environment_name: e.environment_name.clone(),
             ..Default::default()
