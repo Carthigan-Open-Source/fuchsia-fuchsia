@@ -40,6 +40,7 @@ idk_cc_source_library(
     visibility = [
         "//build/bazel/rules/fidl:__subpackages__",
         "//sdk/lib/fidl_driver:__pkg__",
+        "//src/tests/fidl/dynsuite/channel_util:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         "//sdk/lib/fidl/cpp/wire",
@@ -88,6 +89,7 @@ idk_cc_source_library(
         "//src/lib/fidl/contrib/fpromise:__pkg__",
         "//src/media/audio/lib/format2:__pkg__",
         "//src/tests/benchmarks/fidl/driver_cpp:__pkg__",
+        "//src/tests/fidl/dynsuite:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
         ":cpp_base",
