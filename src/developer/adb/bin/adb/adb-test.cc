@@ -14,10 +14,13 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <memory>
+#include <mutex>
 #include <queue>
+#include <thread>
 #include <vector>
 
 #include <fbl/auto_lock.h>
@@ -26,6 +29,7 @@
 #include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
 #include "src/developer/adb/bin/adb/state-controller.h"
+#include "src/developer/adb/third_party/adb/socket.h"
 
 namespace adb {
 
@@ -908,6 +912,281 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
   while (!fake_driver_.expectations_empty()) {
     usleep(1'000);
   }
+}
+
+namespace {
+
+struct RecordingConnection : public Connection {
+  bool Write(std::unique_ptr<apacket> packet) override {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (packet->msg.command == A_OKAY) {
+      okay_packets.push_back(std::move(packet));
+    }
+    return true;
+  }
+  void Start() override {}
+  void Stop() override {}
+  bool DoTlsHandshake(char* key, std::string* auth_key) override { return true; }
+  void* adb() override { return nullptr; }
+
+  size_t okay_count() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return okay_packets.size();
+  }
+
+  std::mutex mutex;
+  std::vector<std::unique_ptr<apacket>> okay_packets;
+};
+
+size_t FillSocketToCapacity(const zx::socket& sock) {
+  size_t total = 0;
+  std::vector<uint8_t> chunk(4096, 0x5a);
+  while (true) {
+    size_t actual = 0;
+    zx_status_t status = sock.write(0, chunk.data(), chunk.size(), &actual);
+    if (status == ZX_OK) {
+      total += actual;
+    } else {
+      EXPECT_EQ(status, ZX_ERR_SHOULD_WAIT);
+      break;
+    }
+  }
+  uint8_t byte = 0x5a;
+  while (true) {
+    size_t actual = 0;
+    zx_status_t status = sock.write(0, &byte, 1, &actual);
+    if (status == ZX_OK) {
+      total += actual;
+    } else {
+      EXPECT_EQ(status, ZX_ERR_SHOULD_WAIT);
+      break;
+    }
+  }
+  return total;
+}
+
+void CloseAndWaitLocalSocket(asocket* local) {
+  local->zx_socket.reset();
+  const unsigned local_id = local->id;
+  local->close(local);
+  while (find_local_socket(local_id, 0) != nullptr) {
+    sched_yield();
+  }
+}
+
+void DrainSocketBytes(const zx::socket& server, size_t remaining) {
+  std::vector<uint8_t> read_buf(4096);
+  while (remaining > 0) {
+    zx_signals_t pending = 0;
+    zx_status_t status =
+        server.wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED, zx::time::infinite(), &pending);
+    EXPECT_EQ(status, ZX_OK);
+    if (status != ZX_OK) {
+      return;
+    }
+    if (pending & ZX_SOCKET_READABLE) {
+      size_t read_bytes = 0;
+      status = server.read(0, read_buf.data(), std::min(read_buf.size(), remaining), &read_bytes);
+      EXPECT_EQ(status, ZX_OK);
+      if (status != ZX_OK) {
+        return;
+      }
+      remaining -= read_bytes;
+      continue;
+    }
+    ADD_FAILURE() << "Socket peer closed before draining remaining " << remaining << " bytes";
+    return;
+  }
+}
+
+}  // namespace
+
+TEST(AdbSocketFlowControlTest, LegacyModeSendsSingleOkayAfterPartialWritesComplete) {
+  atransport t(kCsDevice);
+  t.online = true;
+  t.SetDelayedAck(false);
+  auto conn = std::make_shared<RecordingConnection>();
+  t.SetConnection(conn);
+
+  asocket* local = create_local_socket();
+  local->transport = &t;
+  local->available_send_bytes = std::nullopt;
+  asocket* remote = create_remote_socket(10, &t);
+  local->peer = remote;
+  remote->peer = local;
+
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  constexpr size_t kInitialFreeSpace = 100;
+  constexpr size_t kPayloadSize = 250;
+  const size_t capacity = FillSocketToCapacity(client);
+  ASSERT_GT(capacity, kInitialFreeSpace);
+
+  std::vector<uint8_t> drain_buf(kInitialFreeSpace);
+  size_t actual = 0;
+  ASSERT_EQ(server.read(0, drain_buf.data(), drain_buf.size(), &actual), ZX_OK);
+  ASSERT_EQ(actual, kInitialFreeSpace);
+
+  local->zx_socket = std::move(client);
+
+  std::thread reader(
+      [&](zx::socket server_end) {
+        // Own `server_end` inside the lambda body so any early return closes the read end
+        // immediately, unblocking `local->enqueue()` via ZX_ERR_PEER_CLOSED instead of deadlocking.
+        zx::socket reader_server = std::move(server_end);
+
+        // Wait until local_socket_flush_incoming writes the first 100 bytes and fills the socket.
+        while (true) {
+          zx_info_socket_t info{};
+          zx_status_t status =
+              reader_server.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr);
+          EXPECT_EQ(status, ZX_OK);
+          if (status != ZX_OK) {
+            return;
+          }
+          if (info.rx_buf_available == capacity) {
+            break;
+          }
+          zx_signals_t observed = 0;
+          if (reader_server.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed) ==
+              ZX_OK) {
+            status = reader_server.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr);
+            EXPECT_EQ(status, ZX_OK);
+            EXPECT_EQ(info.rx_buf_available, capacity);
+            if (status != ZX_OK || info.rx_buf_available != capacity) {
+              return;
+            }
+            break;
+          }
+          sched_yield();
+        }
+        // No A_OKAY should have been sent after only a partial write of the packet.
+        EXPECT_EQ(conn->okay_count(), 0u);
+
+        // Drain the socket so the remaining 150 bytes can be flushed.
+        DrainSocketBytes(reader_server, (capacity - kInitialFreeSpace) + kPayloadSize);
+      },
+      std::move(server));
+
+  apacket::payload_type payload(kPayloadSize);
+  memset(payload.data(), 'A', payload.size());
+  EXPECT_EQ(local->enqueue(local, std::move(payload)), 0);
+  // Reset `zx_socket` before joining `reader` so `ZX_SOCKET_PEER_CLOSED` wakes `reader`
+  // immediately if `enqueue()` returns without writing all expected bytes.
+  local->zx_socket.reset();
+  reader.join();
+
+  ASSERT_EQ(conn->okay_packets.size(), 1u);
+  EXPECT_EQ(conn->okay_packets[0]->msg.command, static_cast<uint32_t>(A_OKAY));
+  EXPECT_EQ(conn->okay_packets[0]->msg.arg0, local->id);
+  EXPECT_EQ(conn->okay_packets[0]->msg.arg1, remote->id);
+  EXPECT_EQ(conn->okay_packets[0]->msg.data_length, 0u);
+
+  CloseAndWaitLocalSocket(local);
+}
+
+TEST(AdbSocketFlowControlTest, DelayedAckModeSkipsZeroByteOkayAndReportsExactFlushedBytes) {
+  atransport t(kCsDevice);
+  t.online = true;
+  t.SetDelayedAck(true);
+  auto conn = std::make_shared<RecordingConnection>();
+  t.SetConnection(conn);
+
+  asocket* local = create_local_socket();
+  local->transport = &t;
+  local->available_send_bytes = INITIAL_DELAYED_ACK_BYTES;
+  asocket* remote = create_remote_socket(20, &t);
+  local->peer = remote;
+  remote->peer = local;
+
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  constexpr size_t kInitialFreeSpace = 100;
+  constexpr size_t kPayloadSize = 250;
+  const size_t capacity = FillSocketToCapacity(client);
+  ASSERT_GT(capacity, kInitialFreeSpace);
+
+  std::vector<uint8_t> drain_buf(kInitialFreeSpace);
+  size_t actual = 0;
+  ASSERT_EQ(server.read(0, drain_buf.data(), drain_buf.size(), &actual), ZX_OK);
+  ASSERT_EQ(actual, kInitialFreeSpace);
+
+  local->zx_socket = std::move(client);
+
+  std::thread reader(
+      [&](zx::socket server_end) {
+        zx::socket reader_server = std::move(server_end);
+
+        // Wait until the first 100-byte flush emits its A_OKAY and fills the socket.
+        while (conn->okay_count() == 0) {
+          zx_signals_t observed = 0;
+          if (reader_server.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed) ==
+                  ZX_OK &&
+              conn->okay_count() == 0) {
+            ADD_FAILURE() << "Socket peer closed before initial A_OKAY was sent";
+            return;
+          }
+          sched_yield();
+        }
+        // Give the enqueue loop a chance to hit ZX_ERR_SHOULD_WAIT while the socket is full.
+        for (int i = 0; i < 10; ++i) {
+          sched_yield();
+        }
+        // Verify no 0-byte A_OKAY packets were spammed while the socket was full.
+        EXPECT_EQ(conn->okay_count(), 1u);
+
+        DrainSocketBytes(reader_server, (capacity - kInitialFreeSpace) + kPayloadSize);
+      },
+      std::move(server));
+
+  apacket::payload_type payload(kPayloadSize);
+  memset(payload.data(), 'B', payload.size());
+  EXPECT_EQ(local->enqueue(local, std::move(payload)), 0);
+  local->zx_socket.reset();
+  reader.join();
+
+  ASSERT_EQ(conn->okay_packets.size(), 2u);
+  uint32_t total_acked = 0;
+  for (const auto& pkt : conn->okay_packets) {
+    ASSERT_EQ(pkt->msg.data_length, sizeof(uint32_t));
+    ASSERT_EQ(pkt->payload.size(), sizeof(uint32_t));
+    uint32_t acked = 0;
+    memcpy(&acked, pkt->payload.data(), sizeof(acked));
+    EXPECT_GT(acked, 0u);
+    total_acked += acked;
+  }
+  EXPECT_EQ(total_acked, kPayloadSize);
+
+  CloseAndWaitLocalSocket(local);
+}
+
+TEST(AdbSocketFlowControlTest, DelayedAckModeDoesNotSendZeroByteOkayOnClosedPeer) {
+  atransport t(kCsDevice);
+  t.online = true;
+  t.SetDelayedAck(true);
+  auto conn = std::make_shared<RecordingConnection>();
+  t.SetConnection(conn);
+
+  asocket* local = create_local_socket();
+  local->transport = &t;
+  local->available_send_bytes = INITIAL_DELAYED_ACK_BYTES;
+  asocket* remote = create_remote_socket(30, &t);
+  local->peer = remote;
+  remote->peer = local;
+
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+  server.reset();
+  local->zx_socket = std::move(client);
+
+  apacket::payload_type payload(64);
+  memset(payload.data(), 'C', payload.size());
+  EXPECT_EQ(local->enqueue(local, std::move(payload)), 0);
+  EXPECT_EQ(conn->okay_count(), 0u);
+
+  CloseAndWaitLocalSocket(local);
 }
 
 }  // namespace adb
