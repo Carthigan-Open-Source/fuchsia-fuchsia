@@ -231,7 +231,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `# @bazel2gn:skip` when `BUILD.gn` has `## BAZEL2GN SENTINEL`). Keep individual `*_test` targets
   (and any optional local sub-suites ending in `_tests` included in `"tests"` or `"host_tests"`)
   package-private (omit `visibility`).
-  Add `"//<dir>:tests"` or `"//<dir>:host_tests"` to the area's aggregation `test_suite()` (skip
+  Add `"//<dir>:tests"` or `"//<dir>:host_tests"` to the area's aggregation `test_suite()` (when a
+  package defines both `"tests"` and `"host_tests"`, reference both in aggregation `test_suite()`
+  targets in the same aggregation package -- the same `BUILD.bazel` file -- adding the companion
+  aggregation `test_suite()` there and in its `BUILD.gn` `bazel_test_suite()` if only one type
+  exists yet; skip
   wiring into the aggregation `test_suite()` when a check reports the test external-repo blocked via
   `external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or a `gn_build`
   failure in `third_party/` repos: then still migrate the Bazel test and keep the package dual-built

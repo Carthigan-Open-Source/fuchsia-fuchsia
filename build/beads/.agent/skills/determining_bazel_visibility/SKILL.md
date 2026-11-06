@@ -224,7 +224,9 @@ into concise, idiomatic Bazel visibility expressions using these heuristics:
   - Package `test_suite()` targets (`name = "tests"` or `name = "host_tests"`)
     set `visibility = ["//<aggregation_package>:__pkg__"]` (e.g.,
     `["//tools:__pkg__"]` or `["//src/sys:__pkg__"]`, never `:__subpackages__`
-    or `//visibility:public`).
+    or `//visibility:public`). When a package defines both `"tests"` and
+    `"host_tests"`, reference both in the same `<aggregation_package>`
+    (`BUILD.bazel` file).
 
 #### Case F: Multi-Subsystem Cluster Grouping
 

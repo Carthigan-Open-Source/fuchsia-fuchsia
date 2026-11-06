@@ -76,7 +76,8 @@ emit findings to re-litigate rules owned by passing checks:
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
    - **Case 1**: When all non-test targets have no remaining GN consumers and all tests are exposed
      via a package `test_suite(name = "tests" | "host_tests")` wired into an area's aggregation
-     `test_suite()`, `BUILD.gn` is deleted (`git rm`) and callers updated.
+     `test_suite()` (with `"tests"` and `"host_tests"` from the same package referenced in the
+     same aggregation package / `BUILD.bazel` file), `BUILD.gn` is deleted (`git rm`) and callers updated.
    - **Case 2 (`## BAZEL2GN SENTINEL`)**: When `BUILD.gn` is kept for GN consumers or GN-only
      targets, `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` separates hand-written
      GN-only constructs above from `fx bazel2gn`-generated targets below, with zero hand-edited
@@ -85,7 +86,9 @@ emit findings to re-litigate rules owned by passing checks:
      `fx_unittest_component` outside a test `fx_package`, or `resource`. If `BUILD.bazel` defines
      only Bazel-only `fx_package`/test targets with no GN consumers while `BUILD.gn` retains only
      GN-only targets (`group("tests")` or a GN-blocked test/library), `BUILD.gn` must NOT have
-     `## BAZEL2GN SENTINEL`. (Never require or suggest a per-package `bazel_test_suite()` in an
+     `## BAZEL2GN SENTINEL`. (When a package defines both `"tests"` and `"host_tests"`, verify they
+     are referenced in the same aggregation package / `BUILD.bazel` file; never require or suggest
+     a per-package `bazel_test_suite()` in an
      individual package's `BUILD.gn`; if no aggregation `test_suite()` is found for the area, the
      human reviewer or Build team determines which aggregation `test_suite()` -- or new one -- the
      package's `test_suite()`(s) should be added to.)

@@ -1341,6 +1341,286 @@ rustc_library(
             ]
             self.assertFalse(is_disp(sample_findings[2], sample_with_unrelated))
 
+            # 5. cq_reachability prefers keeping "tests" and "host_tests" in
+            # the same aggregation BUILD.bazel package and flags split
+            # aggregation across different BUILD.bazel files.
+            write(
+                "src/BUILD.bazel",
+                """
+                test_suite(
+                    name = "host_tests",
+                    tests = [],
+                )
+                """,
+            )
+            write(
+                "src/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  host_tests = [ "//src:host_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            # Even though src/BUILD.bazel defines host_tests at depth 0,
+            # src/dual_anc (depth 1) already defines target_tests, so
+            # cq_reachability recommends adding companion host_tests to
+            # src/dual_anc/BUILD.bazel instead of splitting into src/BUILD.bazel.
+            cq_deeper = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_dual, text=True)
+            )
+            unexp_deeper = [
+                f
+                for f in cq_deeper
+                if f.get("category") == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp_deeper), 1)
+            self.assertIn(
+                "src/dual_anc/BUILD.bazel", unexp_deeper[0]["remediation"]
+            )
+            self.assertNotIn("src/BUILD.bazel", unexp_deeper[0]["remediation"])
+
+            # Umbrella aggregation package (e.g. sdk/BUILD.bazel) that already
+            # references //sdk/rust/iob:host_tests should also receive
+            # companion //sdk/rust/iob:tests instead of being disputed.
+            write(
+                "sdk/BUILD.bazel",
+                """
+                test_suite(
+                    name = "host_tests",
+                    tests = [
+                        "//sdk/rust/iob:host_tests",
+                    ],
+                )
+                """,
+            )
+            write(
+                "sdk/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  host_tests = [ "//sdk:host_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            write(
+                "sdk/rust/iob/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_library")
+                load("//build/bazel/rules/testing:fx_test.bzl", "fx_unittest_package")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":iob_device_test"],
+                )
+
+                test_suite(
+                    name = "host_tests",
+                    target_compatible_with = HOST_OS_CONSTRAINTS,
+                    tests = [":iob_host_test"],
+                    visibility = ["//sdk:__pkg__"],
+                )
+
+                rustc_library(
+                    name = "iob",
+                    srcs = ["lib.rs"],
+                )
+
+                fx_unittest_package(
+                    name = "iob_device_test",
+                )
+
+                host_rustc_test(
+                    name = "iob_host_test",
+                    deps = [":iob"],
+                )
+                """,
+            )
+            env_sdk = dict(env)
+            env_sdk["PLANTER_TARGET_DIR"] = "sdk/rust/iob"
+            env_sdk["PLANTER_TARGET_DIRS"] = "sdk/rust/iob"
+            cq_sdk = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
+            )
+            unexp_sdk = [
+                f
+                for f in cq_sdk
+                if f.get("category") == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp_sdk), 1)
+            self.assertIn("sdk/BUILD.bazel", unexp_sdk[0]["remediation"])
+            self.assertIn(
+                'test_suite(name = "tests"', unexp_sdk[0]["remediation"]
+            )
+            self.assertNotIn(
+                'test_suite(name = "target_tests"', unexp_sdk[0]["remediation"]
+            )
+            self.assertNotIn("disputed_findings", unexp_sdk[0]["remediation"])
+
+            # Splitting //sdk/rust/iob:host_tests (in sdk/BUILD.bazel) and
+            # //sdk/rust/iob:tests (in sdk/rust/BUILD.bazel) emits an error.
+            write(
+                "sdk/rust/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [
+                        "//sdk/rust/iob:tests",
+                    ],
+                )
+                """,
+            )
+            write(
+                "sdk/rust/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//sdk/rust:tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            cq_split = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
+            )
+            split_findings = [
+                f
+                for f in cq_split
+                if f.get("category") == "split_package_test_suite_aggregation"
+            ]
+            self.assertEqual(len(split_findings), 1)
+            self.assertEqual(split_findings[0]["severity"], "error")
+            self.assertEqual(
+                split_findings[0]["file"], "sdk/rust/iob/BUILD.bazel"
+            )
+            self.assertIn("sdk/BUILD.bazel", split_findings[0]["remediation"])
+            self.assertIn(
+                "sdk/rust/BUILD.bazel", split_findings[0]["remediation"]
+            )
+
+            # Equal-depth sibling aggregation packages (sdk/rust vs sdk/longer_sibling)
+            # use the equal-depth recommendation branch rather than preferring the
+            # longer directory string.
+            write(
+                "sdk/BUILD.bazel",
+                """
+                test_suite(
+                    name = "host_tests",
+                    tests = [],
+                )
+                """,
+            )
+            write(
+                "sdk/longer_sibling/BUILD.bazel",
+                """
+                test_suite(
+                    name = "host_tests",
+                    tests = [
+                        "//sdk/rust/iob:host_tests",
+                    ],
+                )
+                """,
+            )
+            write(
+                "sdk/longer_sibling/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  host_tests = [ "//sdk/longer_sibling:host_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            cq_sibling_split = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
+            )
+            sibling_split_findings = [
+                f
+                for f in cq_sibling_split
+                if f.get("category") == "split_package_test_suite_aggregation"
+            ]
+            self.assertEqual(len(sibling_split_findings), 1)
+            self.assertIn(
+                "either 'sdk/rust/BUILD.bazel' or 'sdk/longer_sibling/BUILD.bazel'",
+                sibling_split_findings[0]["remediation"],
+            )
+            write(
+                "sdk/longer_sibling/BUILD.bazel",
+                """
+                test_suite(
+                    name = "host_tests",
+                    tests = [],
+                )
+                """,
+            )
+
+            # Consolidating both into sdk/BUILD.bazel clears the finding.
+            write(
+                "sdk/rust/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                )
+                """,
+            )
+            write(
+                "sdk/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [
+                        "//sdk/rust/iob:tests",
+                    ],
+                )
+
+                test_suite(
+                    name = "host_tests",
+                    tests = [
+                        "//sdk/rust/iob:host_tests",
+                    ],
+                )
+                """,
+            )
+            write(
+                "sdk/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//sdk:tests" ]
+                  host_tests = [ "//sdk:host_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            cq_consolidated = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env_sdk, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in cq_consolidated
+                    if f.get("category")
+                    in (
+                        "split_package_test_suite_aggregation",
+                        "unexported_bazel_test",
+                    )
+                ],
+                [],
+            )
+
     def test_test_suite_layout_sibling_aggregation(self):
         layout_sh = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "test_suite_layout.sh"

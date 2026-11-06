@@ -249,6 +249,15 @@ such target. As a hypothetical example, `"bluetooth_tests"` might apply to all
 products while `"bluetooth_le_tests"` might include additional tests to run on
 products that support Bluetooth LE.
 
+When a package defines both `"tests"` and `"host_tests"` `test_suite()` targets,
+they should generally be referenced in aggregation `test_suite()` targets in
+the same aggregation package (same `BUILD.bazel` file, such as
+`"bluetooth_tests"` and `"bluetooth_host_tests"`). If an area's aggregation
+`BUILD.bazel` currently defines only one of these aggregation `test_suite()`
+targets, add the companion aggregation `test_suite()` to that same
+`BUILD.bazel` file and reference it from that directory's `BUILD.gn`
+`bazel_test_suite()`.
+
 In general, packages (`BUILD.bazel` files) containing such
 [aggregation `test_suite()` targets][aggregation-test-suite-targets] should not
 themselves define other targets, especially test targets. For example,

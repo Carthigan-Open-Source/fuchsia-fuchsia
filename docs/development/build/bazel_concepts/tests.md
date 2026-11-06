@@ -411,7 +411,9 @@ suites connect to GN in three layers while GN still drives the build:
   Name the aggregation `test_suite()` after its scope (ending in
   `"tests"` or `"host_tests"`), list only package `test_suite()` targets in it,
   and reference it with a full `//` label from `bazel_test_suite()` in the
-  matching `BUILD.gn`:
+  matching `BUILD.gn`. Reference `"tests"` and `"host_tests"` test suites from
+  the same package in aggregation `test_suite()` targets in the same aggregation
+  package (same `BUILD.bazel` file):
 
   `//src/foo/bar/BUILD.bazel`:
 
@@ -458,10 +460,15 @@ suites connect to GN in three layers while GN still drives the build:
 
 - **Add new packages to an existing area aggregation suite when one exists;
   otherwise agree on an area directory with its owners** and add the
-  aggregation `test_suite()` and `bazel_test_suite()` there. Older area suites
-  such as `//tools:host_tests` still list some individual test targets directly;
-  leave existing entries alone, and expose a package `test_suite()` for newly
-  added or migrated packages.
+  aggregation `test_suite()` and `bazel_test_suite()` there. If an area's
+  aggregation `BUILD.bazel` already defines an aggregation `test_suite()` for
+  only one test type (for example, device tests), add the companion aggregation
+  `test_suite()` to that same `BUILD.bazel` file and reference it from that
+  directory's `BUILD.gn` `bazel_test_suite()` so that `"tests"` and
+  `"host_tests"` from the same package stay in the same aggregation package.
+  Older area suites such as `//tools:host_tests` still list some individual test
+  targets directly; leave existing entries alone, and expose a package
+  `test_suite()` for newly added or migrated packages.
 
 - **Keep host and device tests apart.** Put device test suites only in
   `target_tests`, and host test suites only in `host_tests`, and don't mix host

@@ -26,7 +26,10 @@ Use when the package retains `BUILD.gn`.
   when every test in the package belongs to the suite (or explicit `tests = [":..."]` when defining
   both `"tests"` and `"host_tests"`, and keeping individual test targets private) as the first
   target in `BUILD.bazel`, wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the area's aggregation
-  `test_suite()` (never declare a per-package `bazel_test_suite("bazel_tests")` in `BUILD.gn`; if
+  `test_suite()` (referencing `"tests"` and `"host_tests"` from the same package in the same
+  aggregation package / `BUILD.bazel` file, adding the companion aggregation `test_suite()` there
+  and in its `BUILD.gn` `bazel_test_suite()` if only one type exists yet; never declare a
+  per-package `bazel_test_suite("bazel_tests")` in `BUILD.gn`; if
   no existing aggregation `test_suite()` can be found, define the package `test_suite()` (omitting
   `visibility` until the aggregation package is known) without guessing an aggregation directory,
   and report the unresolved finding(s) in `CoderReport.disputed_findings` and `summary` asking the

@@ -296,7 +296,11 @@ re-uploading).
       [":..."]` when defining both `"tests"` and `"host_tests"`, `#
       @bazel2gn:skip` in dual-build packages, and package-private individual
       `*_test` targets) and wires `"//<pkg>:tests"` or `"//<pkg>:host_tests"`
-      into the area's aggregation `test_suite()`.
+      into the area's aggregation `test_suite()`. When a package defines both
+      `"tests"` and `"host_tests"`, reference both in aggregation `test_suite()`
+      targets in the same aggregation package (same `BUILD.bazel` file), adding
+      the companion aggregation `test_suite()` there and in its `BUILD.gn`
+      `bazel_test_suite()` if only one type exists yet.
     * Never add a per-package `bazel_test_suite("bazel_tests")` in an individual
       package's `BUILD.gn`. If no existing aggregation `test_suite()` can be
       found for the package's area, define the package `test_suite()` in

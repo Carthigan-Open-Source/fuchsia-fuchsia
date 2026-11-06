@@ -17,7 +17,10 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
   when every test in the package belongs to the suite (or explicit `tests = [":..."]` when defining
   both `"tests"` and `"host_tests"`) as the first target in `BUILD.bazel` (keeping individual test
   targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the
-  area's aggregation `test_suite()`, and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`). Never keep a
+  area's aggregation `test_suite()` (referencing `"tests"` and `"host_tests"` from the same
+  package in the same aggregation package / `BUILD.bazel` file, adding the companion aggregation
+  `test_suite()` there and in its `BUILD.gn` `bazel_test_suite()` if only one type exists yet),
+  and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`). Never keep a
   per-package `BUILD.gn` solely for `bazel_test_suite` and `group("tests")`; if no existing
   aggregation `test_suite()` can be found for `<dir>`, define the package `test_suite()` (omitting
   `visibility` until the aggregation package is known) without guessing an aggregation directory,
