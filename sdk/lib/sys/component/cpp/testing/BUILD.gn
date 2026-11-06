@@ -79,6 +79,7 @@ if (is_fuchsia) {
       "//sdk/lib/driver/devicetree/testing:*",
       "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
       "//src/media/audio/drivers/tests:*",
+      "//src/ui/scenic/lib/flatland/testing:*",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",

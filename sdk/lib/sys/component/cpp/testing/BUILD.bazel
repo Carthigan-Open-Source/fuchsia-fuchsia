@@ -40,6 +40,7 @@ idk_cc_source_library(
         "//sdk/lib/driver/devicetree/testing:__pkg__",
         "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
         "//src/media/audio/drivers/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/testing:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
