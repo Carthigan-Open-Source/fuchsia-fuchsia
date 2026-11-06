@@ -345,7 +345,6 @@ fuchsia_test_component("mdns-netemul-multi-network-test") {
   deps = [
     ":remote-multi-network",
     ":test-driver-multi-network",
-    "//src/connectivity/network/testing/netemul/sync-manager",
   ]
 }
 
@@ -355,6 +354,8 @@ fuchsia_test_package("mdns-netemul-tests") {
     ":mdns-netemul-v6-test",
     ":mdns-netemul-multi-network-test",
   ]
-  subpackages =
-      [ "//src/connectivity/network/testing/netemul/configurable-netstack" ]
+  subpackages = [
+    "//src/connectivity/network/testing/netemul/configurable-netstack",
+    "//src/connectivity/network/testing/netemul/sync-manager",
+  ]
 }

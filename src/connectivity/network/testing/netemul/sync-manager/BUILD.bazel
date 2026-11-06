@@ -53,13 +53,18 @@ fx_component_manifest(
     manifest = "//src/connectivity/network/testing/netemul/sync-manager/meta:sync-manager.cml",
 )
 
+# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
-    name = "sync-manager",
+    name = "component",
     testonly = True,
     compiled_manifest = ":sync-manager_manifest",
-    # Preserve unrestricted visibility from the original BUILD.gn target.
-    visibility = ["//:__subpackages__"],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "sync-manager",
+    testonly = True,
+    components = [":component"],
 )
 
 fx_component_manifest(

@@ -115,7 +115,7 @@
         },
         {
             name: "sync-manager",
-            url: "#meta/sync-manager.cm",
+            url: "sync-manager#meta/sync-manager.cm",
         },
     ],
     use: [

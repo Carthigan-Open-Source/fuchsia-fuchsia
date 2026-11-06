@@ -34,7 +34,6 @@ fuchsia_test_component("example-runner-test") {
   deps = [
     ":client-component",
     ":server-component",
-    "//src/connectivity/network/testing/netemul/sync-manager",
   ]
 }
 
@@ -46,5 +45,6 @@ fuchsia_test_package("netemul-example-tests") {
   subpackages = [
     "//src/connectivity/network/netstack3:package-debug",
     "//src/connectivity/network/testing/netemul/configurable-netstack",
+    "//src/connectivity/network/testing/netemul/sync-manager",
   ]
 }
