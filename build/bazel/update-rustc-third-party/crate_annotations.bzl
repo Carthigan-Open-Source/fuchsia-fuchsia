@@ -342,23 +342,6 @@ CRATE_ANNOTATIONS = {
             ],
         ),
     ],
-    "rand": [
-        crate.annotation(
-            version = "*",
-            crate_features = [
-                "alloc",
-                "default",
-                "std",
-                "std_rng",
-                "sys_rng",
-                "thread_rng",
-            ],
-            deps = [
-                "//third_party/rust_crates/vendor/chacha20-0.10.2:chacha20",
-                "//third_party/rust_crates/vendor/getrandom-0.4.3:getrandom",
-            ],
-        ),
-    ],
     "ref-cast": [
         crate.annotation(
             version = "1.0.27",
@@ -607,10 +590,6 @@ CRATE_ANNOTATIONS = {
     "zerocopy": [
         crate.annotation(
             version = "0.8.63",
-            crate_features = [
-                "alloc",
-                "std",
-            ],
             rustc_flags = [
                 "--cfg=zerocopy_inline_always",
             ],

@@ -63,6 +63,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:semver",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
         "//third_party/rust_crates/vendor:toml",
         "//third_party/rust_crates/vendor:walkdir",
     ],

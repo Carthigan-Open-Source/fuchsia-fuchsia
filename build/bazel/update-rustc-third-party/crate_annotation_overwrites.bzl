@@ -111,32 +111,6 @@ CRATE_ANNOTATION_OVERWRITES = {
             gen_build_script = False,
         ),
     ],
-    "rand": [
-        crate.annotation(
-            version = "*",
-            crate_features = [
-                "alloc",
-                "default",
-                "std",
-                "std_rng",
-                "sys_rng",
-                "thread_rng",
-            ],
-            deps = [
-                "//third_party/rust_crates/vendor/chacha20-0.10.2:chacha20",
-                "//third_party/rust_crates/vendor/getrandom-0.4.3:getrandom",
-            ],
-        ),
-    ],
-    "zerocopy": [
-        crate.annotation(
-            version = "*",
-            crate_features = [
-                "alloc",
-                "std",
-            ],
-        ),
-    ],
     "thiserror": [
         crate.annotation(
             version = "2.0.21",

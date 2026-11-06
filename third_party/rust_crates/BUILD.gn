@@ -4887,7 +4887,9 @@ rustc_library("bitflags-v2_13_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  if (!is_kernel) {
+    deps += [ ":serde_core-v1_0_229" ]
+  }
 
   rustenv = []
 
@@ -4895,12 +4897,13 @@ rustc_library("bitflags-v2_13_2") {
     "--cap-lints=allow",
     "-Cmetadata=199dea9a1aaf3a6f",
     "-Cextra-filename=-199dea9a1aaf3a6f",
-    "--cfg=feature=\"serde\"",
-    "--cfg=feature=\"serde_core\"",
-    "--cfg=feature=\"std\"",
   ]
-  if (is_kernel) {
-    rustflags -= [ "--cfg=feature=\"std\"" ]
+  if (!is_kernel) {
+    rustflags += [
+      "--cfg=feature=\"serde\"",
+      "--cfg=feature=\"serde_core\"",
+      "--cfg=feature=\"std\"",
+    ]
   }
 
   visibility = [ ":*" ]
@@ -13007,7 +13010,9 @@ rustc_library("lock_api-v0_4_14") {
 
   deps = []
   deps += [ ":scopeguard-v1_2_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  if (!is_kernel) {
+    deps += [ ":serde-v1_0_229" ]
+  }
 
   rustenv = []
 
@@ -13015,10 +13020,14 @@ rustc_library("lock_api-v0_4_14") {
     "--cap-lints=allow",
     "-Cmetadata=1b0eca378422fc00",
     "-Cextra-filename=-1b0eca378422fc00",
-    "--cfg=feature=\"atomic_usize\"",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"serde\"",
   ]
+  if (!is_kernel) {
+    rustflags += [
+      "--cfg=feature=\"atomic_usize\"",
+      "--cfg=feature=\"default\"",
+      "--cfg=feature=\"serde\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -14827,7 +14836,9 @@ rustc_library("num-traits-v0_2_19") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":libm-v0_2_16" ]
+  if (!is_kernel) {
+    deps += [ ":libm-v0_2_16" ]
+  }
 
   rustenv = []
 
@@ -14835,10 +14846,6 @@ rustc_library("num-traits-v0_2_19") {
     "--cap-lints=allow",
     "-Cmetadata=1af94858b29d7f9d",
     "-Cextra-filename=-1af94858b29d7f9d",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"i128\"",
-    "--cfg=feature=\"libm\"",
-    "--cfg=feature=\"std\"",
     "--cfg=has_copysign",
     "--cfg=has_div_euclid",
     "--cfg=has_float_to_from_bytes",
@@ -14849,6 +14856,14 @@ rustc_library("num-traits-v0_2_19") {
     "--cfg=has_to_int_unchecked",
     "--cfg=has_total_cmp",
   ]
+  if (!is_kernel) {
+    rustflags += [
+      "--cfg=feature=\"default\"",
+      "--cfg=feature=\"i128\"",
+      "--cfg=feature=\"libm\"",
+      "--cfg=feature=\"std\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -20478,9 +20493,13 @@ rustc_library("scopeguard-v1_2_0") {
     "--cap-lints=allow",
     "-Cmetadata=13be818cdb7baccf",
     "-Cextra-filename=-13be818cdb7baccf",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"use_std\"",
   ]
+  if (!is_kernel) {
+    rustflags += [
+      "--cfg=feature=\"default\"",
+      "--cfg=feature=\"use_std\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -20725,12 +20744,6 @@ rustc_library("serde_core-v1_0_229") {
     "--cfg=feature=\"result\"",
     "--cfg=feature=\"std\"",
   ]
-  if (is_kernel) {
-    rustflags -= [
-      "--cfg=feature=\"alloc\"",
-      "--cfg=feature=\"std\"",
-    ]
-  }
 
   visibility = [ ":*" ]
 
@@ -26307,13 +26320,13 @@ rustc_library("zerocopy-v0_8_63") {
     "-Cmetadata=4a346fcf3cd1825d",
     "-Cextra-filename=-4a346fcf3cd1825d",
     "--cfg=feature=\"derive\"",
-    "--cfg=feature=\"simd\"",
     "--cfg=feature=\"zerocopy-derive\"",
     "--cfg=zerocopy_inline_always",
   ]
   if (!is_kernel) {
     rustflags += [
       "--cfg=feature=\"alloc\"",
+      "--cfg=feature=\"simd\"",
       "--cfg=feature=\"std\"",
     ]
   }

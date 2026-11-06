@@ -53,13 +53,8 @@ rust_library(
         ],
     ),
     crate_features = [
-        "alloc",
-        "default",
         "rand_chacha",
-        "std",
         "std_rng",
-        "sys_rng",
-        "thread_rng",
     ],
     crate_root = "src/lib.rs",
     edition = "2018",
@@ -83,8 +78,6 @@ rust_library(
     }),
     version = "0.8.8",
     deps = [
-        "//third_party/rust_crates/vendor/chacha20-0.10.2:chacha20",
-        "//third_party/rust_crates/vendor/getrandom-0.4.3:getrandom",
         "//third_party/rust_crates/vendor/rand_chacha-0.3.1:rand_chacha",
         "//third_party/rust_crates/vendor/rand_core-0.6.4:rand_core",
     ],
