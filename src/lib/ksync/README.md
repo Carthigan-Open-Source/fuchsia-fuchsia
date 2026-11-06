@@ -234,8 +234,8 @@ default. The examples in this file use `TrackedMutex`, which refers to:
 
 *   In the kernel: `crate::ksync_kernel::TrackedMutex` (a lockdep-tracked
     kernel `Mutex`). The other kernel raw locks (`TrackedCriticalMutex`,
-    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`), the
-    `KSpinlock` / `KMonitoredSpinlock` aliases, and the
+    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`,
+    `RawBrwLockNoPi`), the `KSpinlock` / `KMonitoredSpinlock` aliases, and the
     `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
     `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
     macros are also in `crate::ksync_kernel`. These are defined in

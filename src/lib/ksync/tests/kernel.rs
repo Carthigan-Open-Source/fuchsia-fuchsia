@@ -26,9 +26,10 @@ mod ksync_tests {
     use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
     use crate::ksync_kernel::{
         CriticalMutexOrderedPolicy, CriticalMutexPolicy, IrqSavePolicy, MutexSpinMaxDurationPolicy,
-        NoIrqSavePolicy, RawBrwLockPi, TrackedCriticalMutex, TrackedMonitoredSpinlock,
-        TrackedMutex, TrackedSpinlock, TryAcquireResult, declare_singleton_critical_mutex,
-        declare_singleton_monitored_spinlock, declare_singleton_mutex, declare_singleton_spinlock,
+        NoIrqSavePolicy, RawBrwLockNoPi, RawBrwLockPi, TrackedCriticalMutex,
+        TrackedMonitoredSpinlock, TrackedMutex, TrackedSpinlock, TryAcquireResult,
+        declare_singleton_critical_mutex, declare_singleton_monitored_spinlock,
+        declare_singleton_mutex, declare_singleton_spinlock,
     };
     use kprint::kprintln;
     use pin_init::{pin_data, pin_init, stack_pin_init};
@@ -127,6 +128,14 @@ mod ksync_tests {
     }
 
     #[ksync::guarded]
+    struct GuardedBrwLockNoPiObj {
+        #[brwlock]
+        lock: ksync::BrwLockPi<RawBrwLockNoPi>,
+        #[guarded_by(lock)]
+        value: u32,
+    }
+
+    #[ksync::guarded]
     struct GuardedBrwLockMultiAcquireObj {
         #[brwlock(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
         lock: ksync::BrwLockPi<RawBrwLockPi>,
@@ -188,6 +197,10 @@ mod ksync_tests {
             expected_id: *const core::ffi::c_void,
         ) -> bool;
         fn cpp_verify_brwlock_id(
+            lock: *const core::ffi::c_void,
+            expected_id: *const core::ffi::c_void,
+        ) -> bool;
+        fn cpp_verify_brwlock_no_pi_id(
             lock: *const core::ffi::c_void,
             expected_id: *const core::ffi::c_void,
         ) -> bool;
@@ -495,7 +508,7 @@ mod ksync_tests {
         }
     }
 
-    /// test Rust BrwLockPi ID
+    /// test Rust BrwLockPi and RawBrwLockNoPi IDs
     #[test]
     fn brwlock_id() {
         stack_pin_init!(let obj = pin_init!(GuardedBrwLockObj {
@@ -507,6 +520,18 @@ mod ksync_tests {
             assert_true!(cpp_verify_brwlock_id(
                 (&raw const obj.lock).cast::<core::ffi::c_void>(),
                 <GuardedBrwLockObjLockClass as ksync::LockClass>::ID,
+            ));
+        }
+
+        stack_pin_init!(let no_pi_obj = pin_init!(GuardedBrwLockNoPiObj {
+            lock <- ksync::BrwLockPi::init(),
+            value: 0.into(),
+        }));
+        // SAFETY: `no_pi_obj.lock` is an initialized `BrwLockPi<_, RawBrwLockNoPi>`.
+        unsafe {
+            assert_true!(cpp_verify_brwlock_no_pi_id(
+                (&raw const no_pi_obj.lock).cast::<core::ffi::c_void>(),
+                <GuardedBrwLockNoPiObjLockClass as ksync::LockClass>::ID,
             ));
         }
     }
@@ -975,7 +1000,7 @@ mod ksync_tests {
         }
     }
 
-    /// test Rust BrwLockPi
+    /// test Rust BrwLockPi with RawBrwLockPi and RawBrwLockNoPi
     #[test]
     fn brwlock() {
         stack_pin_init!(let obj = pin_init!(GuardedBrwLockObj {
@@ -984,19 +1009,50 @@ mod ksync_tests {
         }));
 
         {
-            ksync::lock!(let guard = obj.read_lock());
+            ksync::lock!(let mut guard = obj.read_lock());
+            expect_eq!(*guard.value(), 10);
+            let res = guard.as_mut().call_unlocked(|| 55);
+            expect_eq!(res, 55);
             expect_eq!(*guard.value(), 10);
         }
 
         {
             ksync::lock!(let mut guard = obj.write_lock());
             expect_eq!(*guard.value(), 10);
+            let res = guard.as_mut().call_unlocked(|| 66);
+            expect_eq!(res, 66);
             *guard.as_mut().value_mut() = 20;
         }
 
         {
             ksync::lock!(let guard = obj.read_lock());
             expect_eq!(*guard.value(), 20);
+        }
+
+        stack_pin_init!(let no_pi_obj = pin_init!(GuardedBrwLockNoPiObj {
+            lock <- ksync::BrwLockPi::init(),
+            value: 30.into(),
+        }));
+
+        {
+            ksync::lock!(let mut guard = no_pi_obj.read_lock());
+            expect_eq!(*guard.value(), 30);
+            let res = guard.as_mut().call_unlocked(|| 77);
+            expect_eq!(res, 77);
+            expect_eq!(*guard.value(), 30);
+        }
+
+        {
+            ksync::lock!(let mut guard = no_pi_obj.write_lock());
+            expect_eq!(*guard.value(), 30);
+            let res = guard.as_mut().call_unlocked(|| 88);
+            expect_eq!(res, 88);
+            *guard.as_mut().value_mut() = 40;
+        }
+
+        {
+            ksync::lock!(let guard = no_pi_obj.read_lock());
+            expect_eq!(*guard.value(), 40);
         }
     }
 

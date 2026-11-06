@@ -70,17 +70,18 @@ mixing.
     (`KMutex`, `BrwLockPi`, `KCell`, ...), the macros, and the userspace raw
     locks used for host builds and tests.
 *   The kernel's raw locks (`TrackedMutex`, `TrackedCriticalMutex`,
-    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`), their
-    policies, the `KSpinlock` / `KMonitoredSpinlock` aliases, and the
-    `declare_singleton_mutex!`, `declare_singleton_critical_mutex!`,
-    `declare_singleton_spinlock!` and `declare_singleton_monitored_spinlock!`
-    macros live in `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that
-    is compiled directly into the kernel crate and mounted at
-    `crate::ksync_kernel`. The mutexes are implemented directly on the Rust
-    kernel `Mutex` in `//zircon/kernel/kernel/mutex.rs`, and the spinlocks on
-    the Rust kernel `SpinLock` and `MonitoredSpinLock` in
-    `//zircon/kernel/kernel/spinlock.rs`, and re-exported from
-    `crate::ksync_kernel`; `RawBrwLockPi` wraps the C++ kernel `BrwLockPi`.
+    `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`,
+    `RawBrwLockNoPi`), their policies, the `KSpinlock` / `KMonitoredSpinlock`
+    aliases, and the `declare_singleton_mutex!`,
+    `declare_singleton_critical_mutex!`, `declare_singleton_spinlock!` and
+    `declare_singleton_monitored_spinlock!` macros live in
+    `//zircon/kernel/lib/ksync`. This is a `kernel_rust_mod` that is compiled
+    directly into the kernel crate and mounted at `crate::ksync_kernel`. The
+    mutexes are implemented directly on the Rust kernel `Mutex` in
+    `//zircon/kernel/kernel/mutex.rs`, and the spinlocks on the Rust kernel
+    `SpinLock` and `MonitoredSpinLock` in `//zircon/kernel/kernel/spinlock.rs`,
+    and re-exported from `crate::ksync_kernel`; `RawBrwLockPi` and
+    `RawBrwLockNoPi` wrap the C++ kernel `BrwLockPi` and `BrwLockNoPi`.
 
 As a result, neither the `ksync` crate nor any other non-kernel crate (such as
 `fbl` or `region_alloc`) can name the kernel's raw locks. Generic code is

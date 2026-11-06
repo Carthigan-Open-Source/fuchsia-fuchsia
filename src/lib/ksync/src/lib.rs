@@ -230,9 +230,9 @@ pub use raw_lock::{
 pub use singleton::SingletonMutex;
 
 // The kernel's raw lock implementations (`TrackedMutex`, `TrackedCriticalMutex`,
-// `TrackedSpinlock`, `TrackedMonitoredSpinlock` and `RawBrwLockPi`) are not part of this crate:
-// they live in the kernel crate itself, and are re-exported from its `crate::ksync_kernel` (see
-// `//zircon/kernel/lib/ksync`). Generic code using
+// `TrackedSpinlock`, `TrackedMonitoredSpinlock`, `RawBrwLockPi`, and `RawBrwLockNoPi`) are not
+// part of this crate: they live in the kernel crate itself, and are re-exported from its
+// `crate::ksync_kernel` (see `//zircon/kernel/lib/ksync`). Generic code using
 // `ksync` must therefore be parameterized over its `RawLock` type, with the kernel supplying the
 // concrete raw lock. Only userspace implementations are provided here, for host builds and tests.
 #[cfg(not(feature = "kernel"))]
