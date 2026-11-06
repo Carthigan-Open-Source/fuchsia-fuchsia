@@ -22,7 +22,7 @@ use crate::task::{
 use crate::vfs::{
     AccessCheck, CreationStatus, DirEntry, DirectoryMode, FdFlags, FdNumber, FdTable, FileHandle,
     FileMapping, FileWriteGuardMode, FsContext, FsStr, LookupContext, LookupVec,
-    MAX_SYMLINK_FOLLOWS, NamespaceNode, OpenAccessCheck, ResolveBase, SymlinkMode, SymlinkTarget,
+    MAX_SYMLINK_FOLLOWS, NamespaceNode, OpenAccessCheck, ResolveBase, ResolvedSymlink, SymlinkMode,
     new_pidfd,
 };
 use futures::FutureExt;
@@ -868,55 +868,40 @@ impl CurrentTask {
         match child {
             Ok(name) => {
                 if name.entry.node.is_lnk() {
-                    if flags.contains(OpenFlags::PATH)
-                        && context.symlink_mode == SymlinkMode::NoFollow
-                    {
-                        // When O_PATH is specified in flags, if pathname is a symbolic link
-                        // and the O_NOFOLLOW flag is also specified, then the call returns
-                        // a file descriptor referring to the symbolic link.
-                        // See https://man7.org/linux/man-pages/man2/openat.2.html
-                        //
-                        // If the trailing component (i.e., basename) of
-                        // pathname is a symbolic link, how.resolve contains
-                        // RESOLVE_NO_SYMLINKS, and how.flags contains both
-                        // O_PATH and O_NOFOLLOW, then an O_PATH file
-                        // descriptor referencing the symbolic link will be
-                        // returned.
-                        // See https://man7.org/linux/man-pages/man2/openat2.2.html
-                        return Ok((name, false));
-                    }
-
-                    if (!flags.contains(OpenFlags::PATH)
-                        && context.symlink_mode == SymlinkMode::NoFollow)
-                        || context.resolve_flags.contains(ResolveFlags::NO_SYMLINKS)
-                        || context.remaining_follows == 0
-                    {
+                    if context.symlink_mode == SymlinkMode::NoFollow {
+                        if flags.contains(OpenFlags::PATH) {
+                            // When O_PATH is specified in flags, if pathname is a symbolic link
+                            // and the O_NOFOLLOW flag is also specified, then the call returns
+                            // a file descriptor referring to the symbolic link.
+                            // See https://man7.org/linux/man-pages/man2/openat.2.html
+                            //
+                            // If the trailing component (i.e., basename) of
+                            // pathname is a symbolic link, how.resolve contains
+                            // RESOLVE_NO_SYMLINKS, and how.flags contains both
+                            // O_PATH and O_NOFOLLOW, then an O_PATH file
+                            // descriptor referencing the symbolic link will be
+                            // returned.
+                            // See https://man7.org/linux/man-pages/man2/openat2.2.html
+                            return Ok((name, false));
+                        }
                         if must_create {
                             // Since `must_create` is set, and a node was found, this returns EEXIST
                             // instead of ELOOP.
                             return error!(EEXIST);
                         }
-                        // A symlink was found, but one of the following is true:
-                        // * flags specified O_NOFOLLOW but not O_PATH.
-                        // * how.resolve contains RESOLVE_NO_SYMLINKS
-                        // * too many symlink traversals have been attempted
+                        // flags specified O_NOFOLLOW, but not O_PATH.
                         return error!(ELOOP);
                     }
 
-                    context.remaining_follows -= 1;
-                    match name.readlink(self)? {
-                        SymlinkTarget::Path(path) => {
-                            let dir = if path[0] == b'/' { self.fs().root() } else { parent };
+                    match name.resolve_symlink(self, context)? {
+                        ResolvedSymlink::Path(dir, path) => {
                             self.resolve_open_path(context, &dir, path.as_ref(), mode, flags)
                         }
-                        SymlinkTarget::Node(name) => {
-                            if context.resolve_flags.contains(ResolveFlags::NO_MAGICLINKS)
-                                || name.entry.node.is_lnk()
-                            {
-                                error!(ELOOP)
-                            } else {
-                                Ok((name, false))
+                        ResolvedSymlink::Node(target) => {
+                            if target.entry.node.is_lnk() {
+                                return error!(ELOOP);
                             }
+                            Ok((target, false))
                         }
                     }
                 } else {
@@ -970,7 +955,7 @@ impl CurrentTask {
         path: &FsStr,
         open_check: impl Into<OpenAccessCheck>,
         mode: FileMode,
-        mut resolve_flags: ResolveFlags,
+        resolve_flags: ResolveFlags,
     ) -> Result<FileHandle, Errno> {
         let open_check = open_check.into();
         // 64-bit kernels force the O_LARGEFILE flag to be on.
@@ -1007,13 +992,6 @@ impl CurrentTask {
             (false, true) => ResolveBase::InRoot(dir.clone()),
             (true, true) => return error!(EINVAL),
         };
-
-        // `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` imply `RESOLVE_NO_MAGICLINKS`. This matches
-        // Linux behavior. Strictly speaking it's is not really required, but it's hard to
-        // implement `BENEATH` and `IN_ROOT` flags correctly otherwise.
-        if resolve_base != ResolveBase::None {
-            resolve_flags.insert(ResolveFlags::NO_MAGICLINKS);
-        }
 
         let mut context = LookupContext {
             symlink_mode,

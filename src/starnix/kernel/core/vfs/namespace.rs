@@ -1514,6 +1514,14 @@ pub struct NamespaceNode {
     pub entry: DirEntryHandle,
 }
 
+/// Target returned by [`NamespaceNode::resolve_symlink`].
+pub enum ResolvedSymlink {
+    /// A path-based symlink resolved against its starting directory.
+    Path(NamespaceNode, FsString),
+    /// A procfs magic link resolved to its target [`NamespaceNode`] (after entering mounts).
+    Node(NamespaceNode),
+}
+
 impl NamespaceNode {
     pub fn new(mount: MountHandle, entry: DirEntryHandle) -> Self {
         Self { mount: Some(mount).into(), entry }
@@ -1705,6 +1713,66 @@ impl NamespaceNode {
         }
     }
 
+    /// Reads a symbolic link and resolves its target base directory or magic-link node according
+    /// to `context`'s [`ResolveFlags`], [`ResolveBase`], and remaining symlink budget.
+    ///
+    /// Callers must handle `SymlinkMode::NoFollow` beforehand (since `resolve_symlink` ignores
+    /// `context.symlink_mode`) and check whether a returned [`ResolvedSymlink::Node`] target is
+    /// itself a symlink.
+    pub fn resolve_symlink(
+        &self,
+        current_task: &CurrentTask,
+        context: &mut LookupContext,
+    ) -> Result<ResolvedSymlink, Errno> {
+        if context.remaining_follows == 0
+            || context.resolve_flags.contains(ResolveFlags::NO_SYMLINKS)
+        {
+            return error!(ELOOP);
+        }
+        context.remaining_follows -= 1;
+        match self.readlink(current_task)? {
+            SymlinkTarget::Path(link_target) => {
+                if link_target.is_empty() {
+                    return error!(ENOENT);
+                }
+                let link_directory = if link_target[0] == b'/' {
+                    // If the path is absolute, we'll resolve the root directory.
+                    match &context.resolve_base {
+                        ResolveBase::None => current_task.fs().root(),
+                        ResolveBase::Beneath(_) => return error!(EXDEV),
+                        ResolveBase::InRoot(root) => root.clone(),
+                    }
+                } else {
+                    // If the path is not absolute, it's a relative directory.
+                    // Let's try to get the parent of the current node, or in the case that
+                    // the node is the root we can just use that directly.
+                    self.parent().unwrap_or_else(|| self.clone())
+                };
+                if context.resolve_flags.contains(ResolveFlags::NO_XDEV)
+                    && link_directory.mount != self.mount
+                {
+                    return error!(EXDEV);
+                }
+                Ok(ResolvedSymlink::Path(link_directory, link_target))
+            }
+            SymlinkTarget::Node(target) => {
+                if context.resolve_flags.contains(ResolveFlags::NO_MAGICLINKS) {
+                    return error!(ELOOP);
+                }
+                if !matches!(context.resolve_base, ResolveBase::None) {
+                    return error!(EXDEV);
+                }
+                let target = target.enter_mount();
+                if context.resolve_flags.contains(ResolveFlags::NO_XDEV)
+                    && target.mount != self.mount
+                {
+                    return error!(EXDEV);
+                }
+                Ok(ResolvedSymlink::Node(target))
+            }
+        }
+    }
+
     // Resolve the current node.
     //
     // Depending on context, this will resolve symlink and mount point.
@@ -1719,35 +1787,11 @@ impl NamespaceNode {
             if !node.entry.node.is_lnk() || context.symlink_mode == SymlinkMode::NoFollow {
                 break;
             }
-            if context.remaining_follows == 0
-                || context.resolve_flags.contains(ResolveFlags::NO_SYMLINKS)
-            {
-                return error!(ELOOP);
-            }
-            context.remaining_follows -= 1;
-            node = match node.readlink(current_task)? {
-                SymlinkTarget::Path(link_target) => {
-                    let link_directory = if link_target[0] == b'/' {
-                        // If the path is absolute, we'll resolve the root directory.
-                        match &context.resolve_base {
-                            ResolveBase::None => current_task.fs().root(),
-                            ResolveBase::Beneath(_) => return error!(EXDEV),
-                            ResolveBase::InRoot(root) => root.clone(),
-                        }
-                    } else {
-                        // If the path is not absolute, it's a relative directory.
-                        // Let's try to get the parent of the current node, or in the case that
-                        // the node is the root we can just use that directly.
-                        node.parent().unwrap_or(node)
-                    };
+            node = match node.resolve_symlink(current_task, context)? {
+                ResolvedSymlink::Path(link_directory, link_target) => {
                     current_task.lookup_path(context, link_directory, link_target.as_ref())?
                 }
-                SymlinkTarget::Node(node) => {
-                    if context.resolve_flags.contains(ResolveFlags::NO_MAGICLINKS) {
-                        return error!(ELOOP);
-                    }
-                    node
-                }
+                ResolvedSymlink::Node(target) => target,
             };
         }
         Ok(node.enter_mount())
@@ -3233,6 +3277,37 @@ mod test {
                 .lookup_child(&current_task, &mut LookupContext::default(), "foo".into())
                 .unwrap();
             assert!(Arc::ptr_eq(&after_unmount1.entry, &foo_entry));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_resolve_empty_symlink_target_returns_enoent() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(root_fs.clone());
+            ns.root()
+                .create_symlink(&current_task, "empty_link".into(), "".into())
+                .expect("create_symlink");
+            assert_eq!(
+                ns.root()
+                    .lookup_child(&current_task, &mut LookupContext::default(), "empty_link".into())
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+            assert_eq!(
+                current_task
+                    .open_namespace_node_at(
+                        ns.root(),
+                        "empty_link".into(),
+                        super::OpenFlags::RDONLY,
+                        super::FileMode::default(),
+                        super::ResolveFlags::empty(),
+                    )
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
         })
         .await;
     }
