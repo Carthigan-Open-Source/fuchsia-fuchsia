@@ -65,6 +65,7 @@ test_suite(
         "//src/lib/fidl/llcpp/tests/transport:fidl_llcpp_transport_integration_tests",
         "//src/lib/fidl/llcpp/tests/transport:fidl_llcpp_transport_tests",
         "//src/lib/fidl/rust/external_tests:tests",
+        "//src/lib/fidl/rust/fidl-contrib:tests",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_target_test",
         "//src/lib/fidl/rust/handle_tests:fidl_rust_handle_tests",
         "//src/lib/fidl_server:fidl-server-tests",
