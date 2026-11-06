@@ -71,7 +71,7 @@ List of file paths to every font asset. Populated in fonts.gni.
 
 **Current value (from the default):** `[]`
 
-From //src/fonts/build/font_args.gni:35
+From //src/fonts/build/font_args.gni:37
 
 ### all_toolchain_variants
 
@@ -4161,7 +4161,7 @@ From //src/ui/input/drivers/focaltech/BUILD.gn:16
 
 **Current value (from the default):** `["//prebuilt/third_party/fonts/fuchsia.font_catalog.json"]`
 
-From //src/fonts/build/font_args.gni:17
+From //src/fonts/build/font_args.gni:19
 
 ### font_pkg_entries
 
@@ -4169,7 +4169,7 @@ Merged contents of .font_pkgs.json files. Populated in fonts.gni.
 
 **Current value (from the default):** `[]`
 
-From //src/fonts/build/font_args.gni:32
+From //src/fonts/build/font_args.gni:34
 
 ### font_pkgs_paths
 
@@ -4179,7 +4179,7 @@ file names and can be used to name Fuchsia packages.
 
 **Current value (from the default):** `["//prebuilt/third_party/fonts/fuchsia.font_pkgs.json"]`
 
-From //src/fonts/build/font_args.gni:22
+From //src/fonts/build/font_args.gni:24
 
 ### fonts_dir
 
@@ -4187,7 +4187,7 @@ Directory into which all fonts are checked out from CIPD
 
 **Current value (from the default):** `"//prebuilt/third_party/fonts"`
 
-From //src/fonts/build/font_args.gni:12
+From //src/fonts/build/font_args.gni:14
 
 ### fuchsia_product_assembly_config_label
 
@@ -4764,10 +4764,11 @@ From //build/rust/rust_auxiliary_args.gni:17
 ### include_internal_fonts
 
 Set to true to include internal fonts in the build.
+LINT.IfChange(include_internal_fonts)
 
 **Current value (from the default):** `false`
 
-From //src/fonts/build/font_args.gni:7
+From //src/fonts/build/font_args.gni:8
 
 ### include_rustdoc
 
