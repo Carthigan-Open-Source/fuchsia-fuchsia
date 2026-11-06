@@ -202,6 +202,25 @@ description: >
   the shared machinery is up to date (or clean so `planter run` will auto-sync
   it), new migrations may start.
 
+* **Planter model** : The model that Planter runs its agents on, or several
+  models in order of preference, separated by commas. It is set only if the user
+  specifies it in the prompt, and then passed to Planter with `--model`.
+  Otherwise, do not pass `--model`: Planter picks the models from its own
+  settings.
+
+* **Planter model fallbacks** : The models that Planter falls back to when the
+  models it runs on fail or run out of quota, separated by commas. It is set
+  only if the user specifies it in the prompt, and then passed to Planter with
+  `--model-fallbacks`. If the user asks for no fallbacks, it is set to empty,
+  which is passed as `--model-fallbacks=""`. Otherwise, do not pass
+  `--model-fallbacks`: Planter uses its own fallback models.
+
+* **Planter speed force** : Whether Planter runs its coder, review assistant and
+  explainer agents on a faster model first, with `--speed-force`. They fall back
+  to the models of the other agents when the faster model fails or runs out of
+  quota. The reviewers never use the faster model. It is enabled, unless the
+  user turns it off in the prompt.
+
 ## Planter Rules
 
 These rules apply to every step of this skill, and to any later work on a
@@ -319,6 +338,23 @@ re-uploading).
       asking the Build team if they do not know; in unattended Planter runs,
       report the unresolved finding in `CoderReport.disputed_findings` and
       `summary` for the reviewer.
+
+6.  **Pass the model flags to Planter only as the user asks.**
+    * Every `planter run` and `planter fleet` command that runs Planter's agents
+      gets `--speed-force` if **Planter speed force** is enabled, or
+      `--speed-force=false` if it is disabled. Never leave it out: without it,
+      Planter's own settings decide whether it uses speed force.
+    * These commands get `--model="<Planter model>"` only if the **Planter
+      model** is set, and `--model-fallbacks="<Planter model fallbacks>"` only
+      if the **Planter model fallbacks** are set. Never choose a model yourself:
+      if the user did not specify the models, do not pass `--model` or
+      `--model-fallbacks`.
+    * `scripts/planter_task_add_run.sh` and `scripts/planter_workbox_run.sh`
+      pass `--speed-force` by default, and no model flags. Pass `--model` and
+      `--model-fallbacks` to these scripts only if the **Planter model** and the
+      **Planter model fallbacks** are set, and `--no-speed-force` only if
+      **Planter speed force** is disabled: the scripts then pass
+      `--speed-force=false`.
 
 ## End-to-End Bazel Migration
 

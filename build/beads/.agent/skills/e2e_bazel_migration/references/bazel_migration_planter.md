@@ -26,6 +26,7 @@ For a **migration group**, the `<package_names>` are the GN labels of the packag
     * Packages without **buganizer ticket numbers** get no `Fixed:` or `Bug:` footer.
   * Leave out the `Test:` footer, because Planter adds its own test footers.
   * Leave out the `TAG:` footer and the `Change-Id:` footer. Planter adds the **Planter tag** and replaces any `TAG:` line in `--desc` with it.
+* `--model`, `--model-fallbacks` and `--no-speed-force`: The script passes `--speed-force` to Planter, and no model flags. Add `--model="<Planter model>"` only if the **Planter model** is set, `--model-fallbacks="<Planter model fallbacks>"` only if the **Planter model fallbacks** are set, and `--no-speed-force` only if **Planter speed force** is disabled (see the [Planter Rules](../SKILL.md#planter-rules)).
 
 ## Workbox Flow
 
@@ -41,6 +42,7 @@ A **migration group** fails when its Planter task cannot be queued, or the task 
 * Run the short calls (`touch`, `record-task`, and `sync`) outside the terminal sandbox too.
 * If a command prints `STOP_REASON=<reason>` and exits with `12`, fail the Bazel Migration and CL Creation step with that reason. It is a **STOP** condition with the **host-mode rerun hint** (see [Workbox STOP Conditions](error_handling.md#workbox-stop-conditions)).
 * Relay the lines between `PLANTER_WARNINGS_BEGIN` and `PLANTER_WARNINGS_END` as **Planter warnings**, and record the `BOXES_LEAKED=` workboxes for the notification. Both are printed by `upload`, `review`, and `teardown`.
+* `upload` and `review` start the Planter runners with `--speed-force`, and no model flags. Add `--model="<Planter model>"` to them only if the **Planter model** is set, `--model-fallbacks="<Planter model fallbacks>"` only if the **Planter model fallbacks** are set, and `--no-speed-force` only if **Planter speed force** is disabled.
 
 ### Workbox Steps
 

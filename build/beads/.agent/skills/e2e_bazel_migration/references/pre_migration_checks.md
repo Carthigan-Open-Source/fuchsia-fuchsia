@@ -13,6 +13,7 @@ Run them in this order. The checks marked with an **execution mode** run only in
 8. [Check the Planter Freshness](#5-check-the-planter-freshness).
 9. *Host and in-container modes:* [Check the Antigravity Environment](#6-check-the-antigravity-environment).
 10. [Check the Reviewer Assignment Support](#7-check-the-reviewer-assignment-support), only if **assign reviewer** is enabled.
+11. [Check the Speed Force Support](#8-check-the-speed-force-support).
 
 In workbox mode, a failed Workbox step does not stop the skill: it falls back to host mode, as described in [Workbox Fallback](#workbox-fallback).
 
@@ -232,6 +233,15 @@ Run this check only if **assign reviewer** is enabled.
 2. Planter reads the reviewer routing table (go/fuchsia-bazel-migration-reviewers) with the gcloud Application Default Credentials (ADC), which need the Sheets scope. Run `curl -s "https://oauth2.googleapis.com/tokeninfo?access_token=$(gcloud auth application-default print-access-token)"` and check that its `scope` contains `https://www.googleapis.com/auth/spreadsheets`.
    * If the command fails or the scope is missing, fail the Pre-Migration Checks step with the reason: "gcloud ADC lacks the Sheets scope for --assign-reviewer; run `gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/spreadsheets`". Do not run the login command yourself, because it needs the user to sign in in a browser.
      * Keep `openid` in `--scopes`. Google also grants `openid` with these scopes, and without it the login fails with "Scope has changed" after the sign-in.
+
+
+### 8. Check the Speed Force Support
+
+The Planter commands of this skill always pass `--speed-force`, or `--speed-force=false` if **Planter speed force** is disabled, so run this check in every case.
+
+1. Run `<planter> run --help 2>&1 | grep -q -- -speed-force` to check that Planter supports `--speed-force`.
+   * If it fails, Planter is older than the `--speed-force` support. Refer to [Install Planter](#2-install-planter) to rebuild Planter from head, and check again.
+   * If it still fails, fail the Pre-Migration Checks step with the reason: "Planter does not support --speed-force".
 
 
 ## Workbox Readiness and Setup

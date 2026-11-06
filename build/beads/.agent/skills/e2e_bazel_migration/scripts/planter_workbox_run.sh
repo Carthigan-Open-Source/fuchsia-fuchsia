@@ -53,17 +53,33 @@ Subcommands:
       add-task). Prints TASK_RECORDED=.
   touch --run-id=<ID>
       Renew the run's lease. Prints LEASE_UNTIL=.
-  upload --run-id=<ID> [--timeout-secs=<N>]
+  upload --run-id=<ID> [--timeout-secs=<N>] [--model=<MODELS>]
+         [--model-fallbacks=<MODELS>] [--no-speed-force]
       Start one runner per workbox for the recorded tasks, wait until each task
       is done, print RESULT lines and tear down (option C keeps the workboxes
       of uploaded tasks).
+        --model            Comma-separated models for Planter's agents, passed
+                           to \`planter workbox start\` only if given. By
+                           default, Planter picks the models itself.
+        --model-fallbacks  Comma-separated models to fall back to after
+                           --model, passed only if given. An empty value
+                           disables the fallbacks.
+        --no-speed-force   Pass --speed-force=false to \`planter workbox
+                           start\` instead of --speed-force, so that the
+                           runners do not use speed force even if Planter's
+                           own settings turn it on. By default, the runners
+                           run the coder, review assistant and explainer
+                           agents on a faster model first.
   sync --run-id=<ID> --task-id=<TASK> [--edit-patchset=<N>]
        [--new-body-sha256=<SHA>]
       Option C, after a commit-message edit: record the edit and reset the
       task's workbox to the CL's latest patchset. Prints a SYNC line.
-  review --run-id=<ID> [--cq-timeout-secs=<N>]
+  review --run-id=<ID> [--cq-timeout-secs=<N>] [--model=<MODELS>]
+         [--model-fallbacks=<MODELS>] [--no-speed-force]
       Option C phase 2: restart the kept workboxes with CQ and reviewer
       assignment, wait, print REVIEW lines and RECHECK lines, and tear down.
+      --model, --model-fallbacks and --no-speed-force are the same as for
+      upload.
   teardown --run-id=<ID>
       Stop the run's runners and remove its workboxes (reused workboxes are
       only released).
@@ -1068,9 +1084,28 @@ move_assignments() {
 
 PHASE_FLAGS=()
 FLEET_FLAGS=()
+MODEL_FLAGS=()
+# Sets MODEL_FLAGS from --model, --model-fallbacks and --no-speed-force.
+# `planter workbox start` passes them on to the runner. --model and
+# --model-fallbacks are passed only if given, so that Planter picks the models
+# by default; an empty --model-fallbacks disables the fallbacks. Speed force is
+# always passed, as --speed-force=false with --no-speed-force: without the
+# flag, the runner would take it from Planter's own settings.
+set_model_flags() {
+  MODEL_FLAGS=()
+  [[ -z "$(flag model)" ]] || MODEL_FLAGS+=(--model="$(flag model)")
+  [[ -z "${FLAGS[model-fallbacks]+set}" ]] \
+    || MODEL_FLAGS+=(--model-fallbacks="${FLAGS[model-fallbacks]}")
+  if [[ -n "$(flag no-speed-force)" ]]; then
+    MODEL_FLAGS+=(--speed-force=false)
+  else
+    MODEL_FLAGS+=(--speed-force)
+  fi
+}
 start_runner() {
   local box="$1" ids="$2"
-  pl_mut workbox start "$box" "${PHASE_FLAGS[@]}" --task="$ids" -- "${FLEET_FLAGS[@]}"
+  pl_mut workbox start "$box" "${PHASE_FLAGS[@]}" "${MODEL_FLAGS[@]}" \
+    --task="$ids" -- "${FLEET_FLAGS[@]}"
 }
 
 # Classifies a phase-1 inspect object: prints "<outcome>|<cl>|<reason>", or
@@ -1098,8 +1133,9 @@ poll_warnings() {
 }
 
 cmd_upload() {
-  parse_flags "run-id timeout-secs" "$@"
+  parse_flags "run-id timeout-secs model model-fallbacks no-speed-force!" "$@"
   need_run
+  set_model_flags
   local timeout
   timeout="$(flag timeout-secs "$UPLOAD_TIMEOUT")"
   require_int timeout-secs "$timeout"
@@ -1445,8 +1481,9 @@ record_review() {
 }
 
 cmd_review() {
-  parse_flags "run-id cq-timeout-secs" "$@"
+  parse_flags "run-id cq-timeout-secs model model-fallbacks no-speed-force!" "$@"
   need_run
+  set_model_flags
   local timeout
   timeout="$(flag cq-timeout-secs "$CQ_TIMEOUT")"
   require_int cq-timeout-secs "$timeout"

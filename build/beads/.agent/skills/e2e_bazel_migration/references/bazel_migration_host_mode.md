@@ -4,6 +4,8 @@ Used when the user opts in (see [Execution Mode](pre_migration_checks.md#executi
 
 The `<planter>`, the [Planter Rules](../SKILL.md#planter-rules), and the out-of-date Planter rule in [Bazel Migration and CL Creation](bazel_migration_planter.md) apply in host mode too.
 
+The `<model flags>` below are `--speed-force` if **Planter speed force** is enabled or `--speed-force=false` if it is disabled, `--model="<Planter model>"` if the **Planter model** is set, and `--model-fallbacks="<Planter model fallbacks>"` if the **Planter model fallbacks** are set. Leave out `--model` and `--model-fallbacks` when they are not set.
+
 The steps below need the host-mode checks of the [Pre-Migration Checks](pre_migration_checks.md) and the [Workspace Branching](workspace_branching.md): the "fx-worktree" skill, the Antigravity terminal, and the **migration branch**. [Assign a Reviewer](#assign-a-reviewer) runs `<planter> run --cq` on the host.
 
 ## Planter Task Parameters
@@ -58,7 +60,7 @@ A **migration group** fails when its Planter task cannot be queued, or the task 
    * If the script returns error, the **migration group** fails with the reason: "Planter failed to queue the migration of `<package_names>`."
    * If every **migration group** fails, fail the Bazel Migration and CL Creation step with the reason: "Planter failed to queue the migration groups."
 
-4. From the root of the Fuchsia checkout, run `<planter> fleet --gerrit --until-uploaded --task=<task IDs>` to migrate the queued **migration groups** in parallel and upload their CLs. The `<task IDs>` are the task IDs of the queued **migration groups**, separated by `,`.
+4. From the root of the Fuchsia checkout, run `<planter> fleet --gerrit --until-uploaded <model flags> --task=<task IDs>` to migrate the queued **migration groups** in parallel and upload their CLs. The `<task IDs>` are the task IDs of the queued **migration groups**, separated by `,`.
    * The fleet exits when every task is uploaded or halted. It can take hours; run it in the background and wait for it to exit. Do not treat a slow run as a failure.
    * If the fleet fails to start, every queued **migration group** fails with the reason: "Planter fleet failed to start."
 
@@ -105,7 +107,7 @@ Release the worktree slots allocated in [Allocate Worktree Slots](#allocate-work
 
 Assign a human reviewer to a created CL with Planter's `--assign-reviewer`. Planter assigns the reviewer only after a CQ dry run of the CL passes, so this also runs CQ on the CL and fixes CQ failures.
 
-1. From the root of the Fuchsia checkout, run `<planter> run --gerrit --cq --assign-reviewer --task=<task ID>`, where `<task ID>` is the task ID of the **migration group** of the CL. Planter votes Commit-Queue+1, fixes CQ failures and uploads new patchsets (at most 3 rounds), and assigns a reviewer once a CQ dry run passes.
+1. From the root of the Fuchsia checkout, run `<planter> run --gerrit --cq --assign-reviewer <model flags> --task=<task ID>`, where `<task ID>` is the task ID of the **migration group** of the CL. Planter votes Commit-Queue+1, fixes CQ failures and uploads new patchsets (at most 3 rounds), and assigns a reviewer once a CQ dry run passes.
    * A CQ dry run can take hours; run the command in the background and wait for it to exit. Do not treat a slow run as a failure.
 2. Use "fuchsia-gerrit-cli" skill to get the reviewers of the CL, and record the assigned reviewer for the "Completed" notification.
    * If the command fails or no reviewer is assigned (e.g., CQ still fails after the fix rounds), do not fail the Bazel Migration and CL Creation step: the CL is created. Record "not assigned" with the reason for the "Completed" notification, and continue. The user can assign one later with `<planter> assign-reviewer <CL number>`.
