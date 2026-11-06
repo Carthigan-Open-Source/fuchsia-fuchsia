@@ -58,44 +58,9 @@ impl RecoveryConfig {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SystemRecoveryString {
-    Fdr,
-    Android,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SystemRecoveryMap {
-    Android(AndroidRecoveryConfig),
-    Bootfs(BootfsRecoveryConfig),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SystemRecoveryDeserializer {
-    String(SystemRecoveryString),
-    Map(SystemRecoveryMap),
-}
-
-impl From<SystemRecoveryDeserializer> for SystemRecovery {
-    fn from(s: SystemRecoveryDeserializer) -> Self {
-        match s {
-            SystemRecoveryDeserializer::String(SystemRecoveryString::Fdr) => Self::Fdr,
-            SystemRecoveryDeserializer::String(SystemRecoveryString::Android) => {
-                Self::Android(AndroidRecoveryConfig::default())
-            }
-            SystemRecoveryDeserializer::Map(SystemRecoveryMap::Android(c)) => Self::Android(c),
-            SystemRecoveryDeserializer::Map(SystemRecoveryMap::Bootfs(c)) => Self::Bootfs(c),
-        }
-    }
-}
-
 /// Which system recovery implementation to include in the image
 #[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
-#[serde(rename_all = "snake_case", from = "SystemRecoveryDeserializer")]
-#[schemars(!from)]
+#[serde(rename_all = "snake_case")]
 pub enum SystemRecovery {
     Fdr,
     Android(AndroidRecoveryConfig),
@@ -185,7 +150,9 @@ mod tests {
     #[test]
     fn test_recovery_config_android() {
         let json = json!({
-            "system_recovery": "android"
+            "system_recovery": {
+                "android": {}
+            }
         });
         let config: RecoveryConfig = serde_json::from_value(json).expect("deserialization failed");
         assert_eq!(
