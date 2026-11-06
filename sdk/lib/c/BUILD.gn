@@ -553,7 +553,6 @@ if (current_toolchain == libc_toolchain) {
     "dlopen",
     "dlopen_vmo",
     "dlopen_vmo_vmar",
-    "dlsym",
   ]
 
   toolchain_utils_action("new-libc.ifs") {
