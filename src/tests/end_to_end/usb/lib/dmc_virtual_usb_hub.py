@@ -14,21 +14,17 @@ from honeydew.auxiliary_devices.usb_power_hub import (
 )
 from honeydew.utils import host_shell
 
+from . import usb_reset
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-class DmcVirtualUsbPowerHub(usb_power_hub.UsbPowerHub):
-    """Virtually unplugs and plugs in the device through DMC in Fuchsia infra.
+class _DmcVirtualUsbPowerHubBase(usb_power_hub.UsbPowerHub):
+    """Shared base of the DMC based virtual USB power hubs.
 
-    The infra counterpart of `LinuxVirtualUsbAuthorizePowerHub`. Instead of
-    writing the host sysfs `authorized` attribute itself, it runs
-    `dmc set-usb-authorized`, which makes the device management server (DMS)
-    on the host the device is attached to look up the device's USB bus ID and
-    toggle its `authorized` attribute. DMS also authorizes the device again in
-    its task cleanup, health check and recovery, so a test that dies while the
-    device is unplugged does not leave it disconnected.
-
-    Only works for devices hosted in Fuchsia infra labs, where the `DMC_PATH`
+    Runs `dmc` commands that make the device management server (DMS) on the
+    host the device is attached to act on the device's USB port. Only works
+    for devices hosted in Fuchsia infra labs, where the `DMC_PATH`
     environment variable is set.
 
     Args:
@@ -52,6 +48,47 @@ class DmcVirtualUsbPowerHub(usb_power_hub.UsbPowerHub):
                 f"{usb_power_hub_using_dmc.DMC_PATH_KEY} environment variable "
                 f"is not set on {platform.node()}"
             ) from err
+
+    def _run_dmc(self, subcommand: str, *args: str) -> None:
+        """Runs a `dmc` subcommand for the device.
+
+        Args:
+            subcommand: The `dmc` subcommand to run.
+            *args: Extra arguments after `-nodename <device_name>`.
+
+        Raises:
+            usb_power_hub.UsbPowerHubError: If the command fails, e.g. the DMS
+                on the host does not support it yet.
+        """
+        cmd: list[str] = [
+            self._dmc_path,
+            subcommand,
+            "-nodename",
+            self._name,
+            *args,
+        ]
+        try:
+            host_shell.run(cmd=cmd)
+        except errors.HostCmdError as err:
+            raise usb_power_hub.UsbPowerHubError(err) from err
+
+
+class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
+    """Virtually unplugs and plugs in the device through DMC in Fuchsia infra.
+
+    The infra counterpart of `LinuxVirtualUsbAuthorizePowerHub`. Instead of
+    writing the host sysfs `authorized` attribute itself, it runs
+    `dmc set-usb-authorized`, which makes DMS on the host look up the device's
+    USB bus ID and toggle its `authorized` attribute. DMS also authorizes the
+    device again in its task cleanup, health check and recovery, so a test
+    that dies while the device is unplugged does not leave it disconnected.
+
+    Args:
+        device_name: See `_DmcVirtualUsbPowerHubBase`.
+
+    Raises:
+        usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
+    """
 
     def power_off(self, port: int | None = None) -> None:
         """Deauthorizes (virtually unplugs) the USB device.
@@ -90,18 +127,65 @@ class DmcVirtualUsbPowerHub(usb_power_hub.UsbPowerHub):
             state: "on" or "off".
 
         Raises:
-            usb_power_hub.UsbPowerHubError: If the command fails, e.g. the DMS
-                on the host does not support it yet.
+            usb_power_hub.UsbPowerHubError: If the command fails.
         """
-        cmd: list[str] = [
-            self._dmc_path,
-            "set-usb-authorized",
-            "-nodename",
+        self._run_dmc("set-usb-authorized", "-state", state)
+
+
+class DmcVirtualUsbResetPowerHub(
+    _DmcVirtualUsbPowerHubBase, usb_reset.UsbResetCapable
+):
+    """Resets the device's USB link through DMC in Fuchsia infra.
+
+    The infra counterpart of `LinuxVirtualUsbResetPowerHub`. Instead of
+    issuing the USBDEVFS_RESET ioctl itself, `reset()` runs
+    `dmc reset-usb-device`, which makes DMS on the host issue it on the
+    device's usbfs node. The host drives a bus reset on the port and
+    re-enumerates the device without cutting VBUS, so there is no "off"
+    phase: `power_off()` is not supported, and `power_on()` is a no-op since
+    this hub never leaves the link down.
+
+    Args:
+        device_name: See `_DmcVirtualUsbPowerHubBase`.
+
+    Raises:
+        usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
+    """
+
+    def reset(self, port: int | None = None) -> None:
+        """Resets the USB link of the device.
+
+        Args:
+            port: None. Not used by this implementation.
+
+        Raises:
+            usb_power_hub.UsbPowerHubError: In case of failure.
+        """
+        _LOGGER.info("Resetting USB device of %s...", self._name)
+        self._run_dmc("reset-usb-device")
+        _LOGGER.info("Successfully reset USB device of %s.", self._name)
+
+    def power_off(self, port: int | None = None) -> None:
+        """Not supported, as a USB reset has no "off" phase.
+
+        Args:
+            port: None. Not used by this implementation.
+
+        Raises:
+            usb_power_hub.UsbPowerHubError: Always.
+        """
+        raise usb_power_hub.UsbPowerHubError(
+            f"{type(self).__name__} cannot power off the USB link; use reset()."
+        )
+
+    def power_on(self, port: int | None = None) -> None:
+        """No-op, as this hub never leaves the USB link down.
+
+        Args:
+            port: None. Not used by this implementation.
+        """
+        _LOGGER.debug(
+            "USB device of %s is never left disconnected by %s; nothing to do.",
             self._name,
-            "-state",
-            state,
-        ]
-        try:
-            host_shell.run(cmd=cmd)
-        except errors.HostCmdError as err:
-            raise usb_power_hub.UsbPowerHubError(err) from err
+            type(self).__name__,
+        )

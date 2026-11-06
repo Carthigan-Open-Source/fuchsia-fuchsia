@@ -368,11 +368,12 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
             bus_id_lookup_timeout_sec=15.0,
         )
 
+    @mock.patch.object(common, "is_infra", return_value=False)
     @mock.patch.object(
         linux_virtual_usb_hub, "LinuxVirtualUsbResetPowerHub", autospec=True
     )
     def test_usb_power_hub_base_test_lookup_reset_hub(
-        self, mock_reset_hub_cls: mock.Mock
+        self, mock_reset_hub_cls: mock.Mock, mock_is_infra: mock.Mock
     ) -> None:
         """Test `virtual_usb_hub_mode: reset` creates LinuxVirtualUsbResetPowerHub."""
         test_obj = object.__new__(usb_power_hub_base_test.UsbPowerHubBaseTest)
@@ -415,6 +416,31 @@ class UsbPowerHubBaseTestTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "virtual_usb_hub_mode"):
                 test_obj._lookup_usb_power_hub(mock_device)
+
+    def test_usb_power_hub_base_test_lookup_unsupported_mode_with_physical_hub(
+        self,
+    ) -> None:
+        """Test an unsupported `virtual_usb_hub_mode` raises before any lookup.
+
+        It raises even when a physical hub is configured and the virtual hub
+        would not be used.
+        """
+        test_obj = object.__new__(usb_power_hub_base_test.UsbPowerHubBaseTest)
+        test_obj.user_params = {"virtual_usb_hub_mode": "unplug"}
+        mock_device = mock.MagicMock()
+        mock_device.device_name = "fuchsia-dut"
+
+        with mock.patch.object(
+            usb_power_hub_base_test.UsbPowerHubBaseTest,
+            "_get_device_config",
+            return_value={
+                "usb_power_hub_hw": "hub",
+                "usb_power_hub_impl": "impl",
+            },
+        ) as mock_get_device_config:
+            with self.assertRaisesRegex(ValueError, "virtual_usb_hub_mode"):
+                test_obj._lookup_usb_power_hub(mock_device)
+        mock_get_device_config.assert_not_called()
 
     async def test_usb_power_hub_base_test_setup_class_waits_for_online(
         self,

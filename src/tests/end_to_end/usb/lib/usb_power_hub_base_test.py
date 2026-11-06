@@ -59,7 +59,8 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                  host permissions it requires. In infra, DMC toggles it on the
                  host the device is attached to.
                - "reset": resets the device USB port with USBDEVFS_RESET.
-                 Intended for at-desk runs; see udev.sh above.
+                 At desk, the host issues it directly; see udev.sh above. In
+                 infra, DMC issues it on the host the device is attached to.
           3. DMC, for devices power cycled in infra.
 
         Returns:
@@ -68,6 +69,12 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
         Raises:
             ValueError: If `virtual_usb_hub_mode` is not supported.
         """
+        mode = self.user_params.get("virtual_usb_hub_mode", "authorize")
+        if mode not in ("authorize", "reset"):
+            raise ValueError(
+                f"Unsupported virtual_usb_hub_mode {mode!r}; expected "
+                "'authorize' or 'reset'."
+            )
         device_config: dict[str, object] = self._get_device_config(
             controller_type="FuchsiaDevice",
             identifier_key="name",
@@ -77,10 +84,16 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
             device_config.get("usb_power_hub_hw")
             and device_config.get("usb_power_hub_impl")
         ) and self.user_params.get("use_virtual_usb_hub"):
-            mode = self.user_params.get("virtual_usb_hub_mode", "authorize")
-            if mode == "authorize" and common.is_infra():
+            if common.is_infra():
+                if mode == "authorize":
+                    return (
+                        dmc_virtual_usb_hub.DmcVirtualUsbPowerHub(
+                            device_name=fx_device.device_name
+                        ),
+                        None,
+                    )
                 return (
-                    dmc_virtual_usb_hub.DmcVirtualUsbPowerHub(
+                    dmc_virtual_usb_hub.DmcVirtualUsbResetPowerHub(
                         device_name=fx_device.device_name
                     ),
                     None,
@@ -93,14 +106,9 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                 virtual_hub_cls = (
                     linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub
                 )
-            elif mode == "reset":
+            else:
                 virtual_hub_cls = (
                     linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported virtual_usb_hub_mode {mode!r}; expected "
-                    "'authorize' or 'reset'."
                 )
             # Disambiguates discovery when more than one Fuchsia USB device is
             # attached to the same host.

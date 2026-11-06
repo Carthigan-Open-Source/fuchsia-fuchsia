@@ -278,7 +278,8 @@ class LinuxVirtualUsbResetPowerHub(
     `/dev/bus/usb/<busnum>/<devnum>` of the device on a Linux host. The host
     drives a bus reset on the port and re-enumerates the device without
     cutting VBUS, so there is no "off" phase: `power_off()` is not supported,
-    and `power_on()` is a no-op since this hub never leaves the link down.
+    and `power_on()` is a no-op since this hub never leaves the link down. In
+    Fuchsia infra, `DmcVirtualUsbResetPowerHub` is used instead.
 
     Args:
         target_serial: See `_LinuxVirtualUsbPowerHubBase`.
