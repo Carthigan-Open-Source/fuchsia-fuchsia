@@ -7,8 +7,8 @@
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/natural_types.h>
-#include <lib/driver/compat/cpp/logging.h>
 #include <lib/driver/component/cpp/node_offers.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/metadata/cpp/metadata.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/fit/defer.h>
@@ -41,19 +41,19 @@ zx::result<> Bus::Start(fdf::DriverContext context) {
   zx::result root_client_end =
       context.incoming().Connect<fuchsia_hardware_pci_root::RootService::Root>();
   if (root_client_end.is_error()) {
-    zxlogf(ERROR, "failed to connect to RootService: %s", root_client_end.status_string());
+    fdf::error("failed to connect to RootService: {}", root_client_end);
     return root_client_end.take_error();
   }
   root_client_ = fidl::WireSyncClient<fuchsia_hardware_pci_root::Root>(std::move(*root_client_end));
 
   auto info_result = root_client_->GetPlatformInfo();
   if (!info_result.ok()) {
-    zxlogf(ERROR, "failed to send GetPlatformInfo request: %s", info_result.status_string());
+    fdf::error("failed to send GetPlatformInfo request: {}", info_result.status_string());
     return zx::error(info_result.status());
   }
   if (info_result->is_error()) {
-    zxlogf(ERROR, "failed to obtain platform information from Root: %s",
-           zx_status_get_string(info_result->error_value()));
+    fdf::error("failed to obtain platform information from Root: {}",
+               zx_status_get_string(info_result->error_value()));
     return zx::error(info_result->error_value());
   }
 
@@ -61,14 +61,14 @@ zx::result<> Bus::Start(fdf::DriverContext context) {
 
   auto cam_result = root_client_->GetCam();
   if (!cam_result.ok()) {
-    zxlogf(ERROR, "failed to send GetCam request: %s", cam_result.status_string());
+    fdf::error("failed to send GetCam request: {}", cam_result.status_string());
     return zx::error(cam_result.status());
   }
 
   if (cam_result->is_ok()) {
     zx::result mmio_result = pci::Bus::MapConfigRegion(std::move(cam_result->value()->vmo));
     if (mmio_result.is_error()) {
-      zxlogf(ERROR, "failed to map cam vmo: %s", mmio_result.status_string());
+      fdf::error("failed to map cam vmo: {}", mmio_result);
       return mmio_result.take_error();
     }
     ecam_ = std::move(*mmio_result);
@@ -77,21 +77,19 @@ zx::result<> Bus::Start(fdf::DriverContext context) {
     zx::result config_client_end =
         context.incoming().Connect<fuchsia_hardware_pci_root::ConfigService::Config>();
     if (config_client_end.is_error()) {
-      zxlogf(ERROR, "failed to connect to ConfigService: %s", config_client_end.status_string());
+      fdf::error("failed to connect to ConfigService: {}", config_client_end);
       return config_client_end.take_error();
     }
     config_client_.Bind(std::move(*config_client_end));
   } else {
-    zxlogf(ERROR, "failed to get cam from Root: %s",
-           zx_status_get_string(cam_result->error_value()));
+    fdf::error("failed to get cam from Root: {}", zx_status_get_string(cam_result->error_value()));
     return zx::error(cam_result->error_value());
   }
 
   zx::result composite_manager =
       context.incoming().Connect<fuchsia_driver_framework::CompositeNodeManager>();
   if (composite_manager.is_error()) {
-    zxlogf(ERROR, "failed to connect to CompositeNodeManager: %s",
-           composite_manager.status_string());
+    fdf::error("failed to connect to CompositeNodeManager: {}", composite_manager);
     return composite_manager.take_error();
   }
   composite_manager_ = fidl::SyncClient(std::move(*composite_manager));
@@ -117,7 +115,7 @@ zx_status_t Bus::Initialize() {
           .debug = bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure),
       }));
   if (result.is_error()) {
-    zxlogf(ERROR, "failed to add DebugService: %s", result.status_string());
+    fdf::error("failed to add DebugService: {}", result);
     return result.status_value();
   }
 
@@ -132,20 +130,20 @@ zx_status_t Bus::Initialize() {
   fbl::AllocChecker ac;
   root_ = std::unique_ptr<PciRoot>(new (&ac) PciRoot(info_.start_bus_num(), root_client_));
   if (!ac.check()) {
-    zxlogf(ERROR, "failed to allocate root");
+    fdf::error("failed to allocate root");
     return ZX_ERR_NO_MEMORY;
   }
 
   // Begin our bus scan starting at our root
   zx_status_t status = ScanDownstream();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "failed to scan downstream: %s", zx_status_get_string(status));
+    fdf::error("failed to scan downstream: {}", zx_status_get_string(status));
     return status;
   }
   status = ConfigureLegacyIrqs();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "error configuring legacy IRQs, they will be unavailable: %s",
-           zx_status_get_string(status));
+    fdf::error("error configuring legacy IRQs, they will be unavailable: {}",
+               zx_status_get_string(status));
     return status;
   }
   root_->ConfigureDownstreamDevices();
@@ -161,8 +159,7 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> Bus::AddDe
   zx::result service_result =
       outgoing()->AddService<fuchsia_hardware_pci::Service>(std::move(handler), name);
   if (service_result.is_error()) {
-    zxlogf(ERROR, "Failed to add Service to outgoing directory: %s",
-           service_result.status_string());
+    fdf::error("Failed to add Service to outgoing directory: {}", service_result);
     return service_result.take_error();
   }
 
@@ -189,8 +186,7 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> Bus::AddDe
   fidl::Result<fuchsia_driver_framework::Node::AddChild> result =
       fidl::Call(bus_node_->node_)->AddChild({std::move(args), std::move(endpoints->server), {}});
   if (result.is_error()) {
-    zxlogf(ERROR, "Failed to add child node %.*s: %s", static_cast<int>(name.size()), name.data(),
-           result.error_value().FormatDescription().c_str());
+    fdf::error("Failed to add child node {}: {}", name, result.error_value().FormatDescription());
     return zx::error(result.error_value().is_framework_error()
                          ? result.error_value().framework_error().status()
                          : ZX_ERR_INTERNAL);
@@ -200,8 +196,8 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> Bus::AddDe
     auto spec_result = composite_manager_->AddSpec(*std::move(composite_spec));
     if (spec_result.is_error()) {
       if (spec_result.error_value().is_framework_error()) {
-        zxlogf(ERROR, "Failed to add composite node spec: %s",
-               spec_result.error_value().FormatDescription().c_str());
+        fdf::error("Failed to add composite node spec: {}",
+                   spec_result.error_value().FormatDescription());
         [[maybe_unused]] auto _ = fidl::Call(endpoints->client)->Remove();
         return zx::error(spec_result.error_value().framework_error().status());
       }
@@ -210,8 +206,8 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> Bus::AddDe
       // because specs outlive the driver that added them and can't be removed.
       if (spec_result.error_value().domain_error() !=
           fuchsia_driver_framework::CompositeNodeSpecError::kAlreadyExists) {
-        zxlogf(WARNING, "Failed to add composite node spec: %s",
-               spec_result.error_value().FormatDescription().c_str());
+        fdf::warn("Failed to add composite node spec: {}",
+                  spec_result.error_value().FormatDescription());
       }
     }
   }
@@ -230,18 +226,19 @@ zx::result<fdf::MmioBuffer> Bus::MapConfigRegion(zx::vmo cam_vmo) {
   size_t size;
   zx_status_t status = cam_vmo.get_size(&size);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "couldn't get ecam vmo size: %d!", status);
+    fdf::error("couldn't get ecam vmo size: {}!", zx_status_get_string(status));
     return zx::error(status);
   }
 
   zx::result<fdf::MmioBuffer> result =
       fdf::MmioBuffer::Create(0, size, std::move(cam_vmo), ZX_CACHE_POLICY_UNCACHED_DEVICE);
   if (result.is_error()) {
-    zxlogf(ERROR, "couldn't map ecam vmo: %s!", result.status_string());
+    fdf::error("couldn't map ecam vmo: {}!", result);
     return result.take_error();
   }
 
-  zxlogf(DEBUG, "ecam for mapped at %p (size: %#zx)", result->get(), result->get_size());
+  fdf::debug("ecam mapped at {:#x} (size: {:#x})", reinterpret_cast<uintptr_t>(result->get()),
+             result->get_size());
   return zx::ok(std::move(*result));
 }
 
@@ -272,11 +269,11 @@ zx_status_t Bus::ScanDownstream() {
   // scheme of the bus topology.
   while (!scan_list.empty()) {
     auto entry = scan_list.back();
-    zxlogf(TRACE, "scanning from %02x:%02x.%01x upstream: %s", entry.bdf.bus_id,
-           entry.bdf.device_id, entry.bdf.function_id,
-           (entry.upstream->type() == UpstreamNode::Type::ROOT)
-               ? "root"
-               : static_cast<Bridge*>(entry.upstream)->config()->addr());
+    fdf::trace("scanning from {:02x}:{:02x}.{:01x} upstream: {}", entry.bdf.bus_id,
+               entry.bdf.device_id, entry.bdf.function_id,
+               (entry.upstream->type() == UpstreamNode::Type::ROOT)
+                   ? "root"
+                   : static_cast<Bridge*>(entry.upstream)->config()->addr());
     // Remove this entry, otherwise we'll pop the wrong child off if the scan
     // adds any new bridges / resume points.
     scan_list.pop_back();
@@ -320,9 +317,9 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
 
       bool is_bridge =
           ((config->Read(Config::kHeaderType) & kHeaderTypeMask) == kHeaderTypePciBridge);
-      zxlogf(TRACE, "\tfound %s at %02x:%02x.%1x VID %#04x DID %#04x",
-             (is_bridge) ? "bridge" : "device", bus_id, dev_id, func_id,
-             config->Read(Config::kVendorId), config->Read(Config::kDeviceId));
+      fdf::trace("\tfound {} at {:02x}:{:02x}.{:01x} VID {:#04x} DID {:#04x}",
+                 is_bridge ? "bridge" : "device", bus_id, dev_id, func_id,
+                 config->Read(Config::kVendorId), config->Read(Config::kDeviceId));
 
       // If we found a bridge, add it to our bridge list and initialize /
       // enumerate it after we finish scanning this bus
@@ -334,7 +331,7 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
         zx_status_t status =
             Bridge::Create(std::move(config.value()), upstream, this, mbus_id, &bridge);
         if (status != ZX_OK) {
-          zxlogf(ERROR, "failed to create Bridge at %s: %s", addr, zx_status_get_string(status));
+          fdf::error("failed to create Bridge at {}: {}", addr, zx_status_get_string(status));
           continue;
         }
 
@@ -370,7 +367,7 @@ void Bus::ScanBus(BusScanEntry entry, std::list<BusScanEntry>* scan_list) {
                               /*has_acpi=*/DeviceHasAcpi(config->bdf()),
                               /*has_devicetree=*/DeviceHasDevicetree(config->bdf()));
       if (status != ZX_OK) {
-        zxlogf(ERROR, "failed to create device at %s: %s", addr, zx_status_get_string(status));
+        fdf::error("failed to create device at {}: {}", addr, zx_status_get_string(status));
       }
     }
 
@@ -421,19 +418,19 @@ zx_status_t Bus::SetUpLegacyIrqHandlers() {
   for (uint32_t vector : vectors) {
     fidl::WireResult result = root_client_->GetLegacyInterrupt(vector);
     if (!result.ok()) {
-      zxlogf(WARNING, "failed to send GetLegacyInterrupt request: %s", result.status_string());
+      fdf::warn("failed to send GetLegacyInterrupt request: {}", result.status_string());
       continue;
     }
     if (result->is_error()) {
-      zxlogf(WARNING, "legacy interrupt vector %#x unavailable: %s", vector,
-             zx_status_get_string(result->error_value()));
+      fdf::warn("legacy interrupt vector {:#x} unavailable: {}", vector,
+                zx_status_get_string(result->error_value()));
       continue;
     }
 
     fbl::AllocChecker ac;
     auto shared_vector = std::unique_ptr<SharedVector>(new (&ac) SharedVector());
     if (!ac.check()) {
-      zxlogf(ERROR, "failed to allocate shared vector for irq %#x", vector);
+      fdf::error("failed to allocate shared vector for irq {:#x}", vector);
       return ZX_ERR_NO_MEMORY;
     }
     shared_vector->interrupt = std::move(result->value()->interrupt);
@@ -446,8 +443,7 @@ zx_status_t Bus::SetUpLegacyIrqHandlers() {
 
     zx_status_t status = shared_vector->irq_handler.Begin(dispatcher_);
     if (status != ZX_OK) {
-      zxlogf(WARNING, "failed to bind irq %#x to dispatcher: %s", vector,
-             zx_status_get_string(status));
+      fdf::warn("failed to bind irq {:#x} to dispatcher: {}", vector, zx_status_get_string(status));
       return status;
     }
 
@@ -522,9 +518,9 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
     if (found != std::end(info_.irq_routing())) {
       uint8_t vector = found->pins()[pin - 1];
       device->config()->Write(Config::kInterruptLine, vector);
-      zxlogf(DEBUG, "[%s] pin %u mapped to %#x", device->config()->addr(), pin, vector);
+      fdf::debug("[{}] pin {} mapped to {:#x}", device->config()->addr(), pin, vector);
     } else {
-      zxlogf(DEBUG, "[%s] no legacy routing entry found for device", device->config()->addr());
+      fdf::debug("[{}] no legacy routing entry found for device", device->config()->addr());
     }
   }
 
@@ -555,8 +551,8 @@ void Bus::HandleDeviceLegacyIrqUntriggered(async_dispatcher_t* /*dispatcher*/,
     return;
   }
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Error waiting on legacy irq untriggered for %s: %s", device->config()->addr(),
-           zx_status_get_string(status));
+    fdf::error("Error waiting on legacy irq untriggered for {}: {}", device->config()->addr(),
+               zx_status_get_string(status));
     return;
   }
   fbl::AutoLock dev_lock(device->dev_lock());
@@ -572,8 +568,8 @@ void Bus::HandleLegacyIrq(async_dispatcher_t* dispatcher, async::Irq* irq, zx_st
     return;
   }
   if (status != ZX_OK || !interrupt) {
-    zxlogf(ERROR, "Unexpected error in IRQ handling for vector %#x, status = %s", vector,
-           zx_status_get_string(status));
+    fdf::error("Unexpected error in IRQ handling for vector {:#x}, status = {}", vector,
+               zx_status_get_string(status));
     return;
   }
 
@@ -588,7 +584,7 @@ void Bus::HandleLegacyIrq(async_dispatcher_t* dispatcher, async::Irq* irq, zx_st
   fbl::AutoLock devices_lock(&devices_lock_);
   auto result = shared_irqs_.find(vector);
   if (result == shared_irqs_.end()) {
-    zxlogf(ERROR, "Received IRQ for untracked vector %#x", vector);
+    fdf::error("Received IRQ for untracked vector {:#x}", vector);
     return;
   }
   SharedVector& shared_vector = *result->second;
@@ -611,8 +607,8 @@ void Bus::HandleLegacyIrq(async_dispatcher_t* dispatcher, async::Irq* irq, zx_st
       // Trigger the virtual interrupt the device driver is using by proxy.
       zx_status_t signal_status = device->SignalLegacyIrq(interrupt->timestamp);
       if (signal_status != ZX_OK) {
-        zxlogf(ERROR, "failed to signal vector %#x for device %s: %s", vector,
-               device->config()->addr(), zx_status_get_string(signal_status));
+        fdf::error("failed to signal vector {:#x} for device {}: {}", vector,
+                   device->config()->addr(), zx_status_get_string(signal_status));
         // If signaling fails (e.g. the client driver closed or destroyed its virtual
         // interrupt handle), the device intentionally remains masked to prevent
         // physical interrupt storms.
@@ -621,8 +617,8 @@ void Bus::HandleLegacyIrq(async_dispatcher_t* dispatcher, async::Irq* irq, zx_st
 
       zx_status_t wait_status = entry->wait.Begin(dispatcher_);
       if (wait_status != ZX_OK) {
-        zxlogf(ERROR, "failed to begin wait on untriggered for %s: %s", device->config()->addr(),
-               zx_status_get_string(wait_status));
+        fdf::error("failed to begin wait on untriggered for {}: {}", device->config()->addr(),
+                   zx_status_get_string(wait_status));
       }
     }
   }
@@ -631,8 +627,8 @@ void Bus::HandleLegacyIrq(async_dispatcher_t* dispatcher, async::Irq* irq, zx_st
   // devices sharing this vector have been masked.
   zx_status_t ack_status = shared_vector.interrupt.ack();
   if (ack_status != ZX_OK) {
-    zxlogf(ERROR, "Failed to ack vector %#x after servicing device: %s", vector,
-           zx_status_get_string(ack_status));
+    fdf::error("Failed to ack vector {:#x} after servicing device: {}", vector,
+               zx_status_get_string(ack_status));
   }
 }
 

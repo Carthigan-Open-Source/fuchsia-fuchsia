@@ -5,6 +5,7 @@
 #include "src/devices/pci/drivers/pci/allocation.h"
 
 #include <err.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
@@ -54,10 +55,13 @@ zx::result<std::unique_ptr<PciAllocation>> PciRootAllocator::Allocate(
   }
   if (status != ZX_OK) {
     bool mmio = type() == fuchsia_hardware_pci_root::AddressSpace::kMemory;
+    std::string_view range_suffix;
+    if (mmio) {
+      range_suffix = low_ ? "<4GB" : ">4GB";
+    }
     // This error may not be fatal, the Device probe/allocation methods will know for sure.
-    zxlogf(DEBUG, "failed to allocate %s %s [%#8lx, %#8lx) from root: %s", (mmio) ? "mmio" : "io",
-           (mmio) ? ((low_) ? "<4GB" : ">4GB") : "", in_base, in_base + size,
-           zx_status_get_string(status));
+    fdf::debug("failed to allocate {} {} [{:#8x}, {:#8x}) from root: {}", mmio ? "mmio" : "io",
+               range_suffix, in_base, in_base + size, zx_status_get_string(status));
     return zx::error(status);
   }
 
@@ -113,8 +117,8 @@ zx::result<std::unique_ptr<PciAllocation>> PciRegionAllocator::Allocate(
     return zx::error(status);
   }
 
-  zxlogf(TRACE, "bridge: assigned [%#lx, %#lx) downstream", region_uptr->base,
-         region_uptr->base + size);
+  fdf::trace("bridge: assigned [{:#x}, {:#x}) downstream", region_uptr->base,
+             region_uptr->base + size);
 
   auto allocation = std::unique_ptr<PciAllocation>(
       new PciRegionAllocation(type(), std::move(out_resource), std::move(region_uptr)));

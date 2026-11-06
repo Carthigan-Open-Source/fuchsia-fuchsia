@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include <fidl/fuchsia.hardware.pci/cpp/wire.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/fidl/cpp/wire/string_view.h>
 #include <lib/fidl/cpp/wire/traits.h>
@@ -37,8 +38,8 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
     fbl::AutoLock device_lock(device->dev_lock());
     auto& cfg = device->config();
     if (dev_idx >= PciFidl::wire::kMaxDevices) {
-      zxlogf(DEBUG, "device %s exceeds fuchsia.hardware.pci Device limit of %u Devices.",
-             cfg->addr(), PciFidl::wire::kMaxDevices);
+      fdf::debug("device {} exceeds fuchsia.hardware.pci Device limit of {} Devices.", cfg->addr(),
+                 PciFidl::wire::kMaxDevices);
       break;
     }
     devices[dev_idx].bus_id = cfg->bdf().bus_id;
@@ -74,8 +75,8 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
     size_t cap_idx = 0;
     for (const auto& cap : device->capabilities().list) {
       if (cap_idx >= PciFidl::wire::kMaxCapabilities) {
-        zxlogf(DEBUG, "device %s exceeds fuchsia.hardware.pci Capability limit of %u Capabilities.",
-               cfg->addr(), PciFidl::wire::kMaxCapabilities);
+        fdf::debug("device {} exceeds fuchsia.hardware.pci Capability limit of {} Capabilities.",
+                   cfg->addr(), PciFidl::wire::kMaxCapabilities);
         break;
       }
       capabilities[cap_idx].id = cap->id();
@@ -88,10 +89,10 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
     size_t ext_cap_idx = 0;
     for (const auto& cap : device->capabilities().ext_list) {
       if (ext_cap_idx >= PciFidl::wire::kMaxExtCapabilities) {
-        zxlogf(DEBUG,
-               "device %s exceeds fuchsia.hardware.pci Extended Capability limit of %u Extended "
-               "Capabilities.",
-               cfg->addr(), PciFidl::wire::kMaxExtCapabilities);
+        fdf::debug(
+            "device {} exceeds fuchsia.hardware.pci Extended Capability limit of {} Extended "
+            "Capabilities.",
+            cfg->addr(), PciFidl::wire::kMaxExtCapabilities);
         break;
       }
       ext_capabilities[ext_cap_idx].id = cap->id();
@@ -129,15 +130,15 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
   fbl::AutoLock devices_lock(&devices_lock_);
   auto it = devices_.find(bdf);
   if (it == devices_.end()) {
-    zxlogf(DEBUG, "could not find device %02x:%02x.%1x", bdf.bus_id, bdf.device_id,
-           bdf.function_id);
+    fdf::debug("could not find device {:02x}:{:02x}.{:1x}", bdf.bus_id, bdf.device_id,
+               bdf.function_id);
     completer.ReplyError(ZX_ERR_NOT_FOUND);
     return;
   }
   auto& device = it->second;
 
   if (device->bar_count() <= bar_id) {
-    zxlogf(DEBUG, "invalid BAR id %d", bar_id);
+    fdf::debug("invalid BAR id {}", bar_id);
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
     return;
   }
@@ -145,7 +146,7 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
   fbl::AutoLock dev_lock(device->dev_lock());
   auto& bar = device->bars()[bar_id];
   if (!bar.has_value()) {
-    zxlogf(DEBUG, "no BAR %d found for device", bar_id);
+    fdf::debug("no BAR {} found for device", bar_id);
     completer.ReplyError(ZX_ERR_NOT_FOUND);
     return;
   }
@@ -162,7 +163,7 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
 
   auto result = bar->allocation->CreateVmo();
   if (result.is_error()) {
-    zxlogf(DEBUG, "failed to create VMO: %s", result.status_string());
+    fdf::debug("failed to create VMO: {}", result);
     completer.ReplyError(result.error_value());
     return;
   }
@@ -172,7 +173,7 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
   zx::result<fdf::MmioBuffer> mmio = fdf::MmioBuffer::Create(
       0, bar->size, std::move(result.value()), ZX_CACHE_POLICY_UNCACHED_DEVICE);
   if (mmio.is_error()) {
-    zxlogf(DEBUG, "failed to create MmioBuffer: %s", mmio.status_string());
+    fdf::debug("failed to create MmioBuffer: {}", mmio);
     completer.ReplyError(result.status_value());
     return;
   }

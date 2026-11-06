@@ -8,9 +8,9 @@
 #include <err.h>
 #include <fidl/fuchsia.hardware.pci/cpp/common_types.h>
 #include <inttypes.h>
-#include <lib/driver/compat/cpp/logging.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -41,16 +42,16 @@
 #include "src/devices/pci/lib/cpp/capabilities.h"
 #include "src/devices/pci/lib/cpp/capabilities/power_management.h"
 
-#define RETURN_STATUS(level, status, format, ...)                                   \
-  do {                                                                              \
-    zx_status_t _status = (status);                                                 \
-    zxlogf(level, "[%s] %s(" format ") = %s", config()->addr(),                     \
-           __FUNCTION__ __VA_OPT__(, ) __VA_ARGS__, zx_status_get_string(_status)); \
-    return;                                                                         \
+#define RETURN_STATUS(level, status, format, ...)                                       \
+  do {                                                                                  \
+    zx_status_t _status = (status);                                                     \
+    fdf::level("[{}] {}(" format ") = {}", config()->addr(),                            \
+               __FUNCTION__ __VA_OPT__(, ) __VA_ARGS__, zx_status_get_string(_status)); \
+    return;                                                                             \
   } while (0)
 
-#define RETURN_DEBUG(status, ...) RETURN_STATUS(DEBUG, status, __VA_ARGS__)
-#define RETURN_TRACE(status, ...) RETURN_STATUS(TRACE, status, __VA_ARGS__)
+#define RETURN_DEBUG(status, ...) RETURN_STATUS(debug, status, __VA_ARGS__)
+#define RETURN_TRACE(status, ...) RETURN_STATUS(trace, status, __VA_ARGS__)
 
 namespace fpci = ::fuchsia_hardware_pci;
 
@@ -81,15 +82,15 @@ zx_status_t DeviceImpl::Create(std::unique_ptr<Config>&& cfg, UpstreamNode* upst
   const char* addr = cfg->addr();
   auto raw_dev = new (&ac) DeviceImpl(std::move(cfg), upstream, bdi, has_acpi, has_devicetree);
   if (!ac.check()) {
-    zxlogf(ERROR, "[%s] Out of memory attempting to create PCIe device.", addr);
+    fdf::error("[{}] Out of memory attempting to create PCIe device.", addr);
     return ZX_ERR_NO_MEMORY;
   }
 
   auto dev = fbl::AdoptRef(static_cast<Device*>(raw_dev));
   const zx_status_t status = raw_dev->Init();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] Failed to initialize PCIe device: %s", dev->config()->addr(),
-           zx_status_get_string(status));
+    fdf::error("[{}] Failed to initialize PCIe device: {}", dev->config()->addr(),
+               zx_status_get_string(status));
     return status;
   }
 
@@ -121,8 +122,6 @@ Device::~Device() {
   DisableInterrupts();
   SetBusMastering(false);
   bindings_.CloseAll(ZX_OK);
-  // TODO(cja/https://fxbug.dev/42108123): Remove this after porting is finished.
-  zxlogf(TRACE, "%s [%s] dtor finished", is_bridge() ? "bridge" : "device", cfg_->addr());
 }
 
 zx_status_t Device::Create(std::unique_ptr<Config>&& config, UpstreamNode* upstream,
@@ -135,7 +134,7 @@ zx_status_t Device::Init() {
 
   const zx_status_t status = InitLocked();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "failed to initialize device %s: %d", cfg_->addr(), status);
+    fdf::error("failed to initialize device {}: {}", cfg_->addr(), zx_status_get_string(status));
     return status;
   }
 
@@ -152,8 +151,8 @@ zx_status_t Device::InitInterrupts() {
   zx_status_t status = zx::interrupt::create(*zx::unowned_resource(ZX_HANDLE_INVALID), 0,
                                              ZX_INTERRUPT_VIRTUAL, &irqs_.legacy);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "device %s could not create its legacy interrupt: %s", cfg_->addr(),
-           zx_status_get_string(status));
+    fdf::error("device {} could not create its legacy interrupt: {}", cfg_->addr(),
+               zx_status_get_string(status));
     return status;
   }
 
@@ -169,7 +168,7 @@ zx_status_t Device::InitInterrupts() {
   if (caps_.msi) {
     status = DisableMsi();
     if (status != ZX_OK) {
-      zxlogf(ERROR, "failed to disable MSI: %s", zx_status_get_string(status));
+      fdf::error("failed to disable MSI: {}", zx_status_get_string(status));
       return status;
     }
   }
@@ -177,7 +176,7 @@ zx_status_t Device::InitInterrupts() {
   if (caps_.msix) {
     status = DisableMsix();
     if (status != ZX_OK) {
-      zxlogf(ERROR, "failed to disable MSI-X: %s", zx_status_get_string(status));
+      fdf::error("failed to disable MSI-X: {}", zx_status_get_string(status));
       return status;
     }
   }
@@ -205,7 +204,8 @@ zx_status_t Device::InitLocked() {
   // if they exist
   zx_status_t st = ProbeCapabilities();
   if (st != ZX_OK) {
-    zxlogf(ERROR, "device %s encountered an error parsing capabilities: %d", cfg_->addr(), st);
+    fdf::error("device {} encountered an error parsing capabilities: {}", cfg_->addr(),
+               zx_status_get_string(st));
     return st;
   }
 
@@ -223,7 +223,8 @@ zx_status_t Device::InitLocked() {
   if (caps_.power) {
     if (auto state = caps_.power->GetPowerState(*cfg_);
         state != PowerManagementCapability::PowerState::D0) {
-      zxlogf(DEBUG, "[%s] transitioning power state from D%d to D0", cfg_->addr(), state);
+      fdf::debug("[{}] transitioning power state from D{} to D0", cfg_->addr(),
+                 static_cast<uint32_t>(state));
       caps_.power->SetPowerState(*cfg_, PowerManagementCapability::PowerState::D0);
     }
   }
@@ -280,7 +281,7 @@ zx_status_t Device::InitLocked() {
   zx::result node_res = bdi()->AddDeviceNode(node_name(), std::move(handler), pci_device_props,
                                              bus_info, std::move(composite_spec));
   if (node_res.is_error()) {
-    zxlogf(ERROR, "[%s] Failed to add device node: %s", config()->addr(), node_res.status_string());
+    fdf::error("[{}] Failed to add device node: {}", config()->addr(), node_res);
     return node_res.status_value();
   }
   node_controller_ = std::move(*node_res);
@@ -298,7 +299,7 @@ void Device::DisableLocked() {
   // Disable a device because we cannot allocate space for all of its BARs (or
   // forwarding windows, in the case of a bridge).  Flag the device as
   // disabled from here on out.
-  zxlogf(TRACE, "[%s] %s %s", cfg_->addr(), (is_bridge()) ? " (b)" : "", __func__);
+  fdf::trace("[{}] {} {}", cfg_->addr(), is_bridge() ? " (b)" : "", __func__);
 
   // Flag the device as disabled.  Close the device's MMIO/PIO windows, shut
   // off device initiated accesses to the bus, disable legacy interrupts.
@@ -384,12 +385,12 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
   // Check the read-only configuration of the BAR. If it's invalid then don't add it to our BAR
   // list.
   if (bar.is_64bit && (bar.bar_id == bar_count_ - 1)) {
-    zxlogf(ERROR, "[%s] has a 64bit bar in invalid position %u!", cfg_->addr(), bar.bar_id);
+    fdf::error("[{}] has a 64bit bar in invalid position {}!", cfg_->addr(), bar.bar_id);
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
   if (bar.is_64bit && !bar.is_mmio) {
-    zxlogf(ERROR, "[%s] bar %u is 64bit but not mmio!", cfg_->addr(), bar.bar_id);
+    fdf::error("[{}] bar {} is 64bit but not mmio!", cfg_->addr(), bar.bar_id);
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
@@ -465,8 +466,7 @@ void Device::ProbeBars() {
   for (uint32_t bar_id = 0; bar_id < bar_count_; bar_id++) {
     auto result = ProbeBar(bar_id);
     if (result.is_error()) {
-      zxlogf(ERROR, "[%s] Skipping bar %u due to probing error: %s", cfg_->addr(), bar_id,
-             result.status_string());
+      fdf::error("[{}] Skipping bar {} due to probing error: {}", cfg_->addr(), bar_id, result);
       continue;
     }
 
@@ -650,8 +650,7 @@ zx::result<> Device::AllocateBars() {
   }
   for (auto bar_id : bar_allocation_order) {
     if (auto result = AllocateBar(bar_id); result.is_error()) {
-      zxlogf(ERROR, "[%s] failed to allocate bar %u: %s", cfg_->addr(), bar_id,
-             result.status_string());
+      fdf::error("[{}] failed to allocate bar {}: {}", cfg_->addr(), bar_id, result);
       return result.take_error();
     }
   }
@@ -690,7 +689,7 @@ zx::result<PowerManagementCapability::PowerState> Device::GetPowerState() {
 }
 
 void Device::Unplug() {
-  zxlogf(TRACE, "[%s] %s %s", cfg_->addr(), (is_bridge()) ? " (b)" : "", __func__);
+  fdf::trace("[{}] {} {}", cfg_->addr(), is_bridge() ? " (b)" : "", __func__);
   const fbl::AutoLock dev_lock(&dev_lock_);
   // Disable should have been called before Unplug and would have disabled
   // everything in the command register
@@ -705,7 +704,7 @@ void Device::Unplug() {
   // device and the dtor will be called.
   bdi_->UnlinkDevice(this);
   plugged_in_ = false;
-  zxlogf(TRACE, "device [%s] unplugged", cfg_->addr());
+  fdf::trace("device [{}] unplugged", cfg_->addr());
 }
 
 void Device::GetDeviceInfo(GetDeviceInfoCompleter::Sync& completer) {
@@ -724,14 +723,14 @@ void Device::GetDeviceInfo(GetDeviceInfoCompleter::Sync& completer) {
 void Device::GetBar(GetBarRequestView request, GetBarCompleter::Sync& completer) {
   if (request->bar_id >= pci::kMaxBarCount) {
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
-    RETURN_DEBUG(ZX_ERR_INVALID_ARGS, "%u", request->bar_id);
+    RETURN_DEBUG(ZX_ERR_INVALID_ARGS, "{}", request->bar_id);
   }
 
   fbl::AutoLock dev_lock(&dev_lock_);
   auto& bar = bars_[request->bar_id];
   if (!bar) {
     completer.ReplyError(ZX_ERR_NOT_FOUND);
-    RETURN_DEBUG(ZX_ERR_NOT_FOUND, "%u", request->bar_id);
+    RETURN_DEBUG(ZX_ERR_NOT_FOUND, "{}", request->bar_id);
   }
 
   size_t bar_size = bar->size;
@@ -746,7 +745,7 @@ void Device::GetBar(GetBarRequestView request, GetBarCompleter::Sync& completer)
              .size = bar_size,
              .address = bar->address,
              .result = fpci::wire::BarResult::WithVmo(std::move(result.value()))});
-        RETURN_DEBUG(ZX_OK, "%u", request->bar_id);
+        RETURN_DEBUG(ZX_OK, "{}", request->bar_id);
       }
     } break;
     case fuchsia_hardware_pci_root::AddressSpace::kIo: {
@@ -760,13 +759,13 @@ void Device::GetBar(GetBarRequestView request, GetBarCompleter::Sync& completer)
              .result = fpci::wire::BarResult::WithIo(
                  arena, fuchsia_hardware_pci::wire::IoBar{.address = bar->address,
                                                           .resource = std::move(result.value())})});
-        RETURN_DEBUG(ZX_OK, "%u", request->bar_id);
+        RETURN_DEBUG(ZX_OK, "{}", request->bar_id);
       }
     } break;
   }
 
   completer.ReplyError(ZX_ERR_BAD_STATE);
-  RETURN_DEBUG(ZX_ERR_BAD_STATE, "%u", request->bar_id);
+  RETURN_DEBUG(ZX_ERR_BAD_STATE, "{}", request->bar_id);
 }
 
 void Device::SetBusMastering(SetBusMasteringRequestView request,
@@ -791,11 +790,11 @@ void Device::MapInterrupt(MapInterruptRequestView request, MapInterruptCompleter
   zx::result<zx::interrupt> result = MapInterrupt(request->which_irq);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
-    RETURN_DEBUG(result.status_value(), "%#x", request->which_irq);
+    RETURN_DEBUG(result.status_value(), "{:#x}", request->which_irq);
   }
 
   completer.ReplySuccess(std::move(result.value()));
-  RETURN_DEBUG(result.status_value(), "%#x", request->which_irq);
+  RETURN_DEBUG(result.status_value(), "{:#x}", request->which_irq);
 }
 
 void Device::SetInterruptMode(SetInterruptModeRequestView request,
@@ -803,12 +802,12 @@ void Device::SetInterruptMode(SetInterruptModeRequestView request,
   zx_status_t status = SetIrqMode(request->mode, request->requested_irq_count);
   if (status != ZX_OK) {
     completer.ReplyError(status);
-    RETURN_DEBUG(status, "%u, %#x", static_cast<uint8_t>(request->mode),
+    RETURN_DEBUG(status, "{}, {:#x}", std::to_underlying(request->mode),
                  request->requested_irq_count);
   }
 
   completer.ReplySuccess();
-  RETURN_DEBUG(status, "%u, %#x", static_cast<uint8_t>(request->mode),
+  RETURN_DEBUG(status, "{}, {:#x}", std::to_underlying(request->mode),
                request->requested_irq_count);
 }
 
@@ -821,44 +820,44 @@ void Device::ReadConfig8(ReadConfig8RequestView request, ReadConfig8Completer::S
   auto result = ReadConfig<uint8_t, PciReg8>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
-    RETURN_DEBUG(result.status_value(), "%#x", request->offset);
+    RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
   }
 
   completer.ReplySuccess(result.value());
-  RETURN_TRACE(result.status_value(), "%#x", request->offset);
+  RETURN_TRACE(result.status_value(), "{:#x}", request->offset);
 }
 
 void Device::ReadConfig16(ReadConfig16RequestView request, ReadConfig16Completer::Sync& completer) {
   auto result = ReadConfig<uint16_t, PciReg16>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
-    RETURN_DEBUG(result.status_value(), "%#x", request->offset);
+    RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
   }
 
   completer.ReplySuccess(result.value());
-  RETURN_TRACE(result.status_value(), "%#x", request->offset);
+  RETURN_TRACE(result.status_value(), "{:#x}", request->offset);
 }
 
 void Device::ReadConfig32(ReadConfig32RequestView request, ReadConfig32Completer::Sync& completer) {
   auto result = ReadConfig<uint32_t, PciReg32>(request->offset);
   if (result.is_error()) {
     completer.ReplyError(result.status_value());
-    RETURN_DEBUG(result.status_value(), "%#x", request->offset);
+    RETURN_DEBUG(result.status_value(), "{:#x}", request->offset);
   }
 
   completer.ReplySuccess(result.value());
-  RETURN_TRACE(result.status_value(), "%#x", request->offset);
+  RETURN_TRACE(result.status_value(), "{:#x}", request->offset);
 }
 
 void Device::WriteConfig8(WriteConfig8RequestView request, WriteConfig8Completer::Sync& completer) {
   zx_status_t status = WriteConfig<uint8_t, PciReg8>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
-    RETURN_DEBUG(status, "%#x, %#x", request->offset, request->value);
+    RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
   }
 
   completer.ReplySuccess();
-  RETURN_TRACE(status, "%#x, %#x", request->offset, request->value);
+  RETURN_TRACE(status, "{:#x}, {:#x}", request->offset, request->value);
 }
 
 void Device::WriteConfig16(WriteConfig16RequestView request,
@@ -866,11 +865,11 @@ void Device::WriteConfig16(WriteConfig16RequestView request,
   zx_status_t status = WriteConfig<uint16_t, PciReg16>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
-    RETURN_DEBUG(status, "%#x, %#x", request->offset, request->value);
+    RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
   }
 
   completer.ReplySuccess();
-  RETURN_TRACE(status, "%#x, %#x", request->offset, request->value);
+  RETURN_TRACE(status, "{:#x}, {:#x}", request->offset, request->value);
 }
 
 void Device::WriteConfig32(WriteConfig32RequestView request,
@@ -878,11 +877,11 @@ void Device::WriteConfig32(WriteConfig32RequestView request,
   zx_status_t status = WriteConfig<uint32_t, PciReg32>(request->offset, request->value);
   if (status != ZX_OK) {
     completer.ReplyError(status);
-    RETURN_DEBUG(status, "%#x, %#x", request->offset, request->value);
+    RETURN_DEBUG(status, "{:#x}, {:#x}", request->offset, request->value);
   }
 
   completer.ReplySuccess();
-  RETURN_TRACE(status, "%#x, %#x", request->offset, request->value);
+  RETURN_TRACE(status, "{:#x}, {:#x}", request->offset, request->value);
 }
 
 void Device::GetCapabilities(GetCapabilitiesRequestView request,
@@ -898,7 +897,7 @@ void Device::GetCapabilities(GetCapabilitiesRequestView request,
   }
 
   completer.Reply(::fidl::VectorView<uint8_t>::FromExternal(capabilities));
-  RETURN_DEBUG(ZX_OK, "%#x", static_cast<uint8_t>(request->id));
+  RETURN_DEBUG(ZX_OK, "{:#x}", static_cast<uint8_t>(request->id));
 }
 
 void Device::GetExtendedCapabilities(GetExtendedCapabilitiesRequestView request,
@@ -914,7 +913,7 @@ void Device::GetExtendedCapabilities(GetExtendedCapabilitiesRequestView request,
   }
 
   completer.Reply(::fidl::VectorView<uint16_t>::FromExternal(ext_capabilities));
-  RETURN_DEBUG(ZX_OK, "%#x", static_cast<uint16_t>(request->id));
+  RETURN_DEBUG(ZX_OK, "{:#x}", static_cast<uint16_t>(request->id));
 }
 
 void Device::GetBti(GetBtiRequestView request, GetBtiCompleter::Sync& completer) {
@@ -923,11 +922,11 @@ void Device::GetBti(GetBtiRequestView request, GetBtiCompleter::Sync& completer)
   zx_status_t status = bdi_->GetBti(this, request->index, &bti);
   if (status != ZX_OK) {
     completer.ReplyError(status);
-    RETURN_DEBUG(status, "%u", request->index);
+    RETURN_DEBUG(status, "{}", request->index);
   }
 
   completer.ReplySuccess(std::move(bti));
-  RETURN_DEBUG(status, "%u", request->index);
+  RETURN_DEBUG(status, "{}", request->index);
 }
 
 }  // namespace pci

@@ -4,7 +4,7 @@
 #ifndef SRC_DEVICES_PCI_DRIVERS_PCI_CAPABILITIES_MSI_H_
 #define SRC_DEVICES_PCI_DRIVERS_PCI_CAPABILITIES_MSI_H_
 
-#include <lib/driver/compat/cpp/logging.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <zircon/assert.h>
 
 #include <utility>
@@ -49,7 +49,7 @@ class MsiCapability : public Capability {
       case 0b101:
         return 32;
     }
-    zxlogf(ERROR, "Invalid mm_capable value read: %#x\n", reg_value);
+    fdf::error("Invalid mm_capable value read: {:#x}", reg_value);
     return 1;
   }
 

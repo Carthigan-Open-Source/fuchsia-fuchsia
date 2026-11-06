@@ -5,7 +5,6 @@
 #define SRC_DEVICES_PCI_DRIVERS_PCI_ALLOCATION_H_
 
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
-#include <lib/driver/compat/cpp/logging.h>
 #include <lib/zx/eventpair.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/result.h>

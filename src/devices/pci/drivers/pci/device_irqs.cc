@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
@@ -122,7 +123,7 @@ zx_status_t Device::DisableInterrupts() {
   }
 
   if (st == ZX_OK) {
-    zxlogf(DEBUG, "[%s] disabled IRQ mode %u", cfg_->addr(), fidl::ToUnderlying(irqs_.mode));
+    fdf::debug("[{}] disabled IRQ mode {}", cfg_->addr(), fidl::ToUnderlying(irqs_.mode));
     irqs_.mode = fpci::InterruptMode::kDisabled;
   }
   return st;
@@ -211,8 +212,8 @@ zx::result<std::pair<zx::msi, fpci_root::wire::MsiAllocationInfo>> Device::Alloc
     return zx::error(st);
   }
   ZX_DEBUG_ASSERT(info.irq_count == irq_cnt);
-  zxlogf(DEBUG, "[%s] allocated MSI range [%#x, %#x)", cfg_->addr(), info.target_data,
-         info.target_data + info.irq_count);
+  fdf::debug("[{}] allocated MSI range [{:#x}, {:#x})", cfg_->addr(), info.target_data,
+             info.target_data + info.irq_count);
 
   return zx::ok(std::make_pair(std::move(msi), info));
 }
@@ -226,8 +227,8 @@ zx_status_t Device::EnableLegacy() {
   const zx_status_t status =
       bdi_->AddToSharedIrqList(this, irqs_.legacy_vector, irqs_.legacy.borrow());
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] failed to add legacy irq to shared handler list %#x: %s", cfg_->addr(),
-           irqs_.legacy_vector, zx_status_get_string(status));
+    fdf::error("[{}] failed to add legacy irq to shared handler list {:#x}: {}", cfg_->addr(),
+               irqs_.legacy_vector, zx_status_get_string(status));
     return status;
   }
 
@@ -243,8 +244,8 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
   ZX_DEBUG_ASSERT(caps_.msi);
 
   if (!cpp20::has_single_bit(irq_cnt) || irq_cnt > caps_.msi->vectors_avail()) {
-    zxlogf(DEBUG, "[%s] EnableMsi: bad irq count = %u, available = %u\n", cfg_->addr(), irq_cnt,
-           caps_.msi->vectors_avail());
+    fdf::debug("[{}] EnableMsi: bad irq count = {}, available = {}", cfg_->addr(), irq_cnt,
+               caps_.msi->vectors_avail());
     return ZX_ERR_INVALID_ARGS;
   }
 
@@ -256,7 +257,8 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
   // Bus mastering must be enabled to generate MSI messages.
   const zx_status_t status = SetBusMastering(true);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] Failed to enable bus mastering for MSI mode (%d)", cfg_->addr(), status);
+    fdf::error("[{}] Failed to enable bus mastering for MSI mode ({})", cfg_->addr(),
+               zx_status_get_string(status));
     return status;
   }
 
@@ -264,12 +266,12 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
   if (result.is_ok()) {
     auto [alloc, info] = std::move(result.value());
     if (!caps_.msi->is_64bit() && (info.target_addr >> 32u) != 0) {
-      zxlogf(ERROR, "[%s] 32-bit MSI device cannot use target address %#lx", cfg_->addr(),
-             info.target_addr);
+      fdf::error("[{}] 32-bit MSI device cannot use target address {:#x}", cfg_->addr(),
+                 info.target_addr);
       if (!was_bus_mastering) {
         if (zx_status_t st = SetBusMastering(false); st != ZX_OK) {
-          zxlogf(WARNING, "[%s] Failed to restore bus mastering state: %s", cfg_->addr(),
-                 zx_status_get_string(st));
+          fdf::warn("[{}] Failed to restore bus mastering state: {}", cfg_->addr(),
+                    zx_status_get_string(st));
         }
       }
       return ZX_ERR_NOT_SUPPORTED;
@@ -299,7 +301,8 @@ zx_status_t Device::EnableMsix(uint32_t irq_cnt) {
   // Bus mastering must be enabled to generate MSI-X messages.
   const zx_status_t status = SetBusMastering(true);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] Failed to enable bus mastering for MSI-X mode (%d)", cfg_->addr(), status);
+    fdf::error("[{}] Failed to enable bus mastering for MSI-X mode ({})", cfg_->addr(),
+               zx_status_get_string(status));
     return status;
   }
 
@@ -323,8 +326,8 @@ zx_status_t Device::DisableLegacy() {
 
   const zx_status_t status = bdi_->RemoveFromSharedIrqList(this, irqs_.legacy_vector);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[%s] failed to remove legacy irq to shared handler list %#x: %s", cfg_->addr(),
-           irqs_.legacy_vector, zx_status_get_string(status));
+    fdf::error("[{}] failed to remove legacy irq to shared handler list {:#x}: {}", cfg_->addr(),
+               irqs_.legacy_vector, zx_status_get_string(status));
     return status;
   }
 

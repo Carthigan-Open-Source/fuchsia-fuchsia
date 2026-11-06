@@ -1,6 +1,7 @@
 // Copyright 2020 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#include <lib/driver/logging/cpp/logger.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
@@ -114,7 +115,7 @@ zx_status_t Bus::AddToSharedIrqList(pci::Device* device, uint32_t vector,
     HandleDeviceLegacyIrqUntriggered(dispatcher, wait, status, signal, device);
   });
   list.push_back(std::move(shared_dev));
-  zxlogf(TRACE, "[%s] inserted into list for vector %#x", device->config()->addr(), vector);
+  fdf::trace("[{}] inserted into list for vector {:#x}", device->config()->addr(), vector);
   return ZX_OK;
 }
 
@@ -136,7 +137,7 @@ zx_status_t Bus::RemoveFromSharedIrqList(pci::Device* device, uint32_t vector) {
     return ZX_ERR_NOT_FOUND;
   }
 
-  zxlogf(TRACE, "[%s] removed from vector %#x list", device->config()->addr(), vector);
+  fdf::trace("[{}] removed from vector {:#x} list", device->config()->addr(), vector);
   return ZX_OK;
 }
 

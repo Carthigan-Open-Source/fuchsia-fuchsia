@@ -5,6 +5,7 @@
 #define SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_ALLOCATOR_H_
 
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fake-resource/resource.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
@@ -25,10 +26,8 @@ class FakeAllocation : public PciAllocation {
  public:
   FakeAllocation(fuchsia_hardware_pci_root::AddressSpace type, std::optional<zx_paddr_t> base,
                  size_t size, zx::resource resource = zx::resource(ZX_HANDLE_INVALID))
-      : PciAllocation(type, std::move(resource)),
-        base_((base.has_value()) ? *base : 0),
-        size_(size) {
-    zxlogf(DEBUG, "fake allocation created [%#lx, %#lx)", base_, base_ + size);
+      : PciAllocation(type, std::move(resource)), base_(base.has_value() ? *base : 0), size_(size) {
+    fdf::debug("fake allocation created [{:#x}, {:#x})", base_, base_ + size);
   }
   zx_paddr_t base() const final { return base_; }
   size_t size() const final { return size_; }

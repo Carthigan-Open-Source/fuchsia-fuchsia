@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 #include "src/devices/pci/drivers/pci/capabilities/msix.h"
 
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/pci/hw.h>
 #include <lib/zx/result.h>
 #include <zircon/errors.h>
@@ -46,51 +47,48 @@ zx_status_t MsixCapability::Init(std::span<const std::optional<Bar>> bars) {
   // ceil(N / 64) QWORDs with the last partly filled (PCIe Base Spec 7.7.2, 7.7.2.9).
   size_t pba_bytes =
       ((table_size_ + (kMsixPbaBitsPerEntry - 1)) / kMsixPbaBitsPerEntry) * sizeof(uint64_t);
-  zxlogf(TRACE, "[%s] MSI-X supports %u vector%c", addr(), table_size_,
-         (table_size_ == 1) ? ' ' : 's');
-  zxlogf(TRACE, "[%s] MSI-X mask table bar %u @ %#x-%#zx", addr(), table_bar_, table_offset_,
-         table_offset_ + table_bytes);
-  zxlogf(TRACE, "[%s] MSI-X pending table bar %u @ %#x-%#zx", addr(), pba_bar_, pba_offset_,
-         pba_offset_ + pba_bytes);
+  fdf::trace("[{}] MSI-X supports {} vector{}", addr(), table_size_, (table_size_ == 1) ? "" : "s");
+  fdf::trace("[{}] MSI-X mask table bar {} @ {:#x}-{:#x}", addr(), table_bar_, table_offset_,
+             table_offset_ + table_bytes);
+  fdf::trace("[{}] MSI-X pending table bar {} @ {:#x}-{:#x}", addr(), pba_bar_, pba_offset_,
+             pba_offset_ + pba_bytes);
 
   // Reject reserved BIRs (2-7 on Type 1 bridge headers, 6-7 on Type 0 endpoint headers;
   // PCIe Base Spec 7.7.2.3-4) as well as unimplemented or unallocated BARs.
   if (table_bar_ >= max_bars_ || table_bar_ >= bars.size() || !bars[table_bar_].has_value() ||
       !bars[table_bar_]->allocation) {
-    zxlogf(ERROR, "[%s] MSI-X table BAR %u is not allocated", addr(), table_bar_);
+    fdf::error("[{}] MSI-X table BAR {} is not allocated", addr(), table_bar_);
     return ZX_ERR_BAD_STATE;
   }
   const Bar& tbar = *bars[table_bar_];
   if (tbar.size < table_offset_ + table_bytes) {
-    zxlogf(ERROR, "[%s] MSI-X table doesn't fit within BAR %u size of %#zx", addr(), table_bar_,
-           tbar.size);
+    fdf::error("[{}] MSI-X table doesn't fit within BAR {} size of {:#x}", addr(), table_bar_,
+               tbar.size);
     return ZX_ERR_BAD_STATE;
   }
 
   if (pba_bar_ >= max_bars_ || pba_bar_ >= bars.size() || !bars[pba_bar_].has_value() ||
       !bars[pba_bar_]->allocation) {
-    zxlogf(ERROR, "[%s] MSI-X pba BAR %u is not allocated", addr(), pba_bar_);
+    fdf::error("[{}] MSI-X pba BAR {} is not allocated", addr(), pba_bar_);
     return ZX_ERR_BAD_STATE;
   }
   const Bar& pbar = *bars[pba_bar_];
   if (pbar.size < pba_offset_ + pba_bytes) {
-    zxlogf(ERROR, "[%s] MSI-X pba doesn't fit within BAR %u size of %#zx", addr(), pba_bar_,
-           pbar.size);
+    fdf::error("[{}] MSI-X pba doesn't fit within BAR {} size of {:#x}", addr(), pba_bar_,
+               pbar.size);
     return ZX_ERR_BAD_STATE;
   }
 
   zx::result<zx::vmo> vmo_result = tbar.allocation->CreateVmo();
   if (!vmo_result.is_ok()) {
-    zxlogf(ERROR, "[%s] Couldn't allocate VMO for MSI-X table bar: %s", addr(),
-           vmo_result.status_string());
+    fdf::error("[{}] Couldn't allocate VMO for MSI-X table bar: {}", addr(), vmo_result);
     return vmo_result.status_value();
   }
   zx::vmo table_vmo(std::move(vmo_result.value()));
 
   vmo_result = pbar.allocation->CreateVmo();
   if (!vmo_result.is_ok()) {
-    zxlogf(ERROR, "[%s] Couldn't allocate VMO for MSI-X pba bar: %s", addr(),
-           vmo_result.status_string());
+    fdf::error("[{}] Couldn't allocate VMO for MSI-X pba bar: {}", addr(), vmo_result);
     return vmo_result.status_value();
   }
   zx::vmo pba_vmo(std::move(vmo_result.value()));
@@ -98,7 +96,7 @@ zx_status_t MsixCapability::Init(std::span<const std::optional<Bar>> bars) {
   zx::result<fdf::MmioBuffer> mmio_result = fdf::MmioBuffer::Create(
       table_offset_, table_bytes, std::move(table_vmo), ZX_CACHE_POLICY_UNCACHED_DEVICE);
   if (mmio_result.is_error()) {
-    zxlogf(ERROR, "[%s] Couldn't map MSI-X table: %s", addr(), mmio_result.status_string());
+    fdf::error("[{}] Couldn't map MSI-X table: {}", addr(), mmio_result);
     return mmio_result.status_value();
   }
   table_mmio_ = std::move(mmio_result.value());
@@ -107,7 +105,7 @@ zx_status_t MsixCapability::Init(std::span<const std::optional<Bar>> bars) {
   mmio_result = fdf::MmioBuffer::Create(pba_offset_, pba_bytes, std::move(pba_vmo),
                                         ZX_CACHE_POLICY_UNCACHED_DEVICE);
   if (mmio_result.is_error()) {
-    zxlogf(ERROR, "[%s] Couldn't map MSI-X pba: %s", addr(), mmio_result.status_string());
+    fdf::error("[{}] Couldn't map MSI-X pba: {}", addr(), mmio_result);
     return mmio_result.status_value();
   }
   pba_mmio_ = std::move(mmio_result.value());

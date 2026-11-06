@@ -1,6 +1,7 @@
 // Copyright 2018 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
 #include <zircon/errors.h>
@@ -44,7 +45,7 @@ bool CapabilityCycleExists(const Config& cfg,
       log.AppendPrintf("%#x", (*cap)->base());
     }
     log.AppendPrintf(" -> %#x", offset);
-    zxlogf(ERROR, "%s", log.c_str());
+    fdf::error("{}", log.c_str());
     return true;
   }
 
@@ -79,7 +80,7 @@ zx::result<> Device::ConfigureCapabilities() {
 
   const zx_status_t status = caps_.msix->Init(std::span(bars().data(), bar_count()));
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to initialize MSI-X: %d", status);
+    fdf::error("Failed to initialize MSI-X: {}", zx_status_get_string(status));
     return zx::error(status);
   }
 
@@ -98,7 +99,7 @@ zx_status_t Device::ParseCapabilities() {
   // cycles and invalid pointers.
   while (ReadCapability(*cfg_, cap_offset, &hdr)) {
     if (CapabilityCycleExists<Capability>(*cfg_, caps_.list, cap_offset)) {
-      zxlogf(ERROR, "%s capability cycle detected", cfg_->addr());
+      fdf::error("{} capability cycle detected", cfg_->addr());
       return ZX_ERR_BAD_STATE;
     }
 
@@ -112,16 +113,16 @@ zx_status_t Device::ParseCapabilities() {
         st = AllocateCapability<PowerManagementCapability>(cap_offset, *cfg_, &caps_.power,
                                                            &caps_.list);
         if (st != ZX_OK) {
-          zxlogf(ERROR, "%s Error allocating PowerManagement capability: %d, %p", cfg_->addr(), st,
-                 caps_.pcie);
+          fdf::error("{} Error allocating PowerManagement capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.power));
           return st;
         }
         break;
       case Capability::Id::kPciExpress:
         st = AllocateCapability<PciExpressCapability>(cap_offset, *cfg_, &caps_.pcie, &caps_.list);
         if (st != ZX_OK) {
-          zxlogf(ERROR, "%s Error allocating PCIe capability: %d, %p", cfg_->addr(), st,
-                 caps_.pcie);
+          fdf::error("{} Error allocating PCIe capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.pcie));
           return st;
         }
         is_pcie_ = true;
@@ -129,15 +130,16 @@ zx_status_t Device::ParseCapabilities() {
       case Capability::Id::kMsi:
         st = AllocateCapability<MsiCapability>(cap_offset, *cfg_, &caps_.msi, &caps_.list);
         if (st != ZX_OK) {
-          zxlogf(ERROR, "%s Error allocating MSI capability: %d, %p", cfg_->addr(), st, caps_.msi);
+          fdf::error("{} Error allocating MSI capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.msi));
           return st;
         }
         break;
       case Capability::Id::kMsiX:
         st = AllocateCapability<MsixCapability>(cap_offset, *cfg_, &caps_.msix, &caps_.list);
         if (st != ZX_OK) {
-          zxlogf(ERROR, "%s Error allocating MSI-X capability: %d, %p", cfg_->addr(), st,
-                 caps_.msix);
+          fdf::error("{} Error allocating MSI-X capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.msix));
           return st;
         }
         break;
@@ -165,8 +167,8 @@ zx_status_t Device::ParseCapabilities() {
 
     cap_offset = hdr.ptr;
     if (cap_offset && (cap_offset < kCapPtrMinValid || cap_offset > kCapPtrMaxValid)) {
-      zxlogf(ERROR, "%s capability pointer out of range: %#02x, disabling device", cfg_->addr(),
-             cap_offset);
+      fdf::error("{} capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),
+                 cap_offset);
       return ZX_ERR_OUT_OF_RANGE;
     }
   }
@@ -184,7 +186,7 @@ zx_status_t Device::ParseExtendedCapabilities() {
   // cycles and invalid pointers.
   while (ReadExtCapability(*cfg_, cap_offset, &hdr)) {
     if (CapabilityCycleExists<ExtCapability>(*cfg_, caps_.ext_list, cap_offset)) {
-      zxlogf(TRACE, "%s ext_capability cycle detected", cfg_->addr());
+      fdf::trace("{} ext_capability cycle detected", cfg_->addr());
       return ZX_ERR_BAD_STATE;
     }
 
@@ -245,8 +247,8 @@ zx_status_t Device::ParseExtendedCapabilities() {
     cap_offset = hdr.ptr;
     if (cap_offset &&
         (cap_offset < kPcieExtCapPtrMinValid || cap_offset > kPcieExtCapPtrMaxValid)) {
-      zxlogf(ERROR, "%s ext_capability pointer out of range: %#02x, disabling device", cfg_->addr(),
-             cap_offset);
+      fdf::error("{} ext_capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),
+                 cap_offset);
       return ZX_ERR_OUT_OF_RANGE;
     }
   }

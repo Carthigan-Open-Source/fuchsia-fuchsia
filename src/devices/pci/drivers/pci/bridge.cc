@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <err.h>
 #include <inttypes.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <limits.h>
 #include <string.h>
 #include <zircon/compiler.h>
@@ -68,26 +69,26 @@ zx_status_t Bridge::Init() {
   uint8_t secondary_id = cfg_->Read(Config::kSecondaryBusId);
 
   if (primary_id == secondary_id) {
-    zxlogf(ERROR,
-           "PCI-to-PCI bridge detected at %s claims to be bridged to itsef "
-           "(primary %02x == secondary %02x)... skipping scan.\n",
-           cfg_->addr(), primary_id, secondary_id);
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} claims to be bridged to itself "
+        "(primary {:02x} == secondary {:02x})... skipping scan.",
+        cfg_->addr(), primary_id, secondary_id);
     return ZX_ERR_BAD_STATE;
   }
 
   if (primary_id != cfg_->bdf().bus_id) {
-    zxlogf(ERROR,
-           "PCI-to-PCI bridge detected at %s has invalid primary bus id "
-           "(%02x)... skipping scan.\n",
-           cfg_->addr(), primary_id);
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} has invalid primary bus id "
+        "({:02x})... skipping scan.",
+        cfg_->addr(), primary_id);
     return ZX_ERR_BAD_STATE;
   }
 
   if (secondary_id != managed_bus_id()) {
-    zxlogf(ERROR,
-           "PCI-to-PCI bridge detected at %s has invalid secondary bus id "
-           "(%02x)... skipping scan.\n",
-           cfg_->addr(), secondary_id);
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} has invalid secondary bus id "
+        "({:02x})... skipping scan.",
+        cfg_->addr(), secondary_id);
     return ZX_ERR_BAD_STATE;
   }
 
@@ -153,7 +154,7 @@ zx_status_t Bridge::ParseBusWindowsLocked() {
 void Bridge::Unplug() {
   UnplugDownstream();
   pci::Device::Unplug();
-  zxlogf(DEBUG, "bridge [%s] unplugged", cfg_->addr());
+  fdf::debug("bridge [{}] unplugged", cfg_->addr());
 }
 
 zx::result<> Bridge::AllocateBars() {
@@ -196,13 +197,13 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
       uint64_t size = static_cast<uint64_t>(limit) - base + 1;
       auto result = upstream_alloc.Allocate(base, size);
       if (result.is_error()) {
-        zxlogf(ERROR, "[%s] Failed to allocate bridge %s window [%#lx,%#lx)", cfg_->addr(), label,
-               static_cast<uint64_t>(base), static_cast<uint64_t>(base + limit));
+        fdf::error("[{}] Failed to allocate bridge {} window [{:#x},{:#x})", cfg_->addr(), label,
+                   base, base + size);
         return result.take_error();
       }
 
-      zxlogf(DEBUG, "[%s] Allocating [%#lx, %#lx) to %s (%p)", cfg_->addr(), base, base + size,
-             label, &dest_alloc);
+      fdf::debug("[{}] Allocating [{:#x}, {:#x}) to {} ({:p})", cfg_->addr(), base, base + size,
+                 label, static_cast<void*>(&dest_alloc));
       zx_status_t status = dest_alloc.SetParentAllocation(std::move(result.value()));
       if (status != ZX_OK) {
         return zx::error(status);
@@ -214,9 +215,8 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
   // Configure the three windows
   auto result = configure_window(upstream_->pio_regions(), pio_regions_, io_base_, io_limit_, "io");
   if (result.is_error()) {
-    zxlogf(TRACE,
-           "[%s] Error configuring I/O window (%s), I/O bars downstream will be unavailable!\n",
-           cfg_->addr(), result.status_string());
+    fdf::trace("[{}] Error configuring I/O window ({}), I/O bars downstream will be unavailable!",
+               cfg_->addr(), result);
   } else if (io_base_ <= io_limit_) {
     fbl::AutoLock cmd_lock(&cmd_reg_lock_);
     CommandRegLocked().ReadFrom(cfg_.get()).set_io_space(true).WriteTo(cfg_.get());
@@ -224,9 +224,8 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
   result =
       configure_window(upstream_->mmio_regions(), mmio_regions_, mem_base_, mem_limit_, "mmio");
   if (result.is_error()) {
-    zxlogf(TRACE,
-           "[%s] Error configuring MMIO window (%s), MMIO bars downstream will be unavailable!\n",
-           cfg_->addr(), result.status_string());
+    fdf::trace("[{}] Error configuring MMIO window ({}), MMIO bars downstream will be unavailable!",
+               cfg_->addr(), result);
   } else if (mem_base_ <= mem_limit_) {
     fbl::AutoLock cmd_lock(&cmd_reg_lock_);
     CommandRegLocked().ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
@@ -234,10 +233,10 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
   result = configure_window(upstream_->pf_mmio_regions(), pf_mmio_regions_, pf_mem_base_,
                             pf_mem_limit_, "pf_mmio");
   if (result.is_error()) {
-    zxlogf(TRACE,
-           "[%s] Error configuring PF-MMIO window (%s), PF-MMIO bars downstream will be "
-           "unavailable!\n",
-           cfg_->addr(), result.status_string());
+    fdf::trace(
+        "[{}] Error configuring PF-MMIO window ({}), PF-MMIO bars downstream will be "
+        "unavailable!",
+        cfg_->addr(), result);
   } else if (pf_mem_base_ <= pf_mem_limit_) {
     fbl::AutoLock cmd_lock(&cmd_reg_lock_);
     CommandRegLocked().ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
