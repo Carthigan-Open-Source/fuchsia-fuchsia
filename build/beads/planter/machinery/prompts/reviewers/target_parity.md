@@ -213,10 +213,14 @@ emit findings to re-litigate rules owned by passing checks:
      5. The comment directly above `# @bazel2gn:skip` starts with
         `# Needs reviewer attention (bazel2gn skip):` (dual-testing cost or infra-incompatibility
         exception, e.g. `testsharder` `duplicatedShardNames` under `use_test_pilot`, surfaced for
-        human confirmation in Gerrit) AND the target under test is NOT an `sdk_*()` library other
-        than `sdk_source_set()` (`idk_cc_shared_library`, `idk_cc_static_library`, or `_zx`
-        variants). For valid `# Needs reviewer attention` skips, keep `passed=true` and emit at
-        most an `"info"` finding.
+        human confirmation in Gerrit alongside `Skipped-Dual-Tests: //<dir>:<target>` and a numeric
+        `Bug: <id>` footer for `Test-Drop-Verified +1`) AND the target under test is NOT an
+        `sdk_*()` library other than `sdk_source_set()` (`idk_cc_shared_library`,
+        `idk_cc_static_library`, or `_zx` variants). For valid `# Needs reviewer attention` skips,
+        keep `passed=true` and emit at most an `"info"` finding.
+   - Reject `Deleted-Tests:` on agent-authored commits and reject `Build-Only: true` whenever any
+     test rule, `with_unit_tests`, `bazel_test_suite`, `test_suite`, or `:tests` group edge is
+     touched.
 
 ## 5. Build-Only Scope & CL Scoping
 1. **No Source Code Modifications**: Reject (`passed=false`) edits to source files (`.rs`, `.cc`,

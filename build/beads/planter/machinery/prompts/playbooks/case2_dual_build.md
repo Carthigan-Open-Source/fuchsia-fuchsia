@@ -19,8 +19,9 @@ Use when the package retains `BUILD.gn`.
   `# @bazel2gn:skip` so `bazel2gn` generates the GN copies (`<package_name>-gn`) below the sentinel.
   Never add `# @bazel2gn:skip` to a test rule or attribute unless one of the 5 unified test skip
   conditions in `prompts/coder.md` holds (Condition 5 `# Needs reviewer attention (bazel2gn skip):`
-  may be proposed directly for Gerrit review without prior human sign-off, including when
-  dual-running device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
+  may be proposed directly for Gerrit review with `Skipped-Dual-Tests: //<dir>:<target>` and a
+  numeric `Bug: <id>` footer for human `Test-Drop-Verified +1` sign-off, including when dual-running
+  device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
 - **Wiring tests**: Define `# @bazel2gn:skip` `test_suite(name = "tests" | "host_tests",
   tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
   explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`, and keeping
@@ -41,6 +42,8 @@ Use when the package retains `BUILD.gn`.
   `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
   `test_suite()`(s) should be added to, suggesting asking the Build team if they do not know), and list generated GN
   test copies in `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`).
+  Never set `Build-Only: true` on any CL that adds, removes, or modifies test targets or `:tests`
+  edges.
 - **Starnix unit tests** (`test_type = "starnix"` or `.cml` including `starnix/unit_test.shard.cml`):
   Migrate to `fx_packaged_binary` + `fx_component_manifest` (`component_name` = old GN package name)
   + `fx_test_component(test_type = "starnix", deps = [...])` + `fx_package` + `fx_test` (adding

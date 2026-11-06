@@ -268,8 +268,22 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
      cross-package `srcs`/`crate` or conflicting `rustc_env`, or pre-existing skip at `$PLANTER_CHANGE_BASE`.
   5. Non-`idk_cc_{shared,static}_library*` test where dual-test cost outweighs risk or hits
      `duplicatedShardNames` under `use_test_pilot` (`INFO`): add
-     `# Needs reviewer attention (bazel2gn skip): <reason>` above `# @bazel2gn:skip` and
-     `Needs reviewer attention: <target>: <reason>` in commit body/`summary`.
+     `# Needs reviewer attention (bazel2gn skip): <reason>` above `# @bazel2gn:skip`,
+     `Needs reviewer attention: <target>: <reason>` in commit body/`summary`, and
+     `Skipped-Dual-Tests: //<dir>:<target>` plus a numeric `Bug: <id>` footer for human
+     `Test-Drop-Verified +1` sign-off on Gerrit.
+- **Test-parity commit footers & zero tolerance for silent drops**:
+  - Coding agents must never delete tests, emit `Deleted-Tests:` footers, or waive
+    `tests_json_parity` / test-drop errors in `disputed_findings` (other than the paired
+    missing-aggregation-`test_suite()` case under Verification below). If a test truly cannot be
+    migrated, keep it in `BUILD.gn` above `## BAZEL2GN SENTINEL` (Case 2) or halt and escalate to a
+    human owner.
+  - If a test target legitimately changed name 1:1, declare
+    `Renamed-Tests: //<old_pkg>:<old_name> -> //<new_pkg>:<new_name>` (exact labels on both
+    sides, one pair per footer line, strict 1:1 bijection).
+  - `Build-Only: true` is permitted only on pure non-test library `BUILD.gn`/`BUILD.bazel`
+    migrations where zero test rules, `with_unit_tests`, `bazel_test_suite`, `test_suite`, or
+    `:tests` group edges are touched.
 
 ## Scoping (`scoping_changelists.md`) & Third-Party Crates
 - Keep CLs `<= 5` dirs and `<= ~500` new lines. Co-migrate only direct child helper/test dirs,
@@ -305,8 +319,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    if it exits 0 (unless a post-turn finding absent from it repeats on clean rounds), any other
    non-`review_diff` check fails, an unverified `ERROR` remains, `--skip-build`/`--only` ran, in a
    per-leaf pass, or budget expires (never dispute `INFO`/`Waiver:` notes, `outside_changes`, or
-   `task_prompt`). Only when zero other blocking findings remain, dispute check contradictions, runner
-   skew, `test_suite_layout/expanded_empty_test_suite` findings requesting human verification that all
+   `task_prompt`, or waive other `tests_json_parity` / dropped-test findings). Only when zero other
+   blocking findings remain, dispute check contradictions, runner skew,
+   `test_suite_layout/expanded_empty_test_suite` findings requesting human verification that all
    relevant tests in the package were included when expanding an empty `test_suite()` (stating that
    agents must not resolve the comment, and never dropping this dispute on follow-up rounds),
    unresolved missing-aggregation-`test_suite()` findings requiring human target selection

@@ -94,7 +94,7 @@
         },
         {
             "name": "commit_message_format",
-            "description": "Validates commit subject/body format, line lengths, footers, and NO_IFTTT lines (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt).",
+            "description": "Validates commit subject/body format, line lengths, footers, test-parity footers (Renamed-Tests:, Skipped-Dual-Tests:, forbidden Deleted-Tests:/Build-Only:), and NO_IFTTT lines (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt).",
             "script_file": "commit_message_format.sh",
             "enabled": true
         },
@@ -118,7 +118,7 @@
         },
         {
             "name": "tests_json_parity",
-            "description": "Compares tests.json before and after via `fx gen` for dropped tests (test_dropped_from_tests_json).",
+            "description": "Verifies <build dir>/tests.json parity across GN-to-Bazel migrations via verify_tests_json_parity.py across product roots and off-CQ developer leaf groups, enforcing Case 1/Case 2/Case 3 variant transitions, attribute parity, and 1:1 Renamed-Tests: bijections (test_dropped_from_tests_json).",
             "script_file": "tests_json_parity.sh",
             "enabled": true
         },

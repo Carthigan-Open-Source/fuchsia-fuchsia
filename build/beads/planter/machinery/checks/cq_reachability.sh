@@ -491,7 +491,9 @@ def bazel_suites_of(pkg):
                     kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
                     n = kws.get("name")
                     if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                        found[n.value] = None if kws.get("tests") is None else list_strings(kws["tests"])
+                        tests_kw = kws.get("tests")
+                        tests_list = None if tests_kw is None else list_strings(tests_kw)
+                        found[n.value] = tests_list if tests_list else None
         except Exception:
             pass
         _bazel_suites_cache[pkg] = found
@@ -4000,7 +4002,7 @@ for td in target_dirs:
                 lineno = kw.lineno
         if not t_name:
             continue
-        if rule_name in TEST_RULES:
+        if rule_name in TEST_RULES and "manual" not in bazel_strings(kws.get("tags")):
             test_targets.append((t_name, rule_name, lineno, [call_lineno]))
         elif rule_name in RUST_TEST_OWNERS and unit_test_envs(kws) and not has_explicit_rustc_test:
             unit_t_name = t_name + "_test"
@@ -4914,11 +4916,24 @@ for td in target_dirs:
         )
         if re.search(bin_pat, bazel_src) or re.search(ut_pat, bazel_src):
             return True
+        comp_dep_pat = (
+            r'\b(?:fx_component|fx_test_component)\s*\([^)]*"(?://'
+            + re.escape(td)
+            + r')?:'
+            + re.escape(device_bin)
+            + r'"'
+        )
+        if re.search(comp_dep_pat, bazel_src, re.S) and not re.search(
+            r"\b(?:fuchsia_unittest_package|fuchsia_test_package)\s*\(",
+            base_gn_clean,
+        ):
+            return True
         m_s = SENTINEL_RE.search(gn_src)
         gn_pre_clean = gn_code(gn_src[: m_s.start()]) if m_s else gn_code(gn_src)
         gn_pkg_pat = (
             r"\b(?:fuchsia_unittest_package|fuchsia_test_package|"
-            r"fuchsia_test_component|fuchsia_unittest_component)\s*\("
+            r"fuchsia_test_component|fuchsia_unittest_component|"
+            r"fuchsia_component)\s*\("
         )
         gn_ref_pat = (
             r'"(?://' + re.escape(td) + r')?:' + re.escape(device_bin) + r'"'
@@ -4940,23 +4955,25 @@ for td in target_dirs:
             continue
         t_name, lineno = name_v.value, getattr(node, "lineno", 1)
         manual = "manual" in bazel_strings(kws.get("tags"))
-        if rule_name in DEVICE_TEST_RULES:
-            exportable.append((t_name, "target", rule_name, lineno, None))
-        elif rule_name in HOST_TEST_RULES or (
-            rule_name in ("rustc_test", "rust_test")
-            and t_name not in host_wrapped_bins
-            and "HOST_OS_CONSTRAINTS" in (ast.get_source_segment(bazel_src, node) or "")
-        ):
-            twin = t_name if rule_name in GN_CONVERTED_HOST_TEST_RULES else None
-            exportable.append((t_name, "host", rule_name, lineno, twin))
-        elif rule_name in RUST_TEST_OWNERS and "host" in unit_test_envs(kws):
-            exportable.append((t_name + "_test", "host", f"{rule_name}(with_unit_tests)", lineno, None))
-        elif rule_name == "test_suite":
+        if not manual:
+            if rule_name in DEVICE_TEST_RULES:
+                exportable.append((t_name, "target", rule_name, lineno, None))
+            elif rule_name in HOST_TEST_RULES or (
+                rule_name in ("rustc_test", "rust_test")
+                and t_name not in host_wrapped_bins
+                and "HOST_OS_CONSTRAINTS" in (ast.get_source_segment(bazel_src, node) or "")
+            ):
+                twin = t_name if rule_name in GN_CONVERTED_HOST_TEST_RULES else None
+                exportable.append((t_name, "host", rule_name, lineno, twin))
+            elif rule_name in RUST_TEST_OWNERS and "host" in unit_test_envs(kws):
+                exportable.append((t_name + "_test", "host", f"{rule_name}(with_unit_tests)", lineno, None))
+        if rule_name == "test_suite":
             suite_lines[t_name] = lineno
             tests_v = kws.get("tests")
-            suites[t_name] = None if tests_v is None else [
+            tests_list = None if tests_v is None else [
                 local_name(s, td) for s in bazel_strings(tests_v)
             ]
+            suites[t_name] = tests_list if tests_list else None
         if (
             not manual
             and t_name not in host_wrapped_bins
