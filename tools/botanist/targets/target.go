@@ -275,15 +275,36 @@ func (t *genericFuchsiaTarget) ResolveIP() error {
 	}
 	ctx, cancel := context.WithTimeout(t.targetCtx, timeout)
 	defer cancel()
-	ipv4, ipv6, err := ResolveIP(ctx, t.nodename)
-	if err != nil {
-		return fmt.Errorf("%s for %s: %w", constants.FailedToResolveIPErrorMsg, t.nodename, err)
+	// Every target that uses this (emulators, and devices that flash over TCP
+	// fastboot) needs the IPv6 address: Device and GCE get their IPv4
+	// addresses elsewhere, and an emulator's IPv4 address, if any, is on
+	// QEMU's internal SLiRP network and unreachable from the host. mDNS may
+	// answer with only an A record first (e.g. when SLiRP's DHCP finishes
+	// before IPv6 duplicate address detection), so keep asking until the
+	// IPv6 address is resolved.
+	for {
+		ipv4, ipv6, err := resolveIP(ctx, t.nodename)
+		if err != nil {
+			return fmt.Errorf("%s for %s: %w", constants.FailedToResolveIPErrorMsg, t.nodename, err)
+		}
+		if ipv6.IP != nil {
+			t.ipv4 = ipv4
+			t.ipv6 = &ipv6
+			t.addrResolved = true
+			return nil
+		}
+		logger.Debugf(ctx, "resolved only IPv4 address %s for %s; waiting for its IPv6 address", ipv4, t.nodename)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s for %s: resolved IPv4 address %s but no IPv6 address: %w",
+				constants.FailedToResolveIPErrorMsg, t.nodename, ipv4, ctx.Err())
+		case <-time.After(mDNSQuestionInterval):
+		}
 	}
-	t.ipv4 = ipv4
-	t.ipv6 = &ipv6
-	t.addrResolved = true
-	return nil
 }
+
+// resolveIP is ResolveIP, as a variable so that tests can fake it.
+var resolveIP = ResolveIP
 
 // SerialSocketPath returns the path to the unix socket multiplexing serial
 // logs.

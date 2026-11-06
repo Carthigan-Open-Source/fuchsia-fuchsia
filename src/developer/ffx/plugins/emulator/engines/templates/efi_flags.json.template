@@ -183,8 +183,27 @@
             the bus, because some products identify it by that path in their netcfg policy. See
             the same device in emulator_flags.json.template. }}
         {{#if (eq host.networking "tap")}}
-            "-netdev",
-            "type=tap,ifname=qemu,id=net0,script=no,downscript=no",
+            {{#if host.internet}}
+                {{! Bridge the TAP interface (for host-to-target IPv6 link-local / mDNS)
+                    and SLiRP user-mode network (for guest outbound IPv4 internet) onto
+                    the single virtio-net-pci NIC via hubid=0, because Starnix/Cuttlefish
+                    product netcfg configs (https://fxbug.dev/419096678) only provision the
+                    primary PCI slot (00:04.0) for FuchsiaNetworkProvider. Set ipv6=off
+                    on user0 so SLiRP does not emit IPv6 RAs onto the TAP interface. }}
+                "-netdev",
+                "type=tap,ifname=qemu,id=tap0,script=no,downscript=no",
+                "-netdev",
+                "type=hubport,id=hubport0,hubid=0,netdev=tap0",
+                "-netdev",
+                "type=user,id=user0,restrict=on,ipv6=off",
+                "-netdev",
+                "type=hubport,id=hubport1,hubid=0,netdev=user0",
+                "-netdev",
+                "type=hubport,id=net0,hubid=0",
+            {{else}}
+                "-netdev",
+                "type=tap,ifname=qemu,id=net0,script=no,downscript=no",
+            {{/if}}
             "-device",
             {{#if (eq device.cpu.architecture "riscv64")}}
                 "virtio-net-pci,vectors=8,romfile=,netdev=net0,mac={{runtime.mac_address}},addr=0x4",

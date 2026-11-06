@@ -423,3 +423,83 @@ echo '{"ok":{}}'
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestIPAddr(t *testing.T) {
+	ctx := context.Background()
+	emu, err := NewEmulator(ctx, EmulatorConfig{Target: "x64"}, Options{}, "aemu")
+	if err != nil {
+		t.Fatalf("NewEmulator failed: %s", err)
+	}
+	emu.addrResolved = true
+	// With emulator internet access, mDNS also reports the guest's SLiRP
+	// address, which isn't reachable from the host.
+	emu.ipv4 = net.ParseIP("10.0.2.15")
+	emu.ipv6 = &net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "qemu"}
+
+	if ipv4, err := emu.IPv4(); err != nil || ipv4 != nil {
+		t.Errorf("emu.IPv4() = (%v, %v), want (nil, nil)", ipv4, err)
+	}
+	gotEmuAddr, err := IPAddr(emu)
+	if err != nil {
+		t.Fatalf("IPAddr(emu) failed: %s", err)
+	}
+	wantEmuAddr := net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "qemu"}
+	if diff := cmp.Diff(wantEmuAddr, gotEmuAddr); diff != "" {
+		t.Errorf("IPAddr(emu) mismatch (-want +got):\n%s", diff)
+	}
+
+	nonEmu := &testTarget{
+		ipv4: net.ParseIP("192.168.1.2"),
+		ipv6: &net.IPAddr{IP: net.ParseIP("fe80::2"), Zone: "eth0"},
+	}
+	gotNonEmuAddr, err := IPAddr(nonEmu)
+	if err != nil {
+		t.Fatalf("IPAddr(nonEmu) failed: %s", err)
+	}
+	wantNonEmuAddr := net.IPAddr{IP: net.ParseIP("192.168.1.2")}
+	if diff := cmp.Diff(wantNonEmuAddr, gotNonEmuAddr); diff != "" {
+		t.Errorf("IPAddr(nonEmu) mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResolveIPWaitsForIPv6(t *testing.T) {
+	answers := []struct {
+		ipv4 net.IP
+		ipv6 net.IPAddr
+	}{
+		// The first answer only has the A record.
+		{ipv4: net.ParseIP("10.0.2.15")},
+		{ipv4: net.ParseIP("10.0.2.15"), ipv6: net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "qemu"}},
+	}
+	calls := 0
+	origResolveIP := resolveIP
+	defer func() { resolveIP = origResolveIP }()
+	resolveIP = func(ctx context.Context, nodename string) (net.IP, net.IPAddr, error) {
+		a := answers[min(calls, len(answers)-1)]
+		calls++
+		return a.ipv4, a.ipv6, nil
+	}
+
+	target := &genericFuchsiaTarget{targetCtx: context.Background(), nodename: "fuchsia-test", connectionTimeout: time.Minute}
+	if err := target.ResolveIP(); err != nil {
+		t.Fatalf("ResolveIP() failed: %s", err)
+	}
+	if calls != 2 {
+		t.Errorf("expected ResolveIP() to ask again after an IPv4-only answer; got %d calls", calls)
+	}
+	if target.ipv6 == nil || !target.ipv6.IP.Equal(net.ParseIP("fe80::1")) {
+		t.Errorf("target.ipv6 = %v, want fe80::1%%qemu", target.ipv6)
+	}
+
+	// If no IPv6 address is ever resolved, ResolveIP() fails instead of
+	// returning an empty IPv6 address.
+	calls = 0
+	answers = answers[:1]
+	target = &genericFuchsiaTarget{targetCtx: context.Background(), nodename: "fuchsia-test", connectionTimeout: 3 * mDNSQuestionInterval}
+	if err := target.ResolveIP(); err == nil {
+		t.Errorf("expected ResolveIP() to fail without an IPv6 address")
+	}
+	if target.addrResolved {
+		t.Errorf("expected the address to stay unresolved")
+	}
+}

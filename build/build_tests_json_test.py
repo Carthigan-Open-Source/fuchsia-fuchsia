@@ -832,6 +832,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             "uefi": True,
             "vbmeta_key": "path/to/key.pem",
             "vbmeta_key_metadata": "path/to/meta.bin",
+            "allow_internet": True,
         }
         emu = instance_from_dict(
             build_tests_json.EmulatorConfig,
@@ -2144,6 +2145,52 @@ class BuildTestsJsonTest(unittest.TestCase):
                 target_platforms=target_p,
                 other_platforms=other_p,
             )
+
+    def test_emulator_internet_config(self) -> None:
+        """Tests that an emulator environment with internet access is kept.
+
+        This mirrors how a product_bundle_test_group() opts its tests into
+        emulator internet access (e.g. `environments = [ aemu_internet_env ]`).
+        The group sets `environments`, not `allowed_environments` or
+        `default_environments`, so its environments override the
+        environments that each test sets: the test asks for `vim3_env`, but
+        runs only in `aemu_internet_env`. The `emulator` scope, including
+        `allow_internet`, must be passed through to tests.json unchanged so
+        that botanist starts the emulator with internet access.
+        """
+        aemu_internet_env = {
+            "dimensions": {"device_type": "AEMU"},
+            "emulator": {"name": "internet", "allow_internet": True},
+        }
+        vim3_env = {"dimensions": {"device_type": "Vim3"}}
+
+        pb_tests = [
+            {
+                "test": {"name": "internet_emu_test", "cpu": "x64"},
+                "environments": [vim3_env],
+            },
+        ]
+        tests_json_path = self.build_dir / "pb_tests.json"
+        tests_json_path.write_text(json.dumps(pb_tests))
+
+        test_groups = [
+            {
+                "product_bundle_name": "my_pb",
+                "environments": [aemu_internet_env],
+                "tests_json": str(tests_json_path),
+            }
+        ]
+        product_bundles = [{"name": "my_pb"}]
+        (_, tests) = self._test([], test_groups, product_bundles)
+
+        expected_tests = [
+            {
+                "test": {"name": "internet_emu_test-my_pb", "cpu": "x64"},
+                "product_bundle": "my_pb",
+                "environments": [aemu_internet_env],
+            },
+        ]
+        self.assertEqual(expected_tests, tests)
 
 
 if __name__ == "__main__":

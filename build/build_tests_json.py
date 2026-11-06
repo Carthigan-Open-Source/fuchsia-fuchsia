@@ -82,6 +82,7 @@ class EmulatorConfig:
 
     accel: str | None = None
     device: str | None = None
+    allow_internet: bool | None = None
     kernel_args: tuple[str, ...] | None = None
     name: str = ""
     uefi: bool | None = None

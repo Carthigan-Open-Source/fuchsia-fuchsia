@@ -178,6 +178,14 @@
       "hidden": false
     },
     {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--internet",
+      "short": null,
+      "description": "enable external internet access (via SLiRP IPv4) when using tap networking mode.",
+      "hidden": false
+    },
+    {
       "kind": {
         "Option": {
           "arg_name": "kernel-args"

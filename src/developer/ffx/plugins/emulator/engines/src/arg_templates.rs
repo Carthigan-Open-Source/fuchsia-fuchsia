@@ -1584,4 +1584,55 @@ mod tests {
         assert!(efi_netdev.contains(",hostfwd=tcp::8022-:80"), "efi_netdev: {efi_netdev}");
         assert!(!efi_netdev.contains("hostfwd=tcp::-:"), "efi_netdev: {efi_netdev}");
     }
+
+    #[fuchsia::test]
+    fn test_tap_networking_internet() {
+        let mut config = EmulatorConfiguration {
+            guest: GuestConfig {
+                kernel_image: Some(PathBuf::from("/path/to/kernel")),
+                ..Default::default()
+            },
+            host: HostConfig {
+                networking: NetworkingMode::Tap,
+                internet: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // By default (internet = false), TAP networking should only configure the tap netdev.
+        let actual_default = process_flag_template(&config).expect("ok processing");
+        assert!(
+            actual_default
+                .args
+                .contains(&"type=tap,ifname=qemu,id=net0,script=no,downscript=no".to_string())
+        );
+        assert!(
+            !actual_default.args.contains(&"type=user,id=user0,restrict=on,ipv6=off".to_string())
+        );
+
+        // When internet = true, TAP networking should bridge tap0 and user0 (with restrict=on)
+        // via hubport onto net0.
+        config.host.internet = true;
+        let actual_internet = process_flag_template(&config).expect("ok processing");
+        assert!(
+            actual_internet
+                .args
+                .contains(&"type=tap,ifname=qemu,id=tap0,script=no,downscript=no".to_string())
+        );
+        assert!(
+            actual_internet
+                .args
+                .contains(&"type=hubport,id=hubport0,hubid=0,netdev=tap0".to_string())
+        );
+        assert!(
+            actual_internet.args.contains(&"type=user,id=user0,restrict=on,ipv6=off".to_string())
+        );
+        assert!(
+            actual_internet
+                .args
+                .contains(&"type=hubport,id=hubport1,hubid=0,netdev=user0".to_string())
+        );
+        assert!(actual_internet.args.contains(&"type=hubport,id=net0,hubid=0".to_string()));
+    }
 }

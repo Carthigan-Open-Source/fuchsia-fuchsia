@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -118,6 +119,14 @@ func getBinaryName(emuType string, target Target) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown emulator type found: %q", emuType)
 	}
+}
+
+// IPv4 returns nil: an emulator's IPv4 address, if any, is on QEMU's internal
+// SLiRP network (e.g. 10.0.2.15 with internet access enabled) and isn't
+// reachable from the host, which uses the IPv6 link-local address over the TAP
+// interface instead. This matches how Device and GCE return nil from IPv6().
+func (t *Emulator) IPv4() (net.IP, error) {
+	return nil, nil
 }
 
 // NewEmulator returns a new Emulator target with a given configuration.
@@ -277,19 +286,22 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 		Accel:         t.config.Emulator.Accel,
 	}
 	if t.config.Emulator.Uefi {
-		startArgs.ExtraEmuArgs = []string{
+		startArgs.ExtraEmuArgs = append(startArgs.ExtraEmuArgs,
 			"--uefi",
 			"--vbmeta-key",
 			t.config.Emulator.VbmetaKey,
 			"--vbmeta-key-metadata",
 			t.config.Emulator.VbmetaKeyMetadata,
-		}
+		)
 		// TODO(https://fxbug.dev/369416059): ffx emu --uefi calls mkfs-msdosfs which
 		// looks for the FUCHSIA_BUILD_DIR env var. Remove once this dependency is no
 		// longer needed.
 		if err := os.Setenv("FUCHSIA_BUILD_DIR", cwd); err != nil {
 			return err
 		}
+	}
+	if t.config.Emulator.AllowInternet {
+		startArgs.ExtraEmuArgs = append(startArgs.ExtraEmuArgs, "--internet")
 	}
 
 	cmd, err := t.ffx.EmuStartConsole(ctx, cwd, DefaultEmulatorNodename, tools, startArgs)

@@ -342,6 +342,10 @@ pub struct HostConfig {
     /// Determines the networking type for the emulator.
     pub networking: NetworkingMode,
 
+    /// Whether external internet access (via SLiRP IPv4) is enabled alongside TAP networking.
+    #[serde(default)]
+    pub internet: bool,
+
     /// Indicates the operating system the host system is running.
     pub os: OperatingSystem,
 
