@@ -37,6 +37,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//examples/fidl/rust/fidl_crates:host_tests",
         "//examples/fidl/rust/persistence:host_tests",
     ],
 )
