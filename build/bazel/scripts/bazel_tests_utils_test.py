@@ -649,7 +649,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
         self.assertIn(barriered_build_file, inputs)
 
-    def test_generate_device_tests_json_max_log_severity(self) -> None:
+    def test_generate_device_tests_json_log_settings(self) -> None:
         self._setUpDeviceTests(["//fake/device_tests"])
 
         mock_runner = MockCommandRunner()
@@ -661,6 +661,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
                     "os": "fuchsia",
                     "cpu": "riscv64",
                     "max_log_severity": "ERROR",
+                    "min_log_severity": "TRACE",
                     "test_components": [
                         {
                             "component_name": "my_test",
@@ -678,7 +679,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertEqual(len(tests_json), 1)
         self.assertEqual(
             tests_json[0]["test"]["log_settings"],
-            {"max_severity": "ERROR"},
+            {"max_severity": "ERROR", "min_severity": "TRACE"},
         )
         # Environments are resolved later by build_tests_json.py, for any CPU.
         self.assertEqual(tests_json[0]["environments"], [])

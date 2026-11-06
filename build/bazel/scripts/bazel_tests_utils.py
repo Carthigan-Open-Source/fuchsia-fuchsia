@@ -495,6 +495,10 @@ def _generate_device_tests_json(
                     "max_severity": cquery_test.get("max_log_severity", "WARN")
                 },
             }
+            if cquery_test.get("min_log_severity"):
+                test_entry["log_settings"]["min_severity"] = cquery_test[
+                    "min_log_severity"
+                ]
             if test_component.get("realm"):
                 test_entry["realm"] = test_component["realm"]
             if cquery_test.get("create_no_exception_channel"):

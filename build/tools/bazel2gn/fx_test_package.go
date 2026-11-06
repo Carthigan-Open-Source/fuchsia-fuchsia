@@ -7,6 +7,7 @@ package bazel2gn
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -359,11 +360,29 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	return ret, nil
 }
 
+// logSettingsToGN returns the `log_settings` scope of GN `test_specs` for the
+// given severities, either of which may be empty to leave it unset.
+func logSettingsToGN(maxSeverity, minSeverity string) []string {
+	lines := []string{"log_settings = {"}
+	if maxSeverity != "" {
+		lines = append(lines, indentPrefix+fmt.Sprintf("max_severity = %s", strconv.Quote(maxSeverity)))
+	}
+	if minSeverity != "" {
+		lines = append(lines, indentPrefix+fmt.Sprintf("min_severity = %s", strconv.Quote(minSeverity)))
+	}
+	return append(lines, "}")
+}
+
 // fxTestSpecsToGN converts the attributes of an `fx_test()` call to the
 // `test_specs` of a GN `fuchsia_test_package()`.
 func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 	testName, _ := callStringAttr(call, "name")
 	var specs []string
+	// GN takes both severities in a single `log_settings` scope, which goes
+	// where the first of them appeared so that output order follows the
+	// Bazel attribute order like the other specs.
+	var maxLogSeverity, minLogSeverity string
+	logSettingsIndex := -1
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
 		if !ok || binaryExpr.Op != syntax.EQ {
@@ -381,16 +400,19 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 			return nil, fmt.Errorf("expected identifier for argument name, got %T", binaryExpr.X)
 		}
 		switch ident.Name {
-		case "max_log_severity":
+		case "max_log_severity", "min_log_severity":
 			severity, err := stringLiteralValue(binaryExpr.Y)
 			if err != nil {
-				return nil, fmt.Errorf("fx_test %q max_log_severity: %v", testName, err)
+				return nil, fmt.Errorf("fx_test %q %s: %v", testName, ident.Name, err)
 			}
-			specs = append(specs,
-				"log_settings = {",
-				indentPrefix+fmt.Sprintf("max_severity = %s", strconv.Quote(severity)),
-				"}",
-			)
+			if ident.Name == "max_log_severity" {
+				maxLogSeverity = severity
+			} else {
+				minLogSeverity = severity
+			}
+			if logSettingsIndex < 0 {
+				logSettingsIndex = len(specs)
+			}
 		case "build_only":
 			rhs, ok := unwrapParenExpr(binaryExpr.Y).(*syntax.Ident)
 			if !ok || (rhs.Name != "True" && rhs.Name != "False") {
@@ -419,6 +441,9 @@ func fxTestSpecsToGN(call *syntax.CallExpr) ([]string, error) {
 		default:
 			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of fx_test %q; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", ident.Name, testName)
 		}
+	}
+	if logSettingsIndex >= 0 {
+		specs = slices.Insert(specs, logSettingsIndex, logSettingsToGN(maxLogSeverity, minLogSeverity)...)
 	}
 	if len(specs) == 0 {
 		return nil, nil

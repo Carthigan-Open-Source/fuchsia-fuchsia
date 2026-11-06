@@ -28,7 +28,7 @@ set -euo pipefail
 # 3. gn_test_package_not_migrated / duplicate_gn_test_package (error): when the checkout has
 #    `//build/bazel/rules/testing:fx_test.bzl`, flags a GN `fuchsia_unittest_package` /
 #    `fuchsia_test_package` that packages C/C++ or Rust tests and uses nothing Bazel device
-#    tests cannot express yet (other test_specs than log_settings.max_severity, test_type,
+#    tests cannot express yet (other test_specs than log_settings.{max,min}_severity, test_type,
 #    subpackages, data_deps, ...), or that duplicates a Bazel `fx_package`. Rust device tests
 #    migrate the same way (explicit `.cml` with the Rust test runner shard,
 #    `fx_packaged_binary` of the `rustc_*` `:<name>_test` or a `rustc_test`). Tests whose
@@ -3731,6 +3731,7 @@ for pkg_dir in sorted(candidate_dirs):
             "name",
             "package",
             "max_log_severity",
+            "min_log_severity",
             "build_only",
             "environments",
             "test_type",
@@ -3774,7 +3775,7 @@ for pkg_dir in sorted(candidate_dirs):
                 if keys - {"log_settings"} or (
                     log_m
                     and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
-                    - {"max_severity"}
+                    - {"max_severity", "min_severity"}
                 ):
                     return True
             return False
@@ -4032,7 +4033,9 @@ for pkg_dir in sorted(candidate_dirs):
                 flat = re.sub(r"\{[^{}]*\}", "{}", specs)
                 keys = set(re.findall(r"\b([A-Za-z_]\w*)\s*=", flat))
                 if keys - {"log_settings"} or (
-                    log_m and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1))) - {"max_severity"}
+                    log_m
+                    and set(re.findall(r"\b([A-Za-z_]\w*)\s*=", log_m.group(1)))
+                    - {"max_severity", "min_severity"}
                 ):
                     blockers.append("test_specs")
             labels = []
@@ -8597,8 +8600,8 @@ _VALID_GN_TO_BAZEL_RULE_MAPPINGS = {
 }
 
 
-# Verify fx_package max_severity, unusual rule mappings, @bazel2gn raw attributes/overwrites,
-# or companion manifest attrs.
+# Verify fx_package max_severity/min_severity, unusual rule mappings, @bazel2gn raw
+# attributes/overwrites, or companion manifest attrs.
 def _verify_attr_alignment_waiver(tname, msg, cur_map):
     tinfo = cur_map.get(tname)
     if not tinfo:
@@ -8661,17 +8664,20 @@ def _verify_attr_alignment_waiver(tname, msg, cur_map):
     for m_attr in ("component_name", "manifest"):
         if m_attr in msg and tinfo["rule"] in ("fx_component", "fx_test_component"):
             return _verify_manifest_companion_attr_waiver(tname, m_attr, cur_map)
-    if tinfo["rule"] != "fx_package" or "max_severity" not in msg:
+    if tinfo["rule"] != "fx_package":
+        return ""
+    severities = [s for s in ("max_severity", "min_severity") if s in msg]
+    if not severities:
         return ""
     for info in cur_map.values():
-        if (
-            info["rule"] == "fx_test"
-            and info["package"] in (f":{tname}", tname)
-            and "max_log_severity" in info["kw_names"]
-        ):
+        if info["rule"] != "fx_test" or info["package"] not in (f":{tname}", tname):
+            continue
+        bazel_kws = [s.replace("_severity", "_log_severity") for s in severities]
+        if all(kw in info["kw_names"] for kw in bazel_kws):
             return (
-                f"Verified `max_severity` parity on `fx_package(name = \"{tname}\")`: "
-                "Bazel sets `max_log_severity` on the paired `fx_test` target."
+                f"Verified `{'`/`'.join(severities)}` parity on "
+                f"`fx_package(name = \"{tname}\")`: Bazel sets "
+                f"`{'`/`'.join(bazel_kws)}` on the paired `fx_test` target."
             )
     return ""
 
@@ -9061,7 +9067,11 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
             reason = _verify_attr_alignment_waiver(tname, msg, cur_map)
             if reason:
                 return reason
-            if cur_info and cur_info["rule"] == "fx_package" and "max_severity" in msg:
+            if (
+                cur_info
+                and cur_info["rule"] == "fx_package"
+                and ("max_severity" in msg or "min_severity" in msg)
+            ):
                 return ""
         if cat == "template_parity":
             reason = _verify_template_parity_waiver(tname, pkg_dir, msg, cur_map)

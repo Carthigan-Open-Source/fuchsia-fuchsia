@@ -145,6 +145,7 @@ fx_test(
 		"//build/testing/environments:nuc11_env",
 	],
 	max_log_severity = "ERROR",
+	min_log_severity = "DEBUG",
 	package = ":foo-tests",
 )`,
 			wantGN: `fuchsia_component_manifest("test-manifest") {
@@ -171,7 +172,44 @@ fuchsia_test_package("foo-tests") {
 		]
 		log_settings = {
 			max_severity = "ERROR"
+			min_severity = "DEBUG"
 		}
+	}
+}`,
+		},
+		{
+			name: "fx_test log_settings keep the position of the first severity",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	test_components = [":component"],
+)
+
+fx_test(
+	name = "foo-test",
+	min_log_severity = "TRACE",
+	environments = ["//build/testing/environments:emu_env"],
+	package = ":foo-tests",
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	test_specs = {
+		log_settings = {
+			min_severity = "TRACE"
+		}
+		environments = [
+			emu_env,
+		]
 	}
 }`,
 		},

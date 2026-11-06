@@ -358,6 +358,7 @@ fuchsia_component("component") {
 	package_name = "foo-tests",
 	unit_tests = [":foo_bin"],
 	max_log_severity = "ERROR",
+	min_log_severity = "TRACE",
 	tags = ["manual"],
 	visibility = ["//src/foo:__pkg__"],
 )`,
@@ -370,6 +371,7 @@ fuchsia_component("component") {
 	test_specs = {
 		log_settings = {
 			max_severity = "ERROR"
+			min_severity = "TRACE"
 		}
 	}
 	visibility = [
