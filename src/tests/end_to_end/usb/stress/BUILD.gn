@@ -304,6 +304,34 @@ if (is_host) {
     environments = [ iris_env ]
     timeout_secs = 700
   }
+
+  python_mobly_test("usb_soak_test") {
+    main_source = "test_usb_soak.py"
+    libraries = [
+      "//src/testing/end_to_end/honeydew",
+      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+      "//src/tests/end_to_end/usb/lib:usb_lib",
+    ]
+    test_data_deps = [
+      "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
+      "//src/developer/ffx/plugins/profile:ffx_profile_tool_test_data",
+    ]
+
+    # Only overrides parameters that differ from UsbSoakTest defaults;
+    # unlisted parameters (circuit_breaker_threshold, reconnect_between_epochs,
+    # reconnect_timeout_sec, require_adb, verify_no_irq_storm) use class
+    # defaults.
+    params = {
+      num_epochs = 3
+      epoch_duration_sec = 15
+      disconnect_duration_sec = 2
+      expected_usb_link_speed = "high"
+    }
+    local_config_source = "UsbDisconnectTestbed.yaml"
+    environments = [ iris_env ]
+    timeout_secs = 600
+    honeydew_config = _honeydew_config
+  }
 }
 
 group("zero_function_stress_test") {
@@ -326,6 +354,7 @@ group("tests") {
     ":usb_fastboot_loop_test($host_toolchain)",
     ":usb_mdns_hotplug_test($host_toolchain)",
     ":usb_reset_test($host_toolchain)",
+    ":usb_soak_test($host_toolchain)",
     ":usb_virtual_disconnect_test($host_toolchain)",
     "zero_function:tests($host_toolchain)",
   ]
