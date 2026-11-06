@@ -27,8 +27,10 @@ test_suite(
         "//src/devices/lib/fidl-metadata/test:tests",
         "//src/devices/lib/io-buffer/tests:phys-iter-test",
         "//src/devices/pci/bin/lspci:lspci-tests",
+        "//src/devices/power/bin/batteryutil:tests",
         "//src/devices/radar/bin/radarutil:radarutil-test",
         "//src/devices/radar/lib/vmo-manager:vmo-manager-test",
+        "//src/devices/registers/bin/register-util:tests",
         "//src/devices/registers/testing/mock-registers:mock-registers-test-package",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",
@@ -36,5 +38,6 @@ test_suite(
         "//src/devices/testing/fake-object/test:fake-object-test",
         "//src/devices/testing/fake-resource/test:fake-resource-test",
         "//src/devices/usb/bin/usb-cli:tests",
+        "//src/devices/usb/lib/typec:tests",
     ],
 )
