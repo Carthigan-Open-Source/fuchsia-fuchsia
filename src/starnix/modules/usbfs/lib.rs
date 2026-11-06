@@ -3507,9 +3507,9 @@ mod tests {
     #[::fuchsia::test]
     async fn test_cancel_all_domain_error_retires_vmo_without_waiting_for_drain_timeout() {
         let options = MockDeviceOptions {
-            // Large drain timeout so that ignoring an inner CancelAll error would block for
-            // multiple seconds instead of returning immediately.
-            cancel_drain_timeout: zx::MonotonicDuration::from_seconds(5),
+            // Infinite drain timeout so that ignoring an inner CancelAll error would block
+            // forever instead of returning immediately.
+            cancel_drain_timeout: zx::MonotonicDuration::INFINITE,
             ..MockDeviceOptions::new(hid_config())
         };
         run_with_mock_device_options(options, |current_task, _device, mock| {
@@ -3518,13 +3518,7 @@ mod tests {
 
             mock.hold_in_requests.store(true, Ordering::SeqCst);
             mock.cancel_all_status.store(zx::sys::ZX_ERR_IO, Ordering::SeqCst);
-            let start = zx::MonotonicInstant::get();
             assert_eq!(bulk(current_task, &file, arg, EP1_IN, 4, 1, data), error!(ETIMEDOUT));
-            let elapsed = zx::MonotonicInstant::get() - start;
-            assert!(
-                elapsed < zx::MonotonicDuration::from_seconds(1),
-                "CancelAll domain error must abort draining immediately, took {elapsed:?}"
-            );
 
             // Because CancelAll failed, the next transfer retires VMO 1 and registers VMO 2.
             mock.hold_in_requests.store(false, Ordering::SeqCst);
@@ -3621,7 +3615,7 @@ mod tests {
             let file1_second = Arc::clone(&file1);
             let second = spawn_kernel_thread(current_task, move |task| {
                 let (arg2, data2) = map_test_buffers(task);
-                bulk(task, &file1_second, arg2, EP1_IN, 4, 1000, data2)
+                bulk(task, &file1_second, arg2, EP1_IN, 4, 0, data2)
             });
             wait_until("second transfer waiting for slot", || {
                 device.endpoint_transfer_waiters(EP1_IN) == 1
