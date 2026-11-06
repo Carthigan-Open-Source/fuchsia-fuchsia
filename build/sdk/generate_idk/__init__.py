@@ -626,7 +626,7 @@ def _merge_atom_meta(a: AtomMeta, b: AtomMeta) -> AtomMeta:
 
     if a["type"] == "cc_prebuilt_library":
         # This needs to go in each case to appease the type checker.
-        assert a["type"] == b["type"]
+        assert b["type"] == "cc_prebuilt_library"
 
         # "binaries" contains the legacy API level unaware prebuilts, and
         # "variants" contains the API level-specific prebuilts. They are
@@ -645,7 +645,7 @@ def _merge_atom_meta(a: AtomMeta, b: AtomMeta) -> AtomMeta:
         return a
 
     if a["type"] == "loadable_module":
-        assert a["type"] == b["type"]
+        assert b["type"] == "loadable_module"
         _assert_dicts_equal(a, b, ["binaries"])
         a["binaries"] = _merge_disjoint_dicts(
             a.get("binaries"), b.get("binaries")
@@ -653,7 +653,7 @@ def _merge_atom_meta(a: AtomMeta, b: AtomMeta) -> AtomMeta:
         return a
 
     if a["type"] == "package":
-        assert a["type"] == b["type"]
+        assert b["type"] == "package"
         _assert_dicts_equal(a, b, ["variants"])
         a["variants"] = _merge_unique_variants(
             a.get("variants"),
@@ -663,7 +663,7 @@ def _merge_atom_meta(a: AtomMeta, b: AtomMeta) -> AtomMeta:
         return a
 
     if a["type"] == "sysroot":
-        assert a["type"] == b["type"]
+        assert b["type"] == "sysroot"
         _assert_dicts_equal(a, b, ["versions", "variants"])
         a["versions"] = _merge_disjoint_dicts(
             a.get("versions"), b.get("versions")

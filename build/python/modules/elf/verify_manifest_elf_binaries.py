@@ -188,7 +188,9 @@ def find_unstripped_file(
                 build_id_dir = os.path.join(lib_dir, ".build-id")
             if not os.path.exists(build_id_dir):
                 return None
-            build_id = get_elf_info(filename).build_id
+            info = get_elf_info(filename)
+            assert info is not None, "%s: not an ELF file" % filename
+            build_id = info.build_id
             # The build-id value is an hexadecimal string, used to locate the
             # debug file under debug/.build-id/XX/YYYYYY.debug where XX are its
             # first two chars, and YYYYYY is the rest (typically longer than

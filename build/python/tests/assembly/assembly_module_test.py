@@ -704,7 +704,9 @@ class AIBCreatorTest(unittest.TestCase):
             # in-AIB version of the manifests.
             expected_deps = [entry.source for entry in expected_files]
             expected_deps.extend(source_package_manifests)
-            self.assertEqual(sorted(deps), sorted(expected_deps))
+            self.assertEqual(
+                sorted(deps, key=str), sorted(expected_deps, key=str)
+            )
 
             # Verify that the fini manifest created (used to create archives of
             # the AIB is correct).
@@ -720,7 +722,8 @@ class AIBCreatorTest(unittest.TestCase):
                 [p.package for p in expected_package_manifests]
             )
             self.assertEqual(
-                sorted(bundle.all_file_paths()), sorted(expected_paths)
+                sorted(bundle.all_file_paths(), key=str),
+                sorted(expected_paths, key=str),
             )
 
             # Created the expected entries from the expected_paths by pre-

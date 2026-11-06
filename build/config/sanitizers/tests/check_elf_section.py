@@ -33,6 +33,7 @@ def main() -> int:
     args = parser.parse_args()
 
     r = runfiles.Create()
+    assert r, "Cannot find runfiles"
     readelf_path = r.Rlocation(args.readelf)
     binary_path = r.Rlocation(args.binary)
 
