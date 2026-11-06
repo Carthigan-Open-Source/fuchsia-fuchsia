@@ -149,8 +149,8 @@ pub enum IsolateError {
     #[error("Failed to get config: {0}")]
     Config(#[from] ffx_config::api::ConfigError),
 
-    #[error("Failed to canonicalize path {0}: {1}")]
-    Canonicalize(std::path::PathBuf, #[source] std::io::Error),
+    #[error("Failed to make path {0} absolute: {1}")]
+    AbsolutePath(std::path::PathBuf, #[source] std::io::Error),
 
     #[error("Failed to execute ffx: {0}")]
     ExecuteFfx(#[from] ffx_executor::ExecutionError),
@@ -290,8 +290,10 @@ impl Isolate {
         context: &EnvironmentContext,
     ) -> std::result::Result<Self, IsolateError> {
         let ffx_path = context.rerun_bin().map_err(IsolateError::RerunPrefix)?;
-        let ffx_path = std::fs::canonicalize(&ffx_path)
-            .map_err(|e| IsolateError::Canonicalize(ffx_path.clone(), e))?;
+        // Keep the path ffx was invoked through (do not resolve symlinks), so the isolated ffx
+        // can still locate the SDK relative to it.
+        let ffx_path = std::path::absolute(&ffx_path)
+            .map_err(|e| IsolateError::AbsolutePath(ffx_path.clone(), e))?;
 
         let sdk_root = context.get_sdk_root().ok();
         let subtool_search_paths = context.get("ffx.subtool-search-paths").unwrap_or_default();

@@ -222,8 +222,11 @@ pub(crate) fn get_host_tool(context: &EnvironmentContext, name: &str) -> Result<
                 .rerun_bin()
                 .or_else(|_| std::env::current_exe())
                 .map_err(|e| bug!("getting current ffx exe path for host tool {name}: {e}"))?;
-            ffx_path = std::fs::canonicalize(ffx_path.clone())
-                .map_err(|e| bug!("canonicalizing ffx path {ffx_path:?}: {e}"))?;
+            // Look next to the path ffx was invoked through, without resolving symlinks: when
+            // the SDK is a symlink tree, the host tools are siblings of the symlink, not of its
+            // target.
+            ffx_path = std::path::absolute(&ffx_path)
+                .map_err(|e| bug!("making ffx path {ffx_path:?} absolute: {e}"))?;
 
             let tool_path = ffx_path
                 .parent()
