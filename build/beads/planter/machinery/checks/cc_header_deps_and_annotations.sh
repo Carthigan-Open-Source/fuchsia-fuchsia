@@ -21,7 +21,7 @@ set -euo pipefail
 #    directive on a `rustc_*` rule must include a `TODO(https://fxbug.dev/566966051)`
 #    comment noting the future migration to `disable_build_flags`.
 #
-# 4. inlined_file_list_missing_lint_ifchange: when a list attribute (such as
+# 4. inlined_file_list_missing_ifttt: when a list attribute (such as
 #    `linkopts`) hardcodes entries from a local allowlist/symbol file that GN or
 #    a genrule reads from disk, the list must be guarded with `# LINT.IfChange`
 #    and `# LINT.ThenChange(<file>)` so the two copies cannot silently drift.
@@ -510,7 +510,7 @@ def check_inlined_file_lists(d, rel, text):
                 continue
             _emit(
                 findings,
-                "inlined_file_list_missing_lint_ifchange",
+                "inlined_file_list_missing_ifttt",
                 "WARNING",
                 rel,
                 start_idx + 1,

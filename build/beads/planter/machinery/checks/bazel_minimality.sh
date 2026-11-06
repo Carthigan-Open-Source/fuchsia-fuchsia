@@ -4384,7 +4384,7 @@ for rel_path, full_path in bazel_files:
                 )
             )
             if not has_then_change:
-                _emit(findings, "missing_lint_then_change_for_manifest_list", "error", rel_path, 1, f"'{rel_path}' inline-expands a file list that `{pkg_dir}/BUILD.gn` previously "
+                _emit(findings, "missing_ifttt_for_manifest_list", "error", rel_path, 1, f"'{rel_path}' inline-expands a file list that `{pkg_dir}/BUILD.gn` previously "
                         f"loaded via `read_file(\"{manifest_rel_pkg}\", \"json\")`, while "
                         f"'{manifest_repo_rel}' still exists without `# LINT.IfChange` / "
                         f"`# LINT.ThenChange({manifest_rel_pkg})`.", f"Wrap the expanded file list in '{rel_path}' with `# LINT.IfChange` and "

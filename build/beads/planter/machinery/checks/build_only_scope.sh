@@ -416,7 +416,7 @@ relocated_new_to_old, relocated_old_to_new = find_relocated_component_manifests(
 
 
 # Check whether an existing source file inside a migrated package only adds
-# LINT.IfChange / LINT.ThenChange comments (paired with BUILD.bazel/BUILD.gn)
+# `LINT.IfChange` / `LINT.ThenChange` comments (paired with BUILD.bazel/BUILD.gn)
 # and/or resolves a `_CLIPPY_WARN_PRODUCTION` lint (such as `redundant_clone`)
 # surfaced when `//build/config/rust/lints:clippy_warn_all` is applied to a
 # Bazel Rust test target.
@@ -869,7 +869,7 @@ def check_allowed_build_rule_infra_file(path: str):
                     f"'//{cur}' paired with newly added .bzl/.gni rule definitions."
                 )
             cur = os.path.dirname(cur)
-    # 2. Files linked via LINT.IfChange / LINT.ThenChange (outgoing or incoming) to another
+    # 2. Files linked via `LINT.IfChange` / `LINT.ThenChange`, outgoing or incoming, to another
     #    modified file in the same change (e.g., synchronized build-graph helper scripts).
     full_p = os.path.join(workdir, norm)
     cur_text = ""
