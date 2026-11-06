@@ -167,7 +167,10 @@ impl<'a, 'b> SocketRef for &'a mut BpfSockAddr<'a> {
 }
 
 // Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKADDR.
-struct SockAddrProgram(EbpfProgram<SockAddrProgram>);
+struct SockAddrProgram {
+    program: EbpfProgram<SockAddrProgram>,
+    handle: ProgramHandle,
+}
 
 impl EbpfProgramContext for SockAddrProgram {
     type RunContext<'a> = EbpfRunContextImpl<'a>;
@@ -204,7 +207,7 @@ impl SockAddrProgram {
         op: SockAddrOp,
     ) -> SockAddrProgramResult {
         let mut run_context = EbpfRunContextImpl::new(current_task);
-        let result = self.0.run_with_1_argument(&mut run_context, addr);
+        let result = self.program.run_with_1_argument(&mut run_context, addr);
         match op {
             // BPF_CGROUP_INET{4,6}_BIND programs encode optional flags in `result >> 1`
             // (`BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE`) and the allow/reject verdict in `result & 1`.
@@ -297,7 +300,10 @@ impl<'a> SocketRef for &'_ BpfSock<'a> {
 }
 
 // Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCK.
-struct SockProgram(EbpfProgram<SockProgram>);
+struct SockProgram {
+    program: EbpfProgram<SockProgram>,
+    handle: ProgramHandle,
+}
 
 impl EbpfProgramContext for SockProgram {
     type RunContext<'a> = EbpfRunContextImpl<'a>;
@@ -322,7 +328,7 @@ pub enum SockProgramResult {
 impl SockProgram {
     fn run<'a>(&self, current_task: &'a CurrentTask, sock: &'a BpfSock<'a>) -> SockProgramResult {
         let mut run_context = EbpfRunContextImpl::new(current_task);
-        if self.0.run_with_1_argument(&mut run_context, sock) == 0 {
+        if self.program.run_with_1_argument(&mut run_context, sock) == 0 {
             SockProgramResult::Block
         } else {
             SockProgramResult::Allow
@@ -420,7 +426,10 @@ mod internal {
 use internal::{BpfSockOpt, BpfSockOptWithValue};
 
 // Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKOPT.
-struct SockOptProgram(EbpfProgram<SockOptProgram>);
+struct SockOptProgram {
+    program: EbpfProgram<SockOptProgram>,
+    handle: ProgramHandle,
+}
 
 // RunContext for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKOPT.
 pub struct SockOptEbpfRunContextImpl<'a> {
@@ -504,11 +513,12 @@ impl SockOptProgram {
     fn run<'a>(&self, current_task: &'a CurrentTask, sockopt: &'a mut BpfSockOptWithValue) -> u64 {
         let sockopt_ptr = sockopt.as_ptr();
         let mut run_context = SockOptEbpfRunContextImpl::new(current_task, sockopt_ptr);
-        self.0.run_with_1_argument(&mut run_context, sockopt_ptr)
+        self.program.run_with_1_argument(&mut run_context, sockopt_ptr)
     }
 }
 
 type AttachedSockOptProgramCell = RcuLock<RcuArc<SockOptProgram>, EbpfStateLock>;
+type AttachedNetstackProgramCell = RcuLock<RcuArc<ProgramHandle>, EbpfStateLock>;
 
 #[derive(Default)]
 pub struct CgroupEbpfProgramSet {
@@ -524,6 +534,8 @@ pub struct CgroupEbpfProgramSet {
     sock_release: AttachedSockProgramCell,
     set_sockopt: AttachedSockOptProgramCell,
     get_sockopt: AttachedSockOptProgramCell,
+    inet_ingress: AttachedNetstackProgramCell,
+    inet_egress: AttachedNetstackProgramCell,
 }
 
 #[derive(Eq, PartialEq, Debug, Copy, Clone)]
@@ -579,6 +591,19 @@ impl CgroupEbpfProgramSet {
         match attach_type {
             AttachType::CgroupSetsockopt => Ok(&self.set_sockopt),
             AttachType::CgroupGetsockopt => Ok(&self.get_sockopt),
+            _ => error!(ENOTSUP),
+        }
+    }
+
+    fn get_netstack_program(
+        &self,
+        attach_type: AttachType,
+    ) -> Result<&AttachedNetstackProgramCell, Errno> {
+        assert!(attach_type.is_cgroup());
+
+        match attach_type {
+            AttachType::CgroupInetIngress => Ok(&self.inet_ingress),
+            AttachType::CgroupInetEgress => Ok(&self.inet_egress),
             _ => error!(ENOTSUP),
         }
     }
@@ -965,6 +990,53 @@ pub struct EbpfAttachments {
 }
 
 impl EbpfAttachments {
+    pub fn query_prog(
+        &self,
+        current_task: &CurrentTask,
+        target_fd: FdNumber,
+        attach_type: AttachType,
+    ) -> Result<Vec<u32>, Errno> {
+        check_root_cgroup_fd(current_task, target_fd)?;
+        let mut ids = Vec::new();
+
+        let location = match AttachLocation::try_from(attach_type) {
+            Ok(location) => location,
+            Err(e) if e == errno!(ENOTSUP) => {
+                // Return a fake program ID for stubbed attach types.
+                ids.push(1);
+                return Ok(ids);
+            }
+            Err(e) => return Err(e),
+        };
+        let program_type = attach_type.get_program_type();
+        match (location, program_type) {
+            (AttachLocation::Kernel, ProgramType::CgroupSockAddr) => {
+                if let Some(prog) = self.root_cgroup.get_sock_addr_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, ProgramType::CgroupSock) => {
+                if let Some(prog) = self.root_cgroup.get_sock_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, ProgramType::CgroupSockopt) => {
+                if let Some(prog) = self.root_cgroup.get_sock_opt_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, _) => {
+                unreachable!();
+            }
+            (AttachLocation::Netstack, _) => {
+                if let Some(prog) = self.root_cgroup.get_netstack_program(attach_type)?.upgrade() {
+                    ids.push(prog.id());
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn root_cgroup(&self) -> &CgroupEbpfProgramSet {
         &self.root_cgroup
     }
@@ -989,7 +1061,10 @@ impl EbpfAttachments {
             (AttachLocation::Kernel, ProgramType::CgroupSockAddr) => {
                 check_root_cgroup_fd(current_task, target_fd)?;
 
-                let linked_program = SockAddrProgram(program.link(attach_type.get_program_type())?);
+                let linked_program = SockAddrProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
                 self.root_cgroup
                     .get_sock_addr_program(attach_type)?
                     .lock()
@@ -1001,7 +1076,10 @@ impl EbpfAttachments {
             (AttachLocation::Kernel, ProgramType::CgroupSock) => {
                 check_root_cgroup_fd(current_task, target_fd)?;
 
-                let linked_program = SockProgram(program.link(attach_type.get_program_type())?);
+                let linked_program = SockProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
                 self.root_cgroup
                     .get_sock_program(attach_type)?
                     .lock()
@@ -1013,7 +1091,10 @@ impl EbpfAttachments {
             (AttachLocation::Kernel, ProgramType::CgroupSockopt) => {
                 check_root_cgroup_fd(current_task, target_fd)?;
 
-                let linked_program = SockOptProgram(program.link(attach_type.get_program_type())?);
+                let linked_program = SockOptProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
                 self.root_cgroup
                     .get_sock_opt_program(attach_type)?
                     .lock()
@@ -1028,7 +1109,12 @@ impl EbpfAttachments {
 
             (AttachLocation::Netstack, _) => {
                 check_root_cgroup_fd(current_task, target_fd)?;
-                self.attach_prog_in_netstack(attach_type, program)
+                self.attach_prog_in_netstack(attach_type, program.clone())?;
+                self.root_cgroup
+                    .get_netstack_program(attach_type)?
+                    .lock()
+                    .update(Some(Arc::new(program)));
+                Ok(SUCCESS)
             }
         }
     }
@@ -1087,7 +1173,10 @@ impl EbpfAttachments {
 
             (AttachLocation::Netstack, _) => {
                 check_root_cgroup_fd(current_task, target_fd)?;
-                self.detach_prog_in_netstack(attach_type)
+                let prog_cell = self.root_cgroup.get_netstack_program(attach_type)?.lock();
+                self.detach_prog_in_netstack(attach_type)?;
+                prog_cell.update(None);
+                Ok(SUCCESS)
             }
         }
     }
@@ -1348,11 +1437,17 @@ mod tests {
                 .expect("verify program");
             let linked =
                 link_program::<SockProgram>(&verified, vec![ringbuf_map, array_map]).expect("link");
+            let handle = make_cgroup_program(
+                current_task,
+                ProgramType::CgroupSock,
+                AttachType::CgroupInetSockCreate,
+                0,
+            );
             root_cgroup
                 .get_sock_program(AttachType::CgroupInetSockCreate)
                 .expect("get sock_create slot")
                 .lock()
-                .update(Some(Arc::new(SockProgram(linked))));
+                .update(Some(Arc::new(SockProgram { program: linked, handle })));
 
             assert_eq!(
                 root_cgroup.run_sock_prog(

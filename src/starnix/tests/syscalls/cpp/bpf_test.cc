@@ -2380,4 +2380,76 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST_F(BpfCgroupTest, QueryProg) {
+  // Load program
+  bpf_insn program[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = LoadProgram(program, sizeof(program) / sizeof(program[0]),
+                                       BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_BIND);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  // Attach program
+  AttachToRootCgroup(BPF_CGROUP_INET4_BIND, prog_fd.get());
+
+  // Query program
+  uint32_t prog_ids[4] = {};
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+  EXPECT_NE(prog_ids[0], 0u);
+
+  // Query program count with prog_cnt = 0 and prog_ids = NULL.
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 0;
+  attr.query.prog_ids = 0;
+
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+
+  // Querying without CAP_NET_ADMIN fails with EPERM.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+    EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  DetachFromRootCgroup(BPF_CGROUP_INET4_BIND);
+
+  // Query after detach returns 0 programs.
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 0u);
+
+  // Query netstack-attached cgroup skb program (BPF_CGROUP_INET_INGRESS).
+  auto skb_prog_fd = LoadCgroupSkbProgram(BPF_CGROUP_INET_INGRESS);
+  AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, skb_prog_fd.get());
+
+  memset(prog_ids, 0, sizeof(prog_ids));
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET_INGRESS;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+  EXPECT_NE(prog_ids[0], 0u);
+
+  DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+}
+
 }  // namespace
