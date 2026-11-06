@@ -2592,3 +2592,67 @@ TEST_F(FuseServerTest, CreateWriteAndReadWithValidEntry) {
     EXPECT_EQ(server->NonRootGetAttrCount(), 1u);
   }
 }
+
+TEST_F(FuseServerTest, ConcurrentLazyUnmountDuringLookupAndEscape) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string mount_dir = temp_dir.path() + "/mnt";
+  ASSERT_EQ(mkdir(mount_dir.c_str(), 0700), 0) << strerror(errno);
+
+  {
+    fbl::unique_fd probe_fd(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+    if (!probe_fd.is_valid() && (errno == ENOENT || errno == ENODEV)) {
+      GTEST_SKIP() << "/dev/fuse is not available";
+    }
+    ASSERT_TRUE(probe_fd.is_valid()) << strerror(errno);
+  }
+
+  struct stat stat_buffer = {};
+  ASSERT_EQ(stat(mount_dir.c_str(), &stat_buffer), 0) << strerror(errno);
+  const mode_t root_mode = stat_buffer.st_mode & S_IFMT;
+
+  std::atomic<bool> stop{false};
+  std::string probe_child = mount_dir + "/probe";
+  std::string probe_parent = mount_dir + "/..";
+
+  std::thread enter_thread([&]() {
+    struct stat st = {};
+    while (!stop.load(std::memory_order_relaxed)) {
+      stat(probe_child.c_str(), &st);
+    }
+  });
+  std::thread escape_thread([&]() {
+    struct stat st = {};
+    while (!stop.load(std::memory_order_relaxed)) {
+      stat(probe_parent.c_str(), &st);
+    }
+  });
+  auto cleanup_threads = fit::defer([&]() {
+    stop.store(true, std::memory_order_relaxed);
+    if (enter_thread.joinable()) {
+      enter_thread.join();
+    }
+    if (escape_thread.joinable()) {
+      escape_thread.join();
+    }
+  });
+
+  for (int i = 0; i < 32; ++i) {
+    fbl::unique_fd fuse_fd1(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+    ASSERT_TRUE(fuse_fd1.is_valid()) << strerror(errno);
+    std::string options1 = fxl::StringPrintf("fd=%i,rootmode=%o,user_id=%u,group_id=%u",
+                                             fuse_fd1.get(), root_mode, getuid(), getgid());
+    ASSERT_EQ(mount("fuse", mount_dir.c_str(), "fuse", 0, options1.c_str()), 0) << strerror(errno);
+    fuse_fd1.reset();
+
+    fbl::unique_fd fuse_fd2(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+    ASSERT_TRUE(fuse_fd2.is_valid()) << strerror(errno);
+    std::string options2 = fxl::StringPrintf("fd=%i,rootmode=%o,user_id=%u,group_id=%u",
+                                             fuse_fd2.get(), root_mode, getuid(), getgid());
+    ASSERT_EQ(mount("fuse", mount_dir.c_str(), "fuse", 0, options2.c_str()), 0) << strerror(errno);
+    fuse_fd2.reset();
+
+    // Detach both stacked mounts while lookup threads traverse enter_mount/escape_mount.
+    ASSERT_EQ(umount2(mount_dir.c_str(), MNT_DETACH), 0) << strerror(errno);
+    ASSERT_EQ(umount2(mount_dir.c_str(), MNT_DETACH), 0) << strerror(errno);
+  }
+}

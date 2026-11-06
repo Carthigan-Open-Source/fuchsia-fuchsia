@@ -22,6 +22,7 @@ use crate::vfs::{
 };
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
+use smallvec::SmallVec;
 use starnix_logging::log_warn;
 use starnix_sync::{LockDepMutex, LockGuarded, MountSubmountsLock, MountsLock, NamespaceFlagsLock};
 use starnix_uapi::arc_key::{ArcKey, PtrKey, WeakKey};
@@ -37,6 +38,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::vfs::{FdEvents, ResolveFlags};
 use starnix_uapi::{NAME_MAX, errno, error};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -117,7 +119,8 @@ impl Namespace {
         // Collect the list of mountpoints that leads to this node's mount
         let mut mountpoints = vec![];
         let mut mount = node.mount.clone();
-        while let Some(mountpoint) = mount.as_ref().and_then(|m| m.mountpoint()) {
+        while let Some(mountpoint) = mount.as_ref().and_then(|m| m.mountpoint_locked(mounts_guard))
+        {
             mountpoints.push(mountpoint.entry);
             let prev = std::mem::replace(&mut mount, mountpoint.mount);
             mounts_guard.defer_drop(prev);
@@ -180,10 +183,12 @@ impl Namespace {
             return error!(EINVAL);
         }
 
-        let current_root_mountpoint =
-            mounts_guard.defer_drop(current_root_mount.mountpoint().ok_or_else(|| errno!(EINVAL))?);
-        let new_root_mountpoint =
-            mounts_guard.defer_drop(new_root_mount.mountpoint().ok_or_else(|| errno!(EINVAL))?);
+        let current_root_mountpoint = mounts_guard.defer_drop(
+            current_root_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EINVAL))?,
+        );
+        let new_root_mountpoint = mounts_guard.defer_drop(
+            new_root_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EINVAL))?,
+        );
 
         // Retain mounts and mountpoint entries so that any drops triggered by
         // unlinking or reparenting under `mounts_guard` are deferred until after
@@ -663,7 +668,8 @@ impl Mount {
             return error!(EINVAL);
         }
 
-        let source_mountpoint = source_mount.mountpoint().ok_or_else(|| errno!(EIO))?;
+        let source_mountpoint =
+            source_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EIO))?;
         let source_mountpoint = mounts_guard.defer_drop(source_mountpoint);
         let source_parent = mounts_guard.retain(
             source_mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount"),
@@ -824,7 +830,7 @@ impl Mount {
             }
         }
 
-        let mountpoint = self.mountpoint().ok_or_else(|| errno!(EINVAL))?;
+        let mountpoint = self.mountpoint_locked(mounts_guard).ok_or_else(|| errno!(EINVAL))?;
         let mountpoint = mounts_guard.defer_drop(mountpoint);
         let parent_mount = mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount");
         parent_mount.remove_submount(mounts_guard, &mountpoint.mount_hash_key())
@@ -869,10 +875,32 @@ impl Mount {
 
     /// [`NamespaceNode`] on which this [`Mount`] is mounted.
     pub fn mountpoint(&self) -> Option<NamespaceNode> {
+        let mut deferred_mounts = SmallVec::new();
+        self.mountpoint_defer_drop(&mut deferred_mounts)
+    }
+
+    fn mountpoint_locked(&self, mounts_guard: &MountsWriteToken) -> Option<NamespaceNode> {
+        let mut deferred_mounts = SmallVec::new();
+        let mountpoint = self.mountpoint_defer_drop(&mut deferred_mounts);
+        if !deferred_mounts.is_empty() {
+            mounts_guard.defer_drop(deferred_mounts);
+        }
+        mountpoint
+    }
+
+    fn mountpoint_defer_drop(
+        &self,
+        deferred_mounts: &mut SmallVec<[MountHandle; 2]>,
+    ) -> Option<NamespaceNode> {
         let scope = RcuReadScope::new();
         match self.relations.mountpoint(&scope) {
             MountpointState::Attached { parent, entry } => {
-                Some(NamespaceNode::new(parent.upgrade()?, entry.upgrade()?))
+                let parent = parent.upgrade()?;
+                let Some(entry) = entry.upgrade() else {
+                    deferred_mounts.push(parent);
+                    return None;
+                };
+                Some(NamespaceNode::new(parent, entry))
             }
             MountpointState::Root | MountpointState::Detached => None,
         }
@@ -1912,7 +1940,8 @@ impl NamespaceNode {
             if let Some(submount) =
                 mount.relations.get_submount(&RcuReadScope::new(), &PtrKey::from(&self.entry))
             {
-                return Some(submount.root());
+                let root = Arc::clone(&submount.root);
+                return Some(NamespaceNode::new(submount, root));
             }
         }
         None
@@ -1932,15 +1961,29 @@ impl NamespaceNode {
         if !self.entry.has_mounts() {
             return self;
         }
-        // While the child is a mountpoint, replace child with the mount's root.
+        // Defer dropping any intermediate or retried `NamespaceNode` until after `read_seq`
+        // finishes, since dropping the last `Arc<Mount>` invokes `FileSystemOps::unmount` (which
+        // may acquire locks ordered before `MountsLevel`, such as `FuseConnectionStateLock`) and
+        // dropping the last `Arc<DirEntry>` runs `DirEntry::drop`, which calls
+        // `parent.internal_remove_child(self)` and acquires `parent.children.write()`
+        // (`DirEntryChildrenLevel` / `FuseDirEntryChildrenLevel`).
         let kernel = self.entry.node.fs().kernel.upgrade().expect("kernel");
+        let deferred_nodes = RefCell::new(SmallVec::<[NamespaceNode; 4]>::new());
+        let result = RefCell::new(None);
         kernel.mounts_lock.read_seq(|| {
+            let mut nodes = deferred_nodes.borrow_mut();
+            if let Some(prev) = result.borrow_mut().take() {
+                nodes.push(prev);
+            }
+            // While the child is a mountpoint, replace child with the mount's root.
             let mut inner = self.clone();
             while let Some(inner_root) = inner.enter_one_mount() {
-                inner = inner_root;
+                nodes.push(std::mem::replace(&mut inner, inner_root));
             }
-            inner
-        })
+            *result.borrow_mut() = Some(inner);
+        });
+        drop(deferred_nodes);
+        result.into_inner().expect("read_seq sets result")
     }
 
     /// If this is a mount point, return the root of the mount. Otherwise return self.
@@ -1948,11 +1991,11 @@ impl NamespaceNode {
     /// This function traverses multiple mounts if there are mounts layered on top of each other.
     /// It requires the caller to hold the mounts write lock (proved by `MountsWriteToken`),
     /// unlike `enter_mount` which uses a sequence lock for reading.
-    fn enter_mount_locked(&self, _mounts_guard: &MountsWriteToken) -> NamespaceNode {
+    fn enter_mount_locked(&self, mounts_guard: &MountsWriteToken) -> NamespaceNode {
         // While the child is a mountpoint, replace child with the mount's root.
         let mut inner = self.clone();
         while let Some(inner_root) = inner.enter_one_mount() {
-            inner = inner_root;
+            drop(mounts_guard.defer_drop(std::mem::replace(&mut inner, inner_root)));
         }
         inner
     }
@@ -1963,13 +2006,24 @@ impl NamespaceNode {
     /// the mount, but then return the parent of the mount point instead of the mount point.
     fn escape_mount(&self) -> NamespaceNode {
         let kernel = self.entry.node.fs().kernel.upgrade().expect("kernel");
+        let deferred_nodes = RefCell::new(SmallVec::<[NamespaceNode; 4]>::new());
+        let deferred_mounts = RefCell::new(SmallVec::<[MountHandle; 2]>::new());
+        let result = RefCell::new(None);
         kernel.mounts_lock.read_seq(|| {
-            let mut mountpoint_or_self = self.clone();
-            while let Some(mountpoint) = mountpoint_or_self.mountpoint() {
-                mountpoint_or_self = mountpoint;
+            let mut nodes = deferred_nodes.borrow_mut();
+            let mut mounts = deferred_mounts.borrow_mut();
+            if let Some(prev) = result.borrow_mut().take() {
+                nodes.push(prev);
             }
-            mountpoint_or_self
-        })
+            let mut mountpoint_or_self = self.clone();
+            while let Some(mountpoint) = mountpoint_or_self.mountpoint(&mut mounts) {
+                nodes.push(std::mem::replace(&mut mountpoint_or_self, mountpoint));
+            }
+            *result.borrow_mut() = Some(mountpoint_or_self);
+        });
+        drop(deferred_nodes);
+        drop(deferred_mounts);
+        result.into_inner().expect("read_seq sets result")
     }
 
     /// If this node is the root of a mount, return it. Otherwise EINVAL.
@@ -1986,8 +2040,11 @@ impl NamespaceNode {
     ///
     /// If this node is mounted in another node, this function returns the node
     /// at which this node is mounted. Otherwise, returns None.
-    fn mountpoint(&self) -> Option<NamespaceNode> {
-        self.mount_if_root().ok()?.mountpoint()
+    fn mountpoint(
+        &self,
+        deferred_mounts: &mut SmallVec<[MountHandle; 2]>,
+    ) -> Option<NamespaceNode> {
+        self.mount_if_root().ok()?.mountpoint_defer_drop(deferred_mounts)
     }
 
     /// The path from the filesystem root to this node.
