@@ -847,14 +847,14 @@ impl BytesFileOps for DropCachesFile {
                 "/proc/sys/vm/drop_caches pagecache"
             ),
             // 2: Frees dentries and inodes (and underlying VMO page cache).
-            2 => current_task.kernel().mounts.drop_caches(),
+            2 => current_task.kernel().mounts.drop_caches(current_task),
             // 3: Frees page cache, dentries, and inodes.
             3 => {
                 track_stub!(
                     TODO("https://fxbug.dev/322874299"),
                     "/proc/sys/vm/drop_caches pagecache"
                 );
-                current_task.kernel().mounts.drop_caches();
+                current_task.kernel().mounts.drop_caches(current_task);
             }
             // 4: Suppresses informational kernel logging of drop_caches; this
             // is a no-op in Starnix.

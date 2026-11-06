@@ -2425,12 +2425,19 @@ impl Mounts {
         Ok(())
     }
 
-    pub fn drop_caches(&self) {
+    /// Drops cached directory entries and backend caches across all mounted filesystems.
+    ///
+    /// Callers must not hold VFS directory, cache, or mount locks, as triggering delayed releases
+    /// can execute deferred cleanups that acquire subsystem locks.
+    pub fn drop_caches(&self, current_task: &CurrentTask) {
         let filesystems = self.unique_filesystems();
         // First purge all directory entry caches so that stacked filesystems (like OverlayFs)
         // drop references to underlying DirEntries/FsNodes before backend caches are cleared.
         for fs in &filesystems {
             fs.purge_dcache();
+            // Drain delayed releases per filesystem so evicted FsNodes drop before backend
+            // caches are cleared without accumulating a large queue across all filesystems.
+            current_task.trigger_delayed_releaser();
         }
         for fs in &filesystems {
             fs.drop_backend_caches();
@@ -2494,17 +2501,25 @@ impl Drop for Submount {
 #[cfg(test)]
 mod test {
     use crate::fs::tmpfs::TmpFs;
+    use crate::task::CurrentTask;
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::namespace::DeviceId;
     use crate::vfs::{
-        CallbackSymlinkNode, DirectoryMode, FsNodeInfo, LookupContext, MountInfo, Namespace,
-        NamespaceNode, RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WhatToMount,
+        CacheConfig, CacheMode, CallbackSymlinkNode, DirEntry, DirectoryMode, FileOps, FileSystem,
+        FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
+        LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags,
+        SymlinkMode, SymlinkTarget, UnlinkKind, WhatToMount, fs_node_impl_dir_readonly,
     };
+    use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
+    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
-    use starnix_uapi::{errno, mode};
+    use starnix_uapi::{errno, error, mode, statfs};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[::fuchsia::test]
     async fn test_namespace() {
@@ -2964,6 +2979,134 @@ mod test {
                 kernel.mounts.mounts.lock().get(&PtrKey::from(&foo_dir.entry)).unwrap().len(),
                 1
             );
+        })
+        .await;
+    }
+
+    #[derive(Clone, Default)]
+    struct DropCachesTestFs {
+        live_nodes: Arc<AtomicUsize>,
+        live_at_drop_caches: Arc<AtomicUsize>,
+    }
+
+    impl FileSystemOps for DropCachesTestFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(0))
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "drop_caches_test_fs".into()
+        }
+
+        fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
+            self.live_at_drop_caches
+                .store(self.live_nodes.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl FsNodeOps for DropCachesTestFs {
+        fs_node_impl_dir_readonly!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(MemoryDirectoryFile::new()))
+        }
+
+        fn lookup(
+            &self,
+            entry: &DirEntry,
+            _current_task: &CurrentTask,
+            name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            if name != "cached_file" {
+                return error!(ENOENT);
+            }
+            self.live_nodes.fetch_add(1, Ordering::SeqCst);
+            Ok(entry.node.fs().create_node_and_allocate_node_id(
+                self.clone(),
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            ))
+        }
+
+        fn forget(
+            self: Box<Self>,
+            _current_task: &CurrentTask,
+            info: FsNodeInfo,
+        ) -> Result<(), Errno> {
+            if info.mode.is_reg() {
+                assert!(self.live_nodes.fetch_sub(1, Ordering::SeqCst) > 0);
+            }
+            Ok(())
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_caches_flushes_delayed_releaser_before_backend() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _mnt_node = root_fs.root().create_dir(&current_task, "mnt".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            let ops = DropCachesTestFs {
+                live_nodes: Arc::new(AtomicUsize::new(0)),
+                live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+            };
+            let test_fs = FileSystem::new(
+                &kernel,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                ops.clone(),
+                FileSystemOptions::default(),
+            )
+            .unwrap();
+            let root_ino = test_fs.allocate_ino();
+            test_fs.create_root(root_ino, ops.clone());
+            let weak_fs = Arc::downgrade(&test_fs);
+
+            let mnt_dir = ns
+                .root()
+                .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                .unwrap();
+            mnt_dir.mount(WhatToMount::Fs(test_fs), MountpointFlags::empty()).unwrap();
+            drop(mnt_dir);
+
+            {
+                let mounted_mnt = ns
+                    .root()
+                    .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                    .unwrap();
+                let _cached_child = mounted_mnt
+                    .lookup_child(
+                        &current_task,
+                        &mut LookupContext::default(),
+                        "cached_file".into(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 1);
+
+            kernel.mounts.drop_caches(&current_task);
+
+            assert_eq!(ops.live_at_drop_caches.load(Ordering::SeqCst), 0);
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+
+            // Unmounting and draining delayed releases destroys the root directory node without
+            // underflowing `live_nodes`.
+            {
+                let mounted_mnt = ns
+                    .root()
+                    .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                    .unwrap();
+                mounted_mnt.unmount(UnmountFlags::empty()).unwrap();
+            }
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_fs.strong_count(), 0);
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
         })
         .await;
     }
