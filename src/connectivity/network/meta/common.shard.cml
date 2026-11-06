@@ -227,7 +227,10 @@
         {
             config: "fuchsia.connectivity.RedactNetworkIdentifiers",
             from: "parent",
-            to: "#netstack",
+            to: [
+                "#netcfg",
+                "#netstack",
+            ],
             availability: "same_as_target",
         },
         {

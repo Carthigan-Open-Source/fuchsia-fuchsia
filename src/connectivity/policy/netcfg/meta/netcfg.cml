@@ -63,6 +63,25 @@
             rights: [ "r*" ],
             path: "/netcfg-config",
         },
+        {
+            // Whether to hash MAC addresses in logs and Inspect. Defaults to true
+            // (fail closed) so that a product or realm that does not route this
+            // capability never logs raw identifiers; assembly routes `false`
+            // explicitly on eng builds.
+            config: "fuchsia.connectivity.RedactNetworkIdentifiers",
+            key: "redact_network_identifiers",
+            type: "bool",
+            availability: "transitional",
+            default: true,
+        },
+        {
+            // Per-boot salt used when redact_network_identifiers is true.
+            // TODO(https://fxbug.dev/576752502): Remove this dependency once the
+            // salt is provided at startup.
+            protocol: "fuchsia.diagnostics.SaltProvider",
+            from: "parent/diagnostics",
+            availability: "optional",
+        },
     ],
     expose: [
         {

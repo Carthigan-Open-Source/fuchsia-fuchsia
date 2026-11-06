@@ -3681,6 +3681,18 @@ pub async fn run() -> Result<(), anyhow::Error> {
         diagnostics_log::PublishOptions::default().minimum_severity(*min_severity),
     )?;
 
+    // Enable redaction of MAC addresses in logs and Inspect before anything
+    // else can log them. `enable()` installs masking synchronously; the
+    // returned future fetches the per-boot salt and is awaited before netcfg
+    // starts so that the identifiers it logs are hashed rather than masked.
+    // TODO(https://fxbug.dev/576752502): Initialize the redactor synchronously
+    // once the salt is provided at startup.
+    let netcfg_structured_config::Config { redact_network_identifiers } =
+        netcfg_structured_config::Config::take_from_startup_handle();
+    if redact_network_identifiers {
+        redactor_client::enable().await;
+    }
+
     info!("starting");
     debug!("starting with options = {:?}", opt);
 
