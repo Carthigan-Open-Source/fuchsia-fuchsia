@@ -38,6 +38,20 @@ fx_test_environment(
     visibility = ["//visibility:public"],
 )
 
+# An AEMU environment with external internet access. Only AEMU on x64 is
+# supported and tested so far. Internet access is strictly opt-in, so this isn't
+# public: new users are reviewed here.
+fx_test_environment(
+    name = "aemu_internet_env",
+    allow_internet = True,
+    dimensions = {"device_type": device_types.aemu},
+    emulator = {"name": "internet"},
+    visibility = [
+        "//src/tests/emulator_internet:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
 fx_test_environment(
     name = "astro_env",
     dimensions = {"device_type": device_types.astro},

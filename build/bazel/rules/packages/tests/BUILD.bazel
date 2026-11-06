@@ -233,6 +233,35 @@ verify_fx_test_environments(
     test = ":example_test_with_custom_environments",
 )
 
+# `allow_internet` is emitted in the emulator config.
+fx_test_environment(
+    name = "example_internet_env",
+    allow_internet = True,
+    dimensions = {"device_type": device_types.aemu},
+    emulator = {"name": "internet"},
+)
+
+fx_test(
+    name = "example_test_with_internet_environment",
+    environments = [":example_internet_env"],
+    package = ":example_test_package",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_test_with_internet_environment",
+    testonly = True,
+    expected_environments = [
+        {
+            "dimensions": {"device_type": device_types.aemu},
+            "emulator": {
+                "allow_internet": True,
+                "name": "internet",
+            },
+        },
+    ],
+    test = ":example_test_with_internet_environment",
+)
+
 # Environments are labels, so they can be chosen with `select()`.
 fx_test(
     name = "example_test_with_selected_environments",
@@ -414,12 +443,14 @@ filegroup(
         ":example_test",
         ":example_test_with_custom_environments",
         ":example_test_with_environments",
+        ":example_test_with_internet_environment",
         ":example_test_with_selected_environments",
         ":fx_test_validation_tests",
         ":verify_example_build_only_test",
         ":verify_example_test_default_environments",
         ":verify_example_test_with_custom_environments",
         ":verify_example_test_with_environments",
+        ":verify_example_test_with_internet_environment",
         ":verify_example_test_with_selected_environments",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],

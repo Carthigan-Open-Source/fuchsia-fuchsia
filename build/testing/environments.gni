@@ -60,6 +60,19 @@ _all_named_fuchsia_envs += [
   },
 ]
 
+# An AEMU environment with external internet access enabled, mirrored by
+# `aemu_internet_env` in //build/testing/environments/BUILD.bazel. Only AEMU on
+# x64 is supported and tested so far, so there are no equivalents for other
+# emulators yet. Deliberately not added to `_all_named_fuchsia_envs` so that
+# internet access is strictly opt-in for tests that explicitly request it.
+aemu_internet_env = {
+  forward_variables_from(aemu_env, "*")
+  emulator = {
+    name = "internet"
+    allow_internet = true
+  }
+}
+
 astro_env = {
   dimensions = {
     device_type = device_types.astro
@@ -536,23 +549,6 @@ if (target_cpu == "x64") {
       env = crosvm_env
     },
   ]
-}
-
-# An AEMU environment with external internet access enabled. Only AEMU on x64
-# is supported and tested so far, so there are no equivalents for other
-# emulators yet. Deliberately not added to `_all_named_fuchsia_envs` so that
-# internet access is strictly opt-in for tests that explicitly request it.
-#
-# This is kept outside the `environments` LINT block because it has no
-# Bazel equivalent in //build/testing/environments/BUILD.bazel:
-# `fx_test_environment` only supports string-valued `emulator` fields, and no
-# Bazel test needs internet access yet.
-aemu_internet_env = {
-  forward_variables_from(aemu_env, "*")
-  emulator = {
-    name = "internet"
-    allow_internet = true
-  }
 }
 
 with_display_envs = [
