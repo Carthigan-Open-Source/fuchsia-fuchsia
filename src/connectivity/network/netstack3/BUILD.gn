@@ -295,14 +295,7 @@ fuchsia_component("component") {
   cm_label = ":component_manifest"
   component_name = "netstack3"
   deps = [ ":bin" ]
-  visibility = [
-    ":*",
-
-    # TODO(https://fxbug.dev/581840882): Remove once vendor/google and
-    # third_party/crashpad migrate to Netstack3 subpackages.
-    "//third_party/crashpad/*",
-    "//vendor/google/*",
-  ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_package("netstack3") {
@@ -335,29 +328,7 @@ template("ns3_test_component") {
     forward_variables_from(invoker, [ "deps" ])
     cm_label = ":${_manifest_target}"
     testonly = true
-    visibility = [
-      ":*",
-
-      # TODO(https://fxbug.dev/581840882): Remove once all callers migrate to
-      # Netstack3 subpackages.
-      "//src/chromium/web_runner_tests:*",
-      "//src/connectivity/network/testing/netemul/configurable-netstack:*",
-      "//src/developer/remote-control:*",
-      "//src/graphics/bin/agis:*",
-      "//src/lib/fuchsia-async:*",
-      "//src/lib/testing/fuchsia-hyper-test-support:*",
-      "//src/microfuchsia/tee/tests/rpc/inet:*",
-      "//src/security/*",
-      "//src/starnix/tests:*",
-      "//src/sys/pkg/tests/pkg-resolver:*",
-      "//src/sys/pkg/tests/pkgctl:*",
-      "//src/sys/time/timekeeper:*",
-      "//src/testing/sl4f/proxy:*",
-      "//src/ui/*",
-      "//third_party/boringssl:*",
-      "//third_party/crashpad/*",
-      "//vendor/google/*",
-    ]
+    visibility = [ ":*" ]
   }
 }
 
