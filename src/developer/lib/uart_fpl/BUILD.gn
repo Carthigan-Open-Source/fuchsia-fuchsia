@@ -57,6 +57,7 @@ rustc_library("uart_fpl") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/developer/ffx/tests/uart:*",
     "//src/developer/ffx/tools/uart:*",
     "//src/developer/ffx/tools/uart_driver/impl:*",
     "//src/developer/lib:*",

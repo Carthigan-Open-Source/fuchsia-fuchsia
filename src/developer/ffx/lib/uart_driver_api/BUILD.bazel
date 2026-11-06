@@ -20,6 +20,7 @@ rustc_library(
     visibility = [
         "//src/developer/ffx/lib/discovery:__pkg__",
         "//src/developer/ffx/lib/target:__pkg__",
+        "//src/developer/ffx/tests/uart:__pkg__",
         "//src/developer/ffx/tools/uart:__pkg__",
         "//src/developer/ffx/tools/uart_driver:__subpackages__",
     ],

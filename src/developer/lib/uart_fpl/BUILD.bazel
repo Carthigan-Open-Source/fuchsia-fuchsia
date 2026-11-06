@@ -22,6 +22,7 @@ rustc_library(
     ],
     edition = "2024",
     visibility = [
+        "//src/developer/ffx/tests/uart:__pkg__",
         "//src/developer/ffx/tools/uart:__pkg__",
         "//src/developer/ffx/tools/uart_driver/impl:__pkg__",
         "//src/developer/lib:__pkg__",
