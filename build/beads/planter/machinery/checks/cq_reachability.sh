@@ -5244,6 +5244,22 @@ for td in target_dirs:
                     anc_pkg, anc_suite
                 )
                 in_anc_suite = t_name in anc_expanded
+            bad_anc_ref = next(
+                (
+                    f_name
+                    for f_name in anc_raw_found
+                    if (
+                        (f_name == t_name and t_name not in suites)
+                        or (
+                            f_name in suites
+                            and f_name not in ("tests", "host_tests")
+                            and t_name in members(f_name, set())
+                        )
+                    )
+                    and f"//{td}:{f_name}" not in base_bazel_src_of(anc_pkg)
+                ),
+                None,
+            )
             local_entries = [e for e in entries if e[0] == gn_rel]
             if not in_anc_suite:
                 handled_local_ancestor_suite = True
@@ -5264,6 +5280,35 @@ for td in target_dirs:
                 findings.append({
                     "source": "cq_reachability",
                     "category": "bypassed_ancestor_test_suite",
+                    "severity": "error",
+                    "file": bazel_rel,
+                    "line": lineno,
+                    "message": msg_text,
+                    "remediation": rem_text,
+                })
+            elif bad_anc_ref is not None:
+                handled_local_ancestor_suite = True
+                anc_bz_rel = os.path.join(anc_pkg, "BUILD.bazel")
+                bad_ref_kind = (
+                    "private sub-suite"
+                    if bad_anc_ref in suites
+                    else "individual test target"
+                )
+                msg_text = (
+                    f"Aggregation `test_suite()` `//{anc_pkg}:{anc_suite}` in '{anc_bz_rel}' "
+                    f"references {bad_ref_kind} `\"//{td}:{bad_anc_ref}\"` directly "
+                    f"instead of a package `test_suite()` (`\"//{td}:{pkg_suite_name}\"`)."
+                )
+                rem_text = (
+                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"as the first target in '{bazel_rel}', omit `visibility` on "
+                    f"`:{bad_anc_ref}`, and replace `\"//{td}:{bad_anc_ref}\"` with "
+                    f"`\"//{td}:{pkg_suite_name}\"` in `test_suite(name = "
+                    f"\"{anc_suite}\")` in '{anc_bz_rel}'."
+                )
+                findings.append({
+                    "source": "cq_reachability",
+                    "category": "direct_leaf_test_in_ancestor_suite",
                     "severity": "error",
                     "file": bazel_rel,
                     "line": lineno,
@@ -5333,6 +5378,46 @@ for td in target_dirs:
                 f"`bazel_test_suite(\"{local_suite_name}\")` (plus "
                 f"`\":{local_suite_name}\"` from `group(\"tests\")` and any unused "
                 f"`//build/bazel/bazel_test_suite.gni` import) from '{gn_rel}'."
+            )
+            findings.append({
+                "source": "cq_reachability",
+                "category": "bypassed_ancestor_test_suite",
+                "severity": "error",
+                "file": bazel_rel,
+                "line": lineno,
+                "message": msg_text,
+                "remediation": rem_text,
+            })
+        elif (
+            not had_base_local_suite
+            and any(e[0] == gn_rel for e in entries)
+            and not any(v and any(m is None for m in v) for v in suites.values())
+        ):
+            handled_local_ancestor_suite = True
+            local_suite_name = next(e[1] for e in entries if e[0] == gn_rel)
+            msg_text = (
+                f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is exported "
+                f"via a per-package `bazel_test_suite(\"{local_suite_name}\")` in "
+                f"'{gn_rel}'; individual packages must never define a per-package "
+                f"`bazel_test_suite()` in `BUILD.gn`."
+            )
+            rem_text = (
+                f"Remove `bazel_test_suite(\"{local_suite_name}\")` (plus "
+                f"`\":{local_suite_name}\"` from `group(\"tests\")` and any unused "
+                f"`//build/bazel/bazel_test_suite.gni` import) from '{gn_rel}' and "
+                f"define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` as the "
+                f"first target in '{bazel_rel}' (omitting `visibility` on `:{t_name}` "
+                f"and on the package `test_suite()` until the aggregation package is "
+                f"known). Because no existing aggregation `test_suite()` was found "
+                f"automatically for `//{td}`, do not guess or invent an aggregation "
+                f"directory: report the resulting unexported test finding in "
+                f"`CoderReport.disputed_findings` (`source: \"cq_reachability\"`, "
+                f"`category: \"unexported_bazel_test\"`, `file: \"{bazel_rel}\"`) and "
+                f"`summary` asking the reviewer which aggregation `test_suite()` (or "
+                f"where a new one, with a matching `bazel_test_suite` in that "
+                f"directory's `BUILD.gn`, should be added if none exists) the package's "
+                f"`test_suite()`(s) should be added to, suggesting asking the Build "
+                f"team if they do not know."
             )
             findings.append({
                 "source": "cq_reachability",

@@ -1679,7 +1679,7 @@ for rel_path in sorted(candidate_files):
                     ),
                     f"Remove '{val}' from visibility and re-run fx bazel2gn.",
                 )
-            elif val == "//:__subpackages__" and is_test_rule and not target_rdeps and not has_macro_injected_rdeps:
+            elif val == "//:__subpackages__" and is_test_rule and not has_macro_injected_rdeps:
                 emit_finding(
                     "overbroad_test_target_visibility",
                     "error",
@@ -1745,6 +1745,25 @@ for rel_path in sorted(candidate_files):
 
                 if m_sub:
                     prefix = m_sub.group(1).strip("/")
+                    if is_test_rule and not has_macro_injected_rdeps:
+                        emit_finding(
+                            "overbroad_subpackages_visibility",
+                            "error",
+                            rel_path,
+                            lineno,
+                            (
+                                f"Test target '{target_name}' ({func_name}) uses subpackage wildcard '{val}'; "
+                                "individual test targets must omit 'visibility' (package-private), and package "
+                                "test_suite() targets must use package-specific visibility (e.g. "
+                                f'["//{prefix}:__pkg__"]), never \':__subpackages__\'.'
+                            ),
+                            (
+                                f"Replace '{val}' on '{target_name}' with {json.dumps(narrow_vis) if narrow_vis else f'[\"//{prefix}:__pkg__\"]'}."
+                                if is_exposable_test_suite
+                                else f"Omit 'visibility' on '{target_name}' (default package-private) and expose a package test_suite(name = \"tests\" | \"host_tests\", visibility = [\"//{prefix}:__pkg__\"]) instead."
+                            ),
+                        )
+                        continue
                     if prefix == rl.VG_ROOT:
                         has_vg_rdep = any(
                             r == rl.VG_ROOT or r.startswith(rl.VG_ROOT + "/") for r in target_rdeps

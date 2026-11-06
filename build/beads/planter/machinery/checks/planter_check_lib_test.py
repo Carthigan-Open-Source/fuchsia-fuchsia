@@ -1341,6 +1341,136 @@ rustc_library(
             ]
             self.assertFalse(is_disp(sample_findings[2], sample_with_unrelated))
 
+    def test_test_suite_layout_sibling_aggregation(self):
+        layout_sh = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "test_suite_layout.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            def write(rel, content):
+                p = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(textwrap.dedent(content))
+
+            write(
+                "src/foo/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ "tests" ]
+                }
+                """,
+            )
+            write(
+                "src/foo/bar/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                    visibility = ["//src/foo/tests:__pkg__"],
+                )
+
+                rustc_test(
+                    name = "bar_test",
+                )
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+
+            # Dedicated sibling-aggregating package in src/foo/tests is valid.
+            write(
+                "src/foo/tests/BUILD.gn",
+                """
+                import("//build/bazel/bazel_test_suite.gni")
+
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//src/foo/tests:tests" ]
+                }
+
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            write(
+                "src/foo/tests/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = ["//src/foo/bar:tests"],
+                )
+                """,
+            )
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/foo/tests"
+            env["PLANTER_TARGET_DIRS"] = "src/foo/tests"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            out = json.loads(
+                subprocess.check_output([layout_sh], env=env, text=True)
+            )
+            self.assertEqual(out, [])
+
+            # Leaf suite-only BUILD.gn (no cross-package aggregation) is rejected.
+            write(
+                "src/foo/leaf/BUILD.gn",
+                """
+                import("//build/bazel/bazel_test_suite.gni")
+
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//src/foo/leaf:tests" ]
+                }
+
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            write(
+                "src/foo/leaf/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                )
+
+                rustc_test(
+                    name = "leaf_test",
+                )
+                """,
+            )
+            env_leaf = dict(env)
+            env_leaf["PLANTER_TARGET_DIR"] = "src/foo/leaf"
+            env_leaf["PLANTER_TARGET_DIRS"] = "src/foo/leaf"
+            leaf_out = json.loads(
+                subprocess.check_output([layout_sh], env=env_leaf, text=True)
+            )
+            leaf_cats = {f.get("category") for f in leaf_out}
+            self.assertIn("per_package_bazel_test_suite", leaf_cats)
+            self.assertIn("bazel_test_suite_only_build_gn", leaf_cats)
+
 
 if __name__ == "__main__":
     unittest.main()

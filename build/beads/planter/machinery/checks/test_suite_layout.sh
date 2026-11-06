@@ -5,20 +5,25 @@
 
 set -euo pipefail
 
-# Checks where the change hooks Bazel tests into the GN test graph, per
-# docs/development/build/bazel_concepts/tests.md; only additions since
+# Checks where the change hooks Bazel tests into the two-tier test_suite()
+# and GN test graph, per docs/development/build/bazel_concepts/tests.md and
+# docs/development/languages/bazel/style/tests.md; only additions since
 # $PLANTER_CHANGE_BASE count:
-# 1. per_package_bazel_test_suite: a BUILD.gn gets a new bazel_test_suite()
-#    listing individual tests while an ancestor area test_suite() of the same
-#    kind already covers the directory.
-# 2. bazel_test_suite_only_build_gn: a leaf BUILD.gn ends up holding only
-#    imports, bazel_test_suite()s, and a group("tests") of them while an
-#    ancestor area suite or non-umbrella ancestor BUILD.gn group("tests")
-#    boundary exists.
-# 3. nested_test_suite: a Bazel test_suite(tests) or GN bazel_test_suite()
-#    gains a cross-package test_suite() entry (same-file sub-suites are fine).
-# 4. implicit_test_suite: a newly added Bazel test_suite() omits an explicit
-#    non-empty tests list.
+# 1. per_package_bazel_test_suite: a non-aggregation leaf package BUILD.gn
+#    defines a new bazel_test_suite() instead of wiring through an area
+#    aggregation test_suite().
+# 2. bazel_test_suite_only_build_gn: a non-aggregation leaf BUILD.gn ends up
+#    holding only imports, bazel_test_suite()s, and a group("tests") of them.
+# 3. nested_test_suite: an aggregation test_suite() references a cross-package
+#    individual *_test target or private sub-suite directly instead of an
+#    exposed package test_suite() (//<pkg>:tests or //<pkg>:host_tests), a
+#    package with local tests mixes cross-package references into its
+#    test_suite(), or a GN bazel_test_suite() references a cross-package target.
+# 4. implicit_test_suite: a Bazel test_suite() omits `tests` or sets `tests = []`
+#    in a file with multiple test_suite() targets or both host and target tests.
+# 5. missing_bazel2gn_skip_on_test_suite: a dual-build package (BUILD.gn has
+#    ## BAZEL2GN SENTINEL) defines a test_suite() in BUILD.bazel without
+#    `# @bazel2gn:skip`.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -221,15 +226,76 @@ def list_strings(node):
     return []
 
 
-def parse_bazel_suites_from_src(src_text, rel_path=""):
-    """Return {suite_name: (lineno, tests_list_or_None)} for test_suite() calls."""
-    suites = {}
+HOST_TEST_RULES = {
+    "host_rustc_test",
+    "host_test",
+    "wrap_host_rust_test",
+    "host_go_test",
+    "host_cc_test",
+    "host_py_test",
+    "host_shac_test",
+    "py_test",
+    "sh_test",
+}
+TARGET_TEST_RULES = {
+    "fx_test",
+    "fx_unittest_package",
+    "fx_test_package",
+    "fx_test_component",
+    "fx_unittest_component",
+    "rustc_test",
+    "rust_test",
+    "cc_test",
+    "fx_cc_test_binary",
+    "go_test",
+}
+
+
+def _has_host_constraints(kws):
+    tcw = kws.get("target_compatible_with")
+    if tcw is None:
+        return False
+    try:
+        src = ast.unparse(tcw)
+    except Exception:
+        src = ""
+    return "HOST_OS_CONSTRAINTS" in src or "@platforms//os:linux" in src
+
+
+def _call_has_bazel2gn_skip(src_lines, start_lineno, end_lineno):
+    idx = start_lineno - 2
+    while idx >= 0:
+        stripped = src_lines[idx].strip()
+        if not stripped:
+            break
+        if stripped.startswith("#"):
+            if "@bazel2gn:skip" in stripped:
+                return True
+            idx -= 1
+            continue
+        break
+    for line in src_lines[max(0, start_lineno - 1) : end_lineno]:
+        if "@bazel2gn:skip" in line:
+            return True
+    return False
+
+
+def parse_bazel_file_info(src_text, rel_path=""):
+    """Return dict with suites, suite_vis, suite_skip, target_tests, host_tests."""
+    info = {
+        "suites": {},
+        "suite_vis": {},
+        "suite_skip": {},
+        "target_tests": set(),
+        "host_tests": set(),
+    }
     if not src_text.strip():
-        return suites
+        return info
     try:
         tree = ast.parse(src_text, filename=rel_path or "<BUILD.bazel>")
     except Exception:
-        return suites
+        return info
+    src_lines = src_text.splitlines()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -242,8 +308,6 @@ def parse_bazel_suites_from_src(src_text, rel_path=""):
                 else ""
             )
         )
-        if fn != "test_suite":
-            continue
         kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
         name_node = kws.get("name")
         if not (
@@ -251,32 +315,79 @@ def parse_bazel_suites_from_src(src_text, rel_path=""):
             and isinstance(name_node.value, str)
         ):
             continue
+        t_name = name_node.value
         lineno = getattr(node, "lineno", 1)
-        tests_node = kws.get("tests")
-        tests_val = None if tests_node is None else list_strings(tests_node)
-        suites[name_node.value] = (lineno, tests_val)
-    return suites
+        end_lineno = getattr(node, "end_lineno", lineno)
+        if fn == "test_suite":
+            tests_node = kws.get("tests")
+            tests_val = None if tests_node is None else list_strings(tests_node)
+            vis_node = kws.get("visibility")
+            vis_val = None if vis_node is None else list_strings(vis_node)
+            info["suites"][t_name] = (lineno, tests_val)
+            info["suite_vis"][t_name] = vis_val
+            info["suite_skip"][t_name] = _call_has_bazel2gn_skip(
+                src_lines, lineno, end_lineno
+            )
+        elif fn in HOST_TEST_RULES or (
+            fn.startswith("host_") and fn.endswith("_test")
+        ):
+            info["host_tests"].add(t_name)
+        elif fn in TARGET_TEST_RULES or fn.endswith("_test"):
+            if _has_host_constraints(kws):
+                info["host_tests"].add(t_name)
+            else:
+                info["target_tests"].add(t_name)
+        else:
+            wut = kws.get("with_unit_tests")
+            if isinstance(wut, ast.Constant) and wut.value is True:
+                if fn.startswith("host_") or _has_host_constraints(kws):
+                    info["host_tests"].add(f"{t_name}_test")
+                else:
+                    info["target_tests"].add(f"{t_name}_test")
+            whut = kws.get("with_host_unit_tests")
+            if isinstance(whut, ast.Constant) and whut.value is True:
+                info["host_tests"].add(f"{t_name}_test")
+    return info
 
 
+def parse_bazel_suites_from_src(src_text, rel_path=""):
+    """Return {suite_name: (lineno, tests_list_or_None)} for test_suite() calls."""
+    return parse_bazel_file_info(src_text, rel_path)["suites"]
+
+
+_bazel_info_cache = {}
+_base_bazel_info_cache = {}
 _bazel_suites_cache = {}
 _base_bazel_suites_cache = {}
 
 
-def bazel_suites_of(pkg):
-    if pkg not in _bazel_suites_cache:
+def bazel_info_of(pkg):
+    if pkg not in _bazel_info_cache:
         rel = os.path.join(pkg, "BUILD.bazel") if pkg else "BUILD.bazel"
-        _bazel_suites_cache[pkg] = parse_bazel_suites_from_src(
+        _bazel_info_cache[pkg] = parse_bazel_file_info(
             read_worktree_file(rel), rel
         )
+    return _bazel_info_cache[pkg]
+
+
+def base_bazel_info_of(pkg):
+    if pkg not in _base_bazel_info_cache:
+        rel = os.path.join(pkg, "BUILD.bazel") if pkg else "BUILD.bazel"
+        _base_bazel_info_cache[pkg] = parse_bazel_file_info(
+            read_base_file(rel), rel
+        )
+    return _base_bazel_info_cache[pkg]
+
+
+def bazel_suites_of(pkg):
+    if pkg not in _bazel_suites_cache:
+        _bazel_suites_cache[pkg] = bazel_info_of(pkg)["suites"]
     return _bazel_suites_cache[pkg]
 
 
 def base_bazel_suites_of(pkg):
     if pkg not in _base_bazel_suites_cache:
-        rel = os.path.join(pkg, "BUILD.bazel") if pkg else "BUILD.bazel"
-        _base_bazel_suites_cache[pkg] = parse_bazel_suites_from_src(
-            read_base_file(rel), rel
-        )
+        _base_bazel_suites_cache[pkg] = base_bazel_info_of(pkg)["suites"]
     return _base_bazel_suites_cache[pkg]
 
 
@@ -297,39 +408,15 @@ def parse_gn_bazel_test_suites(gn_text):
     return out
 
 
-# --- Ancestor test_suite and group("tests") discovery ---
+# --- Aggregation test_suite() and group("tests") discovery ---
 
 
-def has_sibling_local_bazel_test_suite(td, anc_pkg, member_pkgs=()):
-    cur = td
-    while True:
-        parent_dir = os.path.dirname(cur)
-        if (
-            not parent_dir
-            or parent_dir == anc_pkg
-            or (anc_pkg and not parent_dir.startswith(anc_pkg + "/"))
-        ):
-            break
-        if any(
-            p == parent_dir or p.startswith(parent_dir + "/")
-            for p in member_pkgs
-        ):
-            cur = parent_dir
-            continue
-        parent_abs = os.path.join(workdir, parent_dir)
-        cur_base = os.path.basename(cur)
-        if os.path.isdir(parent_abs):
-            try:
-                entries = sorted(os.listdir(parent_abs))
-            except OSError:
-                entries = []
-            for name in entries:
-                if name == cur_base or name.startswith("."):
-                    continue
-                sib_gn = os.path.join(parent_dir, name, "BUILD.gn")
-                if SUITE_RE.search(gn_code(read_worktree_file(sib_gn))):
-                    return True
-        cur = parent_dir
+def has_aggregation_bazel_suite(pkg):
+    for _, members in bazel_suites_of(pkg).values():
+        for lbl in members or []:
+            sp = split_label(lbl, pkg)
+            if sp and sp[0] != pkg:
+                return True
     return False
 
 
@@ -338,7 +425,7 @@ def ancestor_suite_covers_pkg(anc_pkg, anc_suite, td):
         return False
     cur = os.path.dirname(td)
     while cur and cur != anc_pkg and cur.startswith(anc_pkg + "/"):
-        if bazel_suites_of(cur) or SUITE_RE.search(
+        if has_aggregation_bazel_suite(cur) or SUITE_RE.search(
             gn_code(read_worktree_file(os.path.join(cur, "BUILD.gn")))
         ):
             return False
@@ -360,8 +447,6 @@ def ancestor_suite_covers_pkg(anc_pkg, anc_suite, td):
         member_pkgs.add(m_pkg)
     if td in member_pkgs:
         return True
-    if has_sibling_local_bazel_test_suite(td, anc_pkg, member_pkgs):
-        return False
     if os.path.dirname(td) == anc_pkg:
         return True
     rel_td = os.path.relpath(td, anc_pkg)
@@ -426,11 +511,14 @@ def check_per_package_bazel_test_suite(gn_rel):
     pkg_dir = os.path.dirname(gn_rel).strip("/")
     if not pkg_dir or pkg_dir in UMBRELLA_ANCESTORS:
         return
-    cur_suites = parse_gn_bazel_test_suites(read_worktree_file(gn_rel))
+    if has_aggregation_bazel_suite(pkg_dir):
+        return
+    gn_text = read_worktree_file(gn_rel)
+    cur_suites = parse_gn_bazel_test_suites(gn_text)
     if not cur_suites:
         return
     base_suites = parse_gn_bazel_test_suites(read_base_file(gn_rel))
-    local_bz_suites = bazel_suites_of(pkg_dir)
+    has_sentinel = bool(SENTINEL_RE.search(gn_text))
 
     for s_name, (lineno, params) in cur_suites.items():
         base_params = base_suites.get(s_name, (0, {}))[1]
@@ -440,28 +528,58 @@ def check_per_package_bazel_test_suite(gn_rel):
             if not new_labels:
                 continue
             anc_info = find_covering_ancestor_suite(pkg_dir, param)
-            if not anc_info:
-                continue
-            anc_pkg, anc_suite = anc_info
+            pkg_suite_name = "host_tests" if param == "host_tests" else "tests"
+            skip_note = (
+                " (annotated with `# @bazel2gn:skip`)" if has_sentinel else ""
+            )
             for lbl in new_labels:
                 sp = split_label(lbl, pkg_dir)
-                if not sp or sp[0] != pkg_dir or sp[1] in local_bz_suites:
+                if not sp or sp[0] != pkg_dir:
                     continue
                 t_name = sp[1]
-                msg = (
-                    f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}' lists individual "
-                    f"test `\"//{pkg_dir}:{t_name}\"` while ancestor area `test_suite` "
-                    f"`//{anc_pkg}:{anc_suite}` in '{anc_pkg}/BUILD.bazel' already "
-                    f"covers `{pkg_dir}`."
-                )
-                rem = (
-                    f"Wire `\"//{pkg_dir}:{t_name}\"` into "
-                    f"`test_suite(name = \"{anc_suite}\", tests = [...])` in "
-                    f"'{anc_pkg}/BUILD.bazel', set `visibility = "
-                    f"[\"//{anc_pkg}:__pkg__\"]` on `:{t_name}` in "
-                    f"'{pkg_dir}/BUILD.bazel', and remove "
-                    f"`bazel_test_suite(\"{s_name}\")` from '{gn_rel}'."
-                )
+                if anc_info:
+                    anc_pkg, anc_suite = anc_info
+                    msg = (
+                        f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}' exports "
+                        f"`\"//{pkg_dir}:{t_name}\"` while aggregation `test_suite()` "
+                        f"`//{anc_pkg}:{anc_suite}` in '{anc_pkg}/BUILD.bazel' already "
+                        f"covers `{pkg_dir}`."
+                    )
+                    rem = (
+                        f"Define a package `test_suite(name = \"{pkg_suite_name}\", "
+                        f"visibility = [\"//{anc_pkg}:__pkg__\"])`{skip_note} as the "
+                        f"first target in '{pkg_dir}/BUILD.bazel', keep individual "
+                        f"test targets private (omit `visibility`), add "
+                        f"`\"//{pkg_dir}:{pkg_suite_name}\"` to the aggregation "
+                        f"`test_suite(name = \"{anc_suite}\", tests = [...])` in "
+                        f"'{anc_pkg}/BUILD.bazel', and remove "
+                        f"`bazel_test_suite(\"{s_name}\")` from '{gn_rel}'."
+                    )
+                else:
+                    msg = (
+                        f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}' exports "
+                        f"`\"//{pkg_dir}:{t_name}\"` via a per-package "
+                        f"`bazel_test_suite()` in an individual package's `BUILD.gn`, "
+                        f"which is disallowed (tests must be wired through an area "
+                        f"aggregation `test_suite()`)."
+                    )
+                    rem = (
+                        f"Remove the per-package `bazel_test_suite(\"{s_name}\")` "
+                        f"from '{gn_rel}' and define a package `test_suite(name = "
+                        f"\"{pkg_suite_name}\")`{skip_note} as the first target in "
+                        f"'{pkg_dir}/BUILD.bazel' (keeping individual test targets "
+                        f"private and omitting `visibility` until the aggregation "
+                        f"package is known). Because no existing aggregation "
+                        f"`test_suite()` was found automatically for `{pkg_dir}`, do "
+                        f"not guess or invent an aggregation directory; report the "
+                        f"resulting unexported test finding in "
+                        f"`CoderReport.disputed_findings` and `summary` asking the "
+                        f"reviewer which aggregation `test_suite()` (or where a new "
+                        f"one, with a `bazel_test_suite()` in that directory's "
+                        f"`BUILD.gn`, should be added if none exists) the package's "
+                        f"`test_suite()`(s) should be added to, suggesting asking the "
+                        f"Build team if they do not know."
+                    )
                 findings.append({
                     "source": "test_suite_layout",
                     "category": "per_package_bazel_test_suite",
@@ -525,44 +643,62 @@ def check_bazel_test_suite_only_build_gn(gn_rel):
     base_text = read_base_file(gn_rel)
     if base_text and is_suite_only_build_gn(base_text):
         return
-    # Keeping BUILD.gn is permitted when this package aggregates child subpackages.
-    for _, members in bazel_suites_of(pkg_dir).values():
-        for lbl in members or []:
-            sp = split_label(lbl, pkg_dir)
-            if sp and sp[0].startswith(pkg_dir + "/"):
-                return
+    # Keeping BUILD.gn is permitted when this package aggregates other packages
+    # (descendant or sibling packages).
+    if has_aggregation_bazel_suite(pkg_dir):
+        return
     cur_suites = parse_gn_bazel_test_suites(cur_text)
     anc_suite = None
+    first_param = "target_tests"
     for _, (_, params) in cur_suites.items():
         for param in params:
+            first_param = param
             anc_suite = find_covering_ancestor_suite(pkg_dir, param)
             if anc_suite:
                 break
         if anc_suite:
             break
-    anc_boundary = find_non_umbrella_ancestor_tests_boundary(pkg_dir)
-    if not anc_suite and not anc_boundary:
-        return
     lineno = next(iter(cur_suites.values()))[0]
+    pkg_suite_name = "host_tests" if first_param == "host_tests" else "tests"
     if anc_suite:
         anc_pkg, anc_s_name = anc_suite
+        msg = (
+            f"Leaf '{gn_rel}' holds only `import(...)`, `bazel_test_suite()`, and "
+            f"`group(\"tests\")` while aggregation `test_suite()` "
+            f"`//{anc_pkg}:{anc_s_name}` in '{anc_pkg}/BUILD.bazel' covers "
+            f"`{pkg_dir}`."
+        )
         rem = (
-            f"Wire the Bazel test target(s) into `//{anc_pkg}:{anc_s_name}` in "
-            f"'{anc_pkg}/BUILD.bazel', remove `{pkg_dir}:tests` from "
-            f"'{anc_pkg}/BUILD.gn', and delete '{gn_rel}' (`git rm {gn_rel}`)."
+            f"Expose the package's tests via `test_suite(name = "
+            f"\"{pkg_suite_name}\", visibility = [\"//{anc_pkg}:__pkg__\"])` "
+            f"as the first target in '{pkg_dir}/BUILD.bazel' (keeping "
+            f"individual test targets private), wire "
+            f"`\"//{pkg_dir}:{pkg_suite_name}\"` into the aggregation `test_suite()` "
+            f"`//{anc_pkg}:{anc_s_name}` in '{anc_pkg}/BUILD.bazel', remove "
+            f"`{pkg_dir}:tests` from '{anc_pkg}/BUILD.gn', and delete '{gn_rel}' "
+            f"(`git rm {gn_rel}`)."
         )
     else:
-        rem = (
-            f"Export the Bazel test target(s) at the ancestor `group(\"tests\")` "
-            f"boundary in '{anc_boundary}/BUILD.gn' (or an ancestor `test_suite`), "
-            f"remove `{pkg_dir}:tests` from '{anc_boundary}/BUILD.gn', and delete "
-            f"'{gn_rel}' (`git rm {gn_rel}`)."
+        msg = (
+            f"Leaf '{gn_rel}' holds only `import(...)`, `bazel_test_suite()`, and "
+            f"`group(\"tests\")`; individual packages must not keep a `BUILD.gn` "
+            f"just to define a per-package `bazel_test_suite()`."
         )
-    msg = (
-        f"Leaf '{gn_rel}' holds only `import(...)`, `bazel_test_suite()`, and "
-        f"`group(\"tests\")` while an ancestor test boundary already covers "
-        f"`{pkg_dir}`."
-    )
+        rem = (
+            f"Expose the package's tests via `test_suite(name = "
+            f"\"{pkg_suite_name}\")` as the first target in "
+            f"'{pkg_dir}/BUILD.bazel' (keeping individual test targets private "
+            f"and omitting `visibility` until the aggregation package is known) "
+            f"and delete '{gn_rel}' (`git rm {gn_rel}`). Because no existing "
+            f"aggregation `test_suite()` was found automatically for `{pkg_dir}`, "
+            f"do not guess or invent an aggregation directory; report the "
+            f"resulting unexported test finding in `CoderReport.disputed_findings` "
+            f"and `summary` asking the reviewer which aggregation `test_suite()` "
+            f"(or where a new one, with a `bazel_test_suite()` in that "
+            f"directory's `BUILD.gn`, should be added if none exists) the "
+            f"package's `test_suite()`(s) should be added to, suggesting "
+            f"asking the Build team if they do not know."
+        )
     findings.append({
         "source": "test_suite_layout",
         "category": "bazel_test_suite_only_build_gn",
@@ -579,9 +715,11 @@ def check_bazel_test_suite_only_build_gn(gn_rel):
 
 def check_nested_test_suite_in_bazel(bz_rel):
     pkg_dir = os.path.dirname(bz_rel).strip("/")
-    cur_suites = parse_bazel_suites_from_src(read_worktree_file(bz_rel), bz_rel)
+    pkg_info = bazel_info_of(pkg_dir)
+    cur_suites = pkg_info["suites"]
     if not cur_suites:
         return
+    has_local_tests = bool(pkg_info["target_tests"] or pkg_info["host_tests"])
     base_suites = base_bazel_suites_of(pkg_dir)
     for s_name, (lineno, members) in cur_suites.items():
         if not members:
@@ -594,17 +732,20 @@ def check_nested_test_suite_in_bazel(bz_rel):
             if not sp:
                 continue
             m_pkg, m_name = sp
-            if m_pkg != pkg_dir and m_name in bazel_suites_of(m_pkg):
+            if m_pkg == pkg_dir:
+                continue
+            if has_local_tests:
                 msg = (
-                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' references "
-                    f"cross-package `test_suite` target `\"//{m_pkg}:{m_name}\"`; "
-                    "area `test_suite` targets must list leaf test targets directly."
+                    f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' mixes "
+                    f"local package tests with cross-package reference "
+                    f"`\"//{m_pkg}:{m_name}\"`; a package `test_suite()` must "
+                    f"only cover tests in '{pkg_dir}'."
                 )
                 rem = (
-                    f"Replace `\"//{m_pkg}:{m_name}\"` in `test_suite(name = "
-                    f"\"{s_name}\")` in '{bz_rel}' with the individual test "
-                    f"target label(s) from `//{m_pkg}`, and delete the nested "
-                    f"`test_suite` `{m_name}` in '{m_pkg}/BUILD.bazel' if unused."
+                    f"Remove `\"//{m_pkg}:{m_name}\"` from `test_suite(name = "
+                    f"\"{s_name}\")` in '{bz_rel}' and aggregate "
+                    f"`\"//{m_pkg}:tests\"` (or `\"//{m_pkg}:host_tests\"`) in "
+                    f"the area's aggregation `test_suite()` instead."
                 )
                 findings.append({
                     "source": "test_suite_layout",
@@ -615,6 +756,66 @@ def check_nested_test_suite_in_bazel(bz_rel):
                     "message": msg,
                     "remediation": rem,
                 })
+            else:
+                m_info = bazel_info_of(m_pkg)
+                m_suites = m_info["suites"]
+                m_vis = m_info["suite_vis"].get(m_name)
+                m_has_local_tests = bool(
+                    m_info["target_tests"] or m_info["host_tests"]
+                )
+                m_is_private_sub_suite = (
+                    m_name in m_suites
+                    and m_name not in ("tests", "host_tests")
+                    and (
+                        m_vis is None
+                        or m_vis == ["//visibility:private"]
+                        or m_has_local_tests
+                    )
+                )
+                if m_name not in m_suites or m_is_private_sub_suite:
+                    m_suite_name = (
+                        "host_tests" if "host" in s_name else "tests"
+                    )
+                    m_gn_has_sentinel = bool(
+                        SENTINEL_RE.search(
+                            read_worktree_file(os.path.join(m_pkg, "BUILD.gn"))
+                        )
+                    )
+                    skip_note = (
+                        " (annotated with `# @bazel2gn:skip`)"
+                        if m_gn_has_sentinel
+                        else ""
+                    )
+                    target_kind_desc = (
+                        "package-private sub-suite"
+                        if m_is_private_sub_suite
+                        else "individual cross-package test target"
+                    )
+                    msg = (
+                        f"Aggregation `test_suite(name = \"{s_name}\")` in "
+                        f"'{bz_rel}' references {target_kind_desc} "
+                        f"`\"//{m_pkg}:{m_name}\"` directly instead of an "
+                        f"exposed package `test_suite()` (`\"//{m_pkg}:tests\"` "
+                        f"or `\"//{m_pkg}:host_tests\"`) in '{m_pkg}/BUILD.bazel'."
+                    )
+                    rem = (
+                        f"Define a package `test_suite(name = \"{m_suite_name}\", "
+                        f"visibility = [\"//{pkg_dir}:__pkg__\"])`{skip_note} as "
+                        f"the first target in '{m_pkg}/BUILD.bazel', omit "
+                        f"`visibility` on `:{m_name}`, and replace "
+                        f"`\"//{m_pkg}:{m_name}\"` with "
+                        f"`\"//{m_pkg}:{m_suite_name}\"` in `test_suite(name = "
+                        f"\"{s_name}\")` in '{bz_rel}'."
+                    )
+                    findings.append({
+                        "source": "test_suite_layout",
+                        "category": "nested_test_suite",
+                        "severity": "error",
+                        "file": bz_rel,
+                        "line": lineno,
+                        "message": msg,
+                        "remediation": rem,
+                    })
 
 
 def check_nested_test_suite_in_gn(gn_rel):
@@ -634,16 +835,27 @@ def check_nested_test_suite_in_gn(gn_rel):
                 if not sp:
                     continue
                 m_pkg, m_name = sp
-                if m_pkg != pkg_dir and m_name in bazel_suites_of(m_pkg):
+                if m_pkg != pkg_dir:
+                    agg_suite_name = (
+                        "host_tests" if param == "host_tests" else "tests"
+                    )
+                    m_suite_name = (
+                        m_name
+                        if m_name in bazel_suites_of(m_pkg)
+                        else agg_suite_name
+                    )
                     msg = (
-                        f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}' references "
-                        f"cross-package `test_suite` `\"//{m_pkg}:{m_name}\"` in "
-                        f"`{param}`."
+                        f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}' "
+                        f"references cross-package target `\"//{m_pkg}:{m_name}\"` "
+                        f"in `{param}`; `bazel_test_suite()` must only reference "
+                        f"an aggregation `test_suite()` in '{pkg_dir}/BUILD.bazel'."
                     )
                     rem = (
-                        f"Define a flat `test_suite(name = \"{param}\", tests = [...])` "
-                        f"in '{pkg_dir}/BUILD.bazel' listing leaf test targets "
-                        f"directly and reference `\"//{pkg_dir}:{param}\"` from "
+                        f"Define an aggregation `test_suite(name = "
+                        f"\"{agg_suite_name}\", tests = "
+                        f"[\"//{m_pkg}:{m_suite_name}\", ...])` in "
+                        f"'{pkg_dir}/BUILD.bazel' and reference "
+                        f"`\"//{pkg_dir}:{agg_suite_name}\"` from "
                         f"`bazel_test_suite(\"{s_name}\")` in '{gn_rel}'."
                     )
                     findings.append({
@@ -662,10 +874,17 @@ def check_nested_test_suite_in_gn(gn_rel):
 
 def check_implicit_test_suite(bz_rel):
     pkg_dir = os.path.dirname(bz_rel).strip("/")
-    cur_suites = parse_bazel_suites_from_src(read_worktree_file(bz_rel), bz_rel)
+    pkg_info = bazel_info_of(pkg_dir)
+    cur_suites = pkg_info["suites"]
     if not cur_suites:
         return
     base_suites = base_bazel_suites_of(pkg_dir)
+    has_target_tests = bool(pkg_info["target_tests"])
+    has_host_tests = bool(pkg_info["host_tests"])
+    has_mixed_platforms = has_target_tests and has_host_tests
+    has_multiple_suites = len(cur_suites) > 1
+    if not (has_multiple_suites or has_mixed_platforms):
+        return
     for s_name, (lineno, members) in cur_suites.items():
         if s_name in base_suites:
             old_members = base_suites[s_name][1]
@@ -677,9 +896,17 @@ def check_implicit_test_suite(bz_rel):
                 if members is None
                 else "sets an empty `tests = []` list"
             )
+            if has_mixed_platforms:
+                reason = (
+                    "this package defines both Fuchsia target tests and host "
+                    "tests"
+                )
+            else:
+                reason = "this package defines multiple `test_suite()` targets"
             msg = (
                 f"`test_suite(name = \"{s_name}\")` in '{bz_rel}' {detail}, "
-                "which implicitly expands to every test target in the package."
+                f"which implicitly expands to every test target in the package, "
+                f"but {reason}."
             )
             rem = (
                 f"Pass an explicit non-empty `tests = [\"...\"]` list to "
@@ -694,6 +921,48 @@ def check_implicit_test_suite(bz_rel):
                 "message": msg,
                 "remediation": rem,
             })
+
+
+# --- Check 5: missing_bazel2gn_skip_on_test_suite ---
+
+
+def check_missing_bazel2gn_skip(bz_rel):
+    pkg_dir = os.path.dirname(bz_rel).strip("/")
+    gn_rel = os.path.join(pkg_dir, "BUILD.gn") if pkg_dir else "BUILD.gn"
+    gn_text = read_worktree_file(gn_rel)
+    if not gn_text or not SENTINEL_RE.search(gn_text):
+        return
+    pkg_info = bazel_info_of(pkg_dir)
+    cur_suites = pkg_info["suites"]
+    if not cur_suites:
+        return
+    base_info = base_bazel_info_of(pkg_dir)
+    base_suites = base_info["suites"]
+    base_skip = base_info["suite_skip"]
+    for s_name, (lineno, _) in cur_suites.items():
+        if pkg_info["suite_skip"].get(s_name):
+            continue
+        if s_name in base_suites and not base_skip.get(s_name):
+            continue
+        msg = (
+            f"`test_suite(name = \"{s_name}\")` in dual-build package "
+            f"'{bz_rel}' is missing `# @bazel2gn:skip`, while '{gn_rel}' has a "
+            f"`## BAZEL2GN SENTINEL`."
+        )
+        rem = (
+            f"Add `# @bazel2gn:skip` immediately above `test_suite(name = "
+            f"\"{s_name}\", ...)` in '{bz_rel}' so `bazel2gn` does not generate "
+            f"`group(\"{s_name}\")` below the sentinel in '{gn_rel}'."
+        )
+        findings.append({
+            "source": "test_suite_layout",
+            "category": "missing_bazel2gn_skip_on_test_suite",
+            "severity": "error",
+            "file": bz_rel,
+            "line": lineno,
+            "message": msg,
+            "remediation": rem,
+        })
 
 
 # --- Main execution over changed BUILD.gn and BUILD.bazel files ---
@@ -729,6 +998,7 @@ for gn_rel in changed_gn:
 for bz_rel in changed_bz:
     check_nested_test_suite_in_bazel(bz_rel)
     check_implicit_test_suite(bz_rel)
+    check_missing_bazel2gn_skip(bz_rel)
 
 print(json.dumps(findings, indent=2))
 PYEOF

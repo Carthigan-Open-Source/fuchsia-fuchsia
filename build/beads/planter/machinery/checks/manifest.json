@@ -70,7 +70,7 @@
         },
         {
             "name": "cq_reachability",
-            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and ancestor test_suite, and HEAD merges cleanly onto origin/main and any composite dependency stack ref (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, prerequisite_bazel_targets_overwritten).",
+            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and aggregation test_suite(), and HEAD merges cleanly onto origin/main and any composite dependency stack ref (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, prerequisite_bazel_targets_overwritten).",
             "script_file": "cq_reachability.sh",
             "enabled": true
         },
@@ -102,6 +102,12 @@
             "name": "test_data_attribute",
             "description": "Flags test-only fixtures in `data` (test_only_data_in_data), host test data in `data` of host_rustc_test (host_test_data_in_data), attribute-level `@bazel2gn:skip` on `test_data` of unskipped host tests (skipped_test_data_attr_on_host_test), runtime test fixtures in `compile_data` (runtime_test_data_in_compile_data), unreferenced `test_data` targets (unused_test_data), undocumented omitted GN `host_test_data` entries (undocumented_omitted_host_test_data), GN `$root_build_dir` host_test_data/copy outputs colliding across variant toolchains (host_test_data_root_build_dir_outputs, unguarded_root_build_dir_outputs), runtime `.exists()` fallback probing (runtime_test_data_path_probing), and unskipped GN host tests missing staged test data (dual_build_test_data_fallback_dropped).",
             "script_file": "test_data_attribute.sh",
+            "enabled": true
+        },
+        {
+            "name": "test_suite_layout",
+            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, missing_bazel2gn_skip_on_test_suite).",
+            "script_file": "test_suite_layout.sh",
             "enabled": true
         },
         {
