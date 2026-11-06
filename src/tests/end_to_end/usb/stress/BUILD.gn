@@ -41,7 +41,7 @@ if (is_host) {
       bus_id_lookup_timeout_sec = 15
     }
 
-    environments = [ sorrel_env ]
+    environments = [ iris_env ]
     timeout_secs = 600
     honeydew_config = _honeydew_config
   }
