@@ -310,6 +310,12 @@ CobaltApp::CobaltApp(
     }
   });
 
+  if (key_fetcher_ != nullptr) {
+    network_reachability_watcher_ = std::make_unique<NetworkReachabilityWatcher>(
+        dispatcher, context_->svc(), [this] { key_fetcher_->OnNetworkReconnect(); });
+    network_reachability_watcher_->StartWatching();
+  }
+
   // Create MetricEventLoggerFactory protocol implementation and start serving it.
   metric_event_logger_factory_impl_ =
       std::make_unique<MetricEventLoggerFactoryImpl>(cobalt_service_.get());

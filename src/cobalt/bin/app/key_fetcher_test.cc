@@ -1509,5 +1509,316 @@ TEST_F(KeyFetcherTest, DestructorCancelsPendingScheduledFetchTask) {
   EXPECT_EQ(analyzer_maker.key_index(), kBundledAnalyzerKeyIndex);
 }
 
+TEST_F(KeyFetcherTest, OnNetworkReconnectIsNoOpBeforeSystemClockBecomesAccurate) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kScheduledExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
+
+  fetcher.OnNetworkReconnect();
+  RunLoopUntilIdle();
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 0);
+  EXPECT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kUninitialized);
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectBypassesFailureBackoffAndRecoversImmediately) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse("unavailable", Status::OkStatus(), kHttpServiceUnavailable));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+  ASSERT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kNetworkError);
+  ASSERT_EQ(fetcher.consecutive_fetch_failures(), 1u);
+
+  // Before the [5m, 10m] retry backoff elapses, network reachability is restored and
+  // OnNetworkReconnect() immediately fetches and applies the keys.
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kScheduledExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  fake_boot_time += zx::sec(5);
+  fetcher.OnNetworkReconnect();
+
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kSuccess);
+  EXPECT_EQ(fetcher.consecutive_fetch_failures(), 0u);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectFetchesImmediatelyWhenActiveKeyIsExpired) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  constexpr int64_t kFirstExpirationSecs = kInitialTimeSecs + kThirtyDaysSecs;
+  constexpr int64_t kRotatedExpirationSecs = kFirstExpirationSecs + kThirtyDaysSecs;
+  auto stub_http_client = std::make_unique<StubHTTPClient>(lib::HTTPResponse(
+      BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex, kFirstExpirationSecs),
+      Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kRotatedExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  clock.SetNowSecs(kFirstExpirationSecs);
+  fetcher.OnNetworkReconnect();
+
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+  EXPECT_FALSE(shuffler_maker.IsExpired());
+  EXPECT_FALSE(analyzer_maker.IsExpired());
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectFetchesWhenBootDeadlineElapsedDuringSuspend) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse(BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex,
+                                             kScheduledExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.steady_state_jitter = zx::sec(0);
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  // Advance boot_clock past the 24-hour steady-state deadline without running the monotonic loop.
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kScheduledExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  fake_boot_time += zx::hour(24);
+  fetcher.OnNetworkReconnect();
+
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectAcceleratesToUrgentDeadlineWhenActiveKeyExpiringSoon) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  constexpr int64_t kFirstExpirationSecs = kInitialTimeSecs + kThirtyDaysSecs;
+  constexpr int64_t kRotatedExpirationSecs = kFirstExpirationSecs + kThirtyDaysSecs;
+  auto stub_http_client = std::make_unique<StubHTTPClient>(lib::HTTPResponse(
+      BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex, kFirstExpirationSecs),
+      Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.steady_state_jitter = zx::sec(0);
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  // Advance UTC clock into the < 7 days urgent window and boot_clock by 1 hour (reaching
+  // urgent_poll_interval while still well before the 24-hour steady-state deadline).
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kRotatedExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  clock.SetNowSecs(kFirstExpirationSecs - kSevenDaysSecs + 1);
+  fake_boot_time += zx::hour(1);
+  fetcher.OnNetworkReconnect();
+
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectIsNoOpWhenKeysAreValidAndBeforeBootDeadline) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse(BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex,
+                                             kScheduledExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  fake_boot_time += zx::min(30);
+  fetcher.OnNetworkReconnect();
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 1);
+}
+
+TEST_F(KeyFetcherTest,
+       OnNetworkReconnectWhenExpiringSoonBeforeUrgentDeadlineReschedulesRemainingPollDelay) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  constexpr int64_t kFirstExpirationSecs = kInitialTimeSecs + kThirtyDaysSecs;
+  constexpr int64_t kRotatedExpirationSecs = kFirstExpirationSecs + kThirtyDaysSecs;
+  auto stub_http_client = std::make_unique<StubHTTPClient>(lib::HTTPResponse(
+      BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex, kFirstExpirationSecs),
+      Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts{
+      .max_initial_jitter = zx::sec(0),
+      .steady_state_interval = zx::hour(24),
+      .steady_state_jitter = zx::sec(0),
+      .poll_interval = zx::hour(1),
+      .boot_clock = [&fake_boot_time] { return fake_boot_time; },
+      .urgent_expiry_threshold = kDefaultUrgentExpiryThreshold,
+      .urgent_poll_interval = zx::hour(1),
+      .urgent_poll_jitter = zx::sec(0),
+  };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  // Advance UTC clock into the < 7 days urgent window and boot_clock by 40 minutes while the
+  // device was suspended (monotonic clock did not advance).
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kRotatedExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  clock.SetNowSecs(kFirstExpirationSecs - kSevenDaysSecs + 1);
+  fake_boot_time += zx::min(40);
+  fetcher.OnNetworkReconnect();
+
+  // Because urgent_poll_interval (60m) has not yet elapsed, OnNetworkReconnect() does not fetch
+  // immediately, and instead reschedules the poll task to fire after the remaining 20 minutes.
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  fake_boot_time += zx::min(19);
+  RunLoopFor(zx::min(19));
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 1);
+
+  fake_boot_time += zx::min(1);
+  RunLoopFor(zx::min(1));
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_EQ(shuffler_maker.key_index(), kFetchedShufflerKeyIndex);
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
+TEST_F(KeyFetcherTest, OnNetworkReconnectFetchesImmediatelyWhenOnlyAnalyzerKeyIsMissingOrExpired) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  constexpr int64_t kFirstExpirationSecs = kInitialTimeSecs + kThirtyDaysSecs;
+  constexpr int64_t kSecondExpirationSecs = kFirstExpirationSecs + kThirtyDaysSecs;
+  auto stub_http_client = std::make_unique<StubHTTPClient>(lib::HTTPResponse(
+      BuildPublicKeysBytes(kCachedShufflerKeyIndex, kCachedAnalyzerKeyIndex, kFirstExpirationSecs),
+      Status::OkStatus(), kHttpOk));
+  auto* stub_http_client_ptr = stub_http_client.get();
+
+  zx::time_boot fake_boot_time{0};
+  KeyFetcher::ScheduleOptions opts = ImmediateScheduleOptions();
+  opts.steady_state_jitter = zx::sec(0);
+  opts.boot_clock = [&fake_boot_time] { return fake_boot_time; };
+
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     opts);
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(stub_http_client_ptr->get_call_count(), 1);
+  ASSERT_EQ(fetcher.consecutive_fetch_failures(), 0u);
+
+  // Advance shuffler_maker to a later expiration while analyzer_maker remains at
+  // kFirstExpirationSecs, then advance the clock to kFirstExpirationSecs so only analyzer_maker is
+  // expired.
+  lib::statusor::StatusOr<util::ParsedKeyset> newer_keyset =
+      util::ParsePublicKeys(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                                 kSecondExpirationSecs),
+                            system_data::Environment::PROD);
+  ASSERT_TRUE(newer_keyset.ok());
+  shuffler_maker.UpdateKey(newer_keyset->TakeShufflerKey());
+  clock.SetNowSecs(kFirstExpirationSecs);
+  ASSERT_FALSE(shuffler_maker.IsExpired());
+  ASSERT_TRUE(analyzer_maker.IsExpired());
+
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kSecondExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+  fetcher.OnNetworkReconnect();
+
+  EXPECT_EQ(stub_http_client_ptr->get_call_count(), 2);
+  EXPECT_FALSE(analyzer_maker.IsExpired());
+  EXPECT_EQ(analyzer_maker.key_index(), kFetchedAnalyzerKeyIndex);
+}
+
 }  // namespace
 }  // namespace cobalt

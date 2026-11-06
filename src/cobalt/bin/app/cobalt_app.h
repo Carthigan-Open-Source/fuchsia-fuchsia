@@ -25,6 +25,7 @@
 #include "src/cobalt/bin/app/current_channel_provider.h"
 #include "src/cobalt/bin/app/diagnostics_impl.h"
 #include "src/cobalt/bin/app/key_fetcher.h"
+#include "src/cobalt/bin/app/network_reachability_watcher.h"
 #include "src/cobalt/bin/app/process_lifecycle_impl.h"
 #include "src/cobalt/bin/app/user_consent_watcher.h"
 #include "src/cobalt/bin/utils/clock.h"
@@ -148,8 +149,12 @@ class CobaltApp {
   //   referenced by key_fetcher_ and its status observer.
   // - key_fetcher_ must be declared after cobalt_service_ so key_fetcher_ is destroyed
   //   first, canceling scheduled key updates before cobalt_service_ is torn down.
+  // - network_reachability_watcher_ must be declared after key_fetcher_ so
+  //   network_reachability_watcher_ is destroyed first, stopping reachability watch
+  //   callbacks before key_fetcher_ is torn down.
   std::unique_ptr<CobaltServiceInterface> cobalt_service_;
   std::unique_ptr<KeyFetcher> key_fetcher_;
+  std::unique_ptr<NetworkReachabilityWatcher> network_reachability_watcher_;
 
   std::unique_ptr<CobaltControllerImpl> controller_impl_;
   fidl::BindingSet<fuchsia::cobalt::Controller> controller_bindings_;

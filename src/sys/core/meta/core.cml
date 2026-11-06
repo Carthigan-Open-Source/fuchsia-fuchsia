@@ -238,13 +238,16 @@
             target_availability: "unknown",
         },
         {
-            // Uses connectivity monitoring to know whether to issue outbound
-            // HTTPS requests for talking to external time sources.
-            // Requires assembly config setting:
-            // `platform.timekeeper.use_connectivity = true`.
+            // `#timekeeper` uses connectivity monitoring to know whether to
+            // issue outbound HTTPS requests for talking to external time
+            // sources (requires assembly config setting:
+            // `platform.timekeeper.use_connectivity = true`).
             protocol: [ "fuchsia.net.reachability.Monitor" ],
             from: "#network",
-            to: [ "#timekeeper" ],
+            to: [
+                "#cobalt",
+                "#timekeeper",
+            ],
             availability: "optional",
         },
         {

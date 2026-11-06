@@ -4,6 +4,7 @@
 
 #include "src/cobalt/bin/app/key_fetcher.h"
 
+#include <lib/async/cpp/time.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/syscalls.h>
 
@@ -144,6 +145,11 @@ bool KeyFetcher::IsActiveKeyExpiringSoon() const {
          IsKeyExpiringSoon(*analyzer_maker_, now_secs, threshold_secs);
 }
 
+bool KeyFetcher::IsActiveKeyMissingOrExpired() const {
+  return !shuffler_maker_->IsInitialized() || !analyzer_maker_->IsInitialized() ||
+         shuffler_maker_->IsExpired() || analyzer_maker_->IsExpired();
+}
+
 bool KeyFetcher::LoadKeysFromDiskCache() {
   if (!files::IsFile(cache_file_path_)) {
     return false;
@@ -191,6 +197,7 @@ bool KeyFetcher::LoadKeysFromDiskCache() {
 }
 
 void KeyFetcher::OnSystemClockBecomesAccurate() {
+  system_clock_accurate_ = true;
   zx::duration initial_jitter = ComputeInitialJitter();
   const bool is_expired = shuffler_maker_->IsExpired() || analyzer_maker_->IsExpired();
   const bool is_uninitialized =
@@ -208,6 +215,29 @@ void KeyFetcher::OnSystemClockBecomesAccurate() {
   ScheduleNextPoll(std::min(initial_jitter, schedule_options_.poll_interval));
 }
 
+void KeyFetcher::OnNetworkReconnect() {
+  if (!system_clock_accurate_) {
+    return;
+  }
+  const zx::time_boot now_boot = schedule_options_.boot_clock();
+  if (consecutive_fetch_failures_ == 0 && last_fetch_boot_time_.has_value() &&
+      IsActiveKeyExpiringSoon()) {
+    target_boot_deadline_ =
+        std::min(target_boot_deadline_, *last_fetch_boot_time_ + urgent_poll_delay_);
+  }
+  if (consecutive_fetch_failures_ > 0 || IsActiveKeyMissingOrExpired() ||
+      now_boot >= target_boot_deadline_) {
+    FX_LOGS(INFO) << "KeyFetcher: Triggering key fetch on network reconnect.";
+    RunScheduledFetch();
+    return;
+  }
+  const zx::duration next_delay =
+      std::min(target_boot_deadline_ - now_boot, schedule_options_.poll_interval);
+  if (!scheduled_task_.is_pending() ||
+      async::Now(dispatcher_) + next_delay < scheduled_task_.last_deadline()) {
+    ScheduleNextPoll(next_delay);
+  }
+}
 KeyFetchStatus KeyFetcher::FetchAndCachePublicKeys() {
   const auto deadline = std::chrono::steady_clock::now() + kHttpFetchTimeout;
   lib::statusor::StatusOr<lib::HTTPResponse> response =

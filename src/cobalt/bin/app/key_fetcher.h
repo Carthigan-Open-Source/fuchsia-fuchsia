@@ -132,6 +132,12 @@ class KeyFetcher {
   // or expired, or with uniform random jitter otherwise).
   void OnSystemClockBecomesAccurate();
 
+  // Called on |dispatcher| when network reachability is restored. Triggers an
+  // immediate network key fetch if the system clock is accurate and the
+  // previous fetch failed, an active key is uninitialized or expired, or the
+  // scheduled boot-time deadline has elapsed.
+  void OnNetworkReconnect();
+
   // Sets the optional observer invoked after each scheduled network fetch
   // attempt, replacing any previous observer. Earlier attempts are not
   // replayed. Captured pointers must outlive this KeyFetcher.
@@ -151,6 +157,7 @@ class KeyFetcher {
 
   [[nodiscard]] bool IsOlderThanActiveKeys(const util::ParsedKeyset& keyset) const;
   [[nodiscard]] bool IsActiveKeyExpiringSoon() const;
+  [[nodiscard]] bool IsActiveKeyMissingOrExpired() const;
   [[nodiscard]] KeyFetchStatus FetchAndCachePublicKeys();
   void ApplyKeyset(util::ParsedKeyset keyset);
   void RunScheduledFetch();
@@ -173,6 +180,7 @@ class KeyFetcher {
 
   backoff::ExponentialBackoff retry_backoff_{kInitialRetryDelay, kRetryBackoffFactor,
                                              kMaxRetryDelay};
+  bool system_clock_accurate_ = false;
   uint32_t consecutive_fetch_failures_ = 0;
   KeyFetchStatus last_fetch_status_ = KeyFetchStatus::kUninitialized;
   int64_t last_fetch_attempt_time_secs_ = 0;

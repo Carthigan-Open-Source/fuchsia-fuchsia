@@ -4,6 +4,7 @@
 
 #include "src/cobalt/bin/app/cobalt_app.h"
 
+#include <fidl/fuchsia.net.reachability/cpp/fidl.h>
 #include <fuchsia/metrics/cpp/fidl.h>
 #include <fuchsia/process/lifecycle/cpp/fidl.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -15,6 +16,7 @@
 #include <sdk/lib/sys/cpp/testing/service_directory_provider.h>
 
 #include "src/cobalt/bin/app/diagnostics_impl.h"
+#include "src/cobalt/bin/app/fake_network_reachability.h"
 #include "src/cobalt/bin/app/key_fetcher.h"
 #include "src/cobalt/bin/app/testapp_metrics_registry.cb.h"
 #include "src/cobalt/bin/app/utils.h"
@@ -657,6 +659,15 @@ class CobaltAppTest : public gtest::TestLoopFixture {
   void SetUp() override {
     ASSERT_TRUE(files::DeletePath(kTestDir, /*recursive=*/true));
     ASSERT_TRUE(files::CreateDirectory(kTestDir));
+    ASSERT_EQ(context_provider_.service_directory_provider()
+                  ->AddService<fuchsia_net_reachability::Monitor>(
+                      [this](fidl::InterfaceRequest<fuchsia_net_reachability::Monitor> request) {
+                        fake_reachability_monitor_.Bind(
+                            dispatcher(), fidl::ServerEnd<fuchsia_net_reachability::Monitor>(
+                                              request.TakeChannel()));
+                      },
+                      fidl::DiscoverableProtocolName<fuchsia_net_reachability::Monitor>),
+              ZX_OK);
     context_provider_.ConnectToPublicService(metric_event_logger_factory_.NewRequest());
     ASSERT_NE(metric_event_logger_factory_.get(), nullptr);
   }
@@ -688,7 +699,12 @@ class CobaltAppTest : public gtest::TestLoopFixture {
   }
 
   fuchsia::cobalt::Controller* GetCobaltController() { return cobalt_app_.controller_impl_.get(); }
+  FakeReachabilityMonitor& fake_reachability_monitor() { return fake_reachability_monitor_; }
 
+ private:
+  FakeReachabilityMonitor fake_reachability_monitor_;
+
+ protected:
   fuchsia::process::lifecycle::LifecyclePtr lifecycle_;
   sys::testing::ComponentContextProvider context_provider_;
   FakeFuchsiaSystemClock* clock_;
@@ -713,6 +729,22 @@ TEST_F(CobaltAppTest, SystemClockIsAccurate) {
   EXPECT_EQ(fake_service_->system_clock_is_accurate(), true);
   EXPECT_TRUE(callback_invoked);
   EXPECT_EQ(key_fetcher_->last_fetch_status(), KeyFetchStatus::kNetworkError);
+}
+
+TEST_F(CobaltAppTest, NetworkReconnectTriggersKeyFetchAfterFailure) {
+  RunLoopUntilIdle();
+  ASSERT_EQ(key_fetcher_->last_fetch_status(), KeyFetchStatus::kNetworkError);
+  ASSERT_EQ(key_fetcher_->consecutive_fetch_failures(), 1u);
+
+  // Simulate HTTP reachability becoming active; CobaltApp's NetworkReachabilityWatcher notifies
+  // KeyFetcher::OnNetworkReconnect() and triggers an immediate retry without waiting for the
+  // 5-minute failure backoff.
+  fuchsia_net_reachability::Snapshot online_snapshot;
+  online_snapshot.http_active(true);
+  fake_reachability_monitor().EnqueueSnapshot(std::move(online_snapshot));
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(key_fetcher_->consecutive_fetch_failures(), 2u);
 }
 
 TEST_F(CobaltAppTest, InspectData) {
