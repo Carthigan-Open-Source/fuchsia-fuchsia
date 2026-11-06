@@ -1067,7 +1067,7 @@ unblocking once we solve races higher in the stack.
 
 ### kernel.scheduler.fair-demand-weighted-decay=\<bool\>
 
-**Default:** `false`
+**Default:** `true`
 
 When enabled, the per-thread estimate of a fair thread's runtime that feeds the
 scheduler's variable bandwidth demand decays in proportion to the length of each
@@ -1080,7 +1080,8 @@ When disabled, every sample decays the estimate at the full rate regardless of
 its length, so a thread alternating brief runs and blocks can lose its estimate
 within a few milliseconds.
 
-TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+TODO(https://fxbug.dev/448195120): Remove the option once the default has
+baked.
 
 ### kernel.scheduler.variable-demand-placement=\<bool\>
 
@@ -1095,7 +1096,9 @@ maximum processing rate is placed elsewhere when a feasible candidate exists.
 When disabled, only constant bandwidth demand and the weights of the fair
 threads already runnable on each candidate are considered.
 
-TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+TODO(https://fxbug.dev/448195120): Enable by default once synchronous
+hand-offs and producer/consumer pairs on homogeneous cores keep their
+co-location (perfcompare regressions on x64 and VIM3 otherwise).
 
 ### kernel.scheduler.variable-demand-migration=\<bool\>
 
@@ -1111,7 +1114,8 @@ small cores on heterogeneous systems without requiring affinity configuration.
 Has no effect on systems with a single power domain, or when
 kernel.scheduler.variable-demand-placement is disabled.
 
-TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+TODO(https://fxbug.dev/448195120): Enable by default together with
+kernel.scheduler.variable-demand-placement.
 
 ### kernel.scheduler.variable-demand-reservation=\<bool\>
 
@@ -1128,11 +1132,15 @@ different CPU expires on its own.
 
 When disabled, variable demand is withdrawn as soon as the thread blocks.
 
-TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+TODO(https://fxbug.dev/448195120): Enable by default once the reservation is
+retuned. With kernel.scheduler.fair-demand-weighted-decay the reserved
+estimates are larger and longer-lived, and on a heterogeneous device the
+reservations held about 25 units of demand on each idle mid/big CPU, raising
+the processing rate request by about 13% while idle.
 
 ### kernel.scheduler.pi-target-eligibility=\<bool\>
 
-**Default:** `false`
+**Default:** `true`
 
 When enabled, priority inheritance keeps the thread it boosts (the target, e.g.
 a lock holder) eligible to run:
@@ -1160,7 +1168,8 @@ a lock holder) eligible to run:
 When disabled, the time slice of a deadline target is composed strictly by the
 lag equation and clamped at zero, and fair activations are left as they are.
 
-TODO(https://fxbug.dev/573204130): Remove once enabled by default.
+TODO(https://fxbug.dev/573204130): Remove the option once the default has
+baked.
 
 ### kernel.scheduler.fair-placement-affinity=\[cluster | idle | headroom\]
 
