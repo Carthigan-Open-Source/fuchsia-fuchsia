@@ -2,8 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-config("config") {
+config("double-conversion_config") {
   visibility = [ ":double-conversion" ]
+
+  include_dirs = [ "src" ]
 
   cflags = [
     "-Wno-unused-const-variable",
@@ -39,5 +41,5 @@ static_library("double-conversion") {
     "src/double-conversion/utils.h",
   ]
 
-  configs += [ ":config" ]
+  public_configs = [ ":double-conversion_config" ]
 }

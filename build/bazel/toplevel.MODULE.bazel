@@ -151,6 +151,12 @@ local_path_override(
     # LINT.ThenChange(//build/bazel/scripts/workspace_utils.py)
 )
 
+bazel_dep(name = "double-conversion", version = "")
+local_path_override(
+    module_name = "double-conversion",
+    path = "third_party/double-conversion/src",
+)
+
 bazel_dep(name = "re2", version = "")
 local_path_override(
     module_name = "re2",
