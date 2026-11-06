@@ -35,5 +35,6 @@ test_suite(
         "//src/devices/testing/fake-bti/test:fake-bti-test",
         "//src/devices/testing/fake-object/test:fake-object-test",
         "//src/devices/testing/fake-resource/test:fake-resource-test",
+        "//src/devices/usb/bin/usb-cli:tests",
     ],
 )
