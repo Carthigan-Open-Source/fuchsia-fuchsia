@@ -230,10 +230,10 @@ impl Pipe {
         {
             security::check_task_capable(current_task, CAP_SYS_RESOURCE)?;
         }
-        let was_writable = self.is_writable(uapi::PIPE_BUF as usize);
         self.messages.set_capacity(requested_capacity)?;
         if requested_capacity > old_capacity {
-            self.notify_write_space(was_writable);
+            self.notify_fd_events(FdEvents::POLLOUT);
+            self.waiters.notify_value(PIPE_WRITE_SPACE_WAIT_KEY);
         }
         Ok(())
     }
