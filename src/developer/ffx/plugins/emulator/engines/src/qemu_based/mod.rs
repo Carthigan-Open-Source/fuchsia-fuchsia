@@ -274,10 +274,6 @@ pub(crate) mod femu;
 pub(crate) mod gpt;
 pub(crate) mod qemu;
 
-const COMMAND_CONSOLE: &str = "./monitor";
-const MACHINE_CONSOLE: &str = "./qmp";
-const SERIAL_CONSOLE: &str = "./serial";
-
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct PortPair {
     pub guest: u16,
@@ -1109,8 +1105,8 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
     fn get_engine_state(&self) -> EngineState;
 
     /// Attach to emulator's console socket.
-    fn attach_to(&self, path: &Path, console: EngineConsoleType) -> Result<()> {
-        let console_path = self.get_path_for_console_type(path, console);
+    fn attach_to(&self, console: EngineConsoleType) -> Result<()> {
+        let console_path = self.get_path_for_console_type(console);
         let mut socket = QemuSocket::new(&console_path);
         socket.connect().map_err(|e| bug!("Error connecting to console: {e}"))?;
         let stream = socket.stream().ok_or_else(|| bug!("No socket connected."))?;
@@ -1132,13 +1128,14 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         Ok(())
     }
 
-    fn get_path_for_console_type(&self, path: &Path, console: EngineConsoleType) -> PathBuf {
-        path.join(match console {
-            EngineConsoleType::Command => COMMAND_CONSOLE,
-            EngineConsoleType::Machine => MACHINE_CONSOLE,
-            EngineConsoleType::Serial => SERIAL_CONSOLE,
+    fn get_path_for_console_type(&self, console: EngineConsoleType) -> PathBuf {
+        let runtime = &self.emu_config().runtime;
+        match console {
+            EngineConsoleType::Command => runtime.get_monitor_socket_path(),
+            EngineConsoleType::Machine => runtime.get_qmp_socket_path(),
+            EngineConsoleType::Serial => runtime.get_console_socket_path(),
             EngineConsoleType::None => panic!("No path exists for EngineConsoleType::None"),
-        })
+        }
     }
 
     /// Connect to the qmp socket for the emulator instance and read the port mappings.
@@ -1168,8 +1165,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         };
 
         // Open machine socket
-        let instance_dir = &self.emu_config().runtime.instance_directory;
-        let console_path = self.get_path_for_console_type(instance_dir, EngineConsoleType::Machine);
+        let console_path = self.get_path_for_console_type(EngineConsoleType::Machine);
         let mut socket = QemuSocket::new(&console_path);
 
         // Start the timeout tracking here so it includes opening the socket,
@@ -2487,7 +2483,7 @@ pub(crate) mod tests {
         // Set up a socket that behaves like QMP
         env::set_current_dir(engine.emu_config().runtime.instance_directory.clone())
             .expect("setting current dir");
-        let listener = UnixListener::bind(MACHINE_CONSOLE).expect("binding machine console");
+        let listener = UnixListener::bind("qmp").expect("binding machine console");
         env::set_current_dir(&cwd).expect("setting current dir");
 
         // Helper function for this test to be the QEMU side of the QMP socket.

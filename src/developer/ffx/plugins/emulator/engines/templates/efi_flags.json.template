@@ -54,13 +54,13 @@
         interface is documented at
         https://github.com/qemu/qemu/blob/master/qga/qapi-schema.json. }}
     "-qmp-pretty",
-    "unix:{{runtime.instance_directory}}/qmp,server,nowait",
+    "unix:{{#if runtime.qmp_socket}}{{runtime.qmp_socket}}{{else}}{{runtime.instance_directory}}/qmp{{/if}},server,nowait",
     {{#if (eq runtime.console "monitor")}}
         "-monitor",
         "stdio",
     {{else}}
         "-monitor",
-        "unix:{{runtime.instance_directory}}/monitor,server,nowait",
+        "unix:{{#if runtime.monitor_socket}}{{runtime.monitor_socket}}{{else}}{{runtime.instance_directory}}/monitor{{/if}},server,nowait",
     {{/if}}
     {{#if (eq runtime.console "console")}}
         "-chardev",
@@ -71,7 +71,7 @@
         "char0",
     {{else}}
         "-serial",
-        "unix:{{runtime.instance_directory}}/serial,server,nowait,logfile={{host.log}}.serial",
+        "unix:{{#if runtime.console_socket}}{{runtime.console_socket}}{{else}}{{runtime.instance_directory}}/serial{{/if}},server,nowait,logfile={{host.log}}.serial",
     {{/if}}
 
     {{#if runtime.serial_socket}}

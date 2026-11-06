@@ -130,7 +130,7 @@ impl EmulatorEngine for FemuEngine {
     }
 
     fn attach(&self, console: EngineConsoleType) -> Result<()> {
-        self.attach_to(&self.data.get_emulator_configuration().runtime.instance_directory, console)
+        self.attach_to(console)
     }
 
     /// Build the Command to launch Android emulator running Fuchsia.

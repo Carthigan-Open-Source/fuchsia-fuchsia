@@ -398,6 +398,21 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub serial_socket: PathBuf,
 
+    /// Path to the QEMU human monitor (HMP) UNIX domain socket. When empty, the socket is
+    /// `monitor` inside `instance_directory`.
+    #[serde(default, skip_serializing_if = "is_empty_path")]
+    pub monitor_socket: PathBuf,
+
+    /// Path to the QEMU machine protocol (QMP) UNIX domain socket. When empty, the socket is
+    /// `qmp` inside `instance_directory`.
+    #[serde(default, skip_serializing_if = "is_empty_path")]
+    pub qmp_socket: PathBuf,
+
+    /// Path to the UNIX domain socket for the guest's console when it isn't attached to stdio.
+    /// When empty, the socket is `serial` inside `instance_directory`.
+    #[serde(default, skip_serializing_if = "is_empty_path")]
+    pub console_socket: PathBuf,
+
     /// The verbosity level of the logs for this instance.
     pub log_level: LogLevel,
 
@@ -450,17 +465,43 @@ pub struct RuntimeConfig {
 }
 
 const DEFAULT_SERIAL_SOCKET_NAME: &str = "serial_transport";
+const DEFAULT_MONITOR_SOCKET_NAME: &str = "monitor";
+const DEFAULT_QMP_SOCKET_NAME: &str = "qmp";
+const DEFAULT_CONSOLE_SOCKET_NAME: &str = "serial";
+
+fn is_empty_path(path: &PathBuf) -> bool {
+    path.as_os_str().is_empty()
+}
 
 impl RuntimeConfig {
+    fn socket_path_or_default(&self, socket: &Path, default_name: &str) -> PathBuf {
+        if socket.as_os_str().is_empty() {
+            self.instance_directory.join(default_name)
+        } else {
+            socket.to_path_buf()
+        }
+    }
+
     /// Returns the path to the emulator's serial console UNIX domain socket,
     /// falling back to `serial_transport` inside `instance_directory` when
     /// `serial_socket` is not explicitly configured.
     pub fn get_serial_socket_path(&self) -> PathBuf {
-        if self.serial_socket.as_os_str().is_empty() {
-            self.instance_directory.join(DEFAULT_SERIAL_SOCKET_NAME)
-        } else {
-            self.serial_socket.clone()
-        }
+        self.socket_path_or_default(&self.serial_socket, DEFAULT_SERIAL_SOCKET_NAME)
+    }
+
+    /// Returns the path to the QEMU human monitor (HMP) UNIX domain socket.
+    pub fn get_monitor_socket_path(&self) -> PathBuf {
+        self.socket_path_or_default(&self.monitor_socket, DEFAULT_MONITOR_SOCKET_NAME)
+    }
+
+    /// Returns the path to the QEMU machine protocol (QMP) UNIX domain socket.
+    pub fn get_qmp_socket_path(&self) -> PathBuf {
+        self.socket_path_or_default(&self.qmp_socket, DEFAULT_QMP_SOCKET_NAME)
+    }
+
+    /// Returns the path to the UNIX domain socket for the guest's console.
+    pub fn get_console_socket_path(&self) -> PathBuf {
+        self.socket_path_or_default(&self.console_socket, DEFAULT_CONSOLE_SOCKET_NAME)
     }
 }
 
@@ -752,5 +793,37 @@ mod tests {
 
         config.serial_socket = PathBuf::from("/tmp/femu_s_12345");
         assert_eq!(config.get_serial_socket_path(), PathBuf::from("/tmp/femu_s_12345"));
+    }
+
+    #[test]
+    fn test_get_qemu_socket_paths() {
+        let mut config = RuntimeConfig {
+            instance_directory: PathBuf::from("/tmp/emu_instance"),
+            ..Default::default()
+        };
+        assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/emu_instance/monitor"));
+        assert_eq!(config.get_qmp_socket_path(), PathBuf::from("/tmp/emu_instance/qmp"));
+        assert_eq!(config.get_console_socket_path(), PathBuf::from("/tmp/emu_instance/serial"));
+
+        config.monitor_socket = PathBuf::from("/tmp/femu_m_12345");
+        config.qmp_socket = PathBuf::from("/tmp/femu_q_12345");
+        config.console_socket = PathBuf::from("/tmp/femu_c_12345");
+        assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/femu_m_12345"));
+        assert_eq!(config.get_qmp_socket_path(), PathBuf::from("/tmp/femu_q_12345"));
+        assert_eq!(config.get_console_socket_path(), PathBuf::from("/tmp/femu_c_12345"));
+    }
+
+    #[test]
+    fn test_runtime_config_without_qemu_sockets_deserializes() {
+        // engine.json files written before the QEMU socket fields existed don't have them.
+        let mut value = serde_json::to_value(RuntimeConfig::default()).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        assert!(!fields.contains_key("monitor_socket"));
+        assert!(!fields.contains_key("qmp_socket"));
+        assert!(!fields.contains_key("console_socket"));
+        fields.insert("instance_directory".into(), "/tmp/emu_instance".into());
+
+        let config: RuntimeConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.get_monitor_socket_path(), PathBuf::from("/tmp/emu_instance/monitor"));
     }
 }

@@ -1038,6 +1038,37 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn test_templates_use_configured_qemu_sockets() {
+        for kernel_image in [None, Some(PathBuf::from("/path/to/some.efi"))] {
+            let config = EmulatorConfiguration {
+                guest: GuestConfig { kernel_image: kernel_image.clone(), ..Default::default() },
+                host: HostConfig { networking: NetworkingMode::None, ..Default::default() },
+                runtime: RuntimeConfig {
+                    instance_directory: "/instance".into(),
+                    monitor_socket: "/tmp/femu_m_1".into(),
+                    qmp_socket: "/tmp/femu_q_1".into(),
+                    console_socket: "/tmp/femu_c_1".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let args = process_flag_template(&config).expect("ok processing").args;
+            for expected in [
+                "unix:/tmp/femu_q_1,server,nowait",
+                "unix:/tmp/femu_m_1,server,nowait",
+                "unix:/tmp/femu_c_1,server,nowait,logfile=.serial",
+            ] {
+                assert!(
+                    args.iter().any(|a| a == expected),
+                    "{kernel_image:?}: {expected} in {args:?}"
+                );
+            }
+            assert!(!args.iter().any(|a| a.contains("/instance/")), "{kernel_image:?}: {args:?}");
+        }
+    }
+
+    #[fuchsia::test]
     fn test_efi_template_avx2_disabled() {
         let config = EmulatorConfiguration {
             guest: GuestConfig {

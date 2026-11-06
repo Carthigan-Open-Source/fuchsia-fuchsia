@@ -147,25 +147,37 @@ impl EngineBuilder {
 
         // UNIX domain socket paths are limited to 108 characters on Linux (sockaddr_un.sun_path).
         // In isolated test environments (e.g. on LUCI builders), the instance directory path
-        // can be extremely deep, exceeding this limit and causing QEMU to fail to bind the
-        // serial port.
-        // To prevent this, we generate a unique socket path in the system temporary directory
-        // (which is typically short and writeable) and store it in the emulator configuration
-        // (engine.json). Clients read this configuration to connect directly to the short path,
+        // can be extremely deep, exceeding this limit and causing QEMU to fail to bind its
+        // sockets.
+        // To prevent this, we generate unique socket paths in the system temporary directory
+        // (which is typically short and writeable) and store them in the emulator configuration
+        // (engine.json). Clients read this configuration to connect directly to the short paths,
         // completely bypassing the limit without requiring fragile symlinks. We use a hash of
-        // the instance directory and the user's UID to ensure the socket path is unique and
-        // does not conflict between multiple users or different emulator instances.
-        if qemu_based::is_uart_enabled(&self.emulator_configuration)
-            && self.emulator_configuration.runtime.serial_socket.as_os_str().is_empty()
-        {
-            let mut hasher = DefaultHasher::new();
-            instance_dir.hash(&mut hasher);
-            nix::unistd::getuid().hash(&mut hasher);
-            let hash_val = hasher.finish();
-
-            let mut temp_dir = std::env::temp_dir();
-            temp_dir.push(format!("femu_s_{:x}", hash_val));
-            self.emulator_configuration.runtime.serial_socket = temp_dir;
+        // the instance directory and the user's UID to ensure the socket paths are unique and
+        // do not conflict between multiple users or different emulator instances.
+        let mut hasher = DefaultHasher::new();
+        instance_dir.hash(&mut hasher);
+        nix::unistd::getuid().hash(&mut hasher);
+        let hash_val = hasher.finish();
+        let short_socket_path =
+            |prefix: &str| std::env::temp_dir().join(format!("femu_{prefix}_{:x}", hash_val));
+        let uart_enabled = qemu_based::is_uart_enabled(&self.emulator_configuration);
+        let runtime = &mut self.emulator_configuration.runtime;
+        if uart_enabled && runtime.serial_socket.as_os_str().is_empty() {
+            runtime.serial_socket = short_socket_path("s");
+        }
+        // Custom flag templates may place the QEMU control sockets anywhere (typically in the
+        // instance directory), so only the built-in templates use the short paths.
+        if runtime.template.is_none() {
+            if runtime.monitor_socket.as_os_str().is_empty() {
+                runtime.monitor_socket = short_socket_path("m");
+            }
+            if runtime.qmp_socket.as_os_str().is_empty() {
+                runtime.qmp_socket = short_socket_path("q");
+            }
+            if runtime.console_socket.as_os_str().is_empty() {
+                runtime.console_socket = short_socket_path("c");
+            }
         }
 
         let serial_enabled = self
@@ -343,6 +355,38 @@ mod tests {
 
         let engine = builder.build().await.expect("engine built");
         assert!(engine.emu_config().runtime.serial_socket.as_os_str().is_empty());
+        // The QEMU control sockets are kept short regardless of the instance directory's length.
+        let runtime = &engine.emu_config().runtime;
+        for (socket, prefix) in [
+            (&runtime.monitor_socket, "femu_m_"),
+            (&runtime.qmp_socket, "femu_q_"),
+            (&runtime.console_socket, "femu_c_"),
+        ] {
+            let short_prefix = std::env::temp_dir().join(prefix);
+            assert!(socket.to_string_lossy().starts_with(&*short_prefix.to_string_lossy()));
+        }
+
+        // Custom flag templates choose their own socket paths, so these stay unset.
+        let mut cfg_template = EmulatorConfiguration::default();
+        cfg_template.runtime.name = "test-emu-template".to_string();
+        cfg_template.runtime.config_override = true;
+        let template_path = temp_dir.path().join("custom.json.template");
+        std::fs::write(
+            &template_path,
+            r#"{"args": [], "envs": {}, "features": [], "kernel_args": [], "options": []}"#,
+        )
+        .expect("write template");
+        cfg_template.runtime.template = Some(template_path);
+        let engine_template = EngineBuilder::new(&env.context, emu_instances.clone())
+            .config(cfg_template)
+            .engine_type(EngineType::Qemu)
+            .build()
+            .await
+            .expect("custom template engine built");
+        let runtime = &engine_template.emu_config().runtime;
+        assert!(runtime.monitor_socket.as_os_str().is_empty());
+        assert!(runtime.qmp_socket.as_os_str().is_empty());
+        assert!(runtime.console_socket.as_os_str().is_empty());
         let serial = match &engine.emu_config().runtime.serial_number {
             SerialMode::Enabled(s) => s,
             _ => panic!(

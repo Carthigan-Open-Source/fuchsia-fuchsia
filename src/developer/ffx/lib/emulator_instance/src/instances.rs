@@ -43,9 +43,16 @@ impl EmulatorInstances {
         let path = self.get_instance_dir(instance_name, false)?;
         if path.exists() {
             if let Ok(EngineOption::DoesExist(data)) = read_from_disk(&path) {
-                let socket_path =
-                    data.get_emulator_configuration().runtime.get_serial_socket_path();
-                let _ = std::fs::remove_file(socket_path);
+                let runtime = &data.get_emulator_configuration().runtime;
+                // Some sockets live outside the instance directory (e.g. in /tmp).
+                for socket_path in [
+                    &runtime.serial_socket,
+                    &runtime.monitor_socket,
+                    &runtime.qmp_socket,
+                    &runtime.console_socket,
+                ] {
+                    let _ = std::fs::remove_file(socket_path);
+                }
             }
 
             log::debug!("Removing {:?} for {:?}", path, path.as_path().file_name().unwrap());
@@ -277,21 +284,29 @@ mod tests {
         emu_instances.clean_up_instance_dir("path3").expect("cleanup path3");
         assert!(!path1.exists());
 
-        // Clean up an instance with an external serial_socket file
+        // Clean up an instance with external socket files
         let path4 = instance_root.join("path4");
         create_dir_all(path4.as_path())?;
         let external_socket = instance_root.join("femu_s_external");
         let _ = File::create(&external_socket)?;
         assert!(external_socket.exists());
+        let monitor_socket = instance_root.join("femu_m_external");
+        let _ = File::create(&monitor_socket)?;
+        let qmp_socket = instance_root.join("femu_q_external");
+        let _ = File::create(&qmp_socket)?;
 
         let mut instance_data = EmulatorInstanceData::new_with_state("path4", EngineState::Staged);
         instance_data.emulator_configuration.runtime.instance_directory = path4.clone();
         instance_data.emulator_configuration.runtime.serial_socket = external_socket.clone();
+        instance_data.emulator_configuration.runtime.monitor_socket = monitor_socket.clone();
+        instance_data.emulator_configuration.runtime.qmp_socket = qmp_socket.clone();
         write_to_disk(&instance_data, &path4)?;
 
         emu_instances.clean_up_instance_dir("path4").expect("cleanup path4");
         assert!(!path4.exists());
         assert!(!external_socket.exists());
+        assert!(!monitor_socket.exists());
+        assert!(!qmp_socket.exists());
         Ok(())
     }
 

@@ -118,10 +118,7 @@ impl QemuEngine {
         }
         self.check_snapshots_enabled()?;
         let emu_config = self.data.get_emulator_configuration();
-        let socket_path = self.get_path_for_console_type(
-            &emu_config.runtime.instance_directory,
-            EngineConsoleType::Command,
-        );
+        let socket_path = self.get_path_for_console_type(EngineConsoleType::Command);
         let memory = emu_config.device.memory.as_bytes().unwrap_or(u64::MAX);
         Monitor::connect(&socket_path, monitor::snapshot_timeout(memory))
     }
@@ -276,7 +273,7 @@ impl EmulatorEngine for QemuEngine {
     }
 
     fn attach(&self, console: EngineConsoleType) -> Result<()> {
-        self.attach_to(&self.data.get_emulator_configuration().runtime.instance_directory, console)
+        self.attach_to(console)
     }
 
     fn save_snapshot<'a>(&'a mut self, name: &'a str) -> BoxFuture<'a, Result<()>> {
@@ -435,10 +432,7 @@ impl EmulatorEngine for QemuEngine {
 impl QemuEngine {
     /// Captures a screenshot and saves it as a PNG file using QEMU's QMP screendump command.
     async fn capture_screenshot_qmp(&mut self, absolute_path: &Path) -> Result<()> {
-        let instance_dir =
-            self.data.get_emulator_configuration().runtime.instance_directory.clone();
-        let console_path =
-            self.get_path_for_console_type(&instance_dir, EngineConsoleType::Machine);
+        let console_path = self.get_path_for_console_type(EngineConsoleType::Machine);
 
         let mut socket = QemuSocket::new(&console_path);
         let stream = self.open_socket(&mut socket, &QMP_TIMEOUT).await?;
@@ -467,10 +461,7 @@ impl QemuEngine {
 
     /// Sends each step as one QMP `input-send-event` command over a single QMP connection.
     async fn send_input_qmp(&mut self, steps: &[InputStep]) -> Result<()> {
-        let instance_dir =
-            self.data.get_emulator_configuration().runtime.instance_directory.clone();
-        let console_path =
-            self.get_path_for_console_type(&instance_dir, EngineConsoleType::Machine);
+        let console_path = self.get_path_for_console_type(EngineConsoleType::Machine);
 
         let mut socket = QemuSocket::new(&console_path);
         let stream = self.open_socket(&mut socket, &QMP_TIMEOUT).await?;
