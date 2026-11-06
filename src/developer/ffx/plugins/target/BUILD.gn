@@ -70,6 +70,7 @@ if (is_host) {
       "discover:tests",
       "echo:tests",
       "get-time:tests",
+      "list:tests",
       "log-message:tests",
       "off:tests",
       "remove:tests",
