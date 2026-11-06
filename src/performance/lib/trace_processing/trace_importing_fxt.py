@@ -420,7 +420,7 @@ class _FxtImporter:
             ts_ns: int
             pid: int
             tid: int
-            id: int | None
+            track_id: int | None
             args: dict[str, Any]
 
         if self.patterns is not None and len(self.patterns) > 0:
@@ -460,7 +460,6 @@ class _FxtImporter:
             pid = row.pid
             tid = row.tid
             arg_id = row.arg_set_id
-            counter_id = row.id
             track_id: int | None = None
 
             args = (
@@ -500,7 +499,7 @@ class _FxtImporter:
                     ts_ns=ts_ns,
                     pid=pid,
                     tid=tid,
-                    id=counter_id,
+                    track_id=track_id,
                     args=args,
                 )
             else:
@@ -518,7 +517,12 @@ class _FxtImporter:
                 tid=group.tid,
                 args=group.args,
             )
-            counter_events.append(trace_model.CounterEvent(id=0, base=base))
+            counter_events.append(
+                trace_model.CounterEvent(
+                    id=group.track_id if group.track_id is not None else 0,
+                    base=base,
+                )
+            )
 
         return self._Counters(counter_events)
 

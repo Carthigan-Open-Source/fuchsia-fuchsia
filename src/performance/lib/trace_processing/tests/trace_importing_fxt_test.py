@@ -212,6 +212,62 @@ class QueriesTest(unittest.TestCase):
         self.assertIsInstance(counters.events[0], trace_model.CounterEvent)
         self.assertEqual(counters.events[0].name, "cpu_usage")
 
+    def test_get_counter_events_preserves_track_id(self) -> None:
+        fresh_importer = trace_importing_fxt._FxtImporter(self.session)
+        fresh_importer._args_map = {}
+        mock_rows = [
+            trace_importing_fxt._CounterRow(
+                1000, 1000.0, "Rate:CPU:0", 0, 0, None, 10
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 360.0, "Rate:CPU:3", 0, 0, None, 11
+            ),
+            trace_importing_fxt._CounterRow(
+                1000, 0.75, "cpu_load", 0, 0, None, 12
+            ),
+        ]
+        with mock.patch.object(
+            fresh_importer, "_query_as", return_value=iter(mock_rows)
+        ):
+            events = fresh_importer.get_counter_events().events
+
+        expected: list[trace_model.Event] = [
+            trace_model.CounterEvent(
+                0,
+                trace_model.Event(
+                    category="",
+                    name="Rate",
+                    start=trace_time.TimePoint(1000),
+                    pid=0,
+                    tid=0,
+                    args={"CPU": 1000.0},
+                ),
+            ),
+            trace_model.CounterEvent(
+                3,
+                trace_model.Event(
+                    category="",
+                    name="Rate",
+                    start=trace_time.TimePoint(1000),
+                    pid=0,
+                    tid=0,
+                    args={"CPU": 360.0},
+                ),
+            ),
+            trace_model.CounterEvent(
+                0,
+                trace_model.Event(
+                    category="",
+                    name="cpu_load",
+                    start=trace_time.TimePoint(1000),
+                    pid=0,
+                    tid=0,
+                    args={"value": 0.75},
+                ),
+            ),
+        ]
+        test_utils.assertEventListsEqual(self, events, expected)
+
     def test_get_scheduling_records(self) -> None:
         scheduling = self.importer.get_scheduling_records()
         # Verify context switches scheduling tracks populated with actual trace records
