@@ -67,6 +67,26 @@ var (
 		"test_type": true,
 	})
 
+	// `fx_test_component_with_expectations()` sets `check_includes` internally
+	// and configures `component_name` on its manifest target instead.
+	allowedFxTestComponentWithExpectationsAttrs = map[string]bool{
+		"name":                               true,
+		"compiled_manifest":                  true,
+		"expectations":                       true,
+		"treatment_of_cases_with_error_logs": true,
+		"test_type":                          true,
+		"deps":                               true,
+		"testonly":                           true,
+		"visibility":                         true,
+		"tags":                               true,
+		"target_compatible_with":             true,
+	}
+
+	allowedErrorLogsTreatments = map[string]bool{
+		"SKIP_CASES_WITH_ERROR_LOGS":     true,
+		"RUN_ONLY_CASES_WITH_ERROR_LOGS": true,
+	}
+
 	allowedFxPackagedBinaryAttrs = map[string]bool{
 		"name":                   true,
 		"binary":                 true,
@@ -84,7 +104,9 @@ var (
 // isFxManifestRule returns whether `rule` compiles a component manifest that
 // GN targets can pass to `get_target_outputs()`.
 func isFxManifestRule(rule string) bool {
-	return rule == "fx_component_manifest" || rule == "fx_compiled_manifest"
+	return rule == "fx_component_manifest" ||
+		rule == "fx_component_manifest_with_expectations" ||
+		rule == "fx_compiled_manifest"
 }
 
 // prepareFxCompiledManifest validates a Bazel `fx_compiled_manifest()` call and
@@ -170,16 +192,20 @@ func prepareFxCompiledManifest(call *syntax.CallExpr) error {
 	return nil
 }
 
-// validateFxComponentManifest validates a Bazel `fx_component_manifest()` call
-// before converting it to GN `fuchsia_component_manifest()`.
+// validateFxComponentManifest validates a Bazel `fx_component_manifest()` or
+// `fx_component_manifest_with_expectations()` call before converting it to GN.
 func validateFxComponentManifest(call *syntax.CallExpr) error {
+	rule := "fx_component_manifest"
+	if fn, ok := call.Fn.(*syntax.Ident); ok {
+		rule = fn.Name
+	}
 	var name string
 	hasManifest := false
 
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
 		if !ok || binaryExpr.Op != syntax.EQ {
-			return fmt.Errorf("fx_component_manifest only accepts keyword arguments, got %T", arg)
+			return fmt.Errorf("%s only accepts keyword arguments, got %T", rule, arg)
 		}
 		shouldSkip, err := hasSkipAnnotation(binaryExpr)
 		if err != nil {
@@ -193,13 +219,13 @@ func validateFxComponentManifest(call *syntax.CallExpr) error {
 			return fmt.Errorf("expected identifier for argument name, got %T", binaryExpr.X)
 		}
 		if !allowedFxComponentManifestAttrs[ident.Name] {
-			return fmt.Errorf("bazel2gn doesn't support attribute %q of fx_component_manifest; use # @bazel2gn:skip and write the GN copy by hand", ident.Name)
+			return fmt.Errorf("bazel2gn doesn't support attribute %q of %s; use # @bazel2gn:skip and write the GN copy by hand", ident.Name, rule)
 		}
 		switch ident.Name {
 		case "name":
 			name, err = stringLiteralValue(binaryExpr.Y)
 			if err != nil {
-				return fmt.Errorf("fx_component_manifest name: %v", err)
+				return fmt.Errorf("%s name: %v", rule, err)
 			}
 		case "manifest":
 			hasManifest = true
@@ -207,25 +233,33 @@ func validateFxComponentManifest(call *syntax.CallExpr) error {
 	}
 
 	if name == "" {
-		return errors.New("missing `name` attribute in fx_component_manifest")
+		return fmt.Errorf("missing `name` attribute in %s", rule)
 	}
 	if !hasManifest {
-		return fmt.Errorf("missing `manifest` attribute in fx_component_manifest %q", name)
+		return fmt.Errorf("missing `manifest` attribute in %s %q", rule, name)
 	}
 	return nil
 }
 
-// validateFxComponent validates a Bazel `fx_component()` call before converting
-// it to GN `fuchsia_component()`.
+// validateFxComponent validates a Bazel `fx_component()`,
+// `fx_test_component()`, or `fx_test_component_with_expectations()` call before
+// converting it to GN.
 func validateFxComponent(call *syntax.CallExpr) error {
 	rule := "fx_component"
 	allowedAttrs := allowedFxComponentAttrs
-	if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == internalFxTestComponentRule {
-		rule = "fx_test_component"
-		allowedAttrs = allowedFxTestComponentAttrs
+	if fn, ok := call.Fn.(*syntax.Ident); ok {
+		switch fn.Name {
+		case internalFxTestComponentRule:
+			rule = "fx_test_component"
+			allowedAttrs = allowedFxTestComponentAttrs
+		case internalFxTestComponentWithExpectationsRule:
+			rule = "fx_test_component_with_expectations"
+			allowedAttrs = allowedFxTestComponentWithExpectationsAttrs
+		}
 	}
 	var name string
-	var compiledManifestExpr syntax.Expr
+	var compiledManifestExpr, treatmentExpr syntax.Expr
+	hasExpectations := false
 
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
@@ -254,6 +288,10 @@ func validateFxComponent(call *syntax.CallExpr) error {
 			}
 		case "compiled_manifest":
 			compiledManifestExpr = binaryExpr.Y
+		case "expectations":
+			hasExpectations = true
+		case "treatment_of_cases_with_error_logs":
+			treatmentExpr = binaryExpr.Y
 		}
 	}
 
@@ -263,21 +301,38 @@ func validateFxComponent(call *syntax.CallExpr) error {
 	if compiledManifestExpr == nil {
 		return fmt.Errorf("missing `compiled_manifest` attribute in %s %q", rule, name)
 	}
+	if rule == "fx_test_component_with_expectations" && !hasExpectations {
+		return fmt.Errorf("missing `expectations` attribute in %s %q", rule, name)
+	}
+	if treatmentExpr != nil {
+		if lit, ok := unwrapParenExpr(treatmentExpr).(*syntax.Literal); ok {
+			treatment, err := stringLiteralValue(lit)
+			if err != nil {
+				return fmt.Errorf("%s treatment_of_cases_with_error_logs: %v", rule, err)
+			}
+			if !allowedErrorLogsTreatments[treatment] {
+				return fmt.Errorf("invalid treatment_of_cases_with_error_logs %q in %s %q", treatment, rule, name)
+			}
+		}
+	}
 
 	cmTarget, err := localTargetLabelValue(compiledManifestExpr)
 	if err != nil {
 		return fmt.Errorf("%s %q compiled_manifest: %v", rule, name, err)
 	}
 	if !strings.HasPrefix(cmTarget, ":") {
-		return fmt.Errorf("%s %q compiled_manifest %q must refer to a target in the same BUILD file (\":<target>\") because GN fuchsia_component calls get_target_outputs(cm_label); use # @bazel2gn:skip and write the GN copy by hand", rule, name, cmTarget)
+		return fmt.Errorf("%s %q compiled_manifest %q must refer to a target in the same BUILD file (\":<target>\") because GN calls get_target_outputs(cm_label); use # @bazel2gn:skip and write the GN copy by hand", rule, name, cmTarget)
 	}
 	return nil
 }
 
 // isConvertedFxComponentRule returns whether `rule` is converted to a GN
-// `fuchsia_component()` or `fuchsia_test_component()`.
+// `fuchsia_component()`, `fuchsia_test_component()`, or
+// `fuchsia_test_component_with_expectations()`.
 func isConvertedFxComponentRule(rule string) bool {
-	return rule == "fx_component" || rule == internalFxTestComponentRule
+	return rule == "fx_component" ||
+		rule == internalFxTestComponentRule ||
+		rule == internalFxTestComponentWithExpectationsRule
 }
 
 // mustMergeAllowedAttrs returns the union of the allowed attribute sets.
@@ -313,19 +368,19 @@ type packagedBinaryRecord struct {
 	emittedName bool
 }
 
-// resolveComponentTargets prepares a parsed `BUILD.bazel` file so
-// `fx_component_manifest()`, `fx_component()` and converted
-// `fx_test_component()` targets (see `resolveTestPackages()`) convert cleanly
-// to GN:
+// resolveComponentTargets prepares a parsed `BUILD.bazel` file so component
+// manifests and converted component targets (see `resolveTestPackages()`)
+// convert cleanly to GN:
 //
-//  1. Skips any `fx_component_manifest()` statement referenced via
-//     `compiled_manifest` by an unconverted `fx_test_component()` or a skipped
-//     `fx_component()` in the same file when not referenced by any un-skipped
+//  1. Skips any `fx_component_manifest()` or
+//     `fx_component_manifest_with_expectations()` statement referenced via
+//     `compiled_manifest` only by an unconverted test component or a skipped
+//     component in the same file when not referenced by any un-skipped
 //     converted component or `fuchsia_structured_config_rust_lib()`.
-//  2. Hoists any `fx_component_manifest()` statement that appears after an
-//     earlier converted component or `fuchsia_structured_config_rust_lib()`
-//     referencing it via `:manifest`, since GN's `get_target_outputs(cm_label)`
-//     requires the manifest target to be evaluated earlier in `BUILD.gn`.
+//  2. Hoists any manifest statement that appears after an earlier converted
+//     component or `fuchsia_structured_config_rust_lib()` referencing it via
+//     `:manifest`, since GN's `get_target_outputs(cm_label)` requires the
+//     manifest target to be evaluated earlier in `BUILD.gn`.
 //  3. Resolves `fx_packaged_binary()` targets referenced by converted
 //     component `deps`: unwrapping directly to `:<binary>` when
 //     `install_root + binary_name` matches the GN target's default
@@ -482,9 +537,10 @@ func checkCompiledManifestConsumers(f *syntax.File) error {
 }
 
 // skipBazelOnlyComponentManifests omits any un-skipped `fx_component_manifest`
-// statement referenced via `compiled_manifest` by an unconverted
-// `fx_test_component` or a skipped `fx_component` in the same file and not by
-// any un-skipped converted component or `fuchsia_structured_config_rust_lib`.
+// or `fx_component_manifest_with_expectations` statement referenced via
+// `compiled_manifest` by an unconverted test component or a skipped component
+// in the same file and not by any un-skipped converted component or
+// `fuchsia_structured_config_rust_lib`.
 func skipBazelOnlyComponentManifests(f *syntax.File) error {
 	convertedConsumers := map[string]bool{}
 	bazelOnlyConsumers := map[string]bool{}
@@ -500,7 +556,9 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 		}
 		var cmAttr string
 		switch fn.Name {
-		case "fx_component", "fx_test_component", internalFxTestComponentRule:
+		case "fx_component",
+			"fx_test_component", internalFxTestComponentRule,
+			"fx_test_component_with_expectations", internalFxTestComponentWithExpectationsRule:
 			cmAttr = "compiled_manifest"
 		case "fuchsia_structured_config_rust_lib":
 			cmAttr = "cm_label"
@@ -516,7 +574,7 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 			continue
 		}
 		mName := strings.TrimPrefix(cmVal, ":")
-		if fn.Name == "fx_test_component" || bazelRuleToGNTemplate[fn.Name] == noGNEquivalent || stmtSkip || attrSkip {
+		if bazelRuleToGNTemplate[fn.Name] == noGNEquivalent || stmtSkip || attrSkip {
 			bazelOnlyConsumers[mName] = true
 		} else {
 			convertedConsumers[mName] = true
@@ -530,7 +588,8 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 	newStmts := make([]syntax.Stmt, 0, len(f.Stmts))
 	for _, stmt := range f.Stmts {
 		if call, ok := callOfStmt(stmt); ok {
-			if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "fx_component_manifest" {
+			if fn, ok := call.Fn.(*syntax.Ident); ok &&
+				(fn.Name == "fx_component_manifest" || fn.Name == "fx_component_manifest_with_expectations") {
 				skip, err := hasSkipAnnotation(stmt)
 				if err != nil {
 					return err
@@ -605,15 +664,12 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		var cmAttr string
-		switch fn.Name {
-		case "fx_component", internalFxTestComponentRule:
+		switch {
+		case isConvertedFxComponentRule(fn.Name):
 			cmAttr = "compiled_manifest"
-		case "fuchsia_structured_config_rust_lib":
+		case fn.Name == "fuchsia_structured_config_rust_lib":
 			cmAttr = "cm_label"
 		default:
-			continue
-		}
-		if bazelRuleToGNTemplate[fn.Name] == noGNEquivalent {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)

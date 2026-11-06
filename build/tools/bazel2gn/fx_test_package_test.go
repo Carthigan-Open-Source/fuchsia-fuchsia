@@ -523,7 +523,7 @@ fx_package(
 	name = "foo-tests",
 	test_components = [":component"],
 )`,
-			wantErr: "isn't an un-skipped fx_test_component or fx_unittest_component",
+			wantErr: "isn't an un-skipped fx_test_component, fx_test_component_with_expectations, or fx_unittest_component",
 		},
 		{
 			name: "undefined test component in converted package",
@@ -531,7 +531,7 @@ fx_package(
 	name = "foo-tests",
 	test_components = [":component"],
 )`,
-			wantErr: "isn't an un-skipped fx_test_component or fx_unittest_component",
+			wantErr: "isn't an un-skipped fx_test_component, fx_test_component_with_expectations, or fx_unittest_component",
 		},
 		{
 			name: "unsupported fx_unittest_component attribute",

@@ -179,6 +179,24 @@ func overwrittenValue(entry *syntax.DictEntry) (string, bool) {
 	return "", false
 }
 
+// bazelExpectationsToGN converts a Bazel `expectations` attribute value to GN,
+// treating `.json5` labels as file paths and other labels as target
+// dependencies.
+func bazelExpectationsToGN(expr syntax.Expr) (syntax.Expr, error) {
+	lit, ok := expr.(*syntax.Literal)
+	if !ok {
+		return expr, nil
+	}
+	label, ok := lit.Value.(string)
+	if !ok {
+		return nil, fmt.Errorf("expected string literal for expectations, got %s", lit.Raw)
+	}
+	if strings.HasSuffix(label, ".json5") {
+		return bazelFilePathsToGN(expr)
+	}
+	return bazelDepToGN(expr)
+}
+
 // bazelFilePathsToGN converts Bazel file paths to GN file paths, handling
 // overwritten paths.
 func bazelFilePathsToGN(expr syntax.Expr) (syntax.Expr, error) {

@@ -13,8 +13,9 @@ import (
 )
 
 // generatedDepsAttr is an internal keyword argument injected onto `cmc_merge()`,
-// `fx_component_manifest()`, and `fx_compiled_manifest()` when they consume a
-// `cmc_merge()` target in the same `BUILD.bazel` file.
+// `fx_component_manifest()`, `fx_component_manifest_with_expectations()`, and
+// `fx_compiled_manifest()` when they consume a `cmc_merge()` target in the same
+// `BUILD.bazel` file.
 const generatedDepsAttr = "$deps"
 
 var allowedCmcMergeAttrs = map[string]bool{
@@ -112,9 +113,10 @@ func prepareCmcMerge(call *syntax.CallExpr, rawAttrs []string) error {
 }
 
 // resolveCmcMergeTargets rewrites same-file `:cmc_merge` references in
-// `fx_component_manifest(manifest = ...)`, `fx_compiled_manifest(manifest = ...)`,
-// and `cmc_merge(srcs = ...)` into `"$target_out_dir/<output_name>"` and adds
-// GN `deps`.
+// `fx_component_manifest(manifest = ...)`,
+// `fx_component_manifest_with_expectations(manifest = ...)`,
+// `fx_compiled_manifest(manifest = ...)`, and `cmc_merge(srcs = ...)` into
+// `"$target_out_dir/<output_name>"` and adds GN `deps`.
 func resolveCmcMergeTargets(f *syntax.File) error {
 	type mergeInfo struct {
 		outputName string
@@ -178,10 +180,10 @@ func resolveCmcMergeTargets(f *syntax.File) error {
 	for _, stmt := range f.Stmts {
 		call, rule := ruleCall(stmt)
 		var targetAttr string
-		switch rule {
-		case "cmc_merge":
+		switch {
+		case rule == "cmc_merge":
 			targetAttr = "srcs"
-		case "fx_component_manifest", "fx_compiled_manifest":
+		case isFxManifestRule(rule):
 			targetAttr = "manifest"
 		default:
 			continue

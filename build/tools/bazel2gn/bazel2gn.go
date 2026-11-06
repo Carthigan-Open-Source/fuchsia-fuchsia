@@ -315,8 +315,6 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 	switch bazelRule {
 	case internalRenamedBinaryRule:
 		gnTemplateName = "renamed_binary"
-	case internalFxTestComponentRule:
-		gnTemplateName = "fuchsia_test_component"
 	default:
 		var ok bool
 		gnTemplateName, ok = bazelRuleToGNTemplate[bazelRule]
@@ -334,7 +332,7 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		if err := validateCmlShard(expr); err != nil {
 			return nil, err
 		}
-	case "fx_component_manifest":
+	case "fx_component_manifest", "fx_component_manifest_with_expectations":
 		if err := validateFxComponentManifest(expr); err != nil {
 			return nil, err
 		}
@@ -342,7 +340,7 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		if err := prepareFxCompiledManifest(expr); err != nil {
 			return nil, err
 		}
-	case "fx_component", internalFxTestComponentRule:
+	case "fx_component", internalFxTestComponentRule, internalFxTestComponentWithExpectationsRule:
 		if err := validateFxComponent(expr); err != nil {
 			return nil, err
 		}
@@ -889,8 +887,11 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "includes":
-		if bazelRule == "expect_includes" {
+		switch bazelRule {
+		case "expect_includes":
 			transformers = append(transformers, bazelCmlIncludesToGN)
+		case "fx_generated_expectations":
+			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "manifest":
 		if isFxManifestRule(bazelRule) {
@@ -899,6 +900,13 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	case "depfile":
 		if bazelRule == compiledActionRule {
 			transformers = append(transformers, compiledActionScalarOutTransformer(expr))
+		}
+	case "expectations":
+		switch bazelRule {
+		case "fx_expectations":
+			transformers = append(transformers, bazelFilePathsToGN)
+		case internalFxTestComponentWithExpectationsRule:
+			transformers = append(transformers, bazelExpectationsToGN)
 		}
 	case "args":
 		if bazelRule == compiledActionRule {

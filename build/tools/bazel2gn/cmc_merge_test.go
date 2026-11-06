@@ -86,6 +86,11 @@ fx_component_manifest(
 fx_compiled_manifest(
 	name = "raw_cm",
 	manifest = ":base_merge",
+)
+
+fx_component_manifest_with_expectations(
+	name = "expect_manifest",
+	manifest = ":outer_merge",
 )`,
 			wantGN: `cmc_merge("base_merge") {
 	sources = [
@@ -120,6 +125,12 @@ cm("raw_cm") {
 	config_values_package_path = "meta/raw_cm.cvf"
 	deps = [
 		":base_merge",
+	]
+}
+fuchsia_component_manifest_with_expectations("expect_manifest") {
+	manifest = "$target_out_dir/custom_outer.cml"
+	deps = [
+		":outer_merge",
 	]
 }`,
 		},

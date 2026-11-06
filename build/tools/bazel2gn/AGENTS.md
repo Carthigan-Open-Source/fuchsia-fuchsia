@@ -33,26 +33,29 @@ motivation, and comment annotations.
     prefixes.
 -   [`cmc_merge.go`](./cmc_merge.go): Validates `cmc_merge` and populates its
     default `<name>.cml` `output_name`, and rewrites same-file `:cmc_merge`
-    references in `fx_component_manifest`, `fx_compiled_manifest`, and chained
-    `cmc_merge` targets into `"$target_out_dir/<output_name>"` with GN `deps`.
+    references in `fx_component_manifest`,
+    `fx_component_manifest_with_expectations`, `fx_compiled_manifest`, and
+    chained `cmc_merge` targets into `"$target_out_dir/<output_name>"` with GN
+    `deps`.
 -   [`compiled_action.go`](./compiled_action.go): Validates and converts
     `compiled_action` `outs` and `depfile` (placed under `$target_gen_dir`
     unless overwritten), `args` (`$(location <label>)`, `$(execpath <label>)`,
     and `$(RULEDIR)`), `tool`, `tool_output_name`, `deps`, and `mnemonic`.
--   [`fx_component.go`](./fx_component.go): Validates `fx_component_manifest`
-    and `fx_component`, skips `fx_component_manifest` targets consumed only by
-    Bazel-only `fx_test_component` or a skipped `fx_component` in the same
-    file, hoists
-    remaining `fx_component_manifest` targets before earlier same-file
-    consumers, and resolves `fx_packaged_binary` dependencies in `fx_component`
-    `deps` (either unwrapping to the underlying binary target or emitting a GN
-    `renamed_binary`).
+-   [`fx_component.go`](./fx_component.go): Validates component manifest and
+    component rules (`fx_component_manifest`,
+    `fx_component_manifest_with_expectations`, `fx_component`, and converted
+    test components), skips manifests consumed only by Bazel-only test
+    components or skipped components in the same file, hoists remaining
+    manifests before earlier same-file consumers, and resolves
+    `fx_packaged_binary` dependencies in component `deps` (either unwrapping to
+    the underlying binary target or emitting a GN `renamed_binary`).
 -   [`fx_test_package.go`](./fx_test_package.go): Marks `fx_package` targets
-    with `test_components` (and the `fx_test_component` /
-    `fx_unittest_component` targets they list in the same file) for conversion
-    into `fuchsia_test_package` (with a `-gn` suffix on `package_name`) and
-    `fuchsia_test_component` / `fuchsia_unittest_component`, folding the
-    same-file `fx_test` attributes into `test_specs` and `test_type`.
+    with `test_components` (and the `fx_test_component`,
+    `fx_test_component_with_expectations`, and `fx_unittest_component` targets
+    they list in the same file) for conversion into `fuchsia_test_package`
+    (with a `-gn` suffix on `package_name`) and their GN test component
+    templates, folding the same-file `fx_test` attributes into `test_specs` and
+    `test_type`.
 -   [`fx_unittest_package.go`](./fx_unittest_package.go): Converts
     `fx_unittest_package` into `fuchsia_unittest_package` (or
     `fuchsia_unittest_component` + `fuchsia_test_package` for multiple test
@@ -84,8 +87,8 @@ motivation, and comment annotations.
     `exclude_toolchain_tags`.
 -   [`transformers.go`](./transformers.go): Attribute value transformers
     (`bazelVisibilityToGN`, `bazelCOptToGNConfig`, `bazelDepToGN`,
-    `bazelFilePathsToGN`, `bazelLdflagsToGN`, `bazelExprToGNList`) and inline
-    comment overwrite readers.
+    `bazelExpectationsToGN`, `bazelFilePathsToGN`, `bazelLdflagsToGN`,
+    `bazelExprToGNList`) and inline comment overwrite readers.
 -   [`sentinel.go`](./sentinel.go): Exported `SentinelComment`,
     `DiscoverSentinelDirectories`, and `SkipDiscovery`, shared with
     [`gn2gone`](../gn2gone/README.md), which finds sentinel directories that

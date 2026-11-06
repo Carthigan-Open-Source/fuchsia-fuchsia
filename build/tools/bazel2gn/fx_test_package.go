@@ -28,6 +28,13 @@ const internalFxTestPackageRule = "$fx_test_package"
 // equivalent.
 const internalFxTestComponentRule = "$fx_test_component"
 
+// internalFxTestComponentWithExpectationsRule is an internal rule identifier
+// for an `fx_test_component_with_expectations()` listed in the
+// `test_components` of a converted `fx_package()` in the same file, which is
+// emitted as a GN `fuchsia_test_component_with_expectations()`. Other
+// `fx_test_component_with_expectations()` targets have no GN equivalent.
+const internalFxTestComponentWithExpectationsRule = "$fx_test_component_with_expectations"
+
 // internalFxUnittestComponentRule is an internal rule identifier for an
 // `fx_unittest_component()` listed in the `test_components` of a converted
 // `fx_package()` in the same file, which is emitted as a GN
@@ -51,11 +58,11 @@ const gnEnvironmentLabelPrefix = "//build/testing/environments:"
 //  1. Every un-skipped `fx_package()` with un-skipped `test_components` is
 //     marked to be converted to a GN `fuchsia_test_package()`, and gets the
 //     un-skipped `fx_test()` in the same file whose `package` refers to it.
-//  2. Every un-skipped `fx_test_component()` or `fx_unittest_component()`
+//  2. Every un-skipped `fx_test_component()`,
+//     `fx_test_component_with_expectations()`, or `fx_unittest_component()`
 //     listed in the `test_components` of such an `fx_package()` is marked to be
-//     converted to a GN `fuchsia_test_component()` or
-//     `fuchsia_unittest_component()`. Any other test component in the same
-//     file is an error.
+//     converted to its GN counterpart. Any other test component in the same
+//     file listed in `test_components` is an error.
 //
 // This must run before `resolveComponentTargets()`, which handles the
 // manifests and `fx_packaged_binary()` deps of the marked components.
@@ -159,6 +166,8 @@ func resolveTestPackages(f *syntax.File) error {
 		switch fn.Name {
 		case "fx_test_component":
 			internalRule = internalFxTestComponentRule
+		case "fx_test_component_with_expectations":
+			internalRule = internalFxTestComponentWithExpectationsRule
 		case "fx_unittest_component":
 			internalRule = internalFxUnittestComponentRule
 		default:
@@ -200,7 +209,7 @@ func resolveTestPackages(f *syntax.File) error {
 	for name := range testComponents {
 		if !resolved[name] {
 			pkgStmt := testComponentPackages[name]
-			return stmtError(pkgStmt, fmt.Errorf("test component \":%s\" isn't an un-skipped fx_test_component or fx_unittest_component in the same BUILD.bazel, so bazel2gn can't convert it to GN; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", name))
+			return stmtError(pkgStmt, fmt.Errorf("test component \":%s\" isn't an un-skipped fx_test_component, fx_test_component_with_expectations, or fx_unittest_component in the same BUILD.bazel, so bazel2gn can't convert it to GN; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", name))
 		}
 	}
 	return nil

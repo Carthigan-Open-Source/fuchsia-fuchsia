@@ -56,10 +56,11 @@ const transformerAnnotationPrefix = "# @bazel2gn:transformer="
 
 // transformerAnnotationNames maps from transformer annotation names to the transformer functions.
 var transformerAnnotationNames = map[string]transformer{
-	"visibility": bazelVisibilityToGN,
-	"deps":       bazelDepToGN,
-	"configs":    bazelCOptToGNConfig,
-	"file_paths": bazelFilePathsToGN,
+	"visibility":   bazelVisibilityToGN,
+	"deps":         bazelDepToGN,
+	"configs":      bazelCOptToGNConfig,
+	"file_paths":   bazelFilePathsToGN,
+	"expectations": bazelExpectationsToGN,
 }
 
 // bazelRuleToGNTemplate maps from Bazel rule names to GN template names. They can
@@ -116,12 +117,17 @@ var bazelRuleToGNTemplate = map[string]string{
 	"zither_fidl_library": "fidl",
 
 	// Components
-	"cmc_merge":                          "cmc_merge",
-	"expect_includes":                    "expect_includes",
-	"fuchsia_structured_config_rust_lib": "fuchsia_structured_config_rust_lib",
-	"fx_component":                       "fuchsia_component",
-	"fx_component_manifest":              "fuchsia_component_manifest",
-	"fx_compiled_manifest":               "cm",
+	"cmc_merge":                                 "cmc_merge",
+	"expect_includes":                           "expect_includes",
+	"fuchsia_structured_config_rust_lib":        "fuchsia_structured_config_rust_lib",
+	"fx_compiled_manifest":                      "cm",
+	"fx_component":                              "fuchsia_component",
+	"fx_component_manifest":                     "fuchsia_component_manifest",
+	"fx_component_manifest_with_expectations":   "fuchsia_component_manifest_with_expectations",
+	"fx_expectations":                           "fuchsia_expectations",
+	"fx_generated_expectations":                 "generated_expectations_file",
+	internalFxTestComponentRule:                 "fuchsia_test_component",
+	internalFxTestComponentWithExpectationsRule: "fuchsia_test_component_with_expectations",
 
 	// Host tools
 	"cc_binary_host_tool": "executable",
@@ -155,14 +161,15 @@ var bazelRuleToGNTemplate = map[string]string{
 	// Bazel-only Fuchsia component, package, and test rules. Any GN wrapper
 	// targets (such as `bazel_fuchsia_package()` or `bazel_test_suite()`) are
 	// maintained by hand above the bazel2gn sentinel in BUILD.gn.
-	"cml_shard":               noGNEquivalent,
-	"fx_bootfs_files_package": noGNEquivalent,
-	"fx_package":              noGNEquivalent,
-	"fx_packaged_binary":      noGNEquivalent,
-	"fx_runner_shard":         noGNEquivalent,
-	"fx_test":                 noGNEquivalent,
-	"fx_test_component":       noGNEquivalent,
-	"fx_unittest_component":   noGNEquivalent,
+	"cml_shard":                           noGNEquivalent,
+	"fx_bootfs_files_package":             noGNEquivalent,
+	"fx_package":                          noGNEquivalent,
+	"fx_packaged_binary":                  noGNEquivalent,
+	"fx_runner_shard":                     noGNEquivalent,
+	"fx_test":                             noGNEquivalent,
+	"fx_test_component":                   noGNEquivalent,
+	"fx_test_component_with_expectations": noGNEquivalent,
+	"fx_unittest_component":               noGNEquivalent,
 
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
@@ -250,11 +257,13 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// wraps. GN has no such wrapper.
 	"host_go_test":    {"size": true, "binary_name": true},
 	"host_rustc_test": {"size": true, "binary_name": true},
-	// `includes` lists `.cml` shard targets and files needed in the Bazel
-	// action sandbox. GN runs `cmc` with global include paths and a depfile
-	// instead, and `fuchsia_component_manifest()` does not accept `includes`.
-	"fx_component_manifest": {"includes": true},
-	"fx_compiled_manifest":  {"includes": true},
+	// `includes` lists `.cml` or `.json5` inputs needed in the Bazel action
+	// sandbox. GN discovers includes via depfiles instead, and the GN templates
+	// do not accept `includes`.
+	"fx_component_manifest":                   {"includes": true},
+	"fx_component_manifest_with_expectations": {"includes": true},
+	"fx_compiled_manifest":                    {"includes": true},
+	"fx_expectations":                         {"includes": true},
 	// `fx_cc_test_binary()` is always testonly, so `extraGnExpressionByRules`
 	// always sets `testonly = true` on the GN `cc_test_executable()` instead.
 	// (`callExprToGN()` rejects non-`True` values.)
@@ -561,9 +570,10 @@ var attrMapsByRules = map[string]map[string]string{
 	"idk_rustc_binary_host_tool": idkRustBinAttrMap,
 
 	// Components
-	"fuchsia_structured_config_rust_lib": structuredConfigRustLibAttrMap,
-	"fx_component":                       fxComponentAttrMap,
-	internalFxTestComponentRule:          fxComponentAttrMap,
+	"fuchsia_structured_config_rust_lib":        structuredConfigRustLibAttrMap,
+	"fx_component":                              fxComponentAttrMap,
+	internalFxTestComponentRule:                 fxComponentAttrMap,
+	internalFxTestComponentWithExpectationsRule: fxComponentAttrMap,
 
 	// Tools
 	"ffx_plugin": ffxPluginAttrMap,

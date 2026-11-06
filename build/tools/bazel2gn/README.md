@@ -210,7 +210,8 @@ libraries (`fuchsia_cc_dso()` and `fuchsia_rust_dso()` from
     `cml_shard()` targets ending in `.shard`, or `:<merge>` targets defined in
     the same `BUILD.bazel`) to `sources` and defaults `output_name` to
     `<name>.cml` (matching the Bazel rule, whereas GN `cmc_merge()` defaults to
-    `<name>`). When an `fx_component_manifest()`, `fx_compiled_manifest()`, or
+    `<name>`). When an `fx_component_manifest()`,
+    `fx_component_manifest_with_expectations()`, `fx_compiled_manifest()`, or
     `cmc_merge()` consumes a `:<merge>` target defined in the same
     `BUILD.bazel`, `bazel2gn` rewrites `:<merge>` to
     `"$target_out_dir/<output_name>"` and adds `:<merge>` to `deps`.
@@ -405,6 +406,23 @@ so `bazel2gn` translates test rules too:
     a skipped one) is an error. Other `fx_test_component()`s and
     `fx_unittest_component()`s, `fx_package()`s without `test_components`, and
     `fx_test()` are ignored.
+*   `fx_component_manifest_with_expectations()` and `fx_expectations()` map to
+    `fuchsia_component_manifest_with_expectations()` and
+    `fuchsia_expectations()` in
+    `//src/lib/testing/expectation/fuchsia_test_component_with_expectations.gni`
+    (omitting `includes`), and `fx_generated_expectations()` maps to
+    `generated_expectations_file()` in
+    `//src/lib/testing/expectation/generated_expectations_file.gni`. An
+    `fx_test_component_with_expectations()` listed in the `test_components` of a
+    converted `fx_package()` in the same `BUILD.bazel` maps to
+    `fuchsia_test_component_with_expectations()`: `compiled_manifest` maps to
+    `cm_label`, `.json5` labels in `expectations` convert to GN paths while
+    target labels (such as `:expectations` or `//pkg:expectations`) convert as
+    GN labels (including inside `select()`), and
+    `treatment_of_cases_with_error_logs` and `test_type` pass through. Unlisted
+    `fx_test_component_with_expectations()` targets (and any
+    `fx_component_manifest_with_expectations()` referenced only by them) are
+    ignored.
 *   The `with_unit_tests`, `with_host_unit_tests`, and `test_deps` attributes
     of Rust rules are passed through to the GN templates.
 *   `wrap_host_rust_test()` and the other `host_*_test()` rules have no GN
@@ -413,7 +431,8 @@ so `bazel2gn` translates test rules too:
 Put `# @bazel2gn:skip` (with a brief explanatory comment) on an `fx_package()`
 with `test_components` when the test is Bazel-only (for example, because its
 test binary is skipped) or when its GN copy must be written by hand; its
-`fx_test_component()`s and their manifests are then ignored too.
+`fx_test_component()`s / `fx_test_component_with_expectations()`s and their
+manifests are then ignored too.
 
 #### Tags
 
@@ -746,6 +765,8 @@ The currently supported transformers are:
 *   `deps`: converts Bazel dependencies to GN dependencies.
 *   `configs`: converts Bazel `copts` to GN `configs`.
 *   `file_paths`: converts Bazel file paths to GN file paths.
+*   `expectations`: converts `.json5` labels to GN file paths and other labels
+    to GN dependencies.
 
 ### Third-party dependency translation
 
