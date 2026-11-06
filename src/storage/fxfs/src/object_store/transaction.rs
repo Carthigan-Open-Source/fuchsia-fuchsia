@@ -1395,12 +1395,40 @@ impl<'a> Transaction<'a> {
         Ok(res.expect("callback should have been called"))
     }
 
-    /// Commits the transaction, but allows the transaction to be used again.  The locks are not
-    /// dropped (but transaction locks will get downgraded to read locks).
-    pub async fn commit_and_continue(&mut self) -> Result<(), Error> {
+    /// Commits the current batch of mutations in the transaction, runs `f` synchronously once the
+    /// batch is committed while write locks are still held, and prepares `self` to be used again
+    /// with write locks downgraded to transaction locks and a fresh metadata reservation.
+    ///
+    /// # Partial-commit and drop-safety caveats
+    ///
+    /// `commit_and_continue` is split into three phases:
+    /// 1. **Pre-commit (async, fallible)**: upgrades transaction locks, waits for journal space,
+    ///    and acquires the journal commit mutex. If an error or task cancellation (future drop)
+    ///    occurs here, the current batch of mutations is **not** committed and `f` is **not**
+    ///    called.
+    /// 2. **Commit point (synchronous, infallible)**: applies the mutations to in-memory state and
+    ///    buffers them in the journal, then immediately invokes `f()` with no intervening `.await`
+    ///    points while write locks are still held.
+    /// 3. **Post-commit (async, fallible)**: downgrades write locks to transaction locks and
+    ///    acquires a new metadata reservation for the next batch. **If an error (e.g.,
+    ///    `FxfsError::NoSpace`) or task cancellation occurs during this phase, the batch committed
+    ///    in phase 2 remains committed and `f` has already run.**
+    ///
+    /// Because of this, callers must uphold two invariants:
+    /// - **Intermediate on-disk consistency**: Every batch committed via `commit_and_continue` must
+    ///   leave on-disk state valid on its own (or protected by a graveyard entry included in that
+    ///   batch so orphaned state is cleaned up on remount or by a background reaper).
+    /// - **Synchronizing cleanup guards and state via `f`**: Any caller-side state transition or
+    ///   cleanup guard (such as arming a `scopeguard` to queue a graveyard tombstone or trim) that
+    ///   must take effect if and only if the batch commits **must** be performed inside `f` by
+    ///   mutating state in the caller's frame (or in `AssociatedObject::will_apply_mutation`).
+    ///   Arming a cleanup guard *before* `commit_and_continue` will fire spuriously if phase 1
+    ///   fails or is cancelled; arming it *after* `commit_and_continue(...).await` returns will
+    ///   miss failures or cancellation in phase 3 after the batch has already committed.
+    pub async fn commit_and_continue(&mut self, f: impl FnOnce() + Send) -> Result<(), Error> {
         debug!(txn:? = self; "Commit");
         let sink = self.sink.clone();
-        sink.commit(self).await?;
+        sink.commit_with_callback(self, Box::new(|_| f())).await?;
         assert!(self.mutations.is_empty());
         assert!(self.new_objects.is_empty());
         assert!(self.checksums.is_empty());
@@ -2817,7 +2845,7 @@ mod tests {
                     ),
                 );
             }
-            transaction.commit_and_continue().await.expect("commit_and_continue failed");
+            transaction.commit_and_continue(|| {}).await.expect("commit_and_continue failed");
         }
         transaction.commit().await.expect("commit failed");
 
@@ -2859,7 +2887,7 @@ mod tests {
         assert!(transaction.includes_write());
         assert!(!transaction.checksums().is_empty());
 
-        transaction.commit_and_continue().await.expect("commit_and_continue failed");
+        transaction.commit_and_continue(|| {}).await.expect("commit_and_continue failed");
 
         assert!(!transaction.includes_write());
         assert!(transaction.checksums().is_empty());
@@ -3002,8 +3030,13 @@ mod tests {
                 .await
                 .unwrap();
             for i in 0..100 {
-                txn.commit_and_continue().await.expect("commit_and_continue should succeed");
+                let mut callback_called = false;
+                txn.commit_and_continue(|| callback_called = true)
+                    .await
+                    .expect("commit_and_continue should succeed");
+                assert!(callback_called);
                 assert_eq!(sink.commits.load(Ordering::Relaxed), 3 + i);
+                assert_eq!(sink.callbacks.load(Ordering::Relaxed), 2 + i);
                 assert_eq!(sink.downgrades.load(Ordering::Relaxed), 1 + i);
             }
             std::mem::drop(txn);

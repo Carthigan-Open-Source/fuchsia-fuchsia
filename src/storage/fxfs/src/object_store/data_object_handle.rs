@@ -708,20 +708,10 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         // TODO(b/314194485): Eventually want streaming writes.
         // The merkle tree attribute should not require trimming because it should not
         // exist.
-        self.handle
+        let graveyard_guard = self
+            .handle
             .write_new_attr(&mut transaction, AttributeId::FSVERITY_MERKLE, &merkle_tree)
             .await?;
-        let graveyard_guard = (merkle_tree.len() > WRITE_ATTR_BATCH_SIZE).then(|| {
-            scopeguard::guard((), |()| {
-                let store = self.store();
-                store.graveyard_entries.fetch_add(1, atomic::Ordering::Relaxed);
-                store.filesystem().ensure_local().graveyard().queue_tombstone_attribute(
-                    store.store_object_id(),
-                    self.object_id(),
-                    AttributeId::FSVERITY_MERKLE,
-                );
-            })
-        });
         let descriptor_decoded =
             FsVerityDescriptor::new(&merkle_tree[..], self.block_size().get() as usize)?;
         let descriptor = FsverityStateInner {
@@ -741,16 +731,35 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             ),
             AssocObj::Borrowed(self),
         );
-        transaction.commit().await?;
-        if let Some(guard) = graveyard_guard {
-            scopeguard::ScopeGuard::into_inner(guard);
-        }
+        transaction
+            .commit_with_callback(|_| {
+                if let Some(guard) = graveyard_guard {
+                    scopeguard::ScopeGuard::into_inner(guard);
+                }
+            })
+            .await?;
         scopeguard::ScopeGuard::into_inner(state_guard);
         Ok(())
     }
 
     /// Pre-allocate disk space for the given logical file range. If any part of the allocation
     /// range is beyond the end of the file, the file size is updated.
+    ///
+    /// # Multi-batch partial commits
+    ///
+    /// Large allocations or mode switches exceeding `TRANSACTION_MUTATION_THRESHOLD` are split
+    /// across multiple transactions via `Transaction::commit_and_continue`. If a later batch fails
+    /// (for example with `FxfsError::NoSpace`) or the future is dropped after earlier batches have
+    /// committed, those earlier batches are **not** rolled back:
+    /// - Extents switched to `ExtentMode::Overwrite` or newly allocated as
+    ///   `ExtentMode::OverwritePartial` in committed batches remain allocated (and accounted in
+    ///   `allocated_size` and in-memory `overwrite_ranges`).
+    /// - The file size may have been advanced partway toward `range.end` (up to the end of the
+    ///   last committed extent, clamped to `range.end`) so that committed overwrite extents never
+    ///   exceed the file size on disk.
+    ///
+    /// This matches POSIX `posix_fallocate` semantics, which do not guarantee atomicity or
+    /// rollback on `ENOSPC`.
     pub async fn allocate(&self, range: Range<u64>) -> Result<(), Error> {
         debug_assert!(range.start < range.end);
 
@@ -865,37 +874,40 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             to_allocate.push(new_range.clone());
         }
 
-        // We can update the size in the first transaction because even if subsequent transactions
-        // don't get replayed, the data between the current and new end of the file will be zero
-        // (either sparse zero or allocated zero). On the other hand, if we don't update the size
-        // in the first transaction, overwrite extents may be written past the end of the file
-        // which is an fsck error.
+        // We update the size as we go so that overwrite extents are never written past the end of
+        // the file (which is an fsck error), while avoiding expanding the file to the full
+        // requested size if an earlier batch fails with NoSpace.
         //
         // The potential new size needs to be the non-block-aligned range end - we round up to the
         // nearest block size for the actual allocation, but shouldn't do that for the file size.
-        let new_size = std::cmp::max(range.end, self.get_size());
-        // Make sure the mutation that flips the has_overwrite_extents advisory flag is in the
-        // first transaction, in case we split transactions. This makes it okay to only replay the
-        // first transaction if power loss occurs - the file will be in an unusual state, but not
-        // an invalid one, if only part of the allocate goes through.
-        transaction.add_with_object(
-            self.store().store_object_id(),
-            Mutation::replace_or_insert_object(
-                ObjectKey::attribute(
-                    self.object_id(),
-                    self.attribute_id(),
-                    AttributeKey::Attribute,
-                ),
-                ObjectValue::Attribute { size: new_size, has_overwrite_extents: true },
-            ),
-            AssocObj::Borrowed(self),
-        );
+        let mut current_max_size = self.get_size();
 
-        // The maximum number of mutations we are going to allow per transaction in allocate. This
-        // is probably quite a bit lower than the actual limit, but it should be large enough to
-        // handle most non-edge-case versions of allocate without splitting the transaction.
-        const MAX_TRANSACTION_SIZE: usize = 256;
         for (switch_range, device_offset) in to_switch {
+            // We flush before we reach the transaction mutation threshold. We need space for this
+            // extent (1 mutation) and a trailing attribute size update (1 mutation). Note that the
+            // exact threshold does not need to be precise, as `TRANSACTION_MUTATION_THRESHOLD` is
+            // a significant under-estimate for maximum size.
+            if transaction.mutations().len() + 2 >= TRANSACTION_MUTATION_THRESHOLD {
+                transaction.add_with_object(
+                    self.store().store_object_id(),
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::attribute(
+                            self.object_id(),
+                            self.attribute_id(),
+                            AttributeKey::Attribute,
+                        ),
+                        ObjectValue::Attribute {
+                            size: current_max_size,
+                            has_overwrite_extents: true,
+                        },
+                    ),
+                    AssocObj::Borrowed(self),
+                );
+                transaction.commit_and_continue(|| {}).await?;
+            }
+
+            current_max_size =
+                std::cmp::max(current_max_size, std::cmp::min(range.end, switch_range.end));
             transaction.add_with_object(
                 self.store().store_object_id(),
                 Mutation::merge_object(
@@ -907,15 +919,38 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 ),
                 AssocObj::Borrowed(self),
             );
-            if transaction.mutations().len() >= MAX_TRANSACTION_SIZE {
-                transaction.commit_and_continue().await?;
-            }
         }
 
         let mut allocated = 0;
         let allocator = self.store().allocator();
         for mut allocate_range in to_allocate {
             while allocate_range.start < allocate_range.end {
+                // We flush before we reach the transaction mutation threshold. We need space for
+                // this extent (2 mutations, including the allocation) and trailing attribute and
+                // allocated_size updates (2 mutations). Note that the exact threshold does not
+                // need to be precise, as `TRANSACTION_MUTATION_THRESHOLD` is a significant
+                // under-estimate for maximum size.
+                if transaction.mutations().len() + 4 >= TRANSACTION_MUTATION_THRESHOLD {
+                    transaction.add_with_object(
+                        self.store().store_object_id(),
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::attribute(
+                                self.object_id(),
+                                self.attribute_id(),
+                                AttributeKey::Attribute,
+                            ),
+                            ObjectValue::Attribute {
+                                size: current_max_size,
+                                has_overwrite_extents: true,
+                            },
+                        ),
+                        AssocObj::Borrowed(self),
+                    );
+                    self.update_allocated_size(&mut transaction, allocated, 0).await?;
+                    transaction.commit_and_continue(|| {}).await?;
+                    allocated = 0;
+                }
+
                 let device_range = allocator
                     .allocate(
                         &mut transaction,
@@ -945,15 +980,24 @@ impl<S: HandleOwner> DataObjectHandle<S> {
 
                 allocate_range.start += device_range_len;
                 allocated += device_range_len;
-
-                if transaction.mutations().len() >= MAX_TRANSACTION_SIZE {
-                    self.update_allocated_size(&mut transaction, allocated, 0).await?;
-                    transaction.commit_and_continue().await?;
-                    allocated = 0;
-                }
+                current_max_size =
+                    std::cmp::max(current_max_size, std::cmp::min(range.end, allocate_range.start));
             }
         }
 
+        current_max_size = std::cmp::max(current_max_size, range.end);
+        transaction.add_with_object(
+            self.store().store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(
+                    self.object_id(),
+                    self.attribute_id(),
+                    AttributeKey::Attribute,
+                ),
+                ObjectValue::Attribute { size: current_max_size, has_overwrite_extents: true },
+            ),
+            AssocObj::Borrowed(self),
+        );
         self.update_allocated_size(&mut transaction, allocated, 0).await?;
         transaction.commit().await?;
 
@@ -1439,7 +1483,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 .await?,
             TrimResult::Incomplete
         ) {
-            transaction.commit_and_continue().await?;
+            transaction.commit_and_continue(|| {}).await?;
         }
         // We might need to zero out the tail of the old last block.
         let block_size = self.block_size();
@@ -1687,7 +1731,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         let store = self.store();
         let mut transaction = self.new_transaction().await?;
         if self.handle.write_attr(&mut transaction, attribute_id, data).await?.0 {
-            transaction.commit_and_continue().await?;
+            transaction.commit_and_continue(|| {}).await?;
             while matches!(
                 store
                     .trim_some(
@@ -1699,7 +1743,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                     .await?,
                 TrimResult::Incomplete
             ) {
-                transaction.commit_and_continue().await?;
+                transaction.commit_and_continue(|| {}).await?;
             }
         }
         transaction.commit().await?;
@@ -1756,7 +1800,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             let update_has_overwrite_ranges = self.truncate_overwrite_ranges(size)?;
             if self.shrink(&mut transaction, size, update_has_overwrite_ranges).await?.0 {
                 // The file needs to be trimmed.
-                transaction.commit_and_continue().await?;
+                transaction.commit_and_continue(|| {}).await?;
                 let store = self.store();
                 while matches!(
                     store
@@ -1769,7 +1813,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         .await?,
                     TrimResult::Incomplete
                 ) {
-                    if let Err(error) = transaction.commit_and_continue().await {
+                    if let Err(error) = transaction.commit_and_continue(|| {}).await {
                         warn!(error:?; "Failed to trim after truncate");
                         return Ok(());
                     }
@@ -3443,14 +3487,17 @@ mod tests {
 
             // This write should span three transactions. This test mimics the behavior when the
             // last transaction gets interrupted by a filesystem.close().
-            handle
+            if let Some(guard) = handle
                 .write_new_attr(
                     &mut transaction,
                     AttributeId::FSVERITY_MERKLE,
                     &vec![0; 2 * WRITE_ATTR_BATCH_SIZE],
                 )
                 .await
-                .expect("failed to write merkle attribute");
+                .expect("failed to write merkle attribute")
+            {
+                scopeguard::ScopeGuard::into_inner(guard);
+            }
 
             handle.object_id()
             // Drop the transaction to simulate interrupting the merkle tree creation as well as to
@@ -5444,6 +5491,62 @@ mod tests {
         let free_after_truncate =
             fs.allocator().get_disk_bytes() - fs.allocator().get_used_bytes().0;
         assert!(free_after_truncate >= free_when_full + 1_048_576);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_partial_commit_does_not_expand_size() {
+        use crate::object_store::transaction::TRANSACTION_METADATA_MAX_AMOUNT;
+
+        let device = DeviceHolder::new(FakeDevice::new(32768, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume("test", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+
+        let mut buf = store.device().allocate_buffer(4096).await;
+        buf.as_mut_ptr_slice().fill(0xCC);
+
+        let file = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_txn");
+            let file = root_dir.create_child_file(&mut transaction, "alloc_c").await.expect("file");
+            transaction.commit().await.expect("commit");
+            file
+        };
+        for i in 0..260u64 {
+            file.write_or_append(Some(i * 8192), buf.as_ref()).await.expect("write extent");
+        }
+
+        // `DataObjectHandle::allocate` updates file size incrementally per batch rather than
+        // committing `new_size` in Batch 0 before later batches allocate beyond `old_size`.
+        let old_size = file.get_size();
+        let new_size = old_size + 4096;
+        let held = fs
+            .allocator()
+            .reserve_with(None, |limit| limit.saturating_sub(TRANSACTION_METADATA_MAX_AMOUNT));
+        let err = file
+            .allocate(0..new_size)
+            .await
+            .expect_err("file.allocate should fail with NoSpace on Batch 1");
+        assert!(FxfsError::NoSpace.matches(&err), "Expected NoSpace, got: {err:?}");
+        assert_eq!(
+            file.get_size(),
+            old_size,
+            "file.allocate should not commit new_size before the batch that \
+             allocates past old_size"
+        );
+        drop(held);
 
         fs.close().await.expect("close failed");
     }

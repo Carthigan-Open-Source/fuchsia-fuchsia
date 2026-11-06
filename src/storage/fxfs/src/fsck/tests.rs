@@ -2042,7 +2042,10 @@ async fn test_incorrect_merkle_tree_size_empty_file() {
             .create_child_file(&mut transaction, "verified file")
             .await
             .expect("Create child failed");
-        transaction.commit_and_continue().await.expect("commit_and_continue transaction failed");
+        transaction
+            .commit_and_continue(|| {})
+            .await
+            .expect("commit_and_continue transaction failed");
 
         object
             .enable_verity(fio::VerificationOptions {
@@ -2127,7 +2130,10 @@ async fn test_incorrect_merkle_tree_size_one_data_block() {
             .create_child_file(&mut transaction, "verified file")
             .await
             .expect("Create child failed");
-        transaction.commit_and_continue().await.expect("commit_and_continue transaction failed");
+        transaction
+            .commit_and_continue(|| {})
+            .await
+            .expect("commit_and_continue transaction failed");
 
         let mut buf = object.allocate_buffer(fs.block_size().get() as usize).await;
         buf.fill(1);
@@ -2217,7 +2223,10 @@ async fn test_incorrect_merkle_tree_size_data_unaligned() {
             .create_child_file(&mut transaction, "verified file")
             .await
             .expect("Create child failed");
-        transaction.commit_and_continue().await.expect("commit_and_continue transaction failed");
+        transaction
+            .commit_and_continue(|| {})
+            .await
+            .expect("commit_and_continue transaction failed");
 
         let mut buf = object.allocate_buffer((1 + 5 * fs.block_size()) as usize).await;
         buf.fill(1);

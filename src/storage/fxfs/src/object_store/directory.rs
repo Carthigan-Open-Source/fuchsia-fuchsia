@@ -1025,14 +1025,19 @@ impl<S: HandleOwner> Directory<S> {
                             HandleOptions::default(),
                             /* trace: */ false,
                         );
-                        handle
-                            .write_new_attr_pre_encrypted(
-                                transaction,
-                                AttributeId::DATA,
-                                FSCRYPT_KEY_ID,
-                                &link,
-                            )
-                            .await?;
+                        // Symlinks fit within `WRITE_ATTR_BATCH_SIZE`, so
+                        // `write_new_attr_pre_encrypted` always completes in one transaction.
+                        assert!(
+                            handle
+                                .write_new_attr_pre_encrypted(
+                                    transaction,
+                                    AttributeId::DATA,
+                                    FSCRYPT_KEY_ID,
+                                    &link,
+                                )
+                                .await?
+                                .is_none()
+                        );
                     }
                     transaction.add(
                         store_id,
@@ -1092,7 +1097,14 @@ impl<S: HandleOwner> Directory<S> {
                         HandleOptions::default(),
                         /* trace: */ false,
                     );
-                    handle.write_new_attr(transaction, AttributeId::DATA, &link).await?;
+                    // Symlinks fit within `WRITE_ATTR_BATCH_SIZE`, so `write_new_attr` always
+                    // completes in one transaction.
+                    assert!(
+                        handle
+                            .write_new_attr(transaction, AttributeId::DATA, &link)
+                            .await?
+                            .is_none()
+                    );
                     cipher_set
                 } else {
                     None
