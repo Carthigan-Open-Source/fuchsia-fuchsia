@@ -37,8 +37,10 @@ macro_rules! subset_enum {
         $($(#[$variant_meta:meta])* $variant:ident,)*
     }) => {
         $(#[$meta])*
+        #[derive(IntoBytes, Immutable)]
+        #[repr(u8)]
         pub enum $name {
-            $($(#[$variant_meta])* $variant = $existing_enum::$variant as isize,)*
+            $($(#[$variant_meta])* $variant = $existing_enum::$variant as u8,)*
         }
 
         impl From<$name> for $existing_enum {
@@ -315,7 +317,7 @@ subset_enum! {
 subset_enum! {
     /// Well-known file-like class in SELinux policy that has a particular meaning in policy
     /// enforcement hooks.
-    #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, RcuDroppable)]
+    #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
     FileClass (common CommonFilePermission) from KernelClass {
         // keep-sorted start
         /// SELinux "anon_inode" object class.
@@ -342,7 +344,7 @@ subset_enum! {
 
 subset_enum! {
     /// Distinguishes socket-like kernel object classes defined in SELinux policy.
-    #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, RcuDroppable)]
+    #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
     SocketClass (common CommonSocketPermission) from KernelClass {
         // keep-sorted start
         IcmpSocket,
@@ -385,7 +387,8 @@ subset_enum! {
 
 /// Container for a security class that could be associated with a [`crate::vfs::FsNode`], to allow
 /// permissions common to both file-like and socket-like classes to be generated easily by hooks.
-#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, RcuDroppable)]
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, IntoBytes, Immutable)]
+#[repr(u8)]
 pub enum FsNodeClass {
     File(FileClass),
     Socket(SocketClass),

@@ -4,7 +4,7 @@
 
 use super::audit::Auditable;
 use super::{
-    FsNodeLabel, FsNodeSidAndClass, NonPrivateFsNode, NonPrivateSocket, NonPrivateSocketFile,
+    FsNodeSidAndClass, NonPrivateFsNode, NonPrivateSocket, NonPrivateSocketFile,
     SecurityContextToken, build_permission_check, check_permission, current_task_state,
     fs_node_effective_sid_and_class,
 };
@@ -211,7 +211,7 @@ pub(in crate::security) fn socket_post_create(
         // Sockets created before policy load receive the `kernel` initial SID.
         InitialSid::Kernel.into()
     };
-    socket_node.selinux_state().update(FsNodeLabel::SecurityId { sid }, socket_class.into());
+    socket_node.selinux_state().set_sid_and_class(sid, socket_class.into());
 }
 
 /// Checks that `current_task` has the right permissions to perform a bind operation on
@@ -306,9 +306,8 @@ pub(in crate::security) fn socket_accept(
         CommonSocketPermission::Accept,
         current_task.into(),
     )?;
-    let listening_security_state = (*listening_socket.node().selinux_state().read()).clone();
-    let _lock = accepted_socket.node().selinux_state().update_lock.lock();
-    accepted_socket.node().selinux_state().label.update(listening_security_state);
+    let FsNodeSidAndClass { sid, class } = fs_node_effective_sid_and_class(listening_socket.node());
+    accepted_socket.node().selinux_state().set_sid_and_class(sid, class);
     Ok(())
 }
 
@@ -610,8 +609,10 @@ mod tests {
             )
             .expect("failed to create socket");
 
-            let socket_label = socket_node.node().security_state.selinux_for_test().read();
-            assert_eq!(socket_label.class(), SocketClass::UnixStreamSocket.into());
+            assert_eq!(
+                socket_node.node().security_state.selinux_for_test().class(),
+                Some(SocketClass::UnixStreamSocket.into())
+            );
             assert_eq!(get_cached_sid(socket_node.node()), Some(task_sid));
         })
         .await;

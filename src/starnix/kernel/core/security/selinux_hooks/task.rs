@@ -6,8 +6,7 @@ use crate::security::selinux_hooks::{
     CommonFsNodePermission, FileClass, KernelPermission, NonPrivateFsNode, PermissionCheck,
     ProcessPermission, build_permission_check, check_permission, check_self_permission,
     common_fs_node_permissions_from_flags, current_task_state, fs_node_effective_sid_and_class,
-    fs_node_ensure_class, fs_node_set_label_with_task, has_file_permissions, is_internal_operation,
-    task_consistent_attrs,
+    fs_node_ensure_class, has_file_permissions, is_internal_operation, task_consistent_attrs,
 };
 use crate::security::{Auditable, ProcAttr};
 use crate::task::loader::ResolvedProgram;
@@ -1045,7 +1044,7 @@ pub(in crate::security) fn set_procattr(
 /// Sets the sid of `fs_node` to be that of `task`.
 pub(in crate::security) fn fs_node_init_with_task(task: &Task, fs_node: NonPrivateFsNode<'_>) {
     fs_node_ensure_class(fs_node).unwrap();
-    fs_node_set_label_with_task(fs_node, &task.persistent_info);
+    fs_node.selinux_state().set_from_task(&task.persistent_info);
 }
 
 #[cfg(test)]

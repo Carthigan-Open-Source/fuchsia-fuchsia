@@ -7,11 +7,11 @@
 
 use super::super::{FsNodeSecurityXattr, check_task_capable};
 use super::{
-    Auditable, FileSystem, FsNodeLabel, FsNodeSidAndClass, NonPrivateDirEntry, NonPrivateFsNode,
+    Auditable, FileSystem, FsNodeSidAndClass, NonPrivateDirEntry, NonPrivateFsNode,
     PermissionFlags, build_permission_check, check_permission, check_permissions,
     current_task_state, fs_node_effective_sid_and_class, fs_node_ensure_class,
-    fs_node_set_label_with_task, has_fs_node_permissions, has_fs_node_permissions_dontaudit,
-    permissions_from_flags, set_cached_sid,
+    has_fs_node_permissions, has_fs_node_permissions_dontaudit, permissions_from_flags,
+    set_cached_sid,
 };
 use crate::task::CurrentTask;
 use crate::vfs::{DirEntry, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize, XattrOp};
@@ -89,7 +89,7 @@ pub(in crate::security) fn fs_node_init_with_dentry(
 
     // This hook is called every time an `FsNode` is linked to a `DirEntry`, so it is expected that
     // the `FsNode` may already have been labeled.
-    if !matches!(fs_node.selinux_state().read().label, FsNodeLabel::Uninitialized) {
+    if fs_node.selinux_state().is_labeled() {
         return Ok(());
     }
 
@@ -99,9 +99,9 @@ pub(in crate::security) fn fs_node_init_with_dentry(
     let parent = dir_entry.parent();
     if let Some(parent) = &parent
         && let Some(parent_node) = NonPrivateFsNode::new(&parent.node)
-        && let FsNodeLabel::FromTask { task_state } = &parent_node.selinux_state().read().label
+        && let Some(task_state) = parent_node.selinux_state().task_state()
     {
-        fs_node_set_label_with_task(fs_node, task_state);
+        fs_node.selinux_state().set_from_task(task_state);
         return Ok(());
     }
 
@@ -434,12 +434,12 @@ pub(in crate::security) fn fs_node_init_on_create(
     // file-system implementation that supplied the security context inline when creating the node
     // remotely (see `dentry_init_security()`), which is only possible for xattr-labeled
     // file-systems.
-    if !matches!(new_node.selinux_state().read().label, FsNodeLabel::Uninitialized) {
+    if let Some(sid) = new_node.selinux_state().sid() {
         assert!(
             new_node.fs().security_state.state.supports_xattr(),
-            "init_on_create() for {:?} with label {:?}",
+            "init_on_create() for {:?} with sid {:?}",
             new_node,
-            *new_node.selinux_state().read()
+            sid
         );
         return Ok(None);
     }
@@ -549,7 +549,7 @@ pub(in crate::security) fn fs_node_init_anon(
         InitialSid::Unlabeled.into()
     };
 
-    new_node.selinux_state().update(FsNodeLabel::SecurityId { sid }, node_class);
+    new_node.selinux_state().set_sid_and_class(sid, node_class);
 
     Ok(())
 }
@@ -1288,6 +1288,11 @@ pub(in crate::security) fn fs_node_setsecurity(
         return Ok(None);
     }
 
+    fs_node_ensure_class(fs_node)?;
+    if fs_node.selinux_state().task_state().is_some() {
+        return error!(ENOTSUP);
+    }
+
     // If the filesystem is configured to persist labels into xattrs then apply the label to the
     // node.
     if fs_node.fs().security_state.state.supports_xattr() {
@@ -1523,6 +1528,68 @@ mod tests {
 
             // Verify that the SID now cached on the node corresponds to VALID_SECURITY_CONTEXT.
             assert_eq!(Some(expected_sid), get_cached_sid(node));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn fs_node_setsecurity_uninitialized_and_from_task() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let expected_sid = security_server
+                .security_context_to_sid(VALID_SECURITY_CONTEXT.into())
+                .expect("no SID for VALID_SECURITY_CONTEXT");
+
+            // Create an `UNINITIALIZED` node via `FsNodeOps::create_tmpfile` (bypassing VFS create
+            // hooks) and verify `fs_node_setsecurity` initializes its class and caches the SID.
+            let root_node = &current_task.fs().root().entry.node;
+            let uninitialized_handle = root_node
+                .ops()
+                .create_tmpfile(
+                    root_node,
+                    current_task,
+                    FileMode::IFREG,
+                    current_task.real_fscred(),
+                )
+                .expect("create_tmpfile");
+            let uninitialized_node = NonPrivateFsNode::new(&uninitialized_handle).unwrap();
+            assert_eq!(uninitialized_node.selinux_state().sid_and_class(), (None, None));
+
+            fs_node_setsecurity(
+                security_server,
+                current_task,
+                uninitialized_node,
+                XATTR_NAME_SELINUX.to_bytes().into(),
+                VALID_SECURITY_CONTEXT.into(),
+                XattrOp::Set,
+            )
+            .expect("set_xattr(security.selinux) on uninitialized node failed");
+            assert_eq!(Some(expected_sid), get_cached_sid(&uninitialized_node));
+            assert_eq!(
+                uninitialized_node.selinux_state().class(),
+                Some(FsNodeClass::File(FileClass::File))
+            );
+
+            // `fs_node_setsecurity` on a task-bound (`FromTask`) node returns `ENOTSUP`.
+            let task_entry = &current_task
+                .fs()
+                .root()
+                .create_node(current_task, "task_file".into(), FileMode::IFREG, DeviceId::NONE)
+                .expect("create_node(task_file)")
+                .entry;
+            let task_node = NonPrivateFsNode::new(&task_entry.node).unwrap();
+            clear_cached_sid(&task_node);
+            super::super::task::fs_node_init_with_task(current_task, task_node);
+            assert_eq!(
+                fs_node_setsecurity(
+                    security_server,
+                    current_task,
+                    task_node,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    VALID_SECURITY_CONTEXT.into(),
+                    XattrOp::Set,
+                ),
+                error!(ENOTSUP)
+            );
         })
         .await;
     }
