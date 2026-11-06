@@ -181,10 +181,10 @@ pub fn get_socket_path_from_target_path(
 /// Returns an error if the emulator instance directory cannot be retrieved, if reading the
 /// emulator configuration fails, or if no emulator instance with `name` exists on disk.
 pub fn get_emu_uart_transport_path(name: &str, context: &EnvironmentContext) -> Result<PathBuf> {
-    let instance_dir: PathBuf = context
+    let dirs: Vec<PathBuf> = context
         .get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)
         .map_err(|e| ConnectionError::raw(format!("Failed to get emu.instance_dir: {e}")))?;
-    let emu_instances = emulator_instance::EmulatorInstances::new(instance_dir);
+    let emu_instances = emulator_instance::EmulatorInstances::from(dirs);
     let dir = emu_instances
         .get_instance_dir(name, false)
         .map_err(|e| ConnectionError::raw(format!("Failed to get instance dir for {name}: {e}")))?;
