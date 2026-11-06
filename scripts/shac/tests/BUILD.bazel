@@ -13,6 +13,7 @@ test_suite(
     tests = [
         ":bazel2gn_test",
         ":bazel_migration_test",
+        ":bazel_migration_test_parity_test",
         ":bazel_test",
         ":bug_urls_test",
         ":cml_test",
@@ -39,6 +40,12 @@ host_shac_test(
 host_shac_test(
     name = "bazel_migration_test",
     src = "bazel_migration_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "bazel_migration_test_parity_test",
+    src = "bazel_migration_test_parity_test.star",
     data = ["//scripts/shac:starlark_files"],
 )
 

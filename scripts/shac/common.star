@@ -4,12 +4,15 @@
 
 FORMATTER_MSG = "File not formatted. Run `fx format-code` to fix."
 
-def os_exec(ctx, cmd, *args, **kwargs):
+def os_exec(ctx, cmd, *args, env = None, **kwargs):
     """Runs `ctx.os.exec()`, validating that the executable path is absolute.
     """
     if not cmd[0].startswith("/"):
         fail("%s is not absolute" % cmd[0])
-    return ctx.os.exec(cmd, *args, **kwargs)
+    merged_env = {"PYTHONDONTWRITEBYTECODE": "1"}
+    if env:
+        merged_env.update(env)
+    return ctx.os.exec(cmd, env = merged_env, *args, **kwargs)
 
 def get_fuchsia_dir(ctx):
     rel_fuchsia_dir = ctx.vars.get("fuchsia_dir")
