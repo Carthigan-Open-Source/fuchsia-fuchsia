@@ -130,7 +130,7 @@
         },
         {
             "name": "cc_header_deps_and_annotations",
-            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments on migrated attributes/targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
+            "description": "Requires comments on new @bazel2gn directives, `# Include all tests in the package.` on empty `test_suite(tests = [])` targets, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments on migrated attributes/targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, empty_test_suite_missing_comment, rustc_configs_remove_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
             "script_file": "cc_header_deps_and_annotations.sh",
             "enabled": true
         },

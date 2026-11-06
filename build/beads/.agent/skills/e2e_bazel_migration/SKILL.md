@@ -291,9 +291,12 @@ re-uploading).
     (never add per-package `bazel_test_suite()`).**
     * Every package that defines Bazel test targets exposes them via a package
       `test_suite(name = "tests" | "host_tests", ...)` as the first target in
-      `BUILD.bazel` (with `# @bazel2gn:skip` in dual-build packages and
-      package-private individual `*_test` targets) and wires `"//<pkg>:tests"`
-      or `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`.
+      `BUILD.bazel` (with `tests = [],  # Include all tests in the package.`
+      when every test in the package belongs to the suite or explicit `tests =
+      [":..."]` when defining both `"tests"` and `"host_tests"`, `#
+      @bazel2gn:skip` in dual-build packages, and package-private individual
+      `*_test` targets) and wires `"//<pkg>:tests"` or `"//<pkg>:host_tests"`
+      into the area's aggregation `test_suite()`.
     * Never add a per-package `bazel_test_suite("bazel_tests")` in an individual
       package's `BUILD.gn`. If no existing aggregation `test_suite()` can be
       found for the package's area, define the package `test_suite()` in

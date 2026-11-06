@@ -223,11 +223,14 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   to one `<dest_dir>/...` path (no `.exists()` fallback).
 - **Exporting to CQ**: In every `BUILD.bazel` that defines test targets, define a package
   `test_suite(name = "tests" | "host_tests", tests = [], visibility = ["//<aggregation_dir>:__pkg__"])`
-  as the **first** target in `BUILD.bazel` (add `target_compatible_with = HOST_OS_CONSTRAINTS` on
-  `"host_tests"`; list explicit `tests = [":..."]` when the package defines both `"tests"` and
-  `"host_tests"`; annotate the `test_suite` with `# @bazel2gn:skip` when `BUILD.gn` has
-  `## BAZEL2GN SENTINEL`). Keep individual `*_test` targets (and any optional local sub-suites
-  ending in `_tests` included in `"tests"` or `"host_tests"`) package-private (omit `visibility`).
+  as the **first** target in `BUILD.bazel`, where `tests = []` must always include the inline
+  comment `tests = [],  # Include all tests in the package.` (per
+  `docs/development/languages/bazel/style/tests.md#packages`; list explicit `tests = [":..."]`
+  instead when the package defines both `"tests"` and `"host_tests"`; add
+  `target_compatible_with = HOST_OS_CONSTRAINTS` on `"host_tests"`; annotate the `test_suite` with
+  `# @bazel2gn:skip` when `BUILD.gn` has `## BAZEL2GN SENTINEL`). Keep individual `*_test` targets
+  (and any optional local sub-suites ending in `_tests` included in `"tests"` or `"host_tests"`)
+  package-private (omit `visibility`).
   Add `"//<dir>:tests"` or `"//<dir>:host_tests"` to the area's aggregation `test_suite()` (skip
   wiring into the aggregation `test_suite()` when a check reports the test external-repo blocked via
   `external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or a `gn_build`

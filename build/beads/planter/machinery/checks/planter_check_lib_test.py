@@ -1181,7 +1181,7 @@ rustc_library(
                 # @bazel2gn:skip
                 test_suite(
                     name = "tests",
-                    tests = [],
+                    tests = [],  # Include all tests in the package.
                     visibility = ["//src/area:__pkg__"],
                 )
 
@@ -1378,7 +1378,7 @@ rustc_library(
 
                 test_suite(
                     name = "tests",
-                    tests = [],
+                    tests = [],  # Include all tests in the package.
                     visibility = ["//src/foo/tests:__pkg__"],
                 )
 
@@ -1453,7 +1453,7 @@ rustc_library(
 
                 test_suite(
                     name = "tests",
-                    tests = [],
+                    tests = [],  # Include all tests in the package.
                 )
 
                 rustc_test(
@@ -1470,6 +1470,217 @@ rustc_library(
             leaf_cats = {f.get("category") for f in leaf_out}
             self.assertIn("per_package_bazel_test_suite", leaf_cats)
             self.assertIn("bazel_test_suite_only_build_gn", leaf_cats)
+
+    def test_empty_test_suite_missing_comment(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        ann_sh = os.path.join(checks_dir, "cc_header_deps_and_annotations.sh")
+        cq_reach_sh = os.path.join(checks_dir, "cq_reachability.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            def write(rel, content):
+                p = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(textwrap.dedent(content))
+
+            write(
+                "build/bazel/rules/testing/fx_test.bzl",
+                "def fx_test(**kw): pass\n",
+            )
+            write(
+                "src/area/BUILD.bazel",
+                """
+                test_suite(
+                    name = "area_tests",
+                    tests = ["//src/area/pkg:tests"],
+                )
+                """,
+            )
+            write(
+                "src/area/BUILD.gn",
+                """
+                bazel_test_suite("bazel_tests") {
+                  target_tests = [ "//src/area:area_tests" ]
+                }
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                """,
+            )
+            write(
+                "src/area/pkg/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":foo_test($host_toolchain)" ]
+                }
+                rustc_test("foo_test") {}
+                """,
+            )
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                test_suite(
+                    name = "legacy_tests",
+                    tests = [],
+                )
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    "HEAD",
+                ],
+                check=True,
+            )
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/area/pkg"
+            env["PLANTER_TARGET_DIRS"] = "src/area/pkg"
+            env["PLANTER_CHANGE_BASE"] = "HEAD"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            def run_empty_comment_check(target_dir="src/area/pkg"):
+                local_env = dict(env)
+                local_env["PLANTER_TARGET_DIR"] = target_dir
+                local_env["PLANTER_TARGET_DIRS"] = target_dir
+                out = subprocess.check_output(
+                    [ann_sh], env=local_env, text=True
+                )
+                return [
+                    f
+                    for f in json.loads(out)
+                    if f.get("category") == "empty_test_suite_missing_comment"
+                ]
+
+            # 1. tests = [] without the comment triggers ERROR.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                    visibility = ["//src/area:__pkg__"],
+                )
+                """,
+            )
+            f1 = run_empty_comment_check()
+            self.assertEqual(len(f1), 1)
+            self.assertEqual(f1[0]["severity"], "ERROR")
+            self.assertIn(
+                "# Include all tests in the package.", f1[0]["remediation"]
+            )
+
+            # 2. Omitting tests triggers ERROR.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    visibility = ["//src/area:__pkg__"],
+                )
+                """,
+            )
+            f2 = run_empty_comment_check()
+            self.assertEqual(len(f2), 1)
+            self.assertEqual(f2[0]["severity"], "ERROR")
+            self.assertIn(
+                "# Include all tests in the package.", f2[0]["remediation"]
+            )
+
+            # 3. tests = [] with `# Include all tests in the package.` passes.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [],  # Include all tests in the package.
+                    visibility = ["//src/area:__pkg__"],
+                )
+                """,
+            )
+            self.assertEqual(run_empty_comment_check(), [])
+
+            # 4. Explicit tests = [":foo_test"] and pre-existing legacy_tests pass.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                test_suite(
+                    name = "tests",
+                    tests = [":foo_test"],
+                    visibility = ["//src/area:__pkg__"],
+                )
+                """,
+            )
+            self.assertEqual(run_empty_comment_check(), [])
+
+            write(
+                "src/area/preexisting/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+
+                test_suite(
+                    name = "legacy_tests",
+                    tests = [],
+                )
+
+                rustc_library(
+                    name = "preexisting",
+                    srcs = ["lib.rs"],
+                )
+                """,
+            )
+            self.assertEqual(
+                run_empty_comment_check("src/area/preexisting"), []
+            )
+
+            # 5. cq_reachability remediation includes `# Include all tests in the package.`.
+            write(
+                "src/area/pkg/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
+
+                host_rustc_test(
+                    name = "foo_test",
+                    srcs = ["lib.rs"],
+                )
+                """,
+            )
+            cq_findings = json.loads(
+                subprocess.check_output([cq_reach_sh], env=env, text=True)
+            )
+            unexp = [
+                f
+                for f in cq_findings
+                if f.get("category") == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1)
+            self.assertIn(
+                "# Include all tests in the package.", unexp[0]["remediation"]
+            )
 
 
 if __name__ == "__main__":

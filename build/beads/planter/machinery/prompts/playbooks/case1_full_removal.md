@@ -12,9 +12,11 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Tests never force Case 2: every test (C++ or Rust, device or host) migrates to Bazel per
   "Tests" in the coder prompt, using `fx_unittest_package` / `fx_unittest_component`
   (for unit tests without custom manifests) or explicit `meta/<component>.cml` and
-  `fx_test`. Expose them via a package `test_suite(name = "tests" | "host_tests", tests = [],
-  visibility = ["//<aggregation_dir>:__pkg__"])` as the first target in `BUILD.bazel` (keeping
-  individual test targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the
+  `fx_test`. Expose them via a package `test_suite(name = "tests" | "host_tests",
+  visibility = ["//<aggregation_dir>:__pkg__"])` with `tests = [],  # Include all tests in the package.`
+  when every test in the package belongs to the suite (or explicit `tests = [":..."]` when defining
+  both `"tests"` and `"host_tests"`) as the first target in `BUILD.bazel` (keeping individual test
+  targets private), wire `"//<dir>:tests"` or `"//<dir>:host_tests"` into the
   area's aggregation `test_suite()`, and delete `BUILD.gn` (`git rm <dir>/BUILD.gn`). Never keep a
   per-package `BUILD.gn` solely for `bazel_test_suite` and `group("tests")`; if no existing
   aggregation `test_suite()` can be found for `<dir>`, define the package `test_suite()` (omitting

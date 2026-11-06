@@ -73,7 +73,7 @@ Attributes mapping table for `go_binary` targets:
 
 
 ### Step 4: Host Test Integration
-1. Define a package `test_suite(name = "host_tests", tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, visibility = ["//tools:__pkg__"])` (or the aggregation package containing the area `host_tests` `test_suite()`) as the **first** target in the tool's `BUILD.bazel` (annotated with `# @bazel2gn:skip` when `BUILD.gn` is retained with a sentinel).
+1. Define a package `test_suite(name = "host_tests", tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, visibility = ["//tools:__pkg__"])` (with `tests = [],  # Include all tests in the package.` when every test in the package belongs to the suite, or explicit `tests = [":..."]` when the package also defines `"tests"`, and `visibility` set to the aggregation package containing the area `host_tests` `test_suite()`) as the **first** target in the tool's `BUILD.bazel` (annotated with `# @bazel2gn:skip` when `BUILD.gn` is retained with a sentinel).
 2. Add `"//<pkg>:host_tests"` to the area's `"host_tests"` aggregation `test_suite()` (e.g., `//tools:host_tests` in `//tools/BUILD.bazel` or `//build/tools:host_tests` in `//build/tools/BUILD.bazel`).
 3. **Remove migrated tests from GN:** Remove the legacy test target from the parent GN test group (e.g., `group("tests_no_e2e")` in `//tools/BUILD.gn` or `group("tests")` in `//build/tools/BUILD.gn`). Ensure unmigrated GN tests remain in GN. Exception: if `BUILD.gn` is kept because the library still has GN users, the test runs in both build systems (see [Testing libraries in both build systems](../../../../../../docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems)): `bazel2gn` generates a GN `go_test` from the `host_go_test`, so keep it listed in the GN test group as `":<name>($host_toolchain)"`.
 
@@ -121,7 +121,7 @@ Bazel enforces strict dependency checking for Go compile steps.
 
 ### 7. Package-Level `test_suite` and Test Visibility
 - **Pitfall:** Referencing individual `host_go_test` targets directly from `//tools:host_tests` or setting `visibility` on `host_go_test`.
-- **Rule:** Keep `host_go_test` targets package-private (omit `visibility`), define `test_suite(name = "host_tests", tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, visibility = ["//tools:__pkg__"])` as the first target in the package's `BUILD.bazel` (with `# @bazel2gn:skip` if `BUILD.gn` has a sentinel), and add `"//<pkg>:host_tests"` to the area's `//tools:host_tests` (or `//build/tools:host_tests`) aggregation `test_suite()`.
+- **Rule:** Keep `host_go_test` targets package-private (omit `visibility`), define `test_suite(name = "host_tests", tests = [], target_compatible_with = HOST_OS_CONSTRAINTS, visibility = ["//tools:__pkg__"])` (with `tests = [],  # Include all tests in the package.`) as the first target in the package's `BUILD.bazel` (with `# @bazel2gn:skip` if `BUILD.gn` has a sentinel), and add `"//<pkg>:host_tests"` to the area's `//tools:host_tests` (or `//build/tools:host_tests`) aggregation `test_suite()`.
 
 ### 8. Test Dependencies After Library Sync (When `BUILD.gn` is Retained)
 - **Pitfall:** When `BUILD.gn` is retained and `bazel2gn` syncs `go_library` back to GN without test files, the synced GN library will not depend on test-only libraries.
