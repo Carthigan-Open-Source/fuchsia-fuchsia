@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::device_listener_registry::DeviceListenerRegistry;
-use crate::display_ownership::DisplayOwnership;
+use crate::display_ownership::{DisplayOwnership, OwnershipState};
 use crate::focus_listener::FocusListener;
 use crate::input_device::{InputEventType, InputPipelineFeatureFlags};
 use crate::input_handler::Handler;
@@ -46,11 +46,58 @@ type BoxedInputDeviceBinding = Box<dyn input_device::InputDeviceBinding>;
 pub struct InputDeviceBindingAndTask {
     pub binding: BoxedInputDeviceBinding,
     pub task: crate::dispatcher::TaskHandle<()>,
+    pub instance_name: String,
+    pub device_type: input_device::InputDeviceType,
+    pub device_proxy: fidl_next::Client<
+        fidl_next_fuchsia_input_report::InputDevice,
+        crate::dispatcher::Transport,
+    >,
+    pub is_injected: bool,
 }
 
 /// An [`InputDeviceBindingMap`] maps an input device to one or more InputDeviceBindings and their tasks.
 /// It uses unique device id as key.
 pub type InputDeviceBindingMap = Arc<Mutex<SortedVecMap<u32, Vec<InputDeviceBindingAndTask>>>>;
+
+/// Tracks bound device types per service instance filename.
+pub type BoundInstances =
+    Arc<Mutex<SortedVecMap<String, SortedVecSet<input_device::InputDeviceType>>>>;
+
+pub type DeviceJoinHandle = fidl_next::HandlerJoinHandle<crate::dispatcher::Transport, ()>;
+
+pub struct InflightDevice {
+    pub device_id: u32,
+    pub device_client: fidl_next::Client<
+        fidl_next_fuchsia_input_report::InputDevice,
+        crate::dispatcher::Transport,
+    >,
+    pub join_handle: Arc<Mutex<Option<DeviceJoinHandle>>>,
+    pub active_count: usize,
+}
+
+/// Tracks in-flight device connections (device ID, client proxy, join handle, and active count) per service instance filename.
+pub type InflightDeviceMap = Arc<Mutex<SortedVecMap<String, InflightDevice>>>;
+
+struct InflightGuard {
+    inflight_devices: InflightDeviceMap,
+    filename: String,
+    active: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inflight = self.inflight_devices.lock();
+            if let Some(entry) = inflight.get_mut(&self.filename) {
+                if entry.active_count > 1 {
+                    entry.active_count -= 1;
+                } else {
+                    inflight.remove(&self.filename);
+                }
+            }
+        }
+    }
+}
 
 /// An input pipeline assembly.
 ///
@@ -471,8 +518,8 @@ impl InputPipeline {
         let input_device_types = input_pipeline.input_device_types.clone();
         let input_event_sender = input_pipeline.device_event_sender.clone();
         let input_device_bindings = input_pipeline.input_device_bindings.clone();
-        let bound_instances: Arc<Mutex<SortedVecSet<String>>> =
-            Arc::new(Mutex::new(SortedVecSet::new()));
+        let bound_instances: BoundInstances = Arc::new(Mutex::new(SortedVecMap::new()));
+        let inflight_devices: InflightDeviceMap = Arc::new(Mutex::new(SortedVecMap::new()));
         let device_listener_registry = input_pipeline.device_listener_registry.clone();
         let devices_node = input_pipeline.inspect_node.create_child("input_devices");
         let devices_node_weak = devices_node.clone_weak();
@@ -488,6 +535,7 @@ impl InputPipeline {
         if let Some(display_ownership) = &display_ownership {
             let bindings_clone = input_device_bindings.clone();
             let bound_instances_clone = bound_instances.clone();
+            let inflight_devices_clone = inflight_devices.clone();
             let service_source_for_cb = service_source.clone();
             let input_device_types_clone = input_device_types.clone();
             let input_event_sender_clone = input_event_sender.clone();
@@ -498,57 +546,180 @@ impl InputPipeline {
             let metrics_logger_clone = metrics_logger.clone();
             let device_listener_registry_clone = device_listener_registry.clone();
 
-            display_ownership.set_ownership_change_callback(move |has_ownership: bool| {
-                let bindings = bindings_clone.clone();
-                let bound_instances = bound_instances_clone.clone();
-                let service_source = service_source_for_cb.clone();
-                let input_device_types = input_device_types_clone.clone();
-                let input_event_sender = input_event_sender_clone.clone();
-                let display_ownership_weak = display_ownership_weak.clone();
-                let devices_node_weak = devices_node_weak_clone.clone_weak();
-                let devices_inspect = devices_inspect_clone.clone();
-                let feature_flags = feature_flags_clone.clone();
-                let metrics_logger = metrics_logger_clone.clone();
-                let device_listener_registry = device_listener_registry_clone.clone();
+            display_ownership.set_ownership_change_callback(
+                move |old_state: OwnershipState, new_state: OwnershipState| {
+                    let bindings = bindings_clone.clone();
+                    let bound_instances = bound_instances_clone.clone();
+                    let inflight_devices = inflight_devices_clone.clone();
+                    let service_source = service_source_for_cb.clone();
+                    let input_device_types = input_device_types_clone.clone();
+                    let input_event_sender = input_event_sender_clone.clone();
+                    let display_ownership_weak = display_ownership_weak.clone();
+                    let devices_node_weak = devices_node_weak_clone.clone_weak();
+                    let devices_inspect = devices_inspect_clone.clone();
+                    let feature_flags = feature_flags_clone.clone();
+                    let metrics_logger = metrics_logger_clone.clone();
+                    let device_listener_registry = device_listener_registry_clone.clone();
 
-                async move {
-                    if !has_ownership {
-                        log::info!("Input ownership lost: pausing device reader tasks and clearing bindings");
-                        *bindings.lock() = SortedVecMap::new();
-                        *bound_instances.lock() = SortedVecSet::new();
-                    } else {
-                        log::info!("Input ownership restored: resuming device discovery and reading");
-                        match service_source.open_service() {
-                            Ok(service) => {
-                                let (discovered_prop, connected_prop) = {
-                                    let guard = devices_inspect.lock();
-                                    (
-                                        guard.as_ref().map(|(d, _)| d.clone()),
-                                        guard.as_ref().map(|(_, c)| c.clone()),
-                                    )
-                                };
-                                let display_ownership = display_ownership_weak.upgrade();
-                                Self::re_enumerate_devices(
-                                    service,
-                                    &input_device_types,
-                                    &input_event_sender,
-                                    &bindings,
-                                    &bound_instances,
-                                    display_ownership.as_ref(),
-                                    &devices_node_weak,
-                                    discovered_prop.as_deref(),
-                                    connected_prop.as_deref(),
-                                    feature_flags,
-                                    metrics_logger,
-                                    device_listener_registry,
-                                )
-                                .await;
-                            }
-                            Err(e) => {
-                                metrics_logger.log_warn(
-                                    InputPipelineErrorMetricDimensionEvent::InputPipelineUnableToWatchForNewInputDevices,
-                                    std::format!("Failed to open service on ownership restore: {:?}", e),
+                    async move {
+                        match new_state {
+                            OwnershipState::DisplayUnowned => {
+                                log::info!(
+                                    "Display ownership lost: pausing device reader tasks and clearing bindings"
                                 );
+                                let dropped_tasks: Vec<_> = {
+                                    let mut bindings_guard = bindings.lock();
+                                    let old_bindings = std::mem::take(&mut *bindings_guard);
+                                    *bound_instances.lock() = SortedVecMap::new();
+                                    *inflight_devices.lock() = SortedVecMap::new();
+                                    old_bindings.into_iter().flat_map(|(_, v)| v).collect()
+                                };
+                                std::mem::drop(dropped_tasks);
+                            }
+                            OwnershipState::ClientInputOwned => {
+                                log::info!(
+                                    "Client input ownership gained: retaining button reader tasks"
+                                );
+                                let mut dropped_tasks = Vec::new();
+                                {
+                                    let mut bindings_guard = bindings.lock();
+                                    let old_bindings = std::mem::take(&mut *bindings_guard);
+                                    let mut new_bindings = SortedVecMap::new();
+                                    let mut retained_instances: SortedVecMap<
+                                        String,
+                                        SortedVecSet<input_device::InputDeviceType>,
+                                    > = SortedVecMap::new();
+
+                                    for (device_id, binding_and_tasks) in old_bindings {
+                                        let (kept, dropped): (Vec<_>, Vec<_>) =
+                                            binding_and_tasks.into_iter().partition(|bt| {
+                                                matches!(
+                                                    bt.binding.get_device_descriptor(),
+                                                    input_device::InputDeviceDescriptor::ConsumerControls(_)
+                                                )
+                                            });
+                                        dropped_tasks.extend(dropped);
+                                        if !kept.is_empty() {
+                                            for bt in &kept {
+                                                if let Some(set) =
+                                                    retained_instances.get_mut(&bt.instance_name)
+                                                {
+                                                    set.insert(bt.device_type);
+                                                } else {
+                                                    let mut set = SortedVecSet::new();
+                                                    set.insert(bt.device_type);
+                                                    retained_instances
+                                                        .insert(bt.instance_name.clone(), set);
+                                                }
+                                            }
+                                            new_bindings.insert(device_id, kept);
+                                        }
+                                    }
+                                    *bindings_guard = new_bindings;
+
+                                    // Preserve in-flight ConsumerControls reservations for devices currently in inflight_devices.
+                                    // Retaining in-flight ConsumerControls prevents re_enumerate_devices from binding duplicate
+                                    // readers while still allowing non-ConsumerControls capabilities to be bound later if ownership
+                                    // transitions back to PlatformOwned.
+                                    let old_bound_instances = bound_instances.lock();
+                                    let inflight_guard = inflight_devices.lock();
+                                    for (filename, _) in inflight_guard.iter() {
+                                        if let Some(types) = old_bound_instances.get(filename) {
+                                            if types.contains(&input_device::InputDeviceType::ConsumerControls) {
+                                                if let Some(set) = retained_instances.get_mut(filename) {
+                                                    set.insert(input_device::InputDeviceType::ConsumerControls);
+                                                } else {
+                                                    let mut set = SortedVecSet::new();
+                                                    set.insert(input_device::InputDeviceType::ConsumerControls);
+                                                    retained_instances.insert(filename.clone(), set);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    std::mem::drop(inflight_guard);
+                                    std::mem::drop(old_bound_instances);
+
+                                    *bound_instances.lock() = retained_instances;
+                                }
+                                std::mem::drop(dropped_tasks);
+
+                                // Re-enumerate to connect and bind ConsumerControls devices ONLY if transitioning
+                                // from DisplayUnowned where all bindings were previously dropped.
+                                if old_state == OwnershipState::DisplayUnowned {
+                                    match service_source.open_service() {
+                                        Ok(service) => {
+                                            let (discovered_prop, connected_prop) = {
+                                                let guard = devices_inspect.lock();
+                                                (
+                                                    guard.as_ref().map(|(d, _)| d.clone()),
+                                                    guard.as_ref().map(|(_, c)| c.clone()),
+                                                )
+                                            };
+                                            let display_ownership =
+                                                display_ownership_weak.upgrade();
+                                            Self::re_enumerate_devices(
+                                                service,
+                                                &input_device_types,
+                                                &input_event_sender,
+                                                &bindings,
+                                                &bound_instances,
+                                                &inflight_devices,
+                                                display_ownership.as_ref(),
+                                                &devices_node_weak,
+                                                discovered_prop.as_deref(),
+                                                connected_prop.as_deref(),
+                                                feature_flags,
+                                                metrics_logger,
+                                                device_listener_registry,
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            metrics_logger.log_warn(
+                                                InputPipelineErrorMetricDimensionEvent::InputPipelineUnableToWatchForNewInputDevices,
+                                                std::format!("Failed to open service on client input ownership: {:?}", e),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            OwnershipState::PlatformOwned => {
+                                log::info!(
+                                    "Input ownership restored: resuming device discovery and reading"
+                                );
+                            match service_source.open_service() {
+                                Ok(service) => {
+                                    let (discovered_prop, connected_prop) = {
+                                        let guard = devices_inspect.lock();
+                                        (
+                                            guard.as_ref().map(|(d, _)| d.clone()),
+                                            guard.as_ref().map(|(_, c)| c.clone()),
+                                        )
+                                    };
+                                    let display_ownership = display_ownership_weak.upgrade();
+                                    Self::re_enumerate_devices(
+                                        service,
+                                        &input_device_types,
+                                        &input_event_sender,
+                                        &bindings,
+                                        &bound_instances,
+                                        &inflight_devices,
+                                        display_ownership.as_ref(),
+                                        &devices_node_weak,
+                                        discovered_prop.as_deref(),
+                                        connected_prop.as_deref(),
+                                        feature_flags,
+                                        metrics_logger,
+                                        device_listener_registry,
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    metrics_logger.log_warn(
+                                        InputPipelineErrorMetricDimensionEvent::InputPipelineUnableToWatchForNewInputDevices,
+                                        std::format!("Failed to open service on ownership restore: {:?}", e),
+                                    );
+                                }
                             }
                         }
                     }
@@ -573,6 +744,7 @@ impl InputPipeline {
                         input_event_sender,
                         input_device_bindings,
                         bound_instances,
+                        inflight_devices,
                         display_ownership,
                         &devices_node_weak,
                         &devices_discovered,
@@ -671,7 +843,8 @@ impl InputPipeline {
         device_types: &[input_device::InputDeviceType],
         input_event_sender: &UnboundedSender<Vec<input_device::InputEvent>>,
         bindings: &InputDeviceBindingMap,
-        bound_instances: &Arc<Mutex<SortedVecSet<String>>>,
+        bound_instances: &BoundInstances,
+        inflight_devices: &InflightDeviceMap,
         display_ownership: Option<&Rc<DisplayOwnership>>,
         input_devices_node: &fuchsia_inspect::Node,
         devices_discovered: Option<&fuchsia_inspect::UintProperty>,
@@ -689,6 +862,7 @@ impl InputPipeline {
                         input_event_sender,
                         bindings,
                         bound_instances,
+                        inflight_devices,
                         display_ownership,
                         input_devices_node,
                         devices_discovered,
@@ -714,7 +888,8 @@ impl InputPipeline {
         device_types: &[input_device::InputDeviceType],
         input_event_sender: &UnboundedSender<Vec<input_device::InputEvent>>,
         bindings: &InputDeviceBindingMap,
-        bound_instances: &Arc<Mutex<SortedVecSet<String>>>,
+        bound_instances: &BoundInstances,
+        inflight_devices: &InflightDeviceMap,
         display_ownership: Option<&Rc<DisplayOwnership>>,
         input_devices_node: &fuchsia_inspect::Node,
         devices_discovered: Option<&fuchsia_inspect::UintProperty>,
@@ -725,45 +900,141 @@ impl InputPipeline {
     ) {
         let filename = instance.instance_name().to_string();
 
-        if let Some(ownership) = display_ownership {
-            if ownership.is_display_ownership_lost() {
-                log::info!("skipping device {} because platform input ownership is lost", filename);
-                return;
-            }
+        let ownership_state = display_ownership.map(|o| o.ownership_state());
+        if ownership_state == Some(OwnershipState::DisplayUnowned) {
+            log::info!("skipping device {} because display is unowned", filename);
+            return;
         }
 
-        {
+        let is_client_input_owned = ownership_state == Some(OwnershipState::ClientInputOwned);
+
+        // If client input is owned, we only care about ConsumerControls.
+        let candidate_types: Vec<input_device::InputDeviceType> = if is_client_input_owned {
+            if device_types.contains(&input_device::InputDeviceType::ConsumerControls) {
+                vec![input_device::InputDeviceType::ConsumerControls]
+            } else {
+                return;
+            }
+        } else {
+            device_types.to_vec()
+        };
+
+        // Determine what types are needed and not already bound or in-flight.
+        let (needed_types, is_first_discovery) = {
             let mut bound = bound_instances.lock();
-            if bound.contains(&filename) {
-                log::info!("device {} is already bound, skipping", filename);
+            let already_bound = bound.get(&filename);
+            let is_first = already_bound.is_none();
+            let mut needed = Vec::new();
+            for t in &candidate_types {
+                if already_bound.map_or(true, |set| !set.contains(t)) {
+                    needed.push(*t);
+                }
+            }
+            if needed.is_empty() {
+                log::info!(
+                    "device {} has all candidate types {:?} already bound or in-flight, skipping",
+                    filename,
+                    candidate_types
+                );
                 return;
             }
-            bound.insert(filename.clone());
-        }
+            if let Some(entry) = bound.get_mut(&filename) {
+                for t in &needed {
+                    entry.insert(*t);
+                }
+            } else {
+                let mut set = SortedVecSet::new();
+                for t in &needed {
+                    set.insert(*t);
+                }
+                bound.insert(filename.clone(), set);
+            }
+            (needed, is_first)
+        };
 
-        log::info!("found input device {}", filename);
-        if let Some(devices_discovered) = devices_discovered {
-            devices_discovered.add(1);
+        // In PlatformOwned (or no display ownership), if this is the first discovery of this device instance,
+        // increment devices_discovered.
+        // In ClientInputOwned, we do NOT increment devices_discovered upfront; we only increment it if
+        // a ConsumerControls device is actually connected/bound.
+        if !is_client_input_owned && is_first_discovery {
+            log::info!("found input device {}", filename);
+            if let Some(devices_discovered) = devices_discovered {
+                devices_discovered.add(1);
+            }
         }
 
         let bound_instances_clone = bound_instances.clone();
         let filename_clone = filename.clone();
+        let needed_types_clone = needed_types.clone();
+
+        let inflight_devices_clone = inflight_devices.clone();
+        let filename_for_inflight = filename.clone();
+
         let res = async {
-            let device_proxy =
-                instance.connect_to_input_device().context("connect to input device")?;
-            let channel = device_proxy
-                .into_client_end()
-                .map_err(|_| format_err!("failed to get client end"))?
-                .into_channel();
-            let device_client = fidl_next::ClientEnd::<
-                fidl_next_fuchsia_input_report::InputDevice,
-                zx::Channel,
-            >::from_untyped(channel);
-            let device_client = Dispatcher::client_from_zx_channel(device_client);
-            let (device_client, join_handle) = device_client.spawn_full();
-            let device_id = get_next_device_id();
-            if let Some(descriptor) = add_device_bindings(
+            let (device_client, device_id, join_handle_shared) = {
+                let existing_binding = {
+                    let bindings_guard = bindings.lock();
+                    bindings_guard.iter().find_map(|(&id, tasks)| {
+                        tasks
+                            .iter()
+                            .find(|t| !t.is_injected && t.instance_name == filename_for_inflight)
+                            .map(|t| (id, t.device_proxy.clone()))
+                    })
+                };
+                if let Some((existing_id, existing_proxy)) = existing_binding {
+                    (existing_proxy, existing_id, None)
+                } else {
+                    let mut inflight_guard = inflight_devices_clone.lock();
+                    if let Some(entry) = inflight_guard.get_mut(&filename_for_inflight) {
+                        entry.active_count += 1;
+                        (
+                            entry.device_client.clone(),
+                            entry.device_id,
+                            Some(entry.join_handle.clone()),
+                        )
+                    } else {
+                        let device_proxy =
+                            instance.connect_to_input_device().context("connect to input device")?;
+                        let channel = device_proxy
+                            .into_client_end()
+                            .map_err(|_| format_err!("failed to get client end"))?
+                            .into_channel();
+                        let device_client = fidl_next::ClientEnd::<
+                            fidl_next_fuchsia_input_report::InputDevice,
+                            zx::Channel,
+                        >::from_untyped(channel);
+                        let device_client = Dispatcher::client_from_zx_channel(device_client);
+                        let (device_client, join_handle) = device_client.spawn_full();
+                        let device_id = get_next_device_id();
+                        let join_handle_shared = Arc::new(Mutex::new(Some(join_handle)));
+                        inflight_guard.insert(
+                            filename_for_inflight.clone(),
+                            InflightDevice {
+                                device_id,
+                                device_client: device_client.clone(),
+                                join_handle: join_handle_shared.clone(),
+                                active_count: 1,
+                            },
+                        );
+                        (device_client, device_id, Some(join_handle_shared))
+                    }
+                }
+            };
+
+            let _inflight_guard = if join_handle_shared.is_some() {
+                Some(InflightGuard {
+                    inflight_devices: inflight_devices_clone.clone(),
+                    filename: filename_for_inflight.clone(),
+                    active: true,
+                })
+            } else {
+                None
+            };
+
+            let add_result = add_device_bindings(
                 device_types,
+                &needed_types,
+                is_client_input_owned,
                 &filename,
                 device_client,
                 input_event_sender,
@@ -775,49 +1046,313 @@ impl InputPipeline {
                 metrics_logger,
                 false,
             )
-            .await
-            {
-                if let Some(ownership) = display_ownership {
-                    if ownership.is_display_ownership_lost() {
-                        log::info!(
-                            "ownership lost while binding device {}, dropping binding",
-                            filename
-                        );
-                        bound_instances_clone.lock().remove(&filename_clone);
-                        bindings.lock().remove(&device_id);
-                        return Ok::<(), Error>(());
+            .await;
+
+            if let Some((descriptor, bound_types)) = add_result {
+                // If in ClientInputOwned and this is the first discovery, increment devices_discovered now.
+                if is_client_input_owned && is_first_discovery {
+                    log::info!("found input device {} (client input owned)", filename);
+                    if let Some(devices_discovered) = devices_discovered {
+                        devices_discovered.add(1);
                     }
                 }
-                device_listener_registry.notify_device_changed(
-                    fidl_next_fuchsia_ui_input::Action::Added,
-                    device_id,
-                    descriptor.clone(),
-                );
-                let device_listener_registry_clone = device_listener_registry.clone();
-                let bindings_clone = bindings.clone();
-                let bound_instances_disconnect = bound_instances_clone.clone();
-                let filename_disconnect = filename_clone.clone();
-                let watch_task = Dispatcher::spawn_local(async move {
-                    let _ = join_handle.await;
-                    log::info!("Device {} disconnected", device_id);
-                    device_listener_registry_clone.notify_device_changed(
-                        fidl_next_fuchsia_ui_input::Action::Removed,
-                        device_id,
-                        descriptor,
-                    );
-                    bindings_clone.lock().remove(&device_id);
-                    bound_instances_disconnect.lock().remove(&filename_disconnect);
-                });
-                watch_task.detach();
+
+                // Clean up any types in `needed_types` that were NOT actually bound.
+                {
+                    let mut bound = bound_instances_clone.lock();
+                    if let Some(entry) = bound.get_mut(&filename_clone) {
+                        for t in &needed_types_clone {
+                            if !bound_types.contains(t) {
+                                entry.remove(t);
+                            }
+                        }
+                    }
+                }
+
+                // Check post-await ownership race guard.
+                let mut dropped_tasks = Vec::new();
+                let keep_device = if let Some(ownership) = display_ownership {
+                    match ownership.ownership_state() {
+                        OwnershipState::DisplayUnowned => {
+                            log::info!(
+                                "display unowned while binding device {}, dropping binding",
+                                filename_clone
+                            );
+                            let mut bindings_guard = bindings.lock();
+                            if let Some(tasks) = bindings_guard.remove(&device_id) {
+                                dropped_tasks.extend(tasks);
+                            }
+                            let mut bound = bound_instances_clone.lock();
+                            bound.remove(&filename_clone);
+                            inflight_devices_clone.lock().remove(&filename_clone);
+                            false
+                        }
+                        OwnershipState::ClientInputOwned => {
+                            let mut bindings_guard = bindings.lock();
+                            if let Some(binding_and_tasks) = bindings_guard.remove(&device_id) {
+                                let (kept, dropped): (Vec<_>, Vec<_>) =
+                                    binding_and_tasks.into_iter().partition(|bt| {
+                                        matches!(
+                                            bt.binding.get_device_descriptor(),
+                                            input_device::InputDeviceDescriptor::ConsumerControls(
+                                                _
+                                            )
+                                        )
+                                    });
+                                dropped_tasks.extend(dropped);
+                                if kept.is_empty() {
+                                    let mut bound = bound_instances_clone.lock();
+                                    if let Some(entry) = bound.get_mut(&filename_clone) {
+                                        for t in &bound_types {
+                                            entry.remove(t);
+                                        }
+                                        if entry.is_empty() {
+                                            bound.remove(&filename_clone);
+                                        }
+                                    }
+                                    false
+                                } else {
+                                    // Deduplicate within the same device_id.
+                                    let mut unique_kept = Vec::new();
+                                    for task in kept {
+                                        let is_dup = unique_kept.iter().any(|existing: &InputDeviceBindingAndTask| {
+                                            !existing.is_injected
+                                                && existing.instance_name == filename_clone
+                                                && existing.device_type == task.device_type
+                                        });
+                                        if is_dup {
+                                            dropped_tasks.push(task);
+                                        } else {
+                                            unique_kept.push(task);
+                                        }
+                                    }
+                                    let kept = unique_kept;
+
+                                    let has_duplicate = bindings_guard.iter().any(|(&id, tasks)| {
+                                        id != device_id
+                                            && tasks.iter().any(|t| {
+                                                !t.is_injected
+                                                    && t.instance_name == filename_clone
+                                                    && matches!(
+                                                        t.binding.get_device_descriptor(),
+                                                        input_device::InputDeviceDescriptor::ConsumerControls(_)
+                                                    )
+                                            })
+                                    });
+                                    if has_duplicate || kept.is_empty() {
+                                        dropped_tasks.extend(kept);
+                                        let mut bound = bound_instances_clone.lock();
+                                        if let Some(entry) = bound.get_mut(&filename_clone) {
+                                            for t in &bound_types {
+                                                if *t
+                                                    != input_device::InputDeviceType::ConsumerControls
+                                                {
+                                                    entry.remove(t);
+                                                }
+                                            }
+                                            if entry.is_empty() {
+                                                bound.remove(&filename_clone);
+                                            }
+                                        }
+                                        false
+                                    } else {
+                                        bindings_guard.insert(device_id, kept);
+                                        let mut bound = bound_instances_clone.lock();
+                                        if let Some(entry) = bound.get_mut(&filename_clone) {
+                                            entry.insert(
+                                                input_device::InputDeviceType::ConsumerControls,
+                                            );
+                                            for t in &bound_types {
+                                                if *t
+                                                    != input_device::InputDeviceType::ConsumerControls
+                                                {
+                                                    entry.remove(t);
+                                                }
+                                            }
+                                        } else {
+                                            let mut set = SortedVecSet::new();
+                                            set.insert(
+                                                input_device::InputDeviceType::ConsumerControls,
+                                            );
+                                            bound.insert(filename_clone.clone(), set);
+                                        }
+                                        true
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        OwnershipState::PlatformOwned => {
+                            let mut bindings_guard = bindings.lock();
+                            // Deduplicate within the same device_id first.
+                            if let Some(tasks) = bindings_guard.get_mut(&device_id) {
+                                let old_tasks = std::mem::take(tasks);
+                                let mut unique_tasks = Vec::new();
+                                for task in old_tasks {
+                                    let is_dup = unique_tasks.iter().any(|existing: &InputDeviceBindingAndTask| {
+                                        !existing.is_injected
+                                            && existing.instance_name == filename_clone
+                                            && existing.device_type == task.device_type
+                                    });
+                                    if is_dup {
+                                        dropped_tasks.push(task);
+                                    } else {
+                                        unique_tasks.push(task);
+                                    }
+                                }
+                                *tasks = unique_tasks;
+                            }
+
+                            let other_device_id =
+                                bindings_guard.iter().find_map(|(&id, tasks)| {
+                                    if id != device_id
+                                        && tasks.iter().any(|t| {
+                                            !t.is_injected && t.instance_name == filename_clone
+                                        })
+                                    {
+                                        Some(id)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(existing_id) = other_device_id {
+                                let current_tasks =
+                                    bindings_guard.remove(&device_id).unwrap_or_default();
+                                for task in current_tasks {
+                                    let is_duplicate =
+                                        bindings_guard.iter().any(|(&id, tasks)| {
+                                            id != device_id
+                                                && tasks.iter().any(|t| {
+                                                    !t.is_injected
+                                                        && t.instance_name == filename_clone
+                                                        && t.device_type == task.device_type
+                                                })
+                                        });
+                                    if is_duplicate {
+                                        dropped_tasks.push(task);
+                                    } else if let Some(existing_tasks) =
+                                        bindings_guard.get_mut(&existing_id)
+                                    {
+                                        existing_tasks.push(task);
+                                    } else {
+                                        dropped_tasks.push(task);
+                                    }
+                                }
+
+                                let mut bound = bound_instances_clone.lock();
+                                if let Some(entry) = bound.get_mut(&filename_clone) {
+                                    for t in &bound_types {
+                                        entry.insert(*t);
+                                    }
+                                } else {
+                                    let mut set = SortedVecSet::new();
+                                    for t in &bound_types {
+                                        set.insert(*t);
+                                    }
+                                    bound.insert(filename_clone.clone(), set);
+                                }
+                                false
+                            } else {
+                                let mut bound = bound_instances_clone.lock();
+                                if let Some(entry) = bound.get_mut(&filename_clone) {
+                                    for t in &bound_types {
+                                        entry.insert(*t);
+                                    }
+                                } else {
+                                    let mut set = SortedVecSet::new();
+                                    for t in &bound_types {
+                                        set.insert(*t);
+                                    }
+                                    bound.insert(filename_clone.clone(), set);
+                                }
+                                true
+                            }
+                        }
+                    }
+                } else {
+                    let mut bindings_guard = bindings.lock();
+                    if let Some(tasks) = bindings_guard.get_mut(&device_id) {
+                        let old_tasks = std::mem::take(tasks);
+                        let mut unique_tasks = Vec::new();
+                        for task in old_tasks {
+                            let is_dup = unique_tasks.iter().any(|existing: &InputDeviceBindingAndTask| {
+                                !existing.is_injected
+                                    && existing.instance_name == filename_clone
+                                    && existing.device_type == task.device_type
+                            });
+                            if is_dup {
+                                dropped_tasks.push(task);
+                            } else {
+                                unique_tasks.push(task);
+                            }
+                        }
+                        *tasks = unique_tasks;
+                    }
+                    true
+                };
+
+                // Drop any discarded tasks outside bindings.lock().
+                std::mem::drop(dropped_tasks);
+
+                if !keep_device {
+                    return Ok::<(), Error>(());
+                }
+
+                if let Some(join_handle_mutex) = &join_handle_shared {
+                    if let Some(join_handle) = join_handle_mutex.lock().take() {
+                        device_listener_registry.notify_device_changed(
+                            fidl_next_fuchsia_ui_input::Action::Added,
+                            device_id,
+                            descriptor.clone(),
+                        );
+                        let device_listener_registry_clone = device_listener_registry.clone();
+                        let bindings_clone = bindings.clone();
+                        let bound_instances_disconnect = bound_instances_clone.clone();
+                        let inflight_devices_disconnect = inflight_devices_clone.clone();
+                        let filename_disconnect = filename_clone.clone();
+                        let watch_task = Dispatcher::spawn_local(async move {
+                            let _ = join_handle.await;
+                            log::info!("Device {} disconnected", device_id);
+                            device_listener_registry_clone.notify_device_changed(
+                                fidl_next_fuchsia_ui_input::Action::Removed,
+                                device_id,
+                                descriptor,
+                            );
+                            if bindings_clone.lock().remove(&device_id).is_some() {
+                                let mut bound = bound_instances_disconnect.lock();
+                                bound.remove(&filename_disconnect);
+                                inflight_devices_disconnect.lock().remove(&filename_disconnect);
+                            }
+                        });
+                        watch_task.detach();
+                    }
+                }
             } else {
-                bound_instances_clone.lock().remove(&filename_clone);
+                let mut bound = bound_instances_clone.lock();
+                if let Some(entry) = bound.get_mut(&filename_clone) {
+                    for t in &needed_types_clone {
+                        entry.remove(t);
+                    }
+                    if entry.is_empty() {
+                        bound.remove(&filename_clone);
+                    }
+                }
             }
             Ok::<(), Error>(())
         }
         .await;
 
         if let Err(e) = res {
-            bound_instances.lock().remove(&filename);
+            let mut bound = bound_instances.lock();
+            if let Some(entry) = bound.get_mut(&filename) {
+                for t in &needed_types {
+                    entry.remove(t);
+                }
+                if entry.is_empty() {
+                    bound.remove(&filename);
+                }
+            }
             log::error!("Failed to connect and bind input device {}: {:?}", filename, e);
         }
     }
@@ -852,13 +1387,15 @@ impl InputPipeline {
         metrics_logger: metrics::MetricsLogger,
         device_listener_registry: DeviceListenerRegistry,
     ) -> Result<(), Error> {
-        let bound_instances = Arc::new(Mutex::new(SortedVecSet::new()));
+        let bound_instances: BoundInstances = Arc::new(Mutex::new(SortedVecMap::new()));
+        let inflight_devices: InflightDeviceMap = Arc::new(Mutex::new(SortedVecMap::new()));
         Self::watch_for_devices_internal(
             service,
             device_types,
             input_event_sender,
             bindings,
             bound_instances,
+            inflight_devices,
             None,
             input_devices_node,
             devices_discovered,
@@ -876,7 +1413,8 @@ impl InputPipeline {
         device_types: Vec<input_device::InputDeviceType>,
         input_event_sender: UnboundedSender<Vec<input_device::InputEvent>>,
         bindings: InputDeviceBindingMap,
-        bound_instances: Arc<Mutex<SortedVecSet<String>>>,
+        bound_instances: BoundInstances,
+        inflight_devices: InflightDeviceMap,
         display_ownership: Option<Rc<DisplayOwnership>>,
         input_devices_node: &fuchsia_inspect::Node,
         devices_discovered: &fuchsia_inspect::UintProperty,
@@ -895,6 +1433,7 @@ impl InputPipeline {
                     &input_event_sender,
                     &bindings,
                     &bound_instances,
+                    &inflight_devices,
                     display_ownership.as_ref(),
                     input_devices_node,
                     Some(devices_discovered),
@@ -921,6 +1460,7 @@ impl InputPipeline {
                     &input_event_sender,
                     &bindings,
                     &bound_instances,
+                    &inflight_devices,
                     display_ownership.as_ref(),
                     input_devices_node,
                     Some(devices_discovered),
@@ -980,8 +1520,10 @@ impl InputPipeline {
                     let (device, join_handle) = device.spawn_full();
                     let device_id = get_next_device_id();
 
-                    if let Some(descriptor) = add_device_bindings(
+                    if let Some((descriptor, _)) = add_device_bindings(
                         device_types,
+                        device_types,
+                        false,
                         &format!("input-device-registry-{}", device_id),
                         device,
                         input_event_sender,
@@ -1031,6 +1573,8 @@ impl InputPipeline {
 
                     let descriptor_opt = add_device_bindings(
                         device_types,
+                        device_types,
+                        false,
                         &format!("input-device-registry-{}", device_id),
                         device,
                         input_event_sender,
@@ -1044,7 +1588,7 @@ impl InputPipeline {
                     )
                     .await;
 
-                    if let Some(descriptor) = descriptor_opt {
+                    if let Some((descriptor, _)) = descriptor_opt {
                         device_listener_registry.notify_device_changed(
                             fidl_next_fuchsia_ui_input::Action::Added,
                             device_id,
@@ -1181,7 +1725,9 @@ impl InputPipeline {
 /// instance of `fuchsia.input.report.Service` provides both a `fuchsia.input.report.MouseDescriptor` and
 /// a `fuchsia.input.report.TouchDescriptor`.
 async fn add_device_bindings(
-    device_types: &[input_device::InputDeviceType],
+    pipeline_device_types: &[input_device::InputDeviceType],
+    target_device_types: &[input_device::InputDeviceType],
+    is_client_input_owned: bool,
     instance_name: &str,
     device_proxy: fidl_next::Client<fidl_next_fuchsia_input_report::InputDevice, Transport>,
     input_event_sender: &UnboundedSender<Vec<input_device::InputEvent>>,
@@ -1192,13 +1738,14 @@ async fn add_device_bindings(
     feature_flags: InputPipelineFeatureFlags,
     metrics_logger: metrics::MetricsLogger,
     is_injected: bool,
-) -> Option<fidl_next_fuchsia_input_report::DeviceDescriptor> {
+) -> Option<(fidl_next_fuchsia_input_report::DeviceDescriptor, Vec<input_device::InputDeviceType>)>
+{
     let mut matched_device_types = vec![];
     let descriptor = match device_proxy.get_descriptor().await {
         Ok(res) => {
-            for device_type in device_types {
+            for device_type in target_device_types {
                 if input_device::is_device_type(&res.descriptor, *device_type).await {
-                    matched_device_types.push(device_type);
+                    matched_device_types.push(*device_type);
                     match devices_connected {
                         Some(dev_connected) => {
                             let _ = dev_connected.add(1);
@@ -1208,17 +1755,26 @@ async fn add_device_bindings(
                 }
             }
             if matched_device_types.is_empty() {
-                log::info!(
-                    "device {} did not match any supported device types: {:?}",
-                    instance_name,
-                    device_types
-                );
-                let device_node =
-                    input_devices_node.create_child(format!("{}_Unsupported", instance_name));
-                let mut health = fuchsia_inspect::health::Node::new(&device_node);
-                health.set_unhealthy("Unsupported device type.");
-                device_node.record(health);
-                input_devices_node.record(device_node);
+                let mut is_supported_by_pipeline = false;
+                for device_type in pipeline_device_types {
+                    if input_device::is_device_type(&res.descriptor, *device_type).await {
+                        is_supported_by_pipeline = true;
+                        break;
+                    }
+                }
+                if !is_client_input_owned && !is_supported_by_pipeline {
+                    log::info!(
+                        "device {} did not match any supported device types: {:?}",
+                        instance_name,
+                        pipeline_device_types
+                    );
+                    let device_node =
+                        input_devices_node.create_child(format!("{}_Unsupported", instance_name));
+                    let mut health = fuchsia_inspect::health::Node::new(&device_node);
+                    health.set_unhealthy("Unsupported device type.");
+                    device_node.record(health);
+                    input_devices_node.record(device_node);
+                }
                 return None;
             }
             res.descriptor
@@ -1242,6 +1798,7 @@ async fn add_device_bindings(
     );
 
     let mut new_bindings: Vec<InputDeviceBindingAndTask> = vec![];
+    let mut bound_types: Vec<input_device::InputDeviceType> = vec![];
     for device_type in matched_device_types {
         // Clone `device_proxy`, so that multiple bindings (e.g. a `MouseBinding` and a
         // `TouchBinding`) can read data from the same `fuchsia.input.report.Service` instance.
@@ -1267,7 +1824,7 @@ async fn add_device_bindings(
         let device_node =
             input_devices_node.create_child(format!("{}_{}", instance_name, device_type));
         match input_device::get_device_binding(
-            *device_type,
+            device_type,
             proxy,
             device_id,
             input_event_sender.clone(),
@@ -1278,7 +1835,17 @@ async fn add_device_bindings(
         )
         .await
         {
-            Ok((binding, task)) => new_bindings.push(InputDeviceBindingAndTask { binding, task }),
+            Ok((binding, task)) => {
+                new_bindings.push(InputDeviceBindingAndTask {
+                    binding,
+                    task,
+                    instance_name: instance_name.to_string(),
+                    device_type,
+                    device_proxy: device_proxy.clone(),
+                    is_injected,
+                });
+                bound_types.push(device_type);
+            }
             Err(e) => {
                 metrics_logger.log_error(
                     InputPipelineErrorMetricDimensionEvent::InputPipelineFailedToBind,
@@ -1295,7 +1862,7 @@ async fn add_device_bindings(
         } else {
             bindings.insert(device_id, new_bindings);
         }
-        Some(descriptor)
+        Some((descriptor, bound_types))
     } else {
         None
     }
@@ -1415,10 +1982,98 @@ mod tests {
                 });
             }
             fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                reader,
                 responder,
                 ..
             } => {
                 let _ = responder.send(2);
+                std::mem::forget(reader);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns a ConsumerControlDescriptor on an InputDeviceRequest.
+    fn handle_consumer_controls_device_request(
+        input_device_request: fidl_fuchsia_input_report::InputDeviceRequest,
+    ) {
+        match input_device_request {
+            fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                let _ = responder.send(&fidl_fuchsia_input_report::DeviceDescriptor {
+                    device_information: None,
+                    mouse: None,
+                    sensor: None,
+                    touch: None,
+                    keyboard: None,
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlDescriptor {
+                        input: Some(fidl_fuchsia_input_report::ConsumerControlInputDescriptor {
+                            buttons: Some(vec![
+                                fidl_fuchsia_input_report::ConsumerControlButton::VolumeUp,
+                                fidl_fuchsia_input_report::ConsumerControlButton::VolumeDown,
+                            ]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                reader,
+                responder,
+                ..
+            } => {
+                let _ = responder.send(2);
+                std::mem::forget(reader);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns a DeviceDescriptor supporting both Mouse and ConsumerControls on an InputDeviceRequest.
+    fn handle_composite_mouse_and_consumer_controls_request(
+        input_device_request: fidl_fuchsia_input_report::InputDeviceRequest,
+    ) {
+        match input_device_request {
+            fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                let _ = responder.send(&fidl_fuchsia_input_report::DeviceDescriptor {
+                    device_information: None,
+                    mouse: Some(fidl_fuchsia_input_report::MouseDescriptor {
+                        input: Some(fidl_fuchsia_input_report::MouseInputDescriptor {
+                            movement_x: None,
+                            movement_y: None,
+                            scroll_v: None,
+                            scroll_h: None,
+                            buttons: Some(vec![0]),
+                            position_x: None,
+                            position_y: None,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    sensor: None,
+                    touch: None,
+                    keyboard: None,
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlDescriptor {
+                        input: Some(fidl_fuchsia_input_report::ConsumerControlInputDescriptor {
+                            buttons: Some(vec![
+                                fidl_fuchsia_input_report::ConsumerControlButton::VolumeUp,
+                                fidl_fuchsia_input_report::ConsumerControlButton::VolumeDown,
+                            ]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                reader,
+                responder,
+                ..
+            } => {
+                let _ = responder.send(2);
+                std::mem::forget(reader);
             }
             _ => {}
         }
@@ -2433,6 +3088,1984 @@ mod tests {
 
         // Device should now be re-enumerated and bound.
         assert_eq!(bindings.lock().len(), 1);
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn client_input_ownership_preserves_consumer_controls_and_drops_mouse() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (mouse_reader_sender, mut mouse_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (button_reader_sender, mut button_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let mouse_reader_sender = mouse_reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            mouse_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_input_device_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                },
+                "instance_buttons" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let button_reader_sender = button_reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            button_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_consumer_controls_device_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        // Initial state: platform owns both display and input.
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+
+        // Run the pipeline tasks in the background.
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Deterministically wait for both readers to connect.
+        let mouse_reader = mouse_reader_receiver.next().await.expect("mouse reader created");
+        let mouse_channel = mouse_reader.into_channel();
+        let button_reader = button_reader_receiver.next().await.expect("button reader created");
+        let button_channel = button_reader.into_channel();
+
+        let button_device_id = {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 2);
+            guard
+                .iter()
+                .find(|(_, bts)| {
+                    matches!(
+                        bts[0].binding.get_device_descriptor(),
+                        input_device::InputDeviceDescriptor::ConsumerControls(_)
+                    )
+                })
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+
+        // 1. Client takes input ownership (INPUT_PLATFORM_OWNED -> INPUT_CLIENT_OWNED).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Mouse reader channel observes CHANNEL_PEER_CLOSED.
+        fasync::OnSignals::new(&mouse_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("mouse reader peer closed");
+
+        // Zero spurious GetInputReportsReaderV2 calls on Mouse during ClientInputOwned.
+        assert!(mouse_reader_receiver.try_recv().is_err());
+
+        // ConsumerControls reader channel remains open and uninterrupted.
+        let sigs = button_channel
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST);
+        assert!(matches!(sigs, zx::WaitResult::TimedOut(_)));
+
+        // ConsumerControls binding retained under the same device_id; Mouse binding dropped.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            assert!(guard.contains_key(&button_device_id));
+            let remaining = guard.get(&button_device_id).unwrap();
+            assert!(matches!(
+                remaining[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        // 2. Restore platform input ownership (INPUT_CLIENT_OWNED -> INPUT_PLATFORM_OWNED).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Mouse receives a new reader.
+        let _new_mouse_reader =
+            mouse_reader_receiver.next().await.expect("new mouse reader on restore");
+
+        // Zero duplicate GetInputReportsReaderV2 requests on ConsumerControls.
+        assert!(button_reader_receiver.try_recv().is_err());
+
+        // Same button_device_id retained.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains_key(&button_device_id));
+        }
+
+        // 3. Lose display ownership to Virtcon (DISPLAY_PLATFORM_OWNED -> DISPLAY_UNOWNED).
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+                *display_ownership::DISPLAY_UNOWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // All bindings dropped.
+        assert!(bindings.lock().is_empty());
+
+        // ConsumerControls reader now closes.
+        fasync::OnSignals::new(&button_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("button reader peer closed");
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn device_discovered_while_client_input_owned_binds_consumer_controls_only() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (mouse_reader_sender, mut mouse_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (mouse_probed_sender, mut mouse_probed_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (button_reader_sender, mut button_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let mouse_reader_sender = mouse_reader_sender.clone();
+                            let mouse_probed_sender = mouse_probed_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            mouse_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_input_device_request(req),
+                                    }
+                                }
+                                let _ = mouse_probed_sender.unbounded_send(());
+                            }.boxed()
+                        },
+                    )
+                },
+                "instance_buttons" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let button_reader_sender = button_reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            button_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_consumer_controls_device_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        // Initial state: Display is platform owned, but input is client owned.
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+
+        // Run the pipeline tasks in the background.
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // ConsumerControls is bound immediately.
+        let _button_reader = button_reader_receiver.next().await.expect("button reader connected");
+
+        // Mouse should NOT be bound while ClientInputOwned.
+        assert!(mouse_reader_receiver.try_recv().is_err());
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let remaining = guard.values().next().unwrap();
+            assert!(matches!(
+                remaining[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        mouse_probed_receiver.next().await.expect("mouse probe finished");
+
+        // Verify Inspect: devices_discovered is 1 (for buttons), devices_connected is 1 (for buttons).
+        // No unsupported node for instance_mouse.
+        diagnostics_assertions::assert_data_tree!(inspector, root: contains {
+            input_pipeline: contains {
+                supported_input_devices: "Mouse, ConsumerControls",
+                handlers_registered: 2u64,
+                handlers_healthy: 2u64,
+                input_devices: {
+                    devices_discovered: 1u64,
+                    devices_connected: 1u64,
+                    "instance_buttons_ConsumerControls": contains {
+                        "fuchsia.inspect.Health": contains {
+                            status: "OK",
+                        }
+                    }
+                }
+            }
+        });
+
+        // Restore platform input ownership (INPUT_CLIENT_OWNED -> INPUT_PLATFORM_OWNED).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Now Mouse is discovered and bound.
+        let _mouse_reader = mouse_reader_receiver.next().await.expect("mouse reader connected");
+        assert!(button_reader_receiver.try_recv().is_err());
+        assert_eq!(bindings.lock().len(), 2);
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn transition_from_display_unowned_to_client_input_owned_rebinds_consumer_controls() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (mouse_reader_sender, mut mouse_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (button_reader_sender, mut button_reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let mouse_reader_sender = mouse_reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            mouse_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_input_device_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                },
+                "instance_buttons" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let button_reader_sender = button_reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            button_reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_consumer_controls_device_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        // Initial state: Virtcon display unowned with input client owned.
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_UNOWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+
+        // Run the pipeline tasks in the background.
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // In DisplayUnowned, all bindings must be empty.
+        assert!(bindings.lock().is_empty());
+
+        // Regain display ownership while input is still client owned:
+        // DISPLAY_UNOWNED -> DISPLAY_PLATFORM_OWNED.
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_UNOWNED,
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // ConsumerControls should be re-enumerated and bound; Mouse remains unbound.
+        let _button_reader = button_reader_receiver.next().await.expect("button reader connected");
+        assert!(mouse_reader_receiver.try_recv().is_err());
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let remaining = guard.values().next().unwrap();
+            assert!(matches!(
+                remaining[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn composite_device_preserves_consumer_controls_and_rebinds_mouse() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        // Initial state: PlatformOwned.
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // In PlatformOwned, composite device creates Mouse reader and ConsumerControls reader.
+        let mouse_reader = reader_receiver.next().await.expect("mouse reader connected");
+        let mouse_channel = mouse_reader.into_channel();
+        let button_reader = reader_receiver.next().await.expect("button reader connected");
+        let button_channel = button_reader.into_channel();
+
+        // Both bindings exist under a single device id initially.
+        let initial_device_id = {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (&id, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 2);
+            id
+        };
+
+        // 1. Client takes input ownership (PlatformOwned -> ClientInputOwned).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Non-button reader closes (CHANNEL_PEER_CLOSED).
+        fasync::OnSignals::new(&mouse_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("mouse reader closed on client input ownership");
+
+        // ConsumerControls reader remains open.
+        let sigs = button_channel
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST);
+        assert!(matches!(sigs, zx::WaitResult::TimedOut(_)));
+
+        // ConsumerControls binding retained under initial_device_id.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let bts = guard.get(&initial_device_id).unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        // 2. Restore platform input ownership (ClientInputOwned -> PlatformOwned).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Re-enumeration binds the missing Mouse capability.
+        let _new_mouse_reader =
+            reader_receiver.next().await.expect("new mouse reader connected on restore");
+
+        // ConsumerControls reader was never duplicated.
+        assert!(reader_receiver.try_recv().is_err());
+
+        // ConsumerControls remains active on initial_device_id; Mouse is bound under the same initial_device_id.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let bts = guard.get(&initial_device_id).unwrap();
+            assert_eq!(bts.len(), 2);
+        }
+
+        // 3. Switch back to ClientInputOwned again.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // New mouse reader closes; ConsumerControls still retained.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let bts = guard.get(&initial_device_id).unwrap();
+            assert_eq!(bts.len(), 1);
+        }
+
+        // 4. Lose display ownership to Virtcon (DISPLAY_PLATFORM_OWNED -> DISPLAY_UNOWNED).
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+                *display_ownership::DISPLAY_UNOWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        assert!(bindings.lock().is_empty());
+        fasync::OnSignals::new(&button_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("button reader closed on DisplayUnowned");
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn composite_device_discovered_while_client_input_owned_binds_missing_on_platform_owned()
+    {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        // Initial state: ClientInputOwned.
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // In ClientInputOwned, discovering composite device binds ConsumerControls only.
+        let _button_reader =
+            reader_receiver.next().await.expect("button reader connected in ClientInputOwned");
+        assert!(reader_receiver.try_recv().is_err());
+        let initial_device_id = {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (&id, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+            id
+        };
+
+        // Restore PlatformOwned: missing Mouse is discovered and bound.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _mouse_reader =
+            reader_receiver.next().await.expect("mouse reader connected on restore");
+        assert!(reader_receiver.try_recv().is_err());
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let bts = guard.get(&initial_device_id).unwrap();
+            assert_eq!(bts.len(), 2);
+        }
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_descriptor_transition_to_display_unowned_drops_bindings() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (stream_closed_sender, mut stream_closed_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            let stream_closed_sender = stream_closed_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            desc_started_sender.unbounded_send(()).unwrap();
+                                            if let Some(rx) = resume_desc_receiver.lock().await.take() {
+                                                let _ = rx.await;
+                                            }
+                                            let _ = responder.send(&fidl_fuchsia_input_report::DeviceDescriptor {
+                                                device_information: None,
+                                                mouse: Some(fidl_fuchsia_input_report::MouseDescriptor {
+                                                    input: Some(fidl_fuchsia_input_report::MouseInputDescriptor {
+                                                        movement_x: None,
+                                                        movement_y: None,
+                                                        scroll_v: None,
+                                                        scroll_h: None,
+                                                        buttons: Some(vec![0]),
+                                                        position_x: None,
+                                                        position_y: None,
+                                                        ..Default::default()
+                                                    }),
+                                                    ..Default::default()
+                                                }),
+                                                sensor: None,
+                                                touch: None,
+                                                keyboard: None,
+                                                consumer_control: None,
+                                                ..Default::default()
+                                            });
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_input_device_request(req),
+                                    }
+                                }
+                                let _ = stream_closed_sender.unbounded_send(());
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![input_device::InputDeviceType::Mouse],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to DisplayUnowned while get_descriptor is in-flight.
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+                *display_ownership::DISPLAY_UNOWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Resume get_descriptor responder.
+        resume_desc_sender.send(()).unwrap();
+
+        // Await server request stream termination to confirm post-await race guard dropped the client connection.
+        stream_closed_receiver.next().await.expect("device client disconnected");
+        assert!(reader_receiver.try_recv().is_err());
+        assert!(bindings.lock().is_empty());
+
+        // Transition back to PlatformOwned: device should bind cleanly.
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_UNOWNED,
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _new_reader = reader_receiver.next().await.expect("mouse reader connected on restore");
+        assert_eq!(bindings.lock().len(), 1);
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_descriptor_transition_to_client_input_owned_retains_consumer_controls() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            desc_started_sender.unbounded_send(()).unwrap();
+                                            if let Some(rx) = resume_desc_receiver.lock().await.take() {
+                                                let _ = rx.await;
+                                            }
+                                            handle_composite_mouse_and_consumer_controls_request(
+                                                fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder },
+                                            );
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to ClientInputOwned while get_descriptor is in-flight.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Resume get_descriptor responder.
+        resume_desc_sender.send(()).unwrap();
+
+        // In the composite device, add_device_bindings binds Mouse (spawning its reader task while
+        // awaiting ConsumerControls' descriptor), then ConsumerControls.
+        let mouse_reader = reader_receiver.next().await.expect("mouse reader connected");
+        let mouse_channel = mouse_reader.into_channel();
+        let button_reader = reader_receiver.next().await.expect("button reader connected");
+        let button_channel = button_reader.into_channel();
+
+        // Mouse reader closes when dropped by post-await race guard; button reader remains open.
+        fasync::OnSignals::new(&mouse_channel, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("mouse reader closed on ClientInputOwned");
+        let sigs = button_channel
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST);
+        assert!(matches!(sigs, zx::WaitResult::TimedOut(_)));
+
+        let initial_device_id = {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (&id, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+            id
+        };
+
+        // Transition back to PlatformOwned: Mouse should be bound without duplicating ConsumerControls.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _new_mouse_reader =
+            reader_receiver.next().await.expect("new mouse reader connected on restore");
+        assert!(reader_receiver.try_recv().is_err());
+
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let bts = guard.get(&initial_device_id).unwrap();
+            assert_eq!(bts.len(), 2);
+        }
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_descriptor_transition_to_client_input_owned_drops_standalone_mouse() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (stream_closed_sender, mut stream_closed_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            let stream_closed_sender = stream_closed_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            desc_started_sender.unbounded_send(()).unwrap();
+                                            if let Some(rx) = resume_desc_receiver.lock().await.take() {
+                                                let _ = rx.await;
+                                            }
+                                            let _ = responder.send(&fidl_fuchsia_input_report::DeviceDescriptor {
+                                                device_information: None,
+                                                mouse: Some(fidl_fuchsia_input_report::MouseDescriptor {
+                                                    input: Some(fidl_fuchsia_input_report::MouseInputDescriptor {
+                                                        movement_x: None,
+                                                        movement_y: None,
+                                                        scroll_v: None,
+                                                        scroll_h: None,
+                                                        buttons: Some(vec![0]),
+                                                        position_x: None,
+                                                        position_y: None,
+                                                        ..Default::default()
+                                                    }),
+                                                    ..Default::default()
+                                                }),
+                                                sensor: None,
+                                                touch: None,
+                                                keyboard: None,
+                                                consumer_control: None,
+                                                ..Default::default()
+                                            });
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_input_device_request(req),
+                                    }
+                                }
+                                let _ = stream_closed_sender.unbounded_send(());
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![input_device::InputDeviceType::Mouse],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to ClientInputOwned while get_descriptor is in-flight.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Resume get_descriptor responder.
+        resume_desc_sender.send(()).unwrap();
+
+        // Await server request stream termination to confirm post-await race guard (kept.is_empty()) dropped the client connection.
+        stream_closed_receiver.next().await.expect("device client disconnected");
+        assert!(reader_receiver.try_recv().is_err());
+        assert!(bindings.lock().is_empty());
+
+        // Transition back to PlatformOwned: standalone mouse should rebind cleanly.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _new_reader = reader_receiver.next().await.expect("mouse reader connected on restore");
+        assert_eq!(bindings.lock().len(), 1);
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_descriptor_transition_to_client_input_owned_drops_duplicate_consumer_controls()
+     {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            let rx_opt = resume_desc_receiver.lock().await.take();
+                                            if let Some(rx) = rx_opt {
+                                                desc_started_sender.unbounded_send(()).unwrap();
+                                                let _ = rx.await;
+                                            }
+                                            handle_composite_mouse_and_consumer_controls_request(
+                                                fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder },
+                                            );
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to DisplayUnowned while get_descriptor is in-flight.
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::DISPLAY_UNOWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Transition from DisplayUnowned to ClientInputOwned: triggers re_enumerate_devices
+        // to bind ConsumerControls.
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_UNOWNED,
+                *display_ownership::DISPLAY_PLATFORM_OWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _first_button_reader =
+            reader_receiver.next().await.expect("button reader connected from re-enumeration");
+
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (_, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        // Resume the initial get_descriptor responder.
+        resume_desc_sender.send(()).unwrap();
+
+        // The completing in-flight bind should detect the duplicate ConsumerControls binding in
+        // ClientInputOwned and drop its redundant tasks without adding a duplicate reader.
+        fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_millis(100))).await;
+
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (_, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::ConsumerControls(_)
+            ));
+        }
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_descriptor_transition_to_platform_owned_merges_complementary_bindings() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            let rx_opt = resume_desc_receiver.lock().await.take();
+                                            if let Some(rx) = rx_opt {
+                                                desc_started_sender.unbounded_send(()).unwrap();
+                                                let _ = rx.await;
+                                            }
+                                            handle_composite_mouse_and_consumer_controls_request(
+                                                fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder },
+                                            );
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // In ClientInputOwned, the initial discovery only binds ConsumerControls.
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to PlatformOwned while get_descriptor is in-flight.
+        // This triggers re_enumerate_devices to bind the remaining supported types (Mouse).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        // Resume get_descriptor for the ConsumerControls binding so both in-flight tasks can complete.
+        resume_desc_sender.send(()).unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _reader1 = reader_receiver.next().await.expect("first reader connected");
+        let _reader2 = reader_receiver.next().await.expect("second reader connected");
+
+        // Both Mouse and ConsumerControls should be preserved in bindings.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (_, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 2);
+            let has_mouse = bts.iter().any(|bt| {
+                matches!(
+                    bt.binding.get_device_descriptor(),
+                    input_device::InputDeviceDescriptor::Mouse(_)
+                )
+            });
+            let has_consumer_controls = bts.iter().any(|bt| {
+                matches!(
+                    bt.binding.get_device_descriptor(),
+                    input_device::InputDeviceDescriptor::ConsumerControls(_)
+                )
+            });
+            assert!(has_mouse);
+            assert!(has_consumer_controls);
+        }
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn in_flight_reservation_preserved_across_client_input_owned_transition_and_re_enumeration()
+     {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (desc_started_sender, mut desc_started_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (resume_desc_sender, resume_desc_receiver) = futures::channel::oneshot::channel::<()>();
+        let resume_desc_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(resume_desc_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_composite" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_sender = desc_started_sender.clone();
+                            let resume_desc_receiver = resume_desc_receiver.clone();
+                            let reader_sender = reader_sender.clone();
+                            async move {
+                                while let Ok(Some(input_device_request)) = request_stream.try_next().await {
+                                    match input_device_request {
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                            let rx_opt = resume_desc_receiver.lock().await.take();
+                                            if let Some(rx) = rx_opt {
+                                                desc_started_sender.unbounded_send(()).unwrap();
+                                                let _ = rx.await;
+                                            }
+                                            handle_composite_mouse_and_consumer_controls_request(
+                                                fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder },
+                                            );
+                                        }
+                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                            reader,
+                                            responder,
+                                            ..
+                                        } => {
+                                            let _ = responder.send(2);
+                                            reader_sender.unbounded_send(reader).unwrap();
+                                        }
+                                        req => handle_composite_mouse_and_consumer_controls_request(req),
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // Wait until connect_and_bind_device is suspended inside get_descriptor().await while in PlatformOwned.
+        desc_started_receiver.next().await.expect("GetDescriptor called");
+
+        // Transition to ClientInputOwned while get_descriptor is in-flight.
+        // This must preserve the in-flight ConsumerControls reservation in bound_instances.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Transition to PlatformOwned while the original get_descriptor is still in-flight.
+        // This triggers re_enumerate_devices. Because the ConsumerControls reservation was preserved
+        // across ClientInputOwned, re_enumerate_devices does not duplicate the ConsumerControls reader.
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        // Resume get_descriptor so the in-flight task can complete.
+        resume_desc_sender.send(()).unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        let _reader1 = reader_receiver.next().await.expect("first reader connected");
+        let _reader2 = reader_receiver.next().await.expect("second reader connected");
+
+        // Verify exactly one ConsumerControls and one Mouse binding exist (no duplicates).
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (_, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 2);
+            let mouse_count = bts
+                .iter()
+                .filter(|bt| {
+                    matches!(
+                        bt.binding.get_device_descriptor(),
+                        input_device::InputDeviceDescriptor::Mouse(_)
+                    )
+                })
+                .count();
+            let consumer_controls_count = bts
+                .iter()
+                .filter(|bt| {
+                    matches!(
+                        bt.binding.get_device_descriptor(),
+                        input_device::InputDeviceDescriptor::ConsumerControls(_)
+                    )
+                })
+                .count();
+            assert_eq!(mouse_count, 1);
+            assert_eq!(consumer_controls_count, 1);
+        }
+
+        // Verify no additional readers were requested.
+        assert!(reader_receiver.try_recv().is_err());
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn client_input_owned_non_button_probe_keeps_client_alive_for_platform_owned() {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let (reader_sender, mut reader_receiver) = futures::channel::mpsc::unbounded::<
+            fidl::endpoints::ServerEnd<fidl_fuchsia_input_report::InputReportsReaderV2Marker>,
+        >();
+        let (desc_started_a_sender, mut desc_started_a_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let (desc_started_b_sender, mut desc_started_b_receiver) =
+            futures::channel::mpsc::unbounded::<()>();
+        let first_responder = Arc::new(Mutex::new(None));
+        let first_responder_clone = first_responder.clone();
+        let first_intercepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_intercepted_clone = first_intercepted.clone();
+        let desc_b_intercepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let desc_b_intercepted_clone = desc_b_intercepted.clone();
+        let (disconnect_sender, disconnect_receiver) = futures::channel::oneshot::channel::<()>();
+        let disconnect_receiver =
+            std::sync::Arc::new(futures::lock::Mutex::new(Some(disconnect_receiver)));
+
+        let dir = pseudo_directory! {
+            "fuchsia.input.report.Service" => pseudo_directory! {
+                "instance_mouse" => pseudo_directory! {
+                    "input_device" => pseudo_fs_service::host(
+                        move |mut request_stream: fidl_fuchsia_input_report::InputDeviceRequestStream| {
+                            let desc_started_a_sender = desc_started_a_sender.clone();
+                            let desc_started_b_sender = desc_started_b_sender.clone();
+                            let first_responder = first_responder_clone.clone();
+                            let first_intercepted = first_intercepted_clone.clone();
+                            let desc_b_intercepted = desc_b_intercepted_clone.clone();
+                            let reader_sender = reader_sender.clone();
+                            let disconnect_receiver = disconnect_receiver.clone();
+                            async move {
+                                let mut disconnect_rx = disconnect_receiver.lock().await.take();
+                                let mut disconnect_fut = std::pin::pin!(async {
+                                    if let Some(rx) = disconnect_rx.take() {
+                                        let _ = rx.await;
+                                    } else {
+                                        futures::future::pending::<()>().await;
+                                    }
+                                }.fuse());
+                                loop {
+                                    futures::select! {
+                                        _ = disconnect_fut => {
+                                            break;
+                                        }
+                                        request = request_stream.try_next() => {
+                                            match request {
+                                                Ok(Some(input_device_request)) => {
+                                                    match input_device_request {
+                                                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                                                            if !first_intercepted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                                                *first_responder.lock() = Some(responder);
+                                                                desc_started_a_sender.unbounded_send(()).unwrap();
+                                                            } else {
+                                                                if !desc_b_intercepted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                                                    desc_started_b_sender.unbounded_send(()).unwrap();
+                                                                }
+                                                                handle_input_device_request(
+                                                                    fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder },
+                                                                );
+                                                            }
+                                                        }
+                                                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                                                            reader,
+                                                            responder,
+                                                            ..
+                                                        } => {
+                                                            let _ = responder.send(2);
+                                                            reader_sender.unbounded_send(reader).unwrap();
+                                                        }
+                                                        req => handle_input_device_request(req),
+                                                    }
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            }.boxed()
+                        },
+                    )
+                }
+            }
+        };
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(
+            &svc_proxy,
+            "fuchsia.input.report.Service",
+            fio::PERM_READABLE,
+        )
+        .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED | *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        // 1. In ClientInputOwned, the initial discovery probes for ConsumerControls (Task A).
+        // Wait until connect_and_bind_device is suspended inside GetDescriptor().
+        desc_started_a_receiver.next().await.expect("GetDescriptor A called");
+
+        // 2. Transition to PlatformOwned while GetDescriptor A is still in-flight.
+        // This triggers re_enumerate_devices, which reuses the in-flight mouse device entry (Task B).
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        // 3. Wait until Task B enters connect_and_bind_device, reuses inflight_devices, and calls GetDescriptor.
+        desc_started_b_receiver.next().await.expect("GetDescriptor B called");
+
+        // 4. Now answer GetDescriptor A:
+        // - Task A completes and returns None (pure mouse has no buttons/ConsumerControls).
+        // - Dropping Task A's guard decrements active_count from 2 to 1.
+        // - Crucially: inflight_devices entry is NOT removed and join_handle is NOT dropped/aborted!
+        let responder_a = first_responder.lock().take().expect("first responder stored");
+        handle_input_device_request(fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor {
+            responder: responder_a,
+        });
+
+        // 5. Task B in PlatformOwned completes re-enumeration, binds Mouse, claims join_handle, and spawns watch_task.
+        loop_done.next().await.expect("loop_done notification");
+
+        let _mouse_reader = reader_receiver.next().await.expect("mouse reader connected");
+
+        // Verify the Mouse device is successfully bound.
+        {
+            let guard = bindings.lock();
+            assert_eq!(guard.len(), 1);
+            let (_, bts) = guard.iter().next().unwrap();
+            assert_eq!(bts.len(), 1);
+            assert!(matches!(
+                bts[0].binding.get_device_descriptor(),
+                input_device::InputDeviceDescriptor::Mouse(_)
+            ));
+        }
+
+        // Trigger device disconnection by dropping the mock server end.
+        disconnect_sender.send(()).unwrap();
+
+        // Verify watch_task cleans up the device bindings upon disconnect.
+        for _ in 0..50 {
+            if bindings.lock().is_empty() {
+                break;
+            }
+            fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_millis(10))).await;
+        }
+        assert!(bindings.lock().is_empty(), "device binding was not removed on disconnect");
 
         std::mem::drop(_pipeline_task);
     }
