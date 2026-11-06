@@ -8484,6 +8484,188 @@ TEST_F(Flatland2Test, ResetLayerForgetsEverything) {
   }
 }
 
+TEST_F(Flatland2Test, ResetLayerImagePreservesProperties) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  const TransformId kRoot(1);
+  const LayerId kLayer(2);
+  const LayerStackId kStack(3);
+  const ImageId kImage(4);
+
+  fidl::Arena arena;
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayer(kLayer);
+  flatland->CreateLayerStack(kStack);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  auto image_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                         .size(fuchsia_math::wire::SizeU{100, 200})
+                         .Build();
+  flatland->CreateImage2(kImage, ToWire(ref_pair.DuplicateImportToken()), 0, image_props);
+  RunLoopUntilIdle();
+
+  auto layer_handle = flatland->GetLayerHandleForTest(kLayer);
+
+  // Fully populate layer properties (including a custom non-zero sample_rect) and bind an image.
+  const fuchsia_math::RectU kDamageRect{0, 0, 10, 10};
+  const fuchsia_math::RectU kVisibleRect{0, 0, 20, 20};
+  fuchsia_ui_composition::LayerProperties props;
+  props.display_rect(fuchsia_math::RectU{10, 20, 30, 40});
+  props.opacity(0.3f);
+  props.blend_mode(fuchsia_ui_composition::BlendMode2::kPremultipliedAlpha);
+  props.color(fuchsia_ui_composition::ColorRgba{0.1f, 0.2f, 0.3f, 0.4f});
+  props.sample_rect(fuchsia_math::RectF{1.f, 2.f, 30.f, 40.f});
+  props.transform(fuchsia_ui_composition::FlipThenRotate::kFlipH);
+  props.hint_damage_rects({{kDamageRect}});
+  props.hint_visible_rects({{kVisibleRect}});
+  props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+  flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(props)));
+  flatland->SetLayerImage(kLayer, kImage, std::nullopt, std::nullopt);
+
+  Present(flatland, true);
+  ASSERT_EQ(ComputeResolvedLayers(flatland.get()).size(), 1u);
+
+  // ResetLayerImage unbinds the image; calling it again when already unbound is a no-op.
+  flatland->ResetLayerImage(kLayer);
+  flatland->ResetLayerImage(kLayer);
+  EXPECT_FALSE(error_log.has_value());
+
+  auto* obj = flatland->GetLayerObjectForTest(layer_handle);
+  ASSERT_NE(obj, nullptr);
+  EXPECT_EQ(obj->mode, LayerObject::Mode::kImage);
+  EXPECT_FALSE(obj->sample_rect_is_full_image);
+  EXPECT_EQ(obj->image_mode.image_id, allocation::kInvalidImageId);
+  EXPECT_EQ(obj->image_mode.image_width, 0u);
+  EXPECT_EQ(obj->image_mode.image_height, 0u);
+  EXPECT_EQ(obj->hint_damage_rects,
+            std::vector<types::Rectangle>{types::Rectangle::From(kDamageRect)});
+  EXPECT_EQ(obj->hint_visible_rects,
+            std::vector<types::Rectangle>{types::Rectangle::From(kVisibleRect)});
+
+  // Present succeeds (custom sample_rect is not checked while no image is bound) and the
+  // unbound IMAGE layer contributes nothing to resolved layers while keeping all properties.
+  Present(flatland, true);
+  EXPECT_TRUE(ComputeResolvedLayers(flatland.get()).empty());
+
+  {
+    auto uber_struct = GetUberStruct(flatland.get());
+    ASSERT_NE(uber_struct, nullptr);
+    ASSERT_TRUE(uber_struct->layers.contains(layer_handle));
+    const auto& us_layer = uber_struct->layers.at(layer_handle);
+    EXPECT_EQ(us_layer.common.display_rect,
+              (types::Rectangle({.x = 10, .y = 20, .width = 30, .height = 40})));
+    EXPECT_EQ(us_layer.common.opacity, 0.3f);
+    EXPECT_EQ(us_layer.common.blend_mode, types::BlendMode::kPremultipliedAlpha());
+    ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(us_layer.content));
+    const auto& img = std::get<UberStructLayer::ImageModeProperties>(us_layer.content);
+    EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+    EXPECT_EQ(img.image_width, 0u);
+    EXPECT_EQ(img.image_height, 0u);
+    EXPECT_EQ(img.sample_rect,
+              (types::RectangleF({.x = 1.f, .y = 2.f, .width = 30.f, .height = 40.f})));
+    EXPECT_EQ(img.transform, types::RotateFlip::kReflectY());
+  }
+
+  // Switching to SOLID_COLOR mode still sees the previously stored color.
+  {
+    fuchsia_ui_composition::LayerProperties p;
+    p.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(p)));
+  }
+  Present(flatland, true);
+
+  {
+    auto uber_struct = GetUberStruct(flatland.get());
+    ASSERT_TRUE(uber_struct->layers.contains(layer_handle));
+    const auto& us_layer = uber_struct->layers.at(layer_handle);
+    ASSERT_TRUE(
+        std::holds_alternative<UberStructLayer::SolidColorModeProperties>(us_layer.content));
+    EXPECT_EQ(std::get<UberStructLayer::SolidColorModeProperties>(us_layer.content).color,
+              (std::array<float, 4>{0.1f, 0.2f, 0.3f, 0.4f}));
+  }
+}
+
+TEST_F(Flatland2Test, ResetLayerImageClearsFullImageSampleRect) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+
+  const TransformId kRoot(1);
+  const LayerId kLayer(2);
+  const LayerStackId kStack(3);
+  const ImageId kImage1(4);
+  const ImageId kImage2(5);
+
+  fidl::Arena arena;
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayer(kLayer);
+  flatland->CreateLayerStack(kStack);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  auto image1_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                          .size(fuchsia_math::wire::SizeU{100, 200})
+                          .Build();
+  auto image2_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                          .size(fuchsia_math::wire::SizeU{300, 400})
+                          .Build();
+  flatland->CreateImage2(kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, image1_props);
+  flatland->CreateImage2(kImage2, ToWire(ref_pair.DuplicateImportToken()), 1, image2_props);
+  RunLoopUntilIdle();
+
+  fuchsia_ui_composition::LayerProperties props;
+  props.display_rect(fuchsia_math::RectU{0, 0, 100, 200});
+  props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+  flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(props)));
+
+  auto layer_handle = flatland->GetLayerHandleForTest(kLayer);
+
+  // Default full-image tracking populates sample_rect from kImage1's dimensions.
+  flatland->SetLayerImage(kLayer, kImage1, std::nullopt, std::nullopt);
+  EXPECT_EQ(flatland->GetLayerObjectForTest(layer_handle)->image_mode.sample_rect,
+            (types::RectangleF({.x = 0.f, .y = 0.f, .width = 100.f, .height = 200.f})));
+
+  // ResetLayerImage clears the auto-tracked sample_rect back to (0, 0, 0, 0) while keeping
+  // sample_rect_is_full_image true.
+  flatland->ResetLayerImage(kLayer);
+  EXPECT_TRUE(flatland->GetLayerObjectForTest(layer_handle)->sample_rect_is_full_image);
+  EXPECT_EQ(flatland->GetLayerObjectForTest(layer_handle)->image_mode.sample_rect,
+            types::RectangleF{});
+
+  Present(flatland, true);
+  {
+    auto uber_struct = GetUberStruct(flatland.get());
+    const auto& img = std::get<UberStructLayer::ImageModeProperties>(
+        uber_struct->layers.at(layer_handle).content);
+    EXPECT_EQ(img.sample_rect, types::RectangleF{});
+  }
+
+  // Binding a differently sized image automatically tracks the new image's bounds.
+  flatland->SetLayerImage(kLayer, kImage2, std::nullopt, std::nullopt);
+  EXPECT_EQ(flatland->GetLayerObjectForTest(layer_handle)->image_mode.sample_rect,
+            (types::RectangleF({.x = 0.f, .y = 0.f, .width = 300.f, .height = 400.f})));
+  Present(flatland, true);
+  EXPECT_FALSE(error_log.has_value());
+}
+
 TEST_F(Flatland2Test, InvisibleRoundTripLosesNothing) {
   std::optional<std::string> error_log;
   auto flatland = CreateFlatland2(&error_log);
@@ -8927,6 +9109,42 @@ TEST_F(Flatland2Test, ResetLayerFailsWhenDisabled) {
   auto flatland = FlatlandTest::CreateFlatland();
   flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
   flatland->ResetLayer(LayerId(1));
+  ASSERT_TRUE(error_log.has_value());
+  Present(flatland, false);
+}
+
+TEST_F(Flatland2Test, ResetLayerImageUnknownOrReleasedLayerFails) {
+  {
+    std::optional<std::string> error_log;
+    auto flatland = CreateFlatland2(&error_log);
+    flatland->ResetLayerImage(LayerId(0));
+    ASSERT_TRUE(error_log.has_value());
+    Present(flatland, false);
+  }
+  {
+    std::optional<std::string> error_log;
+    auto flatland = CreateFlatland2(&error_log);
+    flatland->ResetLayerImage(LayerId(1));
+    ASSERT_TRUE(error_log.has_value());
+    Present(flatland, false);
+  }
+  {
+    std::optional<std::string> error_log;
+    auto flatland = CreateFlatland2(&error_log);
+    const LayerId kLayer(1);
+    flatland->CreateLayer(kLayer);
+    flatland->ReleaseLayer(kLayer);
+    flatland->ResetLayerImage(kLayer);
+    ASSERT_TRUE(error_log.has_value());
+    Present(flatland, false);
+  }
+}
+
+TEST_F(Flatland2Test, ResetLayerImageFailsWhenDisabled) {
+  std::optional<std::string> error_log;
+  auto flatland = FlatlandTest::CreateFlatland();
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+  flatland->ResetLayerImage(LayerId(1));
   ASSERT_TRUE(error_log.has_value());
   Present(flatland, false);
 }
@@ -9442,6 +9660,53 @@ TEST_F(Flatland2Test, ResetLayerUnbindsAndReleasesImage) {
 
   // ResetLayer must unbind the image and drop its ref count to 0.
   flatland->ResetLayer(kLayerId);
+  EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
+  EXPECT_EQ(flatland->GetLayerObjectForTest(handle)->image_mode.image_id,
+            allocation::kInvalidImageId);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(0);
+  Present(flatland, true);
+  EXPECT_CALL(*mock_buffer_collection_importer_, ReleaseBufferImage(global_id)).Times(1);
+  ApplySessionUpdatesAndSignalFences();
+  RunLoopUntilIdle();
+}
+
+TEST_F(Flatland2Test, ResetLayerImageUnbindsAndReleasesImage) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  const ImageId kImageId(1);
+  const LayerId kLayerId(2);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  fidl::Arena arena;
+  auto properties = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                        .size(fuchsia_math::wire::SizeU{100, 200})
+                        .Build();
+  flatland->CreateImage2(kImageId, ToWire(ref_pair.DuplicateImportToken()), 0, properties);
+  RunLoopUntilIdle();
+  flatland->CreateLayer(kLayerId);
+
+  auto global_id = flatland->GetGlobalImageIdForTest(kImageId);
+  LayerHandle handle = flatland->GetLayerHandleForTest(kLayerId);
+
+  flatland->SetLayerImage(kLayerId, kImageId, std::nullopt, std::nullopt);
+  EXPECT_EQ(flatland->GetImageObjectForTest(global_id)->ref_count, 2u);
+
+  // Release client ImageId; image survives because it is bound to kLayerId.
+  flatland->ReleaseImage2(kImageId);
+  ASSERT_NE(flatland->GetImageObjectForTest(global_id), nullptr);
+  EXPECT_EQ(flatland->GetImageObjectForTest(global_id)->ref_count, 1u);
+
+  // ResetLayerImage must unbind the image and drop its ref count to 0.
+  flatland->ResetLayerImage(kLayerId);
+  EXPECT_FALSE(error_log.has_value());
   EXPECT_EQ(flatland->GetImageObjectForTest(global_id), nullptr);
   EXPECT_EQ(flatland->GetLayerObjectForTest(handle)->image_mode.image_id,
             allocation::kInvalidImageId);
@@ -11530,6 +11795,63 @@ TEST_F(Flatland2Test, ResetLayerDropsPendingAcquire) {
   EXPECT_NE(GetUberStruct(flatland.get()), nullptr);
 }
 
+// Flatland2Test.ResetLayerImageDropsPendingAcquire
+// Verifies that calling ResetLayerImage on a layer with an unsignaled acquire fence
+// drops the pending fence un-waited, leaving Present unblocked even while the layer
+// remains in IMAGE composition mode.
+TEST_F(Flatland2Test, ResetLayerImageDropsPendingAcquire) {
+  auto flatland = CreateFlatland2();
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  const TransformId kRoot(1);
+  const LayerId kLayer(2);
+  const LayerStackId kStack(3);
+  const ImageId kImage(4);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayer(kLayer);
+  flatland->CreateLayerStack(kStack);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                   .size(fuchsia_math::wire::SizeU{100, 100})
+                   .Build();
+  flatland->CreateImage2(kImage, ToWire(ref_pair.DuplicateImportToken()), 0, props);
+
+  fuchsia_ui_composition::LayerProperties layer_props;
+  layer_props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+  flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(layer_props)));
+
+  // Fence is never signaled.
+  zx::event fence;
+  ASSERT_EQ(zx::event::create(0, &fence), ZX_OK);
+
+  fuchsia_ui_composition::wire::WaitFence wait_fence =
+      fuchsia_ui_composition::wire::WaitFence::WithBasic(std::move(fence));
+  flatland->SetLayerImage(kLayer, kImage, std::move(wait_fence), std::nullopt);
+
+  // Unbind the image before Present().
+  flatland->ResetLayerImage(kLayer);
+
+  // Present completes unblocked because the pending acquire was dropped.
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  fuchsia_ui_composition::wire::PresentArgs present_args;
+  flatland->Present(present_args);
+  RunLoopUntilIdle();
+  ApplySessionUpdatesAndSignalFences();
+
+  EXPECT_NE(GetUberStruct(flatland.get()), nullptr);
+}
+
 // Flatland2Test.UnbindLayerImageDropsPendingAcquire
 // Verifies that calling UnbindLayerImage on a layer with an unsignaled acquire fence
 // drops the pending fence un-waited, leaving Present unblocked.
@@ -12745,6 +13067,141 @@ TEST_F(Flatland2Test, ResetLayerDeliversCounterFence) {
 
   // Reset the layer.
   flatland->ResetLayer(kLayer);
+
+  // Present: counter fence is delivered into the release counters set.
+  const auto session_id = flatland->GetSessionId();
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  fuchsia_ui_composition::wire::PresentArgs present_args2;
+  flatland->Present(present_args2);
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(ReleaseCountersContain(session_id, counter_copy));
+  EXPECT_FALSE(utils::IsCounterSignalled(counter_copy, ZX_COUNTER_SIGNALED));
+
+  ApplySessionUpdatesAndSignalFences();
+  EXPECT_TRUE(utils::IsCounterSignalled(counter_copy, ZX_COUNTER_SIGNALED));
+}
+
+// Flatland2Test.ResetLayerImageDeliversFence
+// Verifies that calling ResetLayerImage on a layer with a bound image and release fence
+// delivers the release fence into the next Present's release set while keeping properties.
+TEST_F(Flatland2Test, ResetLayerImageDeliversFence) {
+  auto flatland = CreateFlatland2({.skips_present_credits = true});
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  const TransformId kRoot(1);
+  const LayerId kLayer(2);
+  const LayerStackId kStack(3);
+  const ImageId kImage(4);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayer(kLayer);
+  flatland->CreateLayerStack(kStack);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                   .size(fuchsia_math::wire::SizeU{100, 100})
+                   .Build();
+  flatland->CreateImage2(kImage, ToWire(ref_pair.DuplicateImportToken()), 0, props);
+
+  fuchsia_ui_composition::LayerProperties layer_props;
+  layer_props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+  flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(layer_props)));
+
+  zx::event fence;
+  ASSERT_EQ(zx::event::create(0, &fence), ZX_OK);
+  zx::event fence_copy = utils::CopyZxHandle(fence);
+
+  fuchsia_ui_composition::wire::SignalFence signal_fence =
+      fuchsia_ui_composition::wire::SignalFence::WithBasic(std::move(fence));
+  flatland->SetLayerImage(kLayer, kImage, std::nullopt, std::move(signal_fence));
+
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  fuchsia_ui_composition::wire::PresentArgs present_args1;
+  flatland->Present(present_args1);
+  RunLoopUntilIdle();
+  ApplySessionUpdatesAndSignalFences();
+  EXPECT_FALSE(utils::IsEventSignalled(fence_copy, ZX_EVENT_SIGNALED));
+
+  // Unbind the layer's image.
+  flatland->ResetLayerImage(kLayer);
+
+  // Present: fence is delivered into the release set.
+  const auto session_id = flatland->GetSessionId();
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  fuchsia_ui_composition::wire::PresentArgs present_args2;
+  flatland->Present(present_args2);
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(ReleaseFencesContain(session_id, fence_copy));
+  EXPECT_FALSE(utils::IsEventSignalled(fence_copy, ZX_EVENT_SIGNALED));
+
+  ApplySessionUpdatesAndSignalFences();
+  EXPECT_TRUE(utils::IsEventSignalled(fence_copy, ZX_EVENT_SIGNALED));
+}
+
+// Flatland2Test.ResetLayerImageDeliversCounterFence
+// Verifies that calling ResetLayerImage on a layer with a bound image and zx::counter release
+// fence delivers the counter release fence into the next Present's release counters set.
+TEST_F(Flatland2Test, ResetLayerImageDeliversCounterFence) {
+  auto flatland = CreateFlatland2({.skips_present_credits = true});
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_buffer_collection_importer_, ImportBufferImage(_, _))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  const TransformId kRoot(1);
+  const LayerId kLayer(2);
+  const LayerStackId kStack(3);
+  const ImageId kImage(4);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayer(kLayer);
+  flatland->CreateLayerStack(kStack);
+  flatland->SetStackLayers(kStack, {kLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                   .size(fuchsia_math::wire::SizeU{100, 100})
+                   .Build();
+  flatland->CreateImage2(kImage, ToWire(ref_pair.DuplicateImportToken()), 0, props);
+
+  fuchsia_ui_composition::LayerProperties layer_props;
+  layer_props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+  flatland->SetLayerProperties(kLayer, fidl::ToWire(arena, std::move(layer_props)));
+
+  zx::counter counter;
+  ASSERT_EQ(zx::counter::create(0, &counter), ZX_OK);
+  zx::counter counter_copy;
+  ASSERT_EQ(counter.duplicate(ZX_RIGHT_SAME_RIGHTS, &counter_copy), ZX_OK);
+
+  fuchsia_ui_composition::wire::SignalFence signal_fence =
+      fuchsia_ui_composition::wire::SignalFence::WithTimestamp(std::move(counter));
+  flatland->SetLayerImage(kLayer, kImage, std::nullopt, std::move(signal_fence));
+
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  fuchsia_ui_composition::wire::PresentArgs present_args1;
+  flatland->Present(present_args1);
+  RunLoopUntilIdle();
+  ApplySessionUpdatesAndSignalFences();
+  EXPECT_FALSE(utils::IsCounterSignalled(counter_copy, ZX_COUNTER_SIGNALED));
+
+  // Unbind the layer's image.
+  flatland->ResetLayerImage(kLayer);
 
   // Present: counter fence is delivered into the release counters set.
   const auto session_id = flatland->GetSessionId();
@@ -15580,6 +16037,7 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
            }},
       {.name = "SetLayerImage",
        .mutate = [&] { flatland->SetLayerImage(kLayer2, kImage2, std::nullopt, std::nullopt); }},
+      {.name = "ResetLayerImage", .mutate = [&] { flatland->ResetLayerImage(kLayer2); }},
       {.name = "SetLayerProperties",
        .mutate =
            [&] {

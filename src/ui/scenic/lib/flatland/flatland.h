@@ -380,6 +380,11 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   void ResetLayer(ResetLayerRequestView request, ResetLayerCompleter::Sync& completer) override;
   void ResetLayer(LayerId layer_id);
 
+  // |fuchsia_ui_composition::Flatland2|
+  void ResetLayerImage(ResetLayerImageRequestView request,
+                       ResetLayerImageCompleter::Sync& completer) override;
+  void ResetLayerImage(LayerId layer_id);
+
   // Called just before the FIDL client receives the event of the same name, indicating that this
   // Flatland instance should allow a |additional_present_credits| calls to Present().
   void OnNextFrameBegin(uint32_t additional_present_credits,

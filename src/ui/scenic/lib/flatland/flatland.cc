@@ -3455,6 +3455,28 @@ void Flatland::ResetLayer(LayerId layer_id) {
   layer_object.hint_visible_rects.clear();
 }
 
+void Flatland::ResetLayerImage(ResetLayerImageRequestView request,
+                               ResetLayerImageCompleter::Sync& completer) {
+  ResetLayerImage(LayerId(request->layer_id.value));
+}
+
+void Flatland::ResetLayerImage(LayerId layer_id) {
+  if (!config_.use_flatland2) {
+    error_reporter_->ERROR() << "ResetLayerImage called, but Flatland2 not enabled";
+    CloseConnection(FlatlandError::kBadOperation);
+    return;
+  }
+
+  auto it = layer_handles_.find(layer_id);
+  if (it == layer_handles_.end()) {
+    error_reporter_->ERROR() << "ResetLayerImage: layer " << layer_id << " not found";
+    CloseConnection(FlatlandError::kBadOperation);
+    return;
+  }
+
+  UnbindLayerImage(GetLayerObject(it->second));
+}
+
 void Flatland::OnNextFrameBegin(uint32_t additional_present_credits,
                                 FuturePresentationInfos presentation_infos) {
   TRACE_DURATION("gfx", "Flatland::OnNextFrameBegin");
@@ -3658,6 +3680,9 @@ void Flatland::UnbindLayerImage(LayerObject& layer) {
   image_mode.image_id = allocation::kInvalidImageId;
   image_mode.image_width = 0;
   image_mode.image_height = 0;
+  if (layer.sample_rect_is_full_image) {
+    image_mode.sample_rect = types::RectangleF();
+  }
   ReleaseImageObject(id);
 }
 
