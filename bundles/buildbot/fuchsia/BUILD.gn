@@ -50,9 +50,12 @@ group("fuchsia") {
       ":workbench_eng.x64",
     ]
 
-    # Lacewing tests only run in the debug compilation mode.
     if (is_debug) {
+      # Lacewing tests only run in the debug compilation mode.
       deps += [ ":core.x64-lacewing" ]
+
+      # Terminal tests are only built by this builder for debug.
+      deps += [ ":terminal.x64" ]
     }
 
     # Lacewing tests only run with the balanced compilation mode.
@@ -238,6 +241,18 @@ if (target_cpu == "x64") {
       }
 
       target_tests = core_target_tests
+    }
+  }
+}
+
+########
+#  Terminal
+if (target_cpu == "x64") {
+  if (is_debug) {
+    product_bundle_test_group("terminal.x64") {
+      product_bundle_name = "terminal.x64"
+      build_only = true
+      target_tests = terminal_target_tests
     }
   }
 }

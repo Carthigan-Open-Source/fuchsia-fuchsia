@@ -108,3 +108,16 @@ core_board_e2e_target_tests = [
 # All the core tests.
 core_target_tests = core_no_e2e_target_tests + core_e2e_target_tests +
                     core_board_e2e_target_tests
+
+terminal_target_tests = [
+  # E2E Product Tests.
+  "//src/tests/end_to_end/perf:test",
+  "//src/tests/end_to_end/sl4f:test",
+  "//src/tests/end_to_end/time_sync:test",
+
+  # Doesn't have any tests that are included in bundles.
+  "//products/terminal/terminal_session",
+
+  # General end to end dependencies.
+  "//src/tests/end_to_end/bundles:end_to_end_deps",
+]
