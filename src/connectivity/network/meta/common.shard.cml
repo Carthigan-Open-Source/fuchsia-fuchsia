@@ -225,6 +225,12 @@
             to: "#netstack",
         },
         {
+            config: "fuchsia.connectivity.RedactNetworkIdentifiers",
+            from: "parent",
+            to: "#netstack",
+            availability: "same_as_target",
+        },
+        {
             storage: "data",
             from: "parent",
             to: [

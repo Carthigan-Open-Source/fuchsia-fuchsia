@@ -54,6 +54,7 @@ common_deps = [
   "//src/connectivity/network/lib/diagnostics-traits",
   "//src/connectivity/network/lib/explicit",
   "//src/connectivity/network/lib/pcap",
+  "//src/diagnostics/lib/redactor_client",
   "//src/lib/async-utils",
   "//src/lib/debug/rust",
   "//src/lib/diagnostics/inspect/runtime/rust",

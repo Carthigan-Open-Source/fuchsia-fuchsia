@@ -93,5 +93,17 @@
             availability: "optional",
             default: false,
         },
+        {
+            // Whether to hash MAC addresses in logs and Inspect. Defaults to true
+            // (fail closed) so that a product or realm that does not route this
+            // capability never logs raw identifiers; assembly routes `false`
+            // explicitly on eng builds. Hermetic test netstacks use the `false`
+            // default in test_common_configs.shard.cml instead.
+            config: "fuchsia.connectivity.RedactNetworkIdentifiers",
+            key: "redact_network_identifiers",
+            type: "bool",
+            availability: "transitional",
+            default: true,
+        },
     ],
 }
