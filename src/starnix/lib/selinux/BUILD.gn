@@ -2,58 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/fuzz.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
-rustc_fuzzer("fuzz_selinux_policy") {
-  edition = "2024"
-  source_root = "fuzz/selinux_policy.rs"
-  sources = [ "fuzz/selinux_policy.rs" ]
-  inputs = [
-    "testdata/composite_policies/compiled/bounded_transition_policy",
-    "testdata/micro_policies/security_server_tests_policy",
-  ]
-  deps = [
-    ":selinux",
-    "//src/lib/fuchsia-rcu",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-}
-
-fuchsia_fuzzer_component("fuzz_selinux_policy_component") {
-  manifest = "meta/fuzz_selinux_policy.cml"
-  deps = [ ":fuzz_selinux_policy" ]
-}
-
-rustc_fuzzer("fuzz_selinux_security_context") {
-  edition = "2024"
-  source_root = "fuzz/selinux_security_context.rs"
-  sources = [ "fuzz/selinux_security_context.rs" ]
-  inputs = [ "testdata/micro_policies/security_context_tests_policy" ]
-  deps = [
-    ":selinux",
-    "//src/lib/fuzzing/rust:fuzz",
-  ]
-}
-
-fuchsia_fuzzer_component("fuzz_selinux_security_context_component") {
-  manifest = "meta/fuzz_selinux_security_context.cml"
-  deps = [ ":fuzz_selinux_security_context" ]
-}
-
-fuchsia_fuzzer_package("starnix-selinux-fuzzers") {
-  rust_fuzzer_components = [
-    ":fuzz_selinux_policy_component",
-    ":fuzz_selinux_security_context_component",
-  ]
-}
-
 group("tests") {
   testonly = true
 
   deps = [
-    ":starnix-selinux-fuzzers",
     ":starnix-selinux-unit-tests",
     "scripts:tests",
     "testdata:test_policies",

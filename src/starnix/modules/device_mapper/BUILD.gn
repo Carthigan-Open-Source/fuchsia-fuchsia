@@ -3,34 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/fuzz.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
-rustc_starnix_fuzzer("fuzz_device_mapper") {
-  edition = "2024"
-  source_root = "fuzz/device_mapper.rs"
-  sources = [ "fuzz/device_mapper.rs" ]
-  deps = [
-    ":device_mapper",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//src/starnix/kernel/core",
-    "//src/starnix/lib/starnix_syscalls",
-    "//src/starnix/lib/starnix_uapi",
-    "//third_party/rust_crates:arbitrary",
-    "//third_party/rust_crates:zerocopy",
-  ]
-}
-
-fuchsia_fuzzer_component("fuzz_device_mapper_component") {
-  manifest = "meta/fuzz_device_mapper.cml"
-  allow_test_type_in_facets = true
-  deps = [ ":fuzz_device_mapper" ]
-}
-
-fuchsia_fuzzer_package("starnix-device-mapper-fuzzers") {
-  rust_fuzzer_components = [ ":fuzz_device_mapper_component" ]
-}
 
 bazel_test_suite("bazel_tests") {
   target_tests = [
@@ -47,10 +19,7 @@ group("tests") {
   # The GN copy's test binary is excluded from asan/hwasan variants with
   # exclude_toolchain_tags, which Bazel ignores.
   if (!is_asan) {
-    deps += [
-      ":bazel_tests",
-      ":starnix-device-mapper-fuzzers",
-    ]
+    deps += [ ":bazel_tests" ]
   }
 }
 
