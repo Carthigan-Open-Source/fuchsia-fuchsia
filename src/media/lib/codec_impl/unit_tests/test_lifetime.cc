@@ -253,7 +253,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2) {
   uncompressed.image_format.pixel_aspect_ratio_height = 3;
   format_details.mutable_domain()->video().set_uncompressed(std::move(uncompressed));
 
-  CodecImpl::EnsureFormatDetailsBridged(&format_details);
+  CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
   ASSERT_TRUE(format_details.has_image_format());
   const auto& v2 = format_details.image_format();
@@ -281,7 +281,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2) {
   EXPECT_EQ(format_details.domain().video().uncompressed().primary_width_pixels, 1920u);
   EXPECT_EQ(format_details.domain().video().uncompressed().primary_height_pixels, 1088u);
   fuchsia::media::FormatDetails bridged_once = fidl::Clone(format_details);
-  CodecImpl::EnsureFormatDetailsBridged(&format_details);
+  CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
   EXPECT_TRUE(fidl::Equals(bridged_once, format_details));
 
   // When V1 omits both display_width/height and primary_display_width/height_pixels,
@@ -296,7 +296,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2) {
     no_disp_v1.image_format.bytes_per_row = 1280;
     no_disp_v1.image_format.color_space.type = fuchsia::sysmem::ColorSpaceType::REC709;
 
-    CodecImpl::EnsureFormatDetailsBridged(&no_display_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&no_display_details);
     ASSERT_TRUE(no_display_details.has_image_format());
     EXPECT_FALSE(no_display_details.image_format().has_display_rect());
   }
@@ -312,7 +312,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2) {
     uncompressed_no_pf.image_format.display_height = 480;
     uncompressed_no_pf.image_format.color_space.type = fuchsia::sysmem::ColorSpaceType::REC709;
 
-    CodecImpl::EnsureFormatDetailsBridged(&v1_no_pf);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&v1_no_pf);
     ASSERT_TRUE(v1_no_pf.has_image_format());
     EXPECT_FALSE(v1_no_pf.image_format().has_pixel_format());
     ASSERT_TRUE(v1_no_pf.image_format().has_size());
@@ -328,7 +328,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2) {
     v2_no_pf.mutable_image_format()->set_display_rect(
         {.x = 0, .y = 0, .width = 640, .height = 480});
 
-    CodecImpl::EnsureFormatDetailsBridged(&v2_no_pf);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&v2_no_pf);
     ASSERT_TRUE(v2_no_pf.has_domain());
     ASSERT_TRUE(v2_no_pf.domain().is_video());
     ASSERT_TRUE(v2_no_pf.domain().video().is_uncompressed());
@@ -353,7 +353,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     v2->set_color_space(fuchsia::images2::ColorSpace::REC709);
     v2->set_pixel_aspect_ratio({.width = 16, .height = 9});
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
     ASSERT_TRUE(format_details.has_domain());
     ASSERT_TRUE(format_details.domain().is_video());
@@ -398,7 +398,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     v2->set_display_rect({.x = 0, .y = 0, .width = 640, .height = 360});
     v2->set_color_space(fuchsia::images2::ColorSpace::REC709);
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
     ASSERT_TRUE(format_details.has_domain());
     const auto& v1 = format_details.domain().video().uncompressed();
@@ -425,7 +425,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     format_details.mutable_image_format()->set_bytes_per_row(1920);
     format_details.mutable_image_format()->set_display_rect(
         {.x = 0, .y = 0, .width = 1920, .height = 1080});
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
     EXPECT_EQ(format_details.domain().video().uncompressed().primary_width_pixels, 1920u);
     EXPECT_EQ(format_details.domain().video().uncompressed().primary_display_height_pixels, 1080u);
   }
@@ -440,7 +440,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     v2->set_size({.width = 65536, .height = 0xFFFFFFF0u});
     v2->set_bytes_per_row(65536);
 
-    CodecImpl::EnsureFormatDetailsBridged(&overflow_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&overflow_details);
     EXPECT_FALSE(overflow_details.has_domain());
   }
 
@@ -450,7 +450,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     compressed_video.set_format_details_version_ordinal(4);
     compressed_video.set_mime_type("video/h264");
 
-    CodecImpl::EnsureFormatDetailsBridged(&compressed_video);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&compressed_video);
     ASSERT_TRUE(compressed_video.has_domain());
     ASSERT_TRUE(compressed_video.domain().is_video());
     EXPECT_TRUE(compressed_video.domain().video().is_compressed());
@@ -468,7 +468,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     nv12_v2->set_size({.width = 640, .height = 368});
     nv12_v2->set_valid_size({.width = 640, .height = 360});
 
-    CodecImpl::EnsureFormatDetailsBridged(&nv12_unpadded);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&nv12_unpadded);
     ASSERT_TRUE(nv12_unpadded.has_domain());
     const auto& nv12_v1 = nv12_unpadded.domain().video().uncompressed();
     EXPECT_FALSE(nv12_unpadded.image_format().has_bytes_per_row());
@@ -481,7 +481,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     EXPECT_EQ(nv12_v1.primary_display_height_pixels, 360u);
 
     fuchsia::media::FormatDetails nv12_bridged_once = fidl::Clone(nv12_unpadded);
-    CodecImpl::EnsureFormatDetailsBridged(&nv12_unpadded);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&nv12_unpadded);
     EXPECT_TRUE(fidl::Equals(nv12_bridged_once, nv12_unpadded));
 
     fuchsia::media::FormatDetails i420_unpadded;
@@ -492,7 +492,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     i420_v2->set_pixel_format_modifier(fuchsia::images2::PixelFormatModifier::LINEAR);
     i420_v2->set_size({.width = 640, .height = 368});
 
-    CodecImpl::EnsureFormatDetailsBridged(&i420_unpadded);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&i420_unpadded);
     ASSERT_TRUE(i420_unpadded.has_domain());
     const auto& i420_v1 = i420_unpadded.domain().video().uncompressed();
     EXPECT_EQ(i420_v1.primary_line_stride_bytes, 640u);
@@ -521,7 +521,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
     };
     format_details.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
     ASSERT_TRUE(format_details.has_pcm_format());
     const auto& pcm_v2 = format_details.pcm_format();
@@ -558,7 +558,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
         fuchsia::media::AudioChannelId2::BC,
     });
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
     ExpectFormatDetailsFidlValid(format_details);
 
     ASSERT_TRUE(format_details.has_domain());
@@ -578,7 +578,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
 
     // Mutating `pcm_format` on an already-bridged `FormatDetails` updates `domain`.
     format_details.mutable_pcm_format()->set_frames_per_second(44100);
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
     ExpectFormatDetailsFidlValid(format_details);
     EXPECT_EQ(format_details.domain().audio().uncompressed().pcm().frames_per_second, 44100u);
   }
@@ -600,7 +600,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
         fuchsia::media::AudioChannelId2::TFL,
     });
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
     EXPECT_FALSE(format_details.has_domain());
     ExpectFormatDetailsFidlValid(format_details);
   }
@@ -628,7 +628,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
           static_cast<fuchsia::media::AudioChannelId2>(raw_id),
       });
 
-      CodecImpl::EnsureFormatDetailsBridged(&format_details);
+      CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
       EXPECT_FALSE(format_details.has_domain()) << "raw_id=0x" << std::hex << raw_id;
       EXPECT_TRUE(format_details.has_pcm_format()) << "raw_id=0x" << std::hex << raw_id;
       ExpectFormatDetailsFidlValid(format_details);
@@ -653,7 +653,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
       pcm_v1.channel_map = {sentinel};
       format_details.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
 
-      CodecImpl::EnsureFormatDetailsBridged(&format_details);
+      CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
       EXPECT_FALSE(format_details.has_pcm_format());
       ExpectFormatDetailsFidlValid(format_details);
     }
@@ -670,7 +670,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
                                                     1),
     };
     v1_unlisted.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
-    CodecImpl::EnsureFormatDetailsBridged(&v1_unlisted);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&v1_unlisted);
     EXPECT_FALSE(v1_unlisted.has_pcm_format());
   }
 
@@ -680,7 +680,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
     compressed_audio.set_format_details_version_ordinal(4);
     compressed_audio.set_mime_type("audio/aac");
 
-    CodecImpl::EnsureFormatDetailsBridged(&compressed_audio);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&compressed_audio);
     ASSERT_TRUE(compressed_audio.has_domain());
     ASSERT_TRUE(compressed_audio.domain().is_audio());
     EXPECT_TRUE(compressed_audio.domain().audio().is_compressed());
@@ -701,7 +701,7 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
     pcm_v1.channel_map = {fuchsia::media::AudioChannelId::LF};
     lc3_v1.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
 
-    CodecImpl::EnsureFormatDetailsBridged(&lc3_v1);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&lc3_v1);
     ASSERT_TRUE(lc3_v1.has_pcm_format());
     ASSERT_TRUE(lc3_v1.pcm_format().has_bytes_per_sample());
     EXPECT_EQ(lc3_v1.pcm_format().bytes_per_sample(), 4u);
@@ -710,21 +710,21 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
     ExpectFormatDetailsFidlValid(lc3_v1);
 
     fuchsia::media::FormatDetails bridged_once = fidl::Clone(lc3_v1);
-    CodecImpl::EnsureFormatDetailsBridged(&lc3_v1);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&lc3_v1);
     EXPECT_TRUE(fidl::Equals(bridged_once, lc3_v1));
 
     // Packed 24-bit LC3 (`bytes_per_sample == 3` or omitted) cannot be represented in legacy V1
     // `PcmFormat` (where 24-bit LC3 implied 4-byte containers), so `domain` must be cleared.
     fuchsia::media::FormatDetails lc3_packed_explicit = fidl::Clone(lc3_v1);
     lc3_packed_explicit.mutable_pcm_format()->set_bytes_per_sample(3);
-    CodecImpl::EnsureFormatDetailsBridged(&lc3_packed_explicit);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&lc3_packed_explicit);
     EXPECT_FALSE(lc3_packed_explicit.has_domain());
     EXPECT_TRUE(lc3_packed_explicit.has_pcm_format());
     ExpectFormatDetailsFidlValid(lc3_packed_explicit);
 
     fuchsia::media::FormatDetails lc3_packed_implicit = fidl::Clone(lc3_v1);
     lc3_packed_implicit.mutable_pcm_format()->clear_bytes_per_sample();
-    CodecImpl::EnsureFormatDetailsBridged(&lc3_packed_implicit);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&lc3_packed_implicit);
     EXPECT_FALSE(lc3_packed_implicit.has_domain());
     EXPECT_TRUE(lc3_packed_implicit.has_pcm_format());
     ExpectFormatDetailsFidlValid(lc3_packed_implicit);
@@ -743,8 +743,54 @@ TEST(CodecImplFormatDetailsBridge, AudioV1ToV2AndV2ToV1) {
     pcm_v1.channel_map.assign(17, fuchsia::media::AudioChannelId::SKIP);
     oversized_v1.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
 
-    CodecImpl::EnsureFormatDetailsBridged(&oversized_v1);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&oversized_v1);
     EXPECT_FALSE(oversized_v1.has_pcm_format());
+  }
+}
+
+TEST(CodecImplFormatDetailsBridge, CryptoV1ToV2AndV2ToV1) {
+  {
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(1);
+    auto* enc_v1 = &format_details.mutable_domain()->crypto().encrypted();
+    enc_v1->set_scheme("cenc");
+    enc_v1->set_key_id({1, 2, 3, 4});
+    enc_v1->set_init_vector({5, 6, 7, 8});
+
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
+
+    ASSERT_TRUE(format_details.has_encrypted_format());
+    const auto& enc_v2 = format_details.encrypted_format();
+    ASSERT_TRUE(enc_v2.has_scheme());
+    EXPECT_EQ(enc_v2.scheme(), "cenc");
+    ASSERT_TRUE(enc_v2.has_key_id());
+    EXPECT_EQ(enc_v2.key_id(), (std::vector<uint8_t>{1, 2, 3, 4}));
+    ASSERT_TRUE(enc_v2.has_init_vector());
+    EXPECT_EQ(enc_v2.init_vector(), (std::vector<uint8_t>{5, 6, 7, 8}));
+  }
+
+  {
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(2);
+    auto* enc_v2 = format_details.mutable_encrypted_format();
+    enc_v2->set_scheme("cbcs");
+    enc_v2->set_key_id({9, 10, 11, 12});
+
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
+
+    ASSERT_TRUE(format_details.has_domain());
+    ASSERT_TRUE(format_details.domain().is_crypto());
+    ASSERT_TRUE(format_details.domain().crypto().is_encrypted());
+    const auto& enc_v1 = format_details.domain().crypto().encrypted();
+    ASSERT_TRUE(enc_v1.has_scheme());
+    EXPECT_EQ(enc_v1.scheme(), "cbcs");
+    ASSERT_TRUE(enc_v1.has_key_id());
+    EXPECT_EQ(enc_v1.key_id(), (std::vector<uint8_t>{9, 10, 11, 12}));
+
+    // Mutating `encrypted_format` on an already-bridged `FormatDetails` updates `domain`.
+    format_details.mutable_encrypted_format()->set_scheme("cenc");
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
+    EXPECT_EQ(format_details.domain().crypto().encrypted().scheme(), "cenc");
   }
 }
 
@@ -766,7 +812,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
     uncompressed.image_format.display_height = 480;
     uncompressed.image_format.color_space.type = fuchsia::sysmem::ColorSpaceType::INVALID;
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
     ASSERT_TRUE(format_details.has_image_format());
     const auto& v2 = format_details.image_format();
@@ -783,7 +829,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
     EXPECT_EQ(v2.display_rect().height, 480u);
 
     fuchsia::media::FormatDetails bridged_once = fidl::Clone(format_details);
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
     EXPECT_TRUE(fidl::Equals(bridged_once, format_details));
     ExpectFormatDetailsFidlValid(format_details);
   }
@@ -801,7 +847,7 @@ TEST(CodecImplFormatDetailsBridge, VideoV1ToV2OptionalFieldOmission) {
     uncompressed.image_format.bytes_per_row = 0;
     uncompressed.image_format.color_space.type = fuchsia::sysmem::ColorSpaceType::INVALID;
 
-    CodecImpl::EnsureFormatDetailsBridged(&format_details);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
 
     ASSERT_TRUE(format_details.has_image_format());
     const auto& v2 = format_details.image_format();
@@ -827,7 +873,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     v2->set_size({.width = 1280, .height = 720});
     v2->set_bytes_per_row(1280);
     v2->set_display_rect({.x = 0, .y = 0, .width = 1280, .height = 720});
-    CodecImpl::EnsureFormatDetailsBridged(&base_video);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&base_video);
     ASSERT_TRUE(base_video.has_domain());
     ExpectFormatDetailsFidlValid(base_video);
 
@@ -835,7 +881,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     fuchsia::media::FormatDetails cropped_x = fidl::Clone(base_video);
     cropped_x.mutable_image_format()->set_display_rect(
         {.x = 4, .y = 0, .width = 1276, .height = 720});
-    CodecImpl::EnsureFormatDetailsBridged(&cropped_x);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&cropped_x);
     EXPECT_FALSE(cropped_x.has_domain());
     EXPECT_TRUE(cropped_x.has_image_format());
     ExpectFormatDetailsFidlValid(cropped_x);
@@ -844,14 +890,14 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     fuchsia::media::FormatDetails cropped_y = fidl::Clone(base_video);
     cropped_y.mutable_image_format()->set_display_rect(
         {.x = 0, .y = 2, .width = 1280, .height = 718});
-    CodecImpl::EnsureFormatDetailsBridged(&cropped_y);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&cropped_y);
     EXPECT_FALSE(cropped_y.has_domain());
     ExpectFormatDetailsFidlValid(cropped_y);
 
     // V2-only `PixelFormat::P010` clears stale `domain`.
     fuchsia::media::FormatDetails p010 = fidl::Clone(base_video);
     p010.mutable_image_format()->set_pixel_format(fuchsia::images2::PixelFormat::P010);
-    CodecImpl::EnsureFormatDetailsBridged(&p010);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&p010);
     EXPECT_FALSE(p010.has_domain());
     ExpectFormatDetailsFidlValid(p010);
 
@@ -859,7 +905,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     fuchsia::media::FormatDetails unknown_cs = fidl::Clone(base_video);
     unknown_cs.mutable_image_format()->set_color_space(
         static_cast<fuchsia::images2::ColorSpace>(100));
-    CodecImpl::EnsureFormatDetailsBridged(&unknown_cs);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&unknown_cs);
     EXPECT_FALSE(unknown_cs.has_domain());
     ExpectFormatDetailsFidlValid(unknown_cs);
   }
@@ -878,21 +924,21 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
         fuchsia::media::AudioChannelId2::FR,
         fuchsia::media::AudioChannelId2::FC,
     });
-    CodecImpl::EnsureFormatDetailsBridged(&base_audio);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&base_audio);
     ASSERT_TRUE(base_audio.has_domain());
     ExpectFormatDetailsFidlValid(base_audio);
 
     // Packed 24-bit (`bytes_per_sample == 3`) remains representable in V1.
     fuchsia::media::FormatDetails packed_24 = fidl::Clone(base_audio);
     packed_24.mutable_pcm_format()->set_bytes_per_sample(3);
-    CodecImpl::EnsureFormatDetailsBridged(&packed_24);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&packed_24);
     EXPECT_TRUE(packed_24.has_domain());
     ExpectFormatDetailsFidlValid(packed_24);
 
     // 24-in-32 padded (`bits_per_sample == 24`, `bytes_per_sample == 4`) clears stale `domain`.
     fuchsia::media::FormatDetails padded_24_in_32 = fidl::Clone(base_audio);
     padded_24_in_32.mutable_pcm_format()->set_bytes_per_sample(4);
-    CodecImpl::EnsureFormatDetailsBridged(&padded_24_in_32);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&padded_24_in_32);
     EXPECT_FALSE(padded_24_in_32.has_domain());
     EXPECT_TRUE(padded_24_in_32.has_pcm_format());
     ExpectFormatDetailsFidlValid(padded_24_in_32);
@@ -905,7 +951,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
         fuchsia::media::AudioChannelId2::FWL,
         fuchsia::media::AudioChannelId2::FWR,
     });
-    CodecImpl::EnsureFormatDetailsBridged(&wide_channels);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&wide_channels);
     EXPECT_FALSE(wide_channels.has_domain());
     ExpectFormatDetailsFidlValid(wide_channels);
 
@@ -921,7 +967,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
           fuchsia::media::AudioChannelId2::FL,
           static_cast<fuchsia::media::AudioChannelId2>(raw_id),
       });
-      CodecImpl::EnsureFormatDetailsBridged(&extended_channel);
+      CodecImpl::EnsureFormatDetailsBridgedForTesting(&extended_channel);
       EXPECT_FALSE(extended_channel.has_domain()) << "raw_id=0x" << std::hex << raw_id;
       EXPECT_TRUE(extended_channel.has_pcm_format()) << "raw_id=0x" << std::hex << raw_id;
       ExpectFormatDetailsFidlValid(extended_channel);
@@ -931,7 +977,7 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     fuchsia::media::FormatDetails seventeen_channels = fidl::Clone(base_audio);
     seventeen_channels.mutable_pcm_format()->set_channel_map(
         std::vector<fuchsia::media::AudioChannelId2>(17, fuchsia::media::AudioChannelId2::SKIP));
-    CodecImpl::EnsureFormatDetailsBridged(&seventeen_channels);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&seventeen_channels);
     EXPECT_FALSE(seventeen_channels.has_domain());
     ExpectFormatDetailsFidlValid(seventeen_channels);
 
@@ -939,22 +985,165 @@ TEST(CodecImplFormatDetailsBridge, ClearsStaleDomainOnV2OnlyMutation) {
     fuchsia::media::FormatDetails float_pcm = fidl::Clone(base_audio);
     float_pcm.mutable_pcm_format()->set_pcm_mode(fuchsia::media::AudioPcmMode2::FLOAT);
     float_pcm.mutable_pcm_format()->set_bits_per_sample(32);
-    CodecImpl::EnsureFormatDetailsBridged(&float_pcm);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&float_pcm);
     EXPECT_FALSE(float_pcm.has_domain());
     ExpectFormatDetailsFidlValid(float_pcm);
 
     // Missing required field clears stale `domain`.
     fuchsia::media::FormatDetails missing_fps = fidl::Clone(base_audio);
     missing_fps.mutable_pcm_format()->clear_frames_per_second();
-    CodecImpl::EnsureFormatDetailsBridged(&missing_fps);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&missing_fps);
     EXPECT_FALSE(missing_fps.has_domain());
     ExpectFormatDetailsFidlValid(missing_fps);
 
     // `bits_per_sample == 0` clears stale `domain`.
     fuchsia::media::FormatDetails zero_bits = fidl::Clone(base_audio);
     zero_bits.mutable_pcm_format()->set_bits_per_sample(0);
-    CodecImpl::EnsureFormatDetailsBridged(&zero_bits);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&zero_bits);
     EXPECT_FALSE(zero_bits.has_domain());
     ExpectFormatDetailsFidlValid(zero_bits);
+  }
+}
+
+TEST(CodecImplFormatDetailsBridge, InputNormalizationMovesAndClearsDomain) {
+  // Crypto: V1 `domain.crypto.encrypted` moves buffers into `encrypted_format` and clears `domain`,
+  // matching an equivalent V2 `FormatDetails` via `fidl::Equals`.
+  {
+    fuchsia::media::FormatDetails v1_crypto;
+    v1_crypto.set_format_details_version_ordinal(1);
+    auto* enc_v1 = &v1_crypto.mutable_domain()->crypto().encrypted();
+    enc_v1->set_scheme("cenc");
+    enc_v1->set_key_id({1, 2, 3, 4});
+    enc_v1->set_init_vector({5, 6, 7, 8});
+    enc_v1->set_subsamples({{.clear_bytes = 16, .encrypted_bytes = 48}});
+    const uint8_t* key_id_ptr = enc_v1->key_id().data();
+    const uint8_t* iv_ptr = enc_v1->init_vector().data();
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v1_crypto);
+    EXPECT_FALSE(v1_crypto.has_domain());
+    ASSERT_TRUE(v1_crypto.has_encrypted_format());
+    EXPECT_EQ(v1_crypto.encrypted_format().key_id().data(), key_id_ptr);
+    EXPECT_EQ(v1_crypto.encrypted_format().init_vector().data(), iv_ptr);
+
+    fuchsia::media::FormatDetails v2_crypto;
+    v2_crypto.set_format_details_version_ordinal(1);
+    auto* enc_v2 = v2_crypto.mutable_encrypted_format();
+    enc_v2->set_scheme("cenc");
+    enc_v2->set_key_id({1, 2, 3, 4});
+    enc_v2->set_init_vector({5, 6, 7, 8});
+    enc_v2->set_subsamples({{.clear_bytes = 16, .encrypted_bytes = 48}});
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v2_crypto);
+    EXPECT_FALSE(v2_crypto.has_domain());
+    ASSERT_TRUE(v2_crypto.has_encrypted_format());
+    EXPECT_TRUE(fidl::Equals(v1_crypto, v2_crypto));
+  }
+
+  // Video and audio: input normalization preserves bidirectional bridging during the multi-repo
+  // encoder soft transition so V1 and V2 callers still compare equal via `fidl::Equals` while
+  // keeping `domain` populated for encoders in petal repos that have not yet rolled.
+  {
+    fuchsia::media::FormatDetails v1_video;
+    v1_video.set_format_details_version_ordinal(2);
+    v1_video.set_mime_type("video/raw");
+    auto& uncompressed = v1_video.mutable_domain()->video().uncompressed();
+    uncompressed.image_format.pixel_format.type = fuchsia::sysmem::PixelFormatType::NV12;
+    uncompressed.image_format.coded_width = 1280;
+    uncompressed.image_format.coded_height = 720;
+    uncompressed.image_format.bytes_per_row = 1280;
+    uncompressed.image_format.display_width = 1280;
+    uncompressed.image_format.display_height = 720;
+    uncompressed.image_format.color_space.type = fuchsia::sysmem::ColorSpaceType::REC709;
+
+    fuchsia::media::FormatDetails v2_video;
+    v2_video.set_format_details_version_ordinal(2);
+    v2_video.set_mime_type("video/raw");
+    auto* img_v2 = v2_video.mutable_image_format();
+    img_v2->set_pixel_format(fuchsia::images2::PixelFormat::NV12);
+    img_v2->set_size({.width = 1280, .height = 720});
+    img_v2->set_valid_size({.width = 1280, .height = 720});
+    img_v2->set_bytes_per_row(1280);
+    img_v2->set_display_rect({.x = 0, .y = 0, .width = 1280, .height = 720});
+    img_v2->set_color_space(fuchsia::images2::ColorSpace::REC709);
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v1_video);
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v2_video);
+    EXPECT_TRUE(v1_video.has_domain());
+    ASSERT_TRUE(v1_video.has_image_format());
+    EXPECT_TRUE(v2_video.has_domain());
+    EXPECT_TRUE(fidl::Equals(v1_video, v2_video));
+  }
+
+  {
+    fuchsia::media::FormatDetails v1_audio;
+    v1_audio.set_format_details_version_ordinal(3);
+    v1_audio.set_mime_type("audio/raw");
+    fuchsia::media::PcmFormat pcm_v1;
+    pcm_v1.pcm_mode = fuchsia::media::AudioPcmMode::LINEAR;
+    pcm_v1.bits_per_sample = 16;
+    pcm_v1.frames_per_second = 48000;
+    pcm_v1.channel_map = {
+        fuchsia::media::AudioChannelId::LF,
+        fuchsia::media::AudioChannelId::RF,
+    };
+    v1_audio.mutable_domain()->audio().uncompressed().set_pcm(std::move(pcm_v1));
+
+    fuchsia::media::FormatDetails v2_audio;
+    v2_audio.set_format_details_version_ordinal(3);
+    v2_audio.set_mime_type("audio/raw");
+    auto* pcm_v2 = v2_audio.mutable_pcm_format();
+    pcm_v2->set_pcm_mode(fuchsia::media::AudioPcmMode2::LINEAR);
+    pcm_v2->set_bits_per_sample(16);
+    pcm_v2->set_frames_per_second(48000);
+    pcm_v2->set_channel_map({
+        fuchsia::media::AudioChannelId2::FL,
+        fuchsia::media::AudioChannelId2::FR,
+    });
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v1_audio);
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&v2_audio);
+    EXPECT_TRUE(v1_audio.has_domain());
+    ASSERT_TRUE(v1_audio.has_pcm_format());
+    EXPECT_TRUE(v2_audio.has_domain());
+    EXPECT_TRUE(fidl::Equals(v1_audio, v2_audio));
+  }
+
+  // Decryptor input with `mime_type` set (and no `encrypted_format` yet, e.g. on CreateDecryptor)
+  // must NOT synthesize `domain.video.compressed`.
+  {
+    fuchsia::media::FormatDetails decryptor_init;
+    decryptor_init.set_format_details_version_ordinal(0);
+    decryptor_init.set_mime_type("video/h264");
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&decryptor_init, /*is_decryptor=*/true);
+    EXPECT_FALSE(decryptor_init.has_domain());
+    EXPECT_FALSE(decryptor_init.has_encrypted_format());
+  }
+
+  // Secure decoder input (`is_decryptor == false`) with `mime_type` + `encrypted_format` (or legacy
+  // `domain.crypto.encrypted`) synthesizes `domain.video.compressed` while keeping
+  // `encrypted_format` populated without cloning into `domain.crypto`.
+  {
+    fuchsia::media::FormatDetails secure_decoder_v2;
+    secure_decoder_v2.set_format_details_version_ordinal(4);
+    secure_decoder_v2.set_mime_type("video/h264");
+    secure_decoder_v2.mutable_encrypted_format()->set_scheme("cenc").set_key_id({1, 2, 3, 4});
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&secure_decoder_v2,
+                                                            /*is_decryptor=*/false);
+    ASSERT_TRUE(secure_decoder_v2.has_encrypted_format());
+    ASSERT_TRUE(secure_decoder_v2.has_domain());
+    ASSERT_TRUE(secure_decoder_v2.domain().is_video());
+    EXPECT_TRUE(secure_decoder_v2.domain().video().is_compressed());
+
+    fuchsia::media::FormatDetails secure_decoder_v1;
+    secure_decoder_v1.set_format_details_version_ordinal(4);
+    secure_decoder_v1.set_mime_type("video/h264");
+    secure_decoder_v1.mutable_domain()->crypto().encrypted().set_scheme("cenc").set_key_id(
+        {1, 2, 3, 4});
+
+    CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(&secure_decoder_v1,
+                                                            /*is_decryptor=*/false);
+    EXPECT_TRUE(fidl::Equals(secure_decoder_v1, secure_decoder_v2));
   }
 }

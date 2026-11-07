@@ -2805,6 +2805,12 @@
     },
     {
         "kind": "table/member",
+        "name": "fuchsia.media/FormatDetails.encrypted_format",
+        "ordinal": "11",
+        "type": "fuchsia.media/EncryptedFormat"
+    },
+    {
+        "kind": "table/member",
         "name": "fuchsia.media/FormatDetails.format_details_version_ordinal",
         "ordinal": "1",
         "type": "uint64"

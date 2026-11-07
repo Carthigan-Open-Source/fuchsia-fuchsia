@@ -139,6 +139,8 @@ std::optional<CodecPort> CodecPortFromFidlPort(fuchsia::media::Port port) {
   }
 }
 
+void NormalizeInputFormatDetails(fuchsia::media::FormatDetails* format_details, bool is_decryptor);
+
 CodecImpl::StreamProcessorParams EnsureInitialInputFormatDetailsVersionOrdinal(
     CodecImpl::StreamProcessorParams params) {
   fuchsia::media::FormatDetails* input_details =
@@ -146,7 +148,8 @@ CodecImpl::StreamProcessorParams EnsureInitialInputFormatDetailsVersionOrdinal(
   if (!input_details->has_format_details_version_ordinal()) {
     input_details->set_format_details_version_ordinal(0);
   }
-  CodecImpl::EnsureFormatDetailsBridged(input_details);
+  const bool is_decryptor = std::holds_alternative<fuchsia::media::drm::DecryptorParams>(params);
+  NormalizeInputFormatDetails(input_details, is_decryptor);
   return params;
 }
 
@@ -670,7 +673,107 @@ void EnsurePcmFormatBridged(fuchsia::media::FormatDetails* format_details) {
   }
 }
 
+void EnsureEncryptedFormatBridged(fuchsia::media::FormatDetails* format_details) {
+  // Treat `encrypted_format` as authoritative when present (either when `domain` is unset or when
+  // `domain` already holds `crypto.encrypted` that may be stale after mutating `encrypted_format`).
+  if (format_details->has_encrypted_format() &&
+      (!format_details->has_domain() || (format_details->domain().is_crypto() &&
+                                         format_details->domain().crypto().is_encrypted()))) {
+    format_details->mutable_domain()->crypto().set_encrypted(
+        fidl::Clone(format_details->encrypted_format()));
+    return;
+  }
+
+  // Crypto encrypted: legacy `domain.crypto.encrypted` -> `encrypted_format`.
+  if (!format_details->has_encrypted_format() && format_details->has_domain() &&
+      format_details->domain().is_crypto() && format_details->domain().crypto().is_encrypted()) {
+    format_details->set_encrypted_format(
+        fidl::Clone(format_details->domain().crypto().encrypted()));
+  }
+}
+
+void SynthesizeCompressedDomainFromMimeType(fuchsia::media::FormatDetails* format_details) {
+  if (!format_details->has_mime_type()) {
+    return;
+  }
+  const std::string& mime = format_details->mime_type();
+  if (mime.starts_with("video/") && mime != "video/raw") {
+    fuchsia::media::VideoCompressedFormat compressed;
+    compressed.set_temp_field_todo_remove(0);
+    format_details->mutable_domain()->video().set_compressed(std::move(compressed));
+  } else if (mime == "audio/aac" || mime == "audio/aac-adts" || mime == "audio/aac-latm") {
+    format_details->mutable_domain()->audio().compressed().set_aac(
+        fuchsia::media::AudioCompressedFormatAac());
+  } else if (mime == "audio/sbc" || mime == "audio/msbc") {
+    format_details->mutable_domain()->audio().compressed().set_sbc(
+        fuchsia::media::AudioCompressedFormatSbc());
+  } else if (mime == "audio/cvsd") {
+    format_details->mutable_domain()->audio().compressed().set_cvsd(
+        fuchsia::media::AudioCompressedFormatCvsd());
+  } else if (mime == "audio/lc3") {
+    format_details->mutable_domain()->audio().compressed().set_lc3(
+        fuchsia::media::AudioCompressedFormatLc3());
+  }
+}
+
+void NormalizeInputFormatDetails(fuchsia::media::FormatDetails* format_details, bool is_decryptor) {
+  if (!format_details) {
+    return;
+  }
+
+  // All DecryptorAdapter implementations (in-tree and in vendor repos) inherit
+  // DecryptorAdapter::CoreCodecQueueInputFormatDetails in codec_impl, which reads
+  // `encrypted_format` directly. Normalize per-packet encrypted input unidirectionally (moving
+  // `key_id`, `init_vector`, and `subsamples` without cloning) and clear `domain.crypto` so V1 and
+  // V2 callers compare equal in `QueueInputFormatDetails` without per-packet heap copies.
+  if (format_details->has_encrypted_format()) {
+    if (format_details->has_domain() && format_details->domain().is_crypto()) {
+      format_details->clear_domain();
+    }
+  } else if (format_details->has_domain() && format_details->domain().is_crypto()) {
+    if (format_details->domain().crypto().is_encrypted()) {
+      format_details->set_encrypted_format(
+          std::move(format_details->mutable_domain()->crypto().encrypted()));
+    }
+    format_details->clear_domain();
+  }
+
+  if (is_decryptor) {
+    // Never synthesize compressed video/audio `domain` markers from `mime_type` on a decryptor.
+    return;
+  }
+
+  // Video and audio encoders/decoders across repositories (e.g. //vendor/amlogic/drivers during the
+  // cross-repo soft transition, as well as earlier CLs in this series) still inspect `domain`
+  // until all petals have rolled, so keep bidirectional bridging for video/audio input formats, and
+  // synthesize compressed `domain` from `mime_type` even on encrypted input to a secure decoder.
+  EnsureVideoFormatBridged(format_details);
+  EnsurePcmFormatBridged(format_details);
+  if (!format_details->has_domain() && !format_details->has_image_format() &&
+      !format_details->has_pcm_format()) {
+    SynthesizeCompressedDomainFromMimeType(format_details);
+  }
+}
+
 }  // namespace
+
+// static
+void CodecImpl::EnsureInputFormatDetailsNormalizedForTesting(
+    fuchsia::media::FormatDetails* format_details, bool is_decryptor) {
+  EnsureInputFormatDetailsNormalized(format_details, is_decryptor);
+}
+
+// static
+void CodecImpl::EnsureFormatDetailsBridgedForTesting(
+    fuchsia::media::FormatDetails* format_details) {
+  EnsureFormatDetailsBridged(format_details);
+}
+
+// static
+void CodecImpl::EnsureInputFormatDetailsNormalized(fuchsia::media::FormatDetails* format_details,
+                                                   bool is_decryptor) {
+  NormalizeInputFormatDetails(format_details, is_decryptor);
+}
 
 // static
 void CodecImpl::EnsureFormatDetailsBridged(fuchsia::media::FormatDetails* format_details) {
@@ -680,29 +783,13 @@ void CodecImpl::EnsureFormatDetailsBridged(fuchsia::media::FormatDetails* format
 
   EnsureVideoFormatBridged(format_details);
   EnsurePcmFormatBridged(format_details);
+  EnsureEncryptedFormatBridged(format_details);
 
   // Synthesize legacy compressed `domain` marker from `mime_type` when neither `domain` nor any
-  // uncompressed format table is set.
+  // uncompressed/encrypted format table is set.
   if (!format_details->has_domain() && !format_details->has_image_format() &&
-      !format_details->has_pcm_format() && format_details->has_mime_type()) {
-    const std::string& mime = format_details->mime_type();
-    if (mime.starts_with("video/") && mime != "video/raw") {
-      fuchsia::media::VideoCompressedFormat compressed;
-      compressed.set_temp_field_todo_remove(0);
-      format_details->mutable_domain()->video().set_compressed(std::move(compressed));
-    } else if (mime == "audio/aac" || mime == "audio/aac-adts" || mime == "audio/aac-latm") {
-      format_details->mutable_domain()->audio().compressed().set_aac(
-          fuchsia::media::AudioCompressedFormatAac());
-    } else if (mime == "audio/sbc" || mime == "audio/msbc") {
-      format_details->mutable_domain()->audio().compressed().set_sbc(
-          fuchsia::media::AudioCompressedFormatSbc());
-    } else if (mime == "audio/cvsd") {
-      format_details->mutable_domain()->audio().compressed().set_cvsd(
-          fuchsia::media::AudioCompressedFormatCvsd());
-    } else if (mime == "audio/lc3") {
-      format_details->mutable_domain()->audio().compressed().set_lc3(
-          fuchsia::media::AudioCompressedFormatLc3());
-    }
+      !format_details->has_pcm_format() && !format_details->has_encrypted_format()) {
+    SynthesizeCompressedDomainFromMimeType(format_details);
   }
 }
 
@@ -1684,7 +1771,12 @@ void CodecImpl::QueueInputFormatDetails_StreamControl(
     uint64_t stream_lifetime_ordinal, fuchsia::media::FormatDetails format_details) {
   ZX_DEBUG_ASSERT(IsStreamControl());
 
-  EnsureFormatDetailsBridged(&format_details);
+  EnsureInputFormatDetailsNormalized(&format_details, IsDecryptor());
+  // Declare `old_format_details` and `new_format_details` before `ScopedLock` so heap allocation
+  // and destruction happen outside `lock_`.
+  std::unique_ptr<fuchsia::media::FormatDetails> old_format_details;
+  auto new_format_details =
+      std::make_unique<fuchsia::media::FormatDetails>(std::move(format_details));
 
   ScopedLock lock(lock_);
   if (IsStoppingLocked()) {
@@ -1722,7 +1814,7 @@ void CodecImpl::QueueInputFormatDetails_StreamControl(
                                                             ? stream_->input_format_details()
                                                             : initial_input_format_details_;
   ZX_DEBUG_ASSERT(current_format && current_format->has_format_details_version_ordinal());
-  uint64_t new_ordinal = format_details.format_details_version_ordinal();
+  uint64_t new_ordinal = new_format_details->format_details_version_ordinal();
   uint64_t last_ordinal = current_format->format_details_version_ordinal();
   if (new_ordinal < last_ordinal) {
     LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_ClientProtocolError);
@@ -1732,23 +1824,21 @@ void CodecImpl::QueueInputFormatDetails_StreamControl(
         new_ordinal, last_ordinal);
     return;
   }
-  if (new_ordinal == last_ordinal && !fidl::Equals(format_details, *current_format)) {
+  if (new_ordinal == last_ordinal &&
+      !stream_->input_format_details_same_version_different_content_complained_ &&
+      !fidl::Equals(*new_format_details, *current_format)) {
     // TODO(b/568171550): Switch to FailLocked(...) once clients are updated.
     // Complain (at most once per stream) if the input format changes without increasing
     // input_format_details_version_ordinal. We may switch this to strict enforcement in future.
-    if (!stream_->input_format_details_same_version_different_content_complained_) {
-      stream_->input_format_details_same_version_different_content_complained_ = true;
-      LogEvent(
-          media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_ClientProtocolError);
-      LOG(ERROR,
-          "client QueueInputFormatDetails(): version ordinal %lu is the same as "
-          "previous version ordinal %lu, but the content is different.",
-          new_ordinal, last_ordinal);
-    }
+    stream_->input_format_details_same_version_different_content_complained_ = true;
+    LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_ClientProtocolError);
+    LOG(ERROR,
+        "client QueueInputFormatDetails(): version ordinal %lu is the same as "
+        "previous version ordinal %lu, but the content is different.",
+        new_ordinal, last_ordinal);
   }
 
-  stream_->SetInputFormatDetails(
-      std::make_unique<fuchsia::media::FormatDetails>(std::move(format_details)));
+  old_format_details = stream_->SetInputFormatDetails(std::move(new_format_details));
   // SetOobConfigPending(true) to ensure oob_config_pending() is true.
   //
   // This call is needed only to properly handle a call to
@@ -8186,10 +8276,10 @@ CodecImpl::Stream::~Stream() {
   VLOGF("~Stream() stream_lifetime_ordinal: %lu", stream_lifetime_ordinal_);
 }
 
-void CodecImpl::Stream::SetInputFormatDetails(
+std::unique_ptr<fuchsia::media::FormatDetails> CodecImpl::Stream::SetInputFormatDetails(
     std::unique_ptr<fuchsia::media::FormatDetails> input_format_details) {
   // This is allowed to happen multiple times per stream.
-  input_format_details_ = std::move(input_format_details);
+  return std::exchange(input_format_details_, std::move(input_format_details));
 }
 
 const fuchsia::media::FormatDetails* CodecImpl::Stream::input_format_details() {
@@ -8598,10 +8688,11 @@ fuchsia::media::StreamOutputFormat CodecImpl::CoreCodecGetOutputFormat(
   ZX_DEBUG_ASSERT(format.format_details().has_format_details_version_ordinal());
   ZX_DEBUG_ASSERT(format.format_details().format_details_version_ordinal() ==
                   new_output_format_details_version_ordinal);
-  EnsureFormatDetailsBridged(format.mutable_format_details());
-  if (IsDecryptor() && !format.format_details().has_domain()) {
+  if (IsDecryptor() && !format.format_details().has_domain() &&
+      !format.format_details().has_encrypted_format()) {
     format.mutable_format_details()->mutable_domain()->crypto().decrypted();
   }
+  EnsureFormatDetailsBridged(format.mutable_format_details());
   return format;
 }
 

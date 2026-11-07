@@ -406,12 +406,22 @@ class CodecImpl final : public fuchsia::media::StreamProcessor,
   uint64_t GetSharedFidlForStreamWaitCountForTesting() __TA_EXCLUDES(lock_);
   void WaitForSharedFidlForStreamWaitCountForTesting(uint64_t expected_count) __TA_EXCLUDES(lock_);
 
-  // Populates both new top-level FormatDetails fields (`image_format`, `pcm_format`) and legacy
-  // `domain` fields when either representation is provided, treating the top-level fields as
-  // authoritative when both are present.
-  static void EnsureFormatDetailsBridged(fuchsia::media::FormatDetails* format_details);
+  static void EnsureInputFormatDetailsNormalizedForTesting(
+      fuchsia::media::FormatDetails* format_details, bool is_decryptor = false);
+  static void EnsureFormatDetailsBridgedForTesting(fuchsia::media::FormatDetails* format_details);
 
  private:
+  // Normalizes input FormatDetails: moves legacy `domain.crypto.encrypted` into `encrypted_format`
+  // without cloning per-packet buffers and clears `domain.crypto`; for non-decryptors (decoders,
+  // secure decoders, and encoders), bridges video/audio bidirectionally while cross-repo encoders
+  // complete the soft transition and synthesizes compressed `domain` from `mime_type` when needed.
+  static void EnsureInputFormatDetailsNormalized(fuchsia::media::FormatDetails* format_details,
+                                                 bool is_decryptor);
+
+  // Populates both new top-level FormatDetails fields (`image_format`, `pcm_format`,
+  // `encrypted_format`) and legacy `domain` fields when either representation is provided,
+  // treating the top-level fields as authoritative when both are present.
+  static void EnsureFormatDetailsBridged(fuchsia::media::FormatDetails* format_details);
   class AddingBuffer;
 
   using BuffersByIndex = std::unordered_map<uint32_t, std::unique_ptr<CodecBuffer>>;
@@ -625,8 +635,10 @@ class CodecImpl final : public fuchsia::media::StreamProcessor,
     // These mutations occur in StreamControl ordering domain:
     ~Stream();
     // This can be called 0-N times for a given stream, and each call replaces
-    // any previously-set details.
-    void SetInputFormatDetails(std::unique_ptr<fuchsia::media::FormatDetails> input_format_details);
+    // any previously-set details (returning the previous details so the caller
+    // can destroy them outside lock_).
+    std::unique_ptr<fuchsia::media::FormatDetails> SetInputFormatDetails(
+        std::unique_ptr<fuchsia::media::FormatDetails> input_format_details);
     // Can be nullptr if no per-stream details have been set, in which case the
     // caller should look at CodecImpl::initial_input_format_details_
     // instead.  The returned pointer is only valid up until the next call to to

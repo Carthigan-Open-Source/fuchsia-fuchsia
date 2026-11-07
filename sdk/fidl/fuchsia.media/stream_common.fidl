@@ -598,11 +598,10 @@ type EncryptedFormat = table {
     5: pattern EncryptionPattern;
 };
 
-/// DecryptedFormat
-///
-/// This describes the format of the decrypted content. It is required to be
-/// sent by the StreamProcessor server prior to the delivery of output packets.
-/// Currently, there is no additional format details for decrypted output.
+/// Legacy decrypted content format marker (`domain.crypto.decrypted`).
+/// Prefer omitting both `encrypted_format` and `domain` on decrypted output
+/// `FormatDetails` (sent by the `StreamProcessor` server prior to delivering
+/// output packets, with no additional crypto format details).
 type DecryptedFormat = table {
     // TODO(https://fxbug.dev/42160640): Empty tables cause dart analysis error. Remove this
     // unused field once the issue is resolved.
@@ -953,6 +952,8 @@ type FormatDetails = table {
     /// Deprecated in favor of top-level fields on `FormatDetails`:
     /// * Uncompressed video: `image_format`.
     /// * Uncompressed PCM audio: `pcm_format`.
+    /// * Encrypted input: `encrypted_format` (decrypted output omits both
+    ///   `encrypted_format` and `domain`).
     /// * Compressed decoder input: `mime_type` and `oob_bytes` (with `domain`
     ///   left unset).
     /// * Compressed encoder input / output: `mime_type` and `encoder_settings`
@@ -1044,4 +1045,13 @@ type FormatDetails = table {
     /// over `domain.audio.uncompressed.pcm` if both are set.
     @available(added=NEXT)
     10: pcm_format PcmFormat2;
+
+    /// Encrypted stream format parameters (for decryptor or secure decoder
+    /// input).
+    ///
+    /// Replaces `domain.crypto.encrypted` (`EncryptedFormat`). Takes precedence
+    /// over `domain.crypto.encrypted` if both are set. Decrypted output omits
+    /// this field (and `domain`).
+    @available(added=NEXT)
+    11: encrypted_format EncryptedFormat;
 };
