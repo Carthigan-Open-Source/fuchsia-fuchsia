@@ -82,7 +82,7 @@ void UpdateSha256(SHA256_CTX* ctx, T field) {
   }
 }
 
-void SHA256_Update_AudioParameters(SHA256_CTX* sha256_ctx, const fuchsia::media::PcmFormat& pcm);
+void SHA256_Update_AudioParameters(SHA256_CTX* sha256_ctx, const fuchsia::media::PcmFormat2& pcm);
 
 void SHA256_Update_VideoParameters(SHA256_CTX* sha256_ctx,
                                    const fuchsia::media::VideoUncompressedFormat& video);

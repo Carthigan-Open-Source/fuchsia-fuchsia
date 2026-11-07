@@ -46,6 +46,7 @@ cc_test_executable("codec_adapter_lc3_test_bin") {
     ":test_fake_codec_adapter_events",
     "//src/lib/fxl/test:gtest_main",
     "//src/media/codec/codecs/sw/lc3:codec_adapter_lc3",
+    "//src/media/lib/codec_impl",
   ]
 }
 
