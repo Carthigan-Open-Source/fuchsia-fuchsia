@@ -1613,7 +1613,7 @@ zx_status_t CodecAdapterVp9::InitializeFrames(uint32_t min_frame_count, uint32_t
     // TODO(dustingreen): This may be unnecessary / redundant.
     events_->onCoreCodecOutputFormatChange();
     shared_fidl_sequence_closure_queue_->Enqueue([this] {
-      // We have to run this on the shared fidl thread since that's what CodecImpl is using to
+      // We have to run this on the shared fidl sequence since that's what CodecImpl is using to
       // process RecycleOutputPacket(); we need to avoid this running concurrently with
       // CoreCodecRecycleOutputPacket().
       MidStreamOutputBufferConfigInternal(false);
