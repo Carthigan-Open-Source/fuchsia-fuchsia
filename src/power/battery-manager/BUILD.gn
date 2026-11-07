@@ -32,7 +32,6 @@ battery_manager_deps = [
   "//src/lib/fuchsia",
   "//src/lib/fuchsia-async",
   "//src/lib/fuchsia-component",
-  "//src/lib/fuchsia-runtime",
   "//src/power/lib/election",
   "//src/power/lib/governor",
   "//third_party/rust_crates:anyhow",

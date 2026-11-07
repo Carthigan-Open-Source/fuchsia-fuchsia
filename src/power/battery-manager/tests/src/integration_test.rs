@@ -145,7 +145,8 @@ async fn test_simulator() -> Result<()> {
     battery_mgr.watch(watcher_client)?;
 
     // Wait for the initial update from DTR driver first
-    let (_info, mut watcher_stream) = wait_for_battery_info(watcher_stream).await?;
+    let (initial_info, mut watcher_stream) = wait_for_battery_info(watcher_stream).await?;
+    assert_default_battery_info(&initial_info);
 
     // Now disconnect real battery to trigger simulation mode
     simulator.disconnect_real_battery()?;
@@ -155,6 +156,30 @@ async fn test_simulator() -> Result<()> {
         watcher_stream.next().await
     {
         responder.send()?;
+    }
+
+    // Setting only the simulated battery percentage should preserve existing real driver fields
+    // while updating level_percent and level_status.
+    simulator.set_battery_percentage(77.0)?;
+    loop {
+        if let Some(Ok(fpower::BatteryInfoWatcherRequest::OnChangeBatteryInfo {
+            info,
+            responder,
+            ..
+        })) = watcher_stream.next().await
+        {
+            responder.send()?;
+            if info.level_percent == Some(77.0) {
+                assert_eq!(info.level_status, Some(fpower::LevelStatus::Warning));
+                assert_eq!(info.charge_status, initial_info.charge_status);
+                assert_eq!(info.charge_source, initial_info.charge_source);
+                assert_eq!(info.present_voltage_mv, initial_info.present_voltage_mv);
+                assert_eq!(info.remaining_charge_uah, initial_info.remaining_charge_uah);
+                break;
+            }
+        } else {
+            panic!("Watcher stream ended before receiving simulated 77% update");
+        }
     }
 
     // Now push simulated updates
@@ -177,6 +202,27 @@ async fn test_simulator() -> Result<()> {
             }
         } else {
             panic!("Watcher stream ended before receiving expected simulated updates");
+        }
+    }
+
+    // Reconnecting the real battery should restore the real driver's BatteryInfo.
+    simulator.reconnect_real_battery()?;
+    loop {
+        if let Some(Ok(fpower::BatteryInfoWatcherRequest::OnChangeBatteryInfo {
+            info,
+            responder,
+            ..
+        })) = watcher_stream.next().await
+        {
+            responder.send()?;
+            if info.level_percent == initial_info.level_percent
+                && info.charge_status == initial_info.charge_status
+            {
+                assert_default_battery_info(&info);
+                break;
+            }
+        } else {
+            panic!("Watcher stream ended before receiving reconnected real battery info");
         }
     }
     Ok(())

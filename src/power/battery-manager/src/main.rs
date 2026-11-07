@@ -374,7 +374,7 @@ async fn main() -> Result<(), Error> {
     ));
 
     let battery_simulator = Arc::new(SimulatedBatteryInfoSource::new(
-        battery_manager.get_battery_info_copy(),
+        fpower::BatteryInfo::default(),
         Arc::downgrade(&battery_manager) as Weak<dyn BatterySimulationStateObserver>,
     ));
 
@@ -405,7 +405,7 @@ async fn main() -> Result<(), Error> {
                 IncomingService::BatterySimulator(stream) => {
                     let res = stream
                         .err_into()
-                        .try_for_each_concurrent(None, |request| {
+                        .try_for_each(|request| {
                             let battery_simulator = battery_simulator.clone();
                             let battery_manager = battery_manager.clone();
                             async move {
@@ -413,11 +413,11 @@ async fn main() -> Result<(), Error> {
                                     spower::BatterySimulatorRequest::DisconnectRealBattery {
                                         ..
                                     } => {
+                                        // Start simulation with an all-`None` override table so
+                                        // only fields explicitly set via subsequent simulator
+                                        // calls override the live `BatteryInfo`.
                                         battery_simulator
-                                            .update_simulation(
-                                                true,
-                                                battery_manager.get_battery_info_copy(),
-                                            )
+                                            .update_simulation(true, fpower::BatteryInfo::default())
                                             .await?;
                                     }
                                     spower::BatterySimulatorRequest::ReconnectRealBattery {
@@ -426,7 +426,7 @@ async fn main() -> Result<(), Error> {
                                         battery_simulator
                                             .update_simulation(
                                                 false,
-                                                battery_manager.get_battery_info_copy(),
+                                                fpower::BatteryInfo::default(),
                                             )
                                             .await?;
                                     }
