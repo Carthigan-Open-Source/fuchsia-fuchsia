@@ -30,6 +30,10 @@ from mobly import signals
 _DEVICE_NAME = "fuchsia-mock-device"
 _SERIAL_NUMBER = "12345678"
 
+# Arbitrary ports for `adb forward` / `adb reverse` tests.
+_HOST_PORT = 15000
+_DEVICE_PORT = 25000
+
 
 # pylint: disable=protected-access
 class AdbTests(unittest.TestCase):
@@ -1731,6 +1735,70 @@ class AdbTests(unittest.TestCase):
             timeout=None,
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
+
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_forward_passes_no_rebind(self, mock_run: mock.Mock) -> None:
+        """Test forward passes --no-rebind when creating a binding."""
+        args = [f"tcp:{_HOST_PORT}", f"tcp:{_DEVICE_PORT}"]
+
+        self.adb_obj.forward(args, timeout=5.0)
+
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["forward", "--no-rebind", *args],
+            timeout=5.0,
+            attempts=adb._DEFAULT_RUN_ATTEMPTS,
+        )
+
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_forward_omits_no_rebind(self, mock_run: mock.Mock) -> None:
+        """Test forward omits --no-rebind for option-only invocations."""
+        for args in (
+            ["--list"],
+            ["--remove", f"tcp:{_HOST_PORT}"],
+            ["--remove-all"],
+        ):
+            with self.subTest(args=args):
+                mock_run.reset_mock()
+                self.adb_obj.forward(args)
+                mock_run.assert_called_once_with(
+                    self.adb_obj,
+                    ["forward", *args],
+                    timeout=None,
+                    attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                )
+
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_reverse(self, mock_run: mock.Mock) -> None:
+        """Test reverse runs `adb reverse` with the given args."""
+        args = [f"tcp:{_DEVICE_PORT}", f"tcp:{_HOST_PORT}"]
+
+        self.adb_obj.reverse(args, timeout=5.0)
+
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["reverse", *args],
+            timeout=5.0,
+            attempts=adb._DEFAULT_RUN_ATTEMPTS,
+        )
+
+    def test_forward_and_reverse_hold_port_lock(self) -> None:
+        """Test forward and reverse hold _ADB_PORT_LOCK while running."""
+        lock_states: list[bool] = []
+
+        def _record_lock_state(*args: Any, **kwargs: Any) -> str:
+            lock_states.append(adb._ADB_PORT_LOCK.locked())
+            return ""
+
+        args = [f"tcp:{_HOST_PORT}", f"tcp:{_DEVICE_PORT}"]
+        with mock.patch.object(
+            adb.Adb, "run", autospec=True, side_effect=_record_lock_state
+        ):
+            self.adb_obj.forward(args)
+            self.adb_obj.reverse(args)
+
+        self.assertEqual(lock_states, [True, True])
+        self.assertFalse(adb._ADB_PORT_LOCK.locked())
 
     @mock.patch.object(
         host_shell,

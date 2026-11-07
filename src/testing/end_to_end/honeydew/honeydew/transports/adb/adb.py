@@ -38,6 +38,12 @@ _TCP_RECONNECT_TIMEOUT_SECS: float = 30.0
 
 _DEFAULT_RUN_ATTEMPTS: int = 3
 
+# Serializes `adb forward` and `adb reverse` calls across all Adb instances in
+# this process. The ADB server has known concurrency issues when it creates or
+# removes socket bindings from several threads at once (matches Mobly's
+# `ADB_PORT_LOCK`).
+_ADB_PORT_LOCK: threading.Lock = threading.Lock()
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
@@ -1312,6 +1318,89 @@ class Adb:
             self._device_name,
         )
         return value
+
+    def forward(
+        self,
+        args: list[str],
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> str:
+        """Runs `adb forward <args>` while holding a process-wide port lock.
+
+        `adb forward <local> <remote>` silently replaces an existing binding on
+        the same local socket. To prevent this, this method passes
+        `--no-rebind` when creating a binding, so that ADB rejects such a
+        rebind.
+
+        Usage:
+        ```
+        adb.forward(["tcp:8080", "tcp:80"])
+        adb.forward(["--remove", "tcp:8080"])
+        ```
+
+        Args:
+            args: Arguments to `adb forward`, e.g. ["tcp:8080", "tcp:80"],
+                ["--remove", "tcp:8080"] or ["--list"].
+            timeout: Maximum amount of time in seconds to wait for the command to finish.
+            attempts: Maximum number of attempts to run the command. Defaults to the
+                instance's configured default attempts.
+
+        Returns:
+            The output of the `adb forward` command.
+
+        Raises:
+            AdbCommandError: If the command fails, including when the local
+                socket is already bound.
+            AdbTimeoutError: If the command times out.
+        """
+        attempts = self._attempts if attempts is None else attempts
+        forward_args = list(args)
+        # `--no-rebind` only applies when creating a binding, not to options
+        # such as `--list`, `--remove` or `--remove-all`.
+        if args and not args[0].startswith("-"):
+            forward_args.insert(0, "--no-rebind")
+        with _ADB_PORT_LOCK:
+            return self.run(
+                ["forward", *forward_args],
+                timeout=timeout,
+                attempts=attempts,
+            )
+
+    def reverse(
+        self,
+        args: list[str],
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> str:
+        """Runs `adb reverse <args>` while holding a process-wide port lock.
+
+        Usage:
+        ```
+        adb.reverse(["tcp:8080", "tcp:80"])
+        adb.reverse(["--remove-all"])
+        ```
+
+        Args:
+            args: Arguments to `adb reverse`, e.g. ["tcp:8080", "tcp:80"],
+                ["--remove", "tcp:8080"] or ["--list"].
+            timeout: Maximum amount of time in seconds to wait for the command to finish.
+            attempts: Maximum number of attempts to run the command. Defaults to the
+                instance's configured default attempts.
+
+        Returns:
+            The output of the `adb reverse` command.
+
+        Raises:
+            AdbCommandError: If the command fails.
+            AdbTimeoutError: If the command times out.
+        """
+        attempts = self._attempts if attempts is None else attempts
+        with _ADB_PORT_LOCK:
+            return self.run(
+                ["reverse", *args],
+                timeout=timeout,
+                attempts=attempts,
+            )
 
     def close(self) -> None:
         """Cleans up the ADB transport.
