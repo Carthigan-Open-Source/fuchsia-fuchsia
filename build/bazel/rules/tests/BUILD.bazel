@@ -115,6 +115,7 @@ filegroup(
         "//src/lib/testing/expectation/rules/tests:quick_build_only_tests",
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
+        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host
@@ -170,6 +171,7 @@ filegroup(
 
         # Build tests for libraries that support next-generation FIDL bindings for Rust.
         "//src/lib/fidl/rust_next:tests",
+        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
@@ -206,6 +208,9 @@ filegroup(
         # Compile, generate the atom, and run compatibility tests for all FIDL
         # libraries in all categories.
         "//sdk/fidl:compatibility_tests",
+
+        # FIDL microbenchmark packages.
+        "//src/tests/benchmarks/fidl:build_only_tests",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host

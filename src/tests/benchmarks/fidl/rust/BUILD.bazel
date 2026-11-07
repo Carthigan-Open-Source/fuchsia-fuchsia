@@ -137,7 +137,6 @@ fx_component(
     name = "benchmark",
     testonly = True,
     compiled_manifest = ":benchmark_manifest",
-    component_name = "benchmark",
     visibility = ["//visibility:private"],
     deps = [":rust_fidl_microbenchmarks_bin_packaged"],
 )

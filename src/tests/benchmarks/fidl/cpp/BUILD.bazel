@@ -100,7 +100,6 @@ fx_component(
     name = "benchmark",
     testonly = True,
     compiled_manifest = ":benchmark_manifest",
-    component_name = "benchmark",
     visibility = ["//visibility:private"],
     deps = [":bin_packaged"],
 )
