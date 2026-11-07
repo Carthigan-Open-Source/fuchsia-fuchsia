@@ -316,9 +316,9 @@ re-uploading).
       `test_suite(name = "tests" | "host_tests", tests = [":<test_target>",
       ...], ...)` as the first target in `BUILD.bazel` (always listing explicit
       test targets in `tests = [...]`, never `tests = []` or omitting `tests`,
-      with `# @bazel2gn:skip` in dual-build packages and package-private
-      individual `*_test` targets) and wires `"//<pkg>:tests"` or
-      `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`. If
+      without `# @bazel2gn:skip` (`bazel2gn` ignores `test_suite()`), and with
+      package-private individual `*_test` targets) and wires `"//<pkg>:tests"`
+      or `"//<pkg>:host_tests"` into the area's aggregation `test_suite()`. If
       modifying an existing `test_suite()` that had an empty (or omitted)
       `tests` attribute, add all existing test targets in the package to `tests
       = [...]` in addition to any targets being added (or in the case of

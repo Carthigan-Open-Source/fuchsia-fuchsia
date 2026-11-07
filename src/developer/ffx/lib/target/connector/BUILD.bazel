@@ -8,8 +8,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Test suites have no GN equivalent.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [],  # Include all tests in the package.

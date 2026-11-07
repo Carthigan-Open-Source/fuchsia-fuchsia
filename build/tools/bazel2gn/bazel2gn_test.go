@@ -121,18 +121,15 @@ go_test("bazel2gn_tests") {
 			name: "Test suite",
 			bazel: `test_suite(
 	name = "tests",
+	tags = ["manual"],
+	target_compatible_with = ["@platforms//os:fuchsia"],
 	tests = [
 		"//tools/check-licenses/directory:directory_test",
 		"//tools/check-licenses/file:file_test",
 	],
+	visibility = ["//tools:__pkg__"],
 )`,
-			wantGN: `group("tests") {
-	deps = [
-		"//tools/check-licenses/directory:directory_test",
-		"//tools/check-licenses/file:file_test",
-	]
-	testonly = true
-}`,
+			wantGN: "",
 		},
 		{
 			name: "Stamp group",
@@ -3604,6 +3601,14 @@ package(default_applicable_licenses = ["//:license"])`,
 			name: "raw_attribute on no-op rule without GN equivalent",
 			bazel: `# @bazel2gn:raw_attribute:output_name = "foo"
 exports_files(["foo.txt"])`,
+		},
+		{
+			name: "raw_attribute on test_suite",
+			bazel: `# @bazel2gn:raw_attribute:data_deps = []
+test_suite(
+	name = "tests",
+	tests = [":foo_test"],
+)`,
 		},
 		{
 			name: "empty line between raw_attribute and target",

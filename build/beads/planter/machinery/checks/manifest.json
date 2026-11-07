@@ -106,7 +106,7 @@
         },
         {
             "name": "test_suite_layout",
-            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite, missing_bazel2gn_skip_on_test_suite).",
+            "description": "Enforces two-tier Bazel test_suite() and GN bazel_test_suite() layout, explicit tests = [...] lists, and human review when expanding an existing empty test_suite() (per_package_bazel_test_suite, bazel_test_suite_only_build_gn, nested_test_suite, implicit_test_suite, expanded_empty_test_suite).",
             "script_file": "test_suite_layout.sh",
             "enabled": true
         },

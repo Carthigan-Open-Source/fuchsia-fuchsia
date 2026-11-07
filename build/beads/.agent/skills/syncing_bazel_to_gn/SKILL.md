@@ -41,10 +41,11 @@ the Bazel targets to GN:
     opt-out cases in that doc applies (the target under test in `BUILD.bazel` is
     itself skipped, `bazel2gn` cannot translate that specific rule/attribute, or
     a code owner opted the test out with a comment), keep the generated GN test
-    copies wired into `group("tests")`, and expose the Bazel tests via a `#
-    @bazel2gn:skip`-annotated `test_suite(name = "tests" | "host_tests")` wired
-    into the area's aggregation `test_suite()` (instead of adding a per-package
-    `bazel_test_suite("bazel_tests")` in `BUILD.gn`).
+    copies wired into `group("tests")`, and expose the Bazel tests via a
+    `test_suite(name = "tests" | "host_tests")` wired into the area's
+    aggregation `test_suite()` (instead of adding a per-package
+    `bazel_test_suite("bazel_tests")` in `BUILD.gn`). `bazel2gn` ignores
+    `test_suite()`, so don't put `# @bazel2gn:skip` on it.
 
 3.  **Verify:**
 

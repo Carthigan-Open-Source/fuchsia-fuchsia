@@ -12,9 +12,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Bazel-only test aggregation; the GN copy of the test is
-# fuchsia_unittest_package("tests") in BUILD.gn.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":storage-ext4-parser-tests"],

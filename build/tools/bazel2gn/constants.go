@@ -152,7 +152,6 @@ var bazelRuleToGNTemplate = map[string]string{
 	"linux_resource":      "linux_resource",
 	"metrics_registry":    "metrics_registry",
 	"package":             "package",
-	"test_suite":          "group",
 	"stamp_group":         "group",
 
 	// `exports_files()` is a concept specific to Bazel, so there is no need to convert it.
@@ -170,6 +169,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_test_component":                   noGNEquivalent,
 	"fx_test_component_with_expectations": noGNEquivalent,
 	"fx_unittest_component":               noGNEquivalent,
+	"test_suite":                          noGNEquivalent,
 
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
@@ -585,9 +585,6 @@ var attrMapsByRules = map[string]map[string]string{
 	"metrics_registry": {
 		"global_registry": "global",
 	},
-	"test_suite": {
-		"tests": "deps",
-	},
 }
 
 var extraGnExpressionByRules = map[string][]string{
@@ -597,7 +594,6 @@ var extraGnExpressionByRules = map[string][]string{
 	"idk_cc_shared_library_zx": {`sdk = "shared"`},
 	"idk_cc_source_library_zx": {`sdk = "source"`},
 	"idk_cc_static_library_zx": {`sdk = "static"`},
-	"test_suite":               {`testonly = true`},
 	// GN `cc_test_executable()` doesn't force `testonly`, and like GN `test()`,
 	// keep test binaries out of tool_paths.json on host.
 	"fx_cc_test_binary": {`testonly = true`, `emit_tool_path = false`},

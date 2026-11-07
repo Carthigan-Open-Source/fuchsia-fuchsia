@@ -13,8 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Bazel-only aggregation entry point; GN runs the tests via group("tests").
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [],

@@ -22,7 +22,7 @@ Use when the package retains `BUILD.gn`.
   may be proposed directly for Gerrit review with `Skipped-Dual-Tests: //<dir>:<target>` and a
   numeric `Bug: <id>` footer for human `Test-Drop-Verified +1` sign-off, including when dual-running
   device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
-- **Wiring tests**: Define `# @bazel2gn:skip` `test_suite(name = "tests" | "host_tests",
+- **Wiring tests**: Define `test_suite(name = "tests" | "host_tests",
   tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
   explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`, and keeping
   individual test targets private; if modifying an existing `test_suite()` that had an empty `tests`

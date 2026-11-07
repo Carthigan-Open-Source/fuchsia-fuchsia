@@ -15,8 +15,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# BUILD.gn defines group("tests") above the sentinel to reference :sync-tests_package.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [],  # Include all tests in the package.

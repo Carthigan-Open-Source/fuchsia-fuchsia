@@ -915,17 +915,6 @@ def existing_wired_gn_suite_name(anc_pkg):
     return None
 
 
-def anc_skip_prefix_for(ap):
-    anc_gn_abs = os.path.join(workdir, ap, "BUILD.gn")
-    if not os.path.isfile(anc_gn_abs):
-        return ""
-    try:
-        with open(anc_gn_abs, "r", encoding="utf-8", errors="replace") as agf:
-            return "# @bazel2gn:skip " if SENTINEL_RE.search(agf.read()) else ""
-    except OSError:
-        return ""
-
-
 def ancestor_references_package(anc, td):
     for members in bazel_suites_of(anc).values():
         for m_lbl in members or []:
@@ -4450,8 +4439,7 @@ for td in target_dirs:
                     "`fx_unittest_package` for target tests and `wrap_host_rust_test` "
                     "when GN ran it on `$host_toolchain`), expose a package "
                     f"`test_suite(name = \"tests\" | \"host_tests\", tests = [\":<test_target>\", ...])` as the "
-                    f"first target in '{bazel_rel}' (with `# @bazel2gn:skip` when "
-                    f"'{gn_rel}' has a sentinel), and wire `//{td}:tests` (or "
+                    f"first target in '{bazel_rel}', and wire `//{td}:tests` (or "
                     f"`//{td}:host_tests`) into the aggregation `test_suite()`."
                 )
                 findings.append({
@@ -4596,14 +4584,14 @@ for td in target_dirs:
                         else (anc_s_wired or anc_s_pref)
                     )
                     suite_hint = (
-                        f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
+                        f"expose `test_suite(name = \"host_tests\", "
                         f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS, "
                         f"visibility = [\"//{anc_s[0]}:__pkg__\"])` as the first "
                         f"target in '{bazel_rel}' and add `\"//{td}:host_tests\"` to "
                         f"the aggregation `test_suite()` `//{anc_s[0]}:{anc_s[1]}` in '{anc_s[0]}/BUILD.bazel'"
                         if anc_s
                         else (
-                            f"expose `# @bazel2gn:skip test_suite(name = \"host_tests\", "
+                            f"expose `test_suite(name = \"host_tests\", "
                             f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS)` "
                             f"as the first target in '{bazel_rel}' (omitting `visibility` until "
                             f"the aggregation package is known; do not guess an aggregation "
@@ -5233,8 +5221,6 @@ for td in target_dirs:
         gn_test_callers = direct_gn_test_callers(td, t_name)
         local_gn_tests_referenced = gn_tests_group_is_referenced(td)
         pkg_suite_name = "tests" if kind == "target" else "host_tests"
-        has_gn_sentinel = bool(SENTINEL_RE.search(gn_src))
-        skip_prefix = "# @bazel2gn:skip " if has_gn_sentinel else ""
         same_kind_tests = sorted(
             {n for n, k, _, _, _ in exportable if k == kind}
         )
@@ -5283,7 +5269,7 @@ for td in target_dirs:
                     "nor infra runs it."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"Define `test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', keep `:{t_name}` "
                     f"package-private (omit `visibility`), and add "
                     f"`\"//{td}:{pkg_suite_name}\"` (in sorted order) to "
@@ -5295,7 +5281,6 @@ for td in target_dirs:
                 anc_pkg, anc_suite = missing_anc_area
                 anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
                 req_vis = ancestor_suite_visibility(anc_pkg)
-                anc_skip_prefix = anc_skip_prefix_for(anc_pkg)
                 compat_load_note = (
                     ' (loading `HOST_OS_CONSTRAINTS` from '
                     '`//build/bazel/platforms:constraints.bzl`)'
@@ -5309,10 +5294,10 @@ for td in target_dirs:
                     "tests.json and neither `fx test` nor infra runs it."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"Define `test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
                     f"package-private), create or update "
-                    f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
+                    f"`test_suite(name = \"{anc_suite}\", "
                     f"target_compatible_with = {compat_expr}, "
                     f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
                     f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, and wire "
@@ -5330,7 +5315,7 @@ for td in target_dirs:
                     "(or running it with `fx bazel test`) does not change that."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` "
+                    f"Define `test_suite({pkg_suite_decl_no_vis})` "
                     f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
                     f"package-private, omitting `visibility` until the aggregation "
                     f"package is known, and never adding a per-package `bazel_test_suite` "
@@ -5437,7 +5422,7 @@ for td in target_dirs:
                     f"`//{anc_pkg}:{anc_suite}` in '{anc_pkg}/BUILD.bazel'."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"Define `test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', omit `visibility` on "
                     f"`:{t_name}`, wire `\"//{td}:{pkg_suite_name}\"` "
                     f"(in sorted order) into `test_suite(name = \"{anc_suite}\", "
@@ -5467,7 +5452,7 @@ for td in target_dirs:
                     f"instead of a package `test_suite()` (`\"//{td}:{pkg_suite_name}\"`)."
                 )
                 rem_text = (
-                    f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                    f"Define `test_suite({_pkg_suite_decl(req_vis)})` "
                     f"as the first target in '{bazel_rel}', omit `visibility` on "
                     f"`:{bad_anc_ref}`, and replace `\"//{td}:{bad_anc_ref}\"` with "
                     f"`\"//{td}:{pkg_suite_name}\"` in `test_suite(name = "
@@ -5516,7 +5501,6 @@ for td in target_dirs:
             anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
             local_suite_name = next(e[1] for e in entries if e[0] == gn_rel)
             req_vis = ancestor_suite_visibility(anc_pkg)
-            anc_skip_prefix = anc_skip_prefix_for(anc_pkg)
             compat_load_note = (
                 ' (loading `HOST_OS_CONSTRAINTS` from '
                 '`//build/bazel/platforms:constraints.bzl`)'
@@ -5531,10 +5515,10 @@ for td in target_dirs:
                 f"`bazel_test_suite(\"{anc_gn_suite}\")` in '{anc_pkg}/BUILD.gn'."
             )
             rem_text = (
-                f"Define `{skip_prefix}test_suite({_pkg_suite_decl(req_vis)})` "
+                f"Define `test_suite({_pkg_suite_decl(req_vis)})` "
                 f"as the first target in '{bazel_rel}' (omitting `visibility` on "
                 f"`:{t_name}`), create or update "
-                f"`{anc_skip_prefix}test_suite(name = \"{anc_suite}\", "
+                f"`test_suite(name = \"{anc_suite}\", "
                 f"target_compatible_with = {compat_expr}, "
                 f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
                 f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, wire "
@@ -5572,7 +5556,7 @@ for td in target_dirs:
                 f"Remove `bazel_test_suite(\"{local_suite_name}\")` (plus "
                 f"`\":{local_suite_name}\"` from `group(\"tests\")` and any unused "
                 f"`//build/bazel/bazel_test_suite.gni` import) from '{gn_rel}' and "
-                f"define `{skip_prefix}test_suite({pkg_suite_decl_no_vis})` as the "
+                f"define `test_suite({pkg_suite_decl_no_vis})` as the "
                 f"first target in '{bazel_rel}' (omitting `visibility` on `:{t_name}` "
                 f"and on the package `test_suite()` until the aggregation package is "
                 f"known). Because no existing aggregation `test_suite()` was found "
@@ -5715,13 +5699,12 @@ for td in target_dirs:
                     canon_gn_suite = (
                         existing_wired_gn_suite_name(canon_pkg) or "bazel_tests"
                     )
-                    canon_skip = anc_skip_prefix_for(canon_pkg)
                     rem_text = (
                         f"Reference both `\"//{td}:tests\"` and `\"//{td}:host_tests\"` in the "
                         f"same aggregation package '{canon_bz}': remove "
                         f"`\"//{td}:{moved_suite}\"` from `test_suite(name = \"{other_suite}\")` "
                         f"in '{other_bz}', create or update "
-                        f"`{canon_skip}test_suite(name = \"{canon_suite_default}\", "
+                        f"`test_suite(name = \"{canon_suite_default}\", "
                         f"target_compatible_with = {compat_expr}, "
                         f"tests = [\"//{td}:{moved_suite}\"])` in '{canon_bz}', wire "
                         f"`\"{canon_label}:{canon_suite_default}\"` into "

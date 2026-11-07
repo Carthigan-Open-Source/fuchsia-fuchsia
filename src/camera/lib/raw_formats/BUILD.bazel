@@ -8,8 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":raw_unittests"],

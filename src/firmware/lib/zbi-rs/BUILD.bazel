@@ -21,8 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Keep test_suite in Bazel only; BUILD.gn defines group("tests") above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [
@@ -31,8 +29,6 @@ test_suite(
     visibility = ["//src/firmware:__pkg__"],
 )
 
-# Keep host_tests in Bazel only; //src/firmware:bazel_tests exports this suite to GN.
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     tests = [

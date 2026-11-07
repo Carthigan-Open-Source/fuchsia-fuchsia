@@ -523,7 +523,6 @@ measure_tape(
 
 # Bazel tests under //src/sys/component_manager. These are exported to `fx test`
 # and infra builders through the `bazel_test_suite()` targets in BUILD.gn.
-# @bazel2gn:skip
 test_suite(
     name = "component_manager_target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -538,7 +537,6 @@ test_suite(
     ],
 )
 
-# @bazel2gn:skip
 test_suite(
     name = "component_manager_hermetic_target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],

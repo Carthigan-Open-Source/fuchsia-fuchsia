@@ -21,7 +21,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":identify-host-tests"],

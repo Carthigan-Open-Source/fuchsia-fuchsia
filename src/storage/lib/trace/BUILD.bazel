@@ -15,16 +15,12 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN group("tests") is kept above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":storage_trace_tests"],
     visibility = ["//src/storage:__pkg__"],
 )
 
-# GN group("tests") is kept above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     tests = [

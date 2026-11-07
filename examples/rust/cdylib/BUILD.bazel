@@ -7,8 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN uses group("hermetic_tests") above the sentinel instead of group("tests").
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":crust-shared"],

@@ -13,8 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel for dual-run coverage and the "tests" subdir.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [],  # Include all tests in the package.

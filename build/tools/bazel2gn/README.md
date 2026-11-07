@@ -425,8 +425,8 @@ so `bazel2gn` translates test rules too:
     ignored.
 *   The `with_unit_tests`, `with_host_unit_tests`, and `test_deps` attributes
     of Rust rules are passed through to the GN templates.
-*   `wrap_host_rust_test()` and the other `host_*_test()` rules have no GN
-    equivalent and are ignored.
+*   `test_suite()`, `wrap_host_rust_test()`, and the other `host_*_test()`
+    rules have no GN equivalent and are ignored.
 
 Put `# @bazel2gn:skip` (with a brief explanatory comment) on an `fx_package()`
 with `test_components` when the test is Bazel-only (for example, because its

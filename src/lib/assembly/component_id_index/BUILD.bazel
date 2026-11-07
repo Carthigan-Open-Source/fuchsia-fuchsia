@@ -8,8 +8,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN runs this test through //src/lib/assembly:tests, so bazel2gn skips this suite.
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     tests = [":component_id_index_test"],

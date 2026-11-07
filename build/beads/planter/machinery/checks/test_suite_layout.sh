@@ -27,9 +27,6 @@ set -euo pipefail
 #    `expanded_empty_test_suite` requiring a human-review dispute so a human
 #    verifies all relevant tests were included (agents must not resolve that
 #    comment).
-# 5. missing_bazel2gn_skip_on_test_suite: a dual-build package (BUILD.gn has
-#    ## BAZEL2GN SENTINEL) defines a test_suite() in BUILD.bazel without
-#    `# @bazel2gn:skip`.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -298,24 +295,6 @@ def _has_host_constraints(kws):
     )
 
 
-def _call_has_bazel2gn_skip(src_lines, start_lineno, end_lineno):
-    idx = start_lineno - 2
-    while idx >= 0:
-        stripped = src_lines[idx].strip()
-        if not stripped:
-            break
-        if stripped.startswith("#"):
-            if "@bazel2gn:skip" in stripped:
-                return True
-            idx -= 1
-            continue
-        break
-    for line in src_lines[max(0, start_lineno - 1) : end_lineno]:
-        if "@bazel2gn:skip" in line:
-            return True
-    return False
-
-
 def _extract_local_refs(node):
     if node is None:
         return []
@@ -332,11 +311,10 @@ def _extract_local_refs(node):
 
 
 def parse_bazel_file_info(src_text, rel_path=""):
-    """Return dict with suites, suite_vis, suite_skip, suite_host, suite_src, target_tests, host_tests, all_targets."""
+    """Return dict with suites, suite_vis, suite_host, suite_src, target_tests, host_tests, all_targets."""
     info = {
         "suites": {},
         "suite_vis": {},
-        "suite_skip": {},
         "suite_host": {},
         "suite_src": {},
         "target_tests": set(),
@@ -349,7 +327,6 @@ def parse_bazel_file_info(src_text, rel_path=""):
         tree = ast.parse(src_text, filename=rel_path or "<BUILD.bazel>")
     except Exception:
         return info
-    src_lines = src_text.splitlines()
     wrapped_local_targets = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -373,7 +350,6 @@ def parse_bazel_file_info(src_text, rel_path=""):
         t_name = name_node.value
         info["all_targets"].add(t_name)
         lineno = getattr(node, "lineno", 1)
-        end_lineno = getattr(node, "end_lineno", lineno)
         if fn in PACKAGING_HELPER_RULES:
             for attr_nm in PACKAGING_DEP_ATTRS:
                 for ref_nm in _extract_local_refs(kws.get(attr_nm)):
@@ -386,9 +362,6 @@ def parse_bazel_file_info(src_text, rel_path=""):
             vis_val = None if vis_node is None else list_strings(vis_node)
             info["suites"][t_name] = (lineno, tests_val)
             info["suite_vis"][t_name] = vis_val
-            info["suite_skip"][t_name] = _call_has_bazel2gn_skip(
-                src_lines, lineno, end_lineno
-            )
             info["suite_host"][t_name] = (
                 "host" in t_name or _has_host_constraints(kws)
             )
@@ -596,7 +569,6 @@ def check_per_package_bazel_test_suite(gn_rel):
     if not cur_suites:
         return
     base_suites = parse_gn_bazel_test_suites(read_base_file(gn_rel))
-    has_sentinel = bool(SENTINEL_RE.search(gn_text))
 
     for s_name, (lineno, params) in cur_suites.items():
         base_params = base_suites.get(s_name, (0, {}))[1]
@@ -607,9 +579,6 @@ def check_per_package_bazel_test_suite(gn_rel):
                 continue
             anc_info = find_covering_ancestor_suite(pkg_dir, param)
             pkg_suite_name = "host_tests" if param == "host_tests" else "tests"
-            skip_note = (
-                " (annotated with `# @bazel2gn:skip`)" if has_sentinel else ""
-            )
             for lbl in new_labels:
                 sp = split_label(lbl, pkg_dir)
                 if not sp or sp[0] != pkg_dir:
@@ -626,7 +595,7 @@ def check_per_package_bazel_test_suite(gn_rel):
                     rem = (
                         f"Define a package `test_suite(name = \"{pkg_suite_name}\", "
                         f"tests = [\":{t_name}\"], "
-                        f"visibility = [\"//{anc_pkg}:__pkg__\"])`{skip_note} as the "
+                        f"visibility = [\"//{anc_pkg}:__pkg__\"])` as the "
                         f"first target in '{pkg_dir}/BUILD.bazel', keep individual "
                         f"test targets private (omit `visibility`), add "
                         f"`\"//{pkg_dir}:{pkg_suite_name}\"` to the aggregation "
@@ -645,7 +614,7 @@ def check_per_package_bazel_test_suite(gn_rel):
                     rem = (
                         f"Remove the per-package `bazel_test_suite(\"{s_name}\")` "
                         f"from '{gn_rel}' and define a package `test_suite(name = "
-                        f"\"{pkg_suite_name}\", tests = [\":{t_name}\"])`{skip_note} "
+                        f"\"{pkg_suite_name}\", tests = [\":{t_name}\"])` "
                         f"as the first target in "
                         f"'{pkg_dir}/BUILD.bazel' (keeping individual test targets "
                         f"private and omitting `visibility` until the aggregation "
@@ -857,16 +826,6 @@ def check_nested_test_suite_in_bazel(bz_rel):
                     m_suite_name = (
                         "host_tests" if "host" in s_name else "tests"
                     )
-                    m_gn_has_sentinel = bool(
-                        SENTINEL_RE.search(
-                            read_worktree_file(os.path.join(m_pkg, "BUILD.gn"))
-                        )
-                    )
-                    skip_note = (
-                        " (annotated with `# @bazel2gn:skip`)"
-                        if m_gn_has_sentinel
-                        else ""
-                    )
                     target_kind_desc = (
                         "package-private sub-suite"
                         if m_is_private_sub_suite
@@ -882,7 +841,7 @@ def check_nested_test_suite_in_bazel(bz_rel):
                     rem = (
                         f"Define a package `test_suite(name = \"{m_suite_name}\", "
                         f"tests = [\":{m_name}\"], "
-                        f"visibility = [\"//{pkg_dir}:__pkg__\"])`{skip_note} as "
+                        f"visibility = [\"//{pkg_dir}:__pkg__\"])` as "
                         f"the first target in '{m_pkg}/BUILD.bazel', omit "
                         f"`visibility` on `:{m_name}`, and replace "
                         f"`\"//{m_pkg}:{m_name}\"` with "
@@ -1214,48 +1173,6 @@ def check_implicit_test_suite(bz_rel):
                 })
 
 
-# --- Check 5: missing_bazel2gn_skip_on_test_suite ---
-
-
-def check_missing_bazel2gn_skip(bz_rel):
-    pkg_dir = os.path.dirname(bz_rel).strip("/")
-    gn_rel = os.path.join(pkg_dir, "BUILD.gn") if pkg_dir else "BUILD.gn"
-    gn_text = read_worktree_file(gn_rel)
-    if not gn_text or not SENTINEL_RE.search(gn_text):
-        return
-    pkg_info = bazel_info_of(pkg_dir)
-    cur_suites = pkg_info["suites"]
-    if not cur_suites:
-        return
-    base_info = base_bazel_info_of(pkg_dir)
-    base_suites = base_info["suites"]
-    base_skip = base_info["suite_skip"]
-    for s_name, (lineno, _) in cur_suites.items():
-        if pkg_info["suite_skip"].get(s_name):
-            continue
-        if s_name in base_suites and not base_skip.get(s_name):
-            continue
-        msg = (
-            f"`test_suite(name = \"{s_name}\")` in dual-build package "
-            f"'{bz_rel}' is missing `# @bazel2gn:skip`, while '{gn_rel}' has a "
-            f"`## BAZEL2GN SENTINEL`."
-        )
-        rem = (
-            f"Add `# @bazel2gn:skip` immediately above `test_suite(name = "
-            f"\"{s_name}\", ...)` in '{bz_rel}' so `bazel2gn` does not generate "
-            f"`group(\"{s_name}\")` below the sentinel in '{gn_rel}'."
-        )
-        findings.append({
-            "source": "test_suite_layout",
-            "category": "missing_bazel2gn_skip_on_test_suite",
-            "severity": "error",
-            "file": bz_rel,
-            "line": lineno,
-            "message": msg,
-            "remediation": rem,
-        })
-
-
 # --- Main execution over changed BUILD.gn and BUILD.bazel files ---
 
 
@@ -1289,7 +1206,6 @@ for gn_rel in changed_gn:
 for bz_rel in changed_bz:
     check_nested_test_suite_in_bazel(bz_rel)
     check_implicit_test_suite(bz_rel)
-    check_missing_bazel2gn_skip(bz_rel)
 
 print(json.dumps(findings, indent=2))
 PYEOF

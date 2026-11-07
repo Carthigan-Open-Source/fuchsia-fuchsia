@@ -10,18 +10,12 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel; Bazel tests run
-# via //src/lib:{target_tests,host_tests}.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":utf_conversion_test_pkg"],
     visibility = ["//src/lib:__pkg__"],
 )
 
-# GN keeps its hand-written group("tests") above the sentinel; Bazel tests run
-# via //src/lib:{target_tests,host_tests}.
-# @bazel2gn:skip
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,

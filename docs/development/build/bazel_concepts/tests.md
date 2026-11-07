@@ -492,9 +492,10 @@ Note: This section only applies when you move existing GN targets to Bazel.
   GN dependents (see [Testing libraries in both build
   systems](#tests-in-both-build-systems)), hook the Bazel test suites through
   the area's aggregation `test_suite()`, not a per-directory
-  `bazel_test_suite()`. In a `BUILD.bazel` file synced by `bazel2gn`, put
-  `# @bazel2gn:skip` on the package `test_suite()` so `bazel2gn` doesn't
-  generate a `group("tests")` or `group("host_tests")` target in `BUILD.gn`.
+  `bazel_test_suite()`. `bazel2gn` ignores `test_suite()` targets, so they
+  don't generate conflicting `group()` targets in a synced `BUILD.gn`. If a GN
+  target still depends on the directory's `:tests` or `:host_tests` group,
+  define that `group()` by hand above the `bazel2gn` sentinel.
 
 - **Clean up references to deleted GN test targets.** Once a GN test target is
   removed (see [Testing libraries in both build

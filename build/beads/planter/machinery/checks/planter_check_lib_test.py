@@ -1264,8 +1264,9 @@ rustc_library(
             self.assertTrue(any("local_helper_suite" in m for m in fp_msgs))
             self.assertTrue(any("pkg_test" in m for m in fp_msgs))
 
-            # 3. cq_reachability prefixes ancestor test_suite remediation with
-            # `# @bazel2gn:skip` when ancestor BUILD.gn has a BAZEL2GN SENTINEL.
+            # 3. cq_reachability's test_suite remediation never asks for
+            # `# @bazel2gn:skip` (bazel2gn ignores test_suite), even when the
+            # ancestor BUILD.gn has a BAZEL2GN SENTINEL.
             write(
                 "src/dual_anc/child/BUILD.bazel",
                 """
@@ -1295,9 +1296,10 @@ rustc_library(
             ]
             self.assertEqual(len(unexp), 1)
             self.assertIn(
-                '`# @bazel2gn:skip test_suite(name = "host_tests"',
+                '`test_suite(name = "host_tests"',
                 unexp[0]["remediation"],
             )
+            self.assertNotIn("@bazel2gn:skip", unexp[0]["remediation"])
 
             # 4. run_checks._is_missing_agg_disputable_finding matches child
             # subpackages and overflow summary findings.

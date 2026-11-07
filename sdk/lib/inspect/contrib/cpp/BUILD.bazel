@@ -13,8 +13,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN keeps its hand-written group("tests") above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":inspect_contrib_cpp_tests"],

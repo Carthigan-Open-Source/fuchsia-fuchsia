@@ -224,8 +224,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `test_suite(name = "tests" | "host_tests", tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])`
   as the **first** target in `BUILD.bazel`, always listing explicit test targets in `tests = [...]`
   (never omit `tests` or set `tests = []`; add `target_compatible_with = HOST_OS_CONSTRAINTS` on
-  `"host_tests"`; annotate the `test_suite` with `# @bazel2gn:skip` when `BUILD.gn` has
-  `## BAZEL2GN SENTINEL`). If modifying an existing `test_suite()` that had an empty (or omitted)
+  `"host_tests"`; never annotate the `test_suite` with `# @bazel2gn:skip`, since `bazel2gn`
+  ignores `test_suite()`). If modifying an existing `test_suite()` that had an empty (or omitted)
   `tests` attribute, add all existing test targets in the package to `tests = [...]` in addition to
   any targets being added (or in the case of removal, start from the existing test targets in the
   package and remove the deleted entries), and report `test_suite_layout/expanded_empty_test_suite`

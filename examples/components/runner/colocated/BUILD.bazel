@@ -22,8 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN runs this package's unit tests through group("hermetic_tests") above the sentinel.
-# @bazel2gn:skip
 test_suite(
     name = "tests",
     tests = [":colocated-runner-unittests"],
