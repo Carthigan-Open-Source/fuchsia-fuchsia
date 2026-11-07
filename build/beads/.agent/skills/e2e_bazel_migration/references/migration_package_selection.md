@@ -22,14 +22,26 @@ The **migration package count** is checked only before selecting a new package. 
 
 If there is a **migration directory**, follow [Directory Selection](#directory-selection) instead of steps 1 to 5, and then run step 6 for each **migration package**, and step 7.
 
+Never select a package under an [excluded directory](#excluded-directories), in any step.
+
+## Excluded Directories
+
+Packages under these directories are not migrated by this skill, even if their row in the **control table** is "ready_for_migration" with an empty "Owner". Their owners migrate them separately. A package is under an excluded directory if its directory is the excluded directory itself or one of its subdirectories, compared by whole path components (e.g., `zircon/system/ulib/fbl` is under `zircon`, but `src/devices/lib/zircon-foo` is not):
+
+* `zircon`
+* `src/zircon`
+
+Skip the rows of these packages without changing them in the **control table** (do not claim them, and do not set them to "blocked"). If the user explicitly asks to migrate a package or **migration directory** under an excluded directory, do not migrate it: tell the user that the directory is excluded by this skill.
+
 ## Directory Selection
 
 Select packages under the **migration directory** as the **migration packages**. A package is under the **migration directory** if its directory is the **migration directory** itself or one of its subdirectories, compared by whole path components (e.g., for the **migration directory** `src/lib/foo`, `src/lib/foo` and `src/lib/foo/bar` are under it, but `src/lib/foobar` is not).
 
-1. Use the "gsheets" skill: In the **control table**, find all the rows whose package is under the **migration directory**.
+1. If the **migration directory** is under an [excluded directory](#excluded-directories), fail the Migration Package Selection step with the reason: "`<migration directory>` is under the excluded directory `<excluded directory>`." (A **migration directory** that contains an excluded directory, e.g., `src`, is allowed; its excluded packages are skipped in step 2.)
+   Otherwise, use the "gsheets" skill: In the **control table**, find all the rows whose package is under the **migration directory**.
    * If the **control table** link cannot be resolved or the sheet cannot be read, fail the Migration Package Selection step with the reason: "Failed to read the control table."
    * If no row is found, fail the Migration Package Selection step with the reason: "No package under `<migration directory>` is found in the control table."
-2. From these rows, take the rows where the "Migration Status" column is "ready_for_migration" and the "Owner" column is empty as the candidate packages. Skip the other rows (e.g., packages that are already migrated, in progress, blocked, or owned by another user).
+2. From these rows, take the rows where the "Migration Status" column is "ready_for_migration", the "Owner" column is empty, and the package is not under an [excluded directory](#excluded-directories) as the candidate packages. Skip the other rows (e.g., packages that are already migrated, in progress, blocked, owned by another user, or excluded).
    * If there is no candidate package, fail the Migration Package Selection step with the reason: "No package under `<migration directory>` is ready for migration."
 3. If the user specified a package count in the prompt (e.g., "migrate the next 3 targets in `<migration directory>`"), limit the candidate packages to at most that count. Otherwise, if there are more than 10 candidate packages, confirm with the user before claiming any of them, telling the user the **migration directory**, the total number of candidate packages, and their directories, and ask whether to proceed with the migration of all of them.
    * If the user confirms (or candidate packages <= 10, or a count was specified), continue to the next step.
@@ -86,7 +98,7 @@ When a selection failure happens:
 
 ## 1. Find the first package
 
-Use the "gsheets" skill: In the **control table**, find the first row from the top where the "Migration Status" column is "ready_for_migration" and the "Owner" column is empty.
+Use the "gsheets" skill: In the **control table**, find the first row from the top where the "Migration Status" column is "ready_for_migration", the "Owner" column is empty, and the package is not under an [excluded directory](#excluded-directories).
    * If the **control table** link cannot be resolved or the sheet cannot be read, it's a [selection failure](#selection-failures) with the reason: "Failed to read the control table."
    * If no row meets the requirements, fail the Migration Package Selection step with the reason: "No migration package is found."
    * The row that meets the requirements is the candidate package.
@@ -112,7 +124,7 @@ After the ownership of the candidate package is claimed, use the "fuchsia-gerrit
 
 ## 4. Add the packages that have to be migrated together
 
-For the package just added to the **migration packages** in step 3, find the [packages that have to be migrated together](#packages-that-have-to-be-migrated-together) with it (e.g., with `fx gn refs` and by inspecting the `BUILD.gn` files). For each of them whose row in the **control table** has "ready_for_migration" in the "Migration Status" column and an empty "Owner" column, and is not already one of the **migration packages**:
+For the package just added to the **migration packages** in step 3, find the [packages that have to be migrated together](#packages-that-have-to-be-migrated-together) with it (e.g., with `fx gn refs` and by inspecting the `BUILD.gn` files). For each of them whose row in the **control table** has "ready_for_migration" in the "Migration Status" column and an empty "Owner" column, that is not under an [excluded directory](#excluded-directories), and is not already one of the **migration packages**:
    * Claim its ownership and check for an existing migration CL as described in [Claim migration ownership](#2-claim-migration-ownership) and [Check for an existing migration CL](#3-check-for-an-existing-migration-cl), with this package as the candidate package.
    * If it's dropped in step 2 or step 3, skip it and continue with the next one, instead of going to step 5.
    * If it's added to the **migration packages** in step 3, run this step for it too, so that the packages that have to be migrated together with it are also added. This step ends because a package that is already one of the **migration packages** is never handled again.
@@ -125,7 +137,7 @@ When all of them, including the packages added transitively, are handled, contin
 
 * If no **migration package** has been selected yet, refer to [Find the first package](#1-find-the-first-package) to find another package for the migration.
 * If the number of **migration packages** has reached the **migration package count**, continue to the next step.
-* Otherwise, use the "gsheets" skill: In the **control table**, find the rows where the "Migration Status" column is "ready_for_migration", the "Owner" column is empty, and the row is not already one of the **migration packages**.
+* Otherwise, use the "gsheets" skill: In the **control table**, find the rows where the "Migration Status" column is "ready_for_migration", the "Owner" column is empty, the package is not under an [excluded directory](#excluded-directories), and the row is not already one of the **migration packages**.
    * If the **migration package count** is 5 or less (including the default batching behavior), greedily search the rows from top to bottom to find rows that can be grouped with the **migration packages** according to the [Grouping Rules](#grouping-rules) (matching Pattern A, B, C, or D). Pick the first such row.
    * If the **migration package count** is more than 5, take the first of these rows from the top. It does not need to be able to be grouped with the **migration packages**; it will be partitioned into **migration groups** in step 7.
    * If the **control table** cannot be read, it's a [selection failure](#selection-failures) with the reason: "Failed to read the control table."

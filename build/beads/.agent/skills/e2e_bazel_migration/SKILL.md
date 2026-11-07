@@ -396,6 +396,9 @@ checkouts of the workboxes.
 Refer to `references/migration_package_selection.md` to select the **migration
 packages** and split them into **migration groups**.
 
+  * Never select packages under the excluded directories listed in
+    `references/migration_package_selection.md` (`//zircon` and
+    `//src/zircon`).
   * If this step fails, it's a **STOP** condition.
 
 ### Bazel Migration and CL Creation
