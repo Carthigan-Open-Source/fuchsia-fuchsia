@@ -11,5 +11,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/zircon/bin/zxsh:zxsh_tests",
+        "//src/zircon/tests/exception:tests",
+        "//src/zircon/tests/vmo:tests",
     ],
 )
