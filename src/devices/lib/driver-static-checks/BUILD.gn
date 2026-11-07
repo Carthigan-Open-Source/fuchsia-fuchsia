@@ -43,8 +43,8 @@ if (is_host) {
       "//src/devices/bin/driver_tools:*",
     ]
     deps = [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-      "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+      "//sdk/fidl/fuchsia.data:fuchsia.data_rust_common",
       "//src/devices/lib/bind:lib",
       "//src/lib/fidl/rust/fidl",
       "//src/sys/lib/cm_rust",

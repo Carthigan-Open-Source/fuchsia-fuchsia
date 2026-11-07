@@ -133,7 +133,7 @@ not_needed([ "_LIB_COMPILE_DATA" ])
 
 _COMMON_DEPS = []
 _COMMON_DEPS += [
-  "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+  "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
   "//sdk/rust/zx-status",
   "//src/developer/ffx/lib/safe_string:lib",
   "//src/devices/lib/bind",
