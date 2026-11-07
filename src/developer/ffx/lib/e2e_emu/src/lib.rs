@@ -489,6 +489,9 @@ impl IsolatedEmulator {
     }
 
     /// Collect the logs for a particular component.
+    // TODO(https://fxbug.dev/582353224): `output` is moved into `sender` before being reassigned,
+    // so `.clear()` cannot be used (clippy::new_instead_of_clear false positive).
+    #[allow(clippy::new_instead_of_clear)]
     pub async fn log_stream_for_moniker(
         &self,
         moniker: &str,

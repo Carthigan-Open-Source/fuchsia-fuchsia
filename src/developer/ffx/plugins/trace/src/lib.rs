@@ -2933,7 +2933,7 @@ Triggers:
         assert_eq!(expected_output, actual_output);
 
         // No output on missing stats if not verbose
-        expected_output = vec![];
+        expected_output.clear();
         actual_output = stats_to_output(vec![stats.clone()], false);
         assert_eq!(expected_output, actual_output);
 
