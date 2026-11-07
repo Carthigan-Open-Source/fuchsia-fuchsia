@@ -58,6 +58,7 @@ if (is_host) {
       "//third_party/rust_crates:quote",
       "//third_party/rust_crates:serde",
       "//third_party/rust_crates:serde_json",
+      "//third_party/rust_crates:serde_json5",
       "//third_party/rust_crates:syn",
     ]
   }
@@ -78,6 +79,7 @@ if (is_host) {
       "//third_party/rust_crates:quote",
       "//third_party/rust_crates:serde",
       "//third_party/rust_crates:serde_json",
+      "//third_party/rust_crates:serde_json5",
       "//third_party/rust_crates:syn",
     ]
     source_root = "src/main.rs"

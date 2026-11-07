@@ -27,6 +27,7 @@ rustc_binary(
         "//third_party/rust_crates/vendor:quote",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:serde_json5",
         "//third_party/rust_crates/vendor:syn",
     ],
 )
