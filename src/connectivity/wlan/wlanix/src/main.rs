@@ -3745,11 +3745,13 @@ mod tests {
     use fidl_fuchsia_wlan_internal as fidl_internal;
     use futures::Future;
     use futures::channel::mpsc;
+    use futures::future::LocalBoxFuture;
+    use futures::stream::FuturesUnordered;
     use futures::task::Poll;
     use ieee80211::Ssid;
     use netlink_packet_utils::nla::NlasIterator;
     use netlink_packet_utils::parsers::parse_u32;
-    use scheduled_scans::ScheduledScanState;
+    use scheduled_scans::{ScheduledScanEvent, ScheduledScanState};
     use std::collections::HashSet;
     use std::pin::Pin;
     use test_case::test_case;
@@ -3757,6 +3759,308 @@ mod tests {
     use wlan_power_manager_testing::TestPowerManager;
     const CHIP_ID: u32 = 1;
     const FAKE_IFACE_NAME: &str = "fake-iface-name";
+
+    type DaemonExit = (&'static str, Result<(), Error>);
+
+    /// Composable test harness for `wlanix` unit tests. Declare `fasync::TestExecutor` before
+    /// `WlanixTestHelper::new` so channels and daemon futures drop before the executor.
+    #[allow(dead_code)]
+    struct WlanixTestHelper {
+        wlanix_proxy: fidl_wlanix::WlanixProxy,
+        wifi_state: Arc<Mutex<WifiState>>,
+        iface_manager: Arc<TestIfaceManager>,
+        power_manager: Arc<TestPowerManager>,
+        scheduled_scan_controller: Arc<ScheduledScanController>,
+        telemetry_receiver: mpsc::Receiver<TelemetryEvent>,
+        phy_events: fidl_device_service::PhyEventWatcherControlHandle,
+        _phy_events_stream: fidl_device_service::PhyEventWatcherRequestStream,
+        daemon_tasks: FuturesUnordered<LocalBoxFuture<'static, DaemonExit>>,
+    }
+
+    #[allow(dead_code)]
+    impl WlanixTestHelper {
+        /// Wires `serve_wlanix`, `handle_scheduled_scan_events`, and `serve_phy_events` without
+        /// polling or running implicit setup transitions.
+        fn new(iface_manager: TestIfaceManager) -> Self {
+            let (wlanix_proxy, wlanix_stream) =
+                create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
+            let (phy_events_proxy, phy_events_server) =
+                create_proxy::<fidl_device_service::PhyEventWatcherMarker>();
+            let (phy_events_stream, phy_events) =
+                phy_events_server.into_stream_and_control_handle();
+
+            let wifi_state = Arc::new(Mutex::new(WifiState::default()));
+            let iface_manager = Arc::new(iface_manager);
+            let power_manager = Arc::new(TestPowerManager::new());
+            let (telemetry_tx, telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+            let telemetry_sender = TelemetrySender::new(telemetry_tx);
+            let log_throttler = Arc::new(Mutex::new(ThrottledErrorLogger::new(
+                MIN_MINUTES_BETWEEN_FREQUENT_ERRORS,
+            )));
+            let (event_sender, event_receiver) = mpsc::unbounded::<ScheduledScanEvent>();
+            let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
+                telemetry_sender.clone(),
+                event_sender,
+                Arc::clone(&power_manager) as Arc<dyn PowerManager>,
+            ));
+
+            let daemon_tasks = FuturesUnordered::new();
+            daemon_tasks.push(
+                serve_wlanix(
+                    wlanix_stream,
+                    Arc::clone(&wifi_state),
+                    Arc::clone(&iface_manager),
+                    Arc::clone(&power_manager),
+                    telemetry_sender,
+                    log_throttler,
+                    Arc::clone(&scheduled_scan_controller),
+                )
+                .map(|()| ("serve_wlanix", Ok(())))
+                .boxed_local(),
+            );
+            daemon_tasks.push(
+                handle_scheduled_scan_events(Arc::clone(&wifi_state), event_receiver)
+                    .map(|()| ("handle_scheduled_scan_events", Ok(())))
+                    .boxed_local(),
+            );
+            daemon_tasks.push(
+                serve_phy_events(phy_events_proxy, Arc::clone(&wifi_state))
+                    .map(|res| ("serve_phy_events", res))
+                    .boxed_local(),
+            );
+
+            Self {
+                wlanix_proxy,
+                wifi_state,
+                iface_manager,
+                power_manager,
+                scheduled_scan_controller,
+                telemetry_receiver,
+                phy_events,
+                _phy_events_stream: phy_events_stream,
+                daemon_tasks,
+            }
+        }
+
+        /// Drives `fut` alongside the daemon until `fut` completes, then settles the daemon.
+        #[track_caller]
+        fn run<F: Future>(&mut self, exec: &mut fasync::TestExecutor, fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let polled = exec.run_until_stalled(&mut future::poll_fn(|cx| {
+                if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(out));
+                }
+                self.daemon_tasks
+                    .poll_next_unpin(cx)
+                    .map(|opt| Err(opt.expect("daemon_tasks empty")))
+            }));
+            match polled {
+                Poll::Ready(Ok(out)) => {
+                    self.run_daemon_until_stalled(exec);
+                    out
+                }
+                Poll::Ready(Err((task, res))) => {
+                    panic!("wlanix daemon task `{task}` exited: {res:?}");
+                }
+                Poll::Pending => panic!(
+                    "future `{}` stalled; use exec.run_until_stalled() for futures that stay pending",
+                    std::any::type_name::<F>()
+                ),
+            }
+        }
+
+        /// Settles all daemon tasks after one-way FIDL calls, injected events, or fake-time steps.
+        #[track_caller]
+        fn run_daemon_until_stalled(&mut self, exec: &mut fasync::TestExecutor) {
+            let polled = exec.run_until_stalled(&mut future::poll_fn(|cx| {
+                self.daemon_tasks.poll_next_unpin(cx).map(|opt| opt.expect("daemon_tasks empty"))
+            }));
+            if let Poll::Ready((task, res)) = polled {
+                panic!("wlanix daemon task `{task}` exited: {res:?}");
+            }
+        }
+
+        /// Enqueues `Wlanix::GetWifi` without polling the daemon.
+        fn get_wifi(&self) -> fidl_wlanix::WifiProxy {
+            let (proxy, server) = create_proxy::<fidl_wlanix::WifiMarker>();
+            self.wlanix_proxy
+                .get_wifi(fidl_wlanix::WlanixGetWifiRequest {
+                    wifi: Some(server),
+                    ..Default::default()
+                })
+                .expect("Wlanix::GetWifi failed");
+            proxy
+        }
+
+        /// Enqueues `Wlanix::GetSupplicant` without polling the daemon.
+        fn get_supplicant(&self) -> fidl_wlanix::SupplicantProxy {
+            let (proxy, server) = create_proxy::<fidl_wlanix::SupplicantMarker>();
+            self.wlanix_proxy
+                .get_supplicant(fidl_wlanix::WlanixGetSupplicantRequest {
+                    supplicant: Some(server),
+                    ..Default::default()
+                })
+                .expect("Wlanix::GetSupplicant failed");
+            proxy
+        }
+
+        /// Enqueues `Wlanix::GetNl80211` without polling the daemon.
+        fn get_nl80211(&self) -> fidl_wlanix::Nl80211Proxy {
+            let (proxy, server) = create_proxy::<fidl_wlanix::Nl80211Marker>();
+            self.wlanix_proxy
+                .get_nl80211(fidl_wlanix::WlanixGetNl80211Request {
+                    nl80211: Some(server),
+                    ..Default::default()
+                })
+                .expect("Wlanix::GetNl80211 failed");
+            proxy
+        }
+
+        /// Enqueues `Wlanix::GetWifiLegacyHal` without polling the daemon.
+        fn get_wifi_legacy_hal(&self) -> fidl_wlanix::WifiLegacyHalProxy {
+            let (proxy, server) = create_proxy::<fidl_wlanix::WifiLegacyHalMarker>();
+            self.wlanix_proxy
+                .get_wifi_legacy_hal(fidl_wlanix::WlanixGetWifiLegacyHalRequest {
+                    legacy_hal: Some(server),
+                    ..Default::default()
+                })
+                .expect("Wlanix::GetWifiLegacyHal failed");
+            proxy
+        }
+
+        /// Enqueues `Wifi::RegisterEventCallback` without polling the daemon.
+        fn register_wifi_event_callback(
+            &self,
+            wifi: &fidl_wlanix::WifiProxy,
+        ) -> fidl_wlanix::WifiEventCallbackRequestStream {
+            let (client_end, stream) =
+                create_request_stream::<fidl_wlanix::WifiEventCallbackMarker>();
+            wifi.register_event_callback(fidl_wlanix::WifiRegisterEventCallbackRequest {
+                callback: Some(client_end),
+                ..Default::default()
+            })
+            .expect("Wifi::RegisterEventCallback failed");
+            stream
+        }
+
+        /// Enqueues `Supplicant::AddStaInterface` without polling the daemon.
+        #[track_caller]
+        fn get_supplicant_sta_iface(
+            &self,
+            supplicant: &fidl_wlanix::SupplicantProxy,
+            iface_name: &str,
+        ) -> fidl_wlanix::SupplicantStaIfaceProxy {
+            assert!(self.iface_manager.client_iface.lock().is_some(), "requires client iface");
+            let (proxy, server) = create_proxy::<fidl_wlanix::SupplicantStaIfaceMarker>();
+            supplicant
+                .add_sta_interface(fidl_wlanix::SupplicantAddStaInterfaceRequest {
+                    iface: Some(server),
+                    iface_name: Some(iface_name.to_string()),
+                    ..Default::default()
+                })
+                .expect("Supplicant::AddStaInterface failed");
+            proxy
+        }
+
+        /// Enqueues `SupplicantStaIface::RegisterCallback` without polling the daemon.
+        #[track_caller]
+        fn register_supplicant_sta_iface_callback(
+            &self,
+            sta_iface: &fidl_wlanix::SupplicantStaIfaceProxy,
+        ) -> fidl_wlanix::SupplicantStaIfaceCallbackRequestStream {
+            assert!(self.iface_manager.client_iface.lock().is_some(), "requires client iface");
+            let (client_end, stream) =
+                create_request_stream::<fidl_wlanix::SupplicantStaIfaceCallbackMarker>();
+            sta_iface
+                .register_callback(fidl_wlanix::SupplicantStaIfaceRegisterCallbackRequest {
+                    callback: Some(client_end),
+                    ..Default::default()
+                })
+                .expect("SupplicantStaIface::RegisterCallback failed");
+            stream
+        }
+
+        /// Enqueues `SupplicantStaIface::AddNetwork` without polling the daemon.
+        #[track_caller]
+        fn add_supplicant_sta_network(
+            &self,
+            sta_iface: &fidl_wlanix::SupplicantStaIfaceProxy,
+        ) -> fidl_wlanix::SupplicantStaNetworkProxy {
+            assert!(self.iface_manager.client_iface.lock().is_some(), "requires client iface");
+            let (proxy, server) = create_proxy::<fidl_wlanix::SupplicantStaNetworkMarker>();
+            sta_iface
+                .add_network(fidl_wlanix::SupplicantStaIfaceAddNetworkRequest {
+                    network: Some(server),
+                    ..Default::default()
+                })
+                .expect("SupplicantStaIface::AddNetwork failed");
+            proxy
+        }
+
+        /// Enqueues `Nl80211::GetMulticast` without polling the daemon.
+        fn get_nl80211_multicast(
+            &self,
+            nl80211: &fidl_wlanix::Nl80211Proxy,
+            group: &str,
+        ) -> fidl_wlanix::Nl80211MulticastRequestStream {
+            let (client_end, stream) =
+                create_request_stream::<fidl_wlanix::Nl80211MulticastMarker>();
+            nl80211
+                .get_multicast(fidl_wlanix::Nl80211GetMulticastRequest {
+                    group: Some(group.to_string()),
+                    multicast: Some(client_end),
+                    ..Default::default()
+                })
+                .expect("Nl80211::GetMulticast failed");
+            stream
+        }
+
+        /// Drives `Wifi::GetChip` to completion and settles queued daemon work.
+        #[track_caller]
+        fn get_wifi_chip(
+            &mut self,
+            exec: &mut fasync::TestExecutor,
+            wifi: &fidl_wlanix::WifiProxy,
+            chip_id: u32,
+        ) -> fidl_wlanix::WifiChipProxy {
+            let (chip_proxy, chip_server) = create_proxy::<fidl_wlanix::WifiChipMarker>();
+            let res = self
+                .run(
+                    exec,
+                    wifi.get_chip(fidl_wlanix::WifiGetChipRequest {
+                        chip_id: Some(chip_id),
+                        chip: Some(chip_server),
+                        ..Default::default()
+                    }),
+                )
+                .expect("Wifi::GetChip FIDL call failed");
+            assert_eq!(res, Ok(()), "Wifi::GetChip returned error");
+            chip_proxy
+        }
+
+        /// Drives `WifiChip::GetStaIface` against an existing client iface and settles daemon work.
+        #[track_caller]
+        fn get_wifi_sta_iface(
+            &mut self,
+            exec: &mut fasync::TestExecutor,
+            chip: &fidl_wlanix::WifiChipProxy,
+            iface_name: &str,
+        ) -> fidl_wlanix::WifiStaIfaceProxy {
+            let (sta_proxy, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+            let res = self
+                .run(
+                    exec,
+                    chip.get_sta_iface(fidl_wlanix::WifiChipGetStaIfaceRequest {
+                        iface_name: Some(iface_name.to_string()),
+                        iface: Some(sta_server),
+                        ..Default::default()
+                    }),
+                )
+                .expect("WifiChip::GetStaIface FIDL call failed");
+            assert_eq!(res, Ok(()), "WifiChip::GetStaIface failed; requires client iface");
+            sta_proxy
+        }
+    }
 
     // This will only work if the message is a parseable nl80211 message. Some
     // attributes are currently write only in our NL80211 implementation. If a
