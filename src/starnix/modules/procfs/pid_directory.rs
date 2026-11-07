@@ -643,12 +643,28 @@ impl FileOps for AttrNode {
     }
 }
 
+/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/ns` operations.
+///
+/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), `/proc/<pid>/ns`
+/// enforces ptrace read access unconditionally so unprivileged callers cannot read a kernel
+/// thread's namespace IDs or follow its namespace links.
+fn check_ns_ptrace_access(current_task: &CurrentTask, task: &Task) -> Result<(), Errno> {
+    current_task
+        .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, task)
+        .map_err(|_| errno!(EACCES))
+}
+
 /// A node representing a mount namespace in `/proc/<pid>/ns/mnt:[<id>]`.
 ///
 /// Holds `Weak<Namespace>` so `FsNode` handles do not retain a `Namespace` or create reference
 /// cycles with it (with full `nsfs` bind-mount persistence tracked under
 /// `https://fxbug.dev/297313673`). Opening the node fails with `ENOENT` once the namespace is
 /// gone.
+///
+/// Like an `nsfs` file on Linux, opening the node does not check ptrace access again: access is
+/// checked when the `/proc/<pid>/ns` link is read or followed, so a node that was already
+/// resolved (e.g. held by an `O_PATH` descriptor) can be reopened after the caller drops
+/// privileges or the target task exits.
 struct MountNamespaceNode {
     mount_namespace: Weak<Namespace>,
 }
@@ -669,8 +685,8 @@ impl FsNodeOps for MountNamespaceNode {
 
 /// A `/proc/<pid>/ns/<name>` symlink node.
 ///
-/// Lazily resolves `<ns_type>:[<id>]` against `target` on `readlink`, failing with `ENOENT` once
-/// the target task has exited.
+/// Lazily resolves `<ns_type>:[<id>]` against `target` on `readlink`, failing with `EACCES`
+/// without `PTRACE_MODE_READ_FSCREDS` access and `ENOENT` once the target task has exited.
 struct NsSymlinkNode {
     target: TaskContainer,
     ns_type: NsType,
@@ -679,12 +695,9 @@ struct NsSymlinkNode {
 impl FsNodeOps for NsSymlinkNode {
     fs_node_impl_symlink!();
 
-    fn readlink(
-        &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-    ) -> Result<SymlinkTarget, Errno> {
+    fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        check_ns_ptrace_access(current_task, &task)?;
         let link_type = self.ns_type.link_type();
         let id = link_type.namespace_id(&task)?;
         Ok(SymlinkTarget::Path(format!("{}:[{id}]", link_type.name()).into()))
@@ -692,13 +705,13 @@ impl FsNodeOps for NsSymlinkNode {
 }
 
 /// Revalidates `/proc/<pid>/ns` entries against task liveness and, for `<ns>:[<id>]` entries,
-/// namespace ID changes on unshare or setns.
+/// ptrace access and namespace ID changes on unshare or setns.
 struct NsDirEntryOps {
     target: TaskContainer,
 }
 
 impl DirEntryOps for NsDirEntryOps {
-    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+    fn revalidate(&self, current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
         let Ok(task) = self.target.get_task() else {
             return Ok(false);
         };
@@ -709,6 +722,11 @@ impl DirEntryOps for NsDirEntryOps {
             None => Ok(false),
             Some((_ns_type, None)) => Ok(true),
             Some((ns_type, Some(id))) => {
+                // Linux requires ptrace access to read or follow a `/proc/<pid>/ns` link but not
+                // to look up the link itself (e.g. `lstat`). Starnix follows the link by looking
+                // up its `<ns>:[<id>]` target in this directory, so such entries require the same
+                // access.
+                check_ns_ptrace_access(current_task, &task)?;
                 Ok(ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id))
             }
         }
@@ -756,7 +774,7 @@ impl FsNodeOps for NsDirectory {
     fn lookup(
         &self,
         entry: &DirEntry,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
         // If name is a given namespace, link to the current identifier of that namespace for
@@ -771,6 +789,8 @@ impl FsNodeOps for NsDirectory {
             ));
         };
 
+        // See `NsDirEntryOps::revalidate`.
+        check_ns_ptrace_access(current_task, &task)?;
         let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), task.real_fscred());
         // The ID must be the target's current one, so a stale name (e.g. after the target
         // unshares) is not resolved and cached as if it were current.
@@ -2164,6 +2184,114 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_ns_symlink_unprivileged_readlink_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let ns_mnt = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt"))
+                .expect("lookup target ns/mnt");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(ns_mnt.readlink(current_task), Err(e) if e == errno!(EACCES));
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_kthread_unprivileged_readlink_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let kthread_pid = current_task.kernel().kthreads.system_thread_group().leader.clone();
+            let ns_mnt = lookup_no_follow(current_task, &format!("/proc/{kthread_pid}/ns/mnt"))
+                .expect("lookup kthread ns/mnt");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(ns_mnt.readlink(current_task), Err(e) if e == errno!(EACCES));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_symlink_unprivileged_lookup_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt")),
+                Ok(_)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_lookup_unprivileged_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let target_id = target_task.fs().namespace().id;
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{target_id}]")),
+                Err(e) if e == errno!(EACCES)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_placeholder_lookup_unprivileged_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let net_target = ns_link_target(current_task, &format!("/proc/{target_pid}/ns/net"));
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/{net_target}")),
+                Err(e) if e == errno!(EACCES)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_cached_entry_unprivileged_lookup_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let target_id = target_task.fs().namespace().id;
+            let _held =
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{target_id}]"))
+                    .expect("privileged lookup");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{target_id}]")),
+                Err(e) if e == errno!(EACCES)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_held_node_unprivileged_open_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let target_id = target_task.fs().namespace().id;
+            let held =
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{target_id}]"))
+                    .expect("privileged lookup");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(held.open(current_task, OpenFlags::RDONLY), Ok(_));
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_ns_mnt_cached_entry_stale_after_unshare() {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             current_task.fs().unshare_namespace();
@@ -2391,6 +2519,23 @@ mod tests {
                 ),
                 Err(e) if e == errno!(ENOENT)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_symlink_cached_entry_unprivileged_lookup_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            let target_pid = target_task.get_pid();
+            let _held = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt"))
+                .expect("privileged lookup");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt")),
+                Ok(_)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
         })
         .await;
     }

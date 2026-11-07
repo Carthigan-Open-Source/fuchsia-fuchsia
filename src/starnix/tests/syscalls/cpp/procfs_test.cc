@@ -1873,6 +1873,51 @@ TEST_F(ProcfsTest, NsTimeForChildrenLinksToTimeNamespace) {
   EXPECT_EQ(target, ReadLink("/proc/self/ns/time"));
 }
 
+// Linux requires ptrace read access to read or follow another process's /proc/<pid>/ns links, but
+// not to look up the links themselves.
+class ProcNsOtherUserTest : public ProcTestBase {
+ protected:
+  void SetUp() override {
+    ProcTestBase::SetUp();
+    if (getuid() != 0) {
+      GTEST_SKIP() << "Not running as root, skipping.";
+    }
+  }
+
+  // Runs `fn` with the path of this process's ns/mnt link, in a child process that runs as a
+  // different, unprivileged user.
+  void RunAsOtherUser(fit::function<void(const std::string&)> fn) {
+    std::string path = fxl::StringPrintf("/proc/%d/ns/mnt", getpid());
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      SAFE_SYSCALL(setgid(65534));
+      SAFE_SYSCALL(setuid(65534));
+      fn(path);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+};
+
+TEST_F(ProcNsOtherUserTest, LstatSucceeds) {
+  RunAsOtherUser([](const std::string& path) {
+    struct stat st{};
+    EXPECT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  });
+}
+
+TEST_F(ProcNsOtherUserTest, ReadlinkFails) {
+  RunAsOtherUser([](const std::string& path) {
+    char buf[256];
+    EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(EACCES));
+  });
+}
+
+TEST_F(ProcNsOtherUserTest, OpenFails) {
+  RunAsOtherUser([](const std::string& path) {
+    EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+}
+
 TEST_F(ProcfsTest, LeaderlessThreadGroupAccessible) {
   int raw_pipe[2];
   ASSERT_THAT(pipe(raw_pipe), SyscallSucceeds());
