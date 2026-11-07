@@ -570,9 +570,39 @@ impl InputPipeline {
                                 let dropped_tasks: Vec<_> = {
                                     let mut bindings_guard = bindings.lock();
                                     let old_bindings = std::mem::take(&mut *bindings_guard);
-                                    *bound_instances.lock() = SortedVecMap::new();
+                                    let mut new_bindings = SortedVecMap::new();
+                                    let mut retained_instances: SortedVecMap<
+                                        String,
+                                        SortedVecSet<input_device::InputDeviceType>,
+                                    > = SortedVecMap::new();
+                                    let mut dropped_tasks = Vec::new();
+
+                                    for (device_id, binding_and_tasks) in old_bindings {
+                                        let (kept, dropped): (Vec<_>, Vec<_>) =
+                                            binding_and_tasks.into_iter().partition(|bt| {
+                                                bt.is_injected
+                                            });
+                                        dropped_tasks.extend(dropped);
+                                        if !kept.is_empty() {
+                                            for bt in &kept {
+                                                if let Some(set) =
+                                                    retained_instances.get_mut(&bt.instance_name)
+                                                {
+                                                    set.insert(bt.device_type);
+                                                } else {
+                                                    let mut set = SortedVecSet::new();
+                                                    set.insert(bt.device_type);
+                                                    retained_instances
+                                                        .insert(bt.instance_name.clone(), set);
+                                                }
+                                            }
+                                            new_bindings.insert(device_id, kept);
+                                        }
+                                    }
+                                    *bindings_guard = new_bindings;
+                                    *bound_instances.lock() = retained_instances;
                                     *inflight_devices.lock() = SortedVecMap::new();
-                                    old_bindings.into_iter().flat_map(|(_, v)| v).collect()
+                                    dropped_tasks
                                 };
                                 std::mem::drop(dropped_tasks);
                             }
@@ -593,10 +623,11 @@ impl InputPipeline {
                                     for (device_id, binding_and_tasks) in old_bindings {
                                         let (kept, dropped): (Vec<_>, Vec<_>) =
                                             binding_and_tasks.into_iter().partition(|bt| {
-                                                matches!(
-                                                    bt.binding.get_device_descriptor(),
-                                                    input_device::InputDeviceDescriptor::ConsumerControls(_)
-                                                )
+                                                bt.is_injected
+                                                    || matches!(
+                                                        bt.binding.get_device_descriptor(),
+                                                        input_device::InputDeviceDescriptor::ConsumerControls(_)
+                                                    )
                                             });
                                         dropped_tasks.extend(dropped);
                                         if !kept.is_empty() {
@@ -1044,6 +1075,7 @@ impl InputPipeline {
                 devices_connected,
                 feature_flags,
                 metrics_logger,
+                display_ownership.cloned(),
                 false,
             )
             .await;
@@ -1500,6 +1532,7 @@ impl InputPipeline {
         metrics_logger: metrics::MetricsLogger,
         device_listener_registry: DeviceListenerRegistry,
         task_sender: UnboundedSender<crate::dispatcher::TaskHandle<()>>,
+        display_ownership: Option<Rc<DisplayOwnership>>,
     ) -> Result<(), Error> {
         while let Some(request) = stream
             .try_next()
@@ -1533,6 +1566,7 @@ impl InputPipeline {
                         None,
                         feature_flags.clone(),
                         metrics_logger.clone(),
+                        display_ownership.clone(),
                         true,
                     )
                     .await
@@ -1584,6 +1618,7 @@ impl InputPipeline {
                         None,
                         feature_flags.clone(),
                         metrics_logger.clone(),
+                        display_ownership.clone(),
                         true,
                     )
                     .await;
@@ -1737,6 +1772,7 @@ async fn add_device_bindings(
     devices_connected: Option<&fuchsia_inspect::UintProperty>,
     feature_flags: InputPipelineFeatureFlags,
     metrics_logger: metrics::MetricsLogger,
+    display_ownership: Option<Rc<DisplayOwnership>>,
     is_injected: bool,
 ) -> Option<(fidl_next_fuchsia_input_report::DeviceDescriptor, Vec<input_device::InputDeviceType>)>
 {
@@ -1831,6 +1867,7 @@ async fn add_device_bindings(
             device_node,
             feature_flags.clone(),
             metrics_logger.clone(),
+            display_ownership.clone(),
             is_injected,
         )
         .await
@@ -2487,6 +2524,7 @@ mod tests {
             metrics::MetricsLogger::default(),
             device_listener_registry_clone,
             task_sender,
+            None,
         )
         .fuse();
 
@@ -2592,6 +2630,7 @@ mod tests {
             metrics::MetricsLogger::default(),
             device_listener_registry_clone,
             task_sender,
+            None,
         )
         .fuse();
 
@@ -5066,6 +5105,484 @@ mod tests {
             fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_millis(10))).await;
         }
         assert!(bindings.lock().is_empty(), "device binding was not removed on disconnect");
+
+        std::mem::drop(_pipeline_task);
+    }
+
+    #[fuchsia::test]
+    async fn injected_device_reports_discarded_and_readers_persisted_across_ownership_transitions()
+    {
+        use crate::display_ownership;
+        use zx::Peered as _;
+
+        let dir = pseudo_directory! {};
+        let svc_proxy =
+            vfs::directory::serve_read_only(dir, vfs::execution_scope::ExecutionScope::new());
+        let dir = fuchsia_fs::directory::open_directory_async(&svc_proxy, ".", fio::PERM_READABLE)
+            .expect("open service directory");
+        let service = fuchsia_component::client::Service::from_service_dir_proxy(
+            dir,
+            fidl_fuchsia_input_report::ServiceMarker,
+        );
+
+        let (test_event, handler_event) = zx::EventPair::create();
+        test_event
+            .signal_peer(
+                zx::Signals::empty(),
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+
+        let (loop_done_sender, mut loop_done) = futures::channel::mpsc::unbounded::<()>();
+        let display_ownership = display_ownership::DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        struct ConsumingFakeHandler {
+            event_sender:
+                std::cell::RefCell<futures::channel::mpsc::Sender<input_device::InputEvent>>,
+        }
+
+        impl Handler for ConsumingFakeHandler {
+            fn set_handler_healthy(self: std::rc::Rc<Self>) {}
+            fn set_handler_unhealthy(self: std::rc::Rc<Self>, _msg: &str) {}
+            fn get_name(&self) -> &'static str {
+                "ConsumingFakeHandler"
+            }
+            fn interest(&self) -> Vec<input_device::InputEventType> {
+                vec![InputEventType::Mouse, InputEventType::ConsumerControls]
+            }
+        }
+
+        #[async_trait(?Send)]
+        impl input_handler::InputHandler for ConsumingFakeHandler {
+            async fn handle_input_event(
+                self: Rc<Self>,
+                input_event: input_device::InputEvent,
+            ) -> Vec<input_device::InputEvent> {
+                let _ = self.event_sender.borrow_mut().try_send(input_event);
+                vec![]
+            }
+        }
+
+        let (received_events_sender, mut received_events_receiver) =
+            futures::channel::mpsc::channel(100);
+        let fake_handler = Rc::new(ConsumingFakeHandler {
+            event_sender: std::cell::RefCell::new(received_events_sender),
+        });
+
+        let assembly = InputPipelineAssembly::new(metrics::MetricsLogger::default())
+            .add_handler(fake_handler)
+            .add_display_ownership_handler(display_ownership.clone());
+
+        let inspector = fuchsia_inspect::Inspector::default();
+        let input_pipeline = InputPipeline::new_with_service(
+            service,
+            vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ],
+            assembly,
+            inspector.root().create_child("input_pipeline"),
+            InputPipelineFeatureFlags { enable_merge_touch_events: false },
+            metrics::MetricsLogger::default(),
+        )
+        .expect("failed to create input pipeline");
+
+        let bindings = input_pipeline.input_device_bindings().clone();
+        let bindings_clone = bindings.clone();
+        let event_sender = input_pipeline.input_event_sender().clone();
+        let feature_flags = input_pipeline.feature_flags.clone();
+        let device_listener_registry = input_pipeline.device_listener_registry().clone();
+        let _pipeline_task = fasync::Task::local(input_pipeline.handle_input_events());
+
+        let (input_device_registry_proxy, input_device_registry_request_stream) =
+            create_proxy_and_stream::<fidl_fuchsia_input_injection::InputDeviceRegistryMarker>();
+        let (task_sender, mut task_receiver) = futures::channel::mpsc::unbounded();
+        let _drain_tasks = fasync::Task::local(async move {
+            let mut tasks = futures::stream::FuturesUnordered::new();
+            loop {
+                futures::select! {
+                    t = task_receiver.next() => {
+                        if let Some(t) = t {
+                            tasks.push(t);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = tasks.select_next_some() => {}
+                }
+            }
+            while let Some(_) = tasks.next().await {}
+        });
+
+        let input_devices_node = inspector.root().create_child("injected_input_devices");
+        let display_ownership_clone = display_ownership.clone();
+        let _registry_task = fasync::Task::local(async move {
+            let device_types = vec![
+                input_device::InputDeviceType::Mouse,
+                input_device::InputDeviceType::ConsumerControls,
+            ];
+            let _ = InputPipeline::handle_input_device_registry_request_stream(
+                input_device_registry_request_stream,
+                &device_types,
+                &event_sender,
+                &bindings_clone,
+                &input_devices_node,
+                feature_flags,
+                metrics::MetricsLogger::default(),
+                device_listener_registry,
+                task_sender,
+                Some(display_ownership_clone),
+            )
+            .await;
+        });
+
+        async fn register_device(
+            registry_proxy: &fidl_fuchsia_input_injection::InputDeviceRegistryProxy,
+            is_mouse: bool,
+        ) -> (
+            fidl_fuchsia_input_report::InputReportsReaderV2ControlHandle,
+            futures::channel::mpsc::UnboundedReceiver<u64>,
+            fasync::Task<()>,
+        ) {
+            let (input_device_client_end, mut input_device_request_stream) =
+                create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+            let (control_sender, mut control_receiver) = futures::channel::mpsc::unbounded::<
+                fidl_fuchsia_input_report::InputReportsReaderV2ControlHandle,
+            >();
+            let (ack_sender, ack_receiver) = futures::channel::mpsc::unbounded::<u64>();
+
+            let server_task = fasync::Task::local(async move {
+                let mut reader_tasks = Vec::new();
+                while let Ok(Some(req)) = input_device_request_stream.try_next().await {
+                    match req {
+                        fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                            if is_mouse {
+                                handle_input_device_request(fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder });
+                            } else {
+                                handle_consumer_controls_device_request(fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder });
+                            }
+                        }
+                        fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                            reader,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(2);
+                            let (mut request_stream, control_handle) =
+                                reader.into_stream_and_control_handle();
+                            let _ = control_sender.unbounded_send(control_handle);
+                            let ack_sender = ack_sender.clone();
+                            reader_tasks.push(fasync::Task::local(async move {
+                                while let Some(Ok(r)) = request_stream.next().await {
+                                    if let fidl_fuchsia_input_report::InputReportsReaderV2Request::AcknowledgeReports {
+                                        last_acknowledged_report_stamp,
+                                        ..
+                                    } = r {
+                                        let _ = ack_sender.unbounded_send(last_acknowledged_report_stamp);
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                while let Some(t) = reader_tasks.pop() {
+                    t.await;
+                }
+            });
+
+            registry_proxy.register(input_device_client_end).unwrap();
+            let control_handle = control_receiver.next().await.expect("got reader control handle");
+            (control_handle, ack_receiver, server_task)
+        }
+
+        // 1. Register mouse 1 and consumer controls 1 before transition (PlatformOwned).
+        let (mouse1_ctrl, mut mouse1_acks, _mouse1_server) =
+            register_device(&input_device_registry_proxy, true).await;
+        let (button1_ctrl, mut button1_acks, _button1_server) =
+            register_device(&input_device_registry_proxy, false).await;
+
+        assert_eq!(bindings.lock().len(), 2);
+
+        // Send mouse report: received
+        mouse1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(5),
+                        movement_y: Some(5),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        assert_eq!(mouse1_acks.next().await, Some(1));
+        let ev = received_events_receiver.next().await.expect("mouse event delivered");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::Mouse(_)));
+
+        // Send button report: received
+        button1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlInputReport {
+                        pressed_buttons: Some(vec![
+                            fidl_fuchsia_input_report::ConsumerControlButton::VolumeUp,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        assert_eq!(button1_acks.next().await, Some(1));
+        let ev = received_events_receiver.next().await.expect("button event delivered");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::ConsumerControls(_)));
+
+        // 2. Transition to ClientInputOwned
+        test_event
+            .signal_peer(
+                *display_ownership::INPUT_PLATFORM_OWNED,
+                *display_ownership::INPUT_CLIENT_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // Both injected devices are retained!
+        assert_eq!(bindings.lock().len(), 2);
+
+        // Send mouse report on mouse 1: acknowledged, but discarded (no event emitted)!
+        mouse1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(10),
+                        movement_y: Some(10),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                2,
+            )
+            .unwrap();
+        assert_eq!(mouse1_acks.next().await, Some(2));
+        assert!(received_events_receiver.try_recv().is_err());
+
+        // Send button report on button 1: delivered!
+        button1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlInputReport {
+                        pressed_buttons: Some(vec![
+                            fidl_fuchsia_input_report::ConsumerControlButton::VolumeDown,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                2,
+            )
+            .unwrap();
+        assert_eq!(button1_acks.next().await, Some(2));
+        let ev =
+            received_events_receiver.next().await.expect("button event delivered in client owned");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::ConsumerControls(_)));
+
+        // 3. Register mouse 2 during ClientInputOwned
+        let (mouse2_ctrl, mut mouse2_acks, _mouse2_server) =
+            register_device(&input_device_registry_proxy, true).await;
+        assert_eq!(bindings.lock().len(), 3);
+
+        // Send mouse report on mouse 2: acknowledged, but discarded!
+        mouse2_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(20),
+                        movement_y: Some(20),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                1,
+            )
+            .unwrap();
+        assert_eq!(mouse2_acks.next().await, Some(1));
+        assert!(received_events_receiver.try_recv().is_err());
+
+        // 4. Transition to DisplayUnowned
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_PLATFORM_OWNED,
+                *display_ownership::DISPLAY_UNOWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // All 3 injected devices are retained!
+        assert_eq!(bindings.lock().len(), 3);
+
+        // Send button report on button 1: discarded in DisplayUnowned!
+        button1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlInputReport {
+                        pressed_buttons: Some(vec![
+                            fidl_fuchsia_input_report::ConsumerControlButton::VolumeUp,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                3,
+            )
+            .unwrap();
+        assert_eq!(button1_acks.next().await, Some(3));
+        let cleanup_ev = received_events_receiver
+            .next()
+            .await
+            .expect("held consumer controls button released on discard");
+        if let input_device::InputDeviceEvent::ConsumerControls(ref cc) = cleanup_ev.device_event {
+            assert!(cc.pressed_buttons.is_empty());
+        } else {
+            panic!("expected consumer controls release event");
+        }
+        assert!(received_events_receiver.try_recv().is_err());
+
+        // Send mouse report on mouse 1: discarded!
+        mouse1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(30),
+                        movement_y: Some(30),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                3,
+            )
+            .unwrap();
+        assert_eq!(mouse1_acks.next().await, Some(3));
+        assert!(received_events_receiver.try_recv().is_err());
+
+        // 5. Transition back to PlatformOwned
+        test_event
+            .signal_peer(
+                *display_ownership::DISPLAY_UNOWNED | *display_ownership::INPUT_CLIENT_OWNED,
+                *display_ownership::DISPLAY_PLATFORM_OWNED
+                    | *display_ownership::INPUT_PLATFORM_OWNED,
+            )
+            .unwrap();
+        loop_done.next().await.expect("loop_done notification");
+
+        // All 3 injected devices are retained!
+        assert_eq!(bindings.lock().len(), 3);
+
+        // Send mouse report on mouse 1: delivered!
+        mouse1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(40),
+                        movement_y: Some(40),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                4,
+            )
+            .unwrap();
+        assert_eq!(mouse1_acks.next().await, Some(4));
+        let ev =
+            received_events_receiver.next().await.expect("mouse 1 event delivered after restore");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::Mouse(_)));
+
+        // Send mouse report on mouse 2: delivered!
+        mouse2_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    mouse: Some(fidl_fuchsia_input_report::MouseInputReport {
+                        movement_x: Some(50),
+                        movement_y: Some(50),
+                        scroll_v: None,
+                        scroll_h: None,
+                        pressed_buttons: Some(vec![]),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                2,
+            )
+            .unwrap();
+        assert_eq!(mouse2_acks.next().await, Some(2));
+        let ev =
+            received_events_receiver.next().await.expect("mouse 2 event delivered after restore");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::Mouse(_)));
+
+        // Send button report on button 1: delivered!
+        button1_ctrl
+            .send_on_input_reports(
+                vec![fidl_fuchsia_input_report::InputReport {
+                    event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+                    consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlInputReport {
+                        pressed_buttons: Some(vec![
+                            fidl_fuchsia_input_report::ConsumerControlButton::VolumeUp,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                4,
+            )
+            .unwrap();
+        assert_eq!(button1_acks.next().await, Some(4));
+        let ev =
+            received_events_receiver.next().await.expect("button event delivered after restore");
+        assert!(matches!(ev.device_event, input_device::InputDeviceEvent::ConsumerControls(_)));
 
         std::mem::drop(_pipeline_task);
     }

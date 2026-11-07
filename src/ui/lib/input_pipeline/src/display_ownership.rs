@@ -8,6 +8,7 @@ use crate::keyboard_binding::{KeyboardDeviceDescriptor, KeyboardEvent};
 use crate::metrics;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use fidl_fuchsia_input::Key;
 use fidl_fuchsia_ui_input_internal as finput;
 use fidl_fuchsia_ui_input3::KeyEventType;
 use fuchsia_async::{OnSignals, Task};
@@ -224,6 +225,9 @@ pub struct DisplayOwnership {
     /// The registry of currently pressed keys.
     key_state: RefCell<KeyState>,
 
+    /// Keys released or cancelled before handle_ownership_change processed the ownership loss.
+    pending_released_keys: RefCell<Vec<Key>>,
+
     /// The source of ownership change events for the main loop.
     display_ownership_change_receiver: RefCell<Option<UnboundedReceiver<Ownership>>>,
 
@@ -337,6 +341,7 @@ impl DisplayOwnership {
         Rc::new(Self {
             ownership,
             key_state: RefCell::new(KeyState::new()),
+            pending_released_keys: RefCell::new(Vec::new()),
             display_ownership_change_receiver: RefCell::new(Some(ownership_receiver)),
             ownership_change_callback: RefCell::new(None),
             _display_ownership_task: display_ownership_task,
@@ -432,6 +437,11 @@ impl DisplayOwnership {
                         .context("unable to send display updates")?;
                     event_time = event_time + MonotonicDuration::from_nanos(1);
                 }
+                if is_display_ownership_lost {
+                    for key in self.pending_released_keys.borrow_mut().drain(..) {
+                        self.key_state.borrow_mut().update(KeyEventType::Released, key);
+                    }
+                }
             }
             *(self.ownership.borrow_mut()) = new_ownership;
             if was_ownership_state != new_ownership_state {
@@ -477,9 +487,28 @@ impl UnhandledInputHandler for DisplayOwnership {
     ) -> Vec<input_device::InputEvent> {
         fuchsia_trace::duration!("input", "display_ownership");
         self.inspect_status.count_received_event(&unhandled_input_event.event_time);
+        let is_display_ownership_lost = self.is_display_ownership_lost();
         match unhandled_input_event.device_event {
             input_device::InputDeviceEvent::Keyboard(ref e) => {
-                self.key_state.borrow_mut().update(e.get_event_type(), e.get_key());
+                if matches!(e.get_event_type(), KeyEventType::Pressed | KeyEventType::Sync) {
+                    self.pending_released_keys.borrow_mut().retain(|k| *k != e.get_key());
+                    self.key_state.borrow_mut().update(e.get_event_type(), e.get_key());
+                } else if matches!(
+                    e.get_event_type(),
+                    KeyEventType::Released | KeyEventType::Cancel
+                ) {
+                    if is_display_ownership_lost
+                        && self.ownership.borrow().ownership_state()
+                            == OwnershipState::PlatformOwned
+                    {
+                        let mut pending = self.pending_released_keys.borrow_mut();
+                        if !pending.contains(&e.get_key()) {
+                            pending.push(e.get_key());
+                        }
+                    } else {
+                        self.key_state.borrow_mut().update(e.get_event_type(), e.get_key());
+                    }
+                }
             }
             _ => {
                 self.metrics_logger.log_error(
@@ -492,7 +521,6 @@ impl UnhandledInputHandler for DisplayOwnership {
                 );
             }
         }
-        let is_display_ownership_lost = self.is_display_ownership_lost();
         if is_display_ownership_lost {
             self.inspect_status.count_handled_event();
         }
@@ -1488,5 +1516,155 @@ mod tests {
         // Second wait: since it is already DisplayUnowned and peer is closed, returns PEER_CLOSED without busy loop.
         let result2 = unowned_ownership.wait_ownership_change(&handler_event).await;
         assert_eq!(result2, Err(Status::PEER_CLOSED));
+    }
+
+    #[fuchsia::test]
+    async fn keyboard_cancel_and_in_flight_pressed_handling() {
+        let (test_event, handler_event) = EventPair::create();
+        let (test_sender, handler_receiver) = mpsc::unbounded::<InputEvent>();
+        let (handler_sender, test_receiver) = mpsc::unbounded::<Vec<InputEvent>>();
+        let (loop_done_sender, mut loop_done) = mpsc::unbounded::<()>();
+        let mut wrangler = DisplayWrangler::new(test_event);
+        let handler = DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        let handler_clone = handler.clone();
+        let handler_sender_clone = handler_sender.clone();
+        let _task = fasync::Task::local(async move {
+            handler_clone.handle_ownership_change(handler_sender_clone).await.unwrap();
+        });
+
+        let handler_clone_2 = handler.clone();
+        let _input_task = fasync::Task::local(async move {
+            let mut receiver = handler_receiver;
+            while let Some(event) = receiver.next().await {
+                let unhandled_event = UnhandledInputEvent::try_from(event).unwrap();
+                let out_events =
+                    handler_clone_2.clone().handle_unhandled_input_event(unhandled_event).await;
+                handler_sender.unbounded_send(out_events).unwrap();
+            }
+        });
+
+        let fake_time = MonotonicInstant::from_nanos(42);
+
+        // 1. Gain ownership and press Key::A.
+        wrangler.set_owned();
+        loop_done.next().await;
+        test_sender
+            .unbounded_send(new_keyboard_input_event(Key::A, KeyEventType::Pressed))
+            .unwrap();
+        loop_done.next().await;
+
+        // 2. Lose ownership.
+        wrangler.set_unowned();
+        loop_done.next().await;
+
+        // 3. While unowned, an in-flight Pressed event for Key::B arrives,
+        // followed by a Cancel event for Key::B (from discarding reports).
+        test_sender
+            .unbounded_send(new_keyboard_input_event(Key::B, KeyEventType::Pressed))
+            .unwrap();
+        loop_done.next().await;
+        test_sender.unbounded_send(new_keyboard_input_event(Key::B, KeyEventType::Cancel)).unwrap();
+        loop_done.next().await;
+
+        // 4. Also release Key::A using a Cancel event while unowned.
+        test_sender.unbounded_send(new_keyboard_input_event(Key::A, KeyEventType::Cancel)).unwrap();
+        loop_done.next().await;
+
+        // 5. Regain ownership. Since Key::A was cancelled and Key::B was pressed then cancelled,
+        // no Sync events should be emitted!
+        wrangler.set_owned();
+        loop_done.next().await;
+
+        // Send a normal Key::C press after regaining ownership to verify pipeline is working.
+        test_sender
+            .unbounded_send(new_keyboard_input_event(Key::C, KeyEventType::Pressed))
+            .unwrap();
+        loop_done.next().await;
+
+        let actual: Vec<InputEvent> = test_receiver
+            .take(6)
+            .flat_map(|events| futures::stream::iter(events))
+            .map(|e| e.into_with_event_time(fake_time))
+            .collect()
+            .await;
+
+        assert_eq!(
+            actual,
+            vec![
+                new_keyboard_input_event(Key::A, KeyEventType::Pressed),
+                new_keyboard_input_event(Key::A, KeyEventType::Cancel)
+                    .into_with_device_descriptor(empty_keyboard_device_descriptor()),
+                new_keyboard_input_event(Key::B, KeyEventType::Pressed).into_handled(),
+                new_keyboard_input_event(Key::B, KeyEventType::Cancel).into_handled(),
+                new_keyboard_input_event(Key::A, KeyEventType::Cancel).into_handled(),
+                new_keyboard_input_event(Key::C, KeyEventType::Pressed),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn keyboard_cancel_before_ownership_task_clears_key_state() {
+        let (test_event, handler_event) = EventPair::create();
+        let (handler_sender, mut test_receiver) = mpsc::unbounded::<Vec<InputEvent>>();
+        let (loop_done_sender, mut loop_done) = mpsc::unbounded::<()>();
+
+        // Start PlatformOwned
+        test_event
+            .signal_peer(Signals::empty(), *DISPLAY_PLATFORM_OWNED | *INPUT_PLATFORM_OWNED)
+            .unwrap();
+
+        let handler = DisplayOwnership::new_for_test(
+            handler_event,
+            loop_done_sender,
+            metrics::MetricsLogger::default(),
+        );
+
+        // 1. Press Key::A while PlatformOwned.
+        let press_event = new_keyboard_input_event(Key::A, KeyEventType::Pressed);
+        let handled = handler
+            .clone()
+            .handle_unhandled_input_event(UnhandledInputEvent::try_from(press_event).unwrap())
+            .await;
+        assert_eq!(handled[0].handled, input_device::Handled::No);
+
+        // 2. Signal ownership loss on test_event, BUT do NOT start handle_ownership_change yet!
+        test_event.signal_peer(*DISPLAY_PLATFORM_OWNED, *DISPLAY_UNOWNED).unwrap();
+
+        // 3. Send Cancel event for Key::A. Real-time signal is unowned, but handler.ownership is PlatformOwned.
+        let cancel_event = new_keyboard_input_event(Key::A, KeyEventType::Cancel);
+        let handled = handler
+            .clone()
+            .handle_unhandled_input_event(UnhandledInputEvent::try_from(cancel_event).unwrap())
+            .await;
+        assert_eq!(handled[0].handled, input_device::Handled::Yes);
+
+        // 4. Now run handle_ownership_change task. It processes ownership loss, emits Cancel for Key::A,
+        // and drains pending_released_keys.
+        let handler_clone = handler.clone();
+        let _task = fasync::Task::local(async move {
+            handler_clone.handle_ownership_change(handler_sender).await.unwrap();
+        });
+        loop_done.next().await;
+
+        let cancel_events = test_receiver.next().await.expect("cancel events");
+        assert_eq!(cancel_events.len(), 1);
+        if let input_device::InputDeviceEvent::Keyboard(ref k) = cancel_events[0].device_event {
+            assert_eq!(k.get_event_type(), KeyEventType::Cancel);
+            assert_eq!(k.get_key(), Key::A);
+        } else {
+            panic!("expected keyboard cancel event");
+        }
+
+        // 5. Restore PlatformOwned. Since Key::A was in pending_released_keys, key_state is empty!
+        test_event.signal_peer(*DISPLAY_UNOWNED, *DISPLAY_PLATFORM_OWNED).unwrap();
+        loop_done.next().await;
+
+        // No sync event should be emitted!
+        assert!(test_receiver.try_recv().is_err());
     }
 }
