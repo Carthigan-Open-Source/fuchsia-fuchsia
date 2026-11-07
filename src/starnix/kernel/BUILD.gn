@@ -17,6 +17,7 @@ group("tests") {
   deps = [
     ":starnix_kernel_bin-tests",
     "core:tests",
+    "fuzzers:tests",
     "runner:tests",
     "syscall_loop:tests",
   ]

@@ -3,6 +3,28 @@
 # found in the LICENSE file.
 
 import("//build/components/fuchsia_unittest_package.gni")
+import("//build/fuzz.gni")
+import("//build/rust/rustc_fuzzer.gni")
+
+rustc_fuzzer("fuzz_genl_ctrl") {
+  edition = "2024"
+  sources = [ "fuzz/genl_ctrl.rs" ]
+  source_root = "fuzz/genl_ctrl.rs"
+  deps = [
+    ":netlink_packet_generic",
+    "//src/lib/fuzzing/rust:fuzz",
+    "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+  ]
+}
+
+fuchsia_fuzzer_component("fuzz_genl_ctrl_component") {
+  manifest = "meta/fuzz_genl_ctrl.cml"
+  deps = [ ":fuzz_genl_ctrl" ]
+}
+
+fuchsia_fuzzer_package("netlink_packet_generic_fuzzers") {
+  rust_fuzzer_components = [ ":fuzz_genl_ctrl_component" ]
+}
 
 fuchsia_unittest_package("netlink_packet_generic_test_package") {
   deps = [ ":netlink_packet_generic_test" ]
@@ -10,7 +32,10 @@ fuchsia_unittest_package("netlink_packet_generic_test_package") {
 
 group("tests") {
   testonly = true
-  deps = [ ":netlink_packet_generic_test_package" ]
+  deps = [
+    ":netlink_packet_generic_fuzzers",
+    ":netlink_packet_generic_test_package",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

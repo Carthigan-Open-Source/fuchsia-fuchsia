@@ -2,9 +2,33 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/fuzz.gni")
+import("//build/rust/rustc_fuzzer.gni")
+
+rustc_fuzzer("fuzz_range_map") {
+  edition = "2024"
+  sources = [ "fuzz/range_map.rs" ]
+  source_root = "fuzz/range_map.rs"
+  deps = [
+    ":range_map",
+    "//src/lib/fuzzing/rust:fuzz",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
+
+fuchsia_fuzzer_component("fuzz_range_map_component") {
+  manifest = "meta/fuzz_range_map.cml"
+  deps = [ ":fuzz_range_map" ]
+}
+
+fuchsia_fuzzer_package("starnix_range_map_fuzzers") {
+  rust_fuzzer_components = [ ":fuzz_range_map_component" ]
+}
+
 group("tests") {
   testonly = true
   deps = [
+    ":starnix_range_map_fuzzers",
     ":starnix_range_map_test($host_toolchain)",
     ":starnix_range_map_unittests",
   ]

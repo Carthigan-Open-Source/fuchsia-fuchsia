@@ -2,7 +2,34 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/fuzz.gni")
+import("//build/rust/rustc_fuzzer.gni")
 import("//build/rust/rustc_library.gni")
+
+rustc_starnix_fuzzer("fuzz_vfs_and_sockets") {
+  edition = "2024"
+  source_root = "fuzz/vfs_and_sockets.rs"
+  sources = [ "fuzz/vfs_and_sockets.rs" ]
+  inputs = [ "//src/starnix/lib/selinux/testdata/micro_policies/security_server_tests_policy" ]
+  deps = [
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuzzing/rust:fuzz",
+    "//src/starnix/kernel/core",
+    "//src/starnix/lib/starnix_uapi",
+    "//src/starnix/modules/procfs",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
+
+fuchsia_fuzzer_component("fuzz_vfs_and_sockets_component") {
+  manifest = "meta/fuzz_vfs_and_sockets.cml"
+  allow_test_type_in_facets = true
+  deps = [ ":fuzz_vfs_and_sockets" ]
+}
+
+fuchsia_fuzzer_package("starnix-vfs-and-sockets-fuzzers") {
+  rust_fuzzer_components = [ ":fuzz_vfs_and_sockets_component" ]
+}
 
 group("tests") {
   testonly = true
@@ -19,6 +46,7 @@ group("tests") {
     "fastrpc:tests",
     "framebuffer:tests",
     "functionfs:tests",
+    "fuse:tests",
     "goog_chip_info:tests",
     "hvdcp_opti:tests",
     "inotify:tests",
@@ -42,6 +70,11 @@ group("tests") {
     "tracefs:tests",
     "usbfs:tests",
   ]
+
+  # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+  if (!is_asan) {
+    deps += [ ":starnix-vfs-and-sockets-fuzzers" ]
+  }
 }
 
 rustc_library("modules") {

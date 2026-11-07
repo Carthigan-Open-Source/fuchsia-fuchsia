@@ -4,10 +4,34 @@
 
 import("//build/components.gni")
 import("//build/devicetree/devicetree.gni")
+import("//build/fuzz.gni")
+import("//build/rust/rustc_fuzzer.gni")
+
+rustc_fuzzer("fuzz_parse_devicetree") {
+  edition = "2024"
+  sources = [ "fuzz/parse_devicetree.rs" ]
+  source_root = "fuzz/parse_devicetree.rs"
+  deps = [
+    ":devicetree",
+    "//src/lib/fuzzing/rust:fuzz",
+  ]
+}
+
+fuchsia_fuzzer_component("fuzz_parse_devicetree_component") {
+  manifest = "meta/fuzz_parse_devicetree.cml"
+  deps = [ ":fuzz_parse_devicetree" ]
+}
+
+fuchsia_fuzzer_package("starnix_devicetree_fuzzers") {
+  rust_fuzzer_components = [ ":fuzz_parse_devicetree_component" ]
+}
 
 group("tests") {
   testonly = true
-  deps = [ ":devicetree-tests" ]
+  deps = [
+    ":devicetree-tests",
+    ":starnix_devicetree_fuzzers",
+  ]
 }
 
 dtb("dtb") {
