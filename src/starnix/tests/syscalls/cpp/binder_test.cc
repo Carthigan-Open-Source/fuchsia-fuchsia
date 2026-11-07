@@ -1194,6 +1194,106 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
+  using namespace starnix_binder;
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  test_helper::ScopedPipe done_pipe;
+
+  ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+    WaitUntilReadable(done_pipe.ReadSide());
+  });
+
+  auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const auto& binder = binder_and_map.fd_;
+
+  struct __attribute__((packed)) SgTransactionWriteBuffer {
+    binder_driver_command_protocol command = BC_TRANSACTION_SG;
+    binder_transaction_data_sg sg_data;
+  };
+
+  auto expect_tx_rejected = [&](const SgTransactionWriteBuffer& tx) {
+    BinderReadResult result = WriteRead(binder, &tx, sizeof(tx));
+    while (!result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
+           !result.Contains(BR_DEAD_REPLY) && !testing::Test::HasFailure()) {
+      BinderReadResult next = WriteRead(binder, nullptr, 0);
+      result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
+    }
+    EXPECT_TRUE(result.Contains(BR_FAILED_REPLY) || result.Contains(BR_ERROR));
+  };
+
+  uint8_t child_buf[64] = {};
+
+  // 1. Non-monotonic / overlapping object offsets: offsets[1] < offsets[0] + sizeof(object).
+  {
+    binder_buffer_object objects[2] = {};
+    objects[0].hdr.type = BINDER_TYPE_PTR;
+    objects[0].buffer = reinterpret_cast<binder_uintptr_t>(child_buf);
+    objects[0].length = 16;
+    objects[1].hdr.type = BINDER_TYPE_PTR;
+    objects[1].buffer = reinterpret_cast<binder_uintptr_t>(child_buf);
+    objects[1].length = 16;
+
+    binder_size_t offsets[2] = {sizeof(binder_buffer_object), 0};
+
+    SgTransactionWriteBuffer tx = {};
+    tx.sg_data.transaction_data.target.handle = kServiceManagerHandle;
+    tx.sg_data.transaction_data.data_size = sizeof(objects);
+    tx.sg_data.transaction_data.offsets_size = sizeof(offsets);
+    tx.sg_data.transaction_data.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(objects);
+    tx.sg_data.transaction_data.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(offsets);
+    tx.sg_data.buffers_size = 64;
+
+    expect_tx_rejected(tx);
+  }
+
+  // 2. Unaligned object offset in offsets buffer.
+  {
+    alignas(8) uint8_t raw_data[sizeof(binder_buffer_object) + 8] = {};
+    binder_buffer_object obj = {};
+    obj.hdr.type = BINDER_TYPE_PTR;
+    obj.buffer = reinterpret_cast<binder_uintptr_t>(child_buf);
+    obj.length = 16;
+    memcpy(raw_data + 1, &obj, sizeof(obj));
+
+    binder_size_t offset = 1;
+
+    SgTransactionWriteBuffer tx = {};
+    tx.sg_data.transaction_data.target.handle = kServiceManagerHandle;
+    tx.sg_data.transaction_data.data_size = sizeof(raw_data);
+    tx.sg_data.transaction_data.offsets_size = sizeof(offset);
+    tx.sg_data.transaction_data.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(raw_data);
+    tx.sg_data.transaction_data.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(&offset);
+    tx.sg_data.buffers_size = 64;
+
+    expect_tx_rejected(tx);
+  }
+
+  // 3. Scatter-gather buffer length exceeding declared buffers_size.
+  {
+    binder_buffer_object obj = {};
+    obj.hdr.type = BINDER_TYPE_PTR;
+    obj.buffer = reinterpret_cast<binder_uintptr_t>(child_buf);
+    obj.length = sizeof(child_buf);
+    binder_size_t offset = 0;
+
+    SgTransactionWriteBuffer tx = {};
+    tx.sg_data.transaction_data.target.handle = kServiceManagerHandle;
+    tx.sg_data.transaction_data.data_size = sizeof(obj);
+    tx.sg_data.transaction_data.offsets_size = sizeof(offset);
+    tx.sg_data.transaction_data.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(&obj);
+    tx.sg_data.transaction_data.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(&offset);
+    tx.sg_data.buffers_size = 8;
+
+    expect_tx_rejected(tx);
+  }
+
+  ASSERT_THAT(write(done_pipe.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
 }  // namespace
 
 namespace starnix_binder {

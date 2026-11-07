@@ -1518,7 +1518,7 @@ pub mod tests {
                 strong_ref_addr: UserAddress::const_from(0x0000000000000100),
             };
 
-            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+            const DATA_PREAMBLE: &[u8; 8] = b"stuff\0\0\0";
 
             let mut transaction_data = vec![];
             transaction_data.extend(DATA_PREAMBLE);
@@ -1612,7 +1612,7 @@ pub mod tests {
                 sender.proc.lock().handles.dec_strong(handle.object_index(), &mut RefCountActions::default_released()).expect("dec_strong");
             }
 
-            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+            const DATA_PREAMBLE: &[u8; 8] = b"stuff\0\0\0";
 
             let mut transaction_data = vec![];
             transaction_data.extend(DATA_PREAMBLE);
@@ -1691,7 +1691,7 @@ pub mod tests {
                 .handles
                 .insert_for_transaction(guard, &mut RefCountActions::default_released());
 
-            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+            const DATA_PREAMBLE: &[u8; 8] = b"stuff\0\0\0";
 
             let mut transaction_data = vec![];
             transaction_data.extend(DATA_PREAMBLE);
@@ -1801,7 +1801,7 @@ pub mod tests {
                 .handles
                 .insert_for_transaction(guard, &mut RefCountActions::default_released());
 
-            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+            const DATA_PREAMBLE: &[u8; 8] = b"stuff\0\0\0";
 
             let mut transaction_data = vec![];
             let mut offsets = vec![];
@@ -2712,6 +2712,184 @@ pub mod tests {
     }
 
     #[fuchsia::test]
+    async fn transaction_translation_fails_on_unaligned_object_offset() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+            let mut receiver_shared_memory = receiver.lock_shared_memory();
+            let mut allocations =
+                receiver_shared_memory.allocate_buffers(0, 0, 0, 0).expect("allocate buffers");
+
+            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+
+            let mut transaction_data = vec![];
+            transaction_data.extend(DATA_PREAMBLE);
+            let offsets = [transaction_data.len() as binder_uintptr_t];
+            transaction_data.extend(struct_with_union_into_bytes!(flat_binder_object {
+                hdr.type_: BINDER_TYPE_BINDER,
+                flags: 0,
+                cookie: 0x100,
+                __bindgen_anon_1.binder: 0x10,
+            }));
+
+            let transaction_ref_error = device
+                .translate_objects(
+                    &sender.context(current_task),
+                    &mut Vec::new(),
+                    receiver.task(),
+                    &receiver.proc,
+                    &offsets,
+                    &mut transaction_data,
+                    &mut allocations.scatter_gather_buffer,
+                )
+                .expect_err("translate handles unexpectedly succeeded");
+
+            assert_eq!(transaction_ref_error, TransactionError::Malformed(errno!(EINVAL)));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn transaction_fails_when_sg_buffer_fixup_offsets_overlap_or_violate_parent_chain() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+
+            let sender_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let mut writer = UserMemoryWriter::new(&current_task, sender_addr);
+
+            const PARENT_LEN: usize = 16;
+            const CHILD_LEN: usize = 8;
+            let parent_buf_addr = writer.write(&[0; PARENT_LEN]);
+            let child0_buf_addr = writer.write(&[0; CHILD_LEN]);
+            let child1_buf_addr = writer.write(&[0; CHILD_LEN]);
+
+            // Case 1: Two child BINDER_TYPE_PTR objects fixing up the same parent_offset (0) in
+            // parent buffer 0 must be rejected.
+            let transaction_data_addr = writer.current_address();
+            let obj0_addr = writer.write_object(&binder_buffer_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+                buffer: parent_buf_addr.ptr() as u64,
+                length: PARENT_LEN as u64,
+                ..binder_buffer_object::default()
+            });
+            let obj1_addr = writer.write_object(&binder_buffer_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+                buffer: child0_buf_addr.ptr() as u64,
+                length: CHILD_LEN as u64,
+                flags: BINDER_BUFFER_FLAG_HAS_PARENT,
+                parent: 0,
+                parent_offset: 0,
+            });
+            let obj2_addr = writer.write_object(&binder_buffer_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+                buffer: child1_buf_addr.ptr() as u64,
+                length: CHILD_LEN as u64,
+                flags: BINDER_BUFFER_FLAG_HAS_PARENT,
+                parent: 0,
+                parent_offset: 0,
+            });
+            let offsets_addr = writer.current_address();
+            writer.write_object(&((obj0_addr - transaction_data_addr) as u64));
+            writer.write_object(&((obj1_addr - transaction_data_addr) as u64));
+            writer.write_object(&((obj2_addr - transaction_data_addr) as u64));
+            let end_data_addr = writer.current_address();
+
+            let input = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    target: binder_transaction_data__bindgen_ty_1 { handle: 1 },
+                    data_size: (offsets_addr - transaction_data_addr) as u64,
+                    offsets_size: (end_data_addr - offsets_addr) as u64,
+                    data: binder_transaction_data__bindgen_ty_2 {
+                        ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                            buffer: transaction_data_addr.ptr() as u64,
+                            offsets: offsets_addr.ptr() as u64,
+                        },
+                    },
+                    ..binder_transaction_data::new_zeroed()
+                },
+                buffers_size: (PARENT_LEN + CHILD_LEN * 2) as u64,
+            };
+            assert_eq!(
+                device
+                    .copy_transaction_buffers(
+                        &sender.context(current_task),
+                        &mut Vec::new(),
+                        receiver.task(),
+                        &receiver.proc,
+                        &input,
+                        None,
+                    )
+                    .expect_err("overlapping BINDER_TYPE_PTR fixups should fail"),
+                TransactionError::Malformed(errno!(EINVAL))
+            );
+
+            // Case 2: A BINDER_TYPE_FDA overlapping an already-written BINDER_TYPE_PTR fixup at
+            // parent_offset = 0 (or targeting an earlier root buffer after a new root buffer resets
+            // the active parent chain) must be rejected.
+            let transaction_data2_addr = writer.current_address();
+            let p0_addr = writer.write_object(&binder_buffer_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+                buffer: parent_buf_addr.ptr() as u64,
+                length: PARENT_LEN as u64,
+                ..binder_buffer_object::default()
+            });
+            let c0_addr = writer.write_object(&binder_buffer_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+                buffer: child0_buf_addr.ptr() as u64,
+                length: CHILD_LEN as u64,
+                flags: BINDER_BUFFER_FLAG_HAS_PARENT,
+                parent: 0,
+                parent_offset: 0,
+            });
+            let fda_addr = writer.write_object(&binder_fd_array_object {
+                hdr: binder_object_header { type_: BINDER_TYPE_FDA },
+                pad: 0,
+                num_fds: 1,
+                parent: 0,
+                parent_offset: 0,
+            });
+            let offsets2_addr = writer.current_address();
+            writer.write_object(&((p0_addr - transaction_data2_addr) as u64));
+            writer.write_object(&((c0_addr - transaction_data2_addr) as u64));
+            writer.write_object(&((fda_addr - transaction_data2_addr) as u64));
+            let end_data2_addr = writer.current_address();
+
+            let input2 = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    target: binder_transaction_data__bindgen_ty_1 { handle: 1 },
+                    data_size: (offsets2_addr - transaction_data2_addr) as u64,
+                    offsets_size: (end_data2_addr - offsets2_addr) as u64,
+                    data: binder_transaction_data__bindgen_ty_2 {
+                        ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                            buffer: transaction_data2_addr.ptr() as u64,
+                            offsets: offsets2_addr.ptr() as u64,
+                        },
+                    },
+                    ..binder_transaction_data::new_zeroed()
+                },
+                buffers_size: (PARENT_LEN + CHILD_LEN) as u64,
+            };
+            assert_eq!(
+                device
+                    .copy_transaction_buffers(
+                        &sender.context(current_task),
+                        &mut Vec::new(),
+                        receiver.task(),
+                        &receiver.proc,
+                        &input2,
+                        None,
+                    )
+                    .expect_err("BINDER_TYPE_FDA overlapping BINDER_TYPE_PTR should fail"),
+                TransactionError::Malformed(errno!(EINVAL))
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
     async fn transaction_drop_references_on_failed_transaction() {
         spawn_kernel_and_run(async |current_task| {
             let device = BinderDevice::default();
@@ -3410,7 +3588,7 @@ pub mod tests {
                 strong_ref_addr: UserAddress::const_from(0x0000000000000100),
             };
 
-            const DATA_PREAMBLE: &[u8; 5] = b"stuff";
+            const DATA_PREAMBLE: &[u8; 8] = b"stuff\0\0\0";
 
             let mut transaction_data = vec![];
             transaction_data.extend(DATA_PREAMBLE);

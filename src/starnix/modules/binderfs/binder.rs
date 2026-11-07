@@ -2130,15 +2130,24 @@ impl BinderDriver {
             TransientTransactionState::new(target_resource_accessor, target_proc);
         release_on_error!(transaction_state, (), {
             let mut sg_remaining_buffer = sg_buffer.user_buffer();
-            let mut sg_buffer_offset = 0;
+            let mut sg_buffer_offset = 0usize;
+            let mut min_offset = 0usize;
+            let mut active_parent_chain: Vec<(usize, usize)> = Vec::new();
             let mut files = Vec::new();
             for (offset_idx, object_offset) in offsets.iter().map(|o| *o as usize).enumerate() {
-                // Bounds-check the offset.
-                if object_offset >= transaction_data.len() {
+                // Enforce 4-byte alignment and monotonically non-overlapping object offsets,
+                // matching Linux's binder_transaction off_min validation.
+                if object_offset % std::mem::size_of::<u32>() != 0
+                    || object_offset < min_offset
+                    || object_offset >= transaction_data.len()
+                {
                     return error!(EINVAL)?;
                 }
                 let serialized_object =
                     SerializedBinderObject::from_bytes(&transaction_data[object_offset..])?;
+                min_offset = object_offset
+                    .checked_add(serialized_object.serialized_size())
+                    .ok_or_else(|| errno!(EINVAL))?;
                 let translated_object = match serialized_object {
                     SerializedBinderObject::Handle { handle, flags, cookie } => {
                         security::binder_transfer_binder(
@@ -2236,15 +2245,21 @@ impl BinderDriver {
                         parent,
                         parent_offset,
                     } => {
-                        // Copy the memory pointed to by this buffer object into the receiver.
-                        if length > sg_remaining_buffer.length {
+                        // Pad the length of this buffer so that the next buffer starts at an aligned
+                        // offset, and check against the remaining scatter-gather capacity up front.
+                        let padded_length =
+                            round_up_to_increment(length, std::mem::size_of::<binder_uintptr_t>())?;
+                        if padded_length > sg_remaining_buffer.length {
                             return error!(EINVAL)?;
                         }
-                        source.memory_accessor.read_memory_to_slice(
-                            buffer,
-                            &mut sg_buffer.as_mut_bytes()
-                                [sg_buffer_offset..sg_buffer_offset + length],
-                        )?;
+                        let dst_end =
+                            sg_buffer_offset.checked_add(length).ok_or_else(|| errno!(EINVAL))?;
+                        let dst_slice = sg_buffer
+                            .as_mut_bytes()
+                            .get_mut(sg_buffer_offset..dst_end)
+                            .ok_or_else(|| errno!(EINVAL))?;
+                        // Copy the memory pointed to by this buffer object into the receiver.
+                        source.memory_accessor.read_memory_to_slice(buffer, dst_slice)?;
 
                         let translated_buffer_address = sg_remaining_buffer.address;
 
@@ -2252,13 +2267,18 @@ impl BinderDriver {
                         // this buffer. This pointer will need to be translated to the receiver's
                         // address space.
                         if flags & BINDER_BUFFER_FLAG_HAS_PARENT != 0 {
-                            // The parent buffer must come earlier in the object list and already be
-                            // copied into the receiver's address space. Otherwise we would be fixing
-                            // up memory in the sender's address space, which is marked const in the
-                            // userspace runtime.
+                            // The parent buffer must come earlier in the object list, be on the
+                            // active ancestor chain, and have monotonically non-overlapping fixup
+                            // offsets (matching Linux's `binder_validate_fixup`).
                             if parent >= offset_idx {
                                 return error!(EINVAL)?;
                             }
+                            validate_and_advance_parent_fixup(
+                                &mut active_parent_chain,
+                                parent,
+                                parent_offset,
+                                std::mem::size_of::<binder_uintptr_t>(),
+                            )?;
 
                             // Find the parent buffer payload. There is a pointer in the buffer
                             // that points to this object.
@@ -2277,13 +2297,12 @@ impl BinderDriver {
                             translated_buffer_address
                                 .write_to_prefix(&mut parent_buffer_payload[parent_offset..])
                                 .map_err(|_| errno!(EINVAL))?;
+                        } else {
+                            active_parent_chain.clear();
                         }
+                        active_parent_chain.push((offset_idx, 0));
 
                         // Update the scatter-gather buffer to account for the buffer we just wrote.
-                        // We pad the length of this buffer so that the next buffer starts at an aligned
-                        // offset.
-                        let padded_length =
-                            round_up_to_increment(length, std::mem::size_of::<binder_uintptr_t>())?;
                         sg_remaining_buffer = UserBuffer {
                             address: (sg_remaining_buffer.address + padded_length)?,
                             length: sg_remaining_buffer.length - padded_length,
@@ -2300,13 +2319,21 @@ impl BinderDriver {
                         }
                     }
                     SerializedBinderObject::FileArray { num_fds, parent, parent_offset } => {
-                        // The parent buffer must come earlier in the object list and already be
-                        // copied into the receiver's address space. Otherwise we would be fixing
-                        // up memory in the sender's address space, which is marked const in the
-                        // userspace runtime.
+                        // The parent buffer must come earlier in the object list, be on the
+                        // active ancestor chain, and have monotonically non-overlapping fixup
+                        // offsets (matching Linux's `binder_validate_fixup`).
                         if parent >= offset_idx {
                             return error!(EINVAL)?;
                         }
+                        let fixup_size = num_fds
+                            .checked_mul(std::mem::size_of::<u32>())
+                            .ok_or_else(|| errno!(EINVAL))?;
+                        validate_and_advance_parent_fixup(
+                            &mut active_parent_chain,
+                            parent,
+                            parent_offset,
+                            fixup_size,
+                        )?;
 
                         // Find the parent buffer payload. The file descriptor array is in here.
                         let parent_buffer_payload = find_parent_buffer(
@@ -2459,6 +2486,26 @@ impl BinderDriver {
     }
 }
 
+/// Validates that `parent` is on the active ancestor chain and that `parent_offset` is at or after
+/// `parent`'s `min_fixup_offset`, then pops any completed descendant subtrees and advances
+/// `parent`'s `min_fixup_offset` by `fixup_size` (matching Linux's `binder_validate_fixup`).
+fn validate_and_advance_parent_fixup(
+    active_parent_chain: &mut Vec<(usize, usize)>,
+    parent: usize,
+    parent_offset: usize,
+    fixup_size: usize,
+) -> Result<(), Errno> {
+    while active_parent_chain.last().is_some_and(|(idx, _)| *idx != parent) {
+        active_parent_chain.pop();
+    }
+    let (_, min_fixup_offset) = active_parent_chain.last_mut().ok_or_else(|| errno!(EINVAL))?;
+    if parent_offset < *min_fixup_offset {
+        return error!(EINVAL);
+    }
+    *min_fixup_offset = parent_offset.checked_add(fixup_size).ok_or_else(|| errno!(EINVAL))?;
+    Ok(())
+}
+
 /// Finds a buffer object's payload in the transaction. The buffer object describing the payload is
 /// deserialized from `transaction_data` at `buffer_object_offset`. The actual payload is located in
 /// `sg_buffer`. The buffer object must have already been validated and its payload copied to
@@ -2500,7 +2547,10 @@ fn find_parent_buffer<'a>(
         buffer_payload_start.checked_add(buffer_payload_length).ok_or_else(|| errno!(EINVAL))?;
 
     // Return a slice that represents the parent buffer.
-    Ok(&mut sg_buffer.as_mut_bytes()[buffer_payload_start..buffer_payload_end])
+    sg_buffer
+        .as_mut_bytes()
+        .get_mut(buffer_payload_start..buffer_payload_end)
+        .ok_or_else(|| errno!(EINVAL))
 }
 
 /// Represents a file descriptor during a binder transaction.
