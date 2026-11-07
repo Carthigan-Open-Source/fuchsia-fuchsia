@@ -39,6 +39,7 @@ test_suite(
         "//src/sys/stash:stash-tests",
         "//src/sys/stash/tests/inspect:stash-integration-tests",
         "//src/sys/test_manager:test-manager-unittests",
+        "//src/sys/test_manager/debug_data_processor:tests",
         "//src/sys/test_manager/tests/chromium_tests:tests",
         "//src/sys/test_manager/tests/test_data:debug-data-test_test",
         "//src/sys/test_runners:test-runner-test-lib-unit-tests",
