@@ -44,14 +44,6 @@ fn sbc_decode() -> Result<()> {
     let output_format = FormatDetails {
         format_details_version_ordinal: Some(1),
         mime_type: Some("audio/pcm".to_string()),
-        domain: Some(DomainFormat::Audio(AudioFormat::Uncompressed(AudioUncompressedFormat::Pcm(
-            PcmFormat {
-                pcm_mode: AudioPcmMode::Linear,
-                bits_per_sample: 16,
-                frames_per_second: 44100,
-                channel_map: vec![AudioChannelId::Lf],
-            },
-        )))),
         pcm_format: Some(PcmFormat2 {
             pcm_mode: Some(AudioPcmMode2::Linear),
             bits_per_sample: Some(16),
@@ -94,14 +86,6 @@ fn sbc_decode_large_input_chunk() -> Result<()> {
     let output_format2 = FormatDetails {
         format_details_version_ordinal: Some(1),
         mime_type: Some("audio/pcm".to_string()),
-        domain: Some(DomainFormat::Audio(AudioFormat::Uncompressed(AudioUncompressedFormat::Pcm(
-            PcmFormat {
-                pcm_mode: AudioPcmMode::Linear,
-                bits_per_sample: 16,
-                frames_per_second: 44100,
-                channel_map: vec![AudioChannelId::Lf],
-            },
-        )))),
         pcm_format: Some(PcmFormat2 {
             pcm_mode: Some(AudioPcmMode2::Linear),
             bits_per_sample: Some(16),
@@ -144,14 +128,6 @@ fn cvsd_simple_decode() -> Result<()> {
     let output_format = FormatDetails {
         format_details_version_ordinal: Some(1),
         mime_type: Some("audio/pcm".to_string()),
-        domain: Some(DomainFormat::Audio(AudioFormat::Uncompressed(AudioUncompressedFormat::Pcm(
-            PcmFormat {
-                pcm_mode: AudioPcmMode::Linear,
-                bits_per_sample: 16,
-                frames_per_second: 64000,
-                channel_map: vec![AudioChannelId::Lf],
-            },
-        )))),
         pcm_format: Some(PcmFormat2 {
             pcm_mode: Some(AudioPcmMode2::Linear),
             bits_per_sample: Some(16),
@@ -204,14 +180,6 @@ fn lc3_simple_decode() -> Result<()> {
     let output_format = FormatDetails {
         format_details_version_ordinal: Some(1),
         mime_type: Some("audio/pcm".to_string()),
-        domain: Some(DomainFormat::Audio(AudioFormat::Uncompressed(AudioUncompressedFormat::Pcm(
-            PcmFormat {
-                pcm_mode: AudioPcmMode::Linear,
-                bits_per_sample: BITS_PER_SAMPLE,
-                frames_per_second: FRAMES_PER_SECOND,
-                channel_map: vec![AudioChannelId::Lf],
-            },
-        )))),
         pcm_format: Some(PcmFormat2 {
             pcm_mode: Some(AudioPcmMode2::Linear),
             bits_per_sample: Some(BITS_PER_SAMPLE),

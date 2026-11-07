@@ -12,7 +12,6 @@
 #include <lib/fidl/cpp/clone.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
-#include <lib/media/codec_impl/fourcc.h>
 #include <lib/media/test/codec_client.h>
 #include <lib/media/test/one_shot_event.h>
 #include <lib/stdcompat/span.h>
@@ -314,60 +313,6 @@ void CheckFormatIntegrity(const fuchsia::images2::ImageFormat& image_format,
     }
     default:
       Exit("pixel_format != NV12 && pixel_format != YV12");
-  }
-}
-
-// Check to make sure that fields in the VideoUncompressedFormat matches the ImageFormat
-void CheckMismatchedFormats(const fuchsia::media::VideoUncompressedFormat& uncompressed,
-                            const fuchsia::sysmem::ImageFormat_2& image_format) {
-  switch (uncompressed.fourcc) {
-    case make_fourcc('N', 'V', '1', '2'): {
-      if (image_format.pixel_format.type != fuchsia::sysmem::PixelFormatType::NV12) {
-        Exit("Mismatched pixel format types between uncompressed and image format");
-      }
-
-      if ((uncompressed.primary_width_pixels != image_format.coded_width) ||
-          (uncompressed.secondary_width_pixels != image_format.coded_width / 2) ||
-          (uncompressed.primary_display_width_pixels != image_format.display_width)) {
-        Exit("Mismatched width between uncompressed and image format");
-      }
-
-      if ((uncompressed.primary_height_pixels != image_format.coded_height) ||
-          (uncompressed.secondary_height_pixels != image_format.coded_height / 2) ||
-          (uncompressed.primary_display_height_pixels != image_format.display_height)) {
-        Exit("Mismatched height between uncompressed and image format");
-      }
-
-      if ((uncompressed.primary_line_stride_bytes != image_format.bytes_per_row) ||
-          (uncompressed.secondary_line_stride_bytes != image_format.bytes_per_row)) {
-        Exit("Mismatched stride between uncompressed and image format");
-      }
-      break;
-    }
-    case make_fourcc('Y', 'V', '1', '2'): {
-      if (image_format.pixel_format.type != fuchsia::sysmem::PixelFormatType::YV12) {
-        Exit("Mismatched pixel format types between uncompressed and image format");
-      }
-
-      if ((uncompressed.primary_width_pixels != image_format.coded_width) ||
-          (uncompressed.secondary_width_pixels != image_format.coded_width / 2) ||
-          (uncompressed.primary_display_width_pixels != image_format.display_width)) {
-        Exit("Mismatched width between uncompressed and image format");
-      }
-      if ((uncompressed.primary_height_pixels != image_format.coded_height) ||
-          (uncompressed.secondary_height_pixels != image_format.coded_height / 2) ||
-          (uncompressed.primary_display_height_pixels != image_format.display_height)) {
-        Exit("Mismatched height between uncompressed and image format");
-      }
-
-      if ((uncompressed.primary_line_stride_bytes != image_format.bytes_per_row) ||
-          (uncompressed.secondary_line_stride_bytes != image_format.bytes_per_row / 2)) {
-        Exit("Mismatched stride between uncompressed and image format");
-      }
-      break;
-    }
-    default:
-      Exit("Unsupported pixel format");
   }
 }
 
@@ -1255,18 +1200,6 @@ void VideoDecoderRunner::Run() {
 
         // Ensure that image_format doesn't exceed packet requirements
         CheckFormatIntegrity(*raw_image_format, packet);
-
-        if (format_details.has_domain()) {
-          if (!format_details.domain().is_video()) {
-            Exit("!format.domain.is_video()");
-          }
-          const fuchsia::media::VideoFormat& video_format = format_details.domain().video();
-          if (!video_format.is_uncompressed()) {
-            Exit("!video.is_uncompressed()");
-          }
-          const fuchsia::media::VideoUncompressedFormat& uncompressed = video_format.uncompressed();
-          CheckMismatchedFormats(uncompressed, uncompressed.image_format);
-        }
       }
 
       if (frame_index == 0) {

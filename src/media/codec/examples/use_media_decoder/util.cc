@@ -210,24 +210,6 @@ void SHA256_Update_AudioParameters(SHA256_CTX* sha256_ctx, const fuchsia::media:
   }
 }
 
-void SHA256_Update_VideoParameters(SHA256_CTX* sha256_ctx,
-                                   const fuchsia::media::VideoUncompressedFormat& video) {
-  UpdateSha256(sha256_ctx, video.fourcc);
-  UpdateSha256(sha256_ctx, video.primary_width_pixels);
-  UpdateSha256(sha256_ctx, video.primary_height_pixels);
-  UpdateSha256(sha256_ctx, video.secondary_width_pixels);
-  UpdateSha256(sha256_ctx, video.secondary_height_pixels);
-  UpdateSha256(sha256_ctx, video.planar);
-  UpdateSha256(sha256_ctx, video.swizzled);
-  UpdateSha256(sha256_ctx, video.primary_line_stride_bytes);
-  UpdateSha256(sha256_ctx, video.secondary_line_stride_bytes);
-  UpdateSha256(sha256_ctx, video.primary_start_offset);
-  UpdateSha256(sha256_ctx, video.secondary_start_offset);
-  UpdateSha256(sha256_ctx, video.tertiary_start_offset);
-  UpdateSha256(sha256_ctx, video.primary_pixel_stride);
-  UpdateSha256(sha256_ctx, video.secondary_pixel_stride);
-}
-
 void SHA256_Update_VideoPlane(SHA256_CTX* sha256_ctx, uint8_t* start, uint32_t width,
                               uint32_t stride, uint32_t height) {
   uint8_t* src = start;
