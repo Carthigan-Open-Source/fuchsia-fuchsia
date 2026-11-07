@@ -181,6 +181,7 @@ class TraceManagerTest : public gtest::TestLoopFixture,
   }
 
   void DropSocket() { destination_.reset(); }
+  const zx::socket& destination() const { return destination_; }
 
   // Reads and decodes all records currently buffered on the consumer end of the trace socket.
   std::vector<trace::Record> ReadRecordsFromSocket();

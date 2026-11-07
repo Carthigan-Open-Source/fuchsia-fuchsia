@@ -3,11 +3,14 @@
 // found in the LICENSE file.
 
 #include <lib/syslog/cpp/macros.h>
+#include <lib/trace-engine/fields.h>
 
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
+#include <trace-reader/reader.h>
 #include <trace-reader/records.h>
 
 #include "src/performance/trace_manager/tests/trace_manager_test.h"
@@ -520,6 +523,68 @@ TEST_F(TraceManagerTest, StopTimeoutIgnoresLateV2EventsAndAllowsRestart) {
   provider1->MarkTerminated();
   RunLoopUntilIdle();
   EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify multi-run deferred sessions flush subsequent runs cleanly without dropping Run 2 records
+// or re-sending Run 1 records.
+TEST_F(TraceManagerTest, DeferredMultiRunFlushesSubsequentRunRecords) {
+  ConnectToProvisionerService();
+
+  FakeProvider* v1_provider = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &v1_provider));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+
+  std::vector<trace::Record> records;
+  trace::TraceReader reader(
+      [&records](trace::Record record) { records.push_back(std::move(record)); },
+      [](std::string_view error) { ADD_FAILURE() << "TraceReader error: " << error; });
+
+  auto drain_into_reader = [&]() {
+    std::vector<uint8_t> bytes;
+    uint8_t chunk_buf[4096];
+    while (true) {
+      size_t actual = 0;
+      zx_status_t status = destination().read(0, chunk_buf, sizeof(chunk_buf), &actual);
+      if (status == ZX_ERR_SHOULD_WAIT || status == ZX_ERR_PEER_CLOSED) {
+        break;
+      }
+      ASSERT_EQ(status, ZX_OK);
+      bytes.insert(bytes.end(), chunk_buf, chunk_buf + actual);
+    }
+    ASSERT_GT(bytes.size(), 0u);
+    ASSERT_EQ(bytes.size() % sizeof(uint64_t), 0u);
+    std::vector<uint64_t> words(trace::BytesToWords(bytes.size()));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    trace::Chunk chunk(words.data(), words.size());
+    EXPECT_TRUE(reader.ReadRecords(chunk));
+    EXPECT_EQ(chunk.remaining_words(), 0u);
+  };
+
+  auto count_init_records = [&]() {
+    return std::ranges::count_if(records, [](const trace::Record& r) {
+      return r.type() == trace::RecordType::kInitialization;
+    });
+  };
+
+  ASSERT_TRUE(StartSession());
+  ASSERT_TRUE(StopSession());
+  ASSERT_NO_FATAL_FAILURE(drain_into_reader());
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+  EXPECT_EQ(count_init_records(), 1);
+
+  ASSERT_TRUE(StartSession());
+  ASSERT_TRUE(StopSession());
+  ASSERT_NO_FATAL_FAILURE(drain_into_reader());
+  // ProviderInfo was written only in Run 1 (not re-sent), while Run 2's Initialization record was
+  // flushed cleanly.
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+  EXPECT_EQ(count_init_records(), 2);
+
+  ASSERT_TRUE(TerminateSession());
 }
 
 }  // namespace test
