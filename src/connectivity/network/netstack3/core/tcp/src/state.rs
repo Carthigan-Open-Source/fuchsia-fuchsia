@@ -1871,7 +1871,10 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
                     timestamp: ts_opt.make_option_for_ack(now).map(TxTimestampOption::into),
                 };
                 // We may have to trim bytes_to_send to account for options.
+                let untrimmed_bytes_to_send = bytes_to_send;
                 let bytes_to_send = bytes_to_send.min(u32::from(mss.payload_size(&options).get()));
+                // If we trimmed data, the FIN can't go out with this segment.
+                let has_fin = has_fin && bytes_to_send == untrimmed_bytes_to_send;
 
                 // From https://datatracker.ietf.org/doc/html/rfc9293#section-3.9.1.2:
                 //
@@ -7356,6 +7359,50 @@ mod test {
             true => with_poll_send_result::<true>(f, reserved_bytes),
             false => with_poll_send_result::<false>(f, reserved_bytes),
         }
+    }
+
+    // Tests that when outgoing options (SACK blocks) trim a segment that would
+    // otherwise carry all of the remaining data and the FIN, the FIN is held
+    // back rather than being sent ahead of the trimmed data.
+    #[test]
+    fn poll_send_options_trim_holds_back_fin() {
+        // Without SACK blocks, all of the data and the FIN fit in a single
+        // full-sized segment.
+        let data_len = usize::from(DEVICE_EFFECTIVE_MSS.get()) - 1;
+        let mut snd = Send::<FakeInstant, _, true>::default_for_test_at(
+            TEST_ISS,
+            RingBuffer::with_data(data_len, &vec![0xaa; data_len]),
+        );
+        // Receiver with a hole in the assembler so outgoing segments carry a
+        // SACK block.
+        let mut rcv = Recv::<FakeInstant, _>::default_for_test(RingBuffer::default());
+        let RecvBufferState::Open { buffer: _, assembler } = &mut rcv.buffer else {
+            unreachable!("receive buffer is open");
+        };
+        assert_eq!(assembler.insert(TEST_IRS + 11..TEST_IRS + 21), 0);
+        let payload_len = usize::from(
+            DEVICE_EFFECTIVE_MSS
+                .payload_size(&SegmentOptions {
+                    sack_blocks: rcv.sack_blocks(),
+                    timestamp: Some(DEFAULT_ACK_TS_OPT),
+                })
+                .get(),
+        );
+        assert!(payload_len < data_len, "{payload_len} >= {data_len}");
+        let counters = FakeTcpCounters::default();
+        let TxSegment { segment: seg, gso_size: _ } = snd
+            .poll_send(
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                &mut rcv,
+                FakeInstant::default(),
+                &SocketOptions::default_for_state_tests(),
+                Gso::Disabled,
+            )
+            .expect("has data");
+        assert_eq!(seg.header().options.sack_blocks().iter_skip_invalid().count(), 1);
+        assert_eq!(seg.data().len(), payload_len);
+        assert_eq!(seg.header().control, None);
     }
 
     #[test]
