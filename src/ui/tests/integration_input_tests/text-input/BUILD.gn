@@ -20,7 +20,6 @@ group("tests") {
   testonly = true
   deps = [
     ":text-input-test",
-    "text-input-chromium",
 
     # The deps below are necessary on minimal product configs.
     # TODO(https://fxbug.dev/42070261): These should be provided by the Product
@@ -35,53 +34,18 @@ cc_test_executable("text-input-test-bin") {
   output_name = "text-input-test"
   deps = [
     "//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_cpp",
-    "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp",
-    "//sdk/fidl/fuchsia.cobalt:fuchsia.cobalt_cpp",
-    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
-    "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/fidl/fuchsia.fonts:fuchsia.fonts_cpp",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
-    "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
-    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_cpp",
-    "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
-    "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
-    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
-    "//sdk/fidl/fuchsia.session.scene:fuchsia.session.scene_cpp",
-    "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
-    "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
     "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_cpp",
-    "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
-    "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
-    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
-    "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
-    "//sdk/fidl/fuchsia.web:fuchsia.web_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/fdio",
-    "//sdk/lib/fit",
+    "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+    "//sdk/fidl/fuchsia.web:fuchsia.web_hlcpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/stdcompat",
     "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//sdk/lib/sys/cpp",
-    "//src/lib/fostr/fidl/fuchsia.ui.input",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
-    "//src/lib/json_parser",
-    "//src/lib/testing/loop_fixture",
-    "//src/ui/input/testing/fake_input_report_device",
-    "//src/ui/testing/util:fidl_cpp_helpers",
     "//src/ui/testing/util:portable_ui_test",
+    "//src/ui/testing/util:web_view_client",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/zx",
-
-    # TODO(https://fxbug.dev/355738783): Fix after realm builder support new C++ binding.
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp_hlcpp_conversion",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_hlcpp_conversion",
-    "//sdk/lib/fidl/cpp:hlcpp_conversion",
   ]
 }
 
@@ -98,8 +62,6 @@ fuchsia_test_component("text-input-test-component") {
 fuchsia_test_package("text-input-test") {
   test_components = [ ":text-input-test-component" ]
   deps = [
-    "text-input-chromium:text-input-chromium-component",
-
     # TODO(https://fxbug.dev/42070261): These should be provided by the Product
     # configurations on which these tests run rather than as deps.
     # TODO(https://fxbug.dev/42070261): Should these be deps of the individual test

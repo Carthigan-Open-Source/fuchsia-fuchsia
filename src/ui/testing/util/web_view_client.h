@@ -75,9 +75,11 @@ class WebViewClient final : public fuchsia::ui::app::ViewProvider,
   // Precondition: `is_started()` must be true.
   void ExecuteJavaScript(std::string_view script, fit::closure on_complete = nullptr);
 
-  // Sends `REGISTER_PORT` with a newly created `MessagePort` to the web page
-  // and invokes `on_registered` once the page replies `PORT_REGISTERED` (or
-  // `PORT_REGISTERED WINDOW_RESIZED`, which also sets `is_window_resized()`).
+  // Injects message-port and resize-tracking helpers (`port` and
+  // `waitForVisible(elementId)`) into the current page, registers a
+  // `MessagePort` with the page, and invokes `on_registered` once the port
+  // handshake completes. Also updates `is_window_resized()` once the page
+  // reports non-zero window dimensions.
   //
   // Precondition: `is_started()` must be true.
   void RegisterMessagePort(fit::closure on_registered);

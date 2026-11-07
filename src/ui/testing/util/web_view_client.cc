@@ -59,6 +59,42 @@ constexpr char kBuildInfoProviderUrl[] = "#meta/fake_build_info.cm";
 constexpr char kFakeCobalt[] = "cobalt";
 constexpr char kFakeCobaltUrl[] = "#meta/fake_cobalt.cm";
 
+constexpr std::string_view kMessagePortSetupJs = R"JS(
+  let port;
+  window.onresize = function(event) {
+    if (window.innerWidth != 0 && window.innerHeight != 0) {
+      document.title = [document.title, 'window_resized'].join(' ');
+    }
+  };
+  window.addEventListener('message', function(event) {
+    if (event.data == 'REGISTER_PORT') {
+      port = event.ports[0];
+      if (window.innerWidth != 0 && window.innerHeight != 0) {
+        port.postMessage('PORT_REGISTERED WINDOW_RESIZED');
+      } else {
+        port.postMessage('PORT_REGISTERED');
+      }
+    }
+  }, false);
+  function waitForVisible(elementId) {
+    return new Promise((resolve) => {
+      function check() {
+        const element = document.getElementById(elementId);
+        if (element) {
+          const hasDimensions = element.offsetWidth > 0 && element.offsetHeight > 0;
+          const style = window.getComputedStyle(element);
+          if (hasDimensions && style.visibility === 'visible') {
+            resolve(element);
+            return;
+          }
+        }
+        requestAnimationFrame(check);
+      }
+      requestAnimationFrame(check);
+    });
+  }
+)JS";
+
 fuchsia::mem::Buffer BufferFromString(std::string_view script) {
   fuchsia::mem::Buffer buffer;
   uint64_t num_bytes = script.size();
@@ -212,27 +248,30 @@ void WebViewClient::ExecuteJavaScript(std::string_view script, fit::closure on_c
 
 void WebViewClient::RegisterMessagePort(fit::closure on_registered) {
   FX_CHECK(is_started_);
-  fuchsia::web::WebMessage web_message;
-  web_message.set_data(BufferFromString("REGISTER_PORT"));
+  ExecuteJavaScript(
+      kMessagePortSetupJs, [this, on_registered = std::move(on_registered)]() mutable {
+        fuchsia::web::WebMessage web_message;
+        web_message.set_data(BufferFromString("REGISTER_PORT"));
 
-  std::vector<fuchsia::web::OutgoingTransferable> outgoing;
-  outgoing.emplace_back(
-      fuchsia::web::OutgoingTransferable::WithMessagePort(message_port_.NewRequest(dispatcher_)));
-  web_message.set_outgoing_transfer(std::move(outgoing));
+        std::vector<fuchsia::web::OutgoingTransferable> outgoing;
+        outgoing.emplace_back(fuchsia::web::OutgoingTransferable::WithMessagePort(
+            message_port_.NewRequest(dispatcher_)));
+        web_message.set_outgoing_transfer(std::move(outgoing));
 
-  web_frame_->PostMessage(/*target_origin=*/"*", std::move(web_message),
-                          [](auto result) { FX_CHECK(!result.is_err()); });
-  message_port_->ReceiveMessage(
-      [this, on_registered = std::move(on_registered)](fuchsia::web::WebMessage web_message) {
-        std::string message = StringFromBuffer(web_message.data());
-        if (message == "PORT_REGISTERED WINDOW_RESIZED") {
-          is_window_resized_ = true;
-        } else {
-          FX_CHECK(message == "PORT_REGISTERED") << "Unexpected message: " << message;
-        }
-        if (on_registered) {
-          on_registered();
-        }
+        web_frame_->PostMessage(/*target_origin=*/"*", std::move(web_message),
+                                [](auto result) { FX_CHECK(!result.is_err()); });
+        message_port_->ReceiveMessage(
+            [this, on_registered = std::move(on_registered)](fuchsia::web::WebMessage web_message) {
+              std::string message = StringFromBuffer(web_message.data());
+              if (message == "PORT_REGISTERED WINDOW_RESIZED") {
+                is_window_resized_ = true;
+              } else {
+                FX_CHECK(message == "PORT_REGISTERED") << "Unexpected message: " << message;
+              }
+              if (on_registered) {
+                on_registered();
+              }
+            });
       });
 }
 

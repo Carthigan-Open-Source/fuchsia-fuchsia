@@ -48,7 +48,7 @@ Note the IP address of your Fuchsia device. Let's assume that the address
 is `192.168.86.23` for the sake of this example.
 
 Ensure that the web engine is started up to support remote debugging.
-If you look at [text-input-chromium/text-input-chromium.cc], the following
+If you look at `//src/ui/testing/util/web_view_client.cc`, the following
 pieces of configuration take care of that:
 
 ```
@@ -66,13 +66,10 @@ Next, we create a frame passing debugging parameters like this:
 
 ```
 fuchsia::web::CreateFrameParams frame_params;
-frame_params.set_debug_name("text-input-chromium");
+frame_params.set_debug_name("text-input-test");
 frame_params.set_enable_remote_debugging(true);
 web_context_->CreateFrameWithParams(std::move(frame_params), web_frame_.NewRequest());
 ```
-
-(you don't need to do any of the above, `text-input-chromium.cc` is already
-configured correctly; above text is given for completeness.)
 
 Next, you must replace the following in [BUILD.gn]:
 
