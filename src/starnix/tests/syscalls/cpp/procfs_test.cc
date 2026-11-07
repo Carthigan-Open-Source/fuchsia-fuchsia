@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -449,6 +451,96 @@ TEST_F(ProcTaskDirTest, PidDirFdListingAndReadsFailAfterExit) {
 
   // Reading an already-open file of the dead task fails with ESRCH.
   EXPECT_THAT(read(status_fd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(ESRCH));
+}
+
+// Opens /proc/<pid>/`dir` of a child process, and returns it once the child has exited and has
+// been reaped.
+fbl::unique_fd OpenTaskSubdirOfReapedChild(const char* dir) {
+  test_helper::Rendezvous child_exit = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  pid_t child_pid = helper.RunInForkedProcess(
+      [holder = std::move(child_exit.holder)]() mutable { holder.hold(); });
+
+  std::string path = fxl::StringPrintf("/proc/%d/%s", child_pid, dir);
+  fbl::unique_fd dir_fd(open(path.c_str(), O_RDONLY | O_DIRECTORY));
+  EXPECT_TRUE(dir_fd.is_valid()) << path << ": " << strerror(errno);
+
+  // Allow the child to exit and reap it while keeping dir_fd open.
+  child_exit.poker.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
+  return dir_fd;
+}
+
+TEST_F(ProcTaskDirTest, AttrDirLookupFailsWithEnoentAfterExit) {
+  fbl::unique_fd attr_fd = OpenTaskSubdirOfReapedChild("attr");
+  ASSERT_TRUE(attr_fd.is_valid());
+
+  // Unlike lookups relative to the dead task's /proc/<pid> directory, which fail with ESRCH,
+  // lookups relative to its attr directory fail with ENOENT.
+  EXPECT_THAT(openat(attr_fd.get(), "current", O_RDONLY), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcTaskDirTest, AttrDirListingFailsWithEnoentAfterExit) {
+  fbl::unique_fd attr_fd = OpenTaskSubdirOfReapedChild("attr");
+  ASSERT_TRUE(attr_fd.is_valid());
+
+  // Like listing the dead task's /proc/<pid> directory, listing its attr directory fails with
+  // ENOENT.
+  char buf[4096];
+  EXPECT_THAT(syscall(SYS_getdents64, attr_fd.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+// Returns the d_ino and d_type of each entry of the directory open at `dir_fd`, by name,
+// without "." and "..".
+std::map<std::string, std::pair<uint64_t, unsigned char>> ListDirEntries(int dir_fd) {
+  struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+  };
+
+  std::map<std::string, std::pair<uint64_t, unsigned char>> entries;
+  std::vector<uint8_t> buffer(4096);
+  long nread;
+  while ((nread = syscall(SYS_getdents64, dir_fd, buffer.data(), buffer.size())) > 0) {
+    for (long pos = 0; pos < nread;) {
+      auto entry = reinterpret_cast<linux_dirent64*>(buffer.data() + pos);
+      std::string name(entry->d_name);
+      if (name != "." && name != "..") {
+        entries[name] = {entry->d_ino, entry->d_type};
+      }
+      pos += entry->d_reclen;
+    }
+  }
+  EXPECT_EQ(nread, 0) << "getdents64 failed: " << std::strerror(errno);
+  return entries;
+}
+
+TEST_F(ProcTaskDirTest, AttrDirListsAttributeEntries) {
+  auto entries = test_helper::ListDirectory("/proc/self/attr");
+  ASSERT_TRUE(entries.is_ok()) << std::strerror(entries.error_value());
+  // Linux may also list directories for specific security modules, so only check that the
+  // common entries are present.
+  for (const char* name : {"current", "prev", "exec", "fscreate", "keycreate", "sockcreate"}) {
+    EXPECT_TRUE(entries->contains(name)) << name;
+  }
+}
+
+TEST_F(ProcTaskDirTest, AttrDirListingMatchesStat) {
+  fbl::unique_fd attr_fd(SAFE_SYSCALL(open("/proc/self/attr", O_RDONLY | O_DIRECTORY)));
+  auto entries = ListDirEntries(attr_fd.get());
+  ASSERT_FALSE(entries.empty());
+  for (const auto& [name, ino_and_type] : entries) {
+    struct stat st;
+    ASSERT_THAT(fstatat(attr_fd.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds())
+        << name;
+    EXPECT_EQ(ino_and_type.first, st.st_ino) << name;
+    EXPECT_EQ(ino_and_type.second, IFTODT(st.st_mode)) << name;
+  }
 }
 
 TEST_F(ProcTaskDirTest, SelfAuxvIsNotEmpty) {

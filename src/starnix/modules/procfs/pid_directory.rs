@@ -14,7 +14,6 @@ use starnix_core::task::{
 };
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
-use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
 use starnix_core::vfs::pseudo::simple_file::{
     BytesFile, BytesFileOps, SimpleFileNode, parse_i32_file, parse_unsigned_file,
     serialize_for_file,
@@ -39,7 +38,6 @@ use starnix_uapi::auth::{
     CAP_SYS_NICE, CAP_SYS_RESOURCE, PTRACE_MODE_ATTACH_FSCREDS, PTRACE_MODE_NOAUDIT,
     PTRACE_MODE_READ_FSCREDS, PtraceAccessMode,
 };
-use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{Access, FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
@@ -110,6 +108,9 @@ fn task_entries(scope: TaskEntryScope) -> &'static [(&'static [u8], FileMode)] {
 pub struct TaskDirectory {
     target: TaskContainer,
     inode_range: Range<ino_t>,
+    /// Inode numbers for the entries of `attr`, reserved here so that they don't change each time
+    /// `attr` is looked up again.
+    attr_inode_range: Range<ino_t>,
 }
 
 #[derive(Clone)]
@@ -134,6 +135,7 @@ impl TaskDirectory {
                 task_directory: Arc::new(TaskDirectory {
                     target,
                     inode_range: fs.allocate_ino_range(task_entries(scope).len()),
+                    attr_inode_range: fs.allocate_ino_range(ATTR_ENTRIES.len()),
                 }),
             },
             FsNodeInfo::new(mode!(IFDIR, 0o555), creds),
@@ -301,34 +303,7 @@ impl FsNodeOps for TaskDirectoryNode {
             b"environ" => Box::new(EnvironFile::new_node(target)),
             b"auxv" => Box::new(AuxvFile::new_node(target)),
             b"comm" => Box::new(CommFile::new_node(target)),
-            b"attr" => {
-                let dir = SimpleDirectory::new();
-                dir.edit(&fs, |dir| {
-                    for (attr, name) in [
-                        (security::ProcAttr::Current, "current"),
-                        (security::ProcAttr::Exec, "exec"),
-                        (security::ProcAttr::FsCreate, "fscreate"),
-                        (security::ProcAttr::KeyCreate, "keycreate"),
-                        (security::ProcAttr::SockCreate, "sockcreate"),
-                    ] {
-                        dir.entry_etc(
-                            name.into(),
-                            AttrNode::new(target.clone(), attr),
-                            mode!(IFREG, 0o666),
-                            DeviceId::NONE,
-                            creds,
-                        );
-                    }
-                    dir.entry_etc(
-                        "prev".into(),
-                        AttrNode::new(target, security::ProcAttr::Previous),
-                        mode!(IFREG, 0o444),
-                        DeviceId::NONE,
-                        creds,
-                    );
-                });
-                Box::new(dir)
-            }
+            b"attr" => Box::new(AttrDirectory::new(target, self.attr_inode_range.clone())),
             b"ns" => Box::new(NsDirectory::new(target)),
             b"mountinfo" => Box::new(ProcMountinfoFile::new_node(target)),
             b"mounts" => Box::new(ProcMountsFile::new_node(target)),
@@ -585,6 +560,104 @@ fn parse_ns_entry_name(name: &[u8]) -> Option<(NsType, Option<u64>)> {
     }
     let id = digits.parse().ok()?;
     Some((ns_type, Some(id)))
+}
+
+/// Entries exposed in `/proc/<pid>/attr` and `/proc/<pid>/task/<tid>/attr` with their modes, in
+/// the order that readdir lists them, which matches Linux.
+const ATTR_ENTRIES: &[(&str, security::ProcAttr, FileMode)] = &[
+    ("current", security::ProcAttr::Current, mode!(IFREG, 0o666)),
+    ("prev", security::ProcAttr::Previous, mode!(IFREG, 0o444)),
+    ("exec", security::ProcAttr::Exec, mode!(IFREG, 0o666)),
+    ("fscreate", security::ProcAttr::FsCreate, mode!(IFREG, 0o666)),
+    ("keycreate", security::ProcAttr::KeyCreate, mode!(IFREG, 0o666)),
+    ("sockcreate", security::ProcAttr::SockCreate, mode!(IFREG, 0o666)),
+];
+
+/// Represents the `/proc/<pid>/attr` or `/proc/<pid>/task/<tid>/attr` directory.
+///
+/// This directory lazily creates its child entries on lookup. Each entry is owned by the task's
+/// effective uid/gid at the time it is looked up.
+///
+/// The inode numbers of the entries come from `inode_range`, which is reserved by the parent
+/// `TaskDirectory`. They therefore stay the same across instances of this directory for as long as
+/// that `TaskDirectory` lives, like the inode numbers of the other `/proc/<pid>` entries.
+#[derive(Clone)]
+struct AttrDirectory {
+    target: TaskContainer,
+    inode_range: Range<ino_t>,
+}
+
+impl AttrDirectory {
+    fn new(target: TaskContainer, inode_range: Range<ino_t>) -> Self {
+        Self { target, inode_range }
+    }
+}
+
+impl FsNodeOps for AttrDirectory {
+    fs_node_impl_dir_readonly!();
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        Ok(Box::new(self.clone()))
+    }
+
+    fn lookup(
+        &self,
+        entry: &DirEntry,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+    ) -> Result<FsNodeHandle, Errno> {
+        let (index, &(_, attr, mode)) = ATTR_ENTRIES
+            .iter()
+            .enumerate()
+            .find(|&(_, &(entry_name, _, _))| name == entry_name)
+            .ok_or_else(|| errno!(ENOENT))?;
+        // Entries of a task that no longer exists don't exist either.
+        let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        let ino = self.inode_range.start + index as ino_t;
+        Ok(entry.node.fs().create_node(
+            ino,
+            AttrNode::new(self.target.clone(), attr),
+            FsNodeInfo::new(mode, task.real_creds().euid_as_fscred()),
+        ))
+    }
+}
+
+/// `AttrDirectory` doesn't implement the `close` method.
+impl CloseFreeSafe for AttrDirectory {}
+impl FileOps for AttrDirectory {
+    fileops_impl_directory!();
+    fileops_impl_noop_sync!();
+    fileops_impl_unbounded_seek!();
+
+    fn readdir(
+        &self,
+        file: &FileObject,
+        _current_task: &CurrentTask,
+        sink: &mut dyn DirentSink,
+    ) -> Result<(), Errno> {
+        // Like Linux, listing the directory of a task that no longer exists fails.
+        let _task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        emit_dotdot(file, sink)?;
+
+        // Skip through the entries until the current offset is reached.
+        // Subtract 2 from the offset to account for `.` and `..`.
+        for (index, &(name, _, mode)) in
+            ATTR_ENTRIES.iter().enumerate().skip(sink.offset() as usize - 2)
+        {
+            sink.add(
+                self.inode_range.start + index as ino_t,
+                sink.offset() + 1,
+                DirectoryEntryType::from_mode(mode),
+                name.into(),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// /proc/<pid>/attr directory entry.
@@ -1919,6 +1992,7 @@ impl BytesFileOps for ClearRefsFile {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use starnix_core::mm::DumpPolicy;
     use starnix_core::task::{ExitStatus, KernelFeatures};
     use starnix_core::testing::{
         anon_test_file, create_task, spawn_kernel_and_run, spawn_kernel_with_features_and_run,
@@ -1926,10 +2000,10 @@ mod tests {
     use starnix_core::vfs::{
         FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer, WhatToMount,
     };
-    use starnix_uapi::auth::Credentials;
+    use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::signals::SIGCHLD;
-    use starnix_uapi::{SIG_IGN, sigaction_t};
+    use starnix_uapi::{SIG_IGN, gid_t, sigaction_t, uid_t};
 
     #[::fuchsia::test]
     async fn test_fdinfo_file_lazy_and_cloexec() {
@@ -2536,6 +2610,224 @@ mod tests {
                 Ok(_)
             );
             target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+    /// Gives `current_task` distinct uid, gid, euid, egid, fsuid, and fsgid values, so that tests
+    /// can tell which of them a `/proc/<pid>` node's owner comes from.
+    fn set_distinct_creds(current_task: &CurrentTask) {
+        let mut creds = Credentials::with_ids(1000, 1001);
+        creds.euid = 2000;
+        creds.egid = 2001;
+        creds.fsuid = 3000;
+        creds.fsgid = 3001;
+        // `fd` and `fdinfo` are 0500 and owned by euid 2000, but DAC checks use fsuid 3000.
+        creds.cap_permitted |= CAP_DAC_OVERRIDE;
+        creds.cap_effective |= CAP_DAC_OVERRIDE;
+        current_task.set_creds(creds);
+        // Changing the euid makes the task non-dumpable. proc(5) makes a non-dumpable process's
+        // `/proc/<pid>` files root-owned, so mark the task dumpable again to keep these tests
+        // about euid/egid ownership.
+        current_task.mm().expect("mm").dumpable.store(DumpPolicy::User);
+    }
+
+    fn owner(node: &NamespaceNode) -> (uid_t, gid_t) {
+        let info = node.entry.node.info();
+        (info.uid, info.gid)
+    }
+
+    /// The `/proc/<pid>/attr` entries that are writable, which are all of them except `prev`.
+    const WRITABLE_ATTR_NAMES: [&str; 5] =
+        ["current", "exec", "fscreate", "keycreate", "sockcreate"];
+
+    fn attr_entry(current_task: &CurrentTask, name: &str) -> NamespaceNode {
+        lookup_no_follow(current_task, &format!("/proc/self/attr/{name}"))
+            .expect("lookup attr entry")
+    }
+
+    fn attr_entry_mode(current_task: &CurrentTask, name: &str) -> FileMode {
+        attr_entry(current_task, name).entry.node.info().mode
+    }
+
+    /// Records the entries passed to a `DirentSink`.
+    #[derive(Default)]
+    struct RecordingDirentSink {
+        offset: off_t,
+        entries: Vec<(ino_t, DirectoryEntryType, FsString)>,
+    }
+
+    impl DirentSink for RecordingDirentSink {
+        fn add(
+            &mut self,
+            inode_num: ino_t,
+            offset: off_t,
+            entry_type: DirectoryEntryType,
+            name: &FsStr,
+        ) -> Result<(), Errno> {
+            self.offset = offset;
+            self.entries.push((inode_num, entry_type, name.to_owned()));
+            Ok(())
+        }
+
+        fn offset(&self) -> off_t {
+            self.offset
+        }
+    }
+
+    /// Returns the `(d_ino, d_type, name)` of each `/proc/self/attr` entry that readdir lists,
+    /// without `.` and `..`.
+    fn list_attr_dir(current_task: &CurrentTask) -> Vec<(ino_t, DirectoryEntryType, FsString)> {
+        let dir = current_task
+            .open_file("/proc/self/attr".into(), OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+            .expect("open attr dir");
+        let mut sink = RecordingDirentSink::default();
+        dir.readdir(current_task, &mut sink).expect("readdir attr dir");
+        sink.entries.retain(|(_, _, name)| name != "." && name != "..");
+        sink.entries
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_entry_owned_by_current_euid() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let attr_dir = lookup_no_follow(current_task, "/proc/self/attr").expect("lookup attr");
+            set_distinct_creds(current_task);
+            // Look up the entry through the `attr` directory instantiated before the change.
+            let entry = attr_dir
+                .lookup_child(current_task, &mut LookupContext::default(), "current".into())
+                .expect("lookup attr/current");
+            assert_eq!(owner(&entry), (2000, 2001));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_writable_entries_mode_0666() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            for name in WRITABLE_ATTR_NAMES {
+                assert_eq!(attr_entry_mode(current_task, name), mode!(IFREG, 0o666), "{name}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_prev_mode_0444() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_eq!(attr_entry_mode(current_task, "prev"), mode!(IFREG, 0o444));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_unknown_entry_lookup_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_matches!(
+                lookup_no_follow(current_task, "/proc/self/attr/nonexistent"),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_lookup_reaped_task_returns_enoent() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+            // Hold only the `attr` directory, not any of its entries, while the task is reaped.
+            let attr_dir = {
+                let target_task = create_task(current_task.kernel(), "attr_target");
+                let target_pid = target_task.get_pid();
+                let attr_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/attr"))
+                    .expect("lookup attr dir");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                attr_dir
+            };
+            assert_matches!(
+                attr_dir.lookup_child(current_task, &mut LookupContext::default(), "current".into()),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_readdir_reaped_task_returns_enoent() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+            // Hold the open `attr` directory while the task is reaped.
+            let attr_file = {
+                let target_task = create_task(current_task.kernel(), "attr_target");
+                let target_pid = target_task.get_pid();
+                let attr_file = current_task
+                    .open_file(
+                        format!("/proc/{target_pid}/attr").as_str().into(),
+                        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                    )
+                    .expect("open attr dir");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                attr_file
+            };
+            assert_matches!(
+                attr_file.readdir(current_task, &mut RecordingDirentSink::default()),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_entry_ino_stable_across_attr_lookups() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            // Nothing holds `attr` between the two walks, so each walk instantiates it anew.
+            let ino = || attr_entry(current_task, "current").entry.node.ino;
+            assert_eq!(ino(), ino());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_entry_inos_distinct() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let inos: std::collections::HashSet<ino_t> =
+                list_attr_dir(current_task).into_iter().map(|(ino, _, _)| ino).collect();
+            assert_eq!(inos.len(), 6);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_readdir_lists_entries() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let names: Vec<FsString> =
+                list_attr_dir(current_task).into_iter().map(|(_, _, name)| name).collect();
+            assert_eq!(names, ["current", "prev", "exec", "fscreate", "keycreate", "sockcreate"]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_readdir_entry_types_are_reg() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            for (_, entry_type, name) in list_attr_dir(current_task) {
+                assert_eq!(entry_type, DirectoryEntryType::REG, "{name}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attr_readdir_ino_matches_lookup_ino() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            for (ino, _, name) in list_attr_dir(current_task) {
+                let name = name.to_string();
+                assert_eq!(attr_entry(current_task, &name).entry.node.ino, ino, "{name}");
+            }
         })
         .await;
     }
