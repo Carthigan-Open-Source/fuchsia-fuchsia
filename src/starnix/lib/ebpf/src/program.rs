@@ -1430,10 +1430,11 @@ mod test {
     use crate::conformance::test::parse_asm;
     use crate::{
         CallingContext, FieldDescriptor, FieldType, NullVerifierLogger, PointerOrigin,
-        ProgramArgument, StructDescriptor, Type, VerifierError, VerifierErrorKind, verify_program,
+        ProgramArgument, StructDescriptor, Type, VerifierError, VerifierErrorKind, new_memory_id,
+        verify_program,
     };
     use std::mem::offset_of;
-    use std::sync::{Arc, LazyLock};
+    use std::sync::LazyLock;
     use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
     #[repr(C)]
@@ -1452,8 +1453,8 @@ mod test {
     }
 
     static TEST_ARG_TYPE: LazyLock<Type> = LazyLock::new(|| {
-        let data_memory_id = MemoryId::new();
-        let descriptor = Arc::new(StructDescriptor {
+        let data_memory_id = new_memory_id();
+        let descriptor = Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor {
                     offset: offset_of!(TestArgument, read_only_field),
@@ -1480,7 +1481,7 @@ mod test {
             ],
         });
 
-        Type::PtrToStruct { id: MemoryId::new(), offset: 0.into(), descriptor }
+        Type::PtrToStruct { id: new_memory_id(), offset: 0.into(), descriptor }
     });
 
     impl Default for TestArgument {
@@ -1526,10 +1527,10 @@ mod test {
     #[repr(C)]
     struct TestArgument32BitMapped(TestArgument);
 
-    static TEST_ARG_32_BIT_MEMORY_ID: LazyLock<MemoryId> = LazyLock::new(|| MemoryId::new());
+    static TEST_ARG_32_BIT_MEMORY_ID: LazyLock<MemoryId> = LazyLock::new(|| new_memory_id());
     static TEST_ARG_32_BIT_TYPE: LazyLock<Type> = LazyLock::new(|| {
-        let data_memory_id = MemoryId::new();
-        let descriptor = Arc::new(StructDescriptor {
+        let data_memory_id = new_memory_id();
+        let descriptor = Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor {
                     offset: offset_of!(TestArgument32, read_only_field),
@@ -1820,13 +1821,13 @@ mod test {
         "#;
         let args = vec![
             Type::PtrToMemory {
-                id: MemoryId::new(),
+                id: new_memory_id(),
                 offset: 0.into(),
                 buffer_size: 16,
                 origin: PointerOrigin::KernelReadOnly,
             },
             Type::PtrToMemory {
-                id: MemoryId::new(),
+                id: new_memory_id(),
                 offset: 0.into(),
                 buffer_size: 16,
                 origin: PointerOrigin::KernelReadOnly,
@@ -2146,7 +2147,7 @@ mod test {
     struct TestPacket([u8; 10]);
 
     static TEST_PACKET_TYPE: LazyLock<Type> = LazyLock::new(|| Type::PtrToMemory {
-        id: MemoryId::new(),
+        id: new_memory_id(),
         offset: 0.into(),
         buffer_size: 10,
         origin: PointerOrigin::KernelReadOnly,
@@ -2246,7 +2247,7 @@ mod test {
 
     #[test]
     fn test_link_instructions_errors() {
-        let mem_id = MemoryId::new();
+        let mem_id = new_memory_id();
         let program = VerifiedEbpfProgram::from_verified_code(
             parse_asm(
                 r#"

@@ -4,53 +4,91 @@
 
 #![allow(unused_variables)]
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use crate::api::{
+    ARGUMENT_COUNT, BPF_ATOMIC, BPF_CALL, BPF_CLS_MASK, BPF_CMPXCHG, BPF_DW, BPF_EXIT, BPF_JA,
+    BPF_JMP, BPF_JMP32, BPF_LDDW, BPF_MAP_TYPE_ARRAY, BPF_MAX_INSTS, BPF_PSEUDO_MAP_IDX,
+    BPF_PSEUDO_MAP_IDX_VALUE, BPF_STACK_SIZE, BPF_STX, BPF_SUB_OP_MASK, BPF_W, DataWidth,
+    EbpfInstruction, EbpfMapType, GENERAL_REGISTER_COUNT, REGISTER_COUNT, apply_endianness,
+};
+use crate::error::{VerifierError, VerifierErrorKind};
+use crate::maps::{MapFlags, MapSchema};
 use crate::scalar_value::{ScalarValueData, U32Range, U32ScalarValueData, U64Range};
 use crate::visitor::{BpfVisitor, ProgramCounter, Register, Source};
-use crate::{
-    ARGUMENT_COUNT, BPF_ATOMIC, BPF_CALL, BPF_CLS_MASK, BPF_CMPXCHG, BPF_DW, BPF_EXIT, BPF_JA,
-    BPF_JMP, BPF_JMP32, BPF_LDDW, BPF_MAX_INSTS, BPF_PSEUDO_MAP_IDX, BPF_PSEUDO_MAP_IDX_VALUE,
-    BPF_STACK_SIZE, BPF_STX, BPF_SUB_OP_MASK, BPF_W, DataWidth, EbpfInstruction,
-    GENERAL_REGISTER_COUNT, MapFlags, MapSchema, REGISTER_COUNT, VerifierError, VerifierErrorKind,
-};
-use byteorder::{BigEndian, ByteOrder, LittleEndian, NativeEndian};
-use linux_uapi::{bpf_map_type, bpf_map_type_BPF_MAP_TYPE_ARRAY};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
-use zerocopy::IntoBytes;
 
 const U32_MAX: u64 = u32::MAX as u64;
+
 /// Maximum allowed offset for `PtrToArray` (packet) pointers.
 ///
 /// Soundness only requires bounding offsets enough to prevent 64-bit pointer
 /// wraparound at runtime before comparing against `data_end`, so this limit
 /// could potentially be much larger; `0xffff` (64 KiB - 1) is chosen to match
 /// Linux's `MAX_PACKET_OFF`.
-const MAX_PACKET_OFFSET: u64 = 0xffff;
+pub const MAX_PACKET_OFFSET: u64 = 0xffff;
 
-/// A trait to receive the log from the verifier.
-pub trait VerifierLogger {
-    /// Returns whether logging is currently enabled and can accept output.
-    ///
-    /// Verifiers check this before evaluating log messages or formatting strings.
-    fn is_enabled(&self) -> bool {
-        true
-    }
+const STACK_ELEMENT_SIZE: usize = 8;
 
-    /// Log a line. The line is always a correct encoded ASCII string.
-    fn log(&mut self, line: &[u8]);
+#[inline]
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
 }
 
-/// A `VerifierLogger` that drops all its content.
-pub struct NullVerifierLogger;
+#[inline]
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
 
-impl VerifierLogger for NullVerifierLogger {
-    fn is_enabled(&self) -> bool {
-        false
+#[inline]
+const fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b {
+        Ordering::Less
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
     }
+}
 
-    fn log(&mut self, line: &[u8]) {
-        debug_assert!(line.is_ascii());
+#[inline]
+const fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering::Less
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+#[inline]
+fn popcount_u64(mut x: u64) -> usize {
+    let mut count = 0usize;
+    while x != 0 {
+        x &= x - 1;
+        count += 1;
+    }
+    count
+}
+
+#[inline]
+fn checked_add_signed_usize(base: usize, delta: isize) -> Option<usize> {
+    if delta >= 0 {
+        base.checked_add(delta as usize)
+    } else {
+        let abs_delta = (0isize.wrapping_sub(delta)) as usize;
+        base.checked_sub(abs_delta)
+    }
+}
+
+fn associate_orderings(o1: Ordering, o2: Ordering) -> Option<Ordering> {
+    match (o1, o2) {
+        (Ordering::Equal, o) | (o, Ordering::Equal) => Some(o),
+        (Ordering::Less, Ordering::Less) => Some(Ordering::Less),
+        (Ordering::Greater, Ordering::Greater) => Some(Ordering::Greater),
+        _ => None,
     }
 }
 
@@ -241,257 +279,105 @@ impl CoreVerifierLogger for NullCoreVerifierLogger {
     fn log_error(&mut self, _error: &VerifierError) {}
 }
 
-fn alu_op_str(op: AluLogOp) -> &'static str {
-    match op {
-        AluLogOp::Add32 => "add32",
-        AluLogOp::Add64 => "add",
-        AluLogOp::And32 => "and32",
-        AluLogOp::And64 => "and",
-        AluLogOp::Arsh32 => "arsh32",
-        AluLogOp::Arsh64 => "arsh",
-        AluLogOp::Div32 => "div32",
-        AluLogOp::Div64 => "div",
-        AluLogOp::Lsh32 => "lsh32",
-        AluLogOp::Lsh64 => "lsh",
-        AluLogOp::Mod32 => "mod32",
-        AluLogOp::Mod64 => "mod",
-        AluLogOp::Mov32 => "mov32",
-        AluLogOp::Mov64 => "mov",
-        AluLogOp::Mul32 => "mul32",
-        AluLogOp::Mul64 => "mul",
-        AluLogOp::Or32 => "or32",
-        AluLogOp::Or64 => "or",
-        AluLogOp::Rsh32 => "rsh32",
-        AluLogOp::Rsh64 => "rsh",
-        AluLogOp::Sub32 => "sub32",
-        AluLogOp::Sub64 => "sub",
-        AluLogOp::Xor32 => "xor32",
-        AluLogOp::Xor64 => "xor",
-    }
+/// The namespace of a `MemoryId`, used to prevent collisions between different
+/// sources of identifiers.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Namespace {
+    /// For static structure identifiers (e.g., `SkBuff`, `BpfSock`) defined in `program_type.rs`.
+    Hardcoded,
+    /// For IDs generated by `new_memory_id()` using the global counter.
+    Generated,
+    /// For IDs generated by `VerificationContext::next_id()` using the local counter.
+    Verification,
 }
 
-fn jmp_op_str(op: JmpLogOp) -> &'static str {
-    match op {
-        JmpLogOp::Jeq32 => "jeq32",
-        JmpLogOp::Jeq64 => "jeq",
-        JmpLogOp::Jne32 => "jne32",
-        JmpLogOp::Jne64 => "jne",
-        JmpLogOp::Jge32 => "jge32",
-        JmpLogOp::Jge64 => "jge",
-        JmpLogOp::Jgt32 => "jgt32",
-        JmpLogOp::Jgt64 => "jgt",
-        JmpLogOp::Jle32 => "jle32",
-        JmpLogOp::Jle64 => "jle",
-        JmpLogOp::Jlt32 => "jlt32",
-        JmpLogOp::Jlt64 => "jlt",
-        JmpLogOp::Jsge32 => "jsge32",
-        JmpLogOp::Jsge64 => "jsge",
-        JmpLogOp::Jsgt32 => "jsgt32",
-        JmpLogOp::Jsgt64 => "jsgt",
-        JmpLogOp::Jsle32 => "jsle32",
-        JmpLogOp::Jsle64 => "jsle",
-        JmpLogOp::Jslt32 => "jslt32",
-        JmpLogOp::Jslt64 => "jslt",
-        JmpLogOp::Jset32 => "jset32",
-        JmpLogOp::Jset64 => "jset",
-    }
-}
-
-fn atomic_op_str(op: AtomicLogOp) -> &'static str {
-    match op {
-        AtomicLogOp::Add32 => "add32",
-        AtomicLogOp::Add64 => "add",
-        AtomicLogOp::And32 => "and32",
-        AtomicLogOp::And64 => "and",
-        AtomicLogOp::Or32 => "or32",
-        AtomicLogOp::Or64 => "or",
-        AtomicLogOp::Xor32 => "xor32",
-        AtomicLogOp::Xor64 => "xor",
-        AtomicLogOp::Xchg32 => "xchg32",
-        AtomicLogOp::Xchg64 => "xchg",
-        AtomicLogOp::Cmpxchg32 => "cmpxchg32",
-        AtomicLogOp::Cmpxchg64 => "cmpxchg",
-    }
-}
-
-struct VerifierLoggerAdapter<'a> {
-    inner: &'a mut dyn VerifierLogger,
-}
-
-impl CoreVerifierLogger for VerifierLoggerAdapter<'_> {
-    fn is_enabled(&self) -> bool {
-        self.inner.is_enabled()
-    }
-
-    fn log_instruction(&mut self, pc: ProgramCounter, opcode: u8, event: VerifierLogEvent) {
-        if !self.inner.is_enabled() {
-            return;
+impl Namespace {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Hardcoded => 0,
+            Self::Generated => 1,
+            Self::Verification => 2,
         }
-        let body = match event {
-            VerifierLogEvent::Alu { op, dst, src } => {
-                format!("{} {}, {}", alu_op_str(op), display_register(dst), display_source(src))
-            }
-            VerifierLogEvent::Neg { is_32, dst } => {
-                format!("{} {}", if is_32 { "neg32" } else { "neg" }, display_register(dst))
-            }
-            VerifierLogEvent::Endian { to_be, width, dst } => {
-                format!(
-                    "{}{} {}",
-                    if to_be { "be" } else { "le" },
-                    width.bits(),
-                    display_register(dst)
-                )
-            }
-            VerifierLogEvent::Call { index } => format!("call 0x{index:x}"),
-            VerifierLogEvent::Exit => "exit".to_string(),
-            VerifierLogEvent::Jump { offset } => format!("ja {offset}"),
-            VerifierLogEvent::CondJump { op, dst, src, offset } => {
-                format!(
-                    "{} {}, {}, {}",
-                    jmp_op_str(op),
-                    display_register(dst),
-                    display_source(src),
-                    print_jump_offset(offset)
-                )
-            }
-            VerifierLogEvent::Atomic { op, fetch, dst, offset, src } => {
-                format!(
-                    "lock {}{} [{}{}], {}",
-                    if fetch { "fetch " } else { "" },
-                    atomic_op_str(op),
-                    display_register(dst),
-                    print_offset(offset),
-                    display_register(src)
-                )
-            }
-            VerifierLogEvent::Load { width, dst, src, offset } => {
-                format!(
-                    "ldx{} {}, [{}{}]",
-                    width.str(),
-                    display_register(dst),
-                    display_register(src),
-                    print_offset(offset)
-                )
-            }
-            VerifierLogEvent::LddwImm { dst, value } => {
-                format!("lddw {}, 0x{value:x}", display_register(dst))
-            }
-            VerifierLogEvent::LddwMapByIndex { dst, map_index } => {
-                format!("lddw {}, map_by_index({map_index:x})", display_register(dst))
-            }
-            VerifierLogEvent::LddwMapValueByIndex { dst, map_index, offset } => {
-                format!(
-                    "lddw {}, map_value_by_index({map_index:x})+{offset}",
-                    display_register(dst)
-                )
-            }
-            VerifierLogEvent::LoadFromPacket { width, offset, register_offset } => {
-                match register_offset {
-                    Some(reg) => {
-                        format!(
-                            "ldp{} {}{}",
-                            width.str(),
-                            display_register(reg),
-                            print_offset(offset)
-                        )
-                    }
-                    None => format!("ldp{} {}", width.str(), print_offset(offset)),
-                }
-            }
-            VerifierLogEvent::StoreReg { width, dst, offset, src } => {
-                format!(
-                    "stx{} [{}{}], {}",
-                    width.str(),
-                    display_register(dst),
-                    print_offset(offset),
-                    display_register(src)
-                )
-            }
-            VerifierLogEvent::StoreImm { width, dst, offset, value } => {
-                format!(
-                    "st{} [{}{}], 0x{value:x}",
-                    width.str(),
-                    display_register(dst),
-                    print_offset(offset)
-                )
-            }
-        };
-        let line = format!("{pc}: ({opcode:02x}) {body}");
-        self.inner.log(line.as_bytes());
     }
 
-    fn log_error(&mut self, error: &VerifierError) {
-        self.inner.log(error.to_string().as_bytes());
+    const fn cmp_ns(self, other: Self) -> Ordering {
+        cmp_u8(self.tag(), other.tag())
+    }
+}
+
+impl PartialOrd for Namespace {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp_ns(*other))
+    }
+}
+
+impl Ord for Namespace {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_ns(*other)
     }
 }
 
 /// An identifier for a memory buffer accessible by an ebpf program. The identifiers are built as a
 /// chain of unique identifier so that a buffer can contain multiple pointers to the same type and
 /// the verifier can distinguish between the different instances.
-/// The namespace of a `MemoryId`, used to prevent collisions between different
-/// sources of identifiers.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
-pub enum Namespace {
-    /// For static structure identifiers (e.g., `SkBuff`, `BpfSock`) defined in `program_type.rs`.
-    Hardcoded,
-    /// For IDs generated by `MemoryId::new()` using the global counter.
-    Generated,
-    /// For IDs generated by `VerificationContext::next_id()` using the local counter.
-    Verification,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryId {
     namespace: Namespace,
     id: u64,
-    parent: Option<Arc<MemoryId>>,
+    parent: Option<Box<MemoryId>>,
 }
 
-impl MemoryId {
-    pub fn id(&self) -> u64 {
-        self.id
+impl PartialOrd for MemoryId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp_id(other))
+    }
+}
+
+impl Ord for MemoryId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_id(other)
     }
 }
 
 impl From<u64> for MemoryId {
     fn from(id: u64) -> Self {
-        Self { namespace: Namespace::Hardcoded, id, parent: None }
+        Self::from_raw(id)
     }
 }
 
-/// A counter that allows to generate new ids for parameters. The namespace is the same as for id
-/// generated for types while verifying an ebpf program. Because different sources of identifiers
-/// use different namespaces, this counter can start at 0.
-static BPF_TYPE_IDENTIFIER_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 impl MemoryId {
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Build a `MemoryId` from a raw u64.
     ///
     /// This is supposed to be used by the `ebpf_api` crate to build static identifiers (e.g.
     /// for hardcoded program contexts like `SkBuff`), but not elsewhere.
-    pub const fn from_raw(id: u64) -> MemoryId {
+    pub const fn from_raw(id: u64) -> Self {
         Self { namespace: Namespace::Hardcoded, id, parent: None }
     }
 
-    pub fn new() -> MemoryId {
-        Self {
-            namespace: Namespace::Generated,
-            id: BPF_TYPE_IDENTIFIER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            parent: None,
-        }
+    /// Build a `MemoryId` in the `Generated` namespace from an externally supplied counter value.
+    ///
+    /// External callers should use `ebpf::new_memory_id()` instead.
+    #[doc(hidden)]
+    pub const fn from_generated(id: u64) -> Self {
+        Self { namespace: Namespace::Generated, id, parent: None }
     }
 
     /// Build a new id such that `other` is prepended to the chain of parent of `self`.
-    fn prepended(&self, other: MemoryId) -> Self {
+    #[doc(hidden)]
+    pub fn prepended(&self, other: MemoryId) -> Self {
         match &self.parent {
             None => {
-                MemoryId { namespace: self.namespace, id: self.id, parent: Some(Arc::new(other)) }
+                MemoryId { namespace: self.namespace, id: self.id, parent: Some(Box::new(other)) }
             }
             Some(parent) => MemoryId {
                 namespace: self.namespace,
                 id: self.id,
-                parent: Some(Arc::new(parent.prepended(other))),
+                parent: Some(Box::new((**parent).prepended(other))),
             },
         }
     }
@@ -500,19 +386,37 @@ impl MemoryId {
     fn has_parent(&self, parent: &MemoryId) -> bool {
         match &self.parent {
             None => false,
-            Some(p) => p.as_ref() == parent,
+            Some(p) => (**p).eq(parent),
         }
     }
 
     /// Returns whether `self` and `other` represent the same type. This is true if both have the
     /// same id and if they both have parent, parents must also match.
-    fn matches(&self, other: &MemoryId) -> bool {
+    #[doc(hidden)]
+    pub fn matches(&self, other: &MemoryId) -> bool {
         if self.namespace != other.namespace || self.id != other.id {
             return false;
-        };
+        }
         match (&self.parent, &other.parent) {
-            (Some(p1), Some(p2)) => p1.matches(p2.as_ref()),
+            (Some(p1), Some(p2)) => (**p1).matches(&**p2),
             _ => true,
+        }
+    }
+
+    fn cmp_id(&self, other: &Self) -> Ordering {
+        let ns_ord = self.namespace.cmp_ns(other.namespace);
+        if !matches!(ns_ord, Ordering::Equal) {
+            return ns_ord;
+        }
+        let id_ord = cmp_u64(self.id, other.id);
+        if !matches!(id_ord, Ordering::Equal) {
+            return id_ord;
+        }
+        match (&self.parent, &other.parent) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(p1), Some(p2)) => (**p1).cmp_id(&**p2),
         }
     }
 }
@@ -522,20 +426,15 @@ impl MemoryId {
 pub enum FieldType {
     /// Read-only scalar value.
     Scalar { size: usize },
-
     /// Mutable scalar value.
     MutableScalar { size: usize },
-
     /// A pointer to the kernel memory. The full buffer is `buffer_size` bytes long.
     PtrToMemory { is_32_bit: bool, id: MemoryId, buffer_size: usize },
-
     /// A nullable pointer to the kernel memory. The full buffer is `buffer_size` bytes long.
     NullablePtrToMemory { is_32_bit: bool, id: MemoryId, buffer_size: usize },
-
     /// A pointer to the kernel memory. The full buffer size is determined by an instance of
     /// `PtrToEndArray` with the same `id`.
     PtrToArray { is_32_bit: bool, id: MemoryId },
-
     /// A pointer to the kernel memory that represents the first non accessible byte of a
     /// `PtrToArray` with the same `id`.
     PtrToEndArray { is_32_bit: bool, id: MemoryId },
@@ -571,31 +470,38 @@ impl FieldDescriptor {
 }
 
 /// The offset and width of a field in a struct.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Field {
-    offset: i16,
-    width: DataWidth,
+pub struct Field {
+    pub offset: i16,
+    pub width: DataWidth,
 }
 
 impl Field {
-    fn new(offset: i16, width: DataWidth) -> Self {
+    pub fn new(offset: i16, width: DataWidth) -> Self {
         Self { offset, width }
     }
 }
 
 /// Defines field layout in a struct pointed by `Type::PtrToStruct`.
-#[derive(Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDescriptor {
     /// The list of fields.
     pub fields: Vec<FieldDescriptor>,
 }
 
+impl Default for StructDescriptor {
+    fn default() -> Self {
+        Self { fields: Vec::new() }
+    }
+}
+
 impl StructDescriptor {
     /// Return true if `self` is a subtype of `super_struct`.
-    fn is_subtype(&self, super_struct: &StructDescriptor) -> bool {
+    pub fn is_subtype(&self, super_struct: &StructDescriptor) -> bool {
         // Check that `super_struct.fields` is a subset of `fields`.
-        for super_field in super_struct.fields.iter() {
-            if self.fields.iter().find(|field| *field == super_field).is_none() {
+        for super_field in &super_struct.fields {
+            if !self.fields.iter().any(|f| f == super_field) {
                 return false;
             }
         }
@@ -604,40 +510,55 @@ impl StructDescriptor {
 
     /// Finds the field type for load/store at the specified location. None is returned if the
     /// access is invalid and the program must be rejected.
-    fn find_field(&self, base_offset: ScalarValueData, field: Field) -> Option<&FieldDescriptor> {
+    pub fn find_field(
+        &self,
+        base_offset: ScalarValueData,
+        field: Field,
+    ) -> Option<&FieldDescriptor> {
         // Struct accesses must use a statically known, naturally aligned offset because
         // context fields are remapped by static offset at link time.
-        let offset = base_offset + field.offset;
-        if !offset.is_known() {
+        let offset_scalar = base_offset.add_i16(field.offset);
+        if !offset_scalar.is_known() {
             return None;
         }
-        let offset = usize::try_from(offset.value).ok()?;
+        if offset_scalar.value > (usize::MAX as u64) {
+            return None;
+        }
+        let offset = offset_scalar.value as usize;
         let width_bytes = field.width.bytes();
-        if !offset.is_multiple_of(width_bytes) {
+        if width_bytes == 0 || (offset % width_bytes) != 0 {
             return None;
         }
-        let field_desc =
-            self.fields.iter().find(|f| f.offset <= offset && offset < f.offset + f.size())?;
+        let mut found: Option<&FieldDescriptor> = None;
+        for f in &self.fields {
+            let Some(f_end) = f.offset.checked_add(f.size()) else {
+                continue;
+            };
+            if f.offset <= offset && offset < f_end {
+                found = Some(f);
+                break;
+            }
+        }
+        let field_desc = found?;
         let is_valid_load = match field_desc.field_type {
             FieldType::Scalar { size } | FieldType::MutableScalar { size } => {
-                // For scalars check that the access is within the bounds of the field.
-                offset.checked_add(width_bytes)? <= field_desc.offset + size
+                let access_end = offset.checked_add(width_bytes)?;
+                let field_end = field_desc.offset.checked_add(size)?;
+                access_end <= field_end
             }
             FieldType::PtrToMemory { is_32_bit, .. }
             | FieldType::NullablePtrToMemory { is_32_bit, .. }
             | FieldType::PtrToArray { is_32_bit, .. }
             | FieldType::PtrToEndArray { is_32_bit, .. } => {
                 let expected_width = if is_32_bit { DataWidth::U32 } else { DataWidth::U64 };
-                // Pointer loads are expected to load the whole field.
                 offset == field_desc.offset && field.width == expected_width
             }
         };
-
-        is_valid_load.then_some(field_desc)
+        if is_valid_load { Some(field_desc) } else { None }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryParameterSize {
     /// The memory buffer have the given size.
     Value(u64),
@@ -650,8 +571,13 @@ impl MemoryParameterSize {
         match self {
             Self::Value(size) => Ok(*size),
             Self::Reference { index } => {
-                assert!(*index < ARGUMENT_COUNT);
-                let size_type = context.reg(index + 1)?;
+                let Some(reg) = index.checked_add(1) else {
+                    return Err(VerifierErrorKind::InvalidRegister(*index));
+                };
+                if reg > ARGUMENT_COUNT {
+                    return Err(VerifierErrorKind::InvalidRegister(reg));
+                }
+                let size_type = context.reg(reg)?;
                 match size_type {
                     Type::ScalarValue(data) if data.is_known() => Ok(data.value),
                     _ => Err(VerifierErrorKind::NonConstantBufferSize),
@@ -663,22 +589,22 @@ impl MemoryParameterSize {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MapTypeFilter {
-    AllowList(&'static [bpf_map_type]),
-    DenyList(&'static [bpf_map_type]),
+    AllowList(Vec<EbpfMapType>),
+    DenyList(Vec<EbpfMapType>),
 }
 
 impl MapTypeFilter {
-    pub fn is_allowed(&self, map_type: bpf_map_type) -> bool {
+    pub fn is_allowed(&self, map_type: EbpfMapType) -> bool {
         match self {
-            MapTypeFilter::AllowList(types) => types.contains(&map_type),
-            MapTypeFilter::DenyList(types) => !types.contains(&map_type),
+            Self::AllowList(types) => types.contains(&map_type),
+            Self::DenyList(types) => !types.contains(&map_type),
         }
     }
 }
 
 /// Indicates the origin and mutability of a memory buffer referenced by
 /// `Type::PtrToMemory`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerOrigin {
     /// A pointer to a value in a read-only eBPF map (`BPF_F_RDONLY_PROG`).
     MapReadOnly,
@@ -709,6 +635,205 @@ impl PointerOrigin {
     }
 }
 
+// ============================================================================
+// Sorted IdSet and BoundsMap
+// ============================================================================
+
+/// A sorted set of `MemoryId`s backed by a `Vec` instead of `BTreeSet` so the
+/// core verifier stays within the Charon/Aeneas subset for Lean 4 translation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdSet {
+    entries: Vec<MemoryId>,
+}
+
+impl Default for IdSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdSet {
+    pub const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
+
+    pub fn contains(&self, id: &MemoryId) -> bool {
+        for entry in &self.entries {
+            match entry.cmp_id(id) {
+                Ordering::Equal => return true,
+                Ordering::Greater => return false,
+                Ordering::Less => {}
+            }
+        }
+        false
+    }
+
+    pub fn insert(&mut self, id: MemoryId) -> bool {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match self.entries[i].cmp_id(&id) {
+                Ordering::Equal => return false,
+                Ordering::Greater => break,
+                Ordering::Less => {}
+            }
+            i += 1;
+        }
+        let mut new_entries = Vec::new();
+        for pos in 0..i {
+            new_entries.push(self.entries[pos].clone());
+        }
+        new_entries.push(id);
+        for pos in i..self.entries.len() {
+            new_entries.push(self.entries[pos].clone());
+        }
+        self.entries = new_entries;
+        true
+    }
+
+    pub fn remove(&mut self, id: &MemoryId) -> bool {
+        let mut i = 0;
+        let mut found = false;
+        while i < self.entries.len() {
+            match self.entries[i].cmp_id(id) {
+                Ordering::Equal => {
+                    found = true;
+                    break;
+                }
+                Ordering::Greater => return false,
+                Ordering::Less => {}
+            }
+            i += 1;
+        }
+        if !found {
+            return false;
+        }
+        let mut new_entries = Vec::new();
+        for pos in 0..i {
+            new_entries.push(self.entries[pos].clone());
+        }
+        for pos in i + 1..self.entries.len() {
+            new_entries.push(self.entries[pos].clone());
+        }
+        self.entries = new_entries;
+        true
+    }
+}
+
+/// A sorted map from `MemoryId` to `u64` array bounds backed by a `Vec` instead
+/// of `BTreeMap` so the core verifier stays within the Charon/Aeneas subset for
+/// Lean 4 translation.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundsMap {
+    entries: Vec<(MemoryId, u64)>,
+}
+
+impl Default for BoundsMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundsMap {
+    pub const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
+
+    pub fn get(&self, id: &MemoryId) -> Option<&u64> {
+        for i in 0..self.entries.len() {
+            match self.entries[i].0.cmp_id(id) {
+                Ordering::Equal => return Some(&self.entries[i].1),
+                Ordering::Greater => return None,
+                Ordering::Less => {}
+            }
+        }
+        None
+    }
+
+    pub fn get_or_zero(&self, id: &MemoryId) -> u64 {
+        match self.get(id) {
+            Some(v) => *v,
+            None => 0,
+        }
+    }
+
+    pub fn insert(&mut self, id: MemoryId, val: u64) -> Option<u64> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match self.entries[i].0.cmp_id(&id) {
+                Ordering::Equal => {
+                    let prev = self.entries[i].1;
+                    self.entries[i].1 = val;
+                    return Some(prev);
+                }
+                Ordering::Greater => break,
+                Ordering::Less => {}
+            }
+            i += 1;
+        }
+        let mut new_entries = Vec::new();
+        for pos in 0..i {
+            new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+        }
+        new_entries.push((id, val));
+        for pos in i..self.entries.len() {
+            new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+        }
+        self.entries = new_entries;
+        None
+    }
+
+    pub fn update_max(&mut self, id: MemoryId, new_bound_min: u64) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match self.entries[i].0.cmp_id(&id) {
+                Ordering::Equal => {
+                    self.entries[i].1 = max_u64(self.entries[i].1, new_bound_min);
+                    return;
+                }
+                Ordering::Greater => break,
+                Ordering::Less => {}
+            }
+            i += 1;
+        }
+        let mut new_entries = Vec::new();
+        for pos in 0..i {
+            new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+        }
+        new_entries.push((id, new_bound_min));
+        for pos in i..self.entries.len() {
+            new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+        }
+        self.entries = new_entries;
+    }
+}
+
+/// An abstract value or helper parameter specification tracked by the verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     /// A number.
@@ -721,7 +846,7 @@ pub enum Type {
     /// situated at `offset` from the start of the buffer.
     PtrToMemory { id: MemoryId, offset: ScalarValueData, buffer_size: u64, origin: PointerOrigin },
     /// A pointer to a struct with the specified `StructDescriptor`.
-    PtrToStruct { id: MemoryId, offset: ScalarValueData, descriptor: Arc<StructDescriptor> },
+    PtrToStruct { id: MemoryId, offset: ScalarValueData, descriptor: Box<StructDescriptor> },
     /// A pointer to the kernel memory. The full buffer size is determined by an instance of
     /// `PtrToEndArray` with the same `id`. The pointer is situadted at `offset` from the start of
     /// the buffer.
@@ -730,10 +855,10 @@ pub enum Type {
     /// `PtrToArray` with the same `id`.
     PtrToEndArray { id: MemoryId },
     /// A pointer that might be null and must be validated before being referenced.
-    NullOr { id: MemoryId, inner: Arc<Type> },
+    NullOr { id: MemoryId, inner: Box<Type> },
     /// An object that must be passed to a method with an associated `ReleaseParameter` before the
     /// end of the program.
-    Releasable { id: MemoryId, inner: Arc<Type> },
+    Releasable { id: MemoryId, inner: Box<Type> },
     /// A function parameter that must be a `ScalarValue` when called.
     ScalarValueParameter,
     /// A function parameter that must be a `ConstPtrToMap` when called.
@@ -798,14 +923,26 @@ impl PartialOrd for Type {
         match (self, other) {
             (Self::ScalarValue(data1), Self::ScalarValue(data2)) => data1.partial_cmp(data2),
             (Self::ScalarValue(data), _) => {
-                (*data == ScalarValueData::UNINITIALIZED).then_some(Ordering::Greater)
+                if *data == ScalarValueData::UNINITIALIZED {
+                    Some(Ordering::Greater)
+                } else {
+                    None
+                }
             }
             (_, Self::ScalarValue(data)) => {
-                (*data == ScalarValueData::UNINITIALIZED).then_some(Ordering::Less)
+                if *data == ScalarValueData::UNINITIALIZED {
+                    Some(Ordering::Less)
+                } else {
+                    None
+                }
             }
-            // If the values are equal, return the known result.
-            _ if self == other => Some(Ordering::Equal),
-            _ => None,
+            _ => {
+                if self == other {
+                    Some(Ordering::Equal)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -818,14 +955,14 @@ impl From<ScalarValueData> for Type {
 
 impl From<u64> for Type {
     fn from(value: u64) -> Self {
-        Self::ScalarValue(value.into())
+        Self::ScalarValue(ScalarValueData::from_known(value))
     }
 }
 
 impl Default for Type {
     /// A new instance of `Type` where no bit has been written yet.
     fn default() -> Self {
-        Self::UNINITIALIZED.clone()
+        Self::UNINITIALIZED
     }
 }
 
@@ -838,7 +975,7 @@ impl Type {
 
     /// The mask associated with a data of size `width`.
     fn mask(width: DataWidth) -> u64 {
-        if width == DataWidth::U64 { u64::MAX } else { (1 << width.bits()) - 1 }
+        if width == DataWidth::U64 { u64::MAX } else { 1u64.wrapping_shl(width.bits() as u32) - 1 }
     }
 
     /// Return the underlying `ScalarValueData` if `self` is a scalar with all bytes initialized.
@@ -850,12 +987,12 @@ impl Type {
     }
 
     /// Return true if `self` is a scalar with all bytes initialized.
-    fn is_written_scalar(&self) -> bool {
+    pub fn is_written_scalar(&self) -> bool {
         self.written_scalar().is_some()
     }
 
     /// Return true if `self` has all bytes initialized.
-    fn is_initialized(&self) -> bool {
+    pub fn is_initialized(&self) -> bool {
         match self {
             Self::ScalarValue(data) => data.is_fully_initialized(),
             _ => true,
@@ -865,18 +1002,12 @@ impl Type {
     /// Return true if `self` is a subtype of `super_type`.
     pub fn is_subtype(&self, super_type: &Type) -> bool {
         match (self, super_type) {
-            // Anything can be used in place of an uninitialized value.
             (_, Self::ScalarValue(data)) if data.is_uninitialized() => true,
-
             (
                 Self::PtrToStruct { id: id1, offset: offset1, descriptor: descriptor1 },
                 Self::PtrToStruct { id: id2, offset: offset2, descriptor: descriptor2 },
-            ) => id1 == id2 && offset1 <= offset2 && descriptor1.is_subtype(descriptor2),
-
-            // Every type is a subtype of itself.
-            (self_type, super_type) if self_type == super_type => true,
-
-            _ => false,
+            ) => *id1 == *id2 && *offset1 <= *offset2 && (**descriptor1).is_subtype(&**descriptor2),
+            _ => self == super_type,
         }
     }
 
@@ -891,30 +1022,42 @@ impl Type {
                 offset.is_fully_initialized() && offset.max() <= *buffer_size
             }
             Self::PtrToStruct { offset, .. } => offset.is_zero(),
-            Self::Releasable { inner, .. } => inner.is_non_zero(),
+            Self::Releasable { inner, .. } => (**inner).is_non_zero(),
             _ => false,
         }
     }
 
-    fn inner(&self, context: &ComputationContext) -> Result<&Type, VerifierErrorKind> {
+    fn check_not_released(&self, resources: &IdSet) -> Result<(), VerifierErrorKind> {
         match self {
-            Self::Releasable { id, inner } => {
-                if context.resources.contains(id) {
-                    Ok(&inner)
-                } else {
-                    Err(VerifierErrorKind::UseAfterRelease)
+            Self::Releasable { id, .. } => {
+                if !resources.contains(id) {
+                    return Err(VerifierErrorKind::UseAfterRelease);
                 }
+                Ok(())
             }
-            _ => Ok(self),
+            _ => Ok(()),
         }
+    }
+
+    fn unwrap_releasable(&self) -> &Type {
+        match self {
+            Self::Releasable { inner, .. } => &**inner,
+            _ => self,
+        }
+    }
+
+    fn inner(&self, context: &ComputationContext) -> Result<&Type, VerifierErrorKind> {
+        self.check_not_released(&context.resources)?;
+        Ok(self.unwrap_releasable())
     }
 
     /// Returns a copy of this pointer with its offset replaced by `offset`, looking through
     /// `Releasable` so that the resource stays tracked. Other types are returned unchanged.
-    fn with_offset(&self, offset: ScalarValueData) -> Self {
+    #[doc(hidden)]
+    pub fn with_offset(&self, offset: ScalarValueData) -> Self {
         match self {
             Self::Releasable { id, inner } => {
-                Self::Releasable { id: id.clone(), inner: Arc::new(inner.with_offset(offset)) }
+                Self::Releasable { id: id.clone(), inner: Box::new((**inner).with_offset(offset)) }
             }
             Self::PtrToStack { .. } => Self::PtrToStack { offset: StackOffset(offset) },
             Self::PtrToMemory { id, buffer_size, origin, .. } => Self::PtrToMemory {
@@ -948,233 +1091,303 @@ impl Type {
             Type::ScalarValue(offset1),
             Type::ScalarValue(offset2),
         )?;
-        let offset1 = match new_offset1 {
+        let resolved1 = match new_offset1 {
             Type::ScalarValue(offset) => offset,
             _ => offset1,
         };
-        let offset2 = match new_offset2 {
+        let resolved2 = match new_offset2 {
             Type::ScalarValue(offset) => offset,
             _ => offset2,
         };
-        Ok((type1.with_offset(offset1), type2.with_offset(offset2)))
+        Ok((type1.with_offset(resolved1), type2.with_offset(resolved2)))
     }
 
     /// Constraints `type1` and `type2` for a conditional jump with the specified `jump_type` and
     /// `jump_width`.
-    fn constraint(
+    #[doc(hidden)]
+    pub fn constraint(
         context: &mut ComputationContext,
         jump_type: JumpType,
         jump_width: JumpWidth,
         type1: Self,
         type2: Self,
     ) -> Result<(Self, Self), VerifierErrorKind> {
-        let result = match (jump_width, jump_type, type1.inner(context)?, type2.inner(context)?) {
-            (JumpWidth::W64, JumpType::Eq, Type::ScalarValue(data1), Type::ScalarValue(data2)) => {
-                if data1.is_fully_initialized()
-                    && data2.is_fully_initialized()
-                    && data1.can_be_equal(*data2)
-                {
-                    let umin = std::cmp::max(data1.min(), data2.min());
-                    let umax = std::cmp::min(data1.max(), data2.max());
-                    let v = Type::ScalarValue(ScalarValueData::new(
-                        data1.value | data2.value,
-                        data1.unknown_mask & data2.unknown_mask,
-                        0,
-                        U64Range::new(umin, umax),
-                    ));
-                    (v.clone(), v)
-                } else {
-                    (type1, type2)
-                }
-            }
-            (JumpWidth::W32, JumpType::Eq, Type::ScalarValue(data1), Type::ScalarValue(data2)) => {
-                if data1.is_fully_initialized()
-                    && data2.is_fully_initialized()
-                    && U32ScalarValueData::from(*data1)
-                        .can_be_equal(U32ScalarValueData::from(*data2))
-                {
-                    // Refine ranges only when both operands fit in 32 bits; a range
-                    // straddling 2^32 can have low bits below its min, so refining would
-                    // drop reachable values.
-                    let both_fit_u32 = data1.max() <= U32_MAX && data2.max() <= U32_MAX;
-                    let (urange1, urange2) = if both_fit_u32 {
-                        let umin = std::cmp::max(data1.min(), data2.min());
-                        let umax = std::cmp::min(data1.max(), data2.max());
-                        let urange = U64Range::new(umin, umax);
-                        (urange, urange)
-                    } else {
-                        (data1.urange, data2.urange)
-                    };
-                    let value1 = data1.value | (data2.value & U32_MAX);
-                    let unknown_mask1 = data1.unknown_mask & (data2.unknown_mask | (U32_MAX << 32));
-                    let value2 = data2.value | (data1.value & U32_MAX);
-                    let unknown_mask2 = data2.unknown_mask & (data1.unknown_mask | (U32_MAX << 32));
-                    if let (Some(s1), Some(s2)) = (
-                        ScalarValueData::try_new(value1, unknown_mask1, 0, urange1),
-                        ScalarValueData::try_new(value2, unknown_mask2, 0, urange2),
-                    ) {
-                        (Type::ScalarValue(s1), Type::ScalarValue(s2))
+        type1.check_not_released(&context.resources)?;
+        type2.check_not_released(&context.resources)?;
+        let result =
+            match (jump_width, jump_type, type1.unwrap_releasable(), type2.unwrap_releasable()) {
+                (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::ScalarValue(data1),
+                    Type::ScalarValue(data2),
+                ) => {
+                    if data1.is_fully_initialized()
+                        && data2.is_fully_initialized()
+                        && data1.can_be_equal(*data2)
+                    {
+                        let umin = max_u64(data1.min(), data2.min());
+                        let umax = min_u64(data1.max(), data2.max());
+                        let v = Type::ScalarValue(ScalarValueData::new(
+                            data1.value | data2.value,
+                            data1.unknown_mask & data2.unknown_mask,
+                            0,
+                            U64Range::new(umin, umax),
+                        ));
+                        (v.clone(), v)
                     } else {
                         (type1, type2)
                     }
-                } else {
+                }
+                (
+                    JumpWidth::W32,
+                    JumpType::Eq,
+                    Type::ScalarValue(data1),
+                    Type::ScalarValue(data2),
+                ) => {
+                    if data1.is_fully_initialized()
+                        && data2.is_fully_initialized()
+                        && U32ScalarValueData::from_u64_scalar(*data1)
+                            .can_be_equal(U32ScalarValueData::from_u64_scalar(*data2))
+                    {
+                        // Refine ranges only when both operands fit in 32 bits; a range
+                        // straddling 2^32 can have low bits below its min, so refining would
+                        // drop reachable values.
+                        let both_fit_u32 = data1.max() <= U32_MAX && data2.max() <= U32_MAX;
+                        let (urange1, urange2) = if both_fit_u32 {
+                            let umin = max_u64(data1.min(), data2.min());
+                            let umax = min_u64(data1.max(), data2.max());
+                            let urange = U64Range::new(umin, umax);
+                            (urange, urange)
+                        } else {
+                            (data1.urange, data2.urange)
+                        };
+                        let value1 = data1.value | (data2.value & U32_MAX);
+                        let unknown_mask1 =
+                            data1.unknown_mask & (data2.unknown_mask | (U32_MAX << 32));
+                        let value2 = data2.value | (data1.value & U32_MAX);
+                        let unknown_mask2 =
+                            data2.unknown_mask & (data1.unknown_mask | (U32_MAX << 32));
+                        if let (Some(s1), Some(s2)) = (
+                            ScalarValueData::try_new(value1, unknown_mask1, 0, urange1),
+                            ScalarValueData::try_new(value2, unknown_mask2, 0, urange2),
+                        ) {
+                            (Type::ScalarValue(s1), Type::ScalarValue(s2))
+                        } else {
+                            (type1, type2)
+                        }
+                    } else {
+                        (type1, type2)
+                    }
+                }
+                (
+                    JumpWidth::W64,
+                    JumpType::Eq | JumpType::Ge,
+                    Type::ScalarValue(data),
+                    Type::NullOr { id, inner },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Eq | JumpType::Le,
+                    Type::NullOr { id, inner },
+                    Type::ScalarValue(data),
+                ) if data.is_zero() => {
+                    let id_cloned = id.clone();
+                    (**inner).unregister_resource(context);
+                    context.set_null(&id_cloned, true);
+                    let zero = Type::ScalarValue(ScalarValueData::from_known(0));
+                    (zero.clone(), zero)
+                }
+                (JumpWidth::W64, jt, Type::NullOr { id, inner }, Type::ScalarValue(data))
+                    if jt.is_strict() && data.is_zero() =>
+                {
+                    let id_cloned = id.clone();
+                    let inner_cloned = (**inner).clone();
+                    context.set_null(&id_cloned, false);
+                    (inner_cloned, type2)
+                }
+                (JumpWidth::W64, jt, Type::ScalarValue(data), Type::NullOr { id, inner })
+                    if jt.is_strict() && data.is_zero() =>
+                {
+                    let id_cloned = id.clone();
+                    let inner_cloned = (**inner).clone();
+                    context.set_null(&id_cloned, false);
+                    (type1, inner_cloned)
+                }
+                (JumpWidth::W64, JumpType::Lt, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
+                    if lhs.is_fully_initialized()
+                        && rhs.is_fully_initialized()
+                        && lhs.min() < rhs.max()
+                    {
+                        let new_max_lhs = min_u64(lhs.max(), rhs.max() - 1);
+                        let new_min_rhs = max_u64(rhs.min(), lhs.min() + 1);
+                        let new_range_lhs = U64Range::new(lhs.min(), new_max_lhs);
+                        let new_range_rhs = U64Range::new(new_min_rhs, rhs.max());
+                        if let (Some(s1), Some(s2)) = (
+                            ScalarValueData::try_new(lhs.value, lhs.unknown_mask, 0, new_range_lhs),
+                            ScalarValueData::try_new(rhs.value, rhs.unknown_mask, 0, new_range_rhs),
+                        ) {
+                            (Type::ScalarValue(s1), Type::ScalarValue(s2))
+                        } else {
+                            (type1, type2)
+                        }
+                    } else {
+                        (type1, type2)
+                    }
+                }
+                (JumpWidth::W64, JumpType::Gt, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
+                    if lhs.is_fully_initialized()
+                        && rhs.is_fully_initialized()
+                        && rhs.min() < lhs.max()
+                    {
+                        let new_min_lhs = max_u64(lhs.min(), rhs.min() + 1);
+                        let new_max_rhs = min_u64(rhs.max(), lhs.max() - 1);
+                        let new_range_lhs = U64Range::new(new_min_lhs, lhs.max());
+                        let new_range_rhs = U64Range::new(rhs.min(), new_max_rhs);
+                        if let (Some(s1), Some(s2)) = (
+                            ScalarValueData::try_new(lhs.value, lhs.unknown_mask, 0, new_range_lhs),
+                            ScalarValueData::try_new(rhs.value, rhs.unknown_mask, 0, new_range_rhs),
+                        ) {
+                            (Type::ScalarValue(s1), Type::ScalarValue(s2))
+                        } else {
+                            (type1, type2)
+                        }
+                    } else {
+                        (type1, type2)
+                    }
+                }
+                (JumpWidth::W64, JumpType::Le, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
+                    if lhs.is_fully_initialized()
+                        && rhs.is_fully_initialized()
+                        && lhs.min() <= rhs.max()
+                    {
+                        let new_max_lhs = min_u64(lhs.max(), rhs.max());
+                        let new_min_rhs = max_u64(rhs.min(), lhs.min());
+                        let new_range_lhs = U64Range::new(lhs.min(), new_max_lhs);
+                        let new_range_rhs = U64Range::new(new_min_rhs, rhs.max());
+                        if let (Some(s1), Some(s2)) = (
+                            ScalarValueData::try_new(lhs.value, lhs.unknown_mask, 0, new_range_lhs),
+                            ScalarValueData::try_new(rhs.value, rhs.unknown_mask, 0, new_range_rhs),
+                        ) {
+                            (Type::ScalarValue(s1), Type::ScalarValue(s2))
+                        } else {
+                            (type1, type2)
+                        }
+                    } else {
+                        (type1, type2)
+                    }
+                }
+                (JumpWidth::W64, JumpType::Ge, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
+                    if lhs.is_fully_initialized()
+                        && rhs.is_fully_initialized()
+                        && rhs.min() <= lhs.max()
+                    {
+                        let new_min_lhs = max_u64(lhs.min(), rhs.min());
+                        let new_max_rhs = min_u64(rhs.max(), lhs.max());
+                        let new_range_lhs = U64Range::new(new_min_lhs, lhs.max());
+                        let new_range_rhs = U64Range::new(rhs.min(), new_max_rhs);
+                        if let (Some(s1), Some(s2)) = (
+                            ScalarValueData::try_new(lhs.value, lhs.unknown_mask, 0, new_range_lhs),
+                            ScalarValueData::try_new(rhs.value, rhs.unknown_mask, 0, new_range_rhs),
+                        ) {
+                            (Type::ScalarValue(s1), Type::ScalarValue(s2))
+                        } else {
+                            (type1, type2)
+                        }
+                    } else {
+                        (type1, type2)
+                    }
+                }
+                (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToArray { id: id1, offset },
+                    Type::PtrToEndArray { id: id2 },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToEndArray { id: id1 },
+                    Type::PtrToArray { id: id2, offset },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Le,
+                    Type::PtrToArray { id: id1, offset },
+                    Type::PtrToEndArray { id: id2 },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Ge,
+                    Type::PtrToEndArray { id: id1 },
+                    Type::PtrToArray { id: id2, offset },
+                ) if *id1 == *id2 => {
+                    let id_cloned = id1.clone();
+                    let off = *offset;
+                    context.update_array_bounds(id_cloned, off);
                     (type1, type2)
                 }
-            }
-            (
-                JumpWidth::W64,
-                JumpType::Eq | JumpType::Ge,
-                Type::ScalarValue(data),
-                Type::NullOr { id, inner },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Eq | JumpType::Le,
-                Type::NullOr { id, inner },
-                Type::ScalarValue(data),
-            ) if data.is_zero() => {
-                inner.unregister_resource(context);
-                context.set_null(id, true);
-                let zero = Type::from(0);
-                (zero.clone(), zero)
-            }
-            (JumpWidth::W64, jump_type, Type::NullOr { id, inner }, Type::ScalarValue(data))
-                if jump_type.is_strict() && data.is_zero() =>
-            {
-                context.set_null(id, false);
-                let inner = (**inner).clone();
-                (inner, type2)
-            }
-            (JumpWidth::W64, jump_type, Type::ScalarValue(data), Type::NullOr { id, inner })
-                if jump_type.is_strict() && data.is_zero() =>
-            {
-                context.set_null(id, false);
-                let inner = (**inner).clone();
-                (type1, inner)
-            }
-
-            (JumpWidth::W64, JumpType::Lt, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
-                debug_assert!(lhs.min() < u64::MAX);
-                debug_assert!(rhs.max() > 0);
-                let new_max_lhs = std::cmp::min(lhs.max(), rhs.max() - 1);
-                debug_assert!(lhs.min() <= new_max_lhs);
-                let new_min_rhs = std::cmp::max(rhs.min(), lhs.min() + 1);
-                debug_assert!(new_min_rhs <= rhs.max());
-                let new_range_lhs = U64Range::new(lhs.min(), new_max_lhs);
-                let new_range_rhs = U64Range::new(new_min_rhs, rhs.max());
-                (lhs.update_range(new_range_lhs).into(), rhs.update_range(new_range_rhs).into())
-            }
-            (JumpWidth::W64, JumpType::Gt, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
-                debug_assert!(rhs.min() < u64::MAX);
-                debug_assert!(lhs.max() > 0);
-                let new_min_lhs = std::cmp::max(lhs.min(), rhs.min() + 1);
-                debug_assert!(new_min_lhs <= lhs.max());
-                let new_max_rhs = std::cmp::min(rhs.max(), lhs.max() - 1);
-                debug_assert!(rhs.min() <= new_max_rhs);
-                let new_range_lhs = U64Range::new(new_min_lhs, lhs.max());
-                let new_range_rhs = U64Range::new(rhs.min(), new_max_rhs);
-                (lhs.update_range(new_range_lhs).into(), rhs.update_range(new_range_rhs).into())
-            }
-
-            (JumpWidth::W64, JumpType::Le, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
-                let new_max_lhs = std::cmp::min(lhs.max(), rhs.max());
-                debug_assert!(lhs.min() <= new_max_lhs);
-                let new_min_rhs = std::cmp::max(rhs.min(), lhs.min());
-                debug_assert!(new_min_rhs <= rhs.max());
-                let new_range_lhs = U64Range::new(lhs.min(), new_max_lhs);
-                let new_range_rhs = U64Range::new(new_min_rhs, rhs.max());
-                (lhs.update_range(new_range_lhs).into(), rhs.update_range(new_range_rhs).into())
-            }
-            (JumpWidth::W64, JumpType::Ge, Type::ScalarValue(lhs), Type::ScalarValue(rhs)) => {
-                let new_min_lhs = std::cmp::max(lhs.min(), rhs.min());
-                debug_assert!(new_min_lhs <= lhs.max());
-                let new_max_rhs = std::cmp::min(rhs.max(), lhs.max());
-                debug_assert!(rhs.min() <= new_max_rhs);
-                let new_range_lhs = U64Range::new(new_min_lhs, lhs.max());
-                let new_range_rhs = U64Range::new(rhs.min(), new_max_rhs);
-                (lhs.update_range(new_range_lhs).into(), rhs.update_range(new_range_rhs).into())
-            }
-
-            (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToArray { id: id1, offset },
-                Type::PtrToEndArray { id: id2 },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToEndArray { id: id1 },
-                Type::PtrToArray { id: id2, offset },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Le,
-                Type::PtrToArray { id: id1, offset },
-                Type::PtrToEndArray { id: id2 },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Ge,
-                Type::PtrToEndArray { id: id1 },
-                Type::PtrToArray { id: id2, offset },
-            ) if id1 == id2 => {
-                context.update_array_bounds(id1.clone(), *offset);
-                (type1, type2)
-            }
-            (
-                JumpWidth::W64,
-                JumpType::Lt,
-                Type::PtrToArray { id: id1, offset },
-                Type::PtrToEndArray { id: id2 },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Gt,
-                Type::PtrToEndArray { id: id1 },
-                Type::PtrToArray { id: id2, offset },
-            ) if id1 == id2 => {
-                let bound =
-                    offset.checked_add_u64(1).ok_or(VerifierErrorKind::PointerOffsetOverflow)?;
-                context.update_array_bounds(id1.clone(), bound);
-                (type1, type2)
-            }
-            (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToStack { offset: StackOffset(offset1) },
-                Type::PtrToStack { offset: StackOffset(offset2) },
-            ) => Self::constrain_equal_offsets(context, &type1, &type2, *offset1, *offset2)?,
-            (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToMemory { id: id1, offset: offset1, .. },
-                Type::PtrToMemory { id: id2, offset: offset2, .. },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToStruct { id: id1, offset: offset1, .. },
-                Type::PtrToStruct { id: id2, offset: offset2, .. },
-            )
-            | (
-                JumpWidth::W64,
-                JumpType::Eq,
-                Type::PtrToArray { id: id1, offset: offset1 },
-                Type::PtrToArray { id: id2, offset: offset2 },
-            ) if id1 == id2 => {
-                Self::constrain_equal_offsets(context, &type1, &type2, *offset1, *offset2)?
-            }
-            _ => (type1, type2),
-        };
+                (
+                    JumpWidth::W64,
+                    JumpType::Lt,
+                    Type::PtrToArray { id: id1, offset },
+                    Type::PtrToEndArray { id: id2 },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Gt,
+                    Type::PtrToEndArray { id: id1 },
+                    Type::PtrToArray { id: id2, offset },
+                ) if *id1 == *id2 => {
+                    let Some(bound) = offset.checked_add_u64(1) else {
+                        return Err(VerifierErrorKind::PointerOffsetOverflow);
+                    };
+                    let id_cloned = id1.clone();
+                    context.update_array_bounds(id_cloned, bound);
+                    (type1, type2)
+                }
+                (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToStack { offset: StackOffset(offset1) },
+                    Type::PtrToStack { offset: StackOffset(offset2) },
+                ) => {
+                    let o1 = *offset1;
+                    let o2 = *offset2;
+                    return Self::constrain_equal_offsets(context, &type1, &type2, o1, o2);
+                }
+                (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToMemory { id: id1, offset: offset1, .. },
+                    Type::PtrToMemory { id: id2, offset: offset2, .. },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToStruct { id: id1, offset: offset1, .. },
+                    Type::PtrToStruct { id: id2, offset: offset2, .. },
+                )
+                | (
+                    JumpWidth::W64,
+                    JumpType::Eq,
+                    Type::PtrToArray { id: id1, offset: offset1 },
+                    Type::PtrToArray { id: id2, offset: offset2 },
+                ) if *id1 == *id2 => {
+                    let o1 = *offset1;
+                    let o2 = *offset2;
+                    return Self::constrain_equal_offsets(context, &type1, &type2, o1, o2);
+                }
+                _ => (type1, type2),
+            };
         Ok(result)
     }
 
-    fn match_parameter_type(
+    #[doc(hidden)]
+    pub fn match_parameter_type(
         &self,
         verification_context: &VerificationContext,
         context: &ComputationContext,
-        helper_name: &str,
         parameter_type: &Type,
         index: usize,
         next: &mut ComputationContext,
@@ -1185,14 +1398,9 @@ impl Type {
             {
                 Ok(())
             }
-            (Type::NullOrParameter(t), _) => self.match_parameter_type(
-                verification_context,
-                context,
-                helper_name,
-                t,
-                index,
-                next,
-            ),
+            (Type::NullOrParameter(t), _) => {
+                self.match_parameter_type(verification_context, context, &**t, index, next)
+            }
             (Type::ScalarValueParameter, Type::ScalarValue(data))
                 if data.is_fully_initialized() =>
             {
@@ -1251,22 +1459,21 @@ impl Type {
                 }
                 Ok(())
             }
-
             (Type::MemoryParameter { size, input, output }, Type::PtrToStack { offset }) => {
-                let size = size.size(context)?;
-                if size > BPF_STACK_SIZE as u64 {
+                let expected_size = size.size(context)?;
+                if expected_size > (BPF_STACK_SIZE as u64) {
                     return Err(VerifierErrorKind::OutOfBoundsMemoryAccess);
                 }
                 offset.check_valid_offset()?;
-                let buffer_end = offset.add(size);
+                let buffer_end = offset.add_u64(expected_size);
                 if !buffer_end.is_within_stack() {
                     Err(VerifierErrorKind::OutOfBoundsMemoryAccess)
                 } else {
                     if *output {
-                        next.stack.write_data_ptr(*offset, size)?;
+                        next.stack.write_data_ptr(*offset, expected_size)?;
                     }
                     if *input {
-                        context.stack.read_data_ptr(*offset, size)?;
+                        context.stack.read_data_ptr(*offset, expected_size)?;
                     }
                     Ok(())
                 }
@@ -1281,11 +1488,10 @@ impl Type {
                 Type::Releasable { id: id2, inner: inner2 },
             ) if id2.has_parent(id1) => {
                 if next.resources.contains(id2) {
-                    inner2.match_parameter_type(
+                    (**inner2).match_parameter_type(
                         verification_context,
                         context,
-                        helper_name,
-                        inner1,
+                        &**inner1,
                         index,
                         next,
                     )
@@ -1294,9 +1500,10 @@ impl Type {
                 }
             }
             (Type::ContextParameter { parameter_index }, arg_type) => {
-                let _ = arg_type.inner(next)?;
-                if verification_context.calling_context.args.get(*parameter_index as usize)
-                    == Some(arg_type)
+                arg_type.check_not_released(&next.resources)?;
+                let idx = *parameter_index as usize;
+                if idx < verification_context.calling_context.args.len()
+                    && verification_context.calling_context.args[idx] == *arg_type
                 {
                     Ok(())
                 } else {
@@ -1310,7 +1517,7 @@ impl Type {
                     return Err(VerifierErrorKind::DoubleRelease);
                 }
                 // Only the unmodified base pointer of a releasable resource may be released.
-                let base_offset = match inner.as_ref() {
+                let base_offset = match &**inner {
                     Type::PtrToMemory { offset, .. } | Type::PtrToStruct { offset, .. } => offset,
                     _ => return Err(VerifierErrorKind::HelperArgumentTypeMismatch(index)),
                 };
@@ -1324,17 +1531,15 @@ impl Type {
                 if !next.resources.contains(id) {
                     return Err(VerifierErrorKind::UseAfterRelease);
                 }
-                inner.match_parameter_type(
+                (**inner).match_parameter_type(
                     verification_context,
                     context,
-                    helper_name,
                     parameter_type,
                     index,
                     next,
                 )
             }
             (Type::AnyParameter, _) => Ok(()),
-
             _ => Err(VerifierErrorKind::HelperArgumentTypeMismatch(index)),
         }
     }
@@ -1342,15 +1547,16 @@ impl Type {
     /// If this `Type` is an instance of NullOr with the given `null_id`, replace it wither either
     /// 0 or the subtype depending on `is_null`
     fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
-        match self {
-            Type::NullOr { id, inner } if id == null_id => {
-                if is_null {
-                    *self = Type::from(0);
-                } else {
-                    *self = (**inner).clone();
-                }
-            }
-            _ => {}
+        let replacement = match self {
+            Type::NullOr { id, inner } if *id == *null_id => Some(if is_null {
+                Type::ScalarValue(ScalarValueData::from_known(0))
+            } else {
+                (**inner).clone()
+            }),
+            _ => None,
+        };
+        if let Some(new_val) = replacement {
+            *self = new_val;
         }
     }
 
@@ -1373,32 +1579,30 @@ impl Type {
                 Ok(Some(comp.get_map_schema(*map_ptr_index)?.value_size as u64))
             }
             Type::NullOrParameter(inner) | Type::ReleasableParameter { inner, .. } => {
-                inner.stack_input_size(comp)
+                (**inner).stack_input_size(comp)
             }
             _ => Ok(None),
         }
     }
 
-    fn debug_assert_valid_signature_type(&self, args: &[Type]) {
+    fn assert_valid_signature_type(&self, args: &[Type]) {
         match self {
             Type::MapKeyParameter { map_ptr_index } | Type::MapValueParameter { map_ptr_index } => {
-                debug_assert!(matches!(
-                    args.get(usize::from(*map_ptr_index)),
-                    Some(Type::ConstPtrToMapParameter { .. })
-                ));
+                let idx = *map_ptr_index as usize;
+                assert!(idx < args.len());
+                assert!(matches!(args[idx], Type::ConstPtrToMapParameter { .. }));
             }
             Type::MemoryParameter { size: MemoryParameterSize::Reference { index }, .. } => {
-                debug_assert!(matches!(
-                    args.get(usize::from(*index)),
-                    Some(Type::ScalarValueParameter)
-                ));
+                let idx = *index as usize;
+                assert!(idx < args.len());
+                assert!(matches!(args[idx], Type::ScalarValueParameter));
             }
             Type::ContextParameter { parameter_index } => {
-                debug_assert!(*parameter_index < ARGUMENT_COUNT);
+                assert!(*parameter_index < ARGUMENT_COUNT);
             }
             Type::NullOrParameter(inner) => {
-                debug_assert!(matches!(
-                    inner.as_ref(),
+                assert!(matches!(
+                    &**inner,
                     Type::PtrToMemory { .. }
                         | Type::PtrToStruct { .. }
                         | Type::ConstPtrToMapParameter { .. }
@@ -1409,11 +1613,11 @@ impl Type {
                         | Type::ContextParameter { .. }
                         | Type::ReleasableParameter { .. }
                 ));
-                inner.debug_assert_valid_signature_type(args);
+                (**inner).assert_valid_signature_type(args);
             }
             Type::ReleasableParameter { inner, .. } => {
-                debug_assert!(matches!(
-                    inner.as_ref(),
+                assert!(matches!(
+                    &**inner,
                     Type::PtrToMemory { .. }
                         | Type::PtrToStruct { .. }
                         | Type::MemoryParameter { .. }
@@ -1421,33 +1625,24 @@ impl Type {
                         | Type::MapValueParameter { .. }
                         | Type::StructParameter { .. }
                 ));
-                inner.debug_assert_valid_signature_type(args);
+                (**inner).assert_valid_signature_type(args);
             }
             _ => {}
         }
     }
 
-    /// Partially Compares two iterators of comparable items.
-    ///
-    /// This function iterates through both input iterators simultaneously and compares the corresponding elements.
-    /// The comparison continues until:
-    /// 1. Both iterators are exhausted and all elements were considered equal, in which case it returns `Some(Ordering::Equal)`.
-    /// 2. All pairs of corresponding elements that are not equal have the same ordering (`Ordering::Less` or `Ordering::Greater`), in which case it returns `Some(Ordering)` reflecting that consistent ordering.
-    /// 3. One iterator is exhausted before the other, or any comparison between elements yields `None`, or not all non-equal pairs have the same ordering, in which case it returns `None`.
-    fn compare_list<'a>(
-        mut l1: impl Iterator<Item = &'a Self>,
-        mut l2: impl Iterator<Item = &'a Self>,
+    /// Partially compares two register arrays element-by-element.
+    fn compare_registers(
+        r1: &[Self; GENERAL_REGISTER_COUNT as usize],
+        r2: &[Self; GENERAL_REGISTER_COUNT as usize],
     ) -> Option<Ordering> {
         let mut result = Ordering::Equal;
-        loop {
-            match (l1.next(), l2.next()) {
-                (None, None) => return Some(result),
-                (_, None) | (None, _) => return None,
-                (Some(v1), Some(v2)) => {
-                    result = associate_orderings(result, v1.partial_cmp(v2)?)?;
-                }
-            }
+        for i in 0..GENERAL_REGISTER_COUNT as usize {
+            let ord = r1[i].partial_cmp(&r2[i])?;
+            let next = associate_orderings(result, ord)?;
+            result = next;
         }
+        Some(result)
     }
 }
 
@@ -1467,11 +1662,11 @@ pub struct FunctionSignatureBuilder {
 
 impl FunctionSignatureBuilder {
     pub fn build(self) -> FunctionSignature {
-        assert!(self.args.len() <= usize::from(ARGUMENT_COUNT));
-        for arg in &self.args {
-            arg.debug_assert_valid_signature_type(&self.args);
+        assert!(self.args.len() <= (ARGUMENT_COUNT as usize));
+        for i in 0..self.args.len() {
+            self.args[i].assert_valid_signature_type(&self.args);
         }
-        self.return_value.debug_assert_valid_signature_type(&self.args);
+        self.return_value.assert_valid_signature_type(&self.args);
         FunctionSignature {
             args: self.args,
             return_value: self.return_value,
@@ -1480,20 +1675,13 @@ impl FunctionSignatureBuilder {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct HelperDefinition {
-    pub index: u32,
-    pub name: &'static str,
-    pub signature: FunctionSignature,
-}
-
-#[derive(Debug, Default)]
-pub struct CallingContext {
+#[derive(Debug)]
+pub struct CoreCallingContext {
     /// List of map schemas of the associated map. The maps can be accessed using LDDW instruction
     /// with `src_reg=BPF_PSEUDO_MAP_IDX`.
     pub maps: Vec<MapSchema>,
-    /// The registered external functions.
-    pub helpers: HashMap<u32, &'static HelperDefinition>,
+    /// Registered `(helper_id, signature)` pairs for external helpers.
+    pub helpers: Vec<(u32, FunctionSignature)>,
     /// The args of the program.
     pub args: Vec<Type>,
     /// Packet type. Normally it should be either `None` or `args[0]`.
@@ -1502,17 +1690,38 @@ pub struct CallingContext {
     pub allow_ptr_leaks: bool,
 }
 
+impl Default for CoreCallingContext {
+    fn default() -> Self {
+        Self {
+            maps: Vec::new(),
+            helpers: Vec::new(),
+            args: Vec::new(),
+            packet_type: None,
+            allow_ptr_leaks: false,
+        }
+    }
+}
+
 enum ResolvedLddw {
     Imm(u64),
     MapPtr { map_index: u32, schema: MapSchema },
     MapValuePtr { map_index: u32, schema: MapSchema, offset: u32 },
 }
 
-impl CallingContext {
+impl CoreCallingContext {
     pub fn register_map(&mut self, schema: MapSchema) -> usize {
         let index = self.maps.len();
         self.maps.push(schema);
         index
+    }
+
+    pub fn find_helper(&self, index: u32) -> Option<&FunctionSignature> {
+        for i in 0..self.helpers.len() {
+            if self.helpers[i].0 == index {
+                return Some(&self.helpers[i].1);
+            }
+        }
+        None
     }
 
     fn resolve_lddw(
@@ -1528,21 +1737,19 @@ impl CallingContext {
             }
             BPF_PSEUDO_MAP_IDX => {
                 let map_index = lower as u32;
-                let schema = usize::try_from(lower)
-                    .ok()
-                    .and_then(|idx| self.maps.get(idx))
-                    .copied()
-                    .ok_or(VerifierErrorKind::InvalidMapIndex(map_index))?;
+                if lower < 0 || (lower as usize) >= self.maps.len() {
+                    return Err(VerifierErrorKind::InvalidMapIndex(map_index));
+                }
+                let schema = self.maps[lower as usize];
                 Ok(ResolvedLddw::MapPtr { map_index, schema })
             }
             BPF_PSEUDO_MAP_IDX_VALUE => {
                 let map_index = lower as u32;
-                let schema = usize::try_from(lower)
-                    .ok()
-                    .and_then(|idx| self.maps.get(idx))
-                    .copied()
-                    .ok_or(VerifierErrorKind::InvalidMapIndex(map_index))?;
-                if schema.map_type != bpf_map_type_BPF_MAP_TYPE_ARRAY {
+                if lower < 0 || (lower as usize) >= self.maps.len() {
+                    return Err(VerifierErrorKind::InvalidMapIndex(map_index));
+                }
+                let schema = self.maps[lower as usize];
+                if schema.map_type != BPF_MAP_TYPE_ARRAY {
                     return Err(VerifierErrorKind::LddwMapValueNotArray(
                         map_index,
                         schema.map_type,
@@ -1551,10 +1758,13 @@ impl CallingContext {
                 if schema.max_entries == 0 {
                     return Err(VerifierErrorKind::EmptyArrayMap);
                 }
-                let offset = u32::try_from(next_imm)
-                    .ok()
-                    .filter(|&off| off < schema.value_size)
-                    .ok_or(VerifierErrorKind::InvalidMapValueOffset(next_imm, schema.value_size))?;
+                if next_imm < 0 || (next_imm as u32) >= schema.value_size {
+                    return Err(VerifierErrorKind::InvalidMapValueOffset(
+                        next_imm,
+                        schema.value_size,
+                    ));
+                }
+                let offset = next_imm as u32;
                 Ok(ResolvedLddw::MapValuePtr { map_index, schema, offset })
             }
             _ => Err(VerifierErrorKind::UnsupportedLddwSource(src)),
@@ -1576,7 +1786,7 @@ pub struct StructAccess {
     pub is_32_bit_ptr_load: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct VerifiedEbpfProgram {
     pub(crate) code: Vec<EbpfInstruction>,
     pub(crate) args: Vec<Type>,
@@ -1587,6 +1797,10 @@ pub struct VerifiedEbpfProgram {
 impl VerifiedEbpfProgram {
     pub fn code(&self) -> &[EbpfInstruction] {
         &self.code
+    }
+
+    pub fn args(&self) -> &[Type] {
+        &self.args
     }
 
     pub fn struct_access_instructions(&self) -> &[StructAccess] {
@@ -1607,27 +1821,88 @@ impl VerifiedEbpfProgram {
     }
 }
 
-/// Verify the given code depending on the type of the parameters and the registered external
-/// functions. Returned `VerifiedEbpfProgram` should be linked in order to execute it.
+fn error_and_log<T, L: CoreVerifierLogger>(
+    logger: &mut L,
+    err: VerifierError,
+) -> Result<T, VerifierError> {
+    logger.log_error(&err);
+    Err(err)
+}
+
+fn prescan_step(
+    code: &[EbpfInstruction],
+    scan_pc: usize,
+    calling_context: &CoreCallingContext,
+    is_prune_point: &mut Vec<bool>,
+) -> Result<usize, VerifierErrorKind> {
+    let code_len = code.len();
+    let inst = code[scan_pc];
+    if inst.code() == BPF_LDDW {
+        if scan_pc + 1 >= code_len {
+            return Err(VerifierErrorKind::IncompleteLddw);
+        }
+        // Enforcing `code == 0` on the second slot of every `BPF_LDDW` guarantees that any jump
+        // into the middle of an `LDDW` is rejected during verification as an invalid opcode.
+        let next_instruction = code[scan_pc + 1];
+        if next_instruction.code() != 0
+            || next_instruction.offset() != 0
+            || next_instruction.src_reg() != 0
+            || next_instruction.dst_reg() != 0
+        {
+            return Err(VerifierErrorKind::MalformedLddw);
+        }
+        calling_context.resolve_lddw(inst.src_reg(), inst.imm(), next_instruction.imm())?;
+        Ok(2)
+    } else {
+        if inst.code() == (BPF_JMP | BPF_CALL) && inst.src_reg() != 0 {
+            return Err(VerifierErrorKind::UnsupportedCallType(inst.src_reg()));
+        }
+        let class = inst.code() & BPF_CLS_MASK;
+        let op = inst.code() & BPF_SUB_OP_MASK;
+        // `cmpxchg` branches into two abstract states (equal vs non-equal), so its fallthrough
+        // instruction is also recorded as a prune point alongside jump targets and conditional
+        // branch fallthroughs.
+        let is_cmpxchg = (inst.code() == (BPF_STX | BPF_ATOMIC | BPF_W)
+            || inst.code() == (BPF_STX | BPF_ATOMIC | BPF_DW))
+            && (inst.imm() as u8) == BPF_CMPXCHG;
+        if (class == BPF_JMP || class == BPF_JMP32) && op != BPF_CALL && op != BPF_EXIT {
+            if let Some(target_pc) = checked_add_signed_usize(scan_pc, (inst.offset() as isize) + 1)
+            {
+                if target_pc < code_len {
+                    is_prune_point[target_pc] = true;
+                }
+            }
+            if op != BPF_JA && scan_pc + 1 < code_len {
+                is_prune_point[scan_pc + 1] = true;
+            }
+        } else if is_cmpxchg && scan_pc + 1 < code_len {
+            is_prune_point[scan_pc + 1] = true;
+        }
+        Ok(1)
+    }
+}
+
+/// Pure verification entry point independent of `std` collections and dynamic trait objects.
 ///
-/// Note that `code` may be modified during verification, in particular by replacing unreachable
-/// instructions with `ja -1` so dead branches are ignored during linking.
-pub fn verify_program(
+/// Returned `VerifiedEbpfProgram` should be linked before execution. Note that `code` may be
+/// modified during verification by replacing unreachable instructions with `ja -1` so dead
+/// branches are ignored during linking.
+pub fn verify_program_core<L: CoreVerifierLogger>(
     code: Vec<EbpfInstruction>,
-    calling_context: CallingContext,
-    logger: &mut dyn VerifierLogger,
+    calling_context: CoreCallingContext,
+    logger: &mut L,
 ) -> Result<VerifiedEbpfProgram, VerifierError> {
-    let mut adapter = VerifierLoggerAdapter { inner: logger };
     if code.len() > BPF_MAX_INSTS {
         return error_and_log(
-            &mut adapter,
+            logger,
             VerifierError { kind: VerifierErrorKind::ProgramTooLarge, pc: None },
         );
     }
+
     // Pre-scan the program to ensure all `BPF_LDDW` and `BPF_JMP | BPF_CALL` instructions are
     // structurally well-formed and have valid map/call operands, even in unreachable code:
-    // 1. `link_program_internal` linearly scans and rewrites `BPF_LDDW` map loads and
-    //    `BPF_JMP | BPF_CALL` helper calls across the entire instruction array.
+    // 1. Linking linearly scans and rewrites `BPF_LDDW` map loads and `BPF_JMP | BPF_CALL`
+    //    helper calls across the instruction array.
     // 2. Enforcing `code == 0` on the second slot of every `BPF_LDDW` guarantees that any jump
     //    into the middle of an `LDDW` is rejected during verification as an invalid opcode.
     //
@@ -1635,75 +1910,52 @@ pub fn verify_program(
     // following a conditional jump or a `cmpxchg` (which also branches into two states). Every
     // loop and every join of two branches goes through one of them, and states are only compared
     // with and recorded as terminating contexts at these points.
-    let mut terminating_contexts: Vec<Option<TerminatingContexts>> =
-        (0..code.len()).map(|_| None).collect();
-    let mut scan_pc = 0;
-    while scan_pc < code.len() {
-        let step_result = (|| -> Result<usize, VerifierErrorKind> {
-            let inst = &code[scan_pc];
-            if inst.code() == BPF_LDDW {
-                let next_instruction =
-                    code.get(scan_pc + 1).ok_or(VerifierErrorKind::IncompleteLddw)?;
-                if next_instruction.code() != 0
-                    || next_instruction.offset() != 0
-                    || next_instruction.src_reg() != 0
-                    || next_instruction.dst_reg() != 0
-                {
-                    return Err(VerifierErrorKind::MalformedLddw);
-                }
-                calling_context.resolve_lddw(inst.src_reg(), inst.imm(), next_instruction.imm())?;
-                Ok(2)
-            } else {
-                if inst.code() == (BPF_JMP | BPF_CALL) && inst.src_reg() != 0 {
-                    return Err(VerifierErrorKind::UnsupportedCallType(inst.src_reg()));
-                }
-                let class = inst.code() & BPF_CLS_MASK;
-                let op = inst.code() & BPF_SUB_OP_MASK;
-                let is_cmpxchg = (inst.code() == (BPF_STX | BPF_ATOMIC | BPF_W)
-                    || inst.code() == (BPF_STX | BPF_ATOMIC | BPF_DW))
-                    && inst.imm() as u8 == BPF_CMPXCHG;
-                if (class == BPF_JMP || class == BPF_JMP32) && op != BPF_CALL && op != BPF_EXIT {
-                    // Invalid targets are ignored here, and rejected if they are reached.
-                    let target = scan_pc.checked_add_signed(isize::from(inst.offset()) + 1);
-                    if let Some(entry) = target.and_then(|pc| terminating_contexts.get_mut(pc)) {
-                        *entry = Some(Default::default());
-                    }
-                    if op != BPF_JA {
-                        if let Some(entry) = terminating_contexts.get_mut(scan_pc + 1) {
-                            *entry = Some(Default::default());
-                        }
-                    }
-                } else if is_cmpxchg {
-                    if let Some(entry) = terminating_contexts.get_mut(scan_pc + 1) {
-                        *entry = Some(Default::default());
-                    }
-                }
-                Ok(1)
+    let code_len = code.len();
+    let mut is_prune_point = vec![false; code_len];
+
+    let mut scan_pc = 0usize;
+    while scan_pc < code_len {
+        match prescan_step(&code, scan_pc, &calling_context, &mut is_prune_point) {
+            Ok(advance) => {
+                scan_pc += advance;
             }
-        })();
-        match step_result {
-            Ok(advance) => scan_pc += advance,
             Err(kind) => {
-                return error_and_log(&mut adapter, VerifierError { kind, pc: Some(scan_pc) });
+                return error_and_log(logger, VerifierError { kind, pc: Some(scan_pc) });
             }
         }
     }
 
-    let mut initial_context = ComputationContext::default();
-    assert!(calling_context.args.len() <= usize::from(ARGUMENT_COUNT));
-    for (i, t) in calling_context.args.iter().enumerate() {
-        // The parameter registers are r1 to r5.
-        initial_context
-            .set_reg((i + 1) as u8, t.clone())
-            .map_err(|kind| VerifierError { kind, pc: None })?;
+    let mut terminating_contexts = Vec::new();
+    for tc_i in 0..code_len {
+        if is_prune_point[tc_i] {
+            terminating_contexts.push(Some(TerminatingContexts::default()));
+        } else {
+            terminating_contexts.push(None);
+        }
     }
-    let code_len = code.len();
+
+    let mut initial_context = ComputationContext::default();
+    if calling_context.args.len() > (ARGUMENT_COUNT as usize) {
+        return error_and_log(
+            logger,
+            VerifierError {
+                kind: VerifierErrorKind::InvalidRegister(ARGUMENT_COUNT + 1),
+                pc: None,
+            },
+        );
+    }
+    for arg_i in 0..calling_context.args.len() {
+        initial_context.registers[arg_i + 1] = calling_context.args[arg_i].clone();
+    }
+
     let mut visited = vec![false; code_len];
+
     let mut worklist = Worklist::new();
     worklist.push(WorklistEntry { context: initial_context, parent: None });
     let mut arena = ExplorerArena::new();
     let mut verification_context =
-        VerificationContext::new(calling_context, adapter.is_enabled(), code, terminating_contexts);
+        VerificationContext::new(calling_context, logger.is_enabled(), code, terminating_contexts);
+
     while let Some(entry) = worklist.pop() {
         verify_worklist_entry(
             entry,
@@ -1711,21 +1963,22 @@ pub fn verify_program(
             &mut arena,
             &mut visited,
             &mut verification_context,
-            &mut adapter,
+            logger,
         )?;
     }
 
     let VerificationContext {
-        calling_context: CallingContext { maps, args, .. },
+        calling_context: CoreCallingContext { maps, args, .. },
         mut code,
         memory_access_instructions,
         ..
     } = verification_context;
 
-    // Sanitize unreachable instructions to `ja -1` (matching Linux's `sanitize_dead_code`) so dead
-    // branches containing e.g. unknown helper IDs do not fail during `link_program_internal`.
+    // Replace unreachable instructions with `ja -1` (an unconditional jump to self, which is a
+    // valid no-op from the linker's perspective) so that `link_program` does not trip on unverified
+    // pseudo-instructions in dead branches.
     let dead_insn = EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, -1, 0);
-    let mut pc = 0;
+    let mut pc = 0usize;
     while pc < code.len() {
         if code[pc].code() == BPF_LDDW {
             if !visited[pc] {
@@ -1741,24 +1994,25 @@ pub fn verify_program(
         }
     }
 
-    let struct_access_instructions = memory_access_instructions
-        .into_iter()
-        .filter_map(|access| match access {
-            MemoryAccess::Struct(s) => Some(s),
-            MemoryAccess::Unaccessed | MemoryAccess::NonStruct => None,
-        })
-        .collect::<Vec<_>>();
-    Ok(VerifiedEbpfProgram { code, struct_access_instructions, maps, args })
+    let mut struct_access_instructions = Vec::new();
+    for ma_i in 0..memory_access_instructions.len() {
+        if let MemoryAccess::Struct(ref s) = memory_access_instructions[ma_i] {
+            struct_access_instructions.push(s.clone());
+        }
+    }
+
+    Ok(VerifiedEbpfProgram { code, args, struct_access_instructions, maps })
 }
 
 /// An in-flight ancestor state in `ExplorerArena` waiting for all of its child
 /// control-flow branches to terminate or prune before backward data-dependency
 /// propagation can proceed through `context`.
-struct ExplorerNode {
-    context: ComputationContext,
-    parent: Option<usize>,
-    pending_children: usize,
-    dependencies: DataDependencies,
+#[doc(hidden)]
+pub struct ExplorerNode {
+    pub context: ComputationContext,
+    pub parent: Option<usize>,
+    pub pending_children: usize,
+    pub dependencies: DataDependencies,
 }
 
 /// Index-addressed arena of live `ExplorerNode`s with LIFO slot recycling.
@@ -1767,18 +2021,19 @@ struct ExplorerNode {
 /// control-flow graphs without requiring `Rc`/`Cell` interior mutability. Both
 /// `nodes` and `free_indices` use cursor-indexed operations rather than
 /// `Vec::pop` to keep Charon/Aeneas LLBC translation simple.
-struct ExplorerArena {
-    nodes: Vec<Option<ExplorerNode>>,
+#[doc(hidden)]
+pub struct ExplorerArena {
+    pub nodes: Vec<Option<ExplorerNode>>,
     free_indices: Vec<usize>,
     free_len: usize,
 }
 
 impl ExplorerArena {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { nodes: Vec::new(), free_indices: Vec::new(), free_len: 0 }
     }
 
-    fn push(&mut self, node: ExplorerNode) -> usize {
+    pub fn push(&mut self, node: ExplorerNode) -> usize {
         if self.free_len > 0 {
             self.free_len -= 1;
             let idx = self.free_indices[self.free_len];
@@ -1794,7 +2049,7 @@ impl ExplorerArena {
     /// Merges `child_deps` into `parent_idx`, decrements its `pending_children`
     /// counter, and extracts + recycles the node once all child branches have
     /// completed.
-    fn complete_child(
+    pub fn complete_child(
         &mut self,
         parent_idx: usize,
         child_deps: DataDependencies,
@@ -1823,9 +2078,10 @@ impl ExplorerArena {
     }
 }
 
-struct WorklistEntry {
-    context: ComputationContext,
-    parent: Option<usize>,
+#[doc(hidden)]
+pub struct WorklistEntry {
+    pub context: ComputationContext,
+    pub parent: Option<usize>,
 }
 
 /// Explicit LIFO DFS stack of states awaiting symbolic execution.
@@ -1833,17 +2089,18 @@ struct WorklistEntry {
 /// Uses cursor-indexed `Option` slot replacement rather than `Vec::pop` so
 /// Charon/Aeneas LLBC translation avoids `Vec::pop` borrowing patterns while
 /// reusing allocated capacity across pushes and pops.
-struct Worklist {
-    entries: Vec<Option<WorklistEntry>>,
+#[doc(hidden)]
+pub struct Worklist {
+    pub entries: Vec<Option<WorklistEntry>>,
     len: usize,
 }
 
 impl Worklist {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { entries: Vec::new(), len: 0 }
     }
 
-    fn push(&mut self, entry: WorklistEntry) {
+    pub fn push(&mut self, entry: WorklistEntry) {
         if self.len < self.entries.len() {
             self.entries[self.len] = Some(entry);
             self.len += 1;
@@ -1853,7 +2110,7 @@ impl Worklist {
         }
     }
 
-    fn pop(&mut self) -> Option<WorklistEntry> {
+    pub fn pop(&mut self) -> Option<WorklistEntry> {
         if self.len == 0 {
             None
         } else {
@@ -2037,27 +2294,28 @@ enum MemoryAccess {
     Struct(StructAccess),
 }
 
-struct VerificationContext {
+#[doc(hidden)]
+pub struct VerificationContext {
     /// The type information for the program arguments and the registered functions.
-    calling_context: CallingContext,
+    pub calling_context: CoreCallingContext,
     /// Whether structured instruction logging is currently enabled.
-    log_enabled: bool,
+    pub log_enabled: bool,
     /// Pending structured log event emitted during the most recent instruction visit.
-    pending_log: Option<(ProgramCounter, u8, VerifierLogEvent)>,
+    pub pending_log: Option<(ProgramCounter, u8, VerifierLogEvent)>,
     /// Successor `ComputationContext`s produced while visiting the current instruction.
-    pending_successors: Vec<Option<ComputationContext>>,
+    pub pending_successors: Vec<Option<ComputationContext>>,
     /// The program being analyzed.
-    code: Vec<EbpfInstruction>,
+    pub code: Vec<EbpfInstruction>,
     /// A counter used to generated unique ids for memory buffers and maps.
-    counter: u64,
+    pub counter: u64,
     /// The current iteration of the verifier. Used to ensure termination by limiting the number of
     /// iteration before bailing out.
-    iteration: usize,
+    pub iteration: usize,
     /// Keep track of the context that terminates at a given pc. The list of context will all be
     /// incomparables as each time a bigger context is computed, the smaller ones are removed from
     /// the list. Indexed directly by `ProgramCounter` (`0..code.len()`) for O(1) lookup, and
     /// `None` if the pc is not a prune point.
-    terminating_contexts: Vec<Option<TerminatingContexts>>,
+    pub terminating_contexts: Vec<Option<TerminatingContexts>>,
     /// Per-PC record of whether a memory instruction accesses a `PtrToStruct` (`Struct`) or a
     /// non-struct pointer (`NonStruct`). Indexed directly by `ProgramCounter` (`0..code.len()`) to
     /// ensure a single instruction PC never mixes `PtrToStruct` rewriting with raw stack, buffer,
@@ -2066,14 +2324,16 @@ struct VerificationContext {
 }
 
 impl VerificationContext {
-    fn new(
-        calling_context: CallingContext,
+    pub fn new(
+        calling_context: CoreCallingContext,
         log_enabled: bool,
         code: Vec<EbpfInstruction>,
         terminating_contexts: Vec<Option<TerminatingContexts>>,
     ) -> Self {
-        assert_eq!(code.len(), terminating_contexts.len());
-        let memory_access_instructions = vec![MemoryAccess::Unaccessed; code.len()];
+        let mut memory_access_instructions = Vec::new();
+        for i in 0..code.len() {
+            memory_access_instructions.push(MemoryAccess::Unaccessed);
+        }
         Self {
             calling_context,
             log_enabled,
@@ -2087,11 +2347,11 @@ impl VerificationContext {
         }
     }
 
-    fn push_successor(&mut self, next: ComputationContext) {
-        self.pending_successors.push(Some(next));
+    fn push_successor(&mut self, context: ComputationContext) {
+        self.pending_successors.push(Some(context));
     }
 
-    fn next_id(&mut self) -> MemoryId {
+    pub fn next_id(&mut self) -> MemoryId {
         let id = self.counter;
         self.counter += 1;
         MemoryId { namespace: Namespace::Verification, id, parent: None }
@@ -2133,23 +2393,30 @@ impl VerificationContext {
     }
 }
 
-const STACK_ELEMENT_SIZE: usize = std::mem::size_of::<u64>();
-
 /// An offset inside the stack. The offset is from the end of the stack.
 /// downward.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StackOffset(ScalarValueData);
+pub struct StackOffset(pub ScalarValueData);
 
 impl Default for StackOffset {
     fn default() -> Self {
-        Self(BPF_STACK_SIZE.into())
+        Self(ScalarValueData::from_known(BPF_STACK_SIZE as u64))
     }
 }
 
 impl StackOffset {
+    pub const fn new(scalar: ScalarValueData) -> Self {
+        Self(scalar)
+    }
+
+    pub const fn from_u64(value: u64) -> Self {
+        Self(ScalarValueData::from_known(value))
+    }
+
     /// Returns an error if the current offset is not valid for element access, distinguishing
     /// variable offsets from out of bounds ones.
-    fn check_valid_offset(&self) -> Result<(), VerifierErrorKind> {
+    pub fn check_valid_offset(&self) -> Result<(), VerifierErrorKind> {
         if !self.0.is_known() {
             return Err(VerifierErrorKind::VariableStackOffset);
         }
@@ -2160,225 +2427,248 @@ impl StackOffset {
     }
 
     /// Whether the current offset is within the stack bounds, inclusive of `BPF_STACK_SIZE`.
-    fn is_within_stack(&self) -> bool {
+    pub fn is_within_stack(&self) -> bool {
         self.0.is_known() && self.0.value <= (BPF_STACK_SIZE as u64)
     }
 
     /// The value of the register.
-    fn reg(&self) -> ScalarValueData {
+    pub fn reg(&self) -> ScalarValueData {
         self.0
     }
 
     /// The index into the stack array this offset points to. Can be called only if
     /// `is_within_stack()` is true.
-    fn array_index(&self) -> usize {
-        debug_assert!(self.is_within_stack());
-        usize::try_from(self.0.value).unwrap() / STACK_ELEMENT_SIZE
+    pub fn array_index(&self) -> usize {
+        (self.0.value as usize) / STACK_ELEMENT_SIZE
     }
 
     /// The offset inside the aligned u64 in the stack.
-    fn sub_index(&self) -> usize {
-        debug_assert!(self.is_within_stack());
-        usize::try_from(self.0.value).unwrap() % STACK_ELEMENT_SIZE
+    pub fn sub_index(&self) -> usize {
+        (self.0.value as usize) % STACK_ELEMENT_SIZE
     }
 
-    fn add<T: Into<ScalarValueData>>(self, rhs: T) -> Self {
-        Self(self.0 + rhs.into())
+    pub fn add_u64(self, rhs: u64) -> Self {
+        Self(self.0.add_u64(rhs))
+    }
+
+    pub fn add_i16(self, rhs: i16) -> Self {
+        Self(self.0.add_i16(rhs))
     }
 }
 
 // The initialized elements of the stack are tracked in a `u64` bitmask.
 const _: () = assert!(BPF_STACK_SIZE / STACK_ELEMENT_SIZE <= u64::BITS as usize);
 
-/// Returns an iterator over the indices of the bits set in `mask`, in increasing order.
-fn bit_indices(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let index = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(index)
-    })
-}
-
 /// The state of the stack
 ///
-/// Only the initialized elements are stored, densely and in increasing index order. The storage is
-/// shared between the clones made for each verified instruction and copied on write. This makes
-/// cloning cheap and comparing two stacks, the hot path of state pruning, a linear scan.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Stack {
+/// Only the initialized elements are stored, densely and in increasing index order, making
+/// stack comparison on the hot path of state pruning a compact linear scan.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stack {
     /// Bit `i` is set iff element `i` is initialized.
-    mask: u64,
+    pub mask: u64,
     /// The initialized elements, in increasing index order.
-    data: Arc<Vec<Type>>,
+    pub data: Vec<Type>,
+}
+
+impl Default for Stack {
+    fn default() -> Self {
+        Self { mask: 0, data: Vec::new() }
+    }
 }
 
 impl Stack {
     fn bit(index: usize) -> u64 {
-        assert!(index < u64::BITS as usize);
-        1 << index
+        assert!(index < 64);
+        1u64.wrapping_shl(index as u32)
     }
 
     /// Returns the position of the element at `index` in `data`, or the position where it must be
     /// inserted if it is not initialized.
     fn position(&self, index: usize) -> usize {
-        (self.mask & (Self::bit(index) - 1)).count_ones() as usize
+        popcount_u64(self.mask & (Self::bit(index) - 1))
     }
 
     /// Replace all instances of the NullOr type with the given `null_id` to either 0 or the
     /// subtype depending on `is_null`
-    fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
-        if !self.data.iter().any(|t| matches!(t, Type::NullOr { id, .. } if id == null_id)) {
-            return;
-        }
-        for t in Arc::make_mut(&mut self.data).iter_mut() {
-            t.set_null(null_id, is_null);
+    pub fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
+        for i in 0..self.data.len() {
+            self.data[i].set_null(null_id, is_null);
         }
     }
 
-    fn get(&self, index: usize) -> &Type {
-        if self.mask & Self::bit(index) == 0 {
+    pub fn get(&self, index: usize) -> &Type {
+        if (self.mask & Self::bit(index)) == 0 {
             &Type::UNINITIALIZED
         } else {
             &self.data[self.position(index)]
         }
     }
 
-    fn set(&mut self, index: usize, t: Type) {
+    pub fn set(&mut self, index: usize, t: Type) {
         let bit = Self::bit(index);
         let position = self.position(index);
-        let is_set = self.mask & bit != 0;
+        let is_set = (self.mask & bit) != 0;
         if t == Type::UNINITIALIZED {
             if is_set {
-                Arc::make_mut(&mut self.data).remove(position);
+                let mut new_data = Vec::new();
+                for i in 0..self.data.len() {
+                    if i != position {
+                        new_data.push(self.data[i].clone());
+                    }
+                }
+                self.data = new_data;
                 self.mask &= !bit;
             }
         } else if is_set {
             if self.data[position] != t {
-                Arc::make_mut(&mut self.data)[position] = t;
+                self.data[position] = t;
             }
         } else {
-            Arc::make_mut(&mut self.data).insert(position, t);
+            let mut new_data = Vec::new();
+            for i in 0..position {
+                new_data.push(self.data[i].clone());
+            }
+            new_data.push(t);
+            for i in position..self.data.len() {
+                new_data.push(self.data[i].clone());
+            }
+            self.data = new_data;
             self.mask |= bit;
         }
     }
 
     /// Uninitializes all the elements whose bit is not set in `mask`.
-    fn retain(&mut self, mask: u64) {
-        if self.mask & !mask == 0 {
+    pub fn retain(&mut self, mask: u64) {
+        if (self.mask & !mask) == 0 {
             return;
         }
         if mask == 0 {
-            match Arc::get_mut(&mut self.data) {
-                Some(data) => data.clear(),
-                None => self.data = Default::default(),
-            }
+            self.data = Vec::new();
             self.mask = 0;
             return;
         }
-
-        let mut indices = bit_indices(self.mask);
-        Arc::make_mut(&mut self.data).retain(|_| mask & Self::bit(indices.next().unwrap()) != 0);
+        let mut new_data = Vec::new();
+        let mut data_pos = 0usize;
+        for bit_idx in 0..64 {
+            let b = Self::bit(bit_idx);
+            if (self.mask & b) != 0 {
+                if (mask & b) != 0 {
+                    new_data.push(self.data[data_pos].clone());
+                }
+                data_pos += 1;
+            }
+        }
+        self.data = new_data;
         self.mask &= mask;
     }
 
     fn extract_sub_value(value: u64, offset: usize, byte_count: usize) -> u64 {
-        NativeEndian::read_uint(&value.as_bytes()[offset..], byte_count)
+        if byte_count == 0 || offset >= 8 {
+            return 0;
+        }
+        let shift = (offset * 8) as u32;
+        let shifted = value.wrapping_shr(shift);
+        if byte_count >= 8 {
+            shifted
+        } else {
+            let mask = 1u64.wrapping_shl((byte_count * 8) as u32) - 1;
+            shifted & mask
+        }
     }
 
-    fn insert_sub_value(mut original: u64, value: u64, width: DataWidth, offset: usize) -> u64 {
-        let byte_count = width.bytes();
-        let original_buf = original.as_mut_bytes();
-        let value_buf = value.as_bytes();
-        original_buf[offset..(byte_count + offset)].copy_from_slice(&value_buf[..byte_count]);
-        original
+    fn insert_sub_value(original: u64, value: u64, width: DataWidth, offset: usize) -> u64 {
+        let bit_width = width.bits() as u32;
+        if bit_width >= 64 {
+            return value;
+        }
+        let bit_offset = (offset * 8) as u32;
+        let low_mask = 1u64.wrapping_shl(bit_width) - 1;
+        let clear_mask = !low_mask.wrapping_shl(bit_offset);
+        (original & clear_mask) | (value & low_mask).wrapping_shl(bit_offset)
     }
 
-    fn write_data_ptr(
+    pub fn write_data_ptr(
         &mut self,
         mut offset: StackOffset,
         bytes: u64,
     ) -> Result<(), VerifierErrorKind> {
         for i in 0..bytes {
             self.store(offset, Type::UNKNOWN_SCALAR, DataWidth::U8)?;
-            offset = offset.add(1);
+            offset = offset.add_u64(1);
         }
         Ok(())
     }
 
-    fn read_data_ptr(&self, offset: StackOffset, bytes: u64) -> Result<(), VerifierErrorKind> {
-        let read_element = |index: usize,
-                            start_offset: usize,
-                            end_offset: usize|
-         -> Result<(), VerifierErrorKind> {
-            match self.get(index) {
-                Type::ScalarValue(data) => {
-                    debug_assert!(end_offset > start_offset);
-                    let unwritten_bits = Self::extract_sub_value(
-                        data.unwritten_mask,
-                        start_offset,
-                        end_offset - start_offset,
-                    );
-                    if unwritten_bits == 0 {
-                        Ok(())
-                    } else {
-                        Err(VerifierErrorKind::UninitializedStackRead)
-                    }
+    fn read_element(
+        &self,
+        index: usize,
+        start_offset: usize,
+        end_offset: usize,
+    ) -> Result<(), VerifierErrorKind> {
+        match self.get(index) {
+            Type::ScalarValue(data) => {
+                let unwritten_bits = Self::extract_sub_value(
+                    data.unwritten_mask,
+                    start_offset,
+                    end_offset - start_offset,
+                );
+                if unwritten_bits == 0 {
+                    Ok(())
+                } else {
+                    Err(VerifierErrorKind::UninitializedStackRead)
                 }
-                _ => Err(VerifierErrorKind::NonScalarStackRead),
             }
-        };
+            _ => Err(VerifierErrorKind::NonScalarStackRead),
+        }
+    }
+
+    pub fn read_data_ptr(&self, offset: StackOffset, bytes: u64) -> Result<(), VerifierErrorKind> {
         if bytes == 0 {
             return Ok(());
         }
-
-        if bytes as usize > BPF_STACK_SIZE {
+        if bytes > (BPF_STACK_SIZE as u64) {
             return Err(VerifierErrorKind::StackAccessOutOfBounds);
         }
-
         offset.check_valid_offset()?;
-
-        let end_offset = offset.add(bytes);
+        let end_offset = offset.add_u64(bytes);
         if !end_offset.is_within_stack() {
             return Err(VerifierErrorKind::StackAccessOutOfBounds);
         }
-
         // Handle the case where all the data is contained in a single element excluding the last
-        // byte (the case when the read ends at an element edge, i.e. `end_offset.sub_index()==0`,
+        // byte (the case when the read ends at an element edge, i.e. `end_offset.sub_index() == 0`,
         // is covered by the default path below).
         if offset.array_index() == end_offset.array_index() {
-            return read_element(offset.array_index(), offset.sub_index(), end_offset.sub_index());
+            return self.read_element(
+                offset.array_index(),
+                offset.sub_index(),
+                end_offset.sub_index(),
+            );
         }
-
-        // Handle the first element, that might be partial.
-        read_element(offset.array_index(), offset.sub_index(), STACK_ELEMENT_SIZE)?;
-
-        // Handle the last element, that might be partial.
+        // Handle the first element, which might be partial.
+        self.read_element(offset.array_index(), offset.sub_index(), STACK_ELEMENT_SIZE)?;
+        // Handle the last element, which might be partial.
         if end_offset.sub_index() != 0 {
-            read_element(end_offset.array_index(), 0, end_offset.sub_index())?;
+            self.read_element(end_offset.array_index(), 0, end_offset.sub_index())?;
         }
-
-        // Handle the any full type between beginning and end.
+        // Handle any full elements between beginning and end.
         for i in (offset.array_index() + 1)..end_offset.array_index() {
-            read_element(i, 0, STACK_ELEMENT_SIZE)?;
+            self.read_element(i, 0, STACK_ELEMENT_SIZE)?;
         }
-
         Ok(())
     }
 
-    fn store(
+    pub fn store(
         &mut self,
         offset: StackOffset,
         value: Type,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         offset.check_valid_offset()?;
-        if offset.sub_index() % width.bytes() != 0 {
+        if (offset.sub_index() % width.bytes()) != 0 {
             return Err(VerifierErrorKind::MisalignedStackAccess);
         }
-
         let index = offset.array_index();
         if width == DataWidth::U64 {
             self.set(index, value);
@@ -2389,15 +2679,15 @@ impl Stack {
                         return Err(VerifierErrorKind::InvalidStoredValue);
                     }
                     let old_data = match self.get(index) {
-                        Type::ScalarValue(data) => *data,
+                        Type::ScalarValue(d) => *d,
                         _ => {
-                            // The value in the stack is not a scalar. Let consider it an scalar
-                            // value with no written bits.
+                            // The value in the stack is not a scalar; treat it as an uninitialized
+                            // scalar value with no written bits.
                             ScalarValueData::UNINITIALIZED
                         }
                     };
                     let sub_index = offset.sub_index();
-                    let value =
+                    let new_val =
                         Self::insert_sub_value(old_data.value, data.value, width, sub_index);
                     let unknown_mask = Self::insert_sub_value(
                         old_data.unknown_mask,
@@ -2421,27 +2711,24 @@ impl Stack {
                     self.set(
                         index,
                         Type::ScalarValue(ScalarValueData::new(
-                            value,
+                            new_val,
                             unknown_mask,
                             unwritten_mask,
                             urange,
                         )),
                     );
                 }
-                _ => {
-                    return Err(VerifierErrorKind::PartialNonScalarStackStore);
-                }
+                _ => return Err(VerifierErrorKind::PartialNonScalarStackStore),
             }
         }
         Ok(())
     }
 
-    fn load(&self, offset: StackOffset, width: DataWidth) -> Result<Type, VerifierErrorKind> {
+    pub fn load(&self, offset: StackOffset, width: DataWidth) -> Result<Type, VerifierErrorKind> {
         offset.check_valid_offset()?;
-        if offset.sub_index() % width.bytes() != 0 {
+        if (offset.sub_index() % width.bytes()) != 0 {
             return Err(VerifierErrorKind::MisalignedStackAccess);
         }
-
         let index = offset.array_index();
         let loaded_type = self.get(index).clone();
         let result = if width == DataWidth::U64 {
@@ -2450,28 +2737,26 @@ impl Stack {
             match loaded_type {
                 Type::ScalarValue(data) => {
                     let sub_index = offset.sub_index();
-                    let value = Self::extract_sub_value(data.value, sub_index, width.bytes());
+                    let val = Self::extract_sub_value(data.value, sub_index, width.bytes());
                     let unknown_mask =
                         Self::extract_sub_value(data.unknown_mask, sub_index, width.bytes());
                     let unwritten_mask =
                         Self::extract_sub_value(data.unwritten_mask, sub_index, width.bytes());
                     let urange = U64Range::compute_range_for_bytes_swap(
-                        0.into(),
+                        U64Range::from_scalar(0),
                         data.urange,
                         0,
                         sub_index,
                         width.bytes(),
                     );
                     Type::ScalarValue(ScalarValueData::new(
-                        value,
+                        val,
                         unknown_mask,
                         unwritten_mask,
                         urange,
                     ))
                 }
-                _ => {
-                    return Err(VerifierErrorKind::PartialNonScalarStackLoad);
-                }
+                _ => return Err(VerifierErrorKind::PartialNonScalarStackLoad),
             }
         };
         if !result.is_initialized() {
@@ -2485,46 +2770,81 @@ impl Stack {
 /// a proof that a program in a state `t2` finish.
 impl PartialOrd for Stack {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        if self.mask == other.mask && Arc::ptr_eq(&self.data, &other.data) {
-            return Some(Ordering::Equal);
-        }
-        let mut result = match (self.mask & !other.mask != 0, !self.mask & other.mask != 0) {
+        let mut result = match ((self.mask & !other.mask) != 0, (!self.mask & other.mask) != 0) {
             (true, true) => return None,
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => Ordering::Equal,
         };
-        for index in bit_indices(self.mask & other.mask) {
-            result = associate_orderings(result, self.get(index).partial_cmp(other.get(index))?)?;
+        let common = self.mask & other.mask;
+        if common == 0 {
+            return Some(result);
+        }
+        if self.mask == other.mask {
+            for i in 0..self.data.len() {
+                let ord = self.data[i].partial_cmp(&other.data[i])?;
+                let next_res = associate_orderings(result, ord)?;
+                result = next_res;
+            }
+            return Some(result);
+        }
+        let mut pos_self = 0usize;
+        let mut pos_other = 0usize;
+        for index in 0..64 {
+            let b = Self::bit(index);
+            let in_self = (self.mask & b) != 0;
+            let in_other = (other.mask & b) != 0;
+            if in_self && in_other {
+                let ord = self.data[pos_self].partial_cmp(&other.data[pos_other])?;
+                let next_res = associate_orderings(result, ord)?;
+                result = next_res;
+            }
+            if in_self {
+                pos_self += 1;
+            }
+            if in_other {
+                pos_other += 1;
+            }
         }
         Some(result)
     }
 }
 
 /// The state of the computation as known by the verifier at a given point in time.
-#[derive(Debug, Default, PartialEq)]
-struct ComputationContext {
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputationContext {
     /// The program counter.
-    pc: ProgramCounter,
+    pub pc: ProgramCounter,
     /// Register 0 to 9.
-    registers: [Type; GENERAL_REGISTER_COUNT as usize],
+    pub registers: [Type; GENERAL_REGISTER_COUNT as usize],
     /// The state of the stack.
-    stack: Stack,
+    pub stack: Stack,
     /// The dynamically known bounds of buffers indexed by their ids.
-    array_bounds: BTreeMap<MemoryId, u64>,
+    pub array_bounds: BoundsMap,
     /// The currently allocated resources.
-    resources: BTreeSet<MemoryId>,
+    pub resources: IdSet,
 }
 
-#[cfg(test)]
-impl Clone for ComputationContext {
-    fn clone(&self) -> Self {
+impl Default for ComputationContext {
+    fn default() -> Self {
         Self {
-            pc: self.pc,
-            registers: self.registers.clone(),
-            stack: self.stack.clone(),
-            array_bounds: self.array_bounds.clone(),
-            resources: self.resources.clone(),
+            pc: 0,
+            registers: [
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+                Type::UNINITIALIZED,
+            ],
+            stack: Stack::default(),
+            array_bounds: BoundsMap::new(),
+            resources: IdSet::new(),
         }
     }
 }
@@ -2532,14 +2852,14 @@ impl Clone for ComputationContext {
 impl ComputationContext {
     /// Replace all instances of the NullOr type with the given `null_id` to either 0 or the
     /// subtype depending on `is_null`
-    fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
+    pub fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
         for i in 0..self.registers.len() {
             self.registers[i].set_null(null_id, is_null);
         }
         self.stack.set_null(null_id, is_null);
     }
 
-    fn reg(&self, index: Register) -> Result<Type, VerifierErrorKind> {
+    pub fn reg(&self, index: Register) -> Result<Type, VerifierErrorKind> {
         if index >= REGISTER_COUNT {
             return Err(VerifierErrorKind::InvalidRegister(index));
         }
@@ -2550,7 +2870,7 @@ impl ComputationContext {
         }
     }
 
-    fn set_reg(&mut self, index: Register, reg_type: Type) -> Result<(), VerifierErrorKind> {
+    pub fn set_reg(&mut self, index: Register, reg_type: Type) -> Result<(), VerifierErrorKind> {
         if index >= REGISTER_COUNT {
             return Err(VerifierErrorKind::InvalidRegister(index));
         }
@@ -2561,17 +2881,19 @@ impl ComputationContext {
         Ok(())
     }
 
-    fn update_array_bounds(&mut self, id: MemoryId, new_bound: ScalarValueData) {
-        let new_bound_min = new_bound.min();
-        self.array_bounds
-            .entry(id)
-            .and_modify(|v| *v = std::cmp::max(*v, new_bound_min))
-            .or_insert(new_bound_min);
+    pub fn update_array_bounds(&mut self, id: MemoryId, new_bound: ScalarValueData) {
+        self.array_bounds.update_max(id, new_bound.min());
     }
 
     fn get_map_schema(&self, argument: u8) -> Result<MapSchema, VerifierErrorKind> {
-        assert!(argument < ARGUMENT_COUNT);
-        match self.reg(argument + 1)? {
+        let Some(reg) = argument.checked_add(1) else {
+            return Err(VerifierErrorKind::InvalidRegister(argument));
+        };
+        if reg > ARGUMENT_COUNT {
+            return Err(VerifierErrorKind::InvalidRegister(reg));
+        }
+        let reg_val = self.reg(reg)?;
+        match reg_val {
             Type::ConstPtrToMap { schema, .. } => Ok(schema),
             _ => Err(VerifierErrorKind::HelperArgumentNotMap(argument)),
         }
@@ -2588,19 +2910,19 @@ impl ComputationContext {
     /// program is reported by the main verification loop. Use `checked_jump_with_offset` for
     /// explicit jumps.
     fn jump_with_offset(&self, offset: i16) -> Result<Self, VerifierErrorKind> {
-        let pc = self
-            .pc
-            .checked_add_signed(offset.into())
-            .and_then(|v| v.checked_add_signed(1))
-            .ok_or(VerifierErrorKind::JumpOutOfBounds)?;
-        let result = Self {
+        let Some(step1) = checked_add_signed_usize(self.pc, offset as isize) else {
+            return Err(VerifierErrorKind::JumpOutOfBounds);
+        };
+        let Some(pc) = step1.checked_add(1) else {
+            return Err(VerifierErrorKind::JumpOutOfBounds);
+        };
+        Ok(Self {
             pc,
             registers: self.registers.clone(),
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
-        };
-        Ok(result)
+        })
     }
 
     /// Same as `jump_with_offset`, but also fails if the target of the jump is outside of the
@@ -2624,11 +2946,10 @@ impl ComputationContext {
         instruction_offset: i16,
         width: usize,
     ) -> Result<(), VerifierErrorKind> {
-        let base_range = dst_offset.urange + instruction_offset;
-        let end = base_range
-            .max
-            .checked_add(width as u64)
-            .ok_or(VerifierErrorKind::OutOfBoundsMemoryAccess)?;
+        let base_range = dst_offset.urange.add_i16(instruction_offset);
+        let Some(end) = base_range.max.checked_add(width as u64) else {
+            return Err(VerifierErrorKind::OutOfBoundsMemoryAccess);
+        };
         if end > dst_buffer_size || base_range.max == u64::MAX {
             return Err(VerifierErrorKind::OutOfBoundsMemoryAccess);
         }
@@ -2643,25 +2964,25 @@ impl ComputationContext {
     /// sufficient to check the offset of the access relative to the start of
     /// the buffer. The offset is tracked as a `ScalarValueData`, so the check
     /// requires the low bits of the offset to be known and zero.
-    fn check_atomic_access(&self, addr: &Type, field: Field) -> Result<(), VerifierErrorKind> {
-        let addr = addr.inner(self)?;
-        let base_offset = match *addr {
+    pub fn check_atomic_access(&self, addr: &Type, field: Field) -> Result<(), VerifierErrorKind> {
+        let addr_inner = addr.inner(self)?;
+        let base_offset = match *addr_inner {
             Type::PtrToStack { offset } => offset.reg(),
             Type::PtrToMemory { offset, origin, .. } if origin.is_map_value() => offset,
             _ => return Err(VerifierErrorKind::AtomicAccessNotAllowed),
         };
         let alignment_mask = (field.width.bytes() as u64) - 1;
-        // Adding a constant preserves the low bits of the result only if the
-        // low bits of the other operand are known.
-        if base_offset.unknown_mask & alignment_mask != 0
-            || base_offset.value.wrapping_add_signed(field.offset.into()) & alignment_mask != 0
+        // Adding a constant preserves the low bits of the result only if the low bits of the
+        // other operand are known.
+        if (base_offset.unknown_mask & alignment_mask) != 0
+            || (base_offset.value.wrapping_add(field.offset as i64 as u64) & alignment_mask) != 0
         {
             return Err(VerifierErrorKind::MisalignedAtomicAccess);
         }
         Ok(())
     }
 
-    fn store_memory(
+    pub fn store_memory(
         &mut self,
         context: &mut VerificationContext,
         pc: ProgramCounter,
@@ -2669,12 +2990,17 @@ impl ComputationContext {
         field: Field,
         value: Type,
     ) -> Result<(), VerifierErrorKind> {
-        let addr = addr.inner(self)?;
-        let is_initialized_scalar =
-            matches!(value, Type::ScalarValue(data) if data.is_fully_initialized());
-        let struct_access = match *addr {
+        addr.check_not_released(&self.resources)?;
+        let addr_unwrapped = addr.unwrap_releasable();
+        let is_initialized_scalar = match value {
+            Type::ScalarValue(data) => data.is_fully_initialized(),
+            _ => false,
+        };
+        let mut is_stack = false;
+        let struct_access = match *addr_unwrapped {
             Type::PtrToStack { offset } => {
-                let offset_sum = offset.add(field.offset);
+                is_stack = true;
+                let offset_sum = offset.add_i16(field.offset);
                 self.stack.store(offset_sum, value, field.width)?;
                 None
             }
@@ -2685,15 +3011,13 @@ impl ComputationContext {
             Type::PtrToMemory { .. } => {
                 return Err(VerifierErrorKind::WriteToReadOnlyMemory);
             }
-            Type::PtrToStruct { ref id, offset, ref descriptor, .. } => {
-                let field_desc = descriptor
-                    .find_field(offset, field)
-                    .ok_or(VerifierErrorKind::InvalidStructFieldAccess)?;
-
+            Type::PtrToStruct { ref id, offset, ref descriptor } => {
+                let Some(field_desc) = (**descriptor).find_field(offset, field) else {
+                    return Err(VerifierErrorKind::InvalidStructFieldAccess);
+                };
                 if !matches!(field_desc.field_type, FieldType::MutableScalar { .. }) {
                     return Err(VerifierErrorKind::WriteToReadOnlyField);
                 }
-
                 Some(StructAccess {
                     pc,
                     memory_id: id.clone(),
@@ -2702,23 +3026,17 @@ impl ComputationContext {
                 })
             }
             Type::PtrToArray { ref id, offset } => {
-                self.check_memory_access(
-                    offset,
-                    *self.array_bounds.get(&id).unwrap_or(&0),
-                    field.offset,
-                    field.width.bytes(),
-                )?;
+                let bound = self.array_bounds.get_or_zero(id);
+                self.check_memory_access(offset, bound, field.offset, field.width.bytes())?;
                 None
             }
             _ => return Err(VerifierErrorKind::StoreToNonPointer),
         };
-
         // Private data should not be leaked outside the stack.
-        if !matches!(*addr, Type::PtrToStack { .. }) && !is_initialized_scalar {
+        if !is_stack && !is_initialized_scalar {
             return Err(VerifierErrorKind::InvalidStoredValue);
         }
-        context.register_memory_access(pc, struct_access)?;
-        Ok(())
+        context.register_memory_access(pc, struct_access)
     }
 
     fn load_memory(
@@ -2727,27 +3045,30 @@ impl ComputationContext {
         addr: &Type,
         field: Field,
     ) -> Result<Type, VerifierErrorKind> {
-        let addr = addr.inner(self)?;
-        let (loaded_type, struct_access) = match *addr {
+        let addr_inner = addr.inner(self)?;
+        let (loaded_type, struct_access) = match *addr_inner {
             Type::PtrToStack { offset } => {
-                let offset_sum = offset.add(field.offset);
-                (self.stack.load(offset_sum, field.width)?, None)
+                let offset_sum = offset.add_i16(field.offset);
+                let val = self.stack.load(offset_sum, field.width)?;
+                (val, None)
             }
             Type::PtrToMemory { offset, buffer_size, .. } => {
                 self.check_memory_access(offset, buffer_size, field.offset, field.width.bytes())?;
                 (Type::UNKNOWN_SCALAR, None)
             }
-            Type::PtrToStruct { ref id, offset, ref descriptor, .. } => {
-                let field_desc = descriptor
-                    .find_field(offset, field)
-                    .ok_or(VerifierErrorKind::InvalidStructFieldAccess)?;
-
+            Type::PtrToStruct { ref id, offset, ref descriptor } => {
+                let Some(field_desc) = (**descriptor).find_field(offset, field) else {
+                    return Err(VerifierErrorKind::InvalidStructFieldAccess);
+                };
                 let (return_type, is_32_bit_ptr_load) = match &field_desc.field_type {
                     FieldType::Scalar { .. } | FieldType::MutableScalar { .. } => {
                         (Type::UNKNOWN_SCALAR, false)
                     }
                     FieldType::PtrToArray { id: array_id, is_32_bit } => (
-                        Type::PtrToArray { id: array_id.prepended(id.clone()), offset: 0.into() },
+                        Type::PtrToArray {
+                            id: array_id.prepended(id.clone()),
+                            offset: ScalarValueData::from_known(0),
+                        },
                         *is_32_bit,
                     ),
                     FieldType::PtrToEndArray { id: array_id, is_32_bit } => {
@@ -2756,20 +3077,20 @@ impl ComputationContext {
                     FieldType::PtrToMemory { id: memory_id, buffer_size, is_32_bit } => (
                         Type::PtrToMemory {
                             id: memory_id.prepended(id.clone()),
-                            offset: 0.into(),
+                            offset: ScalarValueData::from_known(0),
                             buffer_size: *buffer_size as u64,
                             origin: PointerOrigin::KernelReadOnly,
                         },
                         *is_32_bit,
                     ),
                     FieldType::NullablePtrToMemory { id: memory_id, buffer_size, is_32_bit } => {
-                        let id = memory_id.prepended(id.clone());
+                        let prep = memory_id.prepended(id.clone());
                         (
                             Type::NullOr {
-                                id: id.clone(),
-                                inner: Arc::new(Type::PtrToMemory {
-                                    id,
-                                    offset: 0.into(),
+                                id: prep.clone(),
+                                inner: Box::new(Type::PtrToMemory {
+                                    id: prep,
+                                    offset: ScalarValueData::from_known(0),
                                     buffer_size: *buffer_size as u64,
                                     origin: PointerOrigin::KernelReadOnly,
                                 }),
@@ -2778,7 +3099,6 @@ impl ComputationContext {
                         )
                     }
                 };
-
                 (
                     return_type,
                     Some(StructAccess {
@@ -2790,12 +3110,8 @@ impl ComputationContext {
                 )
             }
             Type::PtrToArray { ref id, offset } => {
-                self.check_memory_access(
-                    offset,
-                    *self.array_bounds.get(&id).unwrap_or(&0),
-                    field.offset,
-                    field.width.bytes(),
-                )?;
+                let bound = self.array_bounds.get_or_zero(id);
+                self.check_memory_access(offset, bound, field.offset, field.width.bytes())?;
                 (Type::UNKNOWN_SCALAR, None)
             }
             _ => return Err(VerifierErrorKind::LoadFromNonPointer),
@@ -2804,11 +3120,9 @@ impl ComputationContext {
         Ok(loaded_type)
     }
 
-    /**
-     * Given the given `return_value` in a method signature, return the concrete type to use,
-     * updating the `next` context is needed.
-     */
-    fn resolve_return_value(
+    /// Given `return_value` in a helper signature, return the concrete type to use, updating the
+    /// `next` context as needed.
+    pub fn resolve_return_value(
         &self,
         verification_context: &mut VerificationContext,
         return_value: &Type,
@@ -2816,23 +3130,16 @@ impl ComputationContext {
     ) -> Result<Type, VerifierErrorKind> {
         match return_value {
             Type::ReleasableParameter { id, inner } => {
-                let id = verification_context.next_id().prepended(id.clone());
-                next.resources.insert(id.clone());
-                Ok(Type::Releasable {
-                    id,
-                    inner: Arc::new(self.resolve_return_value(
-                        verification_context,
-                        inner,
-                        next,
-                    )?),
-                })
+                let rel_id = verification_context.next_id().prepended(id.clone());
+                next.resources.insert(rel_id.clone());
+                let resolved_inner =
+                    self.resolve_return_value(verification_context, &**inner, next)?;
+                Ok(Type::Releasable { id: rel_id, inner: Box::new(resolved_inner) })
             }
             Type::NullOrParameter(t) => {
                 let id = verification_context.next_id();
-                Ok(Type::NullOr {
-                    id,
-                    inner: Arc::new(self.resolve_return_value(verification_context, t, next)?),
-                })
+                let resolved_inner = self.resolve_return_value(verification_context, &**t, next)?;
+                Ok(Type::NullOr { id, inner: Box::new(resolved_inner) })
             }
             Type::MapValueParameter { map_ptr_index } => {
                 let schema = self.get_map_schema(*map_ptr_index)?;
@@ -2844,7 +3151,7 @@ impl ComputationContext {
                 };
                 Ok(Type::PtrToMemory {
                     id,
-                    offset: 0.into(),
+                    offset: ScalarValueData::from_known(0),
                     buffer_size: schema.value_size as u64,
                     origin,
                 })
@@ -2854,23 +3161,27 @@ impl ComputationContext {
                 let id = verification_context.next_id();
                 Ok(Type::PtrToMemory {
                     id,
-                    offset: 0.into(),
+                    offset: ScalarValueData::from_known(0),
                     buffer_size,
                     origin: PointerOrigin::MapWritable,
                 })
             }
             Type::PtrToMemory { id, offset, buffer_size, origin } => {
-                let id = id.prepended(verification_context.next_id());
+                let new_id = id.prepended(verification_context.next_id());
                 Ok(Type::PtrToMemory {
-                    id,
+                    id: new_id,
                     offset: *offset,
                     buffer_size: *buffer_size,
                     origin: *origin,
                 })
             }
             Type::PtrToStruct { id, offset, descriptor } => {
-                let id = id.prepended(verification_context.next_id());
-                Ok(Type::PtrToStruct { id, offset: *offset, descriptor: descriptor.clone() })
+                let new_id = id.prepended(verification_context.next_id());
+                Ok(Type::PtrToStruct {
+                    id: new_id,
+                    offset: *offset,
+                    descriptor: Box::new((**descriptor).clone()),
+                })
             }
             t => Ok(t.clone()),
         }
@@ -2879,7 +3190,7 @@ impl ComputationContext {
     fn compute_source(&self, src: Source) -> Result<Type, VerifierErrorKind> {
         match src {
             Source::Reg(reg) => self.reg(reg),
-            Source::Value(v) => Ok(v.into()),
+            Source::Value(v) => Ok(Type::ScalarValue(ScalarValueData::from_known(v))),
         }
     }
 
@@ -2888,10 +3199,14 @@ impl ComputationContext {
         op1: Type,
         op2: Type,
         alu_type: AluType,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> ScalarValueData,
+        alu_op: ScalarAluOp,
     ) -> Result<Type, VerifierErrorKind> {
-        let result: Type = match (alu_type, op1.inner(context)?, op2.inner(context)?) {
-            (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => op(*data1, *data2).into(),
+        let inner1 = op1.inner(context)?;
+        let inner2 = op2.inner(context)?;
+        let result: Type = match (alu_type, inner1, inner2) {
+            (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => {
+                Type::ScalarValue(alu_op.eval(*data1, *data2))
+            }
             (
                 AluType::Add,
                 Type::ScalarValue(_),
@@ -2900,54 +3215,56 @@ impl ComputationContext {
                 | Type::PtrToStruct { .. }
                 | Type::PtrToArray { .. },
             ) => {
-                return Self::apply_computation(context, op2, op1, alu_type, op);
+                return Self::apply_computation(context, op2, op1, alu_type, alu_op);
             }
             // Pointer arithmetic with a scalar that is not fully initialized (either never
             // written, or derived from a pointer value) is prohibited: it would allow the
             // pointer value to leak through the resulting offset.
             (
-                alu_type,
+                at,
                 Type::PtrToStack { .. }
                 | Type::PtrToMemory { .. }
                 | Type::PtrToStruct { .. }
                 | Type::PtrToArray { .. },
                 Type::ScalarValue(data),
-            ) if alu_type.is_ptr_compatible() && !data.is_fully_initialized() => {
+            ) if at.is_ptr_compatible() && !data.is_fully_initialized() => {
                 return Err(VerifierErrorKind::UninitializedPointerArithmetic);
             }
-            (alu_type, Type::PtrToStack { offset: x }, Type::ScalarValue(data))
-                if alu_type.is_ptr_compatible() =>
+            (at, Type::PtrToStack { offset: x }, Type::ScalarValue(data))
+                if at.is_ptr_compatible() =>
             {
                 const BPF_MAX_VAR_OFF: u64 = 1 << 29;
-                let offset = op(x.reg(), *data);
+                let offset = alu_op.eval(x.reg(), *data);
                 if offset.max() > BPF_MAX_VAR_OFF {
                     return Err(VerifierErrorKind::PointerOffsetOverflow);
                 }
                 Type::PtrToStack { offset: StackOffset(offset) }
             }
             (
-                alu_type,
+                at,
                 Type::PtrToMemory { offset: x, .. } | Type::PtrToStruct { offset: x, .. },
                 Type::ScalarValue(data),
-            ) if alu_type.is_ptr_compatible() => {
+            ) if at.is_ptr_compatible() => {
                 const BPF_MAX_VAR_OFF: u64 = 1 << 29;
-                let offset = op(*x, *data);
+                let offset = alu_op.eval(*x, *data);
                 if offset.max() > BPF_MAX_VAR_OFF {
                     return Err(VerifierErrorKind::PointerOffsetOverflow);
                 }
                 op1.with_offset(offset)
             }
             (AluType::Add, Type::PtrToArray { offset: x, .. }, Type::ScalarValue(data)) => {
-                let offset =
-                    x.checked_add(*data).ok_or(VerifierErrorKind::PointerOffsetOverflow)?;
+                let Some(offset) = x.checked_add(*data) else {
+                    return Err(VerifierErrorKind::PointerOffsetOverflow);
+                };
                 if offset.max() > MAX_PACKET_OFFSET {
                     return Err(VerifierErrorKind::PointerOffsetOverflow);
                 }
                 op1.with_offset(offset)
             }
             (AluType::Sub, Type::PtrToArray { offset: x, .. }, Type::ScalarValue(data)) => {
-                let offset =
-                    x.checked_sub(*data).ok_or(VerifierErrorKind::PointerOffsetOverflow)?;
+                let Some(offset) = x.checked_sub(*data) else {
+                    return Err(VerifierErrorKind::PointerOffsetOverflow);
+                };
                 if offset.max() > MAX_PACKET_OFFSET {
                     return Err(VerifierErrorKind::PointerOffsetOverflow);
                 }
@@ -2967,21 +3284,17 @@ impl ComputationContext {
                 AluType::Sub,
                 Type::PtrToArray { id: id1, offset: x1 },
                 Type::PtrToArray { id: id2, offset: x2 },
-            ) if id1 == id2 => Type::from(op(*x1, *x2)),
+            ) if *id1 == *id2 => Type::ScalarValue(alu_op.eval(*x1, *x2)),
             (AluType::Sub, Type::PtrToStack { offset: x1 }, Type::PtrToStack { offset: x2 }) => {
-                Type::from(op(x1.reg(), x2.reg()))
+                Type::ScalarValue(alu_op.eval(x1.reg(), x2.reg()))
             }
-            (
-                AluType::Sub,
-                Type::PtrToArray { id: id1, .. },
-                Type::PtrToEndArray { id: id2, .. },
-            )
-            | (
-                AluType::Sub,
-                Type::PtrToEndArray { id: id1, .. },
-                Type::PtrToArray { id: id2, .. },
-            ) if id1 == id2 => Type::UNKNOWN_SCALAR,
-            _ => Type::default(),
+            (AluType::Sub, Type::PtrToArray { id: id1, .. }, Type::PtrToEndArray { id: id2 })
+            | (AluType::Sub, Type::PtrToEndArray { id: id1 }, Type::PtrToArray { id: id2, .. })
+                if *id1 == *id2 =>
+            {
+                Type::UNKNOWN_SCALAR
+            }
+            _ => Type::UNINITIALIZED,
         };
         Ok(result)
     }
@@ -2993,14 +3306,14 @@ impl ComputationContext {
         dst: Register,
         src: Source,
         alu_type: AluType,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> ScalarValueData,
+        alu_op: ScalarAluOp,
     ) -> Result<(), VerifierErrorKind> {
         if let Some(op) = log_op {
             verification_context.emit_log(self.pc, VerifierLogEvent::Alu { op, dst, src });
         }
         let op1 = self.reg(dst)?;
         let op2 = self.compute_source(src)?;
-        let result = Self::apply_computation(self, op1, op2, alu_type, op)?;
+        let result = Self::apply_computation(self, op1, op2, alu_type, alu_op)?;
         let mut next = self.next()?;
         next.set_reg(dst, result)?;
         verification_context.push_successor(next);
@@ -3029,7 +3342,7 @@ impl ComputationContext {
         dst: Register,
         offset: i16,
         src: Register,
-        op: impl FnOnce(ScalarValueData, ScalarValueData) -> ScalarValueData,
+        alu_op: ScalarAluOp,
     ) -> Result<(), VerifierErrorKind> {
         self.log_atomic_operation(log_op, verification_context, fetch, dst, offset, src);
         let addr = self.reg(dst)?;
@@ -3037,10 +3350,13 @@ impl ComputationContext {
         let field = Field::new(offset, width);
         self.check_atomic_access(&addr, field)?;
         let loaded_type = self.load_memory(verification_context, &addr, field)?;
-        let loaded_data =
-            loaded_type.written_scalar().ok_or(VerifierErrorKind::NonScalarStackRead)?;
-        let value_data = value.written_scalar().ok_or(VerifierErrorKind::InvalidStoredValue)?;
-        let result = Type::from(op(loaded_data, value_data));
+        let Some(loaded_data) = loaded_type.written_scalar() else {
+            return Err(VerifierErrorKind::NonScalarStackRead);
+        };
+        let Some(value_data) = value.written_scalar() else {
+            return Err(VerifierErrorKind::InvalidStoredValue);
+        };
+        let result = Type::ScalarValue(alu_op.eval(loaded_data, value_data));
         let mut next = self.next()?;
         next.store_memory(verification_context, self.pc, &addr, field, result)?;
         if fetch {
@@ -3058,7 +3374,7 @@ impl ComputationContext {
         offset: i16,
         src: Register,
         jump_width: JumpWidth,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> Result<Option<bool>, ()>,
+        cond_op: BranchCondOp,
     ) -> Result<(), VerifierErrorKind> {
         self.log_atomic_operation(log_op, verification_context, true, dst, offset, src);
         let width = match jump_width {
@@ -3068,10 +3384,10 @@ impl ComputationContext {
         let addr = self.reg(dst)?;
         let field = Field::new(offset, width);
         self.check_atomic_access(&addr, field)?;
-        let dst = self.load_memory(verification_context, &addr, field)?;
+        let dst_val = self.load_memory(verification_context, &addr, field)?;
         let value = self.reg(src)?;
         let r0 = self.reg(0)?;
-        if !dst.is_written_scalar() {
+        if !dst_val.is_written_scalar() {
             return Err(VerifierErrorKind::NonScalarStackRead);
         }
         if !value.is_written_scalar() {
@@ -3080,28 +3396,37 @@ impl ComputationContext {
         if !r0.is_written_scalar() {
             return Err(VerifierErrorKind::InvalidComparison);
         }
-        let branch = self.compute_branch(JumpType::Eq, jump_width, &dst, &r0, op)?;
+        let branch = self.compute_branch(JumpType::Eq, jump_width, &dst_val, &r0, cond_op)?;
+        let take_eq = match branch {
+            Some(b) => b,
+            None => true,
+        };
+        let take_ne = match branch {
+            Some(b) => !b,
+            None => true,
+        };
         // r0 = dst
-        if branch.unwrap_or(true) {
+        if take_eq {
             let mut next = self.next()?;
-            let (dst, r0) =
-                Type::constraint(&mut next, JumpType::Eq, jump_width, dst.clone(), r0.clone())?;
-            next.set_reg(0, dst)?;
+            let (c_dst, _) =
+                Type::constraint(&mut next, JumpType::Eq, jump_width, dst_val.clone(), r0.clone())?;
+            next.set_reg(0, c_dst)?;
             next.store_memory(verification_context, self.pc, &addr, field, value)?;
             verification_context.push_successor(next);
         }
         // r0 != dst
-        if !branch.unwrap_or(false) {
+        if take_ne {
             let mut next = self.next()?;
-            let (dst, r0) = Type::constraint(&mut next, JumpType::Ne, jump_width, dst, r0)?;
-            next.set_reg(0, dst.clone())?;
-            next.store_memory(verification_context, self.pc, &addr, field, dst)?;
+            let (c_dst, _) = Type::constraint(&mut next, JumpType::Ne, jump_width, dst_val, r0)?;
+            next.set_reg(0, c_dst.clone())?;
+            next.store_memory(verification_context, self.pc, &addr, field, c_dst)?;
             verification_context.push_successor(next);
         }
 
         Ok(())
     }
-    fn endianness<BO: ByteOrder>(
+
+    fn endianness(
         &self,
         to_be: bool,
         verification_context: &mut VerificationContext,
@@ -3109,23 +3434,16 @@ impl ComputationContext {
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         verification_context.emit_log(self.pc, VerifierLogEvent::Endian { to_be, width, dst });
-        let bit_op = |value: u64| match width {
-            DataWidth::U16 => BO::read_u16((value as u16).as_bytes()) as u64,
-            DataWidth::U32 => BO::read_u32((value as u32).as_bytes()) as u64,
-            DataWidth::U64 => BO::read_u64(value.as_bytes()),
-            _ => {
-                panic!("Unexpected bit width for endianness operation");
-            }
-        };
         let value = self.reg(dst)?;
+        let val_inner = value.inner(self)?;
         // Reject partially or uninitialized scalars (since 16- and 32-bit byte swaps
         // zero-extend the upper bits into `unwritten_mask == 0`). Pointers are rejected unless
         // `allow_ptr_leaks` is set, in which case they coerce to an unknown scalar.
-        let new_value = match value.inner(self)? {
+        let new_value = match val_inner {
             Type::ScalarValue(data) if data.is_fully_initialized() => {
                 Type::ScalarValue(ScalarValueData::new(
-                    bit_op(data.value),
-                    bit_op(data.unknown_mask),
+                    apply_endianness(to_be, width, data.value),
+                    apply_endianness(to_be, width, data.unknown_mask),
                     0,
                     U64Range::max(),
                 ))
@@ -3140,98 +3458,132 @@ impl ComputationContext {
         Ok(())
     }
 
+    fn eval_same_region_ptr(
+        jump_type: JumpType,
+        cond_op: BranchCondOp,
+        sx: ScalarValueData,
+        sy: ScalarValueData,
+        in_bounds: bool,
+    ) -> Result<Option<bool>, ()> {
+        if !sx.is_fully_initialized() || !sy.is_fully_initialized() {
+            return Err(());
+        }
+        match jump_type {
+            JumpType::Eq | JumpType::Ne => cond_op.eval(sx, sy),
+            JumpType::Gt | JumpType::Ge | JumpType::Lt | JumpType::Le => {
+                if in_bounds {
+                    cond_op.eval(sx, sy)
+                } else {
+                    Ok(None)
+                }
+            }
+            JumpType::LooseComparaison | JumpType::StrictComparaison | JumpType::Unknown => {
+                Ok(None)
+            }
+        }
+    }
+
     fn compute_branch(
         &self,
         jump_type: JumpType,
         jump_width: JumpWidth,
         op1: &Type,
         op2: &Type,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> Result<Option<bool>, ()>,
+        cond_op: BranchCondOp,
     ) -> Result<Option<bool>, VerifierErrorKind> {
-        let eval_same_region_ptr = |sx: ScalarValueData,
-                                    sy: ScalarValueData,
-                                    in_bounds: bool|
-         -> Result<Option<bool>, ()> {
-            if !sx.is_fully_initialized() || !sy.is_fully_initialized() {
-                return Err(());
-            }
-            match jump_type {
-                JumpType::Eq | JumpType::Ne => op(sx, sy),
-                JumpType::Gt | JumpType::Ge | JumpType::Lt | JumpType::Le => {
-                    if in_bounds {
-                        op(sx, sy)
-                    } else {
-                        Ok(None)
-                    }
-                }
-                JumpType::LooseComparaison | JumpType::StrictComparaison | JumpType::Unknown => {
-                    Ok(None)
-                }
-            }
-        };
-        // Unwrap Releasable operands (verifying they have not been released) so
-        // pointer comparisons work on their underlying pointer types.
-        match (jump_width, op1.inner(self)?, op2.inner(self)?) {
-            (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => op(*data1, *data2),
-            (JumpWidth::W64, Type::ScalarValue(data), Type::NullOr { .. })
-            | (JumpWidth::W64, Type::NullOr { .. }, Type::ScalarValue(data))
-                if data.is_zero() =>
-            {
+        let inner1 = op1.inner(self)?;
+        let inner2 = op2.inner(self)?;
+        let res = match (jump_width, inner1, inner2) {
+            (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => cond_op.eval(*data1, *data2),
+            (JumpWidth::W64, Type::ScalarValue(data), Type::NullOr { .. }) if data.is_zero() => {
                 Ok(None)
             }
-
+            (JumpWidth::W64, Type::NullOr { .. }, Type::ScalarValue(data)) if data.is_zero() => {
+                Ok(None)
+            }
             (JumpWidth::W64, Type::ScalarValue(data), t) if data.is_zero() && t.is_non_zero() => {
                 let non_zero =
                     ScalarValueData::UNKNOWN_WRITTEN.update_range(U64Range::new(1, u64::MAX));
-                op(0.into(), non_zero)
+                cond_op.eval(ScalarValueData::from_known(0), non_zero)
             }
-
             (JumpWidth::W64, t, Type::ScalarValue(data)) if data.is_zero() && t.is_non_zero() => {
                 let non_zero =
                     ScalarValueData::UNKNOWN_WRITTEN.update_range(U64Range::new(1, u64::MAX));
-                op(non_zero, 0.into())
+                cond_op.eval(non_zero, ScalarValueData::from_known(0))
             }
-
             (JumpWidth::W64, Type::PtrToStack { offset: x }, Type::PtrToStack { offset: y }) => {
                 let in_bounds = x.reg().max() <= (BPF_STACK_SIZE as u64)
                     && y.reg().max() <= (BPF_STACK_SIZE as u64);
-                eval_same_region_ptr(x.reg(), y.reg(), in_bounds)
+                Self::eval_same_region_ptr(jump_type, cond_op, x.reg(), y.reg(), in_bounds)
             }
-
             (
                 JumpWidth::W64,
                 Type::PtrToMemory { id: id1, offset: x, buffer_size: b1, .. },
                 Type::PtrToMemory { id: id2, offset: y, buffer_size: b2, .. },
-            ) if *id1 == *id2 => {
+            ) if id1 == id2 => {
                 let in_bounds = x.max() <= *b1 && y.max() <= *b2;
-                eval_same_region_ptr(*x, *y, in_bounds)
+                Self::eval_same_region_ptr(jump_type, cond_op, *x, *y, in_bounds)
             }
-
             (
                 JumpWidth::W64,
                 Type::PtrToStruct { id: id1, offset: x, .. },
                 Type::PtrToStruct { id: id2, offset: y, .. },
-            ) if *id1 == *id2 => eval_same_region_ptr(*x, *y, x.is_zero() && y.is_zero()),
-
+            ) if id1 == id2 => {
+                Self::eval_same_region_ptr(jump_type, cond_op, *x, *y, x.is_zero() && y.is_zero())
+            }
             (
                 JumpWidth::W64,
-                Type::PtrToArray { id: id1, offset: x, .. },
-                Type::PtrToArray { id: id2, offset: y, .. },
-            ) if *id1 == *id2 => {
-                let bound = *self.array_bounds.get(id1).unwrap_or(&0);
-                eval_same_region_ptr(*x, *y, x.max() <= bound && y.max() <= bound)
+                Type::PtrToArray { id: id1, offset: x },
+                Type::PtrToArray { id: id2, offset: y },
+            ) if id1 == id2 => {
+                let bound = self.array_bounds.get_or_zero(id1);
+                Self::eval_same_region_ptr(
+                    jump_type,
+                    cond_op,
+                    *x,
+                    *y,
+                    x.max() <= bound && y.max() <= bound,
+                )
             }
-
             (JumpWidth::W64, Type::PtrToArray { id: id1, .. }, Type::PtrToEndArray { id: id2 })
-            | (JumpWidth::W64, Type::PtrToEndArray { id: id1 }, Type::PtrToArray { id: id2, .. })
-                if *id1 == *id2 =>
+                if id1 == id2 =>
             {
                 Ok(None)
             }
-
+            (JumpWidth::W64, Type::PtrToEndArray { id: id1 }, Type::PtrToArray { id: id2, .. })
+                if id1 == id2 =>
+            {
+                Ok(None)
+            }
             _ => Err(()),
+        };
+        match res {
+            Ok(v) => Ok(v),
+            Err(()) => Err(VerifierErrorKind::InvalidComparison),
         }
-        .map_err(|_| VerifierErrorKind::InvalidComparison)
+    }
+
+    fn apply_constraints_and_register(
+        mut next: Self,
+        jump_type: JumpType,
+        jump_width: JumpWidth,
+        dst: Register,
+        src: Source,
+        op1: Type,
+        op2: Type,
+    ) -> Result<Self, VerifierErrorKind> {
+        if jump_type != JumpType::Unknown {
+            let (new_op1, new_op2) = Type::constraint(&mut next, jump_type, jump_width, op1, op2)?;
+            if dst < GENERAL_REGISTER_COUNT {
+                next.set_reg(dst, new_op1)?;
+            }
+            if let Source::Reg(r) = src {
+                if r < GENERAL_REGISTER_COUNT {
+                    next.set_reg(r, new_op2)?;
+                }
+            }
+        }
+        Ok(next)
     }
 
     fn conditional_jump(
@@ -3243,48 +3595,86 @@ impl ComputationContext {
         offset: i16,
         jump_type: JumpType,
         jump_width: JumpWidth,
-        op: impl Fn(ScalarValueData, ScalarValueData) -> Result<Option<bool>, ()>,
+        cond_op: BranchCondOp,
     ) -> Result<(), VerifierErrorKind> {
         verification_context
             .emit_log(self.pc, VerifierLogEvent::CondJump { op: log_op, dst, src, offset });
         let op1 = self.reg(dst)?;
-        let op2 = self.compute_source(src.clone())?;
-        let apply_constraints_and_register = |mut next: Self,
-                                              jump_type: JumpType|
-         -> Result<Self, VerifierErrorKind> {
-            if jump_type != JumpType::Unknown {
-                let (new_op1, new_op2) =
-                    Type::constraint(&mut next, jump_type, jump_width, op1.clone(), op2.clone())?;
-                if dst < GENERAL_REGISTER_COUNT {
-                    next.set_reg(dst, new_op1)?;
-                }
-                match src {
-                    Source::Reg(r) if r < GENERAL_REGISTER_COUNT => {
-                        next.set_reg(r, new_op2)?;
-                    }
-                    _ => {
-                        // Nothing to do
-                    }
-                }
-            }
-            Ok(next)
+        let op2 = self.compute_source(src)?;
+        let branch = self.compute_branch(jump_type, jump_width, &op1, &op2, cond_op)?;
+        let take_jump = match branch {
+            Some(b) => b,
+            None => true,
         };
-        let branch = self.compute_branch(jump_type, jump_width, &op1, &op2, op)?;
-        if branch.unwrap_or(true) {
-            // Do the jump
-            verification_context.push_successor(apply_constraints_and_register(
-                self.checked_jump_with_offset(verification_context, offset)?,
+        let skip_jump = match branch {
+            Some(b) => !b,
+            None => true,
+        };
+        if take_jump {
+            let jumped = self.checked_jump_with_offset(verification_context, offset)?;
+            let constrained = Self::apply_constraints_and_register(
+                jumped,
                 jump_type,
-            )?);
+                jump_width,
+                dst,
+                src,
+                op1.clone(),
+                op2.clone(),
+            )?;
+            verification_context.push_successor(constrained);
         }
-        if !branch.unwrap_or(false) {
-            // Skip the jump
-            verification_context.push_successor(apply_constraints_and_register(
-                self.jump_with_offset(0)?,
+        if skip_jump {
+            let fallthrough = self.jump_with_offset(0)?;
+            let constrained = Self::apply_constraints_and_register(
+                fallthrough,
                 jump_type.invert(),
-            )?);
+                jump_width,
+                dst,
+                src,
+                op1,
+                op2,
+            )?;
+            verification_context.push_successor(constrained);
         }
         Ok(())
+    }
+}
+
+fn compare_bounds_maps(m1: &BoundsMap, m2: &BoundsMap, mut result: Ordering) -> Option<Ordering> {
+    let mut i1 = 0usize;
+    let mut i2 = 0usize;
+    let len1 = m1.entries.len();
+    let len2 = m2.entries.len();
+    while i1 < len1 && i2 < len2 {
+        let (ref k1, v1) = m1.entries[i1];
+        let (ref k2, v2) = m2.entries[i2];
+        let ord = match k1.cmp_id(k2) {
+            Ordering::Equal => {
+                i1 += 1;
+                i2 += 1;
+                // Intentionally reversed (`cmp_u64(v2, v1)`): a smaller bound in `m1` (`v1`)
+                // assumes fewer valid bytes in the array/packet buffer than `m2` (`v2`), so a
+                // termination proof from `m1` also holds for `m2` (`m1` dominates / is Greater).
+                cmp_u64(v2, v1)
+            }
+            Ordering::Less => {
+                i1 += 1;
+                Ordering::Less
+            }
+            Ordering::Greater => {
+                i2 += 1;
+                Ordering::Greater
+            }
+        };
+        let next = associate_orderings(result, ord)?;
+        result = next;
+    }
+    if i1 < len1 {
+        associate_orderings(result, Ordering::Less)
+    } else if i2 < len2 {
+        associate_orderings(result, Ordering::Greater)
+    } else {
+        Some(result)
     }
 }
 
@@ -3295,42 +3685,14 @@ impl PartialOrd for ComputationContext {
         if self.pc != other.pc || self.resources.len() != other.resources.len() {
             return None;
         }
-        let mut result = Type::compare_list(self.registers.iter(), other.registers.iter())?;
-        result = associate_orderings(result, self.stack.partial_cmp(&other.stack)?)?;
+        let mut result = Type::compare_registers(&self.registers, &other.registers)?;
+        let stack_ord = self.stack.partial_cmp(&other.stack)?;
+        let res2 = associate_orderings(result, stack_ord)?;
+        result = res2;
         if self.resources != other.resources {
             return None;
         }
-        let mut array_bound_iter1 = self.array_bounds.iter().peekable();
-        let mut array_bound_iter2 = other.array_bounds.iter().peekable();
-        let result = loop {
-            match (array_bound_iter1.peek().cloned(), array_bound_iter2.peek().cloned()) {
-                (None, None) => break result,
-                (None, _) => break associate_orderings(result, Ordering::Greater)?,
-                (_, None) => break associate_orderings(result, Ordering::Less)?,
-                (Some((k1, v1)), Some((k2, v2))) => match k1.cmp(k2) {
-                    Ordering::Equal => {
-                        array_bound_iter1.next();
-                        array_bound_iter2.next();
-                        // The comparison is intentionally reversed (v2.cmp(v1) instead of
-                        // v1.cmp(v2)). `v1` is the bound of the explored state (`self`) and `v2` is
-                        // the bound of the current state (`other`). A smaller bound value
-                        // represents a stronger safety guarantee (fewer assumed valid bytes,
-                        // meaning a more restricted program). Therefore, a state with a smaller
-                        // bound dominates (is "Greater" than) a state with a larger bound.
-                        result = associate_orderings(result, v2.cmp(v1))?;
-                    }
-                    v @ Ordering::Less => {
-                        array_bound_iter1.next();
-                        result = associate_orderings(result, v)?;
-                    }
-                    v @ Ordering::Greater => {
-                        array_bound_iter2.next();
-                        result = associate_orderings(result, v)?;
-                    }
-                },
-            }
-        };
-        Some(result)
+        compare_bounds_maps(&self.array_bounds, &other.array_bounds, result)
     }
 }
 
@@ -3342,22 +3704,23 @@ impl PartialOrd for ComputationContext {
 ///
 /// The verifier assumes that data not read by a terminated branch is irrelevant
 /// for future execution paths and can be safely cleared.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DataDependencies {
+pub struct DataDependencies {
     /// A bitset of registers read by the children of a context.
-    registers: u16,
+    pub registers: u16,
     /// A bitset of stack positions read by the children of a context.
-    stack: u64,
+    pub stack: u64,
 }
 
 impl DataDependencies {
     #[inline]
-    fn has_reg(&self, reg: Register) -> bool {
+    pub fn has_reg(&self, reg: Register) -> bool {
         (self.registers & (1_u16 << reg)) != 0
     }
 
     #[inline]
-    fn add_reg(&mut self, reg: Register) {
+    pub fn add_reg(&mut self, reg: Register) {
         self.registers |= 1_u16 << reg;
     }
 
@@ -3424,7 +3787,7 @@ impl DataDependencies {
         let reg = context.reg(dst)?;
         let addr = reg.inner(context)?;
         if let Type::PtrToStack { offset: stack_offset } = *addr {
-            let stack_offset = stack_offset.add(offset);
+            let stack_offset = stack_offset.add_i16(offset);
             stack_offset.check_valid_offset()?;
             let slot = stack_offset.array_index();
             self.add_stack(slot);
@@ -3691,21 +4054,27 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         context: &mut VerificationContext,
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
-        let Some(helper) = context.calling_context.helpers.get(&index) else {
+        let Some(signature) = context.calling_context.find_helper(index) else {
             return Err(VerifierErrorKind::UnknownHelper(index));
         };
+        let num_args = signature.args.len();
+        if num_args > (ARGUMENT_COUNT as usize) {
+            return Err(VerifierErrorKind::InvalidRegister(ARGUMENT_COUNT + 1));
+        }
         // A helper reads the stack region each stack-input parameter argument
         // points at, so those stack slots are data dependencies, like load/store.
         let mut arg_index = 0usize;
-        while arg_index < helper.signature.args.len() {
-            let arg = &helper.signature.args[arg_index];
+        while arg_index < num_args {
+            let arg = &signature.args[arg_index];
             let reg = self.context.reg((arg_index + 1) as Register)?;
-            if let Type::PtrToStack { offset } = *reg.inner(&self.context)? {
-                if let Some(input_size) = arg.stack_input_size(&self.context)? {
+            let reg_inner = reg.inner(&self.context)?;
+            if let Type::PtrToStack { offset } = *reg_inner {
+                let maybe_input_size = arg.stack_input_size(&self.context)?;
+                if let Some(input_size) = maybe_input_size {
                     if input_size > 0 {
                         offset.check_valid_offset()?;
-                        let end = offset.add(input_size);
-                        if input_size > BPF_STACK_SIZE as u64 || !end.is_within_stack() {
+                        let end = offset.add_u64(input_size);
+                        if input_size > (BPF_STACK_SIZE as u64) || !end.is_within_stack() {
                             return Err(VerifierErrorKind::StackAccessOutOfBounds);
                         }
                         let start_idx = offset.array_index();
@@ -3722,7 +4091,6 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         // 0 is overwritten and 1 to 5 are scratch registers
         self.deps.registers &= !0b0011_1111;
         // 1 to k are parameters.
-        let num_args = helper.signature.args.len();
         self.deps.registers |= ((1_u16 << num_args) - 1) << 1;
         Ok(())
     }
@@ -4083,7 +4451,7 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         let reg = self.context.reg(src)?;
         let addr = reg.inner(&self.context)?;
         if let Type::PtrToStack { offset: stack_offset } = *addr {
-            let stack_offset = stack_offset.add(offset);
+            let stack_offset = stack_offset.add_i16(offset);
             stack_offset.check_valid_offset()?;
             self.deps.add_stack(stack_offset.array_index());
         }
@@ -4134,7 +4502,7 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         let addr = reg.inner(&self.context)?;
         self.deps.add_reg(dst);
         let src_is_live = if let Type::PtrToStack { offset: stack_offset } = *addr {
-            let stack_offset = stack_offset.add(offset);
+            let stack_offset = stack_offset.add_i16(offset);
             stack_offset.check_valid_offset()?;
             width != DataWidth::U64 || self.deps.remove_stack(stack_offset.array_index())
         } else {
@@ -4150,32 +4518,62 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
     }
 }
 
-#[derive(Debug)]
-struct TerminatingContext {
-    computation_context: ComputationContext,
-    dependencies: DataDependencies,
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct TerminatingContext {
+    pub computation_context: ComputationContext,
+    pub dependencies: DataDependencies,
     /// Known scalar register values of `computation_context`, cached to filter comparisons.
-    known_scalars: KnownScalars,
+    pub known_scalars: KnownScalars,
 }
 
 /// The contexts known to terminate at a given pc. The contexts are pairwise incomparable: each
 /// time a bigger context is inserted, the smaller ones are removed.
-#[derive(Debug, Default)]
-struct TerminatingContexts {
-    contexts: Vec<TerminatingContext>,
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TerminatingContexts {
+    pub contexts: Vec<TerminatingContext>,
+}
+
+impl Default for TerminatingContexts {
+    fn default() -> Self {
+        Self { contexts: Vec::new() }
+    }
+}
+
+fn compare_terminating_entry(
+    c: &TerminatingContext,
+    context: &ComputationContext,
+    known_scalars: &KnownScalars,
+) -> (bool, bool) {
+    if c.known_scalars.partial_cmp(known_scalars).is_none() {
+        (true, false)
+    } else {
+        match c.computation_context.partial_cmp(context) {
+            Some(Ordering::Less) => (false, false),
+            Some(Ordering::Equal) => (true, true),
+            Some(Ordering::Greater) => (true, true),
+            None => (true, false),
+        }
+    }
 }
 
 impl TerminatingContexts {
     /// Returns the most recently inserted context that is greater than or equal to `context`.
-    fn find_greater_or_equal(&self, context: &ComputationContext) -> Option<&TerminatingContext> {
-        if self.contexts.is_empty() {
+    pub fn find_greater_or_equal(
+        &self,
+        context: &ComputationContext,
+    ) -> Option<&TerminatingContext> {
+        if self.contexts.len() == 0 {
             return None;
         }
         let known_scalars = KnownScalars::new(context);
-        self.contexts
-            .iter()
-            .rev()
-            .find(|c| c.known_scalars >= known_scalars && c.computation_context >= *context)
+        for c in self.contexts.iter().rev() {
+            if c.known_scalars >= known_scalars && c.computation_context >= *context {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn find_greater_or_equal_deps(&self, context: &ComputationContext) -> Option<DataDependencies> {
@@ -4187,32 +4585,34 @@ impl TerminatingContexts {
 
     /// Inserts `context` unless a context greater than or equal to it is already present, and
     /// removes the contexts smaller than it.
-    fn insert(&mut self, context: ComputationContext, dependencies: DataDependencies) {
+    pub fn insert(&mut self, context: ComputationContext, dependencies: DataDependencies) {
         let known_scalars = KnownScalars::new(&context);
-        let mut is_dominated = false;
-        self.contexts.retain(|c| {
-            // Skip the full comparison if the contexts are known to be incomparable. This does not
-            // change the result: the full comparison would return `None`.
-            if c.known_scalars.partial_cmp(&known_scalars).is_none() {
-                return true;
+        let mut any_removed = false;
+        let mut new_contexts = Vec::new();
+        for i in 0..self.contexts.len() {
+            let (keep, dominated_here) =
+                compare_terminating_entry(&self.contexts[i], &context, &known_scalars);
+            if dominated_here {
+                return;
             }
-            match c.computation_context.partial_cmp(&context) {
-                Some(Ordering::Less) => false,
-                Some(Ordering::Equal) | Some(Ordering::Greater) => {
-                    // If the list contains a context greater or equal to the current one, it
-                    // should not be added.
-                    is_dominated = true;
-                    true
+            if !keep {
+                if !any_removed {
+                    for j in 0..i {
+                        new_contexts.push(self.contexts[j].clone());
+                    }
+                    any_removed = true;
                 }
-                None => true,
+            } else if any_removed {
+                new_contexts.push(self.contexts[i].clone());
             }
-        });
-        if !is_dominated {
-            self.contexts.push(TerminatingContext {
-                computation_context: context,
-                dependencies,
-                known_scalars,
-            });
+        }
+        let entry =
+            TerminatingContext { computation_context: context, dependencies, known_scalars };
+        if any_removed {
+            new_contexts.push(entry);
+            self.contexts = new_contexts;
+        } else {
+            self.contexts.push(entry);
         }
     }
 }
@@ -4222,24 +4622,40 @@ impl TerminatingContexts {
 ///
 /// Used as a fast pre-filter before `ComputationContext::partial_cmp`: if `c1` has a known
 /// constant `v` in register `i`, then `c1 >= c2` requires `c2` to also have `v` in register `i`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct KnownScalars {
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownScalars {
     /// Bitmask of the registers holding a known scalar.
-    mask: u16,
+    pub mask: u16,
     /// The value of the registers in `mask`. The other values are 0.
-    values: [u64; GENERAL_REGISTER_COUNT as usize],
+    pub values: [u64; GENERAL_REGISTER_COUNT as usize],
+}
+
+impl Default for KnownScalars {
+    fn default() -> Self {
+        Self { mask: 0, values: [0u64; GENERAL_REGISTER_COUNT as usize] }
+    }
+}
+
+fn known_scalar_entry(reg_type: &Type, index: usize) -> (u16, u64) {
+    match reg_type {
+        Type::ScalarValue(data) => {
+            if data.is_known() {
+                return (1u16.wrapping_shl(index as u32), data.value);
+            }
+            (0u16, 0u64)
+        }
+        _ => (0u16, 0u64),
+    }
 }
 
 impl KnownScalars {
-    fn new(context: &ComputationContext) -> Self {
+    pub fn new(context: &ComputationContext) -> Self {
         let mut result = Self::default();
-        for (i, reg) in context.registers.iter().enumerate() {
-            if let Type::ScalarValue(data) = reg {
-                if data.is_known() {
-                    result.mask |= 1 << i;
-                    result.values[i] = data.value;
-                }
-            }
+        for i in 0..GENERAL_REGISTER_COUNT as usize {
+            let (bit, val) = known_scalar_entry(&context.registers[i], i);
+            result.mask |= bit;
+            result.values[i] = val;
         }
         result
     }
@@ -4247,19 +4663,23 @@ impl KnownScalars {
 
 impl PartialOrd for KnownScalars {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        let result = match (self.mask & !other.mask != 0, !self.mask & other.mask != 0) {
+        let result = match ((self.mask & !other.mask) != 0, (!self.mask & other.mask) != 0) {
             (true, true) => return None,
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => Ordering::Equal,
         };
-        bit_indices((self.mask & other.mask).into())
-            .all(|i| self.values[i] == other.values[i])
-            .then_some(result)
+        let common = self.mask & other.mask;
+        for i in 0..GENERAL_REGISTER_COUNT as usize {
+            if (common & 1u16.wrapping_shl(i as u32)) != 0 && self.values[i] != other.values[i] {
+                return None;
+            }
+        }
+        Some(result)
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum AluType {
     Plain,
     Sub,
@@ -4268,22 +4688,24 @@ enum AluType {
 
 impl AluType {
     /// Can this operation be done one a pointer and a scalar.
-    fn is_ptr_compatible(&self) -> bool {
+    fn is_ptr_compatible(self) -> bool {
         match self {
             Self::Sub | Self::Add => true,
-            _ => false,
+            Self::Plain => false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JumpWidth {
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpWidth {
     W32,
     W64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JumpType {
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpType {
     Eq,
     Ge,
     Gt,
@@ -4296,7 +4718,7 @@ enum JumpType {
 }
 
 impl JumpType {
-    fn invert(&self) -> Self {
+    pub fn invert(&self) -> Self {
         match self {
             Self::Eq => Self::Ne,
             Self::Ge => Self::Lt,
@@ -4310,7 +4732,7 @@ impl JumpType {
         }
     }
 
-    fn is_strict(&self) -> bool {
+    pub fn is_strict(&self) -> bool {
         match self {
             Self::Gt | Self::Lt | Self::Ne | Self::StrictComparaison => true,
             _ => false,
@@ -4318,33 +4740,368 @@ impl JumpType {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DisplayRegister(Register);
-
-impl std::fmt::Display for DisplayRegister {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "%r{}", self.0)
-    }
+#[derive(Clone, Copy, Debug)]
+enum ScalarAluOp {
+    Add32,
+    Add64,
+    And32,
+    And64,
+    Arsh32,
+    Arsh64,
+    Div32,
+    Div64,
+    Lsh32,
+    Lsh64,
+    Mod32,
+    Mod64,
+    Mul32,
+    Mul64,
+    Or32,
+    Or64,
+    Rsh32,
+    Rsh64,
+    Sub32,
+    Sub64,
+    Xor32,
+    Xor64,
+    Neg32,
+    Neg64,
+    Xchg,
 }
 
-fn display_register(register: Register) -> DisplayRegister {
-    DisplayRegister(register)
-}
-
-#[derive(Clone, Copy)]
-struct DisplaySource(Source);
-
-impl std::fmt::Display for DisplaySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Source::Reg(r) => display_register(r).fmt(f),
-            Source::Value(v) => write!(f, "0x{v:x}"),
+impl ScalarAluOp {
+    fn eval(self, x: ScalarValueData, y: ScalarValueData) -> ScalarValueData {
+        match self {
+            Self::Add64 => x.add_scalar(y),
+            Self::And64 => x.bitand_scalar(y),
+            Self::Arsh64 => x.ashr(y),
+            Self::Div64 => x.div_scalar(y),
+            Self::Lsh64 => x.shl_scalar(y),
+            Self::Mod64 => x.rem_scalar(y),
+            Self::Mul64 => x.mul_scalar(y),
+            Self::Or64 => x.bitor_scalar(y),
+            Self::Rsh64 => x.shr_scalar(y),
+            Self::Sub64 => x.sub_scalar(y),
+            Self::Xor64 => x.bitxor_scalar(y),
+            Self::Neg64 => x.neg_scalar(),
+            Self::Add32 => U32ScalarValueData::from_u64_scalar(x)
+                .add_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::And32 => U32ScalarValueData::from_u64_scalar(x)
+                .bitand_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Arsh32 => U32ScalarValueData::from_u64_scalar(x)
+                .ashr(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Div32 => U32ScalarValueData::from_u64_scalar(x)
+                .div_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Lsh32 => U32ScalarValueData::from_u64_scalar(x)
+                .shl_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Mod32 => U32ScalarValueData::from_u64_scalar(x)
+                .rem_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Mul32 => U32ScalarValueData::from_u64_scalar(x)
+                .mul_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Or32 => U32ScalarValueData::from_u64_scalar(x)
+                .bitor_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Rsh32 => U32ScalarValueData::from_u64_scalar(x)
+                .shr_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Sub32 => U32ScalarValueData::from_u64_scalar(x)
+                .sub_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Xor32 => U32ScalarValueData::from_u64_scalar(x)
+                .bitxor_scalar(U32ScalarValueData::from_u64_scalar(y))
+                .into_u64_scalar(),
+            Self::Neg32 => U32ScalarValueData::from_u64_scalar(x).neg_scalar().into_u64_scalar(),
+            Self::Xchg => y,
         }
     }
 }
 
-fn display_source(src: Source) -> DisplaySource {
-    DisplaySource(src)
+#[derive(Clone, Copy, Debug)]
+enum BranchCondOp {
+    Eq32,
+    Eq64,
+    Ne32,
+    Ne64,
+    Ge32,
+    Ge64,
+    Gt32,
+    Gt64,
+    Le32,
+    Le64,
+    Lt32,
+    Lt64,
+    Sge32,
+    Sge64,
+    Sgt32,
+    Sgt64,
+    Sle32,
+    Sle64,
+    Slt32,
+    Slt64,
+    Set32,
+    Set64,
+}
+
+#[doc(hidden)]
+pub fn comp_eq64(x: ScalarValueData, y: ScalarValueData) -> Result<Option<bool>, ()> {
+    if !x.is_fully_initialized() || !y.is_fully_initialized() {
+        return Err(());
+    }
+    if x.min() == x.max() && x.min() == y.min() && x.min() == y.max() {
+        return Ok(Some(true));
+    }
+    if !x.can_be_equal(y) {
+        return Ok(Some(false));
+    }
+    Ok(None)
+}
+
+#[doc(hidden)]
+pub fn comp_eq32(x: ScalarValueData, y: ScalarValueData) -> Result<Option<bool>, ()> {
+    comp_eq64(
+        U32ScalarValueData::from_u64_scalar(x).into_u64_scalar(),
+        U32ScalarValueData::from_u64_scalar(y).into_u64_scalar(),
+    )
+}
+
+impl BranchCondOp {
+    fn eval(self, x: ScalarValueData, y: ScalarValueData) -> Result<Option<bool>, ()> {
+        match self {
+            Self::Eq64 => comp_eq64(x, y),
+            Self::Eq32 => comp_eq32(x, y),
+            Self::Ne64 => match comp_eq64(x, y) {
+                Ok(Some(eq)) => Ok(Some(!eq)),
+                Ok(None) => Ok(None),
+                Err(()) => Err(()),
+            },
+            Self::Ne32 => match comp_eq32(x, y) {
+                Ok(Some(eq)) => Ok(Some(!eq)),
+                Ok(None) => Ok(None),
+                Err(()) => Err(()),
+            },
+            Self::Ge64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if x.urange.min >= y.urange.max {
+                    Ok(Some(true))
+                } else if y.urange.min > x.urange.max {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Ge32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                let xr: U32Range = x32.urange;
+                let yr: U32Range = y32.urange;
+                if xr.min >= yr.max {
+                    Ok(Some(true))
+                } else if yr.min > xr.max {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Gt64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if x.urange.min > y.urange.max {
+                    Ok(Some(true))
+                } else if y.urange.min >= x.urange.max {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Gt32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                let xr: U32Range = x32.urange;
+                let yr: U32Range = y32.urange;
+                if xr.min > yr.max {
+                    Ok(Some(true))
+                } else if yr.min >= xr.max {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Le64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if x.urange.max <= y.urange.min {
+                    Ok(Some(true))
+                } else if y.urange.max < x.urange.min {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Le32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                let xr: U32Range = x32.urange;
+                let yr: U32Range = y32.urange;
+                if xr.max <= yr.min {
+                    Ok(Some(true))
+                } else if yr.max < xr.min {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Lt64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if x.urange.max < y.urange.min {
+                    Ok(Some(true))
+                } else if y.urange.max <= x.urange.min {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Lt32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                let xr: U32Range = x32.urange;
+                let yr: U32Range = y32.urange;
+                if xr.max < yr.min {
+                    Ok(Some(true))
+                } else if yr.max <= xr.min {
+                    Ok(Some(false))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Sge64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x.is_known() || !y.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x.value as i64) >= (y.value as i64)))
+            }
+            Self::Sge32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x32.is_known() || !y32.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x32.value as i32) >= (y32.value as i32)))
+            }
+            Self::Sgt64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x.is_known() || !y.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x.value as i64) > (y.value as i64)))
+            }
+            Self::Sgt32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x32.is_known() || !y32.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x32.value as i32) > (y32.value as i32)))
+            }
+            Self::Sle64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x.is_known() || !y.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x.value as i64) <= (y.value as i64)))
+            }
+            Self::Sle32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x32.is_known() || !y32.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x32.value as i32) <= (y32.value as i32)))
+            }
+            Self::Slt64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x.is_known() || !y.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x.value as i64) < (y.value as i64)))
+            }
+            Self::Slt32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                if !x32.is_known() || !y32.is_known() {
+                    return Ok(None);
+                }
+                Ok(Some((x32.value as i32) < (y32.value as i32)))
+            }
+            Self::Set64 => {
+                if !x.is_fully_initialized() || !y.is_fully_initialized() {
+                    return Err(());
+                }
+                if x.urange.min != x.urange.max || y.urange.min != y.urange.max {
+                    return Ok(None);
+                }
+                Ok(Some((x.urange.min & y.urange.min) != 0))
+            }
+            Self::Set32 => {
+                let x32 = U32ScalarValueData::from_u64_scalar(x);
+                let y32 = U32ScalarValueData::from_u64_scalar(y);
+                if !x32.is_fully_initialized() || !y32.is_fully_initialized() {
+                    return Err(());
+                }
+                let xr: U32Range = x32.urange;
+                let yr: U32Range = y32.urange;
+                if xr.min != xr.max || yr.min != yr.max {
+                    return Ok(None);
+                }
+                Ok(Some((xr.min & yr.min) != 0))
+            }
+        }
+    }
 }
 
 /// Visiting an instruction pushes the successors of `self` to `VerificationContext::pending_successors`.
@@ -4355,9 +5112,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Add32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x + y)
-        })
+        self.alu(Some(AluLogOp::Add32), context, dst, src, AluType::Plain, ScalarAluOp::Add32)
     }
     fn add64(
         &mut self,
@@ -4365,7 +5120,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Add64), context, dst, src, AluType::Add, |x, y| x + y)
+        self.alu(Some(AluLogOp::Add64), context, dst, src, AluType::Add, ScalarAluOp::Add64)
     }
     fn and(
         &mut self,
@@ -4373,9 +5128,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::And32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x & y)
-        })
+        self.alu(Some(AluLogOp::And32), context, dst, src, AluType::Plain, ScalarAluOp::And32)
     }
     fn and64(
         &mut self,
@@ -4383,7 +5136,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::And64), context, dst, src, AluType::Plain, |x, y| x & y)
+        self.alu(Some(AluLogOp::And64), context, dst, src, AluType::Plain, ScalarAluOp::And64)
     }
     fn arsh(
         &mut self,
@@ -4391,9 +5144,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Arsh32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x.ashr(y))
-        })
+        self.alu(Some(AluLogOp::Arsh32), context, dst, src, AluType::Plain, ScalarAluOp::Arsh32)
     }
     fn arsh64(
         &mut self,
@@ -4401,7 +5152,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Arsh64), context, dst, src, AluType::Plain, |x, y| x.ashr(y))
+        self.alu(Some(AluLogOp::Arsh64), context, dst, src, AluType::Plain, ScalarAluOp::Arsh64)
     }
     fn div(
         &mut self,
@@ -4409,9 +5160,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Div32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x / y)
-        })
+        self.alu(Some(AluLogOp::Div32), context, dst, src, AluType::Plain, ScalarAluOp::Div32)
     }
     fn div64(
         &mut self,
@@ -4419,7 +5168,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Div64), context, dst, src, AluType::Plain, |x, y| x / y)
+        self.alu(Some(AluLogOp::Div64), context, dst, src, AluType::Plain, ScalarAluOp::Div64)
     }
     fn lsh(
         &mut self,
@@ -4427,9 +5176,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Lsh32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x << y)
-        })
+        self.alu(Some(AluLogOp::Lsh32), context, dst, src, AluType::Plain, ScalarAluOp::Lsh32)
     }
     fn lsh64(
         &mut self,
@@ -4437,7 +5184,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Lsh64), context, dst, src, AluType::Plain, |x, y| x << y)
+        self.alu(Some(AluLogOp::Lsh64), context, dst, src, AluType::Plain, ScalarAluOp::Lsh64)
     }
     fn r#mod(
         &mut self,
@@ -4445,9 +5192,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Mod32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x % y)
-        })
+        self.alu(Some(AluLogOp::Mod32), context, dst, src, AluType::Plain, ScalarAluOp::Mod32)
     }
     fn mod64(
         &mut self,
@@ -4455,7 +5200,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Mod64), context, dst, src, AluType::Plain, |x, y| x % y)
+        self.alu(Some(AluLogOp::Mod64), context, dst, src, AluType::Plain, ScalarAluOp::Mod64)
     }
     fn mov(
         &mut self,
@@ -4464,16 +5209,22 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov32, dst, src });
-        let src = self.compute_source(src)?;
-        let value = match src {
+        let src_val = self.compute_source(src)?;
+        let value = match src_val {
             Type::ScalarValue(data) => {
-                let value = (data.value as u32) as u64;
+                let v = (data.value as u32) as u64;
                 let unknown_mask = (data.unknown_mask as u32) as u64;
                 let unwritten_mask = (data.unwritten_mask as u32) as u64;
-                let urange = U64Range::compute_range_for_bytes_swap(0.into(), data.urange, 0, 0, 4);
-                Type::ScalarValue(ScalarValueData::new(value, unknown_mask, unwritten_mask, urange))
+                let urange = U64Range::compute_range_for_bytes_swap(
+                    U64Range::from_scalar(0),
+                    data.urange,
+                    0,
+                    0,
+                    4,
+                );
+                Type::ScalarValue(ScalarValueData::new(v, unknown_mask, unwritten_mask, urange))
             }
-            _ => Type::default(),
+            _ => Type::UNINITIALIZED,
         };
         let mut next = self.next()?;
         next.set_reg(dst, value)?;
@@ -4487,9 +5238,9 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov64, dst, src });
-        let src = self.compute_source(src)?;
+        let src_val = self.compute_source(src)?;
         let mut next = self.next()?;
-        next.set_reg(dst, src)?;
+        next.set_reg(dst, src_val)?;
         context.push_successor(next);
         Ok(())
     }
@@ -4499,9 +5250,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Mul32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x * y)
-        })
+        self.alu(Some(AluLogOp::Mul32), context, dst, src, AluType::Plain, ScalarAluOp::Mul32)
     }
     fn mul64(
         &mut self,
@@ -4509,7 +5258,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Mul64), context, dst, src, AluType::Plain, |x, y| x * y)
+        self.alu(Some(AluLogOp::Mul64), context, dst, src, AluType::Plain, ScalarAluOp::Mul64)
     }
     fn or(
         &mut self,
@@ -4517,9 +5266,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Or32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x | y)
-        })
+        self.alu(Some(AluLogOp::Or32), context, dst, src, AluType::Plain, ScalarAluOp::Or32)
     }
     fn or64(
         &mut self,
@@ -4527,7 +5274,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Or64), context, dst, src, AluType::Plain, |x, y| x | y)
+        self.alu(Some(AluLogOp::Or64), context, dst, src, AluType::Plain, ScalarAluOp::Or64)
     }
     fn rsh(
         &mut self,
@@ -4535,9 +5282,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Rsh32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x >> y)
-        })
+        self.alu(Some(AluLogOp::Rsh32), context, dst, src, AluType::Plain, ScalarAluOp::Rsh32)
     }
     fn rsh64(
         &mut self,
@@ -4545,7 +5290,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Rsh64), context, dst, src, AluType::Plain, |x, y| x >> y)
+        self.alu(Some(AluLogOp::Rsh64), context, dst, src, AluType::Plain, ScalarAluOp::Rsh64)
     }
     fn sub(
         &mut self,
@@ -4553,9 +5298,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Sub32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x - y)
-        })
+        self.alu(Some(AluLogOp::Sub32), context, dst, src, AluType::Plain, ScalarAluOp::Sub32)
     }
     fn sub64(
         &mut self,
@@ -4563,7 +5306,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Sub64), context, dst, src, AluType::Sub, |x, y| x - y)
+        self.alu(Some(AluLogOp::Sub64), context, dst, src, AluType::Sub, ScalarAluOp::Sub64)
     }
     fn xor(
         &mut self,
@@ -4571,9 +5314,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Xor32), context, dst, src, AluType::Plain, |x, y| {
-            alu32(x, y, |x, y| x ^ y)
-        })
+        self.alu(Some(AluLogOp::Xor32), context, dst, src, AluType::Plain, ScalarAluOp::Xor32)
     }
     fn xor64(
         &mut self,
@@ -4581,7 +5322,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
-        self.alu(Some(AluLogOp::Xor64), context, dst, src, AluType::Plain, |x, y| x ^ y)
+        self.alu(Some(AluLogOp::Xor64), context, dst, src, AluType::Plain, ScalarAluOp::Xor64)
     }
 
     fn neg(
@@ -4590,9 +5331,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Neg { is_32: true, dst });
-        self.alu(None, context, dst, Source::Value(0), AluType::Plain, |x, y| {
-            alu32(x, y, |x, _y| -x)
-        })
+        self.alu(None, context, dst, Source::Value(0), AluType::Plain, ScalarAluOp::Neg32)
     }
     fn neg64(
         &mut self,
@@ -4600,7 +5339,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Neg { is_32: false, dst });
-        self.alu(None, context, dst, Source::Value(0), AluType::Plain, |x, _y| -x)
+        self.alu(None, context, dst, Source::Value(0), AluType::Plain, ScalarAluOp::Neg64)
     }
 
     fn be(
@@ -4609,16 +5348,15 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         dst: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        self.endianness::<BigEndian>(true, context, dst, width)
+        self.endianness(true, context, dst, width)
     }
-
     fn le(
         &mut self,
         context: &mut VerificationContext,
         dst: Register,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        self.endianness::<LittleEndian>(false, context, dst, width)
+        self.endianness(false, context, dst, width)
     }
 
     fn call_external(
@@ -4627,34 +5365,46 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Call { index });
-        let Some(helper) = context.calling_context.helpers.get(&index).cloned() else {
-            return Err(VerifierErrorKind::UnknownHelper(index));
+        let signature = match context.calling_context.find_helper(index) {
+            Some(sig) => sig.clone(),
+            None => return Err(VerifierErrorKind::UnknownHelper(index)),
         };
-        let HelperDefinition { signature, name, .. } = helper;
-        let mut next = self.next()?;
-        for (arg_index, arg) in signature.args.iter().enumerate() {
-            let reg = (arg_index + 1) as u8;
-            self.reg(reg)?.match_parameter_type(context, self, name, arg, arg_index, &mut next)?
+        if signature.args.len() > (ARGUMENT_COUNT as usize) {
+            return Err(VerifierErrorKind::InvalidRegister(ARGUMENT_COUNT + 1));
         }
-        // Parameters have been validated, specify the return value on return.
+        let mut next = self.next()?;
+        for arg_index in 0..signature.args.len() {
+            let reg = (arg_index + 1) as u8;
+            let arg_val = self.reg(reg)?;
+            arg_val.match_parameter_type(
+                context,
+                self,
+                &signature.args[arg_index],
+                arg_index,
+                &mut next,
+            )?;
+        }
         if signature.invalidate_array_bounds {
             next.array_bounds.clear();
         }
         let value = self.resolve_return_value(context, &signature.return_value, &mut next)?;
         next.set_reg(0, value)?;
-        for i in 1..=ARGUMENT_COUNT {
-            next.set_reg(i, Type::default())?;
-        }
+        next.registers[1] = Type::UNINITIALIZED;
+        next.registers[2] = Type::UNINITIALIZED;
+        next.registers[3] = Type::UNINITIALIZED;
+        next.registers[4] = Type::UNINITIALIZED;
+        next.registers[5] = Type::UNINITIALIZED;
         context.push_successor(next);
         Ok(())
     }
 
     fn exit(&mut self, context: &mut VerificationContext) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Exit);
-        if !self.reg(0)?.is_written_scalar() {
+        let r0 = self.reg(0)?;
+        if !r0.is_written_scalar() {
             return Err(VerifierErrorKind::InvalidReturnValue);
         }
-        if !self.resources.is_empty() {
+        if self.resources.len() != 0 {
             return Err(VerifierErrorKind::ResourceLeak);
         }
         Ok(())
@@ -4686,7 +5436,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Eq,
             JumpWidth::W32,
-            comp_eq32,
+            BranchCondOp::Eq32,
         )
     }
     fn jeq64(
@@ -4704,7 +5454,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Eq,
             JumpWidth::W64,
-            comp_eq64,
+            BranchCondOp::Eq64,
         )
     }
     fn jne(
@@ -4722,7 +5472,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Ne,
             JumpWidth::W32,
-            |x, y| Ok(comp_eq32(x, y)?.map(|eq| !eq)),
+            BranchCondOp::Ne32,
         )
     }
     fn jne64(
@@ -4740,7 +5490,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Ne,
             JumpWidth::W64,
-            |x, y| Ok(comp_eq64(x, y)?.map(|eq| !eq)),
+            BranchCondOp::Ne64,
         )
     }
     fn jge(
@@ -4758,18 +5508,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Ge,
             JumpWidth::W32,
-            |x, y| {
-                comp32(x, y, |x, y| {
-                    // x >= y
-                    if x.min >= y.max {
-                        return Some(true);
-                    }
-                    if y.min > x.max {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Ge32,
         )
     }
     fn jge64(
@@ -4787,18 +5526,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Ge,
             JumpWidth::W64,
-            |x, y| {
-                comp64(x, y, |x, y| {
-                    // x >= y
-                    if x.min >= y.max {
-                        return Some(true);
-                    }
-                    if y.min > x.max {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Ge64,
         )
     }
     fn jgt(
@@ -4816,18 +5544,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Gt,
             JumpWidth::W32,
-            |x, y| {
-                comp32(x, y, |x, y| {
-                    // x > y
-                    if x.min > y.max {
-                        return Some(true);
-                    }
-                    if y.min >= x.max {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Gt32,
         )
     }
     fn jgt64(
@@ -4845,18 +5562,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Gt,
             JumpWidth::W64,
-            |x, y| {
-                comp64(x, y, |x, y| {
-                    // x > y
-                    if x.min > y.max {
-                        return Some(true);
-                    }
-                    if y.min >= x.max {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Gt64,
         )
     }
     fn jle(
@@ -4874,18 +5580,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Le,
             JumpWidth::W32,
-            |x, y| {
-                comp32(x, y, |x, y| {
-                    // x <= y
-                    if x.max <= y.min {
-                        return Some(true);
-                    }
-                    if y.max < x.min {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Le32,
         )
     }
     fn jle64(
@@ -4903,18 +5598,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Le,
             JumpWidth::W64,
-            |x, y| {
-                comp64(x, y, |x, y| {
-                    // x <= y
-                    if x.max <= y.min {
-                        return Some(true);
-                    }
-                    if y.max < x.min {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Le64,
         )
     }
     fn jlt(
@@ -4932,18 +5616,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Lt,
             JumpWidth::W32,
-            |x, y| {
-                comp32(x, y, |x, y| {
-                    // x < y
-                    if x.max < y.min {
-                        return Some(true);
-                    }
-                    if y.max <= x.min {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Lt32,
         )
     }
     fn jlt64(
@@ -4961,18 +5634,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Lt,
             JumpWidth::W64,
-            |x, y| {
-                comp64(x, y, |x, y| {
-                    // x < y
-                    if x.max < y.min {
-                        return Some(true);
-                    }
-                    if y.max <= x.min {
-                        return Some(false);
-                    }
-                    None
-                })
-            },
+            BranchCondOp::Lt64,
         )
     }
     fn jsge(
@@ -4990,7 +5652,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::LooseComparaison,
             JumpWidth::W32,
-            |x, y| scomp32(x, y, |x, y| x >= y),
+            BranchCondOp::Sge32,
         )
     }
     fn jsge64(
@@ -5008,7 +5670,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::LooseComparaison,
             JumpWidth::W64,
-            |x, y| scomp64(x, y, |x, y| x >= y),
+            BranchCondOp::Sge64,
         )
     }
     fn jsgt(
@@ -5026,7 +5688,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::StrictComparaison,
             JumpWidth::W32,
-            |x, y| scomp32(x, y, |x, y| x > y),
+            BranchCondOp::Sgt32,
         )
     }
     fn jsgt64(
@@ -5044,7 +5706,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::StrictComparaison,
             JumpWidth::W64,
-            |x, y| scomp64(x, y, |x, y| x > y),
+            BranchCondOp::Sgt64,
         )
     }
     fn jsle(
@@ -5062,7 +5724,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::LooseComparaison,
             JumpWidth::W32,
-            |x, y| scomp32(x, y, |x, y| x <= y),
+            BranchCondOp::Sle32,
         )
     }
     fn jsle64(
@@ -5080,7 +5742,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::LooseComparaison,
             JumpWidth::W64,
-            |x, y| scomp64(x, y, |x, y| x <= y),
+            BranchCondOp::Sle64,
         )
     }
     fn jslt(
@@ -5098,7 +5760,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::StrictComparaison,
             JumpWidth::W32,
-            |x, y| scomp32(x, y, |x, y| x < y),
+            BranchCondOp::Slt32,
         )
     }
     fn jslt64(
@@ -5116,7 +5778,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::StrictComparaison,
             JumpWidth::W64,
-            |x, y| scomp64(x, y, |x, y| x < y),
+            BranchCondOp::Slt64,
         )
     }
     fn jset(
@@ -5134,15 +5796,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Unknown,
             JumpWidth::W32,
-            |x, y| {
-                comp32(x, y, |x, y| {
-                    // x & y != 0
-                    if x.min != x.max || y.min != y.max {
-                        return None;
-                    }
-                    Some(x.min & y.min != 0)
-                })
-            },
+            BranchCondOp::Set32,
         )
     }
     fn jset64(
@@ -5160,18 +5814,9 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             JumpType::Unknown,
             JumpWidth::W64,
-            |x, y| {
-                comp64(x, y, |x, y| {
-                    // x & y != 0
-                    if x.min != x.max || y.min != y.max {
-                        return None;
-                    }
-                    Some(x.min & y.min != 0)
-                })
-            },
+            BranchCondOp::Set64,
         )
     }
-
     fn atomic_add(
         &mut self,
         context: &mut VerificationContext,
@@ -5188,7 +5833,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| alu32(x, y, |x, y| x + y),
+            ScalarAluOp::Add32,
         )
     }
 
@@ -5208,7 +5853,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| x + y,
+            ScalarAluOp::Add64,
         )
     }
 
@@ -5228,7 +5873,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| alu32(x, y, |x, y| x & y),
+            ScalarAluOp::And32,
         )
     }
 
@@ -5248,7 +5893,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| x & y,
+            ScalarAluOp::And64,
         )
     }
 
@@ -5268,7 +5913,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| alu32(x, y, |x, y| x | y),
+            ScalarAluOp::Or32,
         )
     }
 
@@ -5288,7 +5933,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| x | y,
+            ScalarAluOp::Or64,
         )
     }
 
@@ -5308,7 +5953,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| alu32(x, y, |x, y| x ^ y),
+            ScalarAluOp::Xor32,
         )
     }
 
@@ -5328,7 +5973,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |x, y| x ^ y,
+            ScalarAluOp::Xor64,
         )
     }
 
@@ -5348,7 +5993,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |_, x| x,
+            ScalarAluOp::Xchg,
         )
     }
 
@@ -5368,7 +6013,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             dst,
             offset,
             src,
-            |_, x| x,
+            ScalarAluOp::Xchg,
         )
     }
 
@@ -5386,10 +6031,9 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             src,
             JumpWidth::W32,
-            comp_eq32,
+            BranchCondOp::Eq32,
         )
     }
-
     fn atomic_cmpxchg64(
         &mut self,
         context: &mut VerificationContext,
@@ -5404,7 +6048,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             offset,
             src,
             JumpWidth::W64,
-            comp_eq64,
+            BranchCondOp::Eq64,
         )
     }
 
@@ -5432,17 +6076,22 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         src: u8,
         lower: u32,
     ) -> Result<(), VerifierErrorKind> {
-        // The pre-scan has already guaranteed that `pc + 1` is valid and structurally well-formed.
-        let next_imm = context.code[self.pc + 1].imm();
-
-        let value = match context.calling_context.resolve_lddw(src, lower as i32, next_imm)? {
-            ResolvedLddw::Imm(value) => {
-                context.emit_log(self.pc, VerifierLogEvent::LddwImm { dst, value });
-                Type::from(value)
+        let Some(next_pc) = self.pc.checked_add(1) else {
+            return Err(VerifierErrorKind::IncompleteLddw);
+        };
+        if next_pc >= context.code.len() {
+            return Err(VerifierErrorKind::IncompleteLddw);
+        }
+        let next_imm = context.code[next_pc].imm();
+        let resolved = context.calling_context.resolve_lddw(src, lower as i32, next_imm)?;
+        let value = match resolved {
+            ResolvedLddw::Imm(val) => {
+                context.emit_log(self.pc, VerifierLogEvent::LddwImm { dst, value: val });
+                Type::ScalarValue(ScalarValueData::from_known(val))
             }
             ResolvedLddw::MapPtr { map_index, schema } => {
                 context.emit_log(self.pc, VerifierLogEvent::LddwMapByIndex { dst, map_index });
-                Type::ConstPtrToMap { id: map_index.into(), schema }
+                Type::ConstPtrToMap { id: map_index as u64, schema }
             }
             ResolvedLddw::MapValuePtr { map_index, schema, offset } => {
                 context.emit_log(
@@ -5456,17 +6105,15 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
                     PointerOrigin::MapWritable
                 };
                 Type::PtrToMemory {
-                    id: MemoryId::from(id),
-                    offset: offset.into(),
-                    buffer_size: schema.value_size.into(),
+                    id,
+                    offset: ScalarValueData::from_known(offset as u64),
+                    buffer_size: schema.value_size as u64,
                     origin,
                 }
             }
         };
-
         let mut next = self.jump_with_offset(1)?;
-        next.set_reg(dst, value.into())?;
-
+        next.set_reg(dst, value)?;
         context.push_successor(next);
         Ok(())
     }
@@ -5482,8 +6129,6 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
     ) -> Result<(), VerifierErrorKind> {
         context
             .emit_log(self.pc, VerifierLogEvent::LoadFromPacket { width, offset, register_offset });
-
-        // Verify that `src` refers to a packet.
         let src_type = self.reg(src)?;
         let src_is_packet = match &context.calling_context.packet_type {
             Some(packet_type) => src_type == *packet_type,
@@ -5492,29 +6137,30 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         if !src_is_packet {
             return Err(VerifierErrorKind::RegisterNotPacket(src));
         }
-
         if let Some(reg) = register_offset {
-            let reg = self.reg(reg)?;
-            if !reg.is_written_scalar() {
+            let reg_val = self.reg(reg)?;
+            if !reg_val.is_written_scalar() {
                 return Err(VerifierErrorKind::UninitializedPacketOffset);
             }
         }
         // Handle the case where the load fails. Out-of-bounds packet loads terminate the
         // program and return `0` directly without reading `r0`, so only unreleased
         // resources need to be checked here.
-        if !self.resources.is_empty() {
+        if self.resources.len() != 0 {
             return Err(VerifierErrorKind::ResourceLeak);
         }
         // `self` is not terminated here: it becomes the parent of `next`, and terminates with the
         // dependencies of both paths once `next` terminates. Terminating `self` here would record
         // it as a terminating context with the dependencies of the exit path only.
 
-        // Handle the case where the load succeed.
+        // Handle the case where the load succeeds.
         let mut next = self.next()?;
         next.set_reg(dst, Type::UNKNOWN_SCALAR)?;
-        for i in 1..=ARGUMENT_COUNT {
-            next.set_reg(i, Type::default())?;
-        }
+        next.registers[1] = Type::UNINITIALIZED;
+        next.registers[2] = Type::UNINITIALIZED;
+        next.registers[3] = Type::UNINITIALIZED;
+        next.registers[4] = Type::UNINITIALIZED;
+        next.registers[5] = Type::UNINITIALIZED;
         context.push_successor(next);
         Ok(())
     }
@@ -5536,7 +6182,7 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             Source::Value(v) => {
                 context
                     .emit_log(self.pc, VerifierLogEvent::StoreImm { width, dst, offset, value: v });
-                Type::from(v & Type::mask(width))
+                Type::ScalarValue(ScalarValueData::from_known(v & Type::mask(width)))
             }
         };
         let mut next = self.next()?;
@@ -5547,83 +6193,127 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
     }
 }
 
-fn alu32(
-    x: ScalarValueData,
-    y: ScalarValueData,
-    op: impl FnOnce(U32ScalarValueData, U32ScalarValueData) -> U32ScalarValueData,
-) -> ScalarValueData {
-    op(U32ScalarValueData::from(x), U32ScalarValueData::from(y)).into()
+// ============================================================================
+// Standard-library outer wrappers (ID counter, CallingContext, VerifierLogger)
+// ============================================================================
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// A counter that allows to generate new ids for parameters. The namespace is the same as for id
+/// generated for types while verifying an ebpf program. Because different sources of identifiers
+/// use different namespaces, this counter can start at 0.
+static BPF_TYPE_IDENTIFIER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a fresh `MemoryId` in the `Generated` namespace.
+pub fn new_memory_id() -> MemoryId {
+    MemoryId::from_generated(BPF_TYPE_IDENTIFIER_COUNTER.fetch_add(1, AtomicOrdering::Relaxed))
 }
 
-fn comp_eq64(x: ScalarValueData, y: ScalarValueData) -> Result<Option<bool>, ()> {
-    if !x.is_fully_initialized() || !y.is_fully_initialized() {
-        return Err(());
+/// A trait to receive the log from the verifier.
+pub trait VerifierLogger {
+    /// Returns whether logging is currently enabled and can accept output.
+    ///
+    /// Verifiers check this before evaluating log messages or formatting strings.
+    fn is_enabled(&self) -> bool {
+        true
     }
-    if x.min() == x.max() && x.min() == y.min() && x.min() == y.max() {
-        return Ok(Some(true));
-    }
-    if !x.can_be_equal(y) {
-        return Ok(Some(false));
-    }
-    Ok(None)
+
+    /// Log a line. The line is always a correct encoded ASCII string.
+    fn log(&mut self, line: &[u8]);
 }
 
-fn comp_eq32(x: ScalarValueData, y: ScalarValueData) -> Result<Option<bool>, ()> {
-    comp_eq64(U32ScalarValueData::from(x).into(), U32ScalarValueData::from(y).into())
+/// A `VerifierLogger` that drops all its content.
+pub struct NullVerifierLogger;
+
+impl VerifierLogger for NullVerifierLogger {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn log(&mut self, line: &[u8]) {
+        debug_assert!(line.is_ascii());
+    }
 }
 
-fn comp64(
-    x: ScalarValueData,
-    y: ScalarValueData,
-    op: impl FnOnce(U64Range, U64Range) -> Option<bool>,
-) -> Result<Option<bool>, ()> {
-    if !x.is_fully_initialized() || !y.is_fully_initialized() {
-        return Err(());
-    }
-    Ok(op(x.urange, y.urange))
+#[derive(Clone, Debug)]
+pub struct HelperDefinition {
+    pub index: u32,
+    pub name: &'static str,
+    pub signature: FunctionSignature,
 }
 
-fn comp32(
-    x: ScalarValueData,
-    y: ScalarValueData,
-    op: impl FnOnce(U32Range, U32Range) -> Option<bool>,
-) -> Result<Option<bool>, ()> {
-    let x = U32ScalarValueData::from(x);
-    let y = U32ScalarValueData::from(y);
-    if !x.is_fully_initialized() || !y.is_fully_initialized() {
-        return Err(());
-    }
-    Ok(op(x.urange, y.urange))
+#[derive(Debug, Default)]
+pub struct CallingContext {
+    /// List of map schemas of the associated map. The maps can be accessed using LDDW instruction
+    /// with `src_reg=BPF_PSEUDO_MAP_IDX`.
+    pub maps: Vec<MapSchema>,
+    /// The registered external functions.
+    pub helpers: HashMap<u32, &'static HelperDefinition>,
+    /// The args of the program.
+    pub args: Vec<Type>,
+    /// Packet type. Normally it should be either `None` or `args[0]`.
+    pub packet_type: Option<Type>,
+    /// Whether pointer values may be coerced to scalars (`CAP_PERFMON` or `CAP_SYS_ADMIN`).
+    pub allow_ptr_leaks: bool,
 }
 
-fn scomp64(
-    x: ScalarValueData,
-    y: ScalarValueData,
-    op: impl FnOnce(i64, i64) -> bool,
-) -> Result<Option<bool>, ()> {
-    if !x.is_fully_initialized() || !y.is_fully_initialized() {
-        return Err(());
+impl CallingContext {
+    pub fn register_map(&mut self, schema: MapSchema) -> usize {
+        let index = self.maps.len();
+        self.maps.push(schema);
+        index
     }
-    if !x.is_known() || !y.is_known() {
-        return Ok(None);
-    }
-    Ok(Some(op(x.value as i64, y.value as i64)))
 }
 
-fn scomp32(
-    x: ScalarValueData,
-    y: ScalarValueData,
-    op: impl FnOnce(i32, i32) -> bool,
-) -> Result<Option<bool>, ()> {
-    let x = U32ScalarValueData::from(x);
-    let y = U32ScalarValueData::from(y);
-    if !x.is_fully_initialized() || !y.is_fully_initialized() {
-        return Err(());
+/// Verify the given code depending on the type of the parameters and the registered external
+/// functions. Returned `VerifiedEbpfProgram` should be linked in order to execute it.
+///
+/// Note that `code` may be modified during verification, in particular by replacing unreachable
+/// instructions with `ja -1` so dead branches are ignored during linking.
+pub fn verify_program(
+    code: Vec<EbpfInstruction>,
+    calling_context: CallingContext,
+    logger: &mut dyn VerifierLogger,
+) -> Result<VerifiedEbpfProgram, VerifierError> {
+    let CallingContext { maps, helpers, args, packet_type, allow_ptr_leaks } = calling_context;
+    let mut sorted_helpers: Vec<(u32, FunctionSignature)> =
+        helpers.into_iter().map(|(id, def)| (id, def.signature.clone())).collect();
+    sorted_helpers.sort_unstable_by_key(|(id, _)| *id);
+
+    let core_ctx =
+        CoreCallingContext { maps, helpers: sorted_helpers, args, packet_type, allow_ptr_leaks };
+    let mut adapter = VerifierLoggerAdapter { inner: logger };
+    verify_program_core(code, core_ctx, &mut adapter)
+}
+
+#[derive(Clone, Copy)]
+struct DisplayRegister(Register);
+
+impl std::fmt::Display for DisplayRegister {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "%r{}", self.0)
     }
-    if !x.is_known() || !y.is_known() {
-        return Ok(None);
+}
+
+fn display_register(register: Register) -> DisplayRegister {
+    DisplayRegister(register)
+}
+
+#[derive(Clone, Copy)]
+struct DisplaySource(Source);
+
+impl std::fmt::Display for DisplaySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Source::Reg(r) => display_register(r).fmt(f),
+            Source::Value(v) => write!(f, "0x{v:x}"),
+        }
     }
-    Ok(Some(op(x.value as i32, y.value as i32)))
+}
+
+fn display_source(src: Source) -> DisplaySource {
+    DisplaySource(src)
 }
 
 #[derive(Clone, Copy)]
@@ -5652,19 +6342,187 @@ fn print_jump_offset<T: Into<i32>>(offset: T) -> DisplayOffset {
     DisplayOffset { offset: offset.into(), show_zero: true }
 }
 
-fn error_and_log<T, L: CoreVerifierLogger>(
-    logger: &mut L,
-    err: VerifierError,
-) -> Result<T, VerifierError> {
-    logger.log_error(&err);
-    Err(err)
+fn alu_op_str(op: AluLogOp) -> &'static str {
+    match op {
+        AluLogOp::Add32 => "add32",
+        AluLogOp::Add64 => "add",
+        AluLogOp::And32 => "and32",
+        AluLogOp::And64 => "and",
+        AluLogOp::Arsh32 => "arsh32",
+        AluLogOp::Arsh64 => "arsh",
+        AluLogOp::Div32 => "div32",
+        AluLogOp::Div64 => "div",
+        AluLogOp::Lsh32 => "lsh32",
+        AluLogOp::Lsh64 => "lsh",
+        AluLogOp::Mod32 => "mod32",
+        AluLogOp::Mod64 => "mod",
+        AluLogOp::Mov32 => "mov32",
+        AluLogOp::Mov64 => "mov",
+        AluLogOp::Mul32 => "mul32",
+        AluLogOp::Mul64 => "mul",
+        AluLogOp::Or32 => "or32",
+        AluLogOp::Or64 => "or",
+        AluLogOp::Rsh32 => "rsh32",
+        AluLogOp::Rsh64 => "rsh",
+        AluLogOp::Sub32 => "sub32",
+        AluLogOp::Sub64 => "sub",
+        AluLogOp::Xor32 => "xor32",
+        AluLogOp::Xor64 => "xor",
+    }
 }
 
-fn associate_orderings(o1: Ordering, o2: Ordering) -> Option<Ordering> {
-    match (o1, o2) {
-        (o1, o2) if o1 == o2 => Some(o1),
-        (o, Ordering::Equal) | (Ordering::Equal, o) => Some(o),
-        _ => None,
+fn jmp_op_str(op: JmpLogOp) -> &'static str {
+    match op {
+        JmpLogOp::Jeq32 => "jeq32",
+        JmpLogOp::Jeq64 => "jeq",
+        JmpLogOp::Jne32 => "jne32",
+        JmpLogOp::Jne64 => "jne",
+        JmpLogOp::Jge32 => "jge32",
+        JmpLogOp::Jge64 => "jge",
+        JmpLogOp::Jgt32 => "jgt32",
+        JmpLogOp::Jgt64 => "jgt",
+        JmpLogOp::Jle32 => "jle32",
+        JmpLogOp::Jle64 => "jle",
+        JmpLogOp::Jlt32 => "jlt32",
+        JmpLogOp::Jlt64 => "jlt",
+        JmpLogOp::Jsge32 => "jsge32",
+        JmpLogOp::Jsge64 => "jsge",
+        JmpLogOp::Jsgt32 => "jsgt32",
+        JmpLogOp::Jsgt64 => "jsgt",
+        JmpLogOp::Jsle32 => "jsle32",
+        JmpLogOp::Jsle64 => "jsle",
+        JmpLogOp::Jslt32 => "jslt32",
+        JmpLogOp::Jslt64 => "jslt",
+        JmpLogOp::Jset32 => "jset32",
+        JmpLogOp::Jset64 => "jset",
+    }
+}
+
+fn atomic_op_str(op: AtomicLogOp) -> &'static str {
+    match op {
+        AtomicLogOp::Add32 => "add32",
+        AtomicLogOp::Add64 => "add",
+        AtomicLogOp::And32 => "and32",
+        AtomicLogOp::And64 => "and",
+        AtomicLogOp::Or32 => "or32",
+        AtomicLogOp::Or64 => "or",
+        AtomicLogOp::Xor32 => "xor32",
+        AtomicLogOp::Xor64 => "xor",
+        AtomicLogOp::Xchg32 => "xchg32",
+        AtomicLogOp::Xchg64 => "xchg",
+        AtomicLogOp::Cmpxchg32 => "cmpxchg32",
+        AtomicLogOp::Cmpxchg64 => "cmpxchg",
+    }
+}
+
+struct VerifierLoggerAdapter<'a> {
+    inner: &'a mut dyn VerifierLogger,
+}
+
+impl CoreVerifierLogger for VerifierLoggerAdapter<'_> {
+    fn is_enabled(&self) -> bool {
+        self.inner.is_enabled()
+    }
+
+    fn log_instruction(&mut self, pc: ProgramCounter, opcode: u8, event: VerifierLogEvent) {
+        if !self.inner.is_enabled() {
+            return;
+        }
+        let body = match event {
+            VerifierLogEvent::Alu { op, dst, src } => {
+                format!("{} {}, {}", alu_op_str(op), display_register(dst), display_source(src))
+            }
+            VerifierLogEvent::Neg { is_32, dst } => {
+                format!("{} {}", if is_32 { "neg32" } else { "neg" }, display_register(dst))
+            }
+            VerifierLogEvent::Endian { to_be, width, dst } => {
+                format!(
+                    "{}{} {}",
+                    if to_be { "be" } else { "le" },
+                    width.bits(),
+                    display_register(dst)
+                )
+            }
+            VerifierLogEvent::Call { index } => format!("call 0x{index:x}"),
+            VerifierLogEvent::Exit => "exit".to_string(),
+            VerifierLogEvent::Jump { offset } => format!("ja {offset}"),
+            VerifierLogEvent::CondJump { op, dst, src, offset } => {
+                format!(
+                    "{} {}, {}, {}",
+                    jmp_op_str(op),
+                    display_register(dst),
+                    display_source(src),
+                    print_jump_offset(offset)
+                )
+            }
+            VerifierLogEvent::Atomic { op, fetch, dst, offset, src } => {
+                format!(
+                    "lock {}{} [{}{}], {}",
+                    if fetch { "fetch " } else { "" },
+                    atomic_op_str(op),
+                    display_register(dst),
+                    print_offset(offset),
+                    display_register(src)
+                )
+            }
+            VerifierLogEvent::Load { width, dst, src, offset } => {
+                format!(
+                    "ldx{} {}, [{}{}]",
+                    width.str(),
+                    display_register(dst),
+                    display_register(src),
+                    print_offset(offset)
+                )
+            }
+            VerifierLogEvent::LddwImm { dst, value } => {
+                format!("lddw {}, 0x{value:x}", display_register(dst))
+            }
+            VerifierLogEvent::LddwMapByIndex { dst, map_index } => {
+                format!("lddw {}, map_by_index({map_index:x})", display_register(dst))
+            }
+            VerifierLogEvent::LddwMapValueByIndex { dst, map_index, offset } => {
+                format!(
+                    "lddw {}, map_value_by_index({map_index:x})+{offset}",
+                    display_register(dst)
+                )
+            }
+            VerifierLogEvent::LoadFromPacket { width, offset, register_offset } => {
+                match register_offset {
+                    Some(reg) => {
+                        format!(
+                            "ldp{} {}{}",
+                            width.str(),
+                            display_register(reg),
+                            print_offset(offset)
+                        )
+                    }
+                    None => format!("ldp{} {}", width.str(), print_offset(offset)),
+                }
+            }
+            VerifierLogEvent::StoreReg { width, dst, offset, src } => {
+                format!(
+                    "stx{} [{}{}], {}",
+                    width.str(),
+                    display_register(dst),
+                    print_offset(offset),
+                    display_register(src)
+                )
+            }
+            VerifierLogEvent::StoreImm { width, dst, offset, value } => {
+                format!(
+                    "st{} [{}{}], 0x{value:x}",
+                    width.str(),
+                    display_register(dst),
+                    print_offset(offset)
+                )
+            }
+        };
+        let line = format!("{pc}: ({opcode:02x}) {body}");
+        self.inner.log(line.as_bytes());
+    }
+
+    fn log_error(&mut self, error: &VerifierError) {
+        self.inner.log(error.to_string().as_bytes());
     }
 }
 
@@ -5675,6 +6533,7 @@ mod tests {
         BPF_ADD, BPF_ALU64, BPF_JEQ, BPF_K, BPF_LDX, BPF_MEM, BPF_MOV, BPF_ST, BPF_SUB, BPF_X,
     };
     use linux_uapi::{EACCES, EINVAL};
+    use std::collections::BTreeSet;
     use test_util::{assert_geq, assert_leq};
 
     #[test]
@@ -5745,27 +6604,23 @@ mod tests {
         }
         let mut copy = s.clone();
         s.set(5, 5.into());
-        assert!(Arc::ptr_eq(&s.data, &copy.data));
-        s.set_null(&MemoryId::new(), true);
-        assert!(Arc::ptr_eq(&s.data, &copy.data));
+        s.set_null(&new_memory_id(), true);
         let mut copy_to_clear = copy.clone();
-        assert_eq!(Arc::strong_count(&copy.data), 3);
         copy_to_clear.retain(0);
         assert_eq!(copy_to_clear.mask, 0);
         assert!(copy_to_clear.data.is_empty());
-        assert_eq!(Arc::strong_count(&copy.data), 2);
         s.set(9, Type::UNINITIALIZED);
         s.set(10, Type::UNINITIALIZED);
         s.set(63, 1.into());
         assert_eq!(copy.get(9), &Type::from(9));
         assert_eq!(copy.get(63), &Type::from(63));
-        let id = MemoryId::new();
-        copy.set(5, Type::NullOr { id: id.clone(), inner: Type::from(42).into() });
+        let id = new_memory_id();
+        copy.set(5, Type::NullOr { id: id.clone(), inner: Box::new(Type::from(42)) });
         copy.set_null(&id, false);
         assert_eq!(copy.get(5), &Type::from(42));
         s.retain(!(1 << 5));
         assert_eq!(s.mask, 1 | (1 << 63));
-        assert_eq!(*s.data, vec![Type::from(0), Type::from(1)]);
+        assert_eq!(s.data, vec![Type::from(0), Type::from(1)]);
         for index in [5, 9, 10] {
             assert_eq!(s.get(index), &Type::UNINITIALIZED);
         }
@@ -6109,8 +6964,8 @@ mod tests {
     #[test]
     fn test_type_constraint_null_or() {
         let mut context = ComputationContext::default();
-        let id = MemoryId::new();
-        let null_or = Type::NullOr { id: id.clone(), inner: Arc::new(Type::UNKNOWN_SCALAR) };
+        let id = new_memory_id();
+        let null_or = Type::NullOr { id: id.clone(), inner: Box::new(Type::UNKNOWN_SCALAR) };
         let (new_lhs, _) =
             Type::constraint(&mut context, JumpType::Eq, JumpWidth::W64, null_or, Type::from(0))
                 .unwrap();
@@ -6124,7 +6979,7 @@ mod tests {
     #[test]
     fn test_type_constraint_array_bounds() {
         let mut context = ComputationContext::default();
-        let id = MemoryId::new();
+        let id = new_memory_id();
         let _ = Type::constraint(
             &mut context,
             JumpType::Le,
@@ -6138,7 +6993,7 @@ mod tests {
 
     fn make_verification_context() -> VerificationContext {
         VerificationContext::new(
-            CallingContext::default(),
+            CoreCallingContext::default(),
             false,
             vec![EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)],
             vec![None],
@@ -6221,7 +7076,6 @@ mod tests {
         t1.match_parameter_type(
             &verification_context,
             &comp_ctx,
-            "test_free",
             &Type::ReleaseParameter { id: static_id.clone() },
             0,
             &mut next_after_free,
@@ -6236,7 +7090,6 @@ mod tests {
         let err = t1.match_parameter_type(
             &verification_context,
             &comp_ctx,
-            "test_helper",
             &Type::MemoryParameter {
                 size: MemoryParameterSize::Value(64),
                 input: true,
@@ -6252,7 +7105,6 @@ mod tests {
             t1.match_parameter_type(
                 &verification_context,
                 &comp_ctx,
-                "test_ctx",
                 &Type::ContextParameter { parameter_index: 0 },
                 0,
                 &mut next_after_free.clone(),
@@ -6263,7 +7115,6 @@ mod tests {
             t1.match_parameter_type(
                 &verification_context,
                 &comp_ctx,
-                "test_any",
                 &Type::AnyParameter,
                 0,
                 &mut next_after_free.clone(),
@@ -6277,7 +7128,6 @@ mod tests {
             t1_offset.match_parameter_type(
                 &verification_context,
                 &comp_ctx,
-                "test_free",
                 &Type::ReleaseParameter { id: static_id },
                 0,
                 &mut next_after_free.clone(),
@@ -6288,7 +7138,7 @@ mod tests {
         // Comparing an unreleased Releasable pointer for 64-bit equality with an unrelated pointer
         // must preserve the Releasable wrapper on `t2`.
         let other_ptr = Type::PtrToMemory {
-            id: MemoryId::new(),
+            id: new_memory_id(),
             offset: 0.into(),
             buffer_size: 64,
             origin: PointerOrigin::KernelReadOnly,
@@ -6307,38 +7157,38 @@ mod tests {
 
     #[test]
     fn ptr_to_struct_ordering() {
-        let desc1 = Arc::new(StructDescriptor {
+        let desc1 = Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 4 } },
                 FieldDescriptor { offset: 4, field_type: FieldType::MutableScalar { size: 4 } },
             ],
         });
-        let desc1_same_contents = Arc::new(StructDescriptor {
+        let desc1_same_contents = Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 4 } },
                 FieldDescriptor { offset: 4, field_type: FieldType::MutableScalar { size: 4 } },
             ],
         });
-        let desc_other = Arc::new(StructDescriptor {
+        let desc_other = Box::new(StructDescriptor {
             fields: vec![FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 4 } }],
         });
 
         let id = MemoryId::from_raw(1);
         let ptr_a =
-            Type::PtrToStruct { id: id.clone(), offset: 0.into(), descriptor: Arc::clone(&desc1) };
+            Type::PtrToStruct { id: id.clone(), offset: 0.into(), descriptor: desc1.clone() };
         let ptr_b_shared_arc =
-            Type::PtrToStruct { id: id.clone(), offset: 0.into(), descriptor: Arc::clone(&desc1) };
+            Type::PtrToStruct { id: id.clone(), offset: 0.into(), descriptor: desc1.clone() };
         let ptr_c_distinct_arc = Type::PtrToStruct {
             id: id.clone(),
             offset: 0.into(),
-            descriptor: Arc::clone(&desc1_same_contents),
+            descriptor: desc1_same_contents.clone(),
         };
         let ptr_different_offset =
-            Type::PtrToStruct { id: id.clone(), offset: 4.into(), descriptor: Arc::clone(&desc1) };
+            Type::PtrToStruct { id: id.clone(), offset: 4.into(), descriptor: desc1.clone() };
         let ptr_other_desc =
-            Type::PtrToStruct { id, offset: 0.into(), descriptor: Arc::clone(&desc_other) };
+            Type::PtrToStruct { id, offset: 0.into(), descriptor: desc_other.clone() };
 
-        // Shared Arc (pointer-equal fast path) and distinct Arc with equal fields both compare
+        // Cloned Box and distinct Box with equal fields both compare
         // Equal.
         assert_eq!(ptr_a.partial_cmp(&ptr_b_shared_arc), Some(Ordering::Equal));
         assert_eq!(ptr_a.partial_cmp(&ptr_c_distinct_arc), Some(Ordering::Equal));
@@ -6448,7 +7298,7 @@ mod tests {
         let mut next = ComputationContext::default();
 
         let ptr_with_origin = |origin| Type::PtrToMemory {
-            id: MemoryId::new(),
+            id: new_memory_id(),
             offset: 0.into(),
             buffer_size: 4,
             origin,
@@ -6482,13 +7332,13 @@ mod tests {
         let context = ComputationContext::default();
 
         let ptr_to_memory = |offset: ScalarValueData, origin| Type::PtrToMemory {
-            id: MemoryId::new(),
+            id: new_memory_id(),
             offset,
             buffer_size: 64,
             origin,
         };
         let ptr_to_stack =
-            |offset: i16| Type::PtrToStack { offset: StackOffset::default().add(offset) };
+            |offset: i16| Type::PtrToStack { offset: StackOffset::default().add_i16(offset) };
         // An offset that is either 0 or 1: its low bit is unknown.
         let unknown_low_bit = ScalarValueData::new(0, 1, 0, U64Range::new(0, 1));
         // An offset that is either 0 or 8: its low 3 bits are known to be 0.
@@ -6558,7 +7408,7 @@ mod tests {
 
     #[test]
     fn test_struct_access_pc() {
-        let descriptor = Arc::new(StructDescriptor {
+        let descriptor = Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor { offset: 0, field_type: FieldType::MutableScalar { size: 4 } },
                 FieldDescriptor { offset: 4, field_type: FieldType::Scalar { size: 4 } },
@@ -6632,7 +7482,7 @@ mod tests {
     #[test]
     fn test_mixed_struct_and_non_struct_memory_access() {
         let make_context = || {
-            let descriptor = Arc::new(StructDescriptor {
+            let descriptor = Box::new(StructDescriptor {
                 fields: vec![
                     FieldDescriptor { offset: 0, field_type: FieldType::MutableScalar { size: 4 } },
                     FieldDescriptor { offset: 4, field_type: FieldType::MutableScalar { size: 4 } },
@@ -6705,7 +7555,7 @@ mod tests {
     #[test]
     fn test_ptr_to_array_max_packet_offset() {
         let make_context = || {
-            let id = MemoryId::new();
+            let id = new_memory_id();
             CallingContext {
                 args: vec![
                     Type::PtrToArray { id: id.clone(), offset: 0.into() },
@@ -6940,7 +7790,7 @@ mod tests {
 
         // Disjoint same-base pointer offsets in `constrain_equal_offsets` must also preserve both
         // pointers' original offsets.
-        let id = MemoryId::new();
+        let id = new_memory_id();
         let ptr1 = Type::PtrToMemory {
             id: id.clone(),
             offset: 2u64.into(),
@@ -7011,7 +7861,7 @@ mod tests {
         let make_array_context = || {
             let mut ctx = CallingContext::default();
             ctx.register_map(MapSchema {
-                map_type: bpf_map_type_BPF_MAP_TYPE_ARRAY,
+                map_type: BPF_MAP_TYPE_ARRAY,
                 key_size: 4,
                 value_size: 8,
                 max_entries: 1,
@@ -7088,7 +7938,6 @@ mod tests {
         .build();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
     fn test_signature_map_param_not_pointing_to_map_panics() {
@@ -7100,7 +7949,6 @@ mod tests {
         .build();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
     fn test_signature_mem_size_ref_not_pointing_to_scalar_panics() {
@@ -7119,7 +7967,6 @@ mod tests {
         .build();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
     fn test_signature_nested_null_or_panics() {
@@ -7137,7 +7984,6 @@ mod tests {
         .build();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
     fn test_signature_non_pointer_null_or_panics() {
@@ -7149,16 +7995,15 @@ mod tests {
         .build();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
     fn test_signature_nested_releasable_panics() {
         FunctionSignatureBuilder {
             args: vec![],
             return_value: Type::ReleasableParameter {
-                id: MemoryId::new(),
+                id: new_memory_id(),
                 inner: Box::new(Type::ReleasableParameter {
-                    id: MemoryId::new(),
+                    id: new_memory_id(),
                     inner: Box::new(Type::MemoryParameter {
                         size: MemoryParameterSize::Value(8),
                         input: true,
@@ -7298,5 +8143,220 @@ mod tests {
                 .is_err(),
             "nested diamond arm leaving r3 uninitialized must not be pruned at outer join"
         );
+    }
+
+    #[test]
+    fn test_id_set_sorted_insert_remove_contains_eq() {
+        let id1 = MemoryId::from_raw(1);
+        let id2 = MemoryId::from_raw(2);
+        let id3 = MemoryId::from_raw(3);
+
+        let mut set_a = IdSet::new();
+        assert!(set_a.is_empty());
+        assert!(set_a.insert(id3.clone()));
+        assert!(set_a.insert(id1.clone()));
+        assert!(set_a.insert(id2.clone()));
+        assert!(!set_a.insert(id2.clone()));
+        assert_eq!(set_a.len(), 3);
+        assert!(set_a.contains(&id1));
+        assert!(set_a.contains(&id2));
+        assert!(set_a.contains(&id3));
+        assert!(!set_a.contains(&MemoryId::from_raw(0)));
+        assert!(!set_a.contains(&MemoryId::from_raw(4)));
+
+        let mut set_b = IdSet::new();
+        assert!(set_b.insert(id1.clone()));
+        assert!(set_b.insert(id2.clone()));
+        assert!(set_b.insert(id3.clone()));
+        assert_eq!(set_a, set_b);
+
+        assert!(set_a.remove(&id2));
+        assert!(!set_a.remove(&id2));
+        assert!(!set_a.contains(&id2));
+        assert_eq!(set_a.len(), 2);
+        assert_ne!(set_a, set_b);
+    }
+
+    #[test]
+    fn test_bounds_map_insert_update_max_and_eq() {
+        let k1 = MemoryId::from_raw(10);
+        let k2 = MemoryId::from_raw(20);
+        let k3 = MemoryId::from_raw(30);
+
+        let mut m1 = BoundsMap::new();
+        assert_eq!(m1.insert(k3.clone(), 300), None);
+        assert_eq!(m1.insert(k1.clone(), 100), None);
+        assert_eq!(m1.insert(k2.clone(), 200), None);
+        assert_eq!(m1.insert(k2.clone(), 250), Some(200));
+
+        assert_eq!(m1.get(&k1), Some(&100));
+        assert_eq!(m1.get(&k2), Some(&250));
+        assert_eq!(m1.get(&MemoryId::from_raw(15)), None);
+        assert_eq!(m1.get_or_zero(&MemoryId::from_raw(15)), 0);
+
+        m1.update_max(k1.clone(), 50);
+        assert_eq!(m1.get_or_zero(&k1), 100);
+        m1.update_max(k1.clone(), 150);
+        assert_eq!(m1.get_or_zero(&k1), 150);
+
+        let mut m2 = BoundsMap::new();
+        m2.update_max(k1.clone(), 150);
+        m2.update_max(k2.clone(), 250);
+        m2.update_max(k3.clone(), 300);
+        assert_eq!(m1, m2);
+    }
+
+    #[test]
+    fn test_memory_id_ordering_namespaces_and_parents() {
+        let hardcoded = MemoryId::from_raw(100);
+        let generated = MemoryId::from_generated(0);
+        let mut vctx =
+            VerificationContext::new(CoreCallingContext::default(), false, vec![], vec![]);
+        let verification = vctx.next_id();
+
+        assert!(Namespace::Hardcoded < Namespace::Generated);
+        assert!(Namespace::Generated < Namespace::Verification);
+        assert!(hardcoded < generated);
+        assert!(generated < verification);
+
+        let p1 = MemoryId::from_raw(1);
+        let p2 = MemoryId::from_raw(2);
+        let base = MemoryId::from_raw(5);
+        let with_p1 = base.prepended(p1.clone());
+        let with_p2 = base.prepended(p2.clone());
+        let with_p1_p2 = with_p1.prepended(p2);
+
+        assert!(base < with_p1);
+        assert!(with_p1 < with_p2);
+        assert!(with_p1 < with_p1_p2);
+        assert_eq!(base.cmp(&base.clone()), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_type_constraint_infeasible_lt_gt_bounds() {
+        let mut ctx = ComputationContext::default();
+
+        // `0 < 0` and `u64::MAX < 5` are infeasible; `Type::constraint` must return the original
+        // types without panicking or inverting `U64Range` bounds.
+        let (l1, r1) =
+            Type::constraint(&mut ctx, JumpType::Lt, JumpWidth::W64, Type::from(0), Type::from(0))
+                .expect("infeasible 0 < 0 must not error");
+        assert_eq!((l1, r1), (Type::from(0), Type::from(0)));
+
+        let (l2, r2) = Type::constraint(
+            &mut ctx,
+            JumpType::Lt,
+            JumpWidth::W64,
+            Type::from(u64::MAX),
+            Type::from(5),
+        )
+        .expect("infeasible u64::MAX < 5 must not error");
+        assert_eq!((l2, r2), (Type::from(u64::MAX), Type::from(5)));
+
+        let (l3, r3) =
+            Type::constraint(&mut ctx, JumpType::Gt, JumpWidth::W64, Type::from(0), Type::from(0))
+                .expect("infeasible 0 > 0 must not error");
+        assert_eq!((l3, r3), (Type::from(0), Type::from(0)));
+
+        let (l4, r4) =
+            Type::constraint(&mut ctx, JumpType::Le, JumpWidth::W64, Type::from(10), Type::from(5))
+                .expect("infeasible 10 <= 5 must not error");
+        assert_eq!((l4, r4), (Type::from(10), Type::from(5)));
+
+        // When `lhs.min() < rhs.max()` holds (`2 < 5`), but `new_range_lhs = [2, 4]` contains no
+        // integer compatible with `(value = 0, unknown_mask = 0b1001)` (`{0, 1, 8, 9}`),
+        // `Type::constraint` must preserve the original types instead of producing an inverted
+        // `U64Range`.
+        let masked = Type::ScalarValue(ScalarValueData::new(0, 0b1001, 0, U64Range::new(2, 9)));
+        let (l5, r5) =
+            Type::constraint(&mut ctx, JumpType::Lt, JumpWidth::W64, masked.clone(), Type::from(5))
+                .expect("masked-infeasible < 5 must not error");
+        assert_eq!((l5, r5), (masked, Type::from(5)));
+    }
+
+    #[test]
+    fn test_verify_program_core_smoke() {
+        use crate::api::{BPF_ALU64, BPF_EXIT, BPF_JMP, BPF_K, BPF_MOV};
+
+        let code = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let verified = verify_program_core(
+            code.clone(),
+            CoreCallingContext::default(),
+            &mut NullCoreVerifierLogger,
+        )
+        .expect("pure verify_program_core must accept valid program");
+        assert_eq!(verified.code(), code.as_slice());
+        assert!(verified.maps().is_empty());
+
+        let too_many_args = CoreCallingContext {
+            args: vec![Type::UNKNOWN_SCALAR; usize::from(ARGUMENT_COUNT) + 1],
+            ..Default::default()
+        };
+        let err = verify_program_core(code, too_many_args, &mut NullCoreVerifierLogger)
+            .expect_err("more than ARGUMENT_COUNT args must be rejected");
+        assert_eq!(
+            err,
+            VerifierError {
+                kind: VerifierErrorKind::InvalidRegister(ARGUMENT_COUNT + 1),
+                pc: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_stack_partial_cmp_masks_and_slots() {
+        let empty1 = Stack::default();
+        let empty2 = Stack::default();
+        assert_eq!(empty1.partial_cmp(&empty2), Some(Ordering::Equal));
+
+        let mut s_exact = Stack::default();
+        s_exact.set(2, Type::from(5));
+        s_exact.set(10, Type::from(9));
+        assert_eq!(s_exact.partial_cmp(&empty1), Some(Ordering::Less));
+        assert_eq!(empty1.partial_cmp(&s_exact), Some(Ordering::Greater));
+
+        let mut s_wider = Stack::default();
+        s_wider.set(2, Type::UNKNOWN_SCALAR);
+        s_wider.set(10, Type::from(9));
+        assert_eq!(s_exact.partial_cmp(&s_wider), Some(Ordering::Less));
+        assert_eq!(s_wider.partial_cmp(&s_exact), Some(Ordering::Greater));
+
+        let mut s_subset = Stack::default();
+        s_subset.set(10, Type::UNKNOWN_SCALAR);
+        assert_eq!(s_exact.partial_cmp(&s_subset), Some(Ordering::Less));
+        assert_eq!(s_subset.partial_cmp(&s_exact), Some(Ordering::Greater));
+
+        let mut s_disjoint = Stack::default();
+        s_disjoint.set(5, Type::from(5));
+        assert_eq!(s_exact.partial_cmp(&s_disjoint), None);
+    }
+
+    #[test]
+    fn test_terminating_contexts_insert_antichain() {
+        let mut tc = TerminatingContexts::default();
+
+        let mut c_exact_1 = ComputationContext::default();
+        c_exact_1.registers[1] = Type::from(1);
+        tc.insert(c_exact_1.clone(), DataDependencies::default());
+        assert_eq!(tc.contexts.len(), 1);
+
+        // Inserting an incomparable state appends without removing `c_exact_1`.
+        let mut c_exact_2 = ComputationContext::default();
+        c_exact_2.registers[1] = Type::from(2);
+        tc.insert(c_exact_2.clone(), DataDependencies::default());
+        assert_eq!(tc.contexts.len(), 2);
+
+        // Re-inserting a dominated state is a no-op.
+        tc.insert(c_exact_1, DataDependencies::default());
+        assert_eq!(tc.contexts.len(), 2);
+
+        // Inserting a strictly wider state (`UNKNOWN_SCALAR`) replaces both smaller states.
+        let mut c_wider = ComputationContext::default();
+        c_wider.registers[1] = Type::UNKNOWN_SCALAR;
+        tc.insert(c_wider, DataDependencies::default());
+        assert_eq!(tc.contexts.len(), 1);
     }
 }

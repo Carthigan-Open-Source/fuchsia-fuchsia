@@ -16,8 +16,8 @@ use bstr::ByteSlice;
 use ebpf::{
     BPF_A, BPF_ABS, BPF_ALU, BPF_IMM, BPF_IND, BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP,
     BPF_JSET, BPF_K, BPF_LD, BPF_MOD, BPF_RET, BPF_SRC_MASK, BPF_ST, BPF_SUB_OP_MASK, BPF_W,
-    BpfProgramContext, CbpfConfig, EbpfProgram, MemoryId, NoMap, PointerOrigin, ProgramArgument,
-    Type, bpf_addressing_mode, bpf_class, bpf_op, bpf_size, convert_and_link_cbpf,
+    BpfProgramContext, CbpfConfig, EbpfProgram, NoMap, PointerOrigin, ProgramArgument, Type,
+    bpf_addressing_mode, bpf_class, bpf_op, bpf_size, convert_and_link_cbpf, new_memory_id,
 };
 use ebpf_api::SECCOMP_CBPF_CONFIG;
 use linux_uapi::AUDIT_SECCOMP;
@@ -256,7 +256,7 @@ impl BpfProgramContext for SeccompFilter {
 ebpf::empty_static_helper_set!(SeccompFilter);
 
 static SECCOMP_DATA_TYPE: LazyLock<Type> = LazyLock::new(|| Type::PtrToMemory {
-    id: MemoryId::new(),
+    id: new_memory_id(),
     offset: 0.into(),
     buffer_size: 0,
     origin: PointerOrigin::KernelReadOnly,

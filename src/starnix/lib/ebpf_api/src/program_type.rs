@@ -5,7 +5,7 @@
 use ebpf::{
     CallingContext, CbpfConfig, CbpfLenInstruction, FieldDescriptor, FieldType,
     FunctionSignatureBuilder, HelperDefinition, MapSchema, MapTypeFilter, MemoryId,
-    MemoryParameterSize, PointerOrigin, StructDescriptor, Type,
+    MemoryParameterSize, PointerOrigin, StructDescriptor, Type, new_memory_id,
 };
 use fidl_fuchsia_ebpf as febpf;
 use linux_uapi::{
@@ -78,7 +78,7 @@ use linux_uapi::{
 };
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 #[derive(Clone, Default, Debug)]
@@ -112,7 +112,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
+                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES.to_vec()),
                                 must_be_writable: false,
                             },
                             Type::MapKeyParameter { map_ptr_index: 0 },
@@ -133,7 +133,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
+                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES.to_vec()),
                                 must_be_writable: true,
                             },
                             Type::MapKeyParameter { map_ptr_index: 0 },
@@ -154,7 +154,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES),
+                                filter: MapTypeFilter::DenyList(SPECIAL_MAP_TYPES.to_vec()),
                                 must_be_writable: true,
                             },
                             Type::MapKeyParameter { map_ptr_index: 0 },
@@ -317,7 +317,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::AllowList(&[
+                                filter: MapTypeFilter::AllowList(vec![
                                     bpf_map_type_BPF_MAP_TYPE_RINGBUF,
                                 ]),
                                 must_be_writable: true,
@@ -644,7 +644,7 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     signature: FunctionSignatureBuilder {
                         args: vec![
                             Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::AllowList(&[
+                                filter: MapTypeFilter::AllowList(vec![
                                     bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                 ]),
                                 must_be_writable: false,
@@ -1070,7 +1070,7 @@ fn nullable_ptr_to_mem_field<T: IntoBytes>(offset: usize, id: MemoryId) -> Field
 }
 
 fn ptr_to_struct_type(id: MemoryId, fields: Vec<FieldDescriptor>) -> Type {
-    Type::PtrToStruct { id, offset: 0.into(), descriptor: Arc::new(StructDescriptor { fields }) }
+    Type::PtrToStruct { id, offset: 0.into(), descriptor: Box::new(StructDescriptor { fields }) }
 }
 
 fn ptr_to_mem_type<T: IntoBytes>(id: MemoryId) -> Type {
@@ -1082,11 +1082,11 @@ fn ptr_to_mem_type<T: IntoBytes>(id: MemoryId) -> Type {
     }
 }
 
-static RING_BUFFER_RESERVATION: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
+static RING_BUFFER_RESERVATION: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
 
 // Id for the value returned from `bpf_sk_lookup_xxx` helpers. It has to be
 // released by calling `bpf_sk_release`.
-static RELEASABLE_BPF_SOCK_PTR: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
+static RELEASABLE_BPF_SOCK_PTR: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
 
 pub static SK_BUF_ID: MemoryId = StructId::SkBuff.as_memory_id();
 
@@ -1113,7 +1113,7 @@ pub static SOCKET_FILTER_ARGS: LazyLock<Vec<Type>> =
 /// Type for the `__sk_buff` passed to `BPF_PROG_TYPE_SCHED_CLS` and
 /// `BPF_PROG_TYPE_SCHED_ACT` programs.
 pub static SCHED_ARG_TYPE: LazyLock<Type> = LazyLock::new(|| {
-    let data_id = MemoryId::new();
+    let data_id = new_memory_id();
     ptr_to_struct_type(
         SK_BUF_ID.clone(),
         vec![
@@ -1138,7 +1138,7 @@ pub static SCHED_ARGS: LazyLock<Vec<Type>> = LazyLock::new(|| vec![SCHED_ARG_TYP
 
 /// Type for the `__sk_buff` passed to `BPF_PROG_TYPE_CGROUP_SKB` programs.
 pub static CGROUP_SKB_SK_BUF_TYPE: LazyLock<Type> = LazyLock::new(|| {
-    let data_id = MemoryId::new();
+    let data_id = new_memory_id();
     assert!(offset_of!(__sk_buff, __bindgen_anon_2) == 168);
     ptr_to_struct_type(
         SK_BUF_ID.clone(),
@@ -1171,7 +1171,7 @@ pub static CGROUP_SKB_ARGS: LazyLock<Vec<Type>> =
 
 static XDP_MD_ID: MemoryId = StructId::XdpMd.as_memory_id();
 static XDP_MD_TYPE: LazyLock<Type> = LazyLock::new(|| {
-    let data_id = MemoryId::new();
+    let data_id = new_memory_id();
 
     ptr_to_struct_type(
         XDP_MD_ID.clone(),
@@ -1199,7 +1199,7 @@ pub static BPF_SOCK_ARGS: LazyLock<Vec<Type>> = LazyLock::new(|| vec![BPF_SOCK_T
 
 pub static BPF_SOCKOPT_ID: MemoryId = StructId::BpfSockOpt.as_memory_id();
 pub static BPF_SOCKOPT_TYPE: LazyLock<Type> = LazyLock::new(|| {
-    let optval_id = MemoryId::new();
+    let optval_id = new_memory_id();
     ptr_to_struct_type(
         BPF_SOCKOPT_ID.clone(),
         vec![
@@ -1323,11 +1323,11 @@ struct RawTraceEvent {
     args: [u64; 2],
 }
 
-static BPF_TRACEPOINT_ID: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
+static BPF_TRACEPOINT_ID: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
 static BPF_TRACEPOINT_ARGS: LazyLock<Vec<Type>> =
     LazyLock::new(|| vec![ptr_to_mem_type::<TraceEvent>(BPF_TRACEPOINT_ID.clone())]);
 
-static BPF_RAW_TRACEPOINT_ID: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
+static BPF_RAW_TRACEPOINT_ID: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
 static BPF_RAW_TRACEPOINT_ARGS: LazyLock<Vec<Type>> =
     LazyLock::new(|| vec![ptr_to_mem_type::<RawTraceEvent>(BPF_RAW_TRACEPOINT_ID.clone())]);
 

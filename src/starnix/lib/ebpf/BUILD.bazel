@@ -43,7 +43,6 @@ rustc_library(
     ],
     deps = [
         "//src/starnix/lib/linux_uapi",
-        "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",

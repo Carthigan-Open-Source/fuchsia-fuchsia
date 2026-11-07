@@ -603,7 +603,7 @@ pub fn convert_and_link_cbpf<C: BpfProgramContext + StaticHelperSet>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryId, NoMap, PointerOrigin, empty_static_helper_set};
+    use crate::{NoMap, PointerOrigin, empty_static_helper_set, new_memory_id};
     use linux_uapi::{
         AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SECCOMP_RET_ALLOW, SECCOMP_RET_TRAP, seccomp_data,
         sock_filter,
@@ -816,7 +816,7 @@ mod tests {
     empty_static_helper_set!(TestProgramContext);
 
     static SECCOMP_DATA_TYPE: LazyLock<Type> = LazyLock::new(|| Type::PtrToMemory {
-        id: MemoryId::new(),
+        id: new_memory_id(),
         offset: 0.into(),
         buffer_size: 0,
         origin: PointerOrigin::KernelReadOnly,
@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     static VARIABLE_LENGTH_PACKET_TYPE: LazyLock<Type> = LazyLock::new(|| Type::PtrToMemory {
-        id: MemoryId::new(),
+        id: new_memory_id(),
         offset: 0.into(),
         buffer_size: size_of::<VariableLengthPacket>() as u64,
         origin: PointerOrigin::KernelReadOnly,

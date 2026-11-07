@@ -19,14 +19,14 @@ pub mod test {
         FromBpfValue, FunctionSignatureBuilder, HelperDefinition, MapFlags, MapReference,
         MapSchema, MapTypeFilter, MemoryId, MemoryParameterSize, NullVerifierLogger, Packet,
         PointerOrigin, ProgramArgument, StructDescriptor, Type, link_program_dynamic,
-        static_helper_set, verify_program,
+        new_memory_id, static_helper_set, verify_program,
     };
     use pest::Parser;
     use pest::iterators::Pair;
     use pest_derive::Parser;
     use std::collections::HashMap;
     use std::str::FromStr;
-    use std::sync::{Arc, LazyLock};
+    use std::sync::LazyLock;
     use test_case::test_case;
 
     #[derive(Parser)]
@@ -597,7 +597,7 @@ RAW = { "-- raw" ~ EOL ~
         }
     }
 
-    static TEST_ARG_MEMORY_ID: LazyLock<MemoryId> = LazyLock::new(|| MemoryId::new());
+    static TEST_ARG_MEMORY_ID: LazyLock<MemoryId> = LazyLock::new(|| new_memory_id());
 
     impl ProgramArgument for TestBuffer {
         fn get_type() -> &'static Type {
@@ -687,11 +687,11 @@ RAW = { "-- raw" ~ EOL ~
         HELPER_DEFS.iter().map(|(def, impl_)| (def.index, impl_.clone())).collect()
     );
 
-    static MALLOC_ID: LazyLock<MemoryId> = LazyLock::new(|| MemoryId::new());
-    static TEST_STRUCT_ID: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
-    static TEST_ARRAY_ID: LazyLock<MemoryId> = LazyLock::new(MemoryId::new);
-    static TEST_STRUCT_DESCRIPTOR: LazyLock<Arc<StructDescriptor>> = LazyLock::new(|| {
-        Arc::new(StructDescriptor {
+    static MALLOC_ID: LazyLock<MemoryId> = LazyLock::new(|| new_memory_id());
+    static TEST_STRUCT_ID: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
+    static TEST_ARRAY_ID: LazyLock<MemoryId> = LazyLock::new(new_memory_id);
+    static TEST_STRUCT_DESCRIPTOR: LazyLock<Box<StructDescriptor>> = LazyLock::new(|| {
+        Box::new(StructDescriptor {
             fields: vec![
                 FieldDescriptor {
                     offset: std::mem::offset_of!(TestStruct, data),
@@ -901,7 +901,7 @@ RAW = { "-- raw" ~ EOL ~
                         name: "maps_sk_storage_get",
                         signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::AllowList(&[
+                                filter: MapTypeFilter::AllowList(vec![
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                 ]),
                                 must_be_writable: false,
@@ -919,7 +919,7 @@ RAW = { "-- raw" ~ EOL ~
                         name: "map_lookup",
                         signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::DenyList(&[
+                                filter: MapTypeFilter::DenyList(vec![
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                 ]),
                                 must_be_writable: false,
@@ -937,7 +937,7 @@ RAW = { "-- raw" ~ EOL ~
                         name: "map_update",
                         signature: FunctionSignatureBuilder {
                             args: vec![Type::ConstPtrToMapParameter {
-                                filter: MapTypeFilter::DenyList(&[
+                                filter: MapTypeFilter::DenyList(vec![
                                     linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                 ]),
                                 must_be_writable: true,
@@ -956,7 +956,7 @@ RAW = { "-- raw" ~ EOL ~
                         signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
-                                    filter: MapTypeFilter::DenyList(&[
+                                    filter: MapTypeFilter::DenyList(vec![
                                         linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                     ]),
                                     must_be_writable: false,
@@ -979,7 +979,7 @@ RAW = { "-- raw" ~ EOL ~
                         signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
-                                    filter: MapTypeFilter::DenyList(&[
+                                    filter: MapTypeFilter::DenyList(vec![
                                         linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                     ]),
                                     must_be_writable: true,
@@ -1001,7 +1001,7 @@ RAW = { "-- raw" ~ EOL ~
                         signature: FunctionSignatureBuilder {
                             args: vec![
                                 Type::ConstPtrToMapParameter {
-                                    filter: MapTypeFilter::DenyList(&[
+                                    filter: MapTypeFilter::DenyList(vec![
                                         linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
                                     ]),
                                     must_be_writable: true,
