@@ -416,7 +416,7 @@ impl From<BpfValue> for () {
 #[derive(Derivative)]
 #[derivative(Clone(bound = ""))]
 pub struct EbpfHelperImpl<C: EbpfProgramContext>(
-    pub  for<'a> fn(
+    pub  for<'a> extern "C" fn(
         &mut C::RunContext<'a>,
         BpfValue,
         BpfValue,
@@ -425,6 +425,12 @@ pub struct EbpfHelperImpl<C: EbpfProgramContext>(
         BpfValue,
     ) -> BpfValue,
 );
+
+impl<C: EbpfProgramContext> std::fmt::Debug for EbpfHelperImpl<C> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+        f.debug_tuple("EbpfHelperImpl").field(&(self.0 as *const ())).finish()
+    }
+}
 
 impl<C: EbpfProgramContext> EbpfHelperImpl<C> {
     pub fn fn_addr(&self) -> u64 {
@@ -435,7 +441,7 @@ impl<C: EbpfProgramContext> EbpfHelperImpl<C> {
 /// Stores set of helpers for an eBPF program. The helpers are stored packed
 /// in a vector for fast access in the interpreter.
 #[derive(Derivative)]
-#[derivative(Clone(bound = ""), Default(bound = ""))]
+#[derivative(Clone(bound = ""), Debug(bound = ""), Default(bound = ""))]
 pub struct HelperSet<C: EbpfProgramContext> {
     helpers: Vec<EbpfHelperImpl<C>>,
 
@@ -869,27 +875,49 @@ pub fn collect_program_linkage<C: EbpfProgramContext + StaticHelperSet>(
     }
 }
 
+#[derive(Debug)]
+enum ProgramBackend {
+    Interpreted(Vec<EbpfInstruction>),
+    #[cfg(target_os = "fuchsia")]
+    Native(crate::jit::ExecutableMemory),
+}
+
 /// An abstraction over an eBPF program and its registered helper functions.
 pub struct EbpfProgram<C: EbpfProgramContext, T: ArgumentTypeChecker<C> = StaticTypeChecker> {
-    pub(crate) code: Vec<EbpfInstruction>,
+    /// Execution backend (interpreter instructions or compiled native code).
+    backend: ProgramBackend,
 
     /// List of references to the maps used by the program. This field is not used directly,
     /// but it's kept here to ensure that the maps outlive the program.
-    #[allow(dead_code)]
-    pub(crate) maps: Vec<C::Map>,
+    _maps: Vec<C::Map>,
 
     type_checker: T,
 }
 
 impl<C: EbpfProgramContext, T: ArgumentTypeChecker<C>> std::fmt::Debug for EbpfProgram<C, T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        f.debug_struct("EbpfProgram").field("code", &self.code).finish()
+        f.debug_struct("EbpfProgram").field("backend", &self.backend).finish()
     }
 }
 
 impl<C: EbpfProgramContext, T: ArgumentTypeChecker<C>> EbpfProgram<C, T> {
-    pub fn code(&self) -> &[EbpfInstruction] {
-        &self.code[..]
+    #[inline(always)]
+    fn execute_backend<'a>(&self, run_context: &mut C::RunContext<'a>, args: &[BpfValue]) -> u64
+    where
+        C: StaticHelperSet,
+    {
+        match &self.backend {
+            ProgramBackend::Interpreted(code) => {
+                execute(&code[..], C::helpers(), run_context, args)
+            }
+            #[cfg(target_os = "fuchsia")]
+            ProgramBackend::Native(native) => {
+                // SAFETY: `native` holds a valid executable mapping compiled for `C` whose maps
+                // and helpers are kept alive by `self._maps` and `C::helpers()`, and `run_context`
+                // and `args` have been validated by the program's `ArgumentTypeChecker`.
+                unsafe { native.execute(run_context as *mut C::RunContext<'a> as *mut (), args) }
+            }
+        }
     }
 }
 
@@ -906,7 +934,7 @@ where
         self.type_checker
             .run_time_check(&arg1, &(), &(), &(), &())
             .expect("Failed argument type check");
-        execute(&self.code[..], C::helpers(), run_context, &[arg1.into()])
+        self.execute_backend(run_context, &[arg1.into()])
     }
 }
 
@@ -924,7 +952,7 @@ where
         self.type_checker
             .run_time_check(&arg1, &arg2, &(), &(), &())
             .expect("Failed argument type check");
-        execute(&self.code[..], C::helpers(), run_context, &[arg1.into(), arg2.into()])
+        self.execute_backend(run_context, &[arg1.into(), arg2.into()])
     }
 }
 
@@ -941,9 +969,7 @@ impl<C: StaticHelperSet, T: ArgumentTypeChecker<C>> EbpfProgram<C, T> {
         self.type_checker
             .run_time_check(&arg1, &arg2, &arg3, &arg4, &arg5)
             .expect("Failed argument type check");
-        execute(
-            &self.code[..],
-            C::helpers(),
+        self.execute_backend(
             run_context,
             &[arg1.into(), arg2.into(), arg3.into(), arg4.into(), arg5.into()],
         )
@@ -1234,6 +1260,44 @@ pub fn link_instructions(
     Ok(code)
 }
 
+#[cfg(target_os = "fuchsia")]
+impl<C: EbpfProgramContext> EbpfProgram<C> {
+    /// Maps a pre-compiled JIT VMO into the current process's root VMAR and returns a runnable
+    /// `EbpfProgram<C>`.
+    ///
+    /// # Safety
+    /// `compiled_vmo` must contain valid, verified, and linked native machine code whose argument
+    /// types match context `C` and `maps`.
+    pub unsafe fn from_compiled_vmo(
+        compiled_vmo: zx::Vmo,
+        maps: Vec<C::Map>,
+    ) -> Result<Self, EbpfError> {
+        // SAFETY: The caller guarantees `compiled_vmo` contains valid, verified, and linked native
+        // machine code matching context `C` and `maps`.
+        unsafe {
+            Self::from_compiled_vmo_with_type_checker(compiled_vmo, maps, StaticTypeChecker())
+        }
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl<C: EbpfProgramContext, T: ArgumentTypeChecker<C>> EbpfProgram<C, T> {
+    /// Maps a pre-compiled JIT VMO into the current process's root VMAR and returns a runnable
+    /// `EbpfProgram<C, T>`.
+    ///
+    /// # Safety
+    /// `compiled_vmo` must contain valid, verified, and linked native machine code for context `C`
+    /// and `maps`, and `type_checker` must enforce the argument types verified for the program.
+    unsafe fn from_compiled_vmo_with_type_checker(
+        compiled_vmo: zx::Vmo,
+        maps: Vec<C::Map>,
+        type_checker: T,
+    ) -> Result<Self, EbpfError> {
+        let native = crate::jit::ExecutableMemory::from_vmo(compiled_vmo)?;
+        Ok(Self { backend: ProgramBackend::Native(native), _maps: maps, type_checker })
+    }
+}
+
 impl<C: EbpfProgramContext> EbpfProgram<C> {
     /// Prepares linked eBPF instructions for execution in the interpreter by updating function
     /// call instructions (`BPF_JMP | BPF_CALL`) to reference helpers by their indices in the
@@ -1271,7 +1335,11 @@ impl<C: EbpfProgramContext> EbpfProgram<C> {
             }
         }
 
-        Ok(Self { code, maps, type_checker: StaticTypeChecker() })
+        Ok(Self {
+            backend: ProgramBackend::Interpreted(code),
+            _maps: maps,
+            type_checker: StaticTypeChecker(),
+        })
     }
 }
 
@@ -1307,9 +1375,9 @@ where
     let code = link_instructions(program, &linkage)?;
 
     // SAFETY: `code` was verified and linked for context `C` and `maps`.
-    let EbpfProgram { code, maps, type_checker: _ } =
+    let EbpfProgram { backend, _maps, type_checker: _ } =
         unsafe { EbpfProgram::<C>::from_linked_instructions(code, maps)? };
-    Ok(EbpfProgram { code, maps, type_checker })
+    Ok(EbpfProgram { backend, _maps, type_checker })
 }
 
 /// Rewrites the code to ensure mapped fields are correctly handled. Returns

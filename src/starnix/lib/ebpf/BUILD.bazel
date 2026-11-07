@@ -19,6 +19,7 @@ rustc_library(
         "src/converter.rs",
         "src/error.rs",
         "src/executor.rs",
+        "src/jit/mod.rs",
         "src/lib.rs",
         "src/maps.rs",
         "src/memio/mod.rs",
@@ -27,6 +28,9 @@ rustc_library(
         "src/verifier.rs",
         "src/visitor.rs",
     ] + select({
+        "@platforms//os:fuchsia": ["src/jit/fuchsia.rs"],
+        "//conditions:default": [],
+    }) + select({
         "@platforms//cpu:x86_64": ["src/memio/x64.rs"],
         "@platforms//cpu:arm64": ["src/memio/arm64.rs"],
         "@platforms//cpu:riscv64": ["src/memio/riscv64.rs"],
@@ -44,7 +48,13 @@ rustc_library(
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx",
+            "//src/lib/fuchsia-runtime",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rustc_test(
@@ -300,8 +310,6 @@ rustc_test(
     ],
     visibility = ["//visibility:private"],
     deps = [
-        "//sdk/rust/zx",
-        "//src/lib/fuchsia-runtime",
         "//src/lib/test_util",
         "//third_party/rust_crates/vendor:libc",
         "//third_party/rust_crates/vendor:pest",

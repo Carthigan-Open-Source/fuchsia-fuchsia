@@ -1166,7 +1166,7 @@ RAW = { "-- raw" ~ EOL ~
         }
     }
 
-    fn gather_bytes(
+    extern "C" fn gather_bytes(
         _context: &mut TestEbpfRunContext,
         a: BpfValue,
         b: BpfValue,
@@ -1182,7 +1182,7 @@ RAW = { "-- raw" ~ EOL ~
         BpfValue::from((a << 32) | (b << 24) | (c << 16) | (d << 8) | e)
     }
 
-    fn memfrob(
+    extern "C" fn memfrob(
         _context: &mut TestEbpfRunContext,
         ptr: BpfValue,
         n: BpfValue,
@@ -1198,7 +1198,7 @@ RAW = { "-- raw" ~ EOL ~
         slice.as_mut_ptr().into()
     }
 
-    fn get_zero(
+    extern "C" fn get_zero(
         _context: &mut TestEbpfRunContext,
         _: BpfValue,
         _: BpfValue,
@@ -1209,7 +1209,7 @@ RAW = { "-- raw" ~ EOL ~
         0.into()
     }
 
-    fn sqrti(
+    extern "C" fn sqrti(
         _context: &mut TestEbpfRunContext,
         v: BpfValue,
         _: BpfValue,
@@ -1220,7 +1220,7 @@ RAW = { "-- raw" ~ EOL ~
         BpfValue::from((u64::from(v) as f64).sqrt() as u64)
     }
 
-    fn strcmp_ext(
+    extern "C" fn strcmp_ext(
         _context: &mut TestEbpfRunContext,
         s1: BpfValue,
         s2: BpfValue,
@@ -1248,7 +1248,7 @@ RAW = { "-- raw" ~ EOL ~
         }
     }
 
-    fn null_or(
+    extern "C" fn null_or(
         _context: &mut TestEbpfRunContext,
         s1: BpfValue,
         _: BpfValue,
@@ -1259,7 +1259,7 @@ RAW = { "-- raw" ~ EOL ~
         s1
     }
 
-    fn read_only(
+    extern "C" fn read_only(
         _context: &mut TestEbpfRunContext,
         s1: BpfValue,
         _: BpfValue,
@@ -1272,7 +1272,7 @@ RAW = { "-- raw" ~ EOL ~
         v1.into()
     }
 
-    fn write_only(
+    extern "C" fn write_only(
         _context: &mut TestEbpfRunContext,
         s1: BpfValue,
         s2: BpfValue,
@@ -1285,7 +1285,7 @@ RAW = { "-- raw" ~ EOL ~
         0.into()
     }
 
-    fn malloc(
+    extern "C" fn malloc(
         _context: &mut TestEbpfRunContext,
         size: BpfValue,
         _: BpfValue,
@@ -1296,7 +1296,7 @@ RAW = { "-- raw" ~ EOL ~
         unsafe { libc::malloc(usize::from(size) as libc::size_t) }.into()
     }
 
-    fn free(
+    extern "C" fn free(
         _context: &mut TestEbpfRunContext,
         ptr: BpfValue,
         _: BpfValue,
@@ -1308,7 +1308,7 @@ RAW = { "-- raw" ~ EOL ~
         0.into()
     }
 
-    fn map_lookup_value(
+    extern "C" fn map_lookup_value(
         context: &mut TestEbpfRunContext,
         _map: BpfValue,
         _key: BpfValue,
@@ -1319,7 +1319,7 @@ RAW = { "-- raw" ~ EOL ~
         (context.map_value.as_mut_ptr() as u64).into()
     }
 
-    fn get_test_struct(
+    extern "C" fn get_test_struct(
         context: &mut TestEbpfRunContext,
         _: BpfValue,
         _: BpfValue,

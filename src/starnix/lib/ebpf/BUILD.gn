@@ -40,6 +40,7 @@ rustc_library("ebpf") {
     "src/converter.rs",
     "src/error.rs",
     "src/executor.rs",
+    "src/jit/mod.rs",
     "src/lib.rs",
     "src/maps.rs",
     "src/memio/mod.rs",
@@ -48,6 +49,9 @@ rustc_library("ebpf") {
     "src/verifier.rs",
     "src/visitor.rs",
   ]
+  if (is_fuchsia) {
+    sources += [ "src/jit/fuchsia.rs" ]
+  }
   if (current_cpu == "x64") {
     sources += [ "src/memio/x64.rs" ]
   } else if (current_cpu == "arm64") {
@@ -59,7 +63,8 @@ rustc_library("ebpf") {
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
-  deps = [
+  deps = []
+  deps += [
     "//src/starnix/lib/linux_uapi",
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:smallvec",
@@ -67,6 +72,12 @@ rustc_library("ebpf") {
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/rust/zx",
+      "//src/lib/fuchsia-runtime",
+    ]
+  }
 }
 
 rustc_test("ebpf_test") {
@@ -77,6 +88,7 @@ rustc_test("ebpf_test") {
     "src/converter.rs",
     "src/error.rs",
     "src/executor.rs",
+    "src/jit/mod.rs",
     "src/lib.rs",
     "src/maps.rs",
     "src/memio/mod.rs",
@@ -85,6 +97,9 @@ rustc_test("ebpf_test") {
     "src/verifier.rs",
     "src/visitor.rs",
   ]
+  if (is_fuchsia) {
+    sources += [ "src/jit/fuchsia.rs" ]
+  }
   if (current_cpu == "x64") {
     sources += [ "src/memio/x64.rs" ]
   } else if (current_cpu == "arm64") {
@@ -95,22 +110,27 @@ rustc_test("ebpf_test") {
   edition = "2024"
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ] +
                     [ "//third_party/rust_crates:pest_derive" ]
-  deps = [
-           "//src/starnix/lib/linux_uapi",
-           "//third_party/rust_crates:byteorder",
-           "//third_party/rust_crates:smallvec",
-           "//third_party/rust_crates:static_assertions",
-           "//third_party/rust_crates:thiserror",
-           "//third_party/rust_crates:zerocopy",
-         ] +
-         [
-           "//sdk/rust/zx",
-           "//src/lib/fuchsia-runtime",
-           "//src/lib/test_util",
-           "//third_party/rust_crates:libc",
-           "//third_party/rust_crates:pest",
-           "//third_party/rust_crates:test-case",
-         ]
+  deps = []
+  deps += [
+    "//src/starnix/lib/linux_uapi",
+    "//third_party/rust_crates:byteorder",
+    "//third_party/rust_crates:smallvec",
+    "//third_party/rust_crates:static_assertions",
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:zerocopy",
+  ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/rust/zx",
+      "//src/lib/fuchsia-runtime",
+    ]
+  }
+  deps += [
+    "//src/lib/test_util",
+    "//third_party/rust_crates:libc",
+    "//third_party/rust_crates:pest",
+    "//third_party/rust_crates:test-case",
+  ]
   inputs = [
     "src/tests/access_with_check.data",
     "src/tests/ashr_fully_unknown_u64_stays_unbounded.data",

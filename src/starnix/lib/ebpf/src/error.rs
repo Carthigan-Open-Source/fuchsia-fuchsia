@@ -464,6 +464,47 @@ impl core::fmt::Display for LinkError {
 
 impl core::error::Error for LinkError {}
 
+/// Specific error kinds reported when JIT-compiling relocated eBPF instructions into target
+/// machine code.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum JitError {
+    Verifier(VerifierErrorKind),
+    UnsupportedArchitecture,
+    InvalidJumpTarget { target_pc: u32, len: usize },
+    BranchDisplacementOutOfRange { offset: usize, displacement: i64 },
+    UnexpectedBranchInstruction { instruction: u32 },
+    CodeBufferOverflow,
+}
+
+impl From<VerifierErrorKind> for JitError {
+    fn from(err: VerifierErrorKind) -> Self {
+        Self::Verifier(err)
+    }
+}
+
+impl core::fmt::Display for JitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Verifier(err) => write!(f, "{err}"),
+            Self::UnsupportedArchitecture => {
+                write!(f, "JIT compilation is not supported on this architecture")
+            }
+            Self::InvalidJumpTarget { target_pc, len } => {
+                write!(f, "Invalid jump target pc {target_pc} (len {len})")
+            }
+            Self::BranchDisplacementOutOfRange { offset, displacement } => {
+                write!(f, "Branch displacement {displacement} at offset {offset} out of range")
+            }
+            Self::UnexpectedBranchInstruction { instruction } => {
+                write!(f, "Unexpected branch instruction for patching: {instruction:#x}")
+            }
+            Self::CodeBufferOverflow => write!(f, "JIT code buffer size overflow"),
+        }
+    }
+}
+
+impl core::error::Error for JitError {}
+
 // ---------------------------------------------------------------------------
 // Host / outer wrappers and `linux_uapi` parity checks
 // ---------------------------------------------------------------------------
@@ -508,6 +549,12 @@ impl From<CbpfError> for EbpfError {
 
 impl From<LinkError> for EbpfError {
     fn from(err: LinkError) -> Self {
+        Self::ProgramLinkError(err.to_string())
+    }
+}
+
+impl From<JitError> for EbpfError {
+    fn from(err: JitError) -> Self {
         Self::ProgramLinkError(err.to_string())
     }
 }

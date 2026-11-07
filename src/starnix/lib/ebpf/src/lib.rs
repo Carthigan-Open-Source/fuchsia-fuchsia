@@ -9,6 +9,7 @@ mod conformance;
 pub mod converter;
 pub mod error;
 mod executor;
+pub mod jit;
 pub mod maps;
 pub mod memio;
 pub mod program;
