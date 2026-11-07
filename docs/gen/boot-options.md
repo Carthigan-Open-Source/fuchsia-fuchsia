@@ -1199,6 +1199,20 @@ are the same under every policy. Deadline threads are not affected.
 
 TODO(https://fxbug.dev/448195120): Remove once a policy is chosen.
 
+### kernel.scheduler.deadline-wake-affinity=\<bool>
+
+**Default:** `false`
+
+When enabled, a waking deadline thread stays on its last CPU when that CPU can
+admit it and has no other runnable deadline work, even if another CPU is idle.
+A deadline thread preempts fair work immediately, so moving it from a CPU
+running only fair threads to an idle CPU trades cache affinity and an IPI for
+no earlier execution.
+
+When disabled, an idle CPU is preferred.
+
+TODO(https://fxbug.dev/448195120): Remove once enabled by default.
+
 ### kernel.ubsan.action=\[oops | panic\]
 
 **Default:** `panic`
