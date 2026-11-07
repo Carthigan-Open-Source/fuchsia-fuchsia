@@ -8,6 +8,11 @@ load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["sample_tests_golden_events.rsf"],
+    visibility = ["//src/sys/test_manager/tests:__pkg__"],
+)
+
 # We don't have gunit in-tree, so this main function will replace all gunit
 # flags with gtest flags and run the tests using gtest framework.
 fx_cc_library(
