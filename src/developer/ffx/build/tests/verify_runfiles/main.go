@@ -36,23 +36,31 @@ func checkNonEmpty(path string) error {
 }
 
 func main() {
-	gnBridgedSubtools := []string{
+	allSubtools := []string{
 		"ffx-component",
 		"ffx-emu",
 		"ffx-inspect",
 		"ffx-log",
+		"ffx-package",
 		"ffx-product",
 		"ffx-product-bundle",
 		"ffx-repository",
 	}
-	allSubtools := append(append([]string(nil), gnBridgedSubtools...), "ffx-package")
 
 	checks := []struct {
 		prefix   string
 		subtools []string
 	}{
+		// host_test() stages every FuchsiaHostTestDataInfo file in the runtime
+		// directory, regardless of whether the subtool comes from
+		// gn_ffx_test_data() or ffx_tool().
 		{prefix: ".", subtools: allSubtools},
-		{prefix: "verify_runfiles_bin.runfiles/_main", subtools: gnBridgedSubtools},
+		// Only gn_ffx_test_data() also exposes its files as DefaultInfo
+		// runfiles; ffx_tool()'s host_test_data_files() does not. The loop's
+		// host-tools/ffx check (from //src/developer/ffx:test_data, a
+		// gn_ffx_test_data() target) is the whole runfiles check, so that
+		// migrating a subtool to ffx_tool() does not require updating it.
+		{prefix: "verify_runfiles_bin.runfiles/_main"},
 	}
 
 	for _, check := range checks {
