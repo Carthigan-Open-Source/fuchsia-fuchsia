@@ -16,6 +16,7 @@ load(
     "cipd_prebuilt_directory",
     "cipd_prebuilt_file",
 )
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 visibility([
@@ -544,5 +545,40 @@ def font_packages(name = "packages", visibility = None):
     native.filegroup(
         name = name,
         srcs = all_packages,
+        visibility = visibility,
+    )
+
+def font_asset_provider(
+        name,
+        deps = [],
+        public_deps = [],
+        testonly = False,
+        visibility = None):
+    """Declares a build for the font asset provider package.
+
+    Mirrors `font_asset_provider()` in `//src/fonts/build/font_asset_provider.gni`.
+
+    Args:
+        name: Target name.
+        deps: List of `font_collection` targets to be bundled into this asset provider.
+        public_deps: Additional dependencies to bundle into this asset provider.
+        testonly: Standard Bazel meaning.
+        visibility: Standard Bazel meaning.
+    """
+    component_name = "%s.asset-provider.component" % name
+    fx_component(
+        name = component_name,
+        compiled_manifest = "//src/fonts/asset_providers:asset-provider.manifest",
+        deps = deps + public_deps,
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+    )
+
+    fx_package(
+        name = name,
+        archive_name = name,
+        package_name = "asset-provider",
+        components = [":" + component_name],
+        testonly = testonly,
         visibility = visibility,
     )
