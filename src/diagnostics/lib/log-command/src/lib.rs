@@ -598,7 +598,7 @@ define_log_filter_args! {
     pub force_set_severity: bool,
 
     /// EXPERIMENTAL/SUBJECT TO REMOVAL: select the encoding used to retrieve logs from the
-    /// archivist. Options are "json" or "fxt". Default is "json".
+    /// archivist. Options are "json" or "fxt". Default is "fxt".
     #[cfg(target_os = "fuchsia")]
     #[argh(option)]
     pub encoding: Option<LogEncoding>,
@@ -825,7 +825,7 @@ impl LogCommand {
     #[cfg(target_os = "fuchsia")]
     #[must_use]
     pub fn encoding(&self) -> LogEncoding {
-        self.filters.encoding.clone().unwrap_or(LogEncoding::Json)
+        self.filters.encoding.clone().unwrap_or(LogEncoding::Fxt)
     }
 
     /// Returns the log text filter patterns.
@@ -1691,11 +1691,11 @@ ffx log --force-set-severity.
     #[fuchsia::test]
     async fn test_encoding_accessor() {
         let cmd_default = LogCommand::from_args(&["ffx", "log"], &["dump"]).unwrap();
-        assert_eq!(cmd_default.encoding(), LogEncoding::Json);
+        assert_eq!(cmd_default.encoding(), LogEncoding::Fxt);
 
         let cmd_custom =
-            LogCommand::from_args(&["ffx", "log"], &["dump", "--encoding", "fxt"]).unwrap();
-        assert_eq!(cmd_custom.encoding(), LogEncoding::Fxt);
+            LogCommand::from_args(&["ffx", "log"], &["dump", "--encoding", "json"]).unwrap();
+        assert_eq!(cmd_custom.encoding(), LogEncoding::Json);
     }
 
     #[fuchsia::test]
@@ -1959,7 +1959,7 @@ ffx log --force-set-severity.
         #[cfg(target_os = "fuchsia")]
         let cmd = LogCommand::from_args(
             &["log"],
-            &["--severity", "warn", "--clock", "local", "--encoding", "fxt", "dump"],
+            &["--severity", "warn", "--clock", "local", "--encoding", "json", "dump"],
         )
         .unwrap();
 
@@ -1968,7 +1968,7 @@ ffx log --force-set-severity.
         #[cfg(not(target_os = "fuchsia"))]
         assert_eq!(cmd.symbolize(), SymbolizeMode::Off);
         #[cfg(target_os = "fuchsia")]
-        assert_eq!(cmd.encoding(), LogEncoding::Fxt);
+        assert_eq!(cmd.encoding(), LogEncoding::Json);
 
         // Subcommand non-default enum overrides top-level non-default enum
         #[cfg(not(target_os = "fuchsia"))]
@@ -2006,7 +2006,7 @@ ffx log --force-set-severity.
                 "--clock",
                 "utc",
                 "--encoding",
-                "fxt",
+                "json",
             ],
         )
         .unwrap();
@@ -2016,7 +2016,7 @@ ffx log --force-set-severity.
         #[cfg(not(target_os = "fuchsia"))]
         assert_eq!(cmd_override.symbolize(), SymbolizeMode::Classic);
         #[cfg(target_os = "fuchsia")]
-        assert_eq!(cmd_override.encoding(), LogEncoding::Fxt);
+        assert_eq!(cmd_override.encoding(), LogEncoding::Json);
     }
 
     #[test]
