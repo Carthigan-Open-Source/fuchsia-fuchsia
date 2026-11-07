@@ -190,6 +190,26 @@ impl TimerFileInfo {
             .map(|observer| observer.set_timeline_change_interest(value));
         self
     }
+
+    fn timer_spec(&self, now: TargetTime) -> itimerspec {
+        let remaining_time = if self.deadline <= now {
+            if !self.deadline.is_zero() && self.interval > zx::MonotonicDuration::default() {
+                let elapsed_nanos =
+                    now.delta(&self.deadline).expect("timelines must match").into_nanos();
+                let remaining_in_interval = self.interval
+                    - zx::MonotonicDuration::from_nanos(elapsed_nanos % self.interval.into_nanos());
+                timespec_from_duration(remaining_in_interval)
+            } else {
+                timespec_from_duration(zx::MonotonicDuration::default())
+            }
+        } else {
+            timespec_from_duration(
+                *self.deadline.delta(&now).expect("deadline and now come from same timeline"),
+            )
+        };
+
+        itimerspec { it_interval: timespec_from_duration(self.interval), it_value: remaining_time }
+    }
 }
 
 /// A `TimerFile` represents a file created by `timerfd_create`.
@@ -268,20 +288,8 @@ impl TimerFile {
     /// The returned `itimerspec.it_value` contains the amount of time remaining until the
     /// next timer trigger.
     pub fn current_timer_spec(&self) -> itimerspec {
-        let (deadline, interval) = {
-            let guard = self.timer_file_info.lock();
-            (guard.deadline, guard.interval)
-        };
-        let now = self.timeline.now();
-        let remaining_time = if interval == zx::MonotonicDuration::default() && deadline <= now {
-            timespec_from_duration(zx::MonotonicDuration::default())
-        } else {
-            timespec_from_duration(
-                *deadline.delta(&now).expect("deadline and now come from same timeline"),
-            )
-        };
-
-        itimerspec { it_interval: timespec_from_duration(interval), it_value: remaining_time }
+        let guard = self.timer_file_info.lock();
+        guard.timer_spec(self.timeline.now())
     }
 
     /// Sets the `itimerspec` for the timer, which will either update the associated `zx::Timer`'s
@@ -301,7 +309,8 @@ impl TimerFile {
         // it here first unconditionally, then set again below, if the right combination of
         // settings comes along.
         tfi.set_cancel_on_set(false);
-        let old_itimerspec = tfi.deadline.itimerspec(tfi.interval);
+        let now = self.timeline.now();
+        let old_itimerspec = tfi.timer_spec(now);
 
         if timespec_is_zero(timer_spec.it_value) {
             // Sayeth timerfd_settime(2):
@@ -335,10 +344,9 @@ impl TimerFile {
                 self.timeline.target_from_timespec(timer_spec.it_value)?
             } else {
                 // .. otherwise the deadline is computed relative to the current time.
-                self.timeline.now()
-                    + GenericDuration::from(duration_from_timespec::<zx::SyntheticTimeline>(
-                        timer_spec.it_value,
-                    )?)
+                now + GenericDuration::from(duration_from_timespec::<zx::SyntheticTimeline>(
+                    timer_spec.it_value,
+                )?)
             };
             let new_interval = duration_from_timespec(timer_spec.it_interval)?;
 
@@ -773,5 +781,50 @@ mod tests {
             assert!(elapsed >= DEADLINE_DURATION, "timerfd expired early after {elapsed:?}");
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_timer_file_info_timer_spec_boundaries() {
+        let mono = |nanos: i64| TargetTime::Monotonic(zx::MonotonicInstant::from_nanos(nanos));
+        let fields = |spec: itimerspec| {
+            (
+                spec.it_value.tv_sec,
+                spec.it_value.tv_nsec,
+                spec.it_interval.tv_sec,
+                spec.it_interval.tv_nsec,
+            )
+        };
+
+        // Disarmed timer returns {0, 0}.
+        let disarmed =
+            TimerFileInfo::new(Timeline::Monotonic.zero_time(), zx::MonotonicDuration::ZERO);
+        assert_eq!(fields(disarmed.timer_spec(mono(5_000_000_000))), (0, 0, 0, 0));
+
+        // Disarmed timer with non-zero interval still returns it_value = {0, 0}.
+        let disarmed_with_interval = TimerFileInfo::new(
+            Timeline::Monotonic.zero_time(),
+            zx::MonotonicDuration::from_seconds(2),
+        );
+        assert_eq!(fields(disarmed_with_interval.timer_spec(mono(5_000_000_000))), (0, 0, 2, 0));
+
+        // Single-shot timer before, at, and after deadline.
+        let single_shot = TimerFileInfo::new(mono(10_000_000_000), zx::MonotonicDuration::ZERO);
+        assert_eq!(fields(single_shot.timer_spec(mono(3_500_000_000))), (6, 500_000_000, 0, 0));
+        assert_eq!(fields(single_shot.timer_spec(mono(10_000_000_000))), (0, 0, 0, 0));
+        assert_eq!(fields(single_shot.timer_spec(mono(12_000_000_000))), (0, 0, 0, 0));
+
+        // Periodic timer at exact deadline (`now == deadline`) and exact multiples of interval
+        // (`elapsed_nanos == k * interval`) returns full `interval` rather than `{0, 0}`, plus
+        // multi-interval overruns.
+        let periodic =
+            TimerFileInfo::new(mono(10_000_000_000), zx::MonotonicDuration::from_seconds(2));
+        // Before deadline:
+        assert_eq!(fields(periodic.timer_spec(mono(3_500_000_000))), (6, 500_000_000, 2, 0));
+        // Exact deadline (`elapsed_nanos == 0`):
+        assert_eq!(fields(periodic.timer_spec(mono(10_000_000_000))), (2, 0, 2, 0));
+        // Exact multiple of interval (`elapsed_nanos == 3 * interval`):
+        assert_eq!(fields(periodic.timer_spec(mono(16_000_000_000))), (2, 0, 2, 0));
+        // Multi-interval overrun with partial remainder (`elapsed_nanos == 3 * interval + 0.25s`):
+        assert_eq!(fields(periodic.timer_spec(mono(16_250_000_000))), (1, 750_000_000, 2, 0));
     }
 }
