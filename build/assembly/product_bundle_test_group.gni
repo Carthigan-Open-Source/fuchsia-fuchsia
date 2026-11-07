@@ -125,8 +125,6 @@ template("product_bundle_test_group") {
         _allowed_environments = invoker.allowed_environments
       }
       if (defined(invoker.default_environments)) {
-        assert(invoker.default_environments != [],
-               "'default_environments' cannot be empty if provided.")
         _default_environments = invoker.default_environments
         assert(_default_environments + _allowed_environments -
                    _allowed_environments == [],
