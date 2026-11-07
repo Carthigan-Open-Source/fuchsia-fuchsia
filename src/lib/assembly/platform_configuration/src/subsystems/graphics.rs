@@ -107,11 +107,14 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
                     );
                 }
                 builder.platform_bundle("fake_display_stack_host")?;
-                let mut component = builder
-                    .package("fake-display-stack-host")
-                    .component("meta/fake-display-stack-host.cm")?;
-                component.field("active_width_px", values.width)?;
-                component.field("active_height_px", values.height)?;
+                builder.set_config_capability(
+                    "fuchsia.display.testing.ActiveWidthPx",
+                    Config::new(ConfigValueType::Uint32, values.width.into()),
+                )?;
+                builder.set_config_capability(
+                    "fuchsia.display.testing.ActiveHeightPx",
+                    Config::new(ConfigValueType::Uint32, values.height.into()),
+                )?;
             }
             FakeDisplayConfig::OnWithDefaultValues => {
                 if !ui_config.enabled {
@@ -120,6 +123,14 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
                     );
                 }
                 builder.platform_bundle("fake_display_stack_host")?;
+                builder.set_config_capability(
+                    "fuchsia.display.testing.ActiveWidthPx",
+                    Config::new_void(),
+                )?;
+                builder.set_config_capability(
+                    "fuchsia.display.testing.ActiveHeightPx",
+                    Config::new_void(),
+                )?;
             }
 
             // TODO(https://fxbug.dev/543145106): Remove BoardFeature::FakeDisplay and force product configs
@@ -129,6 +140,14 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
                     && ui_config.enabled
                 {
                     builder.platform_bundle("fake_display_stack_host")?;
+                    builder.set_config_capability(
+                        "fuchsia.display.testing.ActiveWidthPx",
+                        Config::new_void(),
+                    )?;
+                    builder.set_config_capability(
+                        "fuchsia.display.testing.ActiveHeightPx",
+                        Config::new_void(),
+                    )?;
                 }
             }
         }
@@ -562,20 +581,13 @@ mod tests {
         )
         .unwrap();
         let config = builder.build();
-        let component_config = config
-            .package_configs
-            .get("fake-display-stack-host")
-            .unwrap()
-            .components
-            .get("meta/fake-display-stack-host.cm")
-            .unwrap();
         assert_eq!(
-            component_config.fields.get("active_width_px").unwrap(),
-            &serde_json::json!(1080)
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveWidthPx"),
+            Some(&Config::new(ConfigValueType::Uint32, 1080.into()))
         );
         assert_eq!(
-            component_config.fields.get("active_height_px").unwrap(),
-            &serde_json::json!(2410)
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveHeightPx"),
+            Some(&Config::new(ConfigValueType::Uint32, 2410.into()))
         );
     }
 
@@ -608,20 +620,13 @@ mod tests {
         .unwrap();
         let config = builder.build();
         assert!(config.bundles.contains("fake_display_stack_host"));
-        let component_config = config
-            .package_configs
-            .get("fake-display-stack-host")
-            .unwrap()
-            .components
-            .get("meta/fake-display-stack-host.cm")
-            .unwrap();
         assert_eq!(
-            component_config.fields.get("active_width_px").unwrap(),
-            &serde_json::json!(1080)
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveWidthPx"),
+            Some(&Config::new(ConfigValueType::Uint32, 1080.into()))
         );
         assert_eq!(
-            component_config.fields.get("active_height_px").unwrap(),
-            &serde_json::json!(2410)
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveHeightPx"),
+            Some(&Config::new(ConfigValueType::Uint32, 2410.into()))
         );
     }
 
@@ -647,7 +652,14 @@ mod tests {
         .unwrap();
         let config = builder.build();
         assert!(config.bundles.contains("fake_display_stack_host"));
-        assert!(!config.package_configs.contains_key("fake-display-stack-host"));
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveWidthPx"),
+            Some(&Config::new_void())
+        );
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveHeightPx"),
+            Some(&Config::new_void())
+        );
     }
 
     #[test]
@@ -670,7 +682,14 @@ mod tests {
         .unwrap();
         let config = builder.build();
         assert!(config.bundles.contains("fake_display_stack_host"));
-        assert!(!config.package_configs.contains_key("fake-display-stack-host"));
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveWidthPx"),
+            Some(&Config::new_void())
+        );
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.display.testing.ActiveHeightPx"),
+            Some(&Config::new_void())
+        );
     }
 
     #[test]

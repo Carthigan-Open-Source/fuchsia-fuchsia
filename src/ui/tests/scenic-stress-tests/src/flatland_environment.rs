@@ -118,9 +118,6 @@ impl FlatlandEnvironment {
             .await
             .unwrap();
 
-        // Set up fake-display-stack-host's config.
-        builder.init_mutable_config_from_package(&fake_display_stack_host).await.unwrap();
-
         let realm_instance = Arc::new(builder.build().await.expect("Failed to create realm"));
         Self { args, realm_instance }
     }

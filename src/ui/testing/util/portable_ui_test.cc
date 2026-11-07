@@ -91,23 +91,48 @@ void PortableUITest::SetUpRealmBase() {
       .targets = {ParentRef{}}});
 
   // Configure test-ui-stack.
-  realm_builder_.InitMutableConfigFromPackage(kTestUIStack);
-  realm_builder_.SetConfigValue(kTestUIStack, "display_rotation",
-                                ConfigValue::Uint32(display_rotation()));
-
   FX_CHECK((display_width_px() == 0) == (display_height_px() == 0))
       << "display_width_px() and display_height_px() must be either both zero or both non-zero.";
-  realm_builder_.SetConfigValue(kTestUIStack, "display_width_px",
-                                ConfigValue::Uint32(display_width_px()));
-  realm_builder_.SetConfigValue(kTestUIStack, "display_height_px",
-                                ConfigValue::Uint32(display_height_px()));
-  realm_builder_.SetConfigValue(kTestUIStack, "display_refresh_rate_millihertz",
-                                ConfigValue::Uint32(display_refresh_rate_millihertz()));
 
-  realm_builder_.SetConfigValue(kTestUIStack, "device_pixel_ratio",
-                                ConfigValue(std::to_string(device_pixel_ratio())));
-  realm_builder_.SetConfigValue(kTestUIStack, "suspend_enabled",
-                                ConfigValue::Bool(suspend_enabled()));
+  std::vector<component_testing::ConfigCapability> configurations;
+  configurations.push_back({
+      .name = "fuchsia.ui.test.DisplayRotation",
+      .value = ConfigValue::Uint32(display_rotation()),
+  });
+  configurations.push_back({
+      .name = "fuchsia.ui.test.DisplayWidthPx",
+      .value = ConfigValue::Uint32(display_width_px()),
+  });
+  configurations.push_back({
+      .name = "fuchsia.ui.test.DisplayHeightPx",
+      .value = ConfigValue::Uint32(display_height_px()),
+  });
+  configurations.push_back({
+      .name = "fuchsia.ui.test.DisplayRefreshRateMillihertz",
+      .value = ConfigValue::Uint32(display_refresh_rate_millihertz()),
+  });
+  configurations.push_back({
+      .name = "fuchsia.ui.test.DevicePixelRatio",
+      .value = ConfigValue(std::to_string(device_pixel_ratio())),
+  });
+  configurations.push_back({
+      .name = "fuchsia.ui.test.SuspendEnabled",
+      .value = ConfigValue::Bool(suspend_enabled()),
+  });
+  realm_builder_.AddConfiguration(std::move(configurations));
+  realm_builder_.AddRoute(Route{
+      .capabilities =
+          {
+              component_testing::Config{.name = "fuchsia.ui.test.DisplayRotation"},
+              component_testing::Config{.name = "fuchsia.ui.test.DisplayWidthPx"},
+              component_testing::Config{.name = "fuchsia.ui.test.DisplayHeightPx"},
+              component_testing::Config{.name = "fuchsia.ui.test.DisplayRefreshRateMillihertz"},
+              component_testing::Config{.name = "fuchsia.ui.test.DevicePixelRatio"},
+              component_testing::Config{.name = "fuchsia.ui.test.SuspendEnabled"},
+          },
+      .source = component_testing::SelfRef{},
+      .targets = {kTestUIStackRef},
+  });
 }
 
 void PortableUITest::SetUp() {

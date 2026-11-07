@@ -78,12 +78,8 @@ fuchsia_test_package("virtual-keyboard-test") {
     "//src/fonts:font_provider_hermetic_for_test",
     "//src/memory/pressure_signaler:component",
     "//src/testing/fidl/intl_property_manager:intl_property_manager_component",
-    "//src/ui/tests/integration_input_tests/virtual-keyboard/web-virtual-keyboard-client:component",
-
-    # Include some default config (it doesn't matter which, since we're going to
-    # override it).
-    "//src/ui/testing/test_ui_stack:flatland_scene_manager_config",
     "//src/ui/testing/test_ui_stack:test-ui-stack-component",
+    "//src/ui/tests/integration_input_tests/virtual-keyboard/web-virtual-keyboard-client:component",
   ]
   subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {

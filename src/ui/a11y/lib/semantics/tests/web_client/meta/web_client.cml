@@ -37,6 +37,14 @@
                 "fuchsia.web.ContextProvider",
             ],
         },
+        {
+            config: "fuchsia.ui.a11y.semantics.test.Html",
+            key: "html",
+            type: "string",
+            max_size: 2048,
+            availability: "transitional",
+            default: "",
+        },
     ],
     expose: [
         {
@@ -44,10 +52,4 @@
             from: "self",
         },
     ],
-    config: {
-        html: {
-            type: "string",
-            max_size: 2048,
-        },
-    },
 }

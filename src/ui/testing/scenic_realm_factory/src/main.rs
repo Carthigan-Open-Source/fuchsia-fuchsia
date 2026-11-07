@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use anyhow::Error;
-use cm_rust;
 use fidl_fuchsia_scheduler::RoleManagerMarker;
 use fidl_fuchsia_ui_composition::{
     AllocatorMarker, FlatlandDisplayMarker, FlatlandFactoryMarker, FlatlandMarker,
@@ -213,35 +212,69 @@ async fn assemble_realm(
         .expect("Failed to route capabilities.");
 
     // Set up fake-display-stack-host's config.
-    builder
-        .init_mutable_config_from_package(FAKE_DISPLAY_STACK_HOST)
-        .await
-        .expect("failed to init mutable config for fake display stack host");
     if let Some(dimensions) = display_dimensions {
         builder
-            .set_config_value(FAKE_DISPLAY_STACK_HOST, "active_width_px", dimensions.width.into())
+            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                name: "fuchsia.display.testing.ActiveWidthPx".parse().unwrap(),
+                value: dimensions.width.into(),
+            }))
             .await
             .expect("failed to set width");
         builder
-            .set_config_value(FAKE_DISPLAY_STACK_HOST, "active_height_px", dimensions.height.into())
+            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                name: "fuchsia.display.testing.ActiveHeightPx".parse().unwrap(),
+                value: dimensions.height.into(),
+            }))
             .await
             .expect("failed to set height");
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration("fuchsia.display.testing.ActiveWidthPx"))
+                    .capability(Capability::configuration("fuchsia.display.testing.ActiveHeightPx"))
+                    .from(Ref::self_())
+                    .to(Ref::child(FAKE_DISPLAY_STACK_HOST)),
+            )
+            .await
+            .expect("failed to route display dimensions");
     }
     if let Some(refresh_rate_millihertz) = display_refresh_rate_millihertz {
         builder
-            .set_config_value(
-                FAKE_DISPLAY_STACK_HOST,
-                "refresh_rate_millihertz",
-                refresh_rate_millihertz.into(),
-            )
+            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                name: "fuchsia.display.testing.RefreshRateMillihertz".parse().unwrap(),
+                value: refresh_rate_millihertz.into(),
+            }))
             .await
             .expect("failed to set refresh rate");
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration(
+                        "fuchsia.display.testing.RefreshRateMillihertz",
+                    ))
+                    .from(Ref::self_())
+                    .to(Ref::child(FAKE_DISPLAY_STACK_HOST)),
+            )
+            .await
+            .expect("failed to route refresh rate");
     }
     if let Some(max_layer_count) = display_max_layer_count {
         builder
-            .set_config_value(FAKE_DISPLAY_STACK_HOST, "max_layer_count", max_layer_count.into())
+            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                name: "fuchsia.display.testing.MaxLayerCount".parse().unwrap(),
+                value: max_layer_count.into(),
+            }))
             .await
             .expect("failed to set max layer count");
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration("fuchsia.display.testing.MaxLayerCount"))
+                    .from(Ref::self_())
+                    .to(Ref::child(FAKE_DISPLAY_STACK_HOST)),
+            )
+            .await
+            .expect("failed to route max layer count");
     }
 
     // Create the test realm.

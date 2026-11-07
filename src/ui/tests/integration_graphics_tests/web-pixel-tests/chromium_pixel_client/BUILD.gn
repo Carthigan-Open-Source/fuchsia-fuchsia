@@ -36,18 +36,6 @@ fuchsia_structured_config_cpp_elf_lib("chromium_pixel_client_config") {
   cm_label = ":chromium_pixel_client"
 }
 
-fuchsia_structured_config_values("chromium_pixel_client_default_config") {
-  testonly = true
-  cm_label = ":chromium_pixel_client"
-  values = {
-    html = ""
-
-    # Determines whether Chrome should use vulkan icd provided by fuchsia. When
-    # false, Chrome falls back to swiftshader.
-    use_vulkan = true
-  }
-}
-
 fuchsia_component("chromium_pixel_client_component") {
   testonly = true
   cm_label = ":chromium_pixel_client"

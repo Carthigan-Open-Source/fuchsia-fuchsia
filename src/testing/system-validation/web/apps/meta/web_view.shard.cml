@@ -26,10 +26,4 @@
             from: "self",
         },
     ],
-    config: {
-        javascript_file: {
-            type: "string",
-            max_size: 2048,
-        },
-    },
 }

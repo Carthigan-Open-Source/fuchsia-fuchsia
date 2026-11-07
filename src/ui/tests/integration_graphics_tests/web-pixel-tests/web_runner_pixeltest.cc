@@ -101,10 +101,25 @@ class WebRunnerPixelTest : public ui_testing::PortableUITest,
     }
 
     // Route the html code to the chromium client.
-    realm_builder().InitMutableConfigToEmpty(kWebClient);
-    realm_builder().SetConfigValue(kWebClient, "html", HtmlForTestCase());
-    realm_builder().SetConfigValue(kWebClient, "use_vulkan",
-                                   component_testing::ConfigValue::Bool(use_vulkan()));
+    std::vector<component_testing::ConfigCapability> configurations;
+    configurations.push_back({
+        .name = "fuchsia.ui.test.web.Html",
+        .value = HtmlForTestCase(),
+    });
+    configurations.push_back({
+        .name = "fuchsia.ui.test.web.UseVulkan",
+        .value = component_testing::ConfigValue::Bool(use_vulkan()),
+    });
+    realm_builder().AddConfiguration(std::move(configurations));
+    realm_builder().AddRoute({
+        .capabilities =
+            {
+                component_testing::Config{.name = "fuchsia.ui.test.web.Html"},
+                component_testing::Config{.name = "fuchsia.ui.test.web.UseVulkan"},
+            },
+        .source = component_testing::SelfRef{},
+        .targets = {ChildRef{kWebClient}},
+    });
   }
 
   virtual std::string HtmlForTestCase() = 0;

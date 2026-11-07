@@ -213,8 +213,17 @@ class WebSemanticsTest : public SemanticsIntegrationTestV2 {
 
     FX_LOGS(INFO) << "Override html config";
     // Override "html" config value for web client.
-    realm()->InitMutableConfigToEmpty(kWebView);
-    realm()->SetConfigValue(kWebView, "html", HtmlForTestCase());
+    std::vector<component_testing::ConfigCapability> configurations;
+    configurations.push_back({
+        .name = "fuchsia.ui.a11y.semantics.test.Html",
+        .value = HtmlForTestCase(),
+    });
+    realm()->AddConfiguration(std::move(configurations));
+    realm()->AddRoute({
+        .capabilities = {component_testing::Config{.name = "fuchsia.ui.a11y.semantics.test.Html"}},
+        .source = component_testing::SelfRef(),
+        .targets = {ChildRef{kWebView}},
+    });
 
     FX_LOGS(INFO) << "Overrode html config";
   }

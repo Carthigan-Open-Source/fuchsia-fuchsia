@@ -157,7 +157,6 @@ fuchsia_test_package("web-semantics-test") {
     "//src/memory/pressure_signaler:component",
     "//src/testing/fidl/intl_property_manager:intl_property_manager_component",
     "//src/ui/a11y/lib/semantics/tests/web_client:component",
-    "//src/ui/a11y/lib/semantics/tests/web_client:web_client_default_config",
   ]
   subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
   test_specs = {

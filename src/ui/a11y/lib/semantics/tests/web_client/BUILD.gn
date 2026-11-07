@@ -37,14 +37,6 @@ fuchsia_structured_config_cpp_elf_lib("web_client_config_lib") {
   cm_label = ":web_client_manifest"
 }
 
-fuchsia_structured_config_values("web_client_default_config") {
-  testonly = true
-  cm_label = ":web_client_manifest"
-  values = {
-    html = ""
-  }
-}
-
 fuchsia_component("component") {
   testonly = true
   cm_label = ":web_client_manifest"

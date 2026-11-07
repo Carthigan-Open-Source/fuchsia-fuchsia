@@ -94,6 +94,8 @@
                 "fuchsia.diagnostics.persist.SkipUpdateCheck",
                 "fuchsia.diagnostics.persist.StopOnIdleTimeoutMillis",
                 "fuchsia.diagnostics.sampler.ProjectConfigs",
+                "fuchsia.display.testing.ActiveHeightPx",
+                "fuchsia.display.testing.ActiveWidthPx",
                 "fuchsia.fonts.FontManifest",
                 "fuchsia.fonts.VerboseLogging",
                 "fuchsia.fshost.FxfsBlob",

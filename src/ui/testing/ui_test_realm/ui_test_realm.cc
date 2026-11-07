@@ -353,27 +353,53 @@ void UITestRealm::ConfigureScenic() {
 }
 
 void UITestRealm::ConfigureFakeDisplayStackHost() {
-  realm_builder_.InitMutableConfigFromPackage(kFakeDisplayStackHostName);
-
   FX_CHECK((config_.display_config.active_width_px == 0) ==
            (config_.display_config.active_height_px == 0))
       << "active_width_px or active_height_px must be both zero or both non-zero.";
+
+  std::vector<component_testing::ConfigCapability> configurations;
+  std::vector<component_testing::Capability> capabilities;
+
   if (config_.display_config.active_width_px != 0) {
-    realm_builder_.SetConfigValue(kFakeDisplayStackHostName, "active_width_px",
-                                  ConfigValue::Uint32(config_.display_config.active_width_px));
+    configurations.push_back({
+        .name = "fuchsia.display.testing.ActiveWidthPx",
+        .value = ConfigValue::Uint32(config_.display_config.active_width_px),
+    });
+    capabilities.push_back(
+        component_testing::Config{.name = "fuchsia.display.testing.ActiveWidthPx"});
   }
   if (config_.display_config.active_height_px != 0) {
-    realm_builder_.SetConfigValue(kFakeDisplayStackHostName, "active_height_px",
-                                  ConfigValue::Uint32(config_.display_config.active_height_px));
+    configurations.push_back({
+        .name = "fuchsia.display.testing.ActiveHeightPx",
+        .value = ConfigValue::Uint32(config_.display_config.active_height_px),
+    });
+    capabilities.push_back(
+        component_testing::Config{.name = "fuchsia.display.testing.ActiveHeightPx"});
   }
   if (config_.display_config.refresh_rate_millihertz != 0) {
-    realm_builder_.SetConfigValue(
-        kFakeDisplayStackHostName, "refresh_rate_millihertz",
-        ConfigValue::Uint32(config_.display_config.refresh_rate_millihertz));
+    configurations.push_back({
+        .name = "fuchsia.display.testing.RefreshRateMillihertz",
+        .value = ConfigValue::Uint32(config_.display_config.refresh_rate_millihertz),
+    });
+    capabilities.push_back(
+        component_testing::Config{.name = "fuchsia.display.testing.RefreshRateMillihertz"});
   }
   if (config_.display_config.max_layer_count != 0) {
-    realm_builder_.SetConfigValue(kFakeDisplayStackHostName, "max_layer_count",
-                                  ConfigValue::Uint32(config_.display_config.max_layer_count));
+    configurations.push_back({
+        .name = "fuchsia.display.testing.MaxLayerCount",
+        .value = ConfigValue::Uint32(config_.display_config.max_layer_count),
+    });
+    capabilities.push_back(
+        component_testing::Config{.name = "fuchsia.display.testing.MaxLayerCount"});
+  }
+
+  if (!configurations.empty()) {
+    realm_builder_.AddConfiguration(std::move(configurations));
+    realm_builder_.AddRoute({
+        .capabilities = std::move(capabilities),
+        .source = component_testing::SelfRef{},
+        .targets = {component_testing::ChildRef{kFakeDisplayStackHostName}},
+    });
   }
 }
 

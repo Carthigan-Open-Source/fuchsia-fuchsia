@@ -26,6 +26,21 @@
                 "fuchsia.web.ContextProvider",
             ],
         },
+        {
+            config: "fuchsia.ui.test.web.Html",
+            key: "html",
+            type: "string",
+            max_size: 2048,
+            availability: "transitional",
+            default: "",
+        },
+        {
+            config: "fuchsia.ui.test.web.UseVulkan",
+            key: "use_vulkan",
+            type: "bool",
+            availability: "transitional",
+            default: true,
+        },
     ],
     expose: [
         {
@@ -33,11 +48,4 @@
             from: "self",
         },
     ],
-    config: {
-        html: {
-            type: "string",
-            max_size: 2048,
-        },
-        use_vulkan: { type: "bool" },
-    },
 }
