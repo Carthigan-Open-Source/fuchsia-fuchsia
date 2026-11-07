@@ -282,7 +282,7 @@ impl CoreVerifierLogger for NullCoreVerifierLogger {
 /// The namespace of a `MemoryId`, used to prevent collisions between different
 /// sources of identifiers.
 #[doc(hidden)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug)]
 pub enum Namespace {
     /// For static structure identifiers (e.g., `SkBuff`, `BpfSock`) defined in `program_type.rs`.
     Hardcoded,
@@ -306,6 +306,14 @@ impl Namespace {
     }
 }
 
+impl PartialEq for Namespace {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+impl Eq for Namespace {}
+
 impl PartialOrd for Namespace {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp_ns(*other))
@@ -321,12 +329,37 @@ impl Ord for Namespace {
 /// An identifier for a memory buffer accessible by an ebpf program. The identifiers are built as a
 /// chain of unique identifier so that a buffer can contain multiple pointers to the same type and
 /// the verifier can distinguish between the different instances.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct MemoryId {
     namespace: Namespace,
     id: u64,
     parent: Option<Box<MemoryId>>,
 }
+
+impl Clone for MemoryId {
+    fn clone(&self) -> Self {
+        let parent = match &self.parent {
+            None => None,
+            Some(p) => Some(Box::new((**p).clone())),
+        };
+        Self { namespace: self.namespace, id: self.id, parent }
+    }
+}
+
+impl PartialEq for MemoryId {
+    fn eq(&self, other: &Self) -> bool {
+        if self.namespace != other.namespace || self.id != other.id {
+            return false;
+        }
+        match (&self.parent, &other.parent) {
+            (None, None) => true,
+            (Some(p1), Some(p2)) => (**p1).eq(&**p2),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MemoryId {}
 
 impl PartialOrd for MemoryId {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -422,7 +455,7 @@ impl MemoryId {
 }
 
 /// The type of a field in a struct pointed by `Type::PtrToStruct`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum FieldType {
     /// Read-only scalar value.
     Scalar { size: usize },
@@ -439,6 +472,59 @@ pub enum FieldType {
     /// `PtrToArray` with the same `id`.
     PtrToEndArray { is_32_bit: bool, id: MemoryId },
 }
+
+impl Clone for FieldType {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Scalar { size } => Self::Scalar { size: *size },
+            Self::MutableScalar { size } => Self::MutableScalar { size: *size },
+            Self::PtrToMemory { is_32_bit, id, buffer_size } => Self::PtrToMemory {
+                is_32_bit: *is_32_bit,
+                id: id.clone(),
+                buffer_size: *buffer_size,
+            },
+            Self::NullablePtrToMemory { is_32_bit, id, buffer_size } => Self::NullablePtrToMemory {
+                is_32_bit: *is_32_bit,
+                id: id.clone(),
+                buffer_size: *buffer_size,
+            },
+            Self::PtrToArray { is_32_bit, id } => {
+                Self::PtrToArray { is_32_bit: *is_32_bit, id: id.clone() }
+            }
+            Self::PtrToEndArray { is_32_bit, id } => {
+                Self::PtrToEndArray { is_32_bit: *is_32_bit, id: id.clone() }
+            }
+        }
+    }
+}
+
+impl PartialEq for FieldType {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar { size: s1 }, Self::Scalar { size: s2 }) => *s1 == *s2,
+            (Self::MutableScalar { size: s1 }, Self::MutableScalar { size: s2 }) => *s1 == *s2,
+            (
+                Self::PtrToMemory { is_32_bit: b1, id: id1, buffer_size: sz1 },
+                Self::PtrToMemory { is_32_bit: b2, id: id2, buffer_size: sz2 },
+            ) => *b1 == *b2 && *id1 == *id2 && *sz1 == *sz2,
+            (
+                Self::NullablePtrToMemory { is_32_bit: b1, id: id1, buffer_size: sz1 },
+                Self::NullablePtrToMemory { is_32_bit: b2, id: id2, buffer_size: sz2 },
+            ) => *b1 == *b2 && *id1 == *id2 && *sz1 == *sz2,
+            (
+                Self::PtrToArray { is_32_bit: b1, id: id1 },
+                Self::PtrToArray { is_32_bit: b2, id: id2 },
+            ) => *b1 == *b2 && *id1 == *id2,
+            (
+                Self::PtrToEndArray { is_32_bit: b1, id: id1 },
+                Self::PtrToEndArray { is_32_bit: b2, id: id2 },
+            ) => *b1 == *b2 && *id1 == *id2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FieldType {}
 
 /// Definition of a field in a `Type::PtrToStruct`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,7 +570,7 @@ impl Field {
 }
 
 /// Defines field layout in a struct pointed by `Type::PtrToStruct`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StructDescriptor {
     /// The list of fields.
     pub fields: Vec<FieldDescriptor>,
@@ -496,14 +582,56 @@ impl Default for StructDescriptor {
     }
 }
 
+impl Clone for StructDescriptor {
+    fn clone(&self) -> Self {
+        let mut fields = Vec::new();
+        let mut i = 0;
+        while i < self.fields.len() {
+            fields.push(self.fields[i].clone());
+            i += 1;
+        }
+        Self { fields }
+    }
+}
+
+impl PartialEq for StructDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        if self.fields.len() != other.fields.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.fields.len() {
+            if self.fields[i] != other.fields[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for StructDescriptor {}
+
 impl StructDescriptor {
     /// Return true if `self` is a subtype of `super_struct`.
     pub fn is_subtype(&self, super_struct: &StructDescriptor) -> bool {
         // Check that `super_struct.fields` is a subset of `fields`.
-        for super_field in &super_struct.fields {
-            if !self.fields.iter().any(|f| f == super_field) {
+        let mut i = 0;
+        while i < super_struct.fields.len() {
+            let super_field = &super_struct.fields[i];
+            let mut found = false;
+            let mut j = 0;
+            while j < self.fields.len() {
+                if self.fields[j] == *super_field {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
                 return false;
             }
+            i += 1;
         }
         true
     }
@@ -530,20 +658,30 @@ impl StructDescriptor {
             return None;
         }
         let mut found: Option<&FieldDescriptor> = None;
-        for f in &self.fields {
+        let mut i = 0;
+        while i < self.fields.len() {
+            let f = &self.fields[i];
             let Some(f_end) = f.offset.checked_add(f.size()) else {
+                i += 1;
                 continue;
             };
             if f.offset <= offset && offset < f_end {
                 found = Some(f);
                 break;
             }
+            i += 1;
         }
-        let field_desc = found?;
+        let Some(field_desc) = found else {
+            return None;
+        };
         let is_valid_load = match field_desc.field_type {
             FieldType::Scalar { size } | FieldType::MutableScalar { size } => {
-                let access_end = offset.checked_add(width_bytes)?;
-                let field_end = field_desc.offset.checked_add(size)?;
+                let Some(access_end) = offset.checked_add(width_bytes) else {
+                    return None;
+                };
+                let Some(field_end) = field_desc.offset.checked_add(size) else {
+                    return None;
+                };
                 access_end <= field_end
             }
             FieldType::PtrToMemory { is_32_bit, .. }
@@ -558,13 +696,25 @@ impl StructDescriptor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum MemoryParameterSize {
     /// The memory buffer have the given size.
     Value(u64),
     /// The memory buffer size is given by the parameter in the given index.
     Reference { index: u8 },
 }
+
+impl PartialEq for MemoryParameterSize {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(v1), Self::Value(v2)) => *v1 == *v2,
+            (Self::Reference { index: i1 }, Self::Reference { index: i2 }) => *i1 == *i2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MemoryParameterSize {}
 
 impl MemoryParameterSize {
     fn size(&self, context: &ComputationContext) -> Result<u64, VerifierErrorKind> {
@@ -577,7 +727,10 @@ impl MemoryParameterSize {
                 if reg > ARGUMENT_COUNT {
                     return Err(VerifierErrorKind::InvalidRegister(reg));
                 }
-                let size_type = context.reg(reg)?;
+                let size_type = match context.reg(reg) {
+                    Ok(t) => t,
+                    Err(err) => return Err(err),
+                };
                 match size_type {
                     Type::ScalarValue(data) if data.is_known() => Ok(data.value),
                     _ => Err(VerifierErrorKind::NonConstantBufferSize),
@@ -587,24 +740,80 @@ impl MemoryParameterSize {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum MapTypeFilter {
     AllowList(Vec<EbpfMapType>),
     DenyList(Vec<EbpfMapType>),
 }
 
+fn clone_vec_u32(v: &[EbpfMapType]) -> Vec<EbpfMapType> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+impl Clone for MapTypeFilter {
+    fn clone(&self) -> Self {
+        match self {
+            Self::AllowList(v) => Self::AllowList(clone_vec_u32(v)),
+            Self::DenyList(v) => Self::DenyList(clone_vec_u32(v)),
+        }
+    }
+}
+
+fn slice_eq_u32(a: &[EbpfMapType], b: &[EbpfMapType]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl PartialEq for MapTypeFilter {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::AllowList(a), Self::AllowList(b)) => slice_eq_u32(a, b),
+            (Self::DenyList(a), Self::DenyList(b)) => slice_eq_u32(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MapTypeFilter {}
+
+fn slice_contains_u32(types: &[EbpfMapType], map_type: EbpfMapType) -> bool {
+    let mut i = 0;
+    while i < types.len() {
+        if types[i] == map_type {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl MapTypeFilter {
     pub fn is_allowed(&self, map_type: EbpfMapType) -> bool {
         match self {
-            Self::AllowList(types) => types.contains(&map_type),
-            Self::DenyList(types) => !types.contains(&map_type),
+            Self::AllowList(types) => slice_contains_u32(types, map_type),
+            Self::DenyList(types) => !slice_contains_u32(types, map_type),
         }
     }
 }
 
 /// Indicates the origin and mutability of a memory buffer referenced by
 /// `Type::PtrToMemory`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum PointerOrigin {
     /// A pointer to a value in a read-only eBPF map (`BPF_F_RDONLY_PROG`).
     MapReadOnly,
@@ -618,6 +827,15 @@ pub enum PointerOrigin {
 }
 
 impl PointerOrigin {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::MapReadOnly => 0,
+            Self::MapWritable => 1,
+            Self::KernelReadOnly => 2,
+            Self::KernelWritable => 3,
+        }
+    }
+
     /// Returns true if the memory referenced by this pointer can be written to.
     pub fn is_writable(self) -> bool {
         match self {
@@ -635,6 +853,14 @@ impl PointerOrigin {
     }
 }
 
+impl PartialEq for PointerOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+impl Eq for PointerOrigin {}
+
 // ============================================================================
 // Sorted IdSet and BoundsMap
 // ============================================================================
@@ -642,7 +868,7 @@ impl PointerOrigin {
 /// A sorted set of `MemoryId`s backed by a `Vec` instead of `BTreeSet` so the
 /// core verifier stays within the Charon/Aeneas subset for Lean 4 translation.
 #[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct IdSet {
     entries: Vec<MemoryId>,
 }
@@ -652,6 +878,36 @@ impl Default for IdSet {
         Self::new()
     }
 }
+
+impl Clone for IdSet {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            entries.push(self.entries[i].clone());
+            i += 1;
+        }
+        Self { entries }
+    }
+}
+
+impl PartialEq for IdSet {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i] != other.entries[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for IdSet {}
 
 impl IdSet {
     pub const fn new() -> Self {
@@ -671,12 +927,14 @@ impl IdSet {
     }
 
     pub fn contains(&self, id: &MemoryId) -> bool {
-        for entry in &self.entries {
-            match entry.cmp_id(id) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match self.entries[i].cmp_id(id) {
                 Ordering::Equal => return true,
                 Ordering::Greater => return false,
                 Ordering::Less => {}
             }
+            i += 1;
         }
         false
     }
@@ -692,12 +950,15 @@ impl IdSet {
             i += 1;
         }
         let mut new_entries = Vec::new();
-        for pos in 0..i {
+        let mut pos = 0;
+        while pos < i {
             new_entries.push(self.entries[pos].clone());
+            pos += 1;
         }
         new_entries.push(id);
-        for pos in i..self.entries.len() {
+        while pos < self.entries.len() {
             new_entries.push(self.entries[pos].clone());
+            pos += 1;
         }
         self.entries = new_entries;
         true
@@ -721,11 +982,15 @@ impl IdSet {
             return false;
         }
         let mut new_entries = Vec::new();
-        for pos in 0..i {
+        let mut pos = 0;
+        while pos < i {
             new_entries.push(self.entries[pos].clone());
+            pos += 1;
         }
-        for pos in i + 1..self.entries.len() {
+        pos = i + 1;
+        while pos < self.entries.len() {
             new_entries.push(self.entries[pos].clone());
+            pos += 1;
         }
         self.entries = new_entries;
         true
@@ -736,7 +1001,7 @@ impl IdSet {
 /// of `BTreeMap` so the core verifier stays within the Charon/Aeneas subset for
 /// Lean 4 translation.
 #[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct BoundsMap {
     entries: Vec<(MemoryId, u64)>,
 }
@@ -746,6 +1011,36 @@ impl Default for BoundsMap {
         Self::new()
     }
 }
+
+impl Clone for BoundsMap {
+    fn clone(&self) -> Self {
+        let mut entries = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            entries.push((self.entries[i].0.clone(), self.entries[i].1));
+            i += 1;
+        }
+        Self { entries }
+    }
+}
+
+impl PartialEq for BoundsMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0 != other.entries[i].0 || self.entries[i].1 != other.entries[i].1 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for BoundsMap {}
 
 impl BoundsMap {
     pub const fn new() -> Self {
@@ -765,12 +1060,14 @@ impl BoundsMap {
     }
 
     pub fn get(&self, id: &MemoryId) -> Option<&u64> {
-        for i in 0..self.entries.len() {
+        let mut i = 0;
+        while i < self.entries.len() {
             match self.entries[i].0.cmp_id(id) {
                 Ordering::Equal => return Some(&self.entries[i].1),
                 Ordering::Greater => return None,
                 Ordering::Less => {}
             }
+            i += 1;
         }
         None
     }
@@ -797,12 +1094,15 @@ impl BoundsMap {
             i += 1;
         }
         let mut new_entries = Vec::new();
-        for pos in 0..i {
+        let mut pos = 0;
+        while pos < i {
             new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+            pos += 1;
         }
         new_entries.push((id, val));
-        for pos in i..self.entries.len() {
+        while pos < self.entries.len() {
             new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+            pos += 1;
         }
         self.entries = new_entries;
         None
@@ -822,19 +1122,22 @@ impl BoundsMap {
             i += 1;
         }
         let mut new_entries = Vec::new();
-        for pos in 0..i {
+        let mut pos = 0;
+        while pos < i {
             new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+            pos += 1;
         }
         new_entries.push((id, new_bound_min));
-        for pos in i..self.entries.len() {
+        while pos < self.entries.len() {
             new_entries.push((self.entries[pos].0.clone(), self.entries[pos].1));
+            pos += 1;
         }
         self.entries = new_entries;
     }
 }
 
 /// An abstract value or helper parameter specification tracked by the verifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Type {
     /// A number.
     ScalarValue(ScalarValueData),
@@ -899,6 +1202,127 @@ pub enum Type {
     /// A function parameter that is not checked.
     AnyParameter,
 }
+
+impl Clone for Type {
+    fn clone(&self) -> Self {
+        match self {
+            Self::ScalarValue(d) => Self::ScalarValue(*d),
+            Self::ConstPtrToMap { id, schema } => Self::ConstPtrToMap { id: *id, schema: *schema },
+            Self::PtrToStack { offset } => Self::PtrToStack { offset: *offset },
+            Self::PtrToMemory { id, offset, buffer_size, origin } => Self::PtrToMemory {
+                id: id.clone(),
+                offset: *offset,
+                buffer_size: *buffer_size,
+                origin: *origin,
+            },
+            Self::PtrToStruct { id, offset, descriptor } => Self::PtrToStruct {
+                id: id.clone(),
+                offset: *offset,
+                descriptor: Box::new((**descriptor).clone()),
+            },
+            Self::PtrToArray { id, offset } => Self::PtrToArray { id: id.clone(), offset: *offset },
+            Self::PtrToEndArray { id } => Self::PtrToEndArray { id: id.clone() },
+            Self::NullOr { id, inner } => {
+                Self::NullOr { id: id.clone(), inner: Box::new((**inner).clone()) }
+            }
+            Self::Releasable { id, inner } => {
+                Self::Releasable { id: id.clone(), inner: Box::new((**inner).clone()) }
+            }
+            Self::ScalarValueParameter => Self::ScalarValueParameter,
+            Self::ConstPtrToMapParameter { filter, must_be_writable } => {
+                Self::ConstPtrToMapParameter {
+                    filter: filter.clone(),
+                    must_be_writable: *must_be_writable,
+                }
+            }
+            Self::MapKeyParameter { map_ptr_index } => {
+                Self::MapKeyParameter { map_ptr_index: *map_ptr_index }
+            }
+            Self::MapValueParameter { map_ptr_index } => {
+                Self::MapValueParameter { map_ptr_index: *map_ptr_index }
+            }
+            Self::MemoryParameter { size, input, output } => {
+                Self::MemoryParameter { size: *size, input: *input, output: *output }
+            }
+            Self::NullOrParameter(inner) => Self::NullOrParameter(Box::new((**inner).clone())),
+            Self::StructParameter { id } => Self::StructParameter { id: id.clone() },
+            Self::ContextParameter { parameter_index } => {
+                Self::ContextParameter { parameter_index: *parameter_index }
+            }
+            Self::ReleasableParameter { id, inner } => {
+                Self::ReleasableParameter { id: id.clone(), inner: Box::new((**inner).clone()) }
+            }
+            Self::ReleaseParameter { id } => Self::ReleaseParameter { id: id.clone() },
+            Self::AnyParameter => Self::AnyParameter,
+        }
+    }
+}
+
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ScalarValue(a), Self::ScalarValue(b)) => *a == *b,
+            (
+                Self::ConstPtrToMap { id: id1, schema: s1 },
+                Self::ConstPtrToMap { id: id2, schema: s2 },
+            ) => *id1 == *id2 && *s1 == *s2,
+            (Self::PtrToStack { offset: o1 }, Self::PtrToStack { offset: o2 }) => *o1 == *o2,
+            (
+                Self::PtrToMemory { id: id1, offset: o1, buffer_size: b1, origin: org1 },
+                Self::PtrToMemory { id: id2, offset: o2, buffer_size: b2, origin: org2 },
+            ) => *id1 == *id2 && *o1 == *o2 && *b1 == *b2 && *org1 == *org2,
+            (
+                Self::PtrToStruct { id: id1, offset: o1, descriptor: d1 },
+                Self::PtrToStruct { id: id2, offset: o2, descriptor: d2 },
+            ) => *id1 == *id2 && *o1 == *o2 && (**d1).eq(&**d2),
+            (
+                Self::PtrToArray { id: id1, offset: o1 },
+                Self::PtrToArray { id: id2, offset: o2 },
+            ) => *id1 == *id2 && *o1 == *o2,
+            (Self::PtrToEndArray { id: id1 }, Self::PtrToEndArray { id: id2 }) => *id1 == *id2,
+            (Self::NullOr { id: id1, inner: i1 }, Self::NullOr { id: id2, inner: i2 }) => {
+                *id1 == *id2 && (**i1).eq(&**i2)
+            }
+            (Self::Releasable { id: id1, inner: i1 }, Self::Releasable { id: id2, inner: i2 }) => {
+                *id1 == *id2 && (**i1).eq(&**i2)
+            }
+            (Self::ScalarValueParameter, Self::ScalarValueParameter) => true,
+            (
+                Self::ConstPtrToMapParameter { filter: f1, must_be_writable: w1 },
+                Self::ConstPtrToMapParameter { filter: f2, must_be_writable: w2 },
+            ) => *f1 == *f2 && *w1 == *w2,
+            (
+                Self::MapKeyParameter { map_ptr_index: i1 },
+                Self::MapKeyParameter { map_ptr_index: i2 },
+            ) => *i1 == *i2,
+            (
+                Self::MapValueParameter { map_ptr_index: i1 },
+                Self::MapValueParameter { map_ptr_index: i2 },
+            ) => *i1 == *i2,
+            (
+                Self::MemoryParameter { size: s1, input: in1, output: out1 },
+                Self::MemoryParameter { size: s2, input: in2, output: out2 },
+            ) => *s1 == *s2 && *in1 == *in2 && *out1 == *out2,
+            (Self::NullOrParameter(i1), Self::NullOrParameter(i2)) => (**i1).eq(&**i2),
+            (Self::StructParameter { id: id1 }, Self::StructParameter { id: id2 }) => *id1 == *id2,
+            (
+                Self::ContextParameter { parameter_index: i1 },
+                Self::ContextParameter { parameter_index: i2 },
+            ) => *i1 == *i2,
+            (
+                Self::ReleasableParameter { id: id1, inner: i1 },
+                Self::ReleasableParameter { id: id2, inner: i2 },
+            ) => *id1 == *id2 && (**i1).eq(&**i2),
+            (Self::ReleaseParameter { id: id1 }, Self::ReleaseParameter { id: id2 }) => {
+                *id1 == *id2
+            }
+            (Self::AnyParameter, Self::AnyParameter) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Type {}
 
 /// Defines a partial ordering on `Type` instances, capturing the notion of how "broad"
 /// a type is in terms of the set of potential values it represents.
@@ -1047,8 +1471,10 @@ impl Type {
     }
 
     fn inner(&self, context: &ComputationContext) -> Result<&Type, VerifierErrorKind> {
-        self.check_not_released(&context.resources)?;
-        Ok(self.unwrap_releasable())
+        match self.check_not_released(&context.resources) {
+            Ok(()) => Ok(self.unwrap_releasable()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns a copy of this pointer with its offset replaced by `offset`, looking through
@@ -1084,13 +1510,16 @@ impl Type {
         // Both pointers share the same base, so they are equal iff their offsets are
         // equal. Constrain the offsets, and keep the rest of each type (including any
         // `Releasable` wrapper) so that neither pointer loses information.
-        let (new_offset1, new_offset2) = Self::constraint(
+        let (new_offset1, new_offset2) = match Self::constraint(
             context,
             JumpType::Eq,
             JumpWidth::W64,
             Type::ScalarValue(offset1),
             Type::ScalarValue(offset2),
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return Err(err),
+        };
         let resolved1 = match new_offset1 {
             Type::ScalarValue(offset) => offset,
             _ => offset1,
@@ -1112,8 +1541,14 @@ impl Type {
         type1: Self,
         type2: Self,
     ) -> Result<(Self, Self), VerifierErrorKind> {
-        type1.check_not_released(&context.resources)?;
-        type2.check_not_released(&context.resources)?;
+        match type1.check_not_released(&context.resources) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        match type2.check_not_released(&context.resources) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         let result =
             match (jump_width, jump_type, type1.unwrap_releasable(), type2.unwrap_releasable()) {
                 (
@@ -1423,22 +1858,34 @@ impl Type {
                 Type::MapKeyParameter { map_ptr_index },
                 Type::PtrToMemory { offset, buffer_size, .. },
             ) => {
-                let schema = context.get_map_schema(*map_ptr_index)?;
+                let schema = match context.get_map_schema(*map_ptr_index) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 context.check_memory_access(*offset, *buffer_size, 0, schema.key_size as usize)
             }
             (Type::MapKeyParameter { map_ptr_index }, Type::PtrToStack { offset }) => {
-                let schema = context.get_map_schema(*map_ptr_index)?;
+                let schema = match context.get_map_schema(*map_ptr_index) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 context.stack.read_data_ptr(*offset, schema.key_size as u64)
             }
             (
                 Type::MapValueParameter { map_ptr_index },
                 Type::PtrToMemory { offset, buffer_size, .. },
             ) => {
-                let schema = context.get_map_schema(*map_ptr_index)?;
+                let schema = match context.get_map_schema(*map_ptr_index) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 context.check_memory_access(*offset, *buffer_size, 0, schema.value_size as usize)
             }
             (Type::MapValueParameter { map_ptr_index }, Type::PtrToStack { offset }) => {
-                let schema = context.get_map_schema(*map_ptr_index)?;
+                let schema = match context.get_map_schema(*map_ptr_index) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 context.stack.read_data_ptr(*offset, schema.value_size as u64)
             }
             (
@@ -1448,7 +1895,10 @@ impl Type {
                 if *output && !origin.is_writable() {
                     return Err(VerifierErrorKind::WriteToReadOnlyMemory);
                 }
-                let expected_size = size.size(context)?;
+                let expected_size = match size.size(context) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 let offset_max = offset.max();
                 if offset_max > *buffer_size || offset_max == u64::MAX {
                     return Err(VerifierErrorKind::OutOfBoundsMemoryAccess);
@@ -1460,20 +1910,32 @@ impl Type {
                 Ok(())
             }
             (Type::MemoryParameter { size, input, output }, Type::PtrToStack { offset }) => {
-                let expected_size = size.size(context)?;
+                let expected_size = match size.size(context) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 if expected_size > (BPF_STACK_SIZE as u64) {
                     return Err(VerifierErrorKind::OutOfBoundsMemoryAccess);
                 }
-                offset.check_valid_offset()?;
+                match offset.check_valid_offset() {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
                 let buffer_end = offset.add_u64(expected_size);
                 if !buffer_end.is_within_stack() {
                     Err(VerifierErrorKind::OutOfBoundsMemoryAccess)
                 } else {
                     if *output {
-                        next.stack.write_data_ptr(*offset, expected_size)?;
+                        match next.stack.write_data_ptr(*offset, expected_size) {
+                            Ok(()) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                     if *input {
-                        context.stack.read_data_ptr(*offset, expected_size)?;
+                        match context.stack.read_data_ptr(*offset, expected_size) {
+                            Ok(()) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                     Ok(())
                 }
@@ -1500,7 +1962,10 @@ impl Type {
                 }
             }
             (Type::ContextParameter { parameter_index }, arg_type) => {
-                arg_type.check_not_released(&next.resources)?;
+                match arg_type.check_not_released(&next.resources) {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
                 let idx = *parameter_index as usize;
                 if idx < verification_context.calling_context.args.len()
                     && verification_context.calling_context.args[idx] == *arg_type
@@ -1571,12 +2036,19 @@ impl Type {
         comp: &ComputationContext,
     ) -> Result<Option<u64>, VerifierErrorKind> {
         match self {
-            Type::MemoryParameter { size, input: true, .. } => Ok(Some(size.size(comp)?)),
-            Type::MapKeyParameter { map_ptr_index } => {
-                Ok(Some(comp.get_map_schema(*map_ptr_index)?.key_size as u64))
-            }
+            Type::MemoryParameter { size, input: true, .. } => match size.size(comp) {
+                Ok(sz) => Ok(Some(sz)),
+                Err(err) => Err(err),
+            },
+            Type::MapKeyParameter { map_ptr_index } => match comp.get_map_schema(*map_ptr_index) {
+                Ok(schema) => Ok(Some(schema.key_size as u64)),
+                Err(err) => Err(err),
+            },
             Type::MapValueParameter { map_ptr_index } => {
-                Ok(Some(comp.get_map_schema(*map_ptr_index)?.value_size as u64))
+                match comp.get_map_schema(*map_ptr_index) {
+                    Ok(schema) => Ok(Some(schema.value_size as u64)),
+                    Err(err) => Err(err),
+                }
             }
             Type::NullOrParameter(inner) | Type::ReleasableParameter { inner, .. } => {
                 (**inner).stack_input_size(comp)
@@ -1637,34 +2109,72 @@ impl Type {
         r2: &[Self; GENERAL_REGISTER_COUNT as usize],
     ) -> Option<Ordering> {
         let mut result = Ordering::Equal;
-        for i in 0..GENERAL_REGISTER_COUNT as usize {
-            let ord = r1[i].partial_cmp(&r2[i])?;
-            let next = associate_orderings(result, ord)?;
+        let mut i = 0usize;
+        while i < (GENERAL_REGISTER_COUNT as usize) {
+            let Some(ord) = r1[i].partial_cmp(&r2[i]) else {
+                return None;
+            };
+            let Some(next) = associate_orderings(result, ord) else {
+                return None;
+            };
             result = next;
+            i += 1;
         }
         Some(result)
     }
 }
 
-#[derive(Clone, Debug)]
+fn clone_types(types: &[Type]) -> Vec<Type> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < types.len() {
+        out.push(types[i].clone());
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug)]
 pub struct FunctionSignature {
     args: Vec<Type>,
     return_value: Type,
     invalidate_array_bounds: bool,
 }
 
-#[derive(Clone, Debug)]
+impl Clone for FunctionSignature {
+    fn clone(&self) -> Self {
+        Self {
+            args: clone_types(&self.args),
+            return_value: self.return_value.clone(),
+            invalidate_array_bounds: self.invalidate_array_bounds,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct FunctionSignatureBuilder {
     pub args: Vec<Type>,
     pub return_value: Type,
     pub invalidate_array_bounds: bool,
 }
 
+impl Clone for FunctionSignatureBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            args: clone_types(&self.args),
+            return_value: self.return_value.clone(),
+            invalidate_array_bounds: self.invalidate_array_bounds,
+        }
+    }
+}
+
 impl FunctionSignatureBuilder {
     pub fn build(self) -> FunctionSignature {
         assert!(self.args.len() <= (ARGUMENT_COUNT as usize));
-        for i in 0..self.args.len() {
+        let mut i = 0;
+        while i < self.args.len() {
             self.args[i].assert_valid_signature_type(&self.args);
+            i += 1;
         }
         self.return_value.assert_valid_signature_type(&self.args);
         FunctionSignature {
@@ -1716,10 +2226,12 @@ impl CoreCallingContext {
     }
 
     pub fn find_helper(&self, index: u32) -> Option<&FunctionSignature> {
-        for i in 0..self.helpers.len() {
+        let mut i = 0;
+        while i < self.helpers.len() {
             if self.helpers[i].0 == index {
                 return Some(&self.helpers[i].1);
             }
+            i += 1;
         }
         None
     }
@@ -1786,12 +2298,37 @@ pub struct StructAccess {
     pub is_32_bit_ptr_load: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VerifiedEbpfProgram {
     pub(crate) code: Vec<EbpfInstruction>,
     pub(crate) args: Vec<Type>,
     pub(crate) struct_access_instructions: Vec<StructAccess>,
     pub(crate) maps: Vec<MapSchema>,
+}
+
+impl Clone for VerifiedEbpfProgram {
+    fn clone(&self) -> Self {
+        let mut code = Vec::new();
+        let mut i = 0;
+        while i < self.code.len() {
+            code.push(self.code[i]);
+            i += 1;
+        }
+        let args = clone_types(&self.args);
+        let mut struct_access_instructions = Vec::new();
+        let mut k = 0;
+        while k < self.struct_access_instructions.len() {
+            struct_access_instructions.push(self.struct_access_instructions[k].clone());
+            k += 1;
+        }
+        let mut cloned_maps = Vec::new();
+        let mut m = 0;
+        while m < self.maps.len() {
+            cloned_maps.push(self.maps[m]);
+            m += 1;
+        }
+        Self { code, args, struct_access_instructions, maps: cloned_maps }
+    }
 }
 
 impl VerifiedEbpfProgram {
@@ -1851,8 +2388,10 @@ fn prescan_step(
         {
             return Err(VerifierErrorKind::MalformedLddw);
         }
-        calling_context.resolve_lddw(inst.src_reg(), inst.imm(), next_instruction.imm())?;
-        Ok(2)
+        match calling_context.resolve_lddw(inst.src_reg(), inst.imm(), next_instruction.imm()) {
+            Ok(_) => Ok(2),
+            Err(err) => Err(err),
+        }
     } else {
         if inst.code() == (BPF_JMP | BPF_CALL) && inst.src_reg() != 0 {
             return Err(VerifierErrorKind::UnsupportedCallType(inst.src_reg()));
@@ -1911,27 +2450,38 @@ pub fn verify_program_core<L: CoreVerifierLogger>(
     // loop and every join of two branches goes through one of them, and states are only compared
     // with and recorded as terminating contexts at these points.
     let code_len = code.len();
-    let mut is_prune_point = vec![false; code_len];
+    let mut is_prune_point = Vec::new();
+    let mut init_i = 0;
+    while init_i < code_len {
+        is_prune_point.push(false);
+        init_i += 1;
+    }
 
+    let mut scan_err: Option<VerifierError> = None;
     let mut scan_pc = 0usize;
-    while scan_pc < code_len {
+    while scan_pc < code_len && scan_err.is_none() {
         match prescan_step(&code, scan_pc, &calling_context, &mut is_prune_point) {
             Ok(advance) => {
                 scan_pc += advance;
             }
             Err(kind) => {
-                return error_and_log(logger, VerifierError { kind, pc: Some(scan_pc) });
+                scan_err = Some(VerifierError { kind, pc: Some(scan_pc) });
             }
         }
     }
+    if let Some(err) = scan_err {
+        return error_and_log(logger, err);
+    }
 
     let mut terminating_contexts = Vec::new();
-    for tc_i in 0..code_len {
+    let mut tc_i = 0;
+    while tc_i < code_len {
         if is_prune_point[tc_i] {
             terminating_contexts.push(Some(TerminatingContexts::default()));
         } else {
             terminating_contexts.push(None);
         }
+        tc_i += 1;
     }
 
     let mut initial_context = ComputationContext::default();
@@ -1944,11 +2494,18 @@ pub fn verify_program_core<L: CoreVerifierLogger>(
             },
         );
     }
-    for arg_i in 0..calling_context.args.len() {
+    let mut arg_i = 0usize;
+    while arg_i < calling_context.args.len() {
         initial_context.registers[arg_i + 1] = calling_context.args[arg_i].clone();
+        arg_i += 1;
     }
 
-    let mut visited = vec![false; code_len];
+    let mut visited = Vec::new();
+    let mut vis_i = 0;
+    while vis_i < code_len {
+        visited.push(false);
+        vis_i += 1;
+    }
 
     let mut worklist = Worklist::new();
     worklist.push(WorklistEntry { context: initial_context, parent: None });
@@ -1956,15 +2513,32 @@ pub fn verify_program_core<L: CoreVerifierLogger>(
     let mut verification_context =
         VerificationContext::new(calling_context, logger.is_enabled(), code, terminating_contexts);
 
-    while let Some(entry) = worklist.pop() {
-        verify_worklist_entry(
-            entry,
-            &mut worklist,
-            &mut arena,
-            &mut visited,
-            &mut verification_context,
-            logger,
-        )?;
+    let mut verify_err: Option<VerifierError> = None;
+    let mut worklist_done = false;
+    while !worklist_done && verify_err.is_none() {
+        match worklist.pop() {
+            Some(entry) => {
+                match verify_worklist_entry(
+                    entry,
+                    &mut worklist,
+                    &mut arena,
+                    &mut visited,
+                    &mut verification_context,
+                    logger,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        verify_err = Some(err);
+                    }
+                }
+            }
+            None => {
+                worklist_done = true;
+            }
+        }
+    }
+    if let Some(err) = verify_err {
+        return Err(err);
     }
 
     let VerificationContext {
@@ -1995,10 +2569,12 @@ pub fn verify_program_core<L: CoreVerifierLogger>(
     }
 
     let mut struct_access_instructions = Vec::new();
-    for ma_i in 0..memory_access_instructions.len() {
+    let mut ma_i = 0usize;
+    while ma_i < memory_access_instructions.len() {
         if let MemoryAccess::Struct(ref s) = memory_access_instructions[ma_i] {
             struct_access_instructions.push(s.clone());
         }
+        ma_i += 1;
     }
 
     Ok(VerifiedEbpfProgram { code, args, struct_access_instructions, maps })
@@ -2287,7 +2863,7 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum MemoryAccess {
     Unaccessed,
     NonStruct,
@@ -2331,8 +2907,10 @@ impl VerificationContext {
         terminating_contexts: Vec<Option<TerminatingContexts>>,
     ) -> Self {
         let mut memory_access_instructions = Vec::new();
-        for i in 0..code.len() {
+        let mut i = 0;
+        while i < code.len() {
             memory_access_instructions.push(MemoryAccess::Unaccessed);
+            i += 1;
         }
         Self {
             calling_context,
@@ -2464,7 +3042,7 @@ const _: () = assert!(BPF_STACK_SIZE / STACK_ELEMENT_SIZE <= u64::BITS as usize)
 /// Only the initialized elements are stored, densely and in increasing index order, making
 /// stack comparison on the hot path of state pruning a compact linear scan.
 #[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Stack {
     /// Bit `i` is set iff element `i` is initialized.
     pub mask: u64,
@@ -2477,6 +3055,30 @@ impl Default for Stack {
         Self { mask: 0, data: Vec::new() }
     }
 }
+
+impl Clone for Stack {
+    fn clone(&self) -> Self {
+        Self { mask: self.mask, data: clone_types(&self.data) }
+    }
+}
+
+impl PartialEq for Stack {
+    fn eq(&self, other: &Self) -> bool {
+        if self.mask != other.mask || self.data.len() != other.data.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.data.len() {
+            if self.data[i] != other.data[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for Stack {}
 
 impl Stack {
     fn bit(index: usize) -> u64 {
@@ -2493,8 +3095,10 @@ impl Stack {
     /// Replace all instances of the NullOr type with the given `null_id` to either 0 or the
     /// subtype depending on `is_null`
     pub fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
-        for i in 0..self.data.len() {
+        let mut i = 0;
+        while i < self.data.len() {
             self.data[i].set_null(null_id, is_null);
+            i += 1;
         }
     }
 
@@ -2513,10 +3117,12 @@ impl Stack {
         if t == Type::UNINITIALIZED {
             if is_set {
                 let mut new_data = Vec::new();
-                for i in 0..self.data.len() {
+                let mut i = 0;
+                while i < self.data.len() {
                     if i != position {
                         new_data.push(self.data[i].clone());
                     }
+                    i += 1;
                 }
                 self.data = new_data;
                 self.mask &= !bit;
@@ -2527,12 +3133,15 @@ impl Stack {
             }
         } else {
             let mut new_data = Vec::new();
-            for i in 0..position {
+            let mut i = 0;
+            while i < position {
                 new_data.push(self.data[i].clone());
+                i += 1;
             }
             new_data.push(t);
-            for i in position..self.data.len() {
+            while i < self.data.len() {
                 new_data.push(self.data[i].clone());
+                i += 1;
             }
             self.data = new_data;
             self.mask |= bit;
@@ -2551,7 +3160,8 @@ impl Stack {
         }
         let mut new_data = Vec::new();
         let mut data_pos = 0usize;
-        for bit_idx in 0..64 {
+        let mut bit_idx = 0usize;
+        while bit_idx < 64 {
             let b = Self::bit(bit_idx);
             if (self.mask & b) != 0 {
                 if (mask & b) != 0 {
@@ -2559,6 +3169,7 @@ impl Stack {
                 }
                 data_pos += 1;
             }
+            bit_idx += 1;
         }
         self.data = new_data;
         self.mask &= mask;
@@ -2594,9 +3205,14 @@ impl Stack {
         mut offset: StackOffset,
         bytes: u64,
     ) -> Result<(), VerifierErrorKind> {
-        for i in 0..bytes {
-            self.store(offset, Type::UNKNOWN_SCALAR, DataWidth::U8)?;
+        let mut i = 0u64;
+        while i < bytes {
+            match self.store(offset, Type::UNKNOWN_SCALAR, DataWidth::U8) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             offset = offset.add_u64(1);
+            i += 1;
         }
         Ok(())
     }
@@ -2631,7 +3247,10 @@ impl Stack {
         if bytes > (BPF_STACK_SIZE as u64) {
             return Err(VerifierErrorKind::StackAccessOutOfBounds);
         }
-        offset.check_valid_offset()?;
+        match offset.check_valid_offset() {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         let end_offset = offset.add_u64(bytes);
         if !end_offset.is_within_stack() {
             return Err(VerifierErrorKind::StackAccessOutOfBounds);
@@ -2647,14 +3266,26 @@ impl Stack {
             );
         }
         // Handle the first element, which might be partial.
-        self.read_element(offset.array_index(), offset.sub_index(), STACK_ELEMENT_SIZE)?;
+        match self.read_element(offset.array_index(), offset.sub_index(), STACK_ELEMENT_SIZE) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         // Handle the last element, which might be partial.
         if end_offset.sub_index() != 0 {
-            self.read_element(end_offset.array_index(), 0, end_offset.sub_index())?;
+            match self.read_element(end_offset.array_index(), 0, end_offset.sub_index()) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
         }
         // Handle any full elements between beginning and end.
-        for i in (offset.array_index() + 1)..end_offset.array_index() {
-            self.read_element(i, 0, STACK_ELEMENT_SIZE)?;
+        let mut i = offset.array_index() + 1;
+        let end_idx = end_offset.array_index();
+        while i < end_idx {
+            match self.read_element(i, 0, STACK_ELEMENT_SIZE) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
+            i += 1;
         }
         Ok(())
     }
@@ -2665,7 +3296,10 @@ impl Stack {
         value: Type,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        offset.check_valid_offset()?;
+        match offset.check_valid_offset() {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         if (offset.sub_index() % width.bytes()) != 0 {
             return Err(VerifierErrorKind::MisalignedStackAccess);
         }
@@ -2725,7 +3359,10 @@ impl Stack {
     }
 
     pub fn load(&self, offset: StackOffset, width: DataWidth) -> Result<Type, VerifierErrorKind> {
-        offset.check_valid_offset()?;
+        match offset.check_valid_offset() {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         if (offset.sub_index() % width.bytes()) != 0 {
             return Err(VerifierErrorKind::MisalignedStackAccess);
         }
@@ -2781,22 +3418,33 @@ impl PartialOrd for Stack {
             return Some(result);
         }
         if self.mask == other.mask {
-            for i in 0..self.data.len() {
-                let ord = self.data[i].partial_cmp(&other.data[i])?;
-                let next_res = associate_orderings(result, ord)?;
+            let mut i = 0usize;
+            while i < self.data.len() {
+                let Some(ord) = self.data[i].partial_cmp(&other.data[i]) else {
+                    return None;
+                };
+                let Some(next_res) = associate_orderings(result, ord) else {
+                    return None;
+                };
                 result = next_res;
+                i += 1;
             }
             return Some(result);
         }
         let mut pos_self = 0usize;
         let mut pos_other = 0usize;
-        for index in 0..64 {
+        let mut index = 0usize;
+        while index < 64 {
             let b = Self::bit(index);
             let in_self = (self.mask & b) != 0;
             let in_other = (other.mask & b) != 0;
             if in_self && in_other {
-                let ord = self.data[pos_self].partial_cmp(&other.data[pos_other])?;
-                let next_res = associate_orderings(result, ord)?;
+                let Some(ord) = self.data[pos_self].partial_cmp(&other.data[pos_other]) else {
+                    return None;
+                };
+                let Some(next_res) = associate_orderings(result, ord) else {
+                    return None;
+                };
                 result = next_res;
             }
             if in_self {
@@ -2805,14 +3453,46 @@ impl PartialOrd for Stack {
             if in_other {
                 pos_other += 1;
             }
+            index += 1;
         }
         Some(result)
     }
 }
 
+fn clone_registers(
+    regs: &[Type; GENERAL_REGISTER_COUNT as usize],
+) -> [Type; GENERAL_REGISTER_COUNT as usize] {
+    [
+        regs[0].clone(),
+        regs[1].clone(),
+        regs[2].clone(),
+        regs[3].clone(),
+        regs[4].clone(),
+        regs[5].clone(),
+        regs[6].clone(),
+        regs[7].clone(),
+        regs[8].clone(),
+        regs[9].clone(),
+    ]
+}
+
+fn eq_registers(
+    r1: &[Type; GENERAL_REGISTER_COUNT as usize],
+    r2: &[Type; GENERAL_REGISTER_COUNT as usize],
+) -> bool {
+    let mut i = 0;
+    while i < (GENERAL_REGISTER_COUNT as usize) {
+        if r1[i] != r2[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The state of the computation as known by the verifier at a given point in time.
 #[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ComputationContext {
     /// The program counter.
     pub pc: ProgramCounter,
@@ -2849,12 +3529,38 @@ impl Default for ComputationContext {
     }
 }
 
+impl Clone for ComputationContext {
+    fn clone(&self) -> Self {
+        Self {
+            pc: self.pc,
+            registers: clone_registers(&self.registers),
+            stack: self.stack.clone(),
+            array_bounds: self.array_bounds.clone(),
+            resources: self.resources.clone(),
+        }
+    }
+}
+
+impl PartialEq for ComputationContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.pc == other.pc
+            && eq_registers(&self.registers, &other.registers)
+            && self.stack == other.stack
+            && self.array_bounds == other.array_bounds
+            && self.resources == other.resources
+    }
+}
+
+impl Eq for ComputationContext {}
+
 impl ComputationContext {
     /// Replace all instances of the NullOr type with the given `null_id` to either 0 or the
     /// subtype depending on `is_null`
     pub fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
-        for i in 0..self.registers.len() {
+        let mut i = 0;
+        while i < self.registers.len() {
             self.registers[i].set_null(null_id, is_null);
+            i += 1;
         }
         self.stack.set_null(null_id, is_null);
     }
@@ -2892,7 +3598,10 @@ impl ComputationContext {
         if reg > ARGUMENT_COUNT {
             return Err(VerifierErrorKind::InvalidRegister(reg));
         }
-        let reg_val = self.reg(reg)?;
+        let reg_val = match self.reg(reg) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
         match reg_val {
             Type::ConstPtrToMap { schema, .. } => Ok(schema),
             _ => Err(VerifierErrorKind::HelperArgumentNotMap(argument)),
@@ -2918,7 +3627,7 @@ impl ComputationContext {
         };
         Ok(Self {
             pc,
-            registers: self.registers.clone(),
+            registers: clone_registers(&self.registers),
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
@@ -2932,7 +3641,10 @@ impl ComputationContext {
         verification_context: &VerificationContext,
         offset: i16,
     ) -> Result<Self, VerifierErrorKind> {
-        let result = self.jump_with_offset(offset)?;
+        let result = match self.jump_with_offset(offset) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
         if result.pc >= verification_context.code.len() {
             return Err(VerifierErrorKind::JumpOutOfBounds);
         }
@@ -2965,7 +3677,10 @@ impl ComputationContext {
     /// the buffer. The offset is tracked as a `ScalarValueData`, so the check
     /// requires the low bits of the offset to be known and zero.
     pub fn check_atomic_access(&self, addr: &Type, field: Field) -> Result<(), VerifierErrorKind> {
-        let addr_inner = addr.inner(self)?;
+        let addr_inner = match addr.inner(self) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
         let base_offset = match *addr_inner {
             Type::PtrToStack { offset } => offset.reg(),
             Type::PtrToMemory { offset, origin, .. } if origin.is_map_value() => offset,
@@ -2990,7 +3705,10 @@ impl ComputationContext {
         field: Field,
         value: Type,
     ) -> Result<(), VerifierErrorKind> {
-        addr.check_not_released(&self.resources)?;
+        match addr.check_not_released(&self.resources) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         let addr_unwrapped = addr.unwrap_releasable();
         let is_initialized_scalar = match value {
             Type::ScalarValue(data) => data.is_fully_initialized(),
@@ -3001,12 +3719,21 @@ impl ComputationContext {
             Type::PtrToStack { offset } => {
                 is_stack = true;
                 let offset_sum = offset.add_i16(field.offset);
-                self.stack.store(offset_sum, value, field.width)?;
-                None
+                match self.stack.store(offset_sum, value, field.width) {
+                    Ok(()) => None,
+                    Err(err) => return Err(err),
+                }
             }
             Type::PtrToMemory { offset, buffer_size, origin, .. } if origin.is_writable() => {
-                self.check_memory_access(offset, buffer_size, field.offset, field.width.bytes())?;
-                None
+                match self.check_memory_access(
+                    offset,
+                    buffer_size,
+                    field.offset,
+                    field.width.bytes(),
+                ) {
+                    Ok(()) => None,
+                    Err(err) => return Err(err),
+                }
             }
             Type::PtrToMemory { .. } => {
                 return Err(VerifierErrorKind::WriteToReadOnlyMemory);
@@ -3027,8 +3754,10 @@ impl ComputationContext {
             }
             Type::PtrToArray { ref id, offset } => {
                 let bound = self.array_bounds.get_or_zero(id);
-                self.check_memory_access(offset, bound, field.offset, field.width.bytes())?;
-                None
+                match self.check_memory_access(offset, bound, field.offset, field.width.bytes()) {
+                    Ok(()) => None,
+                    Err(err) => return Err(err),
+                }
             }
             _ => return Err(VerifierErrorKind::StoreToNonPointer),
         };
@@ -3045,16 +3774,29 @@ impl ComputationContext {
         addr: &Type,
         field: Field,
     ) -> Result<Type, VerifierErrorKind> {
-        let addr_inner = addr.inner(self)?;
+        let addr_inner = match addr.inner(self) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
         let (loaded_type, struct_access) = match *addr_inner {
             Type::PtrToStack { offset } => {
                 let offset_sum = offset.add_i16(field.offset);
-                let val = self.stack.load(offset_sum, field.width)?;
+                let val = match self.stack.load(offset_sum, field.width) {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
                 (val, None)
             }
             Type::PtrToMemory { offset, buffer_size, .. } => {
-                self.check_memory_access(offset, buffer_size, field.offset, field.width.bytes())?;
-                (Type::UNKNOWN_SCALAR, None)
+                match self.check_memory_access(
+                    offset,
+                    buffer_size,
+                    field.offset,
+                    field.width.bytes(),
+                ) {
+                    Ok(()) => (Type::UNKNOWN_SCALAR, None),
+                    Err(err) => return Err(err),
+                }
             }
             Type::PtrToStruct { ref id, offset, ref descriptor } => {
                 let Some(field_desc) = (**descriptor).find_field(offset, field) else {
@@ -3111,13 +3853,17 @@ impl ComputationContext {
             }
             Type::PtrToArray { ref id, offset } => {
                 let bound = self.array_bounds.get_or_zero(id);
-                self.check_memory_access(offset, bound, field.offset, field.width.bytes())?;
-                (Type::UNKNOWN_SCALAR, None)
+                match self.check_memory_access(offset, bound, field.offset, field.width.bytes()) {
+                    Ok(()) => (Type::UNKNOWN_SCALAR, None),
+                    Err(err) => return Err(err),
+                }
             }
             _ => return Err(VerifierErrorKind::LoadFromNonPointer),
         };
-        context.register_memory_access(self.pc, struct_access)?;
-        Ok(loaded_type)
+        match context.register_memory_access(self.pc, struct_access) {
+            Ok(()) => Ok(loaded_type),
+            Err(err) => Err(err),
+        }
     }
 
     /// Given `return_value` in a helper signature, return the concrete type to use, updating the
@@ -3133,16 +3879,26 @@ impl ComputationContext {
                 let rel_id = verification_context.next_id().prepended(id.clone());
                 next.resources.insert(rel_id.clone());
                 let resolved_inner =
-                    self.resolve_return_value(verification_context, &**inner, next)?;
+                    match self.resolve_return_value(verification_context, &**inner, next) {
+                        Ok(t) => t,
+                        Err(err) => return Err(err),
+                    };
                 Ok(Type::Releasable { id: rel_id, inner: Box::new(resolved_inner) })
             }
             Type::NullOrParameter(t) => {
                 let id = verification_context.next_id();
-                let resolved_inner = self.resolve_return_value(verification_context, &**t, next)?;
+                let resolved_inner =
+                    match self.resolve_return_value(verification_context, &**t, next) {
+                        Ok(t) => t,
+                        Err(err) => return Err(err),
+                    };
                 Ok(Type::NullOr { id, inner: Box::new(resolved_inner) })
             }
             Type::MapValueParameter { map_ptr_index } => {
-                let schema = self.get_map_schema(*map_ptr_index)?;
+                let schema = match self.get_map_schema(*map_ptr_index) {
+                    Ok(s) => s,
+                    Err(err) => return Err(err),
+                };
                 let id = verification_context.next_id();
                 let origin = if schema.flags.contains(MapFlags::ProgReadOnly) {
                     PointerOrigin::MapReadOnly
@@ -3157,7 +3913,10 @@ impl ComputationContext {
                 })
             }
             Type::MemoryParameter { size, .. } => {
-                let buffer_size = size.size(self)?;
+                let buffer_size = match size.size(self) {
+                    Ok(sz) => sz,
+                    Err(err) => return Err(err),
+                };
                 let id = verification_context.next_id();
                 Ok(Type::PtrToMemory {
                     id,
@@ -3201,8 +3960,14 @@ impl ComputationContext {
         alu_type: AluType,
         alu_op: ScalarAluOp,
     ) -> Result<Type, VerifierErrorKind> {
-        let inner1 = op1.inner(context)?;
-        let inner2 = op2.inner(context)?;
+        let inner1 = match op1.inner(context) {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        let inner2 = match op2.inner(context) {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
         let result: Type = match (alu_type, inner1, inner2) {
             (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => {
                 Type::ScalarValue(alu_op.eval(*data1, *data2))
@@ -3311,11 +4076,26 @@ impl ComputationContext {
         if let Some(op) = log_op {
             verification_context.emit_log(self.pc, VerifierLogEvent::Alu { op, dst, src });
         }
-        let op1 = self.reg(dst)?;
-        let op2 = self.compute_source(src)?;
-        let result = Self::apply_computation(self, op1, op2, alu_type, alu_op)?;
-        let mut next = self.next()?;
-        next.set_reg(dst, result)?;
+        let op1 = match self.reg(dst) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let op2 = match self.compute_source(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let result = match Self::apply_computation(self, op1, op2, alu_type, alu_op) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, result) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         verification_context.push_successor(next);
         Ok(())
     }
@@ -3345,11 +4125,23 @@ impl ComputationContext {
         alu_op: ScalarAluOp,
     ) -> Result<(), VerifierErrorKind> {
         self.log_atomic_operation(log_op, verification_context, fetch, dst, offset, src);
-        let addr = self.reg(dst)?;
-        let value = self.reg(src)?;
+        let addr = match self.reg(dst) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let value = match self.reg(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         let field = Field::new(offset, width);
-        self.check_atomic_access(&addr, field)?;
-        let loaded_type = self.load_memory(verification_context, &addr, field)?;
+        match self.check_atomic_access(&addr, field) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        let loaded_type = match self.load_memory(verification_context, &addr, field) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         let Some(loaded_data) = loaded_type.written_scalar() else {
             return Err(VerifierErrorKind::NonScalarStackRead);
         };
@@ -3357,10 +4149,19 @@ impl ComputationContext {
             return Err(VerifierErrorKind::InvalidStoredValue);
         };
         let result = Type::ScalarValue(alu_op.eval(loaded_data, value_data));
-        let mut next = self.next()?;
-        next.store_memory(verification_context, self.pc, &addr, field, result)?;
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.store_memory(verification_context, self.pc, &addr, field, result) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         if fetch {
-            next.set_reg(src, loaded_type)?;
+            match next.set_reg(src, loaded_type) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
         }
         verification_context.push_successor(next);
         Ok(())
@@ -3381,12 +4182,27 @@ impl ComputationContext {
             JumpWidth::W32 => DataWidth::U32,
             JumpWidth::W64 => DataWidth::U64,
         };
-        let addr = self.reg(dst)?;
+        let addr = match self.reg(dst) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         let field = Field::new(offset, width);
-        self.check_atomic_access(&addr, field)?;
-        let dst_val = self.load_memory(verification_context, &addr, field)?;
-        let value = self.reg(src)?;
-        let r0 = self.reg(0)?;
+        match self.check_atomic_access(&addr, field) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        let dst_val = match self.load_memory(verification_context, &addr, field) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let value = match self.reg(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let r0 = match self.reg(0) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         if !dst_val.is_written_scalar() {
             return Err(VerifierErrorKind::NonScalarStackRead);
         }
@@ -3396,7 +4212,10 @@ impl ComputationContext {
         if !r0.is_written_scalar() {
             return Err(VerifierErrorKind::InvalidComparison);
         }
-        let branch = self.compute_branch(JumpType::Eq, jump_width, &dst_val, &r0, cond_op)?;
+        let branch = match self.compute_branch(JumpType::Eq, jump_width, &dst_val, &r0, cond_op) {
+            Ok(b) => b,
+            Err(err) => return Err(err),
+        };
         let take_eq = match branch {
             Some(b) => b,
             None => true,
@@ -3407,19 +4226,49 @@ impl ComputationContext {
         };
         // r0 = dst
         if take_eq {
-            let mut next = self.next()?;
-            let (c_dst, _) =
-                Type::constraint(&mut next, JumpType::Eq, jump_width, dst_val.clone(), r0.clone())?;
-            next.set_reg(0, c_dst)?;
-            next.store_memory(verification_context, self.pc, &addr, field, value)?;
+            let mut next = match self.next() {
+                Ok(n) => n,
+                Err(err) => return Err(err),
+            };
+            let (c_dst, _) = match Type::constraint(
+                &mut next,
+                JumpType::Eq,
+                jump_width,
+                dst_val.clone(),
+                r0.clone(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => return Err(err),
+            };
+            match next.set_reg(0, c_dst) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
+            match next.store_memory(verification_context, self.pc, &addr, field, value) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             verification_context.push_successor(next);
         }
         // r0 != dst
         if take_ne {
-            let mut next = self.next()?;
-            let (c_dst, _) = Type::constraint(&mut next, JumpType::Ne, jump_width, dst_val, r0)?;
-            next.set_reg(0, c_dst.clone())?;
-            next.store_memory(verification_context, self.pc, &addr, field, c_dst)?;
+            let mut next = match self.next() {
+                Ok(n) => n,
+                Err(err) => return Err(err),
+            };
+            let (c_dst, _) =
+                match Type::constraint(&mut next, JumpType::Ne, jump_width, dst_val, r0) {
+                    Ok(pair) => pair,
+                    Err(err) => return Err(err),
+                };
+            match next.set_reg(0, c_dst.clone()) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
+            match next.store_memory(verification_context, self.pc, &addr, field, c_dst) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             verification_context.push_successor(next);
         }
 
@@ -3434,8 +4283,14 @@ impl ComputationContext {
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         verification_context.emit_log(self.pc, VerifierLogEvent::Endian { to_be, width, dst });
-        let value = self.reg(dst)?;
-        let val_inner = value.inner(self)?;
+        let value = match self.reg(dst) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let val_inner = match value.inner(self) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         // Reject partially or uninitialized scalars (since 16- and 32-bit byte swaps
         // zero-extend the upper bits into `unwritten_mask == 0`). Pointers are rejected unless
         // `allow_ptr_leaks` is set, in which case they coerce to an unknown scalar.
@@ -3452,8 +4307,14 @@ impl ComputationContext {
             _ if verification_context.calling_context.allow_ptr_leaks => Type::UNKNOWN_SCALAR,
             _ => return Err(VerifierErrorKind::InvalidByteSwapTarget),
         };
-        let mut next = self.next()?;
-        next.set_reg(dst, new_value)?;
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, new_value) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         verification_context.push_successor(next);
         Ok(())
     }
@@ -3491,8 +4352,14 @@ impl ComputationContext {
         op2: &Type,
         cond_op: BranchCondOp,
     ) -> Result<Option<bool>, VerifierErrorKind> {
-        let inner1 = op1.inner(self)?;
-        let inner2 = op2.inner(self)?;
+        let inner1 = match op1.inner(self) {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        let inner2 = match op2.inner(self) {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
         let res = match (jump_width, inner1, inner2) {
             (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => cond_op.eval(*data1, *data2),
             (JumpWidth::W64, Type::ScalarValue(data), Type::NullOr { .. }) if data.is_zero() => {
@@ -3573,13 +4440,23 @@ impl ComputationContext {
         op2: Type,
     ) -> Result<Self, VerifierErrorKind> {
         if jump_type != JumpType::Unknown {
-            let (new_op1, new_op2) = Type::constraint(&mut next, jump_type, jump_width, op1, op2)?;
+            let (new_op1, new_op2) =
+                match Type::constraint(&mut next, jump_type, jump_width, op1, op2) {
+                    Ok(pair) => pair,
+                    Err(err) => return Err(err),
+                };
             if dst < GENERAL_REGISTER_COUNT {
-                next.set_reg(dst, new_op1)?;
+                match next.set_reg(dst, new_op1) {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
             }
             if let Source::Reg(r) = src {
                 if r < GENERAL_REGISTER_COUNT {
-                    next.set_reg(r, new_op2)?;
+                    match next.set_reg(r, new_op2) {
+                        Ok(()) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         }
@@ -3599,9 +4476,18 @@ impl ComputationContext {
     ) -> Result<(), VerifierErrorKind> {
         verification_context
             .emit_log(self.pc, VerifierLogEvent::CondJump { op: log_op, dst, src, offset });
-        let op1 = self.reg(dst)?;
-        let op2 = self.compute_source(src)?;
-        let branch = self.compute_branch(jump_type, jump_width, &op1, &op2, cond_op)?;
+        let op1 = match self.reg(dst) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let op2 = match self.compute_source(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let branch = match self.compute_branch(jump_type, jump_width, &op1, &op2, cond_op) {
+            Ok(b) => b,
+            Err(err) => return Err(err),
+        };
         let take_jump = match branch {
             Some(b) => b,
             None => true,
@@ -3611,8 +4497,11 @@ impl ComputationContext {
             None => true,
         };
         if take_jump {
-            let jumped = self.checked_jump_with_offset(verification_context, offset)?;
-            let constrained = Self::apply_constraints_and_register(
+            let jumped = match self.checked_jump_with_offset(verification_context, offset) {
+                Ok(j) => j,
+                Err(err) => return Err(err),
+            };
+            let constrained = match Self::apply_constraints_and_register(
                 jumped,
                 jump_type,
                 jump_width,
@@ -3620,12 +4509,18 @@ impl ComputationContext {
                 src,
                 op1.clone(),
                 op2.clone(),
-            )?;
+            ) {
+                Ok(c) => c,
+                Err(err) => return Err(err),
+            };
             verification_context.push_successor(constrained);
         }
         if skip_jump {
-            let fallthrough = self.jump_with_offset(0)?;
-            let constrained = Self::apply_constraints_and_register(
+            let fallthrough = match self.jump_with_offset(0) {
+                Ok(f) => f,
+                Err(err) => return Err(err),
+            };
+            let constrained = match Self::apply_constraints_and_register(
                 fallthrough,
                 jump_type.invert(),
                 jump_width,
@@ -3633,7 +4528,10 @@ impl ComputationContext {
                 src,
                 op1,
                 op2,
-            )?;
+            ) {
+                Ok(c) => c,
+                Err(err) => return Err(err),
+            };
             verification_context.push_successor(constrained);
         }
         Ok(())
@@ -3666,7 +4564,9 @@ fn compare_bounds_maps(m1: &BoundsMap, m2: &BoundsMap, mut result: Ordering) -> 
                 Ordering::Greater
             }
         };
-        let next = associate_orderings(result, ord)?;
+        let Some(next) = associate_orderings(result, ord) else {
+            return None;
+        };
         result = next;
     }
     if i1 < len1 {
@@ -3685,9 +4585,15 @@ impl PartialOrd for ComputationContext {
         if self.pc != other.pc || self.resources.len() != other.resources.len() {
             return None;
         }
-        let mut result = Type::compare_registers(&self.registers, &other.registers)?;
-        let stack_ord = self.stack.partial_cmp(&other.stack)?;
-        let res2 = associate_orderings(result, stack_ord)?;
+        let Some(mut result) = Type::compare_registers(&self.registers, &other.registers) else {
+            return None;
+        };
+        let Some(stack_ord) = self.stack.partial_cmp(&other.stack) else {
+            return None;
+        };
+        let Some(res2) = associate_orderings(result, stack_ord) else {
+            return None;
+        };
         result = res2;
         if self.resources != other.resources {
             return None;
@@ -3784,11 +4690,20 @@ impl DataDependencies {
         src: Register,
         is_cmpxchg: bool,
     ) -> Result<(), VerifierErrorKind> {
-        let reg = context.reg(dst)?;
-        let addr = reg.inner(context)?;
+        let reg = match context.reg(dst) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
+        let addr = match reg.inner(context) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
         if let Type::PtrToStack { offset: stack_offset } = *addr {
             let stack_offset = stack_offset.add_i16(offset);
-            stack_offset.check_valid_offset()?;
+            match stack_offset.check_valid_offset() {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             let slot = stack_offset.array_index();
             self.add_stack(slot);
         }
@@ -4066,13 +4981,25 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         let mut arg_index = 0usize;
         while arg_index < num_args {
             let arg = &signature.args[arg_index];
-            let reg = self.context.reg((arg_index + 1) as Register)?;
-            let reg_inner = reg.inner(&self.context)?;
+            let reg = match self.context.reg((arg_index + 1) as Register) {
+                Ok(r) => r,
+                Err(err) => return Err(err),
+            };
+            let reg_inner = match reg.inner(&self.context) {
+                Ok(i) => i,
+                Err(err) => return Err(err),
+            };
             if let Type::PtrToStack { offset } = *reg_inner {
-                let maybe_input_size = arg.stack_input_size(&self.context)?;
+                let maybe_input_size = match arg.stack_input_size(&self.context) {
+                    Ok(sz) => sz,
+                    Err(err) => return Err(err),
+                };
                 if let Some(input_size) = maybe_input_size {
                     if input_size > 0 {
-                        offset.check_valid_offset()?;
+                        match offset.check_valid_offset() {
+                            Ok(()) => {}
+                            Err(err) => return Err(err),
+                        }
                         let end = offset.add_u64(input_size);
                         if input_size > (BPF_STACK_SIZE as u64) || !end.is_within_stack() {
                             return Err(VerifierErrorKind::StackAccessOutOfBounds);
@@ -4448,11 +5375,20 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         _width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         self.deps.remove_reg(dst);
-        let reg = self.context.reg(src)?;
-        let addr = reg.inner(&self.context)?;
+        let reg = match self.context.reg(src) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
+        let addr = match reg.inner(&self.context) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
         if let Type::PtrToStack { offset: stack_offset } = *addr {
             let stack_offset = stack_offset.add_i16(offset);
-            stack_offset.check_valid_offset()?;
+            match stack_offset.check_valid_offset() {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             self.deps.add_stack(stack_offset.array_index());
         }
         self.deps.add_reg(src);
@@ -4498,12 +5434,21 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         src: Source,
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
-        let reg = self.context.reg(dst)?;
-        let addr = reg.inner(&self.context)?;
+        let reg = match self.context.reg(dst) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
+        let addr = match reg.inner(&self.context) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
         self.deps.add_reg(dst);
         let src_is_live = if let Type::PtrToStack { offset: stack_offset } = *addr {
             let stack_offset = stack_offset.add_i16(offset);
-            stack_offset.check_valid_offset()?;
+            match stack_offset.check_valid_offset() {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
             width != DataWidth::U64 || self.deps.remove_stack(stack_offset.array_index())
         } else {
             true
@@ -4519,12 +5464,22 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TerminatingContext {
     pub computation_context: ComputationContext,
     pub dependencies: DataDependencies,
     /// Known scalar register values of `computation_context`, cached to filter comparisons.
     pub known_scalars: KnownScalars,
+}
+
+impl Clone for TerminatingContext {
+    fn clone(&self) -> Self {
+        Self {
+            computation_context: self.computation_context.clone(),
+            dependencies: self.dependencies,
+            known_scalars: self.known_scalars,
+        }
+    }
 }
 
 /// The contexts known to terminate at a given pc. The contexts are pairwise incomparable: each
@@ -4568,7 +5523,10 @@ impl TerminatingContexts {
             return None;
         }
         let known_scalars = KnownScalars::new(context);
-        for c in self.contexts.iter().rev() {
+        let mut i = self.contexts.len();
+        while i > 0 {
+            i -= 1;
+            let c = &self.contexts[i];
             if c.known_scalars >= known_scalars && c.computation_context >= *context {
                 return Some(c);
             }
@@ -4589,7 +5547,8 @@ impl TerminatingContexts {
         let known_scalars = KnownScalars::new(&context);
         let mut any_removed = false;
         let mut new_contexts = Vec::new();
-        for i in 0..self.contexts.len() {
+        let mut i = 0;
+        while i < self.contexts.len() {
             let (keep, dominated_here) =
                 compare_terminating_entry(&self.contexts[i], &context, &known_scalars);
             if dominated_here {
@@ -4597,14 +5556,17 @@ impl TerminatingContexts {
             }
             if !keep {
                 if !any_removed {
-                    for j in 0..i {
+                    let mut j = 0;
+                    while j < i {
                         new_contexts.push(self.contexts[j].clone());
+                        j += 1;
                     }
                     any_removed = true;
                 }
             } else if any_removed {
                 new_contexts.push(self.contexts[i].clone());
             }
+            i += 1;
         }
         let entry =
             TerminatingContext { computation_context: context, dependencies, known_scalars };
@@ -4623,7 +5585,7 @@ impl TerminatingContexts {
 /// Used as a fast pre-filter before `ComputationContext::partial_cmp`: if `c1` has a known
 /// constant `v` in register `i`, then `c1 >= c2` requires `c2` to also have `v` in register `i`.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct KnownScalars {
     /// Bitmask of the registers holding a known scalar.
     pub mask: u16,
@@ -4636,6 +5598,14 @@ impl Default for KnownScalars {
         Self { mask: 0, values: [0u64; GENERAL_REGISTER_COUNT as usize] }
     }
 }
+
+impl PartialEq for KnownScalars {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(self.partial_cmp(other), Some(Ordering::Equal))
+    }
+}
+
+impl Eq for KnownScalars {}
 
 fn known_scalar_entry(reg_type: &Type, index: usize) -> (u16, u64) {
     match reg_type {
@@ -4652,10 +5622,12 @@ fn known_scalar_entry(reg_type: &Type, index: usize) -> (u16, u64) {
 impl KnownScalars {
     pub fn new(context: &ComputationContext) -> Self {
         let mut result = Self::default();
-        for i in 0..GENERAL_REGISTER_COUNT as usize {
+        let mut i = 0usize;
+        while i < (GENERAL_REGISTER_COUNT as usize) {
             let (bit, val) = known_scalar_entry(&context.registers[i], i);
             result.mask |= bit;
             result.values[i] = val;
+            i += 1;
         }
         result
     }
@@ -4670,10 +5642,15 @@ impl PartialOrd for KnownScalars {
             (false, false) => Ordering::Equal,
         };
         let common = self.mask & other.mask;
-        for i in 0..GENERAL_REGISTER_COUNT as usize {
+        if common == 0 {
+            return Some(result);
+        }
+        let mut i = 0usize;
+        while i < (GENERAL_REGISTER_COUNT as usize) {
             if (common & 1u16.wrapping_shl(i as u32)) != 0 && self.values[i] != other.values[i] {
                 return None;
             }
+            i += 1;
         }
         Some(result)
     }
@@ -4697,14 +5674,31 @@ impl AluType {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum JumpWidth {
     W32,
     W64,
 }
 
+impl JumpWidth {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::W32 => 0,
+            Self::W64 => 1,
+        }
+    }
+}
+
+impl PartialEq for JumpWidth {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+impl Eq for JumpWidth {}
+
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum JumpType {
     Eq,
     Ge,
@@ -4718,6 +5712,20 @@ pub enum JumpType {
 }
 
 impl JumpType {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ge => 1,
+            Self::Gt => 2,
+            Self::Le => 3,
+            Self::LooseComparaison => 4,
+            Self::Lt => 5,
+            Self::Ne => 6,
+            Self::StrictComparaison => 7,
+            Self::Unknown => 8,
+        }
+    }
+
     pub fn invert(&self) -> Self {
         match self {
             Self::Eq => Self::Ne,
@@ -4739,6 +5747,14 @@ impl JumpType {
         }
     }
 }
+
+impl PartialEq for JumpType {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+impl Eq for JumpType {}
 
 #[derive(Clone, Copy, Debug)]
 enum ScalarAluOp {
@@ -5209,7 +6225,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov32, dst, src });
-        let src_val = self.compute_source(src)?;
+        let src_val = match self.compute_source(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         let value = match src_val {
             Type::ScalarValue(data) => {
                 let v = (data.value as u32) as u64;
@@ -5226,8 +6245,14 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             }
             _ => Type::UNINITIALIZED,
         };
-        let mut next = self.next()?;
-        next.set_reg(dst, value)?;
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, value) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         context.push_successor(next);
         Ok(())
     }
@@ -5238,9 +6263,18 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         src: Source,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Alu { op: AluLogOp::Mov64, dst, src });
-        let src_val = self.compute_source(src)?;
-        let mut next = self.next()?;
-        next.set_reg(dst, src_val)?;
+        let src_val = match self.compute_source(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, src_val) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         context.push_successor(next);
         Ok(())
     }
@@ -5365,30 +6399,48 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         index: u32,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Call { index });
-        let signature = match context.calling_context.find_helper(index) {
-            Some(sig) => sig.clone(),
-            None => return Err(VerifierErrorKind::UnknownHelper(index)),
+        let Some(signature) = context.calling_context.find_helper(index) else {
+            return Err(VerifierErrorKind::UnknownHelper(index));
         };
         if signature.args.len() > (ARGUMENT_COUNT as usize) {
             return Err(VerifierErrorKind::InvalidRegister(ARGUMENT_COUNT + 1));
         }
-        let mut next = self.next()?;
-        for arg_index in 0..signature.args.len() {
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        let mut arg_index = 0usize;
+        while arg_index < signature.args.len() {
             let reg = (arg_index + 1) as u8;
-            let arg_val = self.reg(reg)?;
-            arg_val.match_parameter_type(
+            let arg_val = match self.reg(reg) {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            match arg_val.match_parameter_type(
                 context,
                 self,
                 &signature.args[arg_index],
                 arg_index,
                 &mut next,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(err) => return Err(err),
+            }
+            arg_index += 1;
         }
-        if signature.invalidate_array_bounds {
+        let return_value = signature.return_value.clone();
+        let invalidate_array_bounds = signature.invalidate_array_bounds;
+        if invalidate_array_bounds {
             next.array_bounds.clear();
         }
-        let value = self.resolve_return_value(context, &signature.return_value, &mut next)?;
-        next.set_reg(0, value)?;
+        let value = match self.resolve_return_value(context, &return_value, &mut next) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(0, value) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         next.registers[1] = Type::UNINITIALIZED;
         next.registers[2] = Type::UNINITIALIZED;
         next.registers[3] = Type::UNINITIALIZED;
@@ -5400,7 +6452,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
 
     fn exit(&mut self, context: &mut VerificationContext) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Exit);
-        let r0 = self.reg(0)?;
+        let r0 = match self.reg(0) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         if !r0.is_written_scalar() {
             return Err(VerifierErrorKind::InvalidReturnValue);
         }
@@ -5416,7 +6471,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         offset: i16,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Jump { offset });
-        let next = self.checked_jump_with_offset(context, offset)?;
+        let next = match self.checked_jump_with_offset(context, offset) {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
         context.push_successor(next);
         Ok(())
     }
@@ -6061,10 +7119,22 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         width: DataWidth,
     ) -> Result<(), VerifierErrorKind> {
         context.emit_log(self.pc, VerifierLogEvent::Load { width, dst, src, offset });
-        let addr = self.reg(src)?;
-        let loaded_type = self.load_memory(context, &addr, Field::new(offset, width))?;
-        let mut next = self.next()?;
-        next.set_reg(dst, loaded_type)?;
+        let addr = match self.reg(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let loaded_type = match self.load_memory(context, &addr, Field::new(offset, width)) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, loaded_type) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         context.push_successor(next);
         Ok(())
     }
@@ -6083,7 +7153,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             return Err(VerifierErrorKind::IncompleteLddw);
         }
         let next_imm = context.code[next_pc].imm();
-        let resolved = context.calling_context.resolve_lddw(src, lower as i32, next_imm)?;
+        let resolved = match context.calling_context.resolve_lddw(src, lower as i32, next_imm) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
         let value = match resolved {
             ResolvedLddw::Imm(val) => {
                 context.emit_log(self.pc, VerifierLogEvent::LddwImm { dst, value: val });
@@ -6112,8 +7185,14 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
                 }
             }
         };
-        let mut next = self.jump_with_offset(1)?;
-        next.set_reg(dst, value)?;
+        let mut next = match self.jump_with_offset(1) {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, value) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         context.push_successor(next);
         Ok(())
     }
@@ -6129,7 +7208,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
     ) -> Result<(), VerifierErrorKind> {
         context
             .emit_log(self.pc, VerifierLogEvent::LoadFromPacket { width, offset, register_offset });
-        let src_type = self.reg(src)?;
+        let src_type = match self.reg(src) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
         let src_is_packet = match &context.calling_context.packet_type {
             Some(packet_type) => src_type == *packet_type,
             None => false,
@@ -6138,7 +7220,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             return Err(VerifierErrorKind::RegisterNotPacket(src));
         }
         if let Some(reg) = register_offset {
-            let reg_val = self.reg(reg)?;
+            let reg_val = match self.reg(reg) {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
             if !reg_val.is_written_scalar() {
                 return Err(VerifierErrorKind::UninitializedPacketOffset);
             }
@@ -6154,8 +7239,14 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
         // it as a terminating context with the dependencies of the exit path only.
 
         // Handle the case where the load succeeds.
-        let mut next = self.next()?;
-        next.set_reg(dst, Type::UNKNOWN_SCALAR)?;
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        match next.set_reg(dst, Type::UNKNOWN_SCALAR) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         next.registers[1] = Type::UNINITIALIZED;
         next.registers[2] = Type::UNINITIALIZED;
         next.registers[3] = Type::UNINITIALIZED;
@@ -6177,7 +7268,10 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             Source::Reg(r) => {
                 context
                     .emit_log(self.pc, VerifierLogEvent::StoreReg { width, dst, offset, src: r });
-                self.reg(r)?
+                match self.reg(r) {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                }
             }
             Source::Value(v) => {
                 context
@@ -6185,9 +7279,18 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
                 Type::ScalarValue(ScalarValueData::from_known(v & Type::mask(width)))
             }
         };
-        let mut next = self.next()?;
-        let addr = self.reg(dst)?;
-        next.store_memory(context, self.pc, &addr, Field::new(offset, width), value)?;
+        let mut next = match self.next() {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        let addr = match self.reg(dst) {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
+        match next.store_memory(context, self.pc, &addr, Field::new(offset, width), value) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
         context.push_successor(next);
         Ok(())
     }
