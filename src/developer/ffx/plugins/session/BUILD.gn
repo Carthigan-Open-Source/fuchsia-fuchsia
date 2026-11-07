@@ -6,21 +6,6 @@ import("//build/sdk/sdk_atom.gni")
 import("//build/testing/host_test_data.gni")
 import("//src/developer/ffx/build/ffx_tool.gni")
 
-group("tests") {
-  testonly = true
-
-  deps = [
-    "add:tests",
-    "drop-power-lease:tests",
-    "launch:tests",
-    "remove:tests",
-    "restart:tests",
-    "show:tests",
-    "start:tests",
-    "stop:tests",
-  ]
-}
-
 if (is_host) {
   bazel_ffx_tool("ffx_session_tool") {
     output_name = "ffx-session"

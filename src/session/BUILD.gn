@@ -32,6 +32,5 @@ group("tests") {
     "//src/session/examples:tests",
     "//src/session/lib:tests",
     "//src/session/tests",
-    "//src/session/tools:tests",
   ]
 }

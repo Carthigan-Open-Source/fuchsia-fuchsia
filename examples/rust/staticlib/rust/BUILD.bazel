@@ -11,9 +11,6 @@ exports_files(
     visibility = ["//examples/rust/staticlib:__pkg__"],
 )
 
-# LINT.IfChange(crust)
-# bazel2gn does not support rust_static_library; kept in BUILD.gn for //examples/rust/staticlib.
-# @bazel2gn:skip
 rust_static_library(
     name = "crust",
     srcs = ["src/lib.rs"],
@@ -21,4 +18,3 @@ rust_static_library(
     edition = "2024",
     visibility = ["//examples/rust/staticlib:__pkg__"],
 )
-# LINT.ThenChange(BUILD.gn:crust)

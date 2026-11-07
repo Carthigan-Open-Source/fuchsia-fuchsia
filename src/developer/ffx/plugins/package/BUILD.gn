@@ -14,14 +14,6 @@ group("tests") {
     "archive:tests",
     "archive/cat:tests",
     "archive/list:tests",
-    "blob/compress:tests",
-    "blob/decompress:tests",
-    "blob/hash:tests",
-    "far/cat:tests",
-    "far/list:tests",
-    "file-hash:tests",
-    "ota-manifest/generate:tests",
-    "ota-manifest/show:tests",
   ]
 }
 

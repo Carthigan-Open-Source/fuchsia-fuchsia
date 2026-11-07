@@ -228,7 +228,6 @@ hlcpp_visibility = [
   "//src/media/lib/test:*",
   "//src/media/playback/examples/audio_player:*",
   "//src/media/sounds/soundplayer:*",
-  "//src/media/testing/mock_profile_provider:*",
   "//src/performance/ktrace_provider:*",
   "//src/performance/lib/gperftools:*",
   "//src/performance/trace_manager:*",

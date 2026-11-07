@@ -54,8 +54,3 @@ if (is_host) {
     non_sdk_deps = [ ":ffx_wlan_tool_versioned" ]
   }
 }
-
-group("tests") {
-  testonly = true
-  deps = [ "client:tests" ]
-}

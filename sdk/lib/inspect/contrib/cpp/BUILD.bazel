@@ -43,7 +43,6 @@ fx_cc_test_binary(
     srcs = ["read_visitor_unittest.cc"],
     # TODO(https://fxbug.dev/570694755): Drop once the test includes
     # read_visitor.h with quotes instead of a root path in angle brackets.
-    # @bazel2gn:skip
     copts = ["-I."],
     tags = ["manual"],
     deps = [

@@ -12,9 +12,6 @@ exports_files(
     visibility = ["//examples/rust/cdylib:__pkg__"],
 )
 
-# LINT.IfChange(crust_cdylib)
-# bazel2gn does not support rust_shared_library; kept in BUILD.gn for //examples/rust/cdylib.
-# @bazel2gn:skip
 rust_shared_library(
     name = "crust-shared",
     srcs = ["src/lib.rs"],
@@ -24,7 +21,6 @@ rust_shared_library(
     visibility = ["//examples/rust/cdylib:__pkg__"],
 )
 
-# @bazel2gn:skip
 rust_shared_library(
     name = "crust-loadable",
     srcs = ["src/lib.rs"],
@@ -33,4 +29,3 @@ rust_shared_library(
     link_deps = with_fuchsia_rust_stdlib_link_deps([]),
     visibility = ["//examples/rust/cdylib:__pkg__"],
 )
-# LINT.ThenChange(BUILD.gn:crust_cdylib)

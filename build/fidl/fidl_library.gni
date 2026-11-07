@@ -432,7 +432,6 @@ template("fidl_library") {
               "//sdk/testing/fidl/protocols_tests:*",
               "//sdk/testing/fidl/types_tests:*",
               "//src/devices/tools/fidlgen_banjo/tests/fidl:*",
-              "//src/lib/fidl/c/coding_tables_tests:*",
               "//src/lib/fidl/c/walker_tests:*",
               "//src/lib/fidl/llcpp/tests/*",
               "//src/lib/fidl/rust/external_tests:*",

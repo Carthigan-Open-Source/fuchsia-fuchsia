@@ -11,9 +11,7 @@ group("hermetic_tests") {
   testonly = true
   deps = [
     ":rust-examples",
-    "cdylib:hermetic_tests",
     "dylib:hermetic_tests",
-    "staticlib:hermetic_tests",
   ]
 }
 

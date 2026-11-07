@@ -24,7 +24,7 @@ ffx_plugin(
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/sys/pkg/lib/update-package",
-        "//third_party/rust_crates/forks/prettytable-rs:prettytable",  # @bazel2gn:path_overwrite://third_party/rust_crates:prettytable-rs
+        "//third_party/rust_crates/forks/prettytable-rs:prettytable",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:ring",

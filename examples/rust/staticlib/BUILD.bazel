@@ -19,7 +19,6 @@ fx_cc_test_binary(
         "crust.cc",
         "//examples/rust/staticlib/rust:crust.h",
     ],
-    gn_output_name = "crust_test_bin",
     tags = ["manual"],
     deps = [
         "//examples/rust/staticlib/rust:crust",

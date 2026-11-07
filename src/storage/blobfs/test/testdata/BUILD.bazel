@@ -21,9 +21,7 @@ fx_cc_binary(
     build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
 )
 
-# Kept in BUILD.gn above the sentinel because bazel2gn does not translate
-# resource() or fuchsia_package_resource_group() targets.
-# @bazel2gn:skip
+# Also defined by hand in BUILD.gn, which GN uses.
 resource(
     name = "test_binary_resource",
     testonly = True,
@@ -32,7 +30,6 @@ resource(
     visibility = ["//src/storage/blobfs:__subpackages__"],
 )
 
-# @bazel2gn:skip
 fuchsia_package_resource_group(
     name = "blobfs_images",
     testonly = True,
