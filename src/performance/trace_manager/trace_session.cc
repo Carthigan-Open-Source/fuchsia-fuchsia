@@ -302,6 +302,7 @@ void TraceSession::Stop(bool write_results, StopTracingCallback callback) {
   session_start_timeout_.Cancel();
   CompletePendingStart();
   TransitionToState(State::kStopping);
+  write_results_on_stop_ = write_results;
   stop_callback_ = std::move(callback);
 
   for (const auto& tracee_variant : tracees_) {
@@ -323,11 +324,12 @@ void TraceSession::Stop(bool write_results, StopTracingCallback callback) {
     force_clear_buffer_contents_ = true;
   }
 
+  // Clear out before CheckAllProvidersStopped(), which may synchronously
+  // abort and destroy |this| if flushing fails.
+  additional_categories_.clear();
+
   session_stop_timeout_.PostDelayed(executor_.dispatcher(), stop_timeout_);
   CheckAllProvidersStopped();
-
-  // Clear out, must be respecified for each Start() request.
-  additional_categories_.clear();
 }
 
 // Called when a provider reports that it has started.
@@ -474,8 +476,10 @@ void TraceSession::OnProviderStopped(TraceProviderBundle* bundle, bool write_res
     return false;
   });
 
-  if (write_results) {
-    if (it != tracees_.end()) {
+  if (state_ == State::kStopped) {
+    // Late stop notification, nothing more to do.
+  } else if (state_ == State::kStopping) {
+    if (write_results && it != tracees_.end()) {
       auto& tracee = std::get<std::unique_ptr<Tracee>>(*it);
       if (!tracee->results_written()) {
         if (!WriteProviderData(tracee.get())) {
@@ -486,11 +490,6 @@ void TraceSession::OnProviderStopped(TraceProviderBundle* bundle, bool write_res
         }
       }
     }
-  }
-
-  if (state_ == State::kStopped) {
-    // Late stop notification, nothing more to do.
-  } else if (state_ == State::kStopping) {
     CheckAllProvidersStopped();
   } else {
     // Tracing may have terminated in the interim.
@@ -510,8 +509,10 @@ void TraceSession::OnV2ProviderStopped(ProviderConnection* connection, bool writ
     return false;
   });
 
-  if (write_results) {
-    if (it != tracees_.end()) {
+  if (state_ == State::kStopped) {
+    // Late stop notification, nothing more to do.
+  } else if (state_ == State::kStopping) {
+    if (write_results && it != tracees_.end()) {
       auto& tracee = std::get<std::unique_ptr<TraceeV2>>(*it);
       if (!tracee->results_written()) {
         if (!WriteV2ProviderData(tracee.get())) {
@@ -520,11 +521,6 @@ void TraceSession::OnV2ProviderStopped(ProviderConnection* connection, bool writ
         }
       }
     }
-  }
-
-  if (state_ == State::kStopped) {
-    // Late stop notification, nothing more to do.
-  } else if (state_ == State::kStopping) {
     CheckAllProvidersStopped();
   } else {
     // Tracing may have terminated in the interim.
@@ -566,12 +562,29 @@ void TraceSession::CheckAllProvidersStopped() {
 
   if (all_stopped) {
     FX_LOGS(DEBUG) << "All providers reporting stopped";
-    FX_LOGS(INFO) << "Flushing to socket";
-    buffer_forwarder_->Flush();
-
-    TransitionToState(State::kStopped);
-    NotifyStopped();
+    FinishStop();
   }
+}
+
+void TraceSession::FinishStop() {
+  FX_DCHECK(state_ == State::kStopping);
+  session_stop_timeout_.Cancel();
+
+  if (write_results_on_stop_) {
+    FX_LOGS(INFO) << "Flushing to socket";
+    if (TransferStatus status = buffer_forwarder_->Flush(); status != TransferStatus::kComplete) {
+      FX_LOGS(INFO) << "Aborting in FinishStop due to flush failed: " << status;
+      Abort();
+      return;
+    }
+  }
+  // Even if the consumer has closed the output socket, keep write_results_on_terminate_ set:
+  // in deferred mode, termination still copies provider buffers into the backing file, which
+  // test harnesses retrieve directly when the socket transfer fails (https://fxbug.dev/446873535).
+  // In eager mode, writing to the closed socket fails immediately and is ignored.
+
+  TransitionToState(State::kStopped);
+  NotifyStopped();
 }
 
 void TraceSession::NotifyStopped() {
@@ -643,10 +656,11 @@ void TraceSession::OnProviderTerminated(TraceProviderBundle* bundle) {
   } else if (state_ == State::kStopping) {
     // A trace provider may have disconnected without having been marked as
     // stopped. Check whether all remaining providers have now stopped.
+    // Note: CheckAllProvidersStopped() may synchronously abort and destroy |this|.
     CheckAllProvidersStopped();
+  } else if (state_ == State::kTerminating) {
+    TerminateSessionIfEmpty();
   }
-
-  TerminateSessionIfEmpty();
 }
 
 void TraceSession::OnV2ProviderTerminated(ProviderConnection* connection) {
@@ -680,14 +694,18 @@ void TraceSession::OnV2ProviderTerminated(ProviderConnection* connection) {
   } else if (state_ == State::kStopping) {
     // A trace provider may have disconnected without having been marked as
     // stopped. Check whether all remaining providers have now stopped.
+    // Note: CheckAllProvidersStopped() may synchronously abort and destroy |this|.
     CheckAllProvidersStopped();
+  } else if (state_ == State::kTerminating) {
+    TerminateSessionIfEmpty();
   }
-
-  TerminateSessionIfEmpty();
 }
 
 void TraceSession::TerminateSessionIfEmpty() {
   if (state_ == State::kTerminating && tracees_.empty()) {
+    if (write_results_on_terminate_) {
+      buffer_forwarder_->Flush();
+    }
     FX_LOGS(DEBUG) << "Marking session as terminated, no more tracees";
 
     session_terminate_timeout_.Cancel();
@@ -729,7 +747,6 @@ void TraceSession::SessionStopTimeout(async_dispatcher_t* dispatcher, async::Tas
   }
   FX_LOGS(WARNING) << "Timed out waiting for one or more providers to ack the stop request";
   FX_LOGS(DEBUG) << "Marking session as stopped, timed out waiting for tracee(s)";
-  TransitionToState(State::kStopped);
   std::erase_if(tracees_, [](auto& tracee_variant) {
     return std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
                                    if (tracee->state() != Tracee::State::kStopped) {
@@ -753,9 +770,7 @@ void TraceSession::SessionStopTimeout(async_dispatcher_t* dispatcher, async::Tas
                       tracee_variant);
   });
 
-  FX_LOGS(INFO) << "Flushing to socket";
-  buffer_forwarder_->Flush();
-  NotifyStopped();
+  FinishStop();
 }
 
 void TraceSession::SessionTerminateTimeout(async_dispatcher_t* dispatcher, async::TaskBase* task,
@@ -782,9 +797,8 @@ void TraceSession::SessionTerminateTimeout(async_dispatcher_t* dispatcher, async
                             }},
                  tracee_variant);
     }
-    auto callback = std::move(terminate_callback_);
-    FX_DCHECK(callback);
-    callback();
+    tracees_.clear();
+    TerminateSessionIfEmpty();
   }
 }
 

@@ -170,6 +170,17 @@ TransferStatus BufferForwarder::WriteChunkBy(BufferForwarder::ForwardStrategy st
   return WriteBuffer({reinterpret_cast<const uint8_t*>(offset_addr), bytes_written});
 }
 
+bool BufferForwarder::IsDestinationPeerClosed() const {
+  zx_signals_t observed = 0;
+  return destination_.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed) ==
+             ZX_OK &&
+         (observed & ZX_SOCKET_PEER_CLOSED);
+}
+
+TransferStatus BufferForwarder::Flush() {
+  return IsDestinationPeerClosed() ? TransferStatus::kReceiverDead : TransferStatus::kComplete;
+}
+
 TransferStatus BufferForwarder::WriteBuffer(cpp20::span<const uint8_t> data) const {
   while (!data.empty()) {
     if (TransferStatus status = WaitForSocketDrain(); status != TransferStatus::kComplete) {

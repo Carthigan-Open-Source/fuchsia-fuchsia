@@ -5,6 +5,8 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace-engine/fields.h>
 
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -32,6 +34,31 @@ std::vector<std::string> ProviderNamesInRecords(const std::vector<trace::Record>
     }
   }
   return names;
+}
+
+// Reads and decodes every record in the deferred-mode backing file /traces/trace.fxt into
+// |out_records|. Callers wrap this in ASSERT_NO_FATAL_FAILURE.
+void ReadRecordsFromDeferredTraceFile(std::vector<trace::Record>* out_records) {
+  std::unique_ptr<FILE, decltype(&fclose)> file(fopen("/traces/trace.fxt", "rb"), &fclose);
+  ASSERT_NE(file, nullptr) << "Failed to open /traces/trace.fxt: " << strerror(errno);
+
+  std::vector<uint8_t> bytes;
+  uint8_t chunk_buf[4096];
+  size_t bytes_read = 0;
+  while ((bytes_read = fread(chunk_buf, sizeof(uint8_t), sizeof(chunk_buf), file.get())) > 0) {
+    bytes.insert(bytes.end(), chunk_buf, chunk_buf + bytes_read);
+  }
+  ASSERT_EQ(ferror(file.get()), 0) << "Failed to read /traces/trace.fxt";
+  ASSERT_EQ(bytes.size() % sizeof(uint64_t), 0u);
+
+  trace::TraceReader reader(
+      [out_records](trace::Record record) { out_records->push_back(std::move(record)); },
+      [](std::string_view error) { ADD_FAILURE() << "TraceReader error: " << error; });
+  std::vector<uint64_t> words(trace::BytesToWords(bytes.size()));
+  std::memcpy(words.data(), bytes.data(), bytes.size());
+  trace::Chunk chunk(words.data(), words.size());
+  EXPECT_TRUE(reader.ReadRecords(chunk));
+  EXPECT_EQ(chunk.remaining_words(), 0u);
 }
 
 }  // namespace
@@ -527,6 +554,193 @@ TEST_F(TraceManagerTest, StopTimeoutIgnoresLateV2EventsAndAllowsRestart) {
   EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
 }
 
+// Verify synchronous FinishStop() failure safely self-deletes TraceSession without UAF when
+// triggered from StopTracing with additional_categories populated.
+TEST_F(TraceManagerTest, StopFlushFailureWithAdditionalCategoriesAbortsWithoutUaf) {
+  ConnectToProvisionerService();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+
+  auto start_options = GetDefaultStartOptions();
+  start_options.additional_categories(std::vector<std::string>{
+      "extra_category_alpha_long_string_for_heap_storage",
+      "extra_category_beta_long_string_for_heap_storage",
+  });
+  ASSERT_TRUE(StartSession(std::move(start_options)));
+
+  DropSocket();
+  std::optional<fuchsia_tracing_controller::StopError> stop_error;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_error](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_error());
+            ASSERT_TRUE(res.error_value().is_domain_error());
+            stop_error = res.error_value().domain_error();
+          });
+  RunLoopUntilIdle();
+  EXPECT_EQ(stop_error, fuchsia_tracing_controller::StopError::kAborted);
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify synchronous FinishStop() failure safely self-deletes TraceSession without UAF when a V1
+// provider disconnects while the session is kStopping.
+TEST_F(TraceManagerTest, StopFlushFailureOnV1ProviderDisconnectAbortsWithoutUaf) {
+  ConnectToProvisionerService();
+
+  FakeProvider* v1_provider = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &v1_provider));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  std::optional<fuchsia_tracing_controller::StopError> stop_error;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_error](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_error());
+            ASSERT_TRUE(res.error_value().is_domain_error());
+            stop_error = res.error_value().domain_error();
+          });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  DropSocket();
+  DisconnectAllProviders();
+  RunLoopUntilIdle();
+  EXPECT_EQ(stop_error, fuchsia_tracing_controller::StopError::kAborted);
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify synchronous FinishStop() failure safely self-deletes TraceSession without UAF when a V2
+// provider disconnects while the session is kStopping.
+TEST_F(TraceManagerTest, StopFlushFailureOnV2ProviderDisconnectAbortsWithoutUaf) {
+  ConnectToProvisionerService();
+
+  FakeProviderV2* v2_provider = nullptr;
+  ASSERT_TRUE(AddFakeProviderV2(kProvider1Pid, kProvider1Name, &v2_provider));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  std::optional<fuchsia_tracing_controller::StopError> stop_error;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_error](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_error());
+            ASSERT_TRUE(res.error_value().is_domain_error());
+            stop_error = res.error_value().domain_error();
+          });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  DropSocket();
+  DisconnectAllProviders();
+  RunLoopUntilIdle();
+  EXPECT_EQ(stop_error, fuchsia_tracing_controller::StopError::kAborted);
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify that on a deferred session, a provider stopping normally writes its buffer to the backing
+// file (which succeeds even though the consumer socket is closed), and FinishStop() then aborts the
+// session with kAborted when flushing that file to the closed socket fails.
+TEST_F(TraceManagerTest, DeferredStopFlushFailureAfterProviderStopsAborts) {
+  ConnectToProvisionerService();
+
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  std::optional<fuchsia_tracing_controller::StopError> stop_error;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_error](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_error());
+            ASSERT_TRUE(res.error_value().is_domain_error());
+            stop_error = res.error_value().domain_error();
+          });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  DropSocket();
+  MarkAllProvidersStopped();
+  RunLoopUntilIdle();
+  EXPECT_EQ(stop_error, fuchsia_tracing_controller::StopError::kAborted);
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify that on a deferred session, SessionStopTimeout() evicting an unresponsive provider and
+// then failing to flush the backing file to a closed consumer socket aborts the session with
+// kAborted.
+TEST_F(TraceManagerTest, DeferredStopFlushFailureAfterStopTimeoutAborts) {
+  ConnectToProvisionerService();
+
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  std::optional<fuchsia_tracing_controller::StopError> stop_error;
+  session_client()
+      ->StopTracing({{GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [&stop_error](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& res) {
+            ASSERT_TRUE(res.is_error());
+            ASSERT_TRUE(res.error_value().is_domain_error());
+            stop_error = res.error_value().domain_error();
+          });
+  RunLoopUntilIdle();
+  ASSERT_EQ(GetSessionState(), SessionState::kStopping);
+
+  // The provider never acks Stop, so the 60s stop timeout fires.
+  DropSocket();
+  RunLoopFor(zx::sec(60));
+  EXPECT_EQ(stop_error, fuchsia_tracing_controller::StopError::kAborted);
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+}
+
+// Verify that closing the consumer socket and then terminating a started deferred session without
+// calling StopTracing still copies provider buffers into /traces/trace.fxt during termination, so
+// harnesses that retrieve the file directly when the socket transfer fails
+// (https://fxbug.dev/446873535) get the provider data.
+TEST_F(TraceManagerTest, DeferredTerminateWithDroppedSocketWritesProviderDataToFile) {
+  ConnectToProvisionerService();
+
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  DropSocket();
+  ASSERT_TRUE(TerminateSession());
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+
+  std::vector<trace::Record> records;
+  ASSERT_NO_FATAL_FAILURE(ReadRecordsFromDeferredTraceFile(&records));
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+}
+
 // Verify multi-run deferred sessions flush subsequent runs cleanly without dropping Run 2 records
 // or re-sending Run 1 records.
 TEST_F(TraceManagerTest, DeferredMultiRunFlushesSubsequentRunRecords) {
@@ -587,6 +801,116 @@ TEST_F(TraceManagerTest, DeferredMultiRunFlushesSubsequentRunRecords) {
   EXPECT_EQ(count_init_records(), 2);
 
   ASSERT_TRUE(TerminateSession());
+}
+
+// Verify StopTracing with write_results=false on a deferred session does not flush
+// /traces/trace.fxt to the consumer socket until a subsequent StopTracing(write_results=true) or
+// session termination requests results.
+TEST_F(TraceManagerTest, DeferredStopWithoutWriteResultsDoesNotFlushFileUntilRequested) {
+  ConnectToProvisionerService();
+
+  FakeProvider* v1_provider = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &v1_provider));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+
+  std::vector<trace::Record> records;
+  trace::TraceReader reader(
+      [&records](trace::Record record) { records.push_back(std::move(record)); },
+      [](std::string_view error) { ADD_FAILURE() << "TraceReader error: " << error; });
+
+  auto drain_into_reader = [&]() {
+    std::vector<uint8_t> bytes;
+    uint8_t chunk_buf[4096];
+    while (true) {
+      size_t actual = 0;
+      zx_status_t status = destination().read(0, chunk_buf, sizeof(chunk_buf), &actual);
+      if (status == ZX_ERR_SHOULD_WAIT || status == ZX_ERR_PEER_CLOSED) {
+        break;
+      }
+      ASSERT_EQ(status, ZX_OK);
+      bytes.insert(bytes.end(), chunk_buf, chunk_buf + actual);
+    }
+    ASSERT_GT(bytes.size(), 0u);
+    ASSERT_EQ(bytes.size() % sizeof(uint64_t), 0u);
+    std::vector<uint64_t> words(trace::BytesToWords(bytes.size()));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    trace::Chunk chunk(words.data(), words.size());
+    EXPECT_TRUE(reader.ReadRecords(chunk));
+    EXPECT_EQ(chunk.remaining_words(), 0u);
+  };
+
+  auto count_init_records = [&]() {
+    return std::ranges::count_if(records, [](const trace::Record& r) {
+      return r.type() == trace::RecordType::kInitialization;
+    });
+  };
+
+  // Run 1: StopTracing with write_results=false must NOT flush /traces/trace.fxt to destination().
+  ASSERT_TRUE(StartSession());
+  fuchsia_tracing_controller::StopOptions no_write_options;
+  no_write_options.write_results(false);
+  ASSERT_TRUE(StopSession(std::move(no_write_options)));
+
+  zx_signals_t pending = 0;
+  EXPECT_EQ(destination().wait_one(ZX_SOCKET_READABLE, zx::time::infinite_past(), &pending),
+            ZX_ERR_TIMED_OUT);
+
+  // Run 2: StopTracing with write_results=true flushes buffered trace data (Run 1 retained + Run
+  // 2).
+  ASSERT_TRUE(StartSession());
+  ASSERT_TRUE(StopSession());
+  ASSERT_NO_FATAL_FAILURE(drain_into_reader());
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
+  const auto init_count_after_run2 = count_init_records();
+  EXPECT_GE(init_count_after_run2, 1);
+
+  // Run 3: StopTracing with write_results=false again leaves destination() unreadable, while
+  // subsequent TerminateSession() flushes the retained Run 3 records.
+  ASSERT_TRUE(StartSession());
+  fuchsia_tracing_controller::StopOptions no_write_options_2;
+  no_write_options_2.write_results(false);
+  ASSERT_TRUE(StopSession(std::move(no_write_options_2)));
+  EXPECT_EQ(destination().wait_one(ZX_SOCKET_READABLE, zx::time::infinite_past(), &pending),
+            ZX_ERR_TIMED_OUT);
+
+  ASSERT_TRUE(TerminateSession());
+  ASSERT_NO_FATAL_FAILURE(drain_into_reader());
+  EXPECT_GT(count_init_records(), init_count_after_run2);
+}
+
+// Verify the `ffx trace stop --abort` sequence (`TraceTask::abort()`: drop the socket, then
+// `StopTracing({ write_results: false })`) on a `defer_transfer = true` session returns Ok, and
+// that the subsequent `TerminateSession()` still copies provider buffers into `/traces/trace.fxt`.
+// Test harnesses rely on this when they retrieve the file directly after a failed socket transfer
+// (https://fxbug.dev/446873535).
+TEST_F(TraceManagerTest, DeferredStopWithoutWriteResultsAndDroppedSocketWritesFileOnTerminate) {
+  ConnectToProvisionerService();
+
+  FakeProvider* v1_provider = nullptr;
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name, &v1_provider));
+  RunLoopUntilIdle();
+
+  auto config = GetDefaultTraceConfig();
+  config.defer_transfer(true);
+  ASSERT_TRUE(InitializeSession(std::move(config)));
+  ASSERT_TRUE(StartSession());
+
+  DropSocket();
+  fuchsia_tracing_controller::StopOptions no_write_options;
+  no_write_options.write_results(false);
+  ASSERT_TRUE(StopSession(std::move(no_write_options)));
+  EXPECT_EQ(GetSessionState(), SessionState::kStopped);
+
+  ASSERT_TRUE(TerminateSession());
+  EXPECT_EQ(GetSessionState(), SessionState::kNonexistent);
+
+  std::vector<trace::Record> records;
+  ASSERT_NO_FATAL_FAILURE(ReadRecordsFromDeferredTraceFile(&records));
+  EXPECT_THAT(ProviderNamesInRecords(records), ElementsAre(kProvider1Name));
 }
 
 namespace {

@@ -181,6 +181,11 @@ class TraceManagerTest : public gtest::TestLoopFixture,
   }
 
   void DropSocket() { destination_.reset(); }
+  void DisconnectAllProviders() {
+    for (auto& binding : fake_provider_bindings_) {
+      std::visit([](auto& p) { p->Disconnect(); }, binding);
+    }
+  }
   const zx::socket& destination() const { return destination_; }
 
   // Reads and decodes all records currently buffered on the consumer end of the trace socket.

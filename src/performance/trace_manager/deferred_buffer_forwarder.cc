@@ -36,7 +36,6 @@ DeferredBufferForwarder::DeferredBufferForwarder(zx::socket destination,
 }
 
 DeferredBufferForwarder::~DeferredBufferForwarder() {
-  Flush();
   if (buffer_file_ != nullptr) {
     fclose(buffer_file_);
   }
@@ -46,7 +45,7 @@ DeferredBufferForwarder::~DeferredBufferForwarder() {
 }
 TransferStatus DeferredBufferForwarder::Flush() {
   if (flushed_) {
-    return TransferStatus::kComplete;
+    return BufferForwarder::Flush();
   }
   FX_LOGS(INFO) << "Flushing trace file to socket: backpressure threshold="
                 << backpressure_percentage_
@@ -83,7 +82,7 @@ TransferStatus DeferredBufferForwarder::Flush() {
     read_offset_ += static_cast<off_t>(bytes_read);
   }
   flushed_ = true;
-  return TransferStatus::kComplete;
+  return BufferForwarder::Flush();
 }
 
 TransferStatus DeferredBufferForwarder::WriteBuffer(cpp20::span<const uint8_t> data) const {
