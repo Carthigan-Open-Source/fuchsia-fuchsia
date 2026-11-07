@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Build-only tests of the macros in //build/bazel/rules:zx_library.bzl."""
+"""Tests for the platform Bazel C++ rules and macros."""
 
 load(
     "//build/bazel/rules:zx_library.bzl",
@@ -17,9 +17,9 @@ package(default_applicable_licenses = ["//:license"])
 # rewrite, and `implementation_deps`.
 
 cc_shared_library_zx(
-    name = "shared",
-    srcs = ["lib.cc"],
-    hdrs = ["include/zx_library_test/lib.h"],
+    name = "test_shared_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
     implementation_deps = ["//sdk/lib/stdcompat"],
     includes = ["include"],
     deps = ["//sdk/lib/fit:headers"],
@@ -27,9 +27,9 @@ cc_shared_library_zx(
 
 # A shared library that links the C++ standard library statically.
 cc_shared_library_zx(
-    name = "shared_static_libcxx",
-    srcs = ["lib.cc"],
-    hdrs = ["include/zx_library_test/lib.h"],
+    name = "test_shared_library_static_libcxx_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
     build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
     implementation_deps = ["//sdk/lib/stdcompat"],
     includes = ["include"],
@@ -37,18 +37,18 @@ cc_shared_library_zx(
 )
 
 cc_source_library_zx(
-    name = "source",
-    srcs = ["lib.cc"],
-    hdrs = ["include/zx_library_test/lib.h"],
+    name = "test_source_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
     implementation_deps = ["//sdk/lib/stdcompat"],
     includes = ["include"],
     deps = ["//sdk/lib/fit:headers"],
 )
 
 cc_static_library_zx(
-    name = "static",
-    srcs = ["lib.cc"],
-    hdrs = ["include/zx_library_test/lib.h"],
+    name = "test_static_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
     implementation_deps = ["//sdk/lib/stdcompat"],
     includes = ["include"],
     deps = ["//sdk/lib/fit:headers"],
@@ -58,10 +58,10 @@ filegroup(
     name = "build_only_tests",
     testonly = True,
     srcs = [
-        ":shared",
-        ":shared_static_libcxx",
-        ":source",
-        ":static",
+        ":test_shared_library_static_libcxx_zx",
+        ":test_shared_library_zx",
+        ":test_source_library_zx",
+        ":test_static_library_zx",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

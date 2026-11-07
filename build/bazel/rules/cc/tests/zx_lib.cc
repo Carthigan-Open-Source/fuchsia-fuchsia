@@ -4,6 +4,6 @@
 
 #include <lib/stdcompat/utility.h>
 
-#include <zx_library_test/lib.h>
+#include <zx_lib/public.h>
 
 int zx_library_test_call(fit::function<int()> f) { return f(); }

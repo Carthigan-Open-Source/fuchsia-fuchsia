@@ -13,8 +13,8 @@ are currently just thin wrappers around the built-in C++ rules.
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 visibility([
+    "//build/bazel/rules/cc/tests",
     "//build/bazel/rules/idk/private/...",  # Uses helper functions defined here.
-    "//build/bazel/rules/tests/zx_library",
     "//src/devices/...",
     "//src/firmware/lib/...",
     "//src/lib/...",
