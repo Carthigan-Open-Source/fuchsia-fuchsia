@@ -32,6 +32,26 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+rustc_library("ebpf_core") {
+  sources = [
+    "core/src/api.rs",
+    "core/src/converter.rs",
+    "core/src/error.rs",
+    "core/src/executor.rs",
+    "core/src/lib.rs",
+    "core/src/maps.rs",
+    "core/src/program.rs",
+    "core/src/scalar_value.rs",
+    "core/src/verifier.rs",
+    "core/src/visitor.rs",
+  ]
+  crate_name = "ebpf_core"
+  source_root = "core/src/lib.rs"
+  edition = "2024"
+  lint_config = "//src/starnix/build:kernel_library_config"
+  visibility = [ ":*" ]
+}
+
 rustc_library("ebpf") {
   sources = []
   sources += [
@@ -47,7 +67,6 @@ rustc_library("ebpf") {
     "src/program.rs",
     "src/scalar_value.rs",
     "src/verifier.rs",
-    "src/visitor.rs",
   ]
   if (is_fuchsia) {
     sources += [ "src/jit/fuchsia.rs" ]
@@ -65,6 +84,7 @@ rustc_library("ebpf") {
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
   deps = []
   deps += [
+    ":ebpf_core",
     "//src/starnix/lib/linux_uapi",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
@@ -94,7 +114,6 @@ rustc_test("ebpf_test") {
     "src/program.rs",
     "src/scalar_value.rs",
     "src/verifier.rs",
-    "src/visitor.rs",
   ]
   if (is_fuchsia) {
     sources += [ "src/jit/fuchsia.rs" ]
@@ -111,6 +130,7 @@ rustc_test("ebpf_test") {
                     [ "//third_party/rust_crates:pest_derive" ]
   deps = []
   deps += [
+    ":ebpf_core",
     "//src/starnix/lib/linux_uapi",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",

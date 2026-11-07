@@ -12,6 +12,27 @@ package(
 )
 
 rustc_library(
+    name = "ebpf_core",
+    srcs = [
+        "core/src/api.rs",
+        "core/src/converter.rs",
+        "core/src/error.rs",
+        "core/src/executor.rs",
+        "core/src/lib.rs",
+        "core/src/maps.rs",
+        "core/src/program.rs",
+        "core/src/scalar_value.rs",
+        "core/src/verifier.rs",
+        "core/src/visitor.rs",
+    ],
+    crate_name = "ebpf_core",
+    crate_root = "core/src/lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//visibility:private"],
+)
+
+rustc_library(
     name = "ebpf",
     srcs = [
         "src/api.rs",
@@ -26,7 +47,6 @@ rustc_library(
         "src/program.rs",
         "src/scalar_value.rs",
         "src/verifier.rs",
-        "src/visitor.rs",
     ] + select({
         "@platforms//os:fuchsia": ["src/jit/fuchsia.rs"],
         "//conditions:default": [],
@@ -42,6 +62,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:derivative",
     ],
     deps = [
+        ":ebpf_core",
         "//src/starnix/lib/linux_uapi",
         "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",

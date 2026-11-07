@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-extern crate alloc;
-
 pub mod api;
 mod conformance;
 pub mod converter;
@@ -15,7 +13,6 @@ pub mod memio;
 pub mod program;
 mod scalar_value;
 pub mod verifier;
-mod visitor;
 
 pub use api::*;
 pub use converter::*;

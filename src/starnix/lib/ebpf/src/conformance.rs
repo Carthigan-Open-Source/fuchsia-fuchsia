@@ -1641,7 +1641,7 @@ RAW = { "-- raw" ~ EOL ~
         if let Some(value) = test_case.result {
             let verified_program = verified_program.expect("program must be loadable");
             let maps = verified_program
-                .maps
+                .maps()
                 .iter()
                 .map(|schema| TestMap { schema: *schema })
                 .collect::<Vec<_>>();
