@@ -4126,7 +4126,7 @@ When all subtools that will be migrated to the SDK have been migrated,
 this config flag will be set to true by default, deprecated, and eventually
 removed: TODO(b/287779902)
 
-**Current value (from the default):** `false`
+**Current value (from the default):** `true`
 
 From //src/developer/ffx/config.gni:19
 
