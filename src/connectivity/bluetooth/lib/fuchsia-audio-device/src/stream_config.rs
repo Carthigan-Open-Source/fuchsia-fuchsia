@@ -145,7 +145,7 @@ impl SoftStreamConfig {
         manufacturer: &str,
         product: &str,
         clock_domain: u32,
-        pcm_format: fidl_fuchsia_media::PcmFormat,
+        pcm_format: fidl_fuchsia_media::PcmFormat2,
         packet_duration: zx::MonotonicDuration,
         initial_external_delay: zx::MonotonicDuration,
     ) -> Result<(ClientEnd<StreamConfigMarker>, AudioFrameStream)> {
@@ -167,7 +167,7 @@ impl SoftStreamConfig {
         manufacturer: &str,
         product: &str,
         clock_domain: u32,
-        pcm_format: fidl_fuchsia_media::PcmFormat,
+        pcm_format: fidl_fuchsia_media::PcmFormat2,
         buffer: zx::MonotonicDuration,
     ) -> Result<(ClientEnd<StreamConfigMarker>, AudioFrameSink)> {
         let (client, soft_stream_config) = SoftStreamConfig::build(
@@ -189,31 +189,43 @@ impl SoftStreamConfig {
         product: &str,
         clock_domain: u32,
         is_output: bool,
-        pcm_format: fidl_fuchsia_media::PcmFormat,
+        pcm_format: fidl_fuchsia_media::PcmFormat2,
         packet_duration: zx::MonotonicDuration,
         initial_external_delay: zx::MonotonicDuration,
     ) -> Result<(ClientEnd<StreamConfigMarker>, SoftStreamConfig)> {
-        if pcm_format.bits_per_sample % 8 != 0 {
-            // Non-byte-aligned format not allowed.
+        let fidl_fuchsia_media::PcmFormat2 {
+            bits_per_sample: Some(bits_per_sample),
+            frames_per_second: Some(frames_per_second),
+            channel_map: Some(ref channel_map),
+            ..
+        } = pcm_format
+        else {
+            return Err(Error::InvalidArgs);
+        };
+        if bits_per_sample == 0
+            || bits_per_sample % 8 != 0
+            || bits_per_sample > u8::MAX as u32
+            || frames_per_second == 0
+            || channel_map.is_empty()
+        {
             return Err(Error::InvalidArgs);
         }
         let (client, request_stream) =
             fidl::endpoints::create_request_stream::<StreamConfigMarker>();
 
-        let number_of_channels = pcm_format.channel_map.len();
+        let number_of_channels = channel_map.len();
         let attributes = vec![ChannelAttributes::default(); number_of_channels];
         let channel_set = ChannelSet { attributes: Some(attributes), ..Default::default() };
         let supported_formats = PcmSupportedFormats {
             channel_sets: Some(vec![channel_set]),
             sample_formats: Some(vec![SampleFormat::PcmSigned]),
-            bytes_per_sample: Some(vec![(pcm_format.bits_per_sample / 8) as u8]),
-            valid_bits_per_sample: Some(vec![pcm_format.bits_per_sample as u8]),
-            frame_rates: Some(vec![pcm_format.frames_per_second]),
+            bytes_per_sample: Some(vec![(bits_per_sample / 8) as u8]),
+            valid_bits_per_sample: Some(vec![bits_per_sample as u8]),
+            frame_rates: Some(vec![frames_per_second]),
             ..Default::default()
         };
 
-        let packet_frames =
-            frames_from_duration(pcm_format.frames_per_second as usize, packet_duration);
+        let packet_frames = frames_from_duration(frames_per_second as usize, packet_duration);
 
         let soft_stream_config = SoftStreamConfig {
             stream_config_stream: request_stream,
@@ -224,7 +236,7 @@ impl SoftStreamConfig {
             clock_domain,
             supported_formats,
             packet_frames,
-            frame_bytes: (pcm_format.bits_per_sample / 8) as usize,
+            frame_bytes: (bits_per_sample / 8) as usize,
             ring_buffer_stream: Default::default(),
             frame_vmo: Arc::new(Mutex::new(frame_vmo::FrameVmo::new()?)),
             external_delay: initial_external_delay,
@@ -501,7 +513,7 @@ impl SoftStreamConfig {
 pub(crate) mod tests {
     use super::*;
 
-    use fidl_fuchsia_media::{AudioChannelId, AudioPcmMode, PcmFormat};
+    use fidl_fuchsia_media::{AudioChannelId2, AudioPcmMode2, PcmFormat2};
 
     use async_utils::PollExt;
     use fixture::fixture;
@@ -516,11 +528,12 @@ pub(crate) mod tests {
         F: FnOnce(fasync::TestExecutor, StreamConfigProxy, AudioFrameStream) -> (),
     {
         let exec = fasync::TestExecutor::new_with_fake_time();
-        let format = PcmFormat {
-            pcm_mode: AudioPcmMode::Linear,
-            bits_per_sample: 16,
-            frames_per_second: 44100,
-            channel_map: vec![AudioChannelId::Lf, AudioChannelId::Rf],
+        let format = PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(44100),
+            channel_map: Some(vec![AudioChannelId2::Fl, AudioChannelId2::Fr]),
+            ..Default::default()
         };
         let (client, frame_stream) = SoftStreamConfig::create_output(
             TEST_UNIQUE_ID,
@@ -577,11 +590,12 @@ pub(crate) mod tests {
 
     #[fuchsia::test]
     fn soft_stream_config_audio_should_end_when_stream_dropped() {
-        let format = PcmFormat {
-            pcm_mode: AudioPcmMode::Linear,
-            bits_per_sample: 16,
-            frames_per_second: 48000,
-            channel_map: vec![AudioChannelId::Lf, AudioChannelId::Rf],
+        let format = PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(48000),
+            channel_map: Some(vec![AudioChannelId2::Fl, AudioChannelId2::Fr]),
+            ..Default::default()
         };
 
         let mut exec = fasync::TestExecutor::new_with_fake_time();
@@ -748,6 +762,38 @@ pub(crate) mod tests {
                 assert_eq!(zx::MonotonicDuration::from_millis(150).into_nanos(), x)
             }
             other => panic!("Expected the correct delay info, got {other:?}"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn build_invalid_args() {
+        let valid_format = PcmFormat2 {
+            pcm_mode: Some(AudioPcmMode2::Linear),
+            bits_per_sample: Some(16),
+            frames_per_second: Some(48000),
+            channel_map: Some(vec![AudioChannelId2::Fl, AudioChannelId2::Fr]),
+            ..Default::default()
+        };
+
+        let invalid_formats = [
+            PcmFormat2 { bits_per_sample: Some(0), ..valid_format.clone() },
+            PcmFormat2 { bits_per_sample: Some(256), ..valid_format.clone() },
+            PcmFormat2 { frames_per_second: Some(0), ..valid_format.clone() },
+            PcmFormat2 { channel_map: Some(vec![]), ..valid_format },
+        ];
+
+        for format in invalid_formats {
+            let res = SoftStreamConfig::build(
+                TEST_UNIQUE_ID,
+                "Google",
+                "UnitTest",
+                TEST_CLOCK_DOMAIN,
+                true,
+                format,
+                zx::MonotonicDuration::from_millis(100),
+                zx::MonotonicDuration::from_millis(50),
+            );
+            assert!(matches!(res, Err(Error::InvalidArgs)));
         }
     }
 }
