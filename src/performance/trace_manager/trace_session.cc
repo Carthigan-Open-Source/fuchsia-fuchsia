@@ -228,6 +228,9 @@ void TraceSession::Terminate(fit::closure callback) {
     return;
   }
 
+  session_start_timeout_.Cancel();
+  session_stop_timeout_.Cancel();
+  CompletePendingStart();
   TransitionToState(State::kTerminating);
   terminate_callback_ = std::move(callback);
 
@@ -296,6 +299,8 @@ void TraceSession::Stop(bool write_results, StopTracingCallback callback) {
   FX_DCHECK(state_ == State::kInitialized || state_ == State::kStarting ||
             state_ == State::kStarted);
 
+  session_start_timeout_.Cancel();
+  CompletePendingStart();
   TransitionToState(State::kStopping);
   stop_callback_ = std::move(callback);
 
@@ -447,6 +452,15 @@ void TraceSession::NotifyStarted() {
   if (start_callback_) {
     FX_LOGS(DEBUG) << "Marking session as having started";
     session_start_timeout_.Cancel();
+    auto callback = std::move(start_callback_);
+    callback(fit::ok());
+  }
+}
+
+void TraceSession::CompletePendingStart() {
+  // Tracing did begin, however briefly. Complete StartTracing before stopping
+  // or terminating so the client sees replies in request order.
+  if (start_callback_) {
     auto callback = std::move(start_callback_);
     callback(fit::ok());
   }
@@ -685,6 +699,9 @@ void TraceSession::TerminateSessionIfEmpty() {
 
 void TraceSession::SessionStartTimeout(async_dispatcher_t* dispatcher, async::TaskBase* task,
                                        zx_status_t status) {
+  if (state_ != State::kStarting) {
+    return;
+  }
   FX_LOGS(WARNING) << "Timed out waiting for one or more providers to ack the start request";
   for (auto& tracee_variant : tracees_) {
     std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
@@ -707,38 +724,38 @@ void TraceSession::SessionStartTimeout(async_dispatcher_t* dispatcher, async::Ta
 
 void TraceSession::SessionStopTimeout(async_dispatcher_t* dispatcher, async::TaskBase* task,
                                       zx_status_t status) {
-  FX_LOGS(WARNING) << "Timed out waiting for one or more providers to ack the stop request";
-
-  if (state_ == State::kStopping) {
-    FX_LOGS(DEBUG) << "Marking session as stopped, timed out waiting for tracee(s)";
-    TransitionToState(State::kStopped);
-    std::erase_if(tracees_, [](auto& tracee_variant) {
-      return std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
-                                     if (tracee->state() != Tracee::State::kStopped) {
-                                       FX_LOGS(WARNING) << "Timed out waiting for trace provider "
-                                                        << *tracee->bundle() << " to stop";
-                                       tracee->Terminate();
-                                       return true;
-                                     }
-                                     return false;
-                                   },
-                                   [](const std::unique_ptr<TraceeV2>& tracee) {
-                                     if (tracee->state() != Tracee::State::kStopped) {
-                                       FX_LOGS(WARNING) << std::format(
-                                           "Timed out waiting for trace provider {} to stop",
-                                           *(tracee->connection()));
-                                       tracee->Terminate([] {});
-                                       return true;
-                                     }
-                                     return false;
-                                   }},
-                        tracee_variant);
-    });
-
-    FX_LOGS(INFO) << "Flushing to socket";
-    buffer_forwarder_->Flush();
-    NotifyStopped();
+  if (state_ != State::kStopping) {
+    return;
   }
+  FX_LOGS(WARNING) << "Timed out waiting for one or more providers to ack the stop request";
+  FX_LOGS(DEBUG) << "Marking session as stopped, timed out waiting for tracee(s)";
+  TransitionToState(State::kStopped);
+  std::erase_if(tracees_, [](auto& tracee_variant) {
+    return std::visit(overloaded{[](const std::unique_ptr<Tracee>& tracee) {
+                                   if (tracee->state() != Tracee::State::kStopped) {
+                                     FX_LOGS(WARNING) << "Timed out waiting for trace provider "
+                                                      << *tracee->bundle() << " to stop";
+                                     tracee->Terminate();
+                                     return true;
+                                   }
+                                   return false;
+                                 },
+                                 [](const std::unique_ptr<TraceeV2>& tracee) {
+                                   if (tracee->state() != Tracee::State::kStopped) {
+                                     FX_LOGS(WARNING) << std::format(
+                                         "Timed out waiting for trace provider {} to stop",
+                                         *(tracee->connection()));
+                                     tracee->Terminate([] {});
+                                     return true;
+                                   }
+                                   return false;
+                                 }},
+                      tracee_variant);
+  });
+
+  FX_LOGS(INFO) << "Flushing to socket";
+  buffer_forwarder_->Flush();
+  NotifyStopped();
 }
 
 void TraceSession::SessionTerminateTimeout(async_dispatcher_t* dispatcher, async::TaskBase* task,

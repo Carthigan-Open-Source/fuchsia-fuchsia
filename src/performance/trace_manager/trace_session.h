@@ -138,6 +138,9 @@ class TraceSession {
   void OnV2ProviderStarted(ProviderConnection* connection);
   void CheckAllProvidersStarted();
   void NotifyStarted();
+  // Replies Ok to a StartTracing request still pending when Stop() or
+  // Terminate() interrupts startup. Does not change |state_|.
+  void CompletePendingStart();
 
   // Provider stopping processing.
   void OnProviderStopped(TraceProviderBundle* bundle, bool write_results);

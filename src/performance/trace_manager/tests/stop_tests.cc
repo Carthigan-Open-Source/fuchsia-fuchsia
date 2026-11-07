@@ -6,6 +6,8 @@
 #include <lib/trace-engine/fields.h>
 
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -585,6 +587,120 @@ TEST_F(TraceManagerTest, DeferredMultiRunFlushesSubsequentRunRecords) {
   EXPECT_EQ(count_init_records(), 2);
 
   ASSERT_TRUE(TerminateSession());
+}
+
+namespace {
+
+constexpr uint32_t kShortStartTimeoutMilliseconds = 1000;
+
+// Pipelines StartTracing and StopTracing while the registered provider never acks start, and
+// verifies StartTracing completes with Ok before StopTracing replies, and that the start timeout
+// firing later neither reverts the stopped session to kStarted nor replies again.
+void VerifyStopWhileStartingCompletesStartFirst(TraceManagerTest* fixture) {
+  auto config = TraceManagerTest::GetDefaultTraceConfig();
+  config.start_timeout_milliseconds(kShortStartTimeoutMilliseconds);
+  ASSERT_TRUE(fixture->InitializeSession(std::move(config)));
+
+  // Shared so that replies delivered during fixture teardown never touch a dead stack frame.
+  struct Replies {
+    std::vector<std::string> order;
+    std::optional<bool> start_ok;
+    std::optional<bool> stop_ok;
+  };
+  auto replies = std::make_shared<Replies>();
+  fixture->session_client()
+      ->StartTracing({{TraceManagerTest::GetDefaultStartOptions()}})
+      .ThenExactlyOnce(
+          [replies](fidl::Result<fuchsia_tracing_controller::Session::StartTracing>& result) {
+            replies->order.emplace_back("start");
+            replies->start_ok = result.is_ok();
+          });
+  fixture->session_client()
+      ->StopTracing({{TraceManagerTest::GetDefaultStopOptions()}})
+      .ThenExactlyOnce(
+          [replies](fidl::Result<fuchsia_tracing_controller::Session::StopTracing>& result) {
+            replies->order.emplace_back("stop");
+            replies->stop_ok = result.is_ok();
+          });
+  fixture->RunLoopUntilIdle();
+  EXPECT_EQ(fixture->GetSessionState(), SessionState::kStopping);
+  EXPECT_THAT(replies->order, ElementsAre("start"));
+  EXPECT_EQ(replies->start_ok, true);
+
+  fixture->MarkAllProvidersStopped();
+  fixture->RunLoopUntilIdle();
+  EXPECT_EQ(fixture->GetSessionState(), SessionState::kStopped);
+  EXPECT_THAT(replies->order, ElementsAre("start", "stop"));
+  EXPECT_EQ(replies->stop_ok, true);
+
+  // Advance past the start timeout: state must remain kStopped with no further replies.
+  fixture->RunLoopFor(zx::msec(2 * kShortStartTimeoutMilliseconds));
+  EXPECT_EQ(fixture->GetSessionState(), SessionState::kStopped);
+  EXPECT_THAT(replies->order, ElementsAre("start", "stop"));
+
+  EXPECT_TRUE(fixture->TerminateSession());
+}
+
+}  // namespace
+
+// Verify StopTracing while a V1 provider has not acked start completes StartTracing with Ok before
+// StopTracing, and cancels session_start_timeout_ so it cannot revert the session to kStarted.
+TEST_F(TraceManagerTest, StopWhileStartingCompletesStartBeforeStopV1) {
+  ConnectToProvisionerService();
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+  VerifyStopWhileStartingCompletesStartFirst(this);
+}
+
+// Same as above for a V2 provider.
+TEST_F(TraceManagerTest, StopWhileStartingCompletesStartBeforeStopV2) {
+  ConnectToProvisionerService();
+  ASSERT_TRUE(AddFakeProviderV2(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+  VerifyStopWhileStartingCompletesStartFirst(this);
+}
+
+namespace {
+
+// Closes the session channel while the registered provider has not acked start, and verifies the
+// start timeout firing during kTerminating does not revert the session to kStarted, and that
+// termination then completes cleanly.
+void VerifyTerminateWhileStartingTerminatesCleanly(TraceManagerTest* fixture) {
+  auto config = TraceManagerTest::GetDefaultTraceConfig();
+  config.start_timeout_milliseconds(kShortStartTimeoutMilliseconds);
+  ASSERT_TRUE(fixture->InitializeSession(std::move(config)));
+  fixture->BeginStartSession();
+  ASSERT_EQ(fixture->GetSessionState(), SessionState::kStarting);
+
+  fixture->BeginTerminateSession();
+  ASSERT_EQ(fixture->GetSessionState(), SessionState::kTerminating);
+
+  // Advance past the start timeout while the provider has not yet acked Terminate: the session
+  // must remain kTerminating.
+  fixture->RunLoopFor(zx::msec(2 * kShortStartTimeoutMilliseconds));
+  EXPECT_EQ(fixture->GetSessionState(), SessionState::kTerminating);
+
+  ASSERT_TRUE(fixture->FinishTerminateSession());
+  EXPECT_EQ(fixture->GetSessionState(), SessionState::kNonexistent);
+}
+
+}  // namespace
+
+// Verify closing the session channel while a V1 provider has not acked start terminates cleanly,
+// and the start timeout does not revert a terminating session to kStarted.
+TEST_F(TraceManagerTest, TerminateWhileStartingTerminatesCleanlyV1) {
+  ConnectToProvisionerService();
+  ASSERT_TRUE(AddFakeProvider(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+  VerifyTerminateWhileStartingTerminatesCleanly(this);
+}
+
+// Same as above for a V2 provider.
+TEST_F(TraceManagerTest, TerminateWhileStartingTerminatesCleanlyV2) {
+  ConnectToProvisionerService();
+  ASSERT_TRUE(AddFakeProviderV2(kProvider1Pid, kProvider1Name));
+  RunLoopUntilIdle();
+  VerifyTerminateWhileStartingTerminatesCleanly(this);
 }
 
 }  // namespace test
