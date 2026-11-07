@@ -24,7 +24,10 @@ if (is_host) {
   # in GN.
   python_build_time_tests("agents_source_path_test") {
     tests = [ "tests/agents_test.py" ]
-    inputs = [ "//tools/devshell/lib/agents.txt" ]
+    inputs = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+    ]
     deps = [ ":agents" ]
   }
 }
@@ -65,6 +68,9 @@ if (is_host) {
       "//scripts/fxtest/python:*",
     ]
     data_package_name = "data"
-    data_sources = [ "//tools/devshell/lib/agents.txt" ]
+    data_sources = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+    ]
   }
 }

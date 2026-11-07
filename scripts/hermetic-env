@@ -159,17 +159,20 @@ if [[ -z "${FUCHSIA_BUILD_DIR_FROM_FX}" && -f "${FUCHSIA_DIR}/.fx-build-dir" ]];
   export FUCHSIA_BUILD_DIR_FROM_FX
 fi
 
-# Forward agent environment variables defined in agents.txt.
+# Forward agent environment variables defined in agents.txt and agent_session_ids.txt.
 agent_env_args=()
-readonly agents_file="${fuchsia_dir}/tools/devshell/lib/agents.txt"
-if [[ -f "${agents_file}" ]]; then
-  while IFS= read -r agent_var || [[ -n "${agent_var}" ]]; do
-    [[ -z "${agent_var}" || "${agent_var}" =~ ^# ]] && continue
-    if [[ -n "${!agent_var+x}" ]]; then
-      agent_env_args+=("${agent_var}=${!agent_var}")
-    fi
-  done < "${agents_file}"
-fi
+for agents_file in \
+  "${fuchsia_dir}/tools/devshell/lib/agents.txt" \
+  "${fuchsia_dir}/tools/devshell/lib/agent_session_ids.txt"; do
+  if [[ -f "${agents_file}" ]]; then
+    while IFS= read -r agent_var || [[ -n "${agent_var}" ]]; do
+      [[ -z "${agent_var}" || "${agent_var}" =~ ^# ]] && continue
+      if [[ -n "${!agent_var+x}" ]]; then
+        agent_env_args+=("${agent_var}=${!agent_var}")
+      fi
+    done < "${agents_file}"
+  fi
+done
 
 # Forward the args to the system `env`.
 exec /usr/bin/env -i \

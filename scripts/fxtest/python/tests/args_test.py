@@ -181,10 +181,12 @@ class TestArgs(unittest.TestCase):
     def test_agent_detection(self) -> None:
         agent_vars = [
             "ANTIGRAVITY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_EDITOR_APP_ROOT",
             "GEMINI_CLI",
             "CLAUDECODE",
             "CLAUDE_CODE_SESSION_ID",
+            "FFX_AGENT_SESSION_ID",
         ]
 
         # Ensure agent env vars are NOT set

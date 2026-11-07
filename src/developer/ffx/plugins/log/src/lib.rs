@@ -489,6 +489,10 @@ mod tests {
         fn has_var(&self, key: &str) -> bool {
             self.vars.contains_key(key)
         }
+
+        fn var(&self, key: &str) -> Option<String> {
+            self.vars.get(key).cloned()
+        }
     }
 
     struct FakeClock;

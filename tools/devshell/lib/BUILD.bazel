@@ -5,7 +5,10 @@
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
-    ["agents.txt"],
+    [
+        "agent_session_ids.txt",
+        "agents.txt",
+    ],
     visibility = [
         "//scripts/lib/agents:__pkg__",
         "//src/lib/agents:__pkg__",

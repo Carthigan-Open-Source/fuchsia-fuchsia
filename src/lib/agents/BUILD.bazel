@@ -14,6 +14,7 @@ rustc_library(
     name = "lib",
     srcs = ["src/lib.rs"],
     compile_data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
     ],
     crate_name = "agents",

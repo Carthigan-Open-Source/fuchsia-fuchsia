@@ -12,14 +12,17 @@ package(default_applicable_licenses = ["//:license"])
 # equivalent, so it is a runfile instead, which agents.py falls back to at its
 # source tree path.
 # @bazel2gn:raw_attribute:data_package_name = "data"
-# @bazel2gn:raw_attribute:data_sources = [ "//tools/devshell/lib/agents.txt" ]
+# @bazel2gn:raw_attribute:data_sources = [ "//tools/devshell/lib/agent_session_ids.txt", "//tools/devshell/lib/agents.txt" ]
 py_library(
     name = "agents",
     srcs = [
         "__init__.py",
         "agents.py",
     ],
-    data = ["//tools/devshell/lib:agents.txt"],  # @bazel2gn:skip
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+    ],  # @bazel2gn:skip
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//scripts/fxtest/python:__pkg__"],

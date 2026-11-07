@@ -15,12 +15,20 @@ genrule(
     cmd = "cp $< $@",
 )
 
+genrule(
+    name = "copy_agent_session_ids_txt",
+    srcs = ["//tools/devshell/lib:agent_session_ids.txt"],
+    outs = ["agent_session_ids.txt"],
+    cmd = "cp $< $@",
+)
+
 go_library(
     name = "agents",
     srcs = [
         "agents.go",
     ],
     embedsrcs = [
+        ":copy_agent_session_ids_txt",
         ":copy_agents_txt",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/lib/agents",
