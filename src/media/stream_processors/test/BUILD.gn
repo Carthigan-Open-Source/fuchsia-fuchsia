@@ -232,8 +232,6 @@ rustc_library("video_frame_hasher_lib") {
   deps = [
     ":stream_processor_test_lib",
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
-    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-    "//src/lib/fuchsia-image-format",
     "//src/lib/mundane",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:async-trait",
@@ -243,6 +241,7 @@ rustc_library("video_frame_hasher_lib") {
 
   test_deps = [
     "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
     "//src/lib/fuchsia",
     "//src/media/stream_processors/fuchsia-stream-processors",
     "//third_party/rust_crates:rand",
@@ -340,7 +339,6 @@ rustc_library("video_frame_stream_lib") {
     ":stream_processor_test_lib",
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
     "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-    "//src/lib/fuchsia-image-format",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:async-trait",
   ]

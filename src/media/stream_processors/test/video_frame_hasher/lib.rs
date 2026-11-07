@@ -6,8 +6,6 @@
 
 use async_trait::async_trait;
 use fidl_fuchsia_images2 as images2;
-use fidl_fuchsia_media::*;
-use fuchsia_image_format::images2_image_format_from_sysmem_image_format;
 use hex::encode;
 use mundane::hash::{Digest, Hasher, Sha256};
 use std::convert::*;
@@ -15,10 +13,14 @@ use std::fmt;
 use stream_processor_test::{ExpectedDigest, FatalError, Output, OutputPacket, OutputValidator};
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
     DataTooSmallToBeFrame { expected_size: usize, actual_size: usize },
     FormatDetailsNotUncompressedVideo,
+    MissingImageFormatField(&'static str),
+    InconsistentFormatDimensions,
+    FormatHasNonZeroDisplayOrigin,
+    FrameSizeOverflow,
     UnsupportedPixelFormat(images2::PixelFormat),
     FormatHasNoPlane { plane_requested: usize, planes_in_format: usize },
 }
@@ -34,16 +36,51 @@ struct Frame<'a> {
     format: images2::ImageFormat,
 }
 
+fn display_dimensions(format: &images2::ImageFormat) -> Result<(u32, u32), Error> {
+    let size = format.size.as_ref().ok_or(Error::MissingImageFormatField("size"))?;
+    if let Some(rect) = &format.display_rect {
+        if rect.x != 0 || rect.y != 0 {
+            return Err(Error::FormatHasNonZeroDisplayOrigin);
+        }
+        Ok((rect.width, rect.height))
+    } else if let Some(valid) = &format.valid_size {
+        Ok((valid.width, valid.height))
+    } else {
+        Ok((size.width, size.height))
+    }
+}
+
 trait Subsample420 {
     const CHROMA_SUBSAMPLE_RATIO: usize = 2;
 
-    fn frame_size(format: &images2::ImageFormat) -> usize {
+    fn frame_size(format: &images2::ImageFormat) -> Result<usize, Error> {
         // For 4:2:0 YUV, the UV data is 1/2 the size of the Y data,
         // so the size of the frame is 3/2 the size of the Y plane.
-        *format.bytes_per_row.as_ref().unwrap() as usize
-            * format.size.as_ref().unwrap().height as usize
-            * 3
-            / 2
+        let bytes_per_row =
+            *format.bytes_per_row.as_ref().ok_or(Error::MissingImageFormatField("bytes_per_row"))?
+                as usize;
+        let size = format.size.as_ref().ok_or(Error::MissingImageFormatField("size"))?;
+        let coded_width = size.width as usize;
+        let coded_height = size.height as usize;
+        let (display_width, display_height) = display_dimensions(format)?;
+        let display_width = display_width as usize;
+        let display_height = display_height as usize;
+        if bytes_per_row < Self::CHROMA_SUBSAMPLE_RATIO
+            || coded_width == 0
+            || coded_height == 0
+            || coded_width > bytes_per_row
+            || display_width == 0
+            || display_height == 0
+            || display_width > coded_width
+            || display_height > coded_height
+        {
+            return Err(Error::InconsistentFormatDimensions);
+        }
+        bytes_per_row
+            .checked_mul(coded_height)
+            .and_then(|y| y.checked_mul(3))
+            .map(|n| n / 2)
+            .ok_or(Error::FrameSizeOverflow)
     }
 }
 
@@ -57,10 +94,10 @@ impl<'a> Yv12Frame<'a> {
     /// Returns an iterator over the display data in Yv12 format.
     fn yv12_iter(&self) -> impl Iterator<Item = u8> + 'a {
         let luminance_plane_stride = *self.frame.format.bytes_per_row.as_ref().unwrap() as usize;
-        let luminance_plane_display_height =
-            self.frame.format.display_rect.as_ref().unwrap().height as usize;
-        let luminance_plane_display_width =
-            self.frame.format.display_rect.as_ref().unwrap().width as usize;
+        let (display_width, display_height) =
+            display_dimensions(&self.frame.format).expect("validated by TryFrom");
+        let luminance_plane_display_width = display_width as usize;
+        let luminance_plane_display_height = display_height as usize;
         let luminance = self
             .frame
             .data
@@ -99,7 +136,7 @@ impl<'a> Yv12Frame<'a> {
 impl<'a> TryFrom<Frame<'a>> for Yv12Frame<'a> {
     type Error = Error;
     fn try_from(frame: Frame<'a>) -> Result<Self, Self::Error> {
-        let expected_size = Self::frame_size(&frame.format);
+        let expected_size = Self::frame_size(&frame.format)?;
         if frame.data.len() < expected_size {
             return Err(Error::DataTooSmallToBeFrame {
                 actual_size: frame.data.len(),
@@ -122,9 +159,11 @@ impl<'a> Nv12Frame<'a> {
     fn yv12_iter(&self) -> impl Iterator<Item = u8> + 'a {
         let rows =
             self.frame.data.chunks(*self.frame.format.bytes_per_row.as_ref().unwrap() as usize);
-        let luminance_row_count = self.frame.format.display_rect.as_ref().unwrap().height as usize;
+        let (display_width, display_height) =
+            display_dimensions(&self.frame.format).expect("validated by TryFrom");
+        let row_length = display_width as usize;
+        let luminance_row_count = display_height as usize;
         let chroma_row_count = luminance_row_count / Self::CHROMA_SUBSAMPLE_RATIO;
-        let row_length = self.frame.format.display_rect.as_ref().unwrap().width as usize;
 
         let luminance =
             rows.clone().take(luminance_row_count).flat_map(move |row| row.iter().take(row_length));
@@ -143,7 +182,7 @@ impl<'a> Nv12Frame<'a> {
 impl<'a> TryFrom<Frame<'a>> for Nv12Frame<'a> {
     type Error = Error;
     fn try_from(frame: Frame<'a>) -> Result<Self, Self::Error> {
-        let expected_size = Self::frame_size(&frame.format);
+        let expected_size = Self::frame_size(&frame.format)?;
         if frame.data.len() < expected_size {
             return Err(Error::DataTooSmallToBeFrame {
                 actual_size: frame.data.len(),
@@ -158,28 +197,23 @@ impl<'a> TryFrom<Frame<'a>> for Nv12Frame<'a> {
 fn packet_display_data<'a>(
     src: &'a OutputPacket,
 ) -> Result<Box<dyn Iterator<Item = u8> + 'a>, Error> {
-    let sysmem_format = src
+    let format = src
         .format
         .format_details
-        .domain
-        .as_ref()
-        .and_then(|domain| match domain {
-            DomainFormat::Video(VideoFormat::Uncompressed(uncompressed_format)) => {
-                Some(uncompressed_format.image_format)
-            }
-            _ => None,
-        })
+        .image_format
+        .clone()
         .ok_or(Error::FormatDetailsNotUncompressedVideo)?;
-    let format = images2_image_format_from_sysmem_image_format(&sysmem_format).unwrap();
 
-    Ok(match format.pixel_format.as_ref().unwrap() {
+    let pixel_format =
+        *format.pixel_format.as_ref().ok_or(Error::MissingImageFormatField("pixel_format"))?;
+    Ok(match pixel_format {
         images2::PixelFormat::Yv12 => {
             Box::new(Yv12Frame::try_from(Frame { data: src.data.as_slice(), format })?.yv12_iter())
         }
         images2::PixelFormat::Nv12 => {
             Box::new(Nv12Frame::try_from(Frame { data: src.data.as_slice(), format })?.yv12_iter())
         }
-        _ => Err(Error::UnsupportedPixelFormat(*format.pixel_format.as_ref().unwrap()))?,
+        _ => Err(Error::UnsupportedPixelFormat(pixel_format))?,
     })
 }
 
@@ -257,7 +291,7 @@ mod test {
     use super::*;
     use fidl_fuchsia_images2::{self as fimages2, *};
     use fidl_fuchsia_math::{RectU, SizeU};
-    use fuchsia_image_format::sysmem1_image_format_from_images2_image_format;
+    use fidl_fuchsia_media::FormatDetails;
     use fuchsia_stream_processors::{ValidPacket, ValidPacketHeader};
     use rand::prelude::*;
     use std::rc::Rc;
@@ -282,24 +316,22 @@ mod test {
     impl Into<OutputPacket> for TestSpec {
         fn into(self) -> OutputPacket {
             let mut format_details = FormatDetails::default();
-            format_details.domain = Some(DomainFormat::Video(VideoFormat::Uncompressed(
-                new_video_uncompressed_format(ImageFormat {
-                    pixel_format: Some(self.pixel_format),
-                    size: Some(SizeU {
-                        width: self.coded_width.try_into().unwrap(),
-                        height: self.coded_height().try_into().unwrap(),
-                    }),
-                    bytes_per_row: Some(self.bytes_per_row.try_into().unwrap()),
-                    display_rect: Some(RectU {
-                        x: 0,
-                        y: 0,
-                        width: self.display_width.try_into().unwrap(),
-                        height: self.display_height.try_into().unwrap(),
-                    }),
-                    color_space: Some(fimages2::ColorSpace::Rec709),
-                    ..Default::default()
+            format_details.image_format = Some(ImageFormat {
+                pixel_format: Some(self.pixel_format),
+                size: Some(SizeU {
+                    width: self.coded_width.try_into().unwrap(),
+                    height: self.coded_height().try_into().unwrap(),
                 }),
-            )));
+                bytes_per_row: Some(self.bytes_per_row.try_into().unwrap()),
+                display_rect: Some(RectU {
+                    x: 0,
+                    y: 0,
+                    width: self.display_width.try_into().unwrap(),
+                    height: self.display_height.try_into().unwrap(),
+                }),
+                color_space: Some(fimages2::ColorSpace::Rec709),
+                ..Default::default()
+            });
             OutputPacket {
                 data: vec![0; (self.bytes_per_row * self.coded_height() * 3 / 2) as usize],
                 format: Rc::new(ValidStreamOutputFormat {
@@ -317,31 +349,6 @@ mod test {
                     known_end_access_unit: false,
                 },
             }
-        }
-    }
-
-    fn new_video_uncompressed_format(image_format: ImageFormat) -> VideoUncompressedFormat {
-        VideoUncompressedFormat {
-            image_format: sysmem1_image_format_from_images2_image_format(&image_format).unwrap(),
-            fourcc: 0,
-            primary_width_pixels: 0,
-            primary_height_pixels: 0,
-            secondary_width_pixels: 0,
-            secondary_height_pixels: 0,
-            planar: false,
-            swizzled: false,
-            primary_line_stride_bytes: 0,
-            secondary_line_stride_bytes: 0,
-            primary_start_offset: 0,
-            secondary_start_offset: 0,
-            tertiary_start_offset: 0,
-            primary_pixel_stride: 0,
-            secondary_pixel_stride: 0,
-            primary_display_width_pixels: 0,
-            primary_display_height_pixels: 0,
-            has_pixel_aspect_ratio: false,
-            pixel_aspect_ratio_width: 0,
-            pixel_aspect_ratio_height: 0,
         }
     }
 
@@ -521,5 +528,244 @@ mod test {
         }
 
         Ok(())
+    }
+
+    #[fuchsia::test]
+    fn missing_size_returns_err_without_panic() {
+        let mut rng = StdRng::seed_from_u64(46);
+        let spec = specs(PixelFormat::Nv12).next().unwrap();
+        let mut packet: OutputPacket = spec.into();
+        rng.fill(packet.data.as_mut_slice());
+
+        // Missing `size` fails with `MissingImageFormatField("size")` without panicking.
+        let saved_size = {
+            let image_format = Rc::get_mut(&mut packet.format)
+                .unwrap()
+                .format_details
+                .image_format
+                .as_mut()
+                .unwrap();
+            image_format.size.take()
+        };
+        assert_eq!(
+            packet_display_data(&packet).err(),
+            Some(Error::MissingImageFormatField("size"))
+        );
+
+        // Restoring `size` and clearing `display_rect` (with `valid_size` unset) falls back to the
+        // coded-size display area.
+        {
+            let image_format = Rc::get_mut(&mut packet.format)
+                .unwrap()
+                .format_details
+                .image_format
+                .as_mut()
+                .unwrap();
+            image_format.size = saved_size;
+            image_format.display_rect = None;
+            image_format.valid_size = None;
+        }
+        let coded_display_bytes: Vec<u8> =
+            packet_display_data(&packet).expect("fallback to coded size should succeed").collect();
+        let expected_coded_display_len = spec.coded_width * spec.coded_height() * 3 / 2;
+        assert_eq!(coded_display_bytes.len(), expected_coded_display_len);
+
+        // `valid_size`-only (with `display_rect == None`) yields the exact same bytes as a twin
+        // packet carrying the equivalent `display_rect`.
+        let mut valid_size_packet: OutputPacket = spec.into();
+        valid_size_packet.data.copy_from_slice(&packet.data);
+        {
+            let image_format = Rc::get_mut(&mut valid_size_packet.format)
+                .unwrap()
+                .format_details
+                .image_format
+                .as_mut()
+                .unwrap();
+            image_format.display_rect = None;
+            image_format.valid_size = Some(SizeU {
+                width: spec.display_width.try_into().unwrap(),
+                height: spec.display_height.try_into().unwrap(),
+            });
+        }
+        let mut twin_display_rect_packet: OutputPacket = spec.into();
+        twin_display_rect_packet.data.copy_from_slice(&packet.data);
+
+        let from_valid_size: Vec<u8> = packet_display_data(&valid_size_packet)
+            .expect("valid_size fallback should succeed")
+            .collect();
+        let from_display_rect: Vec<u8> = packet_display_data(&twin_display_rect_packet)
+            .expect("display_rect packet should succeed")
+            .collect();
+        assert_eq!(from_valid_size, from_display_rect);
+    }
+
+    #[fuchsia::test]
+    fn format_rejection_cases_return_expected_errors() {
+        type Mutator = fn(&mut OutputPacket);
+        let cases: &[(&str, Mutator, Error)] = &[
+            (
+                "missing image_format",
+                |p| {
+                    Rc::get_mut(&mut p.format).unwrap().format_details.image_format = None;
+                },
+                Error::FormatDetailsNotUncompressedVideo,
+            ),
+            (
+                "bytes_per_row < 2",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.bytes_per_row = Some(1);
+                    fmt.size = Some(SizeU { width: 1, height: 2 });
+                    fmt.display_rect = Some(RectU { x: 0, y: 0, width: 1, height: 2 });
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "zero coded width",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.size.as_mut().unwrap().width = 0;
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "zero coded height",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.size.as_mut().unwrap().height = 0;
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "coded_width > bytes_per_row",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.size.as_mut().unwrap().width = fmt.bytes_per_row.unwrap() + 2;
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "zero display dimension",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.display_rect.as_mut().unwrap().width = 0;
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "display larger than coded",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    let coded_w = fmt.size.as_ref().unwrap().width;
+                    fmt.display_rect.as_mut().unwrap().width = coded_w + 2;
+                },
+                Error::InconsistentFormatDimensions,
+            ),
+            (
+                "missing bytes_per_row",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.bytes_per_row = None;
+                },
+                Error::MissingImageFormatField("bytes_per_row"),
+            ),
+            (
+                "missing pixel_format",
+                |p| {
+                    let fmt = Rc::get_mut(&mut p.format)
+                        .unwrap()
+                        .format_details
+                        .image_format
+                        .as_mut()
+                        .unwrap();
+                    fmt.pixel_format = None;
+                },
+                Error::MissingImageFormatField("pixel_format"),
+            ),
+        ];
+
+        let spec = specs(PixelFormat::Nv12).next().unwrap();
+        for (name, mutate, expected_err) in cases {
+            let mut packet: OutputPacket = spec.into();
+            mutate(&mut packet);
+            assert_eq!(packet_display_data(&packet).err().as_ref(), Some(expected_err), "{name}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn non_zero_display_origin_returns_err() {
+        let spec = specs(PixelFormat::Nv12).next().unwrap();
+        for (x, y) in [(2, 0), (0, 2)] {
+            let mut packet: OutputPacket = spec.into();
+            let rect = Rc::get_mut(&mut packet.format)
+                .unwrap()
+                .format_details
+                .image_format
+                .as_mut()
+                .unwrap()
+                .display_rect
+                .as_mut()
+                .unwrap();
+            rect.x = x;
+            rect.y = y;
+            assert_eq!(
+                packet_display_data(&packet).err(),
+                Some(Error::FormatHasNonZeroDisplayOrigin)
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn frame_size_overflow_returns_err() {
+        let spec = specs(PixelFormat::Yv12).next().unwrap();
+        let mut packet: OutputPacket = spec.into();
+        packet.data.clear();
+        let image_format =
+            Rc::get_mut(&mut packet.format).unwrap().format_details.image_format.as_mut().unwrap();
+        image_format.size = Some(SizeU { width: u32::MAX, height: u32::MAX });
+        image_format.bytes_per_row = Some(u32::MAX);
+        image_format.display_rect = None;
+        image_format.valid_size = None;
+        // With `u32` inputs on a 64-bit `usize`, `bytes_per_row.checked_mul(coded_height)` fits in
+        // `usize` and only the subsequent `.checked_mul(3)` overflows. Check both `Yv12Frame` and
+        // `Nv12Frame` in case either overrides `Subsample420::frame_size` in the future.
+        assert_eq!(Yv12Frame::frame_size(image_format), Err(Error::FrameSizeOverflow));
+        assert_eq!(Nv12Frame::frame_size(image_format), Err(Error::FrameSizeOverflow));
+        assert_eq!(packet_display_data(&packet).err(), Some(Error::FrameSizeOverflow));
     }
 }

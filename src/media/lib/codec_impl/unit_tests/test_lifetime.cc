@@ -431,6 +431,68 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
   }
 
   {
+    // Intel Y-tiled NV12 bridges `swizzled = true` and tile-aligned `secondary_start_offset`.
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(5);
+    format_details.set_mime_type("video/raw");
+
+    auto* v2 = format_details.mutable_image_format();
+    v2->set_pixel_format(fuchsia::images2::PixelFormat::NV12);
+    v2->set_pixel_format_modifier(fuchsia::images2::PixelFormatModifier::INTEL_I915_Y_TILED);
+    v2->set_size({.width = 1920, .height = 1080});
+    v2->set_bytes_per_row(1920);
+    v2->set_display_rect({.x = 0, .y = 0, .width = 1920, .height = 1080});
+    v2->set_color_space(fuchsia::images2::ColorSpace::REC709);
+
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
+
+    ASSERT_TRUE(format_details.has_domain());
+    ASSERT_TRUE(format_details.domain().is_video());
+    ASSERT_TRUE(format_details.domain().video().is_uncompressed());
+    const auto& v1 = format_details.domain().video().uncompressed();
+    EXPECT_EQ(v1.fourcc, make_fourcc('N', 'V', '1', '2'));
+    EXPECT_TRUE(v1.planar);
+    EXPECT_TRUE(v1.swizzled);
+    EXPECT_EQ(v1.primary_line_stride_bytes, 1920u);
+    EXPECT_EQ(v1.secondary_line_stride_bytes, 1920u);
+    EXPECT_EQ(v1.secondary_start_offset, 1920u * 1088u);
+    EXPECT_EQ(v1.tertiary_start_offset, (1920u * 1088u) + 1u);
+    EXPECT_EQ(v1.image_format.pixel_format.has_format_modifier, true);
+    EXPECT_EQ(v1.image_format.pixel_format.format_modifier.value,
+              fuchsia::sysmem::FORMAT_MODIFIER_INTEL_I915_Y_TILED);
+  }
+
+  {
+    // R8G8B8A8 bridges with `FakeCodecAdapter`'s constants (256x144, stride 1024).
+    fuchsia::media::FormatDetails format_details;
+    format_details.set_format_details_version_ordinal(6);
+    format_details.set_mime_type("video/raw");
+
+    auto* v2 = format_details.mutable_image_format();
+    v2->set_pixel_format(fuchsia::images2::PixelFormat::R8G8B8A8);
+    v2->set_color_space(fuchsia::images2::ColorSpace::SRGB);
+    v2->set_size({.width = 256, .height = 144});
+    v2->set_bytes_per_row(1024);
+    v2->set_display_rect({.x = 0, .y = 0, .width = 256, .height = 144});
+
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&format_details);
+
+    ASSERT_TRUE(format_details.has_domain());
+    ASSERT_TRUE(format_details.domain().is_video());
+    ASSERT_TRUE(format_details.domain().video().is_uncompressed());
+    const auto& v1 = format_details.domain().video().uncompressed();
+    EXPECT_EQ(v1.fourcc, make_fourcc('R', 'G', 'B', 'A'));
+    EXPECT_FALSE(v1.planar);
+    EXPECT_FALSE(v1.swizzled);
+    EXPECT_EQ(v1.primary_width_pixels, 256u);
+    EXPECT_EQ(v1.primary_height_pixels, 144u);
+    EXPECT_EQ(v1.primary_pixel_stride, 4u);
+    EXPECT_EQ(v1.primary_line_stride_bytes, 1024u);
+    EXPECT_EQ(v1.primary_display_width_pixels, 256u);
+    EXPECT_EQ(v1.primary_display_height_pixels, 144u);
+  }
+
+  {
     // Overflowing dimensions must not panic or wrap around.
     fuchsia::media::FormatDetails overflow_details;
     overflow_details.set_format_details_version_ordinal(3);
