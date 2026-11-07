@@ -227,7 +227,7 @@ pub mod constants {
     }
     pub mod dhcp_server {
         pub const COMPONENT_NAME: &str = "dhcpd";
-        pub const COMPONENT_URL: &str = "#meta/dhcpv4_server.cm";
+        pub const COMPONENT_URL: &str = "dhcpv4-server#meta/dhcpv4_server.cm";
     }
     pub mod dhcp_client {
         pub const COMPONENT_NAME: &str = "dhcp-client";
@@ -500,11 +500,12 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                     ))))
                     .collect(),
                 )),
-                program_args: if *persistent {
-                    Some(vec![String::from("--persistent")])
-                } else {
-                    None
-                },
+                config_values: persistent.then(|| {
+                    vec![fnetemul::ChildConfigValue {
+                        capability: "fuchsia.net.dhcp.Persistent".to_string(),
+                        value: cm_rust::ConfigValue::from(true).native_into_fidl(),
+                    }]
+                }),
                 ..Default::default()
             },
             KnownServiceProvider::DhcpClient => fnetemul::ChildDef {

@@ -20,7 +20,7 @@
         },
         {
             name: "dhcpd",
-            url: "#meta/dhcpv4_server.cm",
+            url: "dhcpv4-server#meta/dhcpv4_server.cm",
         },
         {
             name: "dhcpv6-client",
