@@ -512,12 +512,14 @@ fn resolve_bti_iommus(
 /// // BTI constraint before.
 /// {
 ///   "id": 0,
+///   "mask": 31,
 ///   "iommu": "#foo"
 /// }
 ///
 /// // BTI constraint after.
 /// {
 ///   "id": 0,
+///   "mask": 31,
 ///
 ///   // Assuming the ID of IOMMU "foo" is 2.
 ///   "iommu_id": 2
@@ -2814,6 +2816,7 @@ mod tests {
                                 {
                                     "iommu": "#arm-smmu",
                                     "id": 1,
+                                    "mask": 31,
                                     "name": "bti_0"
                                 },
                                 {
@@ -2879,10 +2882,12 @@ mod tests {
         assert_eq!(btis.len(), 3);
         assert_eq!(btis[0].id, 1);
         assert_eq!(btis[0].iommu_id, 1);
+        assert_eq!(btis[0].bti_id_mask, Some(31));
         assert_eq!(btis[0].name.as_deref(), Some("bti_0"));
 
         assert_eq!(btis[1].id, 2);
         assert_eq!(btis[1].iommu_id, 1);
+        assert_eq!(btis[1].bti_id_mask, None);
         assert_eq!(btis[1].name.as_deref(), Some("bti_1"));
 
         assert_eq!(btis[2].id, 3);

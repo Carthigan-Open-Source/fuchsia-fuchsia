@@ -657,6 +657,7 @@ pub fn prepare_dml_devices(
                     iommu_id: Some(bti.iommu_id),
                     bti_id: Some(bti.id),
                     name: bti.name,
+                    bti_id_mask: bti.bti_id_mask,
                     ..Default::default()
                 });
             }
@@ -1207,6 +1208,22 @@ mod tests {
                                         key: "interrupts.0.mode".to_string(),
                                         value: fdr::DictionaryValue::Str("EdgeHigh".to_string()),
                                     },
+                                    fdr::DictionaryEntry {
+                                        key: "btis.0.id".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "btis.0.iommu_id".to_string(),
+                                        value: fdr::DictionaryValue::Int64(1),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "btis.0.mask".to_string(),
+                                        value: fdr::DictionaryValue::Int64(0x1f),
+                                    },
+                                    fdr::DictionaryEntry {
+                                        key: "btis.0.name".to_string(),
+                                        value: fdr::DictionaryValue::Str("dpu".to_string()),
+                                    },
                                 ]),
                                 ..Default::default()
                             }),
@@ -1287,6 +1304,13 @@ mod tests {
             Some(fpbus::IrqSpec::UserspaceIrq(fpbus::UserspaceIrq { irq: 17, controller_id: 290 }))
         );
         assert_eq!(irqs1[0].mode, Some(fpbus::ZirconInterruptMode::EdgeHigh));
+
+        let btis1 = node1.bti.as_ref().expect("should have bti");
+        assert_eq!(btis1.len(), 1);
+        assert_eq!(btis1[0].iommu_id, Some(1));
+        assert_eq!(btis1[0].bti_id, Some(0));
+        assert_eq!(btis1[0].bti_id_mask, Some(0x1f));
+        assert_eq!(btis1[0].name.as_deref(), Some("dpu"));
 
         let spec1 = spec1_opt.as_ref().expect("should have spec");
         let parents1 = spec1.parents2.as_ref().expect("should have parents");
