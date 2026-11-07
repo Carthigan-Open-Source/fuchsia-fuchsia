@@ -112,7 +112,6 @@ rustc_library("procfs") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:itoa",
     "//third_party/rust_crates:maplit",
-    "//third_party/rust_crates:regex-lite",
     "//third_party/rust_crates:uuid",
   ]
 }
@@ -178,9 +177,12 @@ rustc_test("procfs_test") {
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:itoa",
            "//third_party/rust_crates:maplit",
-           "//third_party/rust_crates:regex-lite",
            "//third_party/rust_crates:uuid",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//third_party/rust_crates:assert_matches",
+         ]
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",

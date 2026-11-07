@@ -15,10 +15,10 @@ use crate::vfs::pseudo::simple_file::SimpleFileNode;
 use crate::vfs::socket::{SocketAddress, SocketHandle, UnixSocket};
 use crate::vfs::{
     AccessCheck, CreationStatus, DirEntry, DirEntryHandle, FileHandle, FileObject, FileOps,
-    FileSystem, FileSystemHandle, FileSystemOptions, FileWriteGuardMode, FsContext, FsNode,
-    FsNodeHandle, FsNodeOps, FsStr, FsString, OpenAccessCheck, PathBuilder, RenameFlags,
-    SymlinkTarget, UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
-    fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_not_dir,
+    FileSystem, FileSystemHandle, FileSystemOptions, FileWriteGuardMode, FsContext, FsNodeHandle,
+    FsNodeOps, FsStr, FsString, OpenAccessCheck, PathBuilder, RenameFlags, SymlinkTarget,
+    UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
+    fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
@@ -247,19 +247,6 @@ impl Namespace {
         )?;
 
         Ok(())
-    }
-}
-
-impl FsNodeOps for Arc<Namespace> {
-    fs_node_impl_not_dir!();
-
-    fn create_file_ops(
-        &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
-        _flags: OpenFlags,
-    ) -> Result<Box<dyn FileOps>, Errno> {
-        Ok(Box::new(MountNamespaceFile(self.clone())))
     }
 }
 

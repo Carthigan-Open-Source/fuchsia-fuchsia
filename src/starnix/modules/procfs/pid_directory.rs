@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::fs::{HidePid, ProcFs};
-use regex_lite::Regex;
+use fuchsia_rcu::RcuReadScope;
 use starnix_core::mm::{
     MemoryAccessor, MemoryAccessorExt, MemoryManager, MemoryStats, PAGE_SIZE, ProcMapsFile,
     ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, SelfStatsCacheMode,
@@ -25,9 +25,10 @@ use starnix_core::vfs::{
     CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
     DirectoryEntryType, DirentSink, FdFlags, FdNumber, FdTable, FileObject, FileOps,
     FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-    ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags, SymlinkTarget, default_seek,
-    emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
-    fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops,
+    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags,
+    SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
+    fileops_impl_seekable, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+    fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
@@ -50,7 +51,7 @@ use starnix_uapi::{
 };
 use std::borrow::Cow;
 use std::ops::{Deref, Range};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, Weak};
 
 /// Static table of entries in `/proc/<pid>` and `/proc/<pid>/task/<tid>`.
 const TASK_ENTRIES: &[(&[u8], FileMode)] = &[
@@ -469,18 +470,122 @@ impl FsNodeOps for FdDirectory {
     }
 }
 
-const NS_ENTRIES: &[&str] = &[
-    "cgroup",
-    "ipc",
-    "mnt",
-    "net",
-    "pid",
-    "pid_for_children",
-    "time",
-    "time_for_children",
-    "user",
-    "uts",
-];
+/// The entries in `/proc/<pid>/ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NsType {
+    Cgroup,
+    Ipc,
+    Mnt,
+    Net,
+    Pid,
+    PidForChildren,
+    Time,
+    TimeForChildren,
+    User,
+    Uts,
+}
+
+impl NsType {
+    /// All entries, in `/proc/<pid>/ns` listing order.
+    const ALL: [NsType; 10] = [
+        NsType::Cgroup,
+        NsType::Ipc,
+        NsType::Mnt,
+        NsType::Net,
+        NsType::Pid,
+        NsType::PidForChildren,
+        NsType::Time,
+        NsType::TimeForChildren,
+        NsType::User,
+        NsType::Uts,
+    ];
+
+    /// Returns the entry's name in `/proc/<pid>/ns`.
+    fn name(self) -> &'static str {
+        match self {
+            NsType::Cgroup => "cgroup",
+            NsType::Ipc => "ipc",
+            NsType::Mnt => "mnt",
+            NsType::Net => "net",
+            NsType::Pid => "pid",
+            NsType::PidForChildren => "pid_for_children",
+            NsType::Time => "time",
+            NsType::TimeForChildren => "time_for_children",
+            NsType::User => "user",
+            NsType::Uts => "uts",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cgroup" => Some(NsType::Cgroup),
+            "ipc" => Some(NsType::Ipc),
+            "mnt" => Some(NsType::Mnt),
+            "net" => Some(NsType::Net),
+            "pid" => Some(NsType::Pid),
+            "pid_for_children" => Some(NsType::PidForChildren),
+            "time" => Some(NsType::Time),
+            "time_for_children" => Some(NsType::TimeForChildren),
+            "user" => Some(NsType::User),
+            "uts" => Some(NsType::Uts),
+            _ => None,
+        }
+    }
+
+    /// Returns the type of namespace the entry's link refers to: `pid_for_children` and
+    /// `time_for_children` refer to `pid` and `time` namespaces, so their link targets use the
+    /// `pid:` and `time:` prefixes.
+    fn link_type(self) -> Self {
+        match self {
+            NsType::PidForChildren => NsType::Pid,
+            NsType::TimeForChildren => NsType::Time,
+            ns_type => ns_type,
+        }
+    }
+
+    /// Returns the ID of `task`'s namespace of this type, or `ENOENT` if `task` has exited
+    /// (including zombies).
+    ///
+    /// Namespace types without per-namespace IDs in Starnix use fixed placeholder IDs from the
+    /// `0xEFFF_FFF9..=0xEFFF_FFFF` range that Linux uses for initial namespaces, which does not
+    /// collide with `Namespace::id` (counting up from 1).
+    /// TODO(https://fxbug.dev/297313673): Report real per-namespace `nsfs` inode IDs.
+    fn namespace_id(self, task: &Task) -> Result<u64, Errno> {
+        let fs = task.fs().map_err(|_| errno!(ENOENT))?;
+        Ok(match self {
+            NsType::Mnt => fs.namespace().id,
+            NsType::Net => 0xEFFF_FFF9,
+            NsType::Time | NsType::TimeForChildren => 0xEFFF_FFFA,
+            NsType::Cgroup => 0xEFFF_FFFB,
+            NsType::Pid | NsType::PidForChildren => 0xEFFF_FFFC,
+            NsType::User => 0xEFFF_FFFD,
+            NsType::Uts => 0xEFFF_FFFE,
+            NsType::Ipc => 0xEFFF_FFFF,
+        })
+    }
+}
+
+/// Parses a `/proc/<pid>/ns` entry name: either `<ns>` (the link) or `<ns>:[<id>]` (the link's
+/// target). Returns `None` if `name` is neither.
+fn parse_ns_entry_name(name: &[u8]) -> Option<(NsType, Option<u64>)> {
+    let name = std::str::from_utf8(name).ok()?;
+    let Some((ns, target)) = name.split_once(':') else {
+        return Some((NsType::from_name(name)?, None));
+    };
+    let ns_type = NsType::from_name(ns)?;
+    // Only the form that links actually point to is accepted: the `<ns>` of a target is never
+    // `pid_for_children` or `time_for_children`.
+    if ns_type.link_type() != ns_type {
+        return None;
+    }
+    let digits = target.strip_prefix('[')?.strip_suffix(']')?;
+    // Reject non-canonical forms like `+1` or `01` so they cannot create duplicate cached entries.
+    if digits.starts_with(['+', '0']) {
+        return None;
+    }
+    let id = digits.parse().ok()?;
+    Some((ns_type, Some(id)))
+}
 
 /// /proc/<pid>/attr directory entry.
 struct AttrNode {
@@ -538,6 +643,78 @@ impl FileOps for AttrNode {
     }
 }
 
+/// A node representing a mount namespace in `/proc/<pid>/ns/mnt:[<id>]`.
+///
+/// Holds `Weak<Namespace>` so `FsNode` handles do not retain a `Namespace` or create reference
+/// cycles with it (with full `nsfs` bind-mount persistence tracked under
+/// `https://fxbug.dev/297313673`). Opening the node fails with `ENOENT` once the namespace is
+/// gone.
+struct MountNamespaceNode {
+    mount_namespace: Weak<Namespace>,
+}
+
+impl FsNodeOps for MountNamespaceNode {
+    fs_node_impl_not_dir!();
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        let mount_namespace = self.mount_namespace.upgrade().ok_or_else(|| errno!(ENOENT))?;
+        Ok(Box::new(MountNamespaceFile(mount_namespace)))
+    }
+}
+
+/// A `/proc/<pid>/ns/<name>` symlink node.
+///
+/// Lazily resolves `<ns_type>:[<id>]` against `target` on `readlink`, failing with `ENOENT` once
+/// the target task has exited.
+struct NsSymlinkNode {
+    target: TaskContainer,
+    ns_type: NsType,
+}
+
+impl FsNodeOps for NsSymlinkNode {
+    fs_node_impl_symlink!();
+
+    fn readlink(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+    ) -> Result<SymlinkTarget, Errno> {
+        let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        let link_type = self.ns_type.link_type();
+        let id = link_type.namespace_id(&task)?;
+        Ok(SymlinkTarget::Path(format!("{}:[{id}]", link_type.name()).into()))
+    }
+}
+
+/// Revalidates `/proc/<pid>/ns` entries against task liveness and, for `<ns>:[<id>]` entries,
+/// namespace ID changes on unshare or setns.
+struct NsDirEntryOps {
+    target: TaskContainer,
+}
+
+impl DirEntryOps for NsDirEntryOps {
+    fn revalidate(&self, _current_task: &CurrentTask, dir_entry: &DirEntry) -> Result<bool, Errno> {
+        let Ok(task) = self.target.get_task() else {
+            return Ok(false);
+        };
+        // Bind outside the `match` scrutinee so `RcuReadScope` is dropped before the arms take
+        // locks or drop `Arc<Namespace>`.
+        let parsed = parse_ns_entry_name(dir_entry.local_name(&RcuReadScope::new()));
+        match parsed {
+            None => Ok(false),
+            Some((_ns_type, None)) => Ok(true),
+            Some((ns_type, Some(id))) => {
+                Ok(ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id))
+            }
+        }
+    }
+}
+
 /// /proc/[pid]/ns directory
 struct NsDirectory {
     target: TaskContainer,
@@ -552,6 +729,10 @@ impl NsDirectory {
 impl FsNodeOps for NsDirectory {
     fs_node_impl_dir_readonly!();
 
+    fn create_child_dir_entry_ops(&self) -> Option<Box<dyn DirEntryOps>> {
+        Some(Box::new(NsDirEntryOps { target: self.target.clone() }))
+    }
+
     fn create_file_ops(
         &self,
         _node: &FsNode,
@@ -559,13 +740,13 @@ impl FsNodeOps for NsDirectory {
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         // For each namespace, this contains a link to the current identifier of the given namespace
-        // for the current task.
+        // for the target task.
         Ok(VecDirectory::new_file(
-            NS_ENTRIES
-                .iter()
-                .map(|&name| VecDirectoryEntry {
+            NsType::ALL
+                .into_iter()
+                .map(|ns_type| VecDirectoryEntry {
                     entry_type: DirectoryEntryType::LNK,
-                    name: FsString::from(name),
+                    name: FsString::from(ns_type.name()),
                     inode: None,
                 })
                 .collect(),
@@ -575,91 +756,46 @@ impl FsNodeOps for NsDirectory {
     fn lookup(
         &self,
         entry: &DirEntry,
-        current_task: &CurrentTask,
+        _current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        // If name is a given namespace, link to the current identifier of the that namespace for
-        // the current task.
+        // If name is a given namespace, link to the current identifier of that namespace for
+        // the target task.
         // If name is {namespace}:[id], get a file descriptor for the given namespace.
-
-        let name = String::from_utf8(name.to_vec()).map_err(|_| errno!(ENOENT))?;
-        let mut elements = name.split(':');
-        let ns = elements.next().expect("name must not be empty");
-        // The name doesn't starts with a known namespace.
-        if !NS_ENTRIES.contains(&ns) {
-            return error!(ENOENT);
-        }
-
-        let task = self.target.get_task()?;
-        if let Some(id) = elements.next() {
-            // The name starts with {namespace}:, check that it matches {namespace}:[id]
-            static NS_IDENTIFIER_RE: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new("^\\[[0-9]+\\]$").unwrap());
-            if !NS_IDENTIFIER_RE.is_match(id) {
-                return error!(ENOENT);
-            }
-            let node_info = || FsNodeInfo::new(mode!(IFREG, 0o444), task.real_fscred());
-            let fallback = || {
-                entry
-                    .node
-                    .fs()
-                    .create_node_and_allocate_node_id(BytesFile::new_node(vec![]), node_info())
-            };
-            Ok(match ns {
-                "cgroup" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "cgroup namespaces");
-                    fallback()
-                }
-                "ipc" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "ipc namespaces");
-                    fallback()
-                }
-                "mnt" => entry
-                    .node
-                    .fs()
-                    .create_node_and_allocate_node_id(current_task.fs().namespace(), node_info()),
-                "net" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "net namespaces");
-                    fallback()
-                }
-                "pid" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "pid namespaces");
-                    fallback()
-                }
-                "pid_for_children" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "pid_for_children namespaces");
-                    fallback()
-                }
-                "time" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "time namespaces");
-                    fallback()
-                }
-                "time_for_children" => {
-                    track_stub!(
-                        TODO("https://fxbug.dev/297313673"),
-                        "time_for_children namespaces"
-                    );
-                    fallback()
-                }
-                "user" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "user namespaces");
-                    fallback()
-                }
-                "uts" => {
-                    track_stub!(TODO("https://fxbug.dev/297313673"), "uts namespaces");
-                    fallback()
-                }
-                _ => return error!(ENOENT),
-            })
-        } else {
-            // The name is {namespace}, link to the correct one of the current task.
-            let id = current_task.fs().namespace().id;
-            Ok(entry.node.fs().create_node_and_allocate_node_id(
-                CallbackSymlinkNode::new(move || {
-                    Ok(SymlinkTarget::Path(format!("{name}:[{id}]").into()))
-                }),
+        let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        let (ns_type, id) = parse_ns_entry_name(name).ok_or_else(|| errno!(ENOENT))?;
+        let Some(id) = id else {
+            return Ok(entry.node.fs().create_node_and_allocate_node_id(
+                NsSymlinkNode { target: self.target.clone(), ns_type },
                 FsNodeInfo::new(mode!(IFLNK, 0o777), task.real_fscred()),
-            ))
+            ));
+        };
+
+        let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), task.real_fscred());
+        // The ID must be the target's current one, so a stale name (e.g. after the target
+        // unshares) is not resolved and cached as if it were current.
+        match ns_type {
+            NsType::Mnt => {
+                // TODO(https://fxbug.dev/297313673): Implement `nsfs`.
+                let mount_namespace = task.fs().map_err(|_| errno!(ENOENT))?.namespace();
+                if mount_namespace.id != id {
+                    return error!(ENOENT);
+                }
+                Ok(entry.node.fs().create_node_and_allocate_node_id(
+                    MountNamespaceNode { mount_namespace: Arc::downgrade(&mount_namespace) },
+                    node_info,
+                ))
+            }
+            _ => {
+                if ns_type.namespace_id(&task)? != id {
+                    return error!(ENOENT);
+                }
+                track_stub!(TODO("https://fxbug.dev/297313673"), ns_type.name());
+                Ok(entry
+                    .node
+                    .fs()
+                    .create_node_and_allocate_node_id(BytesFile::new_node(vec![]), node_info))
+            }
         }
     }
 }
@@ -1762,12 +1898,18 @@ impl BytesFileOps for ClearRefsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert_matches::assert_matches;
     use starnix_core::task::{ExitStatus, KernelFeatures};
     use starnix_core::testing::{
         anon_test_file, create_task, spawn_kernel_and_run, spawn_kernel_with_features_and_run,
     };
-    use starnix_core::vfs::VecOutputBuffer;
+    use starnix_core::vfs::{
+        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer, WhatToMount,
+    };
     use starnix_uapi::auth::Credentials;
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::signals::SIGCHLD;
+    use starnix_uapi::{SIG_IGN, sigaction_t};
 
     #[::fuchsia::test]
     async fn test_fdinfo_file_lazy_and_cloexec() {
@@ -1856,6 +1998,400 @@ mod tests {
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
+        .await;
+    }
+
+    async fn spawn_kernel_with_procfs<F>(features: KernelFeatures, f: F)
+    where
+        F: AsyncFnOnce(&mut CurrentTask) + Send + Sync + 'static,
+    {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let proc_fs = crate::proc_fs(current_task, FileSystemOptions::default())
+                    .expect("create procfs");
+                let root = current_task.lookup_path_from_root("/".into()).expect("root");
+                let _ = root
+                    .entry
+                    .create_dir_for_testing(current_task, "proc".into())
+                    .expect("mkdir /proc");
+                let proc_mount_point = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "proc".into())
+                    .expect("lookup /proc");
+                proc_mount_point
+                    .mount(WhatToMount::Fs(proc_fs), MountpointFlags::empty())
+                    .expect("mount proc");
+                f(current_task).await;
+            },
+            features,
+        )
+        .await;
+    }
+
+    fn lookup_no_follow(current_task: &CurrentTask, path: &str) -> Result<NamespaceNode, Errno> {
+        let (parent, basename) = current_task.lookup_parent(
+            &mut LookupContext::default(),
+            &current_task.fs().root(),
+            path.into(),
+        )?;
+        parent.lookup_child(current_task, &mut LookupContext::new(SymlinkMode::NoFollow), basename)
+    }
+
+    /// Returns the target of the `/proc/<pid>/ns` link at `path`.
+    fn ns_link_target(current_task: &CurrentTask, path: &str) -> FsString {
+        let link = lookup_no_follow(current_task, path).expect("lookup ns link");
+        match link.readlink(current_task).expect("readlink ns link") {
+            SymlinkTarget::Path(target) => target,
+            SymlinkTarget::Node(_) => panic!("{path} must link to a path"),
+        }
+    }
+
+    /// Returns the `<id>` of a `<ns>:[<id>]` link target.
+    fn ns_link_id(target: &FsStr) -> u64 {
+        let target = std::str::from_utf8(target).expect("UTF-8 link target");
+        let (_, id) = target.split_once(":[").expect("<ns>:[<id>] link target");
+        id.strip_suffix(']').expect("<ns>:[<id>] link target").parse().expect("numeric id")
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_symlink_uses_target_task_namespace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            target_task.fs().unshare_namespace();
+            let expected = format!("mnt:[{}]", target_task.fs().namespace().id);
+            let path = format!("/proc/{}/ns/mnt", target_task.get_pid());
+            assert_eq!(ns_link_target(current_task, &path), expected);
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_lookup_rejects_caller_namespace_id() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            target_task.fs().unshare_namespace();
+            let target_pid = target_task.get_pid();
+            let caller_id = current_task.fs().namespace().id;
+            assert_ne!(target_task.fs().namespace().id, caller_id);
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{caller_id}]")),
+                Err(e) if e == errno!(ENOENT)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_lookup_accepts_target_namespace_id() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            target_task.fs().unshare_namespace();
+            let target_pid = target_task.get_pid();
+            let target_id = target_task.fs().namespace().id;
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt:[{target_id}]")),
+                Ok(_)
+            );
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_open_yields_target_namespace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_task = create_task(current_task.kernel(), "ns_target");
+            target_task.fs().unshare_namespace();
+            let path = format!("/proc/{}/ns/mnt", target_task.get_pid());
+            let file =
+                current_task.open_file(path.as_str().into(), OpenFlags::RDONLY).expect("open");
+            let ns_file = file.downcast_file::<MountNamespaceFile>().expect("MountNamespaceFile");
+            assert!(Arc::ptr_eq(&ns_file.0, &target_task.fs().namespace()));
+            target_task.write().set_exiting(ExitStatus::Exit(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_node_uses_weak_namespace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task.fs().unshare_namespace();
+            let pid = current_task.get_pid();
+            let private_id = current_task.fs().namespace().id;
+            let weak_ns = Arc::downgrade(&current_task.fs().namespace());
+            let _mnt_node =
+                lookup_no_follow(current_task, &format!("/proc/{pid}/ns/mnt:[{private_id}]"))
+                    .expect("lookup mnt:[id]")
+                    .entry
+                    .node
+                    .clone();
+            current_task.fs().unshare_namespace();
+            assert_matches!(weak_ns.upgrade(), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_lookup_rejects_extra_colon_segment() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let pid = current_task.get_pid();
+            let id = current_task.fs().namespace().id;
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{pid}/ns/mnt:[{id}]:extra")),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_node_expired_open_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task.fs().unshare_namespace();
+            let pid = current_task.get_pid();
+            let private_id = current_task.fs().namespace().id;
+            let mnt_node =
+                lookup_no_follow(current_task, &format!("/proc/{pid}/ns/mnt:[{private_id}]"))
+                    .expect("lookup mnt:[id]");
+            current_task.fs().unshare_namespace();
+            assert_matches!(
+                mnt_node.open(current_task, OpenFlags::RDONLY),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_mnt_cached_entry_stale_after_unshare() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task.fs().unshare_namespace();
+            let pid = current_task.get_pid();
+            let old_id = current_task.fs().namespace().id;
+            let _held = lookup_no_follow(current_task, &format!("/proc/{pid}/ns/mnt:[{old_id}]"))
+                .expect("lookup old id");
+            current_task.fs().unshare_namespace();
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/{pid}/ns/mnt:[{old_id}]")),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_symlink_exited_task_returns_enoent() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let ns_mnt = {
+                let target_task = create_task(current_task.kernel(), "ns_target");
+                let target_pid = target_task.get_pid();
+                let ns_mnt = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt"))
+                    .expect("lookup");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                ns_mnt
+            };
+            assert_matches!(ns_mnt.readlink(current_task), Err(e) if e == errno!(ENOENT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_placeholder_lookup_rejects_other_id() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_matches!(
+                lookup_no_follow(current_task, "/proc/self/ns/net:[1]"),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_placeholder_follow_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_matches!(current_task.lookup_path_from_root("/proc/self/ns/net".into()), Ok(_));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_placeholder_lookup_exited_task_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (ns_dir, net_target) = {
+                let target_task = create_task(current_task.kernel(), "ns_target");
+                let target_pid = target_task.get_pid();
+                let net_target =
+                    ns_link_target(current_task, &format!("/proc/{target_pid}/ns/net"));
+                let ns_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns"))
+                    .expect("lookup ns dir");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                (ns_dir, net_target)
+            };
+            assert_matches!(
+                ns_dir.lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    net_target.as_ref(),
+                ),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_placeholder_cached_entry_exited_task_lookup_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (ns_dir, net_target, _held) = {
+                let target_task = create_task(current_task.kernel(), "ns_target");
+                let target_pid = target_task.get_pid();
+                let net_target =
+                    ns_link_target(current_task, &format!("/proc/{target_pid}/ns/net"));
+                let ns_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns"))
+                    .expect("lookup ns dir");
+                let held = ns_dir
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::new(SymlinkMode::NoFollow),
+                        net_target.as_ref(),
+                    )
+                    .expect("lookup net:[id]");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                (ns_dir, net_target, held)
+            };
+            assert_matches!(
+                ns_dir.lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    net_target.as_ref(),
+                ),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_ns_type_name_round_trip() {
+        for ns_type in NsType::ALL {
+            assert_eq!(NsType::from_name(ns_type.name()), Some(ns_type));
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_ns_entry_name_rejects_leading_plus() {
+        assert_eq!(parse_ns_entry_name(b"mnt:[+1]"), None);
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_ns_entry_name_rejects_leading_zero() {
+        assert_eq!(parse_ns_entry_name(b"mnt:[01]"), None);
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_link_ids_are_distinct() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let ids: std::collections::HashSet<u64> = NsType::ALL
+                .into_iter()
+                .filter(|ns_type| ns_type.link_type() == *ns_type)
+                .map(|ns_type| {
+                    let path = format!("/proc/self/ns/{}", ns_type.name());
+                    ns_link_id(ns_link_target(current_task, &path).as_ref())
+                })
+                .collect();
+            assert_eq!(ids.len(), 8);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_pid_for_children_links_to_pid_namespace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_eq!(
+                ns_link_target(current_task, "/proc/self/ns/pid_for_children"),
+                ns_link_target(current_task, "/proc/self/ns/pid")
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_pid_for_children_follow_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_matches!(
+                current_task.lookup_path_from_root("/proc/self/ns/pid_for_children".into()),
+                Ok(_)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_pid_for_children_target_lookup_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let id = ns_link_id(ns_link_target(current_task, "/proc/self/ns/pid").as_ref());
+            assert_matches!(
+                lookup_no_follow(current_task, &format!("/proc/self/ns/pid_for_children:[{id}]")),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_time_for_children_links_to_time_namespace() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_eq!(
+                ns_link_target(current_task, "/proc/self/ns/time_for_children"),
+                ns_link_target(current_task, "/proc/self/ns/time")
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_time_for_children_follow_succeeds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            assert_matches!(
+                current_task.lookup_path_from_root("/proc/self/ns/time_for_children".into()),
+                Ok(_)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ns_symlink_cached_entry_reaped_task_lookup_fails() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+            let (ns_dir, _held) = {
+                let target_task = create_task(current_task.kernel(), "ns_target");
+                let target_pid = target_task.get_pid();
+                let ns_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns"))
+                    .expect("lookup ns dir");
+                let held = ns_dir
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::new(SymlinkMode::NoFollow),
+                        "mnt".into(),
+                    )
+                    .expect("lookup mnt");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                (ns_dir, held)
+            };
+            assert_matches!(
+                ns_dir.lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    "mnt".into(),
+                ),
+                Err(e) if e == errno!(ENOENT)
+            );
+        })
         .await;
     }
 }

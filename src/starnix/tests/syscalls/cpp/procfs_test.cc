@@ -1814,6 +1814,65 @@ TEST_F(ProcfsTest, ZombieProcessStatusAccessible) {
   EXPECT_THAT(stat(child_proc_dir.c_str(), &st), SyscallFailsWithErrno(ENOENT));
 }
 
+// Forks a child that exits immediately and waits until it is an unreaped zombie. The caller must
+// reap `*child_pid` if this succeeds without fatal failure.
+void ForkZombie(pid_t* child_pid) {
+  *child_pid = fork();
+  ASSERT_GE(*child_pid, 0);
+  if (*child_pid == 0) {
+    _exit(0);
+  }
+  auto cleanup_child = fit::defer([pid = *child_pid] {
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  });
+  siginfo_t info{};
+  ASSERT_THAT(waitid(P_PID, *child_pid, &info, WEXITED | WNOWAIT), SyscallSucceeds());
+  cleanup_child.cancel();
+}
+
+std::string ReadLink(const std::string& path) {
+  char buf[256];
+  ssize_t len = readlink(path.c_str(), buf, sizeof(buf));
+  return len < 0 ? std::string() : std::string(buf, len);
+}
+
+TEST_F(ProcfsTest, NsLinkLstatZombieSucceeds) {
+  pid_t child_pid;
+  ASSERT_NO_FATAL_FAILURE(ForkZombie(&child_pid));
+  auto reap_child = fit::defer([child_pid] { waitpid(child_pid, nullptr, 0); });
+
+  std::string path = fxl::StringPrintf("/proc/%d/ns/mnt", child_pid);
+  struct stat st{};
+  ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  EXPECT_TRUE(S_ISLNK(st.st_mode));
+}
+
+TEST_F(ProcfsTest, NsLinkReadlinkZombieFails) {
+  pid_t child_pid;
+  ASSERT_NO_FATAL_FAILURE(ForkZombie(&child_pid));
+  auto reap_child = fit::defer([child_pid] { waitpid(child_pid, nullptr, 0); });
+
+  std::string path = fxl::StringPrintf("/proc/%d/ns/mnt", child_pid);
+  char buf[256];
+  EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(ProcfsTest, NsPidForChildrenLinksToPidNamespace) {
+  std::string target = ReadLink("/proc/self/ns/pid_for_children");
+  EXPECT_THAT(target, ContainsRegex("^pid:\\[[0-9]+\\]$"));
+  EXPECT_EQ(target, ReadLink("/proc/self/ns/pid"));
+}
+
+TEST_F(ProcfsTest, NsTimeForChildrenLinksToTimeNamespace) {
+  if (access("/proc/self/ns/time", F_OK) != 0) {
+    GTEST_SKIP() << "Time namespaces are not supported, skipping.";
+  }
+  std::string target = ReadLink("/proc/self/ns/time_for_children");
+  EXPECT_THAT(target, ContainsRegex("^time:\\[[0-9]+\\]$"));
+  EXPECT_EQ(target, ReadLink("/proc/self/ns/time"));
+}
+
 TEST_F(ProcfsTest, LeaderlessThreadGroupAccessible) {
   int raw_pipe[2];
   ASSERT_THAT(pipe(raw_pipe), SyscallSucceeds());

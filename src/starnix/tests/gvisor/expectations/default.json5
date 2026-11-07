@@ -624,7 +624,6 @@
                 "ProcCpuinfo.RequiredFieldsArePresent",
                 "ProcSentryMeminfo.ContainsFieldsAndEndsWithNewline",
                 "ProcStat.ContainsBasicFields",
-                "ProcPidSymlink.SubprocessZombied",
                 "ProcPidFile.SubprocessRunning",
                 "ProcPidFile.SubprocessZombie",
                 "ProcPidFile.SubprocessExited",

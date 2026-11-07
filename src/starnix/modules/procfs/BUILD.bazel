@@ -83,7 +83,6 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:itoa",
         "//third_party/rust_crates/vendor:maplit",
-        "//third_party/rust_crates/vendor:regex-lite",
         "//third_party/rust_crates/vendor:uuid",
     ],
 )
@@ -96,7 +95,10 @@ rustc_test(
     crate = ":procfs",
     edition = "2024",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
 )
 
 fx_packaged_binary(

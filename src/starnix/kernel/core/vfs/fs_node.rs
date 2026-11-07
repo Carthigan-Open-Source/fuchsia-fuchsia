@@ -469,6 +469,7 @@ pub enum UnlinkKind {
     NonDirectory,
 }
 
+#[derive(Debug)]
 pub enum SymlinkTarget {
     Path(FsString),
     Node(NamespaceNode),
