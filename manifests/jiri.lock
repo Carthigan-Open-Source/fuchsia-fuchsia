@@ -736,8 +736,8 @@
     },
     {
         "package": "fuchsia/tools/futility/linux-amd64",
-        "version": "git_revision:a5c45a9ab66005b5ef27ada823daef5a9fd104bc",
-        "instance_id": "AYlpE-IZPb4hfNsSlhwQm_fAQJmCg2LKigHOhNVGB2wC"
+        "version": "git_revision:555652f1c857fbf9959c0ea61c837bda987ce074",
+        "instance_id": "ttq0VeeT549O4SNh-CnazhmTAzXD_mw_IzpmLUxnr_4C"
     },
     {
         "package": "fuchsia/tools/ninjatrace/linux-amd64",
