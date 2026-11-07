@@ -13,8 +13,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-
-#include "src/lib/fidl/llcpp/tests/types_test_utils.h"
+#include <src/lib/fidl/llcpp/tests/types_test_utils.h>
 
 namespace llcpp_test = ::test_types;
 

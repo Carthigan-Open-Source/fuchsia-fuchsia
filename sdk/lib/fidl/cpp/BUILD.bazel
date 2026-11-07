@@ -83,8 +83,6 @@ idk_cc_source_library(
     visibility = [
         "//build/bazel/rules/fidl:__subpackages__",
         "//sdk/lib/fidl/cpp/tests/coding:__pkg__",
-        "//sdk/lib/fidl/cpp/tests/dispatcher:__pkg__",
-        "//sdk/lib/fidl/cpp/tests/integration:__pkg__",
         "//sdk/lib/fidl_driver:__pkg__",
         "//sdk/lib/inspect/component/cpp:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",

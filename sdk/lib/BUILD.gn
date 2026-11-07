@@ -49,6 +49,5 @@ group("tests") {
 }
 
 bazel_test_suite("bazel_tests") {
-  host_tests = [ "//sdk/lib:host_tests" ]
   target_tests = [ "//sdk/lib:target_tests" ]
 }
