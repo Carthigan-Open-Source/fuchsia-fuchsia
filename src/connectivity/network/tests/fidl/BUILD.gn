@@ -45,24 +45,28 @@ _common_test_package_deps = [
   # netemul-sandbox is used to create hermetic test realms.
   "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
 
-  # some tests run the DHCP client along with the hermetic netstack.
-  "//src/connectivity/network/dhcpv4/client/bindings:component",
-
   # the expectation-comparer is used to support pass/fail/skip expectations.
   "//src/lib/testing/expectation:expectation_comparer",
 ]
 
-_non_log_less_subpackages = [
-  # Netstack3 is under test.
-  "//src/connectivity/network/netstack3:package-debug",
+_common_test_subpackages = [
+  # some tests run the DHCP client along with the hermetic netstack.
+  "//src/connectivity/network/dhcpv4/client/bindings:package",
 ]
 
-_log_less_subpackages = [
-  # `:package-debug-less-logs` is used instead of `:package-debug` to avoid
-  # forcing DEBUG logs to be included, which are too verbose and cause some
-  # longer suites to time out.
-  "//src/connectivity/network/netstack3:package-debug-less-logs",
-]
+_non_log_less_subpackages =
+    _common_test_subpackages + [
+      # Netstack3 is under test.
+      "//src/connectivity/network/netstack3:package-debug",
+    ]
+
+_log_less_subpackages =
+    _common_test_subpackages + [
+      # `:package-debug-less-logs` is used instead of `:package-debug` to avoid
+      # forcing DEBUG logs to be included, which are too verbose and cause some
+      # longer suites to time out.
+      "//src/connectivity/network/netstack3:package-debug-less-logs",
+    ]
 
 all_non_sharded_test_packages = []
 

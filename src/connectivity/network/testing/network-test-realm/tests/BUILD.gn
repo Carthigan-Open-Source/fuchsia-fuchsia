@@ -69,6 +69,8 @@ package_deps = [
 ]
 
 package_subpackages = [
+  "//src/connectivity/network/dhcpv4/client/bindings:package",
+
   # `package-conformance` is launched inside the hermetic network realm by
   # `controller`.
   "//src/connectivity/network/netstack3:package-conformance",

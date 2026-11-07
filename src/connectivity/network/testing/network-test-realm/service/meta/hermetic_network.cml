@@ -16,7 +16,7 @@
         },
         {
             name: "dhcp-client",
-            url: "#meta/dhcp-client.cm",
+            url: "dhcp-client#meta/dhcp-client.cm",
         },
         {
             name: "dhcpd",

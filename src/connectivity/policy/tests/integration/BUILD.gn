@@ -45,9 +45,6 @@ package_deps_for_tests = [
   # DHCPv4 Server is used to test DHCP address acquisition.
   "//src/connectivity/network/dhcpv4/server:component",
 
-  # DHCP(v4) client is under test.
-  "//src/connectivity/network/dhcpv4/client/bindings:component",
-
   # DHCPv6 client is under test.
   "//src/connectivity/network/dhcpv6/client:component",
 
@@ -70,6 +67,9 @@ package_deps_for_tests = [
 ]
 
 subpackages_for_tests = [
+  # DHCP(v4) client is under test.
+  "//src/connectivity/network/dhcpv4/client/bindings:package",
+
   # Netstack3 is under test.
   "//src/connectivity/network/netstack3:package-debug",
   "//src/connectivity/network/netstack3:package-for-tests",

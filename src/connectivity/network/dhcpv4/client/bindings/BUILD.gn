@@ -68,12 +68,12 @@ fuchsia_component("component") {
   component_name = "dhcp-client"
   manifest = "meta/dhcp-client.cml"
   deps = [ ":dhcp_client" ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_package("package") {
   package_name = "dhcp-client"
   deps = [ ":component" ]
-  visibility = [ "//bundles/assembly/*" ]
 }
 
 fuchsia_test_component("dhcp-client-test") {
@@ -88,16 +88,20 @@ fuchsia_test_with_expectations_package("dhcp-client-tests") {
   test_components = [ ":dhcp-client-test" ]
   treatment_of_cases_with_error_logs = "SKIP_CASES_WITH_ERROR_LOGS"
   expectations = "expects/expectations.json5"
-  deps = [ ":component" ]
-  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
+  subpackages = [
+    ":package",
+    "//src/connectivity/network/netstack3:package-debug",
+  ]
 }
 
 fuchsia_test_with_expectations_package("dhcp-client-tests-with-error-logs") {
   test_components = [ ":dhcp-client-test" ]
   treatment_of_cases_with_error_logs = "RUN_ONLY_CASES_WITH_ERROR_LOGS"
   expectations = "expects/expectations.json5"
-  deps = [ ":component" ]
-  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
+  subpackages = [
+    ":package",
+    "//src/connectivity/network/netstack3:package-debug",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
