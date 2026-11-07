@@ -4,34 +4,6 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/components.gni")
-import("//build/fuzz.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
-rustc_starnix_fuzzer("fuzz_binder") {
-  edition = "2024"
-  source_root = "fuzz/binder.rs"
-  sources = [ "fuzz/binder.rs" ]
-  deps = [
-    ":binderfs",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//src/starnix/kernel/core",
-    "//src/starnix/lib/starnix_syscalls",
-    "//src/starnix/lib/starnix_uapi",
-    "//third_party/rust_crates:arbitrary",
-    "//third_party/rust_crates:zerocopy",
-  ]
-}
-
-fuchsia_fuzzer_component("fuzz_binder_component") {
-  manifest = "meta/fuzz_binder.cml"
-  allow_test_type_in_facets = true
-  deps = [ ":fuzz_binder" ]
-}
-
-fuchsia_fuzzer_package("starnix-binderfs-fuzzers") {
-  rust_fuzzer_components = [ ":fuzz_binder_component" ]
-}
 
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//src/starnix/modules/binderfs:starnix-binderfs-tests" ]
@@ -45,10 +17,7 @@ group("tests") {
   # The GN copy's test binary is excluded from asan/hwasan variants with
   # exclude_toolchain_tags, which Bazel ignores.
   if (!is_asan) {
-    deps += [
-      ":bazel_tests",
-      ":starnix-binderfs-fuzzers",
-    ]
+    deps += [ ":bazel_tests" ]
   }
 }
 

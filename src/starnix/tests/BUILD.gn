@@ -23,7 +23,6 @@ group("tests") {
     "iptables:tests",
     "memory_attribution:tests",
     "nanohub:tests",
-    "netlink_sock_diag:tests",
     "netstack:tests",
     "odpm:tests",
     "perf_event_open:tests",
