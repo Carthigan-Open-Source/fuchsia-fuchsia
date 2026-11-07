@@ -28,6 +28,8 @@ rustc_library(
     visibility = ["//src/starnix/modules:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+        "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",

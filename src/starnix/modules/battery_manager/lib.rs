@@ -4,7 +4,9 @@
 
 #![recursion_limit = "256"]
 
+use fidl::endpoints::SynchronousProxy as _;
 use fidl_fuchsia_power_battery as fpower;
+use fidl_fuchsia_power_battery_test as spower;
 use futures::TryStreamExt as _;
 use starnix_core::device::kobject::{Device, UEventAction};
 use starnix_core::fs::sysfs::build_device_directory;
@@ -13,7 +15,7 @@ use starnix_core::vfs::FsNodeOps;
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps, serialize_for_file};
 use starnix_logging::log_warn;
-use starnix_sync::{LockDepRwLock, PowerSupplyStateLock};
+use starnix_sync::{LockDepMutex, LockDepRwLock, PowerSupplyStateLock};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::{errno, error};
@@ -23,6 +25,9 @@ use std::sync::Arc;
 
 /// Default maximum charger voltage in microvolts (5V).
 const DEFAULT_CHARGER_MAX_VOLTAGE_UV: i32 = 5_000_000;
+
+/// Timeout for probing whether a `BatterySimulator` channel is connected and routed.
+const SIMULATOR_PROBE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
 
 /// Linux `power_supply` `usb_type` strings.
 const USB_TYPE_UNKNOWN: &str = "[Unknown] SDP DCP CDP";
@@ -35,6 +40,7 @@ struct BatteryState {
     present: bool,
     capacity: u8,
     fake_capacity: Option<u8>,
+    simulator_koid: Option<zx::Koid>,
     status: &'static str,
     health: &'static str,
     voltage_now_uv: i32,
@@ -56,6 +62,7 @@ impl Default for BatteryState {
             present: true,
             capacity: 0,
             fake_capacity: None,
+            simulator_koid: None,
             status: "Unknown",
             health: "Unknown",
             voltage_now_uv: 0,
@@ -103,6 +110,7 @@ impl BatteryState {
             capacity: self.effective_capacity(),
             capacity_level: self.effective_capacity_level(),
             fake_capacity: None,
+            simulator_koid: None,
             ..*self
         }
     }
@@ -186,27 +194,32 @@ impl PowerSupplyState {
             self.wireless.online = source == fpower::ChargeSource::Wireless;
         }
 
-        if let Some(level_percent) = info.level_percent {
-            // `battery_manager` already rounds `level_percent` to an integer percentage.
-            self.battery.capacity = level_percent.clamp(0.0, 100.0) as u8;
-            self.battery.capacity_level = BatteryState::capacity_level_for_percent(
-                self.battery.capacity,
-                self.battery.status,
-            );
-        } else if let Some(level_status) = info.level_status {
-            self.battery.capacity_level = match level_status {
-                fpower::LevelStatus::Ok => {
-                    if self.battery.capacity == 100 {
-                        "Full"
-                    } else {
-                        "High"
+        // Avoid overwriting the last known real `capacity` and `capacity_level` while
+        // `BatterySimulator` simulation is active, so that `BatterySimulator` echoes do not
+        // clobber the fallback values restored when `fake_capacity` is reset (`< 0`).
+        if self.battery.simulator_koid.is_none() {
+            if let Some(level_percent) = info.level_percent {
+                // `battery_manager` already rounds `level_percent` to an integer percentage.
+                self.battery.capacity = level_percent.clamp(0.0, 100.0) as u8;
+                self.battery.capacity_level = BatteryState::capacity_level_for_percent(
+                    self.battery.capacity,
+                    self.battery.status,
+                );
+            } else if let Some(level_status) = info.level_status {
+                self.battery.capacity_level = match level_status {
+                    fpower::LevelStatus::Ok => {
+                        if self.battery.capacity == 100 {
+                            "Full"
+                        } else {
+                            "High"
+                        }
                     }
-                }
-                fpower::LevelStatus::Warning => "Normal",
-                fpower::LevelStatus::Low => "Low",
-                fpower::LevelStatus::Critical => "Critical",
-                _ => "Unknown",
-            };
+                    fpower::LevelStatus::Warning => "Normal",
+                    fpower::LevelStatus::Low => "Low",
+                    fpower::LevelStatus::Critical => "Critical",
+                    _ => "Unknown",
+                };
+            }
         }
 
         if let Some(health) = info.health {
@@ -315,11 +328,118 @@ fn power_supply_file<T, F>(
 struct BatteryCapacityFile {
     state: SharedPowerSupplyState,
     device: Device,
+    simulator:
+        LockDepMutex<Option<Arc<spower::BatterySimulatorSynchronousProxy>>, PowerSupplyStateLock>,
 }
 
 impl BatteryCapacityFile {
     fn new_node(state: &SharedPowerSupplyState, device: &Device) -> impl FsNodeOps {
-        BytesFile::new_node(Self { state: Arc::clone(state), device: device.clone() })
+        BytesFile::new_node(Self {
+            state: Arc::clone(state),
+            device: device.clone(),
+            simulator: LockDepMutex::new(None),
+        })
+    }
+
+    fn probe_simulator(
+        proxy: spower::BatterySimulatorSynchronousProxy,
+    ) -> Option<spower::BatterySimulatorSynchronousProxy> {
+        proxy
+            .is_simulating(zx::MonotonicInstant::after(SIMULATOR_PROBE_TIMEOUT))
+            .ok()
+            .map(|_| proxy)
+    }
+
+    fn get_or_connect_simulator(
+        &self,
+        kernel: &Kernel,
+    ) -> Option<Arc<spower::BatterySimulatorSynchronousProxy>> {
+        {
+            let mut guard = self.simulator.lock();
+            if let Some(sim) = guard.as_ref() {
+                if !sim.is_closed().unwrap_or(true) {
+                    return Some(Arc::clone(sim));
+                }
+                *guard = None;
+            }
+        }
+        let proxy =
+            fuchsia_component::client::connect_to_protocol_sync::<spower::BatterySimulatorMarker>()
+                .ok()
+                .and_then(Self::probe_simulator)
+                .or_else(|| {
+                    kernel
+                        .connect_to_protocol_at_container_svc::<spower::BatterySimulatorMarker>()
+                        .ok()
+                        .map(|client_end| client_end.into_sync_proxy())
+                        .and_then(Self::probe_simulator)
+                })
+                .map(Arc::new)?;
+        let mut guard = self.simulator.lock();
+        if let Some(sim) = guard.as_ref() {
+            if !sim.is_closed().unwrap_or(true) {
+                return Some(Arc::clone(sim));
+            }
+        }
+        *guard = Some(Arc::clone(&proxy));
+        Some(proxy)
+    }
+
+    fn clear_simulator(&self, disconnected: &Arc<spower::BatterySimulatorSynchronousProxy>) {
+        let mut guard = self.simulator.lock();
+        if guard.as_ref().is_some_and(|current| Arc::ptr_eq(current, disconnected)) {
+            *guard = None;
+        }
+    }
+
+    /// Propagates the capacity override or reset to `BatterySimulator` while `self.state.write()`
+    /// is held, keeping `fake_capacity`, `simulator_koid`, and the one-way FIDL calls serialized.
+    /// Returns `true` if the `BatterySimulator` channel was observed closed and should be evicted.
+    fn propagate_to_simulator(
+        battery: &mut BatteryState,
+        simulator: Option<&spower::BatterySimulatorSynchronousProxy>,
+        prev_fake_capacity: Option<u8>,
+        fake_capacity: Option<u8>,
+    ) -> bool {
+        let Some(simulator) = simulator else {
+            battery.simulator_koid = None;
+            return false;
+        };
+        let sim_koid = simulator.as_channel().koid().ok();
+        match fake_capacity {
+            Some(cap) => {
+                let was_active = sim_koid.is_some() && battery.simulator_koid == sim_koid;
+                if !was_active {
+                    if let Err(e) = simulator.disconnect_real_battery() {
+                        log_warn!(
+                            "Failed to call BatterySimulator::DisconnectRealBattery: {:?}",
+                            e
+                        );
+                        battery.simulator_koid = None;
+                        return e.is_closed();
+                    }
+                    battery.simulator_koid = sim_koid;
+                }
+                if !was_active || prev_fake_capacity != Some(cap) {
+                    if let Err(e) = simulator.set_battery_percentage(cap as f32) {
+                        log_warn!("Failed to call BatterySimulator::SetBatteryPercentage: {:?}", e);
+                        if e.is_closed() {
+                            battery.simulator_koid = None;
+                            return true;
+                        }
+                    }
+                }
+            }
+            None => {
+                if battery.simulator_koid.take().is_some() {
+                    if let Err(e) = simulator.reconnect_real_battery() {
+                        log_warn!("Failed to call BatterySimulator::ReconnectRealBattery: {:?}", e);
+                        return e.is_closed();
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -330,7 +450,6 @@ impl BytesFileOps for BatteryCapacityFile {
     }
 
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        // TODO(https://fxbug.dev/574568519): Support passing a faked value on to BatteryManager.
         let s = std::str::from_utf8(&data).map_err(|_| errno!(EINVAL))?.trim();
         let val: i32 = s.parse().map_err(|_| errno!(EINVAL))?;
         let fake_capacity = if (0..=100).contains(&val) {
@@ -340,17 +459,28 @@ impl BytesFileOps for BatteryCapacityFile {
         } else {
             return error!(EINVAL);
         };
-        let changed = {
+        let kernel = current_task.kernel();
+        let simulator = self.get_or_connect_simulator(kernel);
+        let (changed, simulator_closed) = {
             let mut state = self.state.write();
             let prev = state.battery.effective();
+            let prev_fake_capacity = state.battery.fake_capacity;
             state.battery.fake_capacity = fake_capacity;
-            state.battery.effective() != prev
+            let simulator_closed = Self::propagate_to_simulator(
+                &mut state.battery,
+                simulator.as_deref(),
+                prev_fake_capacity,
+                fake_capacity,
+            );
+            (state.battery.effective() != prev, simulator_closed)
         };
+        if simulator_closed {
+            if let Some(sim) = simulator.as_ref() {
+                self.clear_simulator(sim);
+            }
+        }
         if changed {
-            current_task
-                .kernel()
-                .device_registry
-                .dispatch_uevent(UEventAction::Change, self.device.clone());
+            kernel.device_registry.dispatch_uevent(UEventAction::Change, self.device.clone());
         }
         Ok(())
     }
@@ -921,6 +1051,129 @@ mod tests {
             assert_eq!(state.battery.status, "Charging");
             assert!(state.usb.online);
             assert_eq!(state.battery.voltage_now_uv, 4100000);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_battery_capacity_write_propagates_to_simulator() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let devices = register_power_supply_devices(kernel);
+
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<spower::BatterySimulatorMarker>();
+            let simulator = LockDepMutex::new(Some(Arc::new(client_end.into_sync_proxy())));
+
+            let file_ops = Box::new(BytesFile::new(BatteryCapacityFile {
+                state: devices.state.clone(),
+                device: devices.battery.clone(),
+                simulator,
+            }));
+            let file = anon_test_file(current_task, file_ops, OpenFlags::RDWR);
+
+            // Seed initial real battery capacity before faking.
+            devices.update_from_battery_info(
+                kernel,
+                &fpower::BatteryInfo { level_percent: Some(50.0), ..Default::default() },
+            );
+            assert_eq!(devices.state.read().battery.effective_capacity(), 50);
+
+            let mut input = VecInputBuffer::new(b"77\n");
+            assert_eq!(file.write(current_task, &mut input).unwrap(), 3);
+            assert_eq!(devices.state.read().battery.effective_capacity(), 77);
+
+            // Simulator echo while `simulator_koid` is `Some` must not overwrite the underlying
+            // real capacity (`50`), so resetting via `-1` immediately restores `50`.
+            devices.update_from_battery_info(
+                kernel,
+                &fpower::BatteryInfo { level_percent: Some(77.0), ..Default::default() },
+            );
+            assert_eq!(devices.state.read().battery.capacity, 50);
+            assert_eq!(devices.state.read().battery.effective_capacity(), 77);
+
+            // Consecutive override (`77` -> `80`) updates percentage without calling
+            // `DisconnectRealBattery` again, and duplicate write of `80` is a no-op.
+            let mut second_input = VecInputBuffer::new(b"80\n");
+            assert_eq!(file.write(current_task, &mut second_input).unwrap(), 3);
+            assert_eq!(devices.state.read().battery.effective_capacity(), 80);
+
+            let mut duplicate_input = VecInputBuffer::new(b"80\n");
+            assert_eq!(file.write(current_task, &mut duplicate_input).unwrap(), 3);
+
+            let mut reset_input = VecInputBuffer::new(b"-1\n");
+            assert_eq!(file.write(current_task, &mut reset_input).unwrap(), 3);
+            assert_eq!(devices.state.read().battery.effective_capacity(), 50);
+
+            // Writing `-1` again when already not simulating should not send a redundant
+            // `ReconnectRealBattery`.
+            let mut second_reset_input = VecInputBuffer::new(b"-1\n");
+            assert_eq!(file.write(current_task, &mut second_reset_input).unwrap(), 3);
+            std::mem::drop(file);
+            current_task.trigger_delayed_releaser();
+
+            let mut stream = server_end.into_stream();
+            assert!(matches!(
+                stream.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::DisconnectRealBattery { .. })
+            ));
+            assert!(matches!(
+                stream.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::SetBatteryPercentage { percent, .. })
+                    if (percent - 77.0).abs() < f32::EPSILON
+            ));
+            assert!(matches!(
+                stream.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::SetBatteryPercentage { percent, .. })
+                    if (percent - 80.0).abs() < f32::EPSILON
+            ));
+            assert!(matches!(
+                stream.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::ReconnectRealBattery { .. })
+            ));
+            assert!(stream.try_next().await.unwrap().is_none());
+
+            // Verify closed-channel eviction and re-sending `DisconnectRealBattery` +
+            // `SetBatteryPercentage` when a new `BatterySimulator` proxy connects after the
+            // previous server end closed while simulating.
+            let (client_end_a, server_end_a) =
+                fidl::endpoints::create_endpoints::<spower::BatterySimulatorMarker>();
+            let capacity_file = BatteryCapacityFile {
+                state: devices.state.clone(),
+                device: devices.battery.clone(),
+                simulator: LockDepMutex::new(Some(Arc::new(client_end_a.into_sync_proxy()))),
+            };
+            BytesFileOps::write(&capacity_file, current_task, b"65\n".to_vec()).unwrap();
+            assert!(devices.state.read().battery.simulator_koid.is_some());
+
+            // Drop `server_end_a` to simulate `battery_manager` restarting and closing the channel.
+            std::mem::drop(server_end_a);
+
+            // Writing while the cached channel is closed evicts it and clears `simulator_koid`.
+            BytesFileOps::write(&capacity_file, current_task, b"65\n".to_vec()).unwrap();
+            assert!(capacity_file.simulator.lock().is_none());
+            assert!(devices.state.read().battery.simulator_koid.is_none());
+
+            // Installing a newly connected proxy and writing the same percentage (`65\n`) must
+            // send both `DisconnectRealBattery` and `SetBatteryPercentage(65.0)` on the new channel.
+            let (client_end_b, server_end_b) =
+                fidl::endpoints::create_endpoints::<spower::BatterySimulatorMarker>();
+            *capacity_file.simulator.lock() = Some(Arc::new(client_end_b.into_sync_proxy()));
+            BytesFileOps::write(&capacity_file, current_task, b"65\n".to_vec()).unwrap();
+            assert!(devices.state.read().battery.simulator_koid.is_some());
+            std::mem::drop(capacity_file);
+
+            let mut stream_b = server_end_b.into_stream();
+            assert!(matches!(
+                stream_b.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::DisconnectRealBattery { .. })
+            ));
+            assert!(matches!(
+                stream_b.try_next().await.unwrap(),
+                Some(spower::BatterySimulatorRequest::SetBatteryPercentage { percent, .. })
+                    if (percent - 65.0).abs() < f32::EPSILON
+            ));
+            assert!(stream_b.try_next().await.unwrap().is_none());
         })
         .await;
     }

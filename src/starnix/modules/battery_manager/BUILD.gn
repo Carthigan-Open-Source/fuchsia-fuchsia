@@ -58,6 +58,8 @@ rustc_library("battery_manager") {
   ]
   deps = [
     "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+    "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+    "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-component",
     "//src/starnix/kernel/core",
@@ -72,20 +74,23 @@ rustc_test("battery_manager_test") {
   sources = [ "lib.rs" ]
   source_root = "lib.rs"
   edition = "2024"
-  deps = [
-           "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
-           "//src/lib/fidl/rust/fidl",
-           "//src/lib/fuchsia-component",
-           "//src/starnix/kernel/core",
-           "//src/starnix/lib/starnix_logging",
-           "//src/starnix/lib/starnix_sync",
-           "//src/starnix/lib/starnix_uapi",
-           "//third_party/rust_crates:futures",
-         ] +
-         [
-           "//src/lib/fuchsia",
-           "//src/lib/fuchsia-async",
-         ]
+  deps =
+      [
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates:futures",
+      ] +
+      [
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+      ]
   output_name = "starnix_modules_battery_manager_lib_test"
   lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [

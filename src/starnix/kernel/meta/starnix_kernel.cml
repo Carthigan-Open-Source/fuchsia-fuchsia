@@ -235,6 +235,7 @@
                 "fuchsia.posix.socket.Provider",
                 "fuchsia.posix.socket.raw.Provider",
                 "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.test.BatterySimulator",
                 "fuchsia.power.broker.Topology",
                 "fuchsia.power.cpu.DomainController",
                 "fuchsia.power.powercap.Client",

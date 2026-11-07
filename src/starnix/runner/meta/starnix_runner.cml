@@ -148,6 +148,7 @@
                 "fuchsia.net.stack.Stack",
                 "fuchsia.net.tun.Control",
                 "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.test.BatterySimulator",
                 "fuchsia.power.broker.Topology",
                 "fuchsia.power.cpu.DomainController",
                 "fuchsia.power.powercap.Client",
