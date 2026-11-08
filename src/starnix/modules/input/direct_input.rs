@@ -6,6 +6,7 @@ use crate::input_device::InputDevice;
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_input_report as fir;
 use fidl_fuchsia_ui_input_internal as fuii;
+use fidl_fuchsia_ui_views as fuiviews;
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use futures::future::{AbortHandle, BoxFuture, abortable};
 use futures::{FutureExt as _, StreamExt as _};
@@ -233,21 +234,22 @@ impl DirectInputManager {
     }
 
     /// Creates a new `DirectInputManager` and initializes ownership monitoring using the provided
-    /// `ownership_proxy`.
+    /// `ownership_proxy` and Starnix container `view_ref`.
     ///
-    /// If `ownership_proxy` is `Some`, calls `GetEvent(InputOwnershipTarget::Platform(Platform {}))`,
+    /// If `ownership_proxy` and `view_ref` are `Some`, calls `GetEvent(InputOwnershipTarget::ViewRef(view_ref))`,
     /// duplicates and stores the event handle for `sync_ownership()`, and spawns an asynchronous
     /// listener task on the manager's scope. When direct input ownership is acquired, direct reading
     /// resumes and `ownership_active` is asserted (suppressing app-protocol relays); when ownership
     /// is lost, direct reading pauses and `ownership_active` is cleared (falling back to the legacy
     /// app protocol).
     ///
-    /// If `ownership_proxy` is `None` or fails to retrieve the ownership event, ownership defaults to
-    /// inactive, falling back to the legacy app protocol.
+    /// If `ownership_proxy` or `view_ref` is `None` or fails to retrieve the ownership event, ownership
+    /// defaults to inactive, falling back to the legacy app protocol.
     pub fn new_with_ownership_proxy(
         kernel: Weak<Kernel>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         ownership_proxy: Option<fuii::InputOwnershipProxy>,
+        view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
         let manager = Arc::new(Self {
             kernel,
@@ -266,12 +268,12 @@ impl DirectInputManager {
             scope: fasync::Scope::new(),
         });
 
-        if let Some(proxy) = ownership_proxy {
+        if let (Some(proxy), Some(view_ref)) = (ownership_proxy, view_ref) {
             let this = Arc::downgrade(&manager);
             manager.scope.spawn(async move {
                 match query_ownership_event(
                     &proxy,
-                    fuii::InputOwnershipTarget::Platform(fuii::Platform {}),
+                    fuii::InputOwnershipTarget::ViewRef(view_ref),
                 )
                 .await
                 {
@@ -305,15 +307,17 @@ impl DirectInputManager {
     /// device nodes are enumerated ahead of time. Their reader loops remain paused until direct
     /// input ownership is acquired.
     ///
-    /// If connecting to `InputOwnership` fails or is unavailable, ownership remains inactive, falling
-    /// back to the legacy app protocol.
+    /// If connecting to `InputOwnership` fails or `view_ref` is `None`, ownership remains inactive,
+    /// falling back to the legacy app protocol.
     pub fn connect_and_start(
         kernel: Weak<Kernel>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
+        view_ref: Option<fuiviews::ViewRef>,
     ) -> Arc<Self> {
         let ownership_proxy =
             fuchsia_component::client::connect_to_protocol::<fuii::InputOwnershipMarker>().ok();
-        let manager = Self::new_with_ownership_proxy(kernel, shortcut_handler, ownership_proxy);
+        let manager =
+            Self::new_with_ownership_proxy(kernel, shortcut_handler, ownership_proxy, view_ref);
         manager.spawn_service_watcher();
         manager
     }
@@ -961,7 +965,8 @@ pub(crate) fn spawn_fake_input_ownership(
         while let Some(Ok(request)) = stream.next().await {
             match request {
                 fuii::InputOwnershipRequest::GetEvent { target, responder } => match target {
-                    fuii::InputOwnershipTarget::Platform(_) => {
+                    fuii::InputOwnershipTarget::ViewRef(view_ref) => {
+                        assert!(!view_ref.reference.is_invalid());
                         let ev = server_event
                             .duplicate_handle(
                                 zx::Rights::TRANSFER
@@ -2075,39 +2080,43 @@ mod tests {
             endpoints::create_proxy_and_stream::<fuii::InputOwnershipMarker>();
 
         let task = fasync::Task::local(async move {
-            if let Some(Ok(fuii::InputOwnershipRequest::GetEvent { responder, .. })) =
+            if let Some(Ok(fuii::InputOwnershipRequest::GetEvent { target, responder })) =
                 stream.next().await
             {
+                assert_matches::assert_matches!(target, fuii::InputOwnershipTarget::ViewRef(_));
                 let ev = zx::Event::create();
                 responder.send(Ok(ev)).unwrap();
             }
-            if let Some(Ok(fuii::InputOwnershipRequest::GetEvent { responder, .. })) =
+            if let Some(Ok(fuii::InputOwnershipRequest::GetEvent { target, responder })) =
                 stream.next().await
             {
+                assert_matches::assert_matches!(target, fuii::InputOwnershipTarget::ViewRef(_));
                 responder.send(Err(fuii::InputOwnershipError::AccessDenied)).unwrap();
             }
         });
 
+        let view_ref_pair = fuchsia_scenic::ViewRefPair::new().expect("create ViewRefPair");
+        let vr1 = fuchsia_scenic::duplicate_view_ref(&view_ref_pair.view_ref).unwrap();
+        let vr2 = fuchsia_scenic::duplicate_view_ref(&view_ref_pair.view_ref).unwrap();
+
         // 1. Success path
-        let ev =
-            query_ownership_event(&proxy, fuii::InputOwnershipTarget::Platform(fuii::Platform {}))
-                .await
-                .expect("query succeeds");
+        let ev = query_ownership_event(&proxy, fuii::InputOwnershipTarget::ViewRef(vr1))
+            .await
+            .expect("query succeeds");
         assert!(ev.duplicate_handle(zx::Rights::SAME_RIGHTS).is_ok());
 
         // 2. Application error path (ACCESS_DENIED -> EACCES)
-        let err =
-            query_ownership_event(&proxy, fuii::InputOwnershipTarget::Platform(fuii::Platform {}))
-                .await
-                .expect_err("query returns access denied");
+        let err = query_ownership_event(&proxy, fuii::InputOwnershipTarget::ViewRef(vr2))
+            .await
+            .expect_err("query returns access denied");
         assert_eq!(err, errno!(EACCES));
 
         drop(task);
         // 3. Transport error path (closed -> EIO)
-        let err2 =
-            query_ownership_event(&proxy, fuii::InputOwnershipTarget::Platform(fuii::Platform {}))
-                .await
-                .expect_err("query returns EIO when channel closed");
+        let vr3 = fuchsia_scenic::duplicate_view_ref(&view_ref_pair.view_ref).unwrap();
+        let err2 = query_ownership_event(&proxy, fuii::InputOwnershipTarget::ViewRef(vr3))
+            .await
+            .expect_err("query returns EIO when channel closed");
         assert_eq!(err2, errno!(EIO));
     }
 
@@ -2430,10 +2439,12 @@ mod tests {
 
             let (proxy, get_event_rx, _server_task) = spawn_fake_input_ownership(&event);
 
+            let view_ref_pair = fuchsia_scenic::ViewRefPair::new().expect("create ViewRefPair");
             let manager = DirectInputManager::new_with_ownership_proxy(
                 Arc::downgrade(&kernel),
                 None,
                 Some(proxy),
+                Some(view_ref_pair.view_ref),
             );
 
             // Wait for fake server to handle GetEvent
@@ -2579,23 +2590,44 @@ mod tests {
             let kernel = current_task.kernel().clone();
 
             // Case 1: ownership_proxy is None
-            let manager1 =
-                DirectInputManager::new_with_ownership_proxy(Arc::downgrade(&kernel), None, None);
+            let manager1 = DirectInputManager::new_with_ownership_proxy(
+                Arc::downgrade(&kernel),
+                None,
+                None,
+                None,
+            );
             assert!(!manager1.is_ownership_active());
 
-            // Case 2: ownership_proxy is connected to a closed server endpoint
+            // Case 2: ownership_proxy is Some, but view_ref is None (fallback to app protocol)
+            let (proxy_no_vr, _server_no_vr) =
+                endpoints::create_proxy::<fuii::InputOwnershipMarker>();
+            let manager_no_vr = DirectInputManager::new_with_ownership_proxy(
+                Arc::downgrade(&kernel),
+                None,
+                Some(proxy_no_vr),
+                None,
+            );
+            fasync::Timer::new(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(10),
+            ))
+            .await;
+            assert!(!manager_no_vr.is_ownership_active());
+
+            // Case 3: ownership_proxy is connected to a closed server endpoint
             let (proxy, server_end) = endpoints::create_proxy::<fuii::InputOwnershipMarker>();
             drop(server_end);
 
+            let view_ref_pair2 = fuchsia_scenic::ViewRefPair::new().expect("create ViewRefPair");
             let manager2 = DirectInputManager::new_with_ownership_proxy(
                 Arc::downgrade(&kernel),
                 None,
                 Some(proxy),
+                Some(view_ref_pair2.view_ref),
             );
             manager2.scope.on_no_tasks().await;
             assert!(!manager2.is_ownership_active());
 
-            // Case 3: ownership_proxy returns an error (e.g. AccessDenied)
+            // Case 4: ownership_proxy returns an error (e.g. AccessDenied)
             let (proxy3, mut stream3) =
                 endpoints::create_proxy_and_stream::<fuii::InputOwnershipMarker>();
             let (case3_tx, case3_rx) = futures::channel::oneshot::channel();
@@ -2611,10 +2643,12 @@ mod tests {
                 }
             });
 
+            let view_ref_pair3 = fuchsia_scenic::ViewRefPair::new().expect("create ViewRefPair");
             let manager3 = DirectInputManager::new_with_ownership_proxy(
                 Arc::downgrade(&kernel),
                 None,
                 Some(proxy3),
+                Some(view_ref_pair3.view_ref),
             );
             case3_rx.await.expect("GetEvent handled by fake server");
             manager3.scope.on_no_tasks().await;
@@ -2639,10 +2673,12 @@ mod tests {
 
             let (proxy, _get_event_rx, _server_task) = spawn_fake_input_ownership(&event);
 
+            let view_ref_pair = fuchsia_scenic::ViewRefPair::new().expect("create ViewRefPair");
             let manager = DirectInputManager::new_with_ownership_proxy(
                 Arc::downgrade(&kernel),
                 None,
                 Some(proxy),
+                Some(view_ref_pair.view_ref),
             );
 
             // Ownership should transition to active because the event was already INPUT_CLIENT_OWNED.
@@ -2672,8 +2708,12 @@ mod tests {
                 )
                 .expect("duplicate event without wait rights");
 
-            let manager =
-                DirectInputManager::new_with_ownership_proxy(Arc::downgrade(&kernel), None, None);
+            let manager = DirectInputManager::new_with_ownership_proxy(
+                Arc::downgrade(&kernel),
+                None,
+                None,
+                None,
+            );
 
             // Make ownership active initially
             manager.set_ownership_active(true);

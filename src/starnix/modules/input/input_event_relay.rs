@@ -4216,10 +4216,13 @@ mod test {
 
             let (ownership_proxy, get_event_rx, _server_task) = spawn_fake_input_ownership(&event);
 
+            let direct_input_view_ref =
+                fuchsia_scenic::duplicate_view_ref(&view_ref_pair.view_ref).ok();
             let direct_input = DirectInputManager::new_with_ownership_proxy(
                 Arc::downgrade(&kernel),
                 None,
                 Some(ownership_proxy),
+                direct_input_view_ref,
             );
             let relay = relay.with_direct_input_manager(direct_input.clone());
 

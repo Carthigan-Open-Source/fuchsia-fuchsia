@@ -397,6 +397,7 @@ fn init_framebuffer_module(
     );
     let view_ref = fuchsia_scenic::duplicate_view_ref(&view_identity.view_ref)
         .expect("Failed to dup view ref.");
+    let direct_input_view_ref = fuchsia_scenic::duplicate_view_ref(&view_identity.view_ref).ok();
     let keyboard =
         fuchsia_component::client::connect_to_protocol_sync::<fuiinput3::KeyboardMarker>()
             .expect("Failed to connect to keyboard");
@@ -420,7 +421,7 @@ fn init_framebuffer_module(
     };
 
     let (input_events_relay, input_events_relay_handle) = new_input_relay();
-    let direct_input_manager = get_or_init_direct_input(kernel);
+    let direct_input_manager = get_or_init_direct_input(kernel, direct_input_view_ref);
     let input_events_relay = input_events_relay.with_direct_input_manager(direct_input_manager);
     input_events_relay.start_relays(
         kernel,

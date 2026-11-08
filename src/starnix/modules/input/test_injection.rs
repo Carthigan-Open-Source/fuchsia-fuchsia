@@ -1177,10 +1177,10 @@ mod tests {
             let kernel = current_task.kernel().clone();
 
             // Simulate framebuffer module initializing the DirectInputManager via get_or_init_direct_input.
-            let fb_manager = crate::get_or_init_direct_input(&kernel);
+            let fb_manager = crate::get_or_init_direct_input(&kernel, None);
 
             // Repeated calls return the identical instance.
-            let fb_manager_second = crate::get_or_init_direct_input(&kernel);
+            let fb_manager_second = crate::get_or_init_direct_input(&kernel, None);
             assert!(Arc::ptr_eq(&fb_manager, &fb_manager_second));
 
             // Peek into expando to ensure the registry path accesses the exact same manager.
