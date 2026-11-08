@@ -72,6 +72,7 @@ test("aml-pwm-regulator-test-bin") {
   sources = [ "aml-pwm-regulator-test.cc" ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
