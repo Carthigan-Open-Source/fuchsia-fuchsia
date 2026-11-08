@@ -16,13 +16,13 @@
         },
         {
             "name": "migration_sanity",
-            "description": "Checks sentinel sync and @bazel2gn:skip rules (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unnecessary_manual_tag).",
+            "description": "Checks sentinel sync, @bazel2gn:skip rules, unexported new_local_repository build_file sources, and truncated/unlinked working-tree build files (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unexported_local_repository_file, unnecessary_manual_tag, corrupted_working_tree_build_file).",
             "script_file": "migration_sanity.sh",
             "enabled": true
         },
         {
             "name": "gn_dep_parity",
-            "description": "Checks GN dep labels, link deps, and public_deps configs (dep_label_removed, dep_label_substituted, dep_link_settings_dropped).",
+            "description": "Checks GN dep labels, link deps, public_deps configs, and unreferenced added Rust crate deps (dep_label_removed, dep_label_substituted, dep_link_settings_dropped, unexpected_rust_dep_added).",
             "script_file": "gn_dep_parity.sh",
             "enabled": true
         },
@@ -52,7 +52,7 @@
         },
         {
             "name": "lint_config_parity",
-            "description": "Flags lint-silencing source edits and custom lint_config missing defaults (lint_driven_source_edit).",
+            "description": "Flags lint-silencing source edits, Rust edition downgrades or unrequested legacy/safety lint overrides, and custom lint_config missing defaults (lint_driven_source_edit, rust_edition_downgrade).",
             "script_file": "lint_config_parity.sh",
             "enabled": true
         },
@@ -64,14 +64,8 @@
         },
         {
             "name": "bazel_minimality",
-            "description": "Audits Starlark wrapper rules, symbolic macro attrs, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, unsupported_fx_component_attribute, missing_idk_atom_allowlist, buildifier_lint).",
+            "description": "Audits Starlark wrapper rules, symbolic macro attrs, IDK atom allowlists, default attrs, host constraints, and buildifier (unwrapped_external_language_rule, unsupported_fx_component_attribute, missing_idk_atom_allowlist, transitive_legacy_host_constraints, buildifier_lint).",
             "script_file": "bazel_minimality.sh",
-            "enabled": true
-        },
-        {
-            "name": "cq_reachability",
-            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and aggregation test_suite(), and HEAD merges cleanly onto origin/main and any composite dependency stack ref (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, prerequisite_bazel_targets_overwritten).",
-            "script_file": "cq_reachability.sh",
             "enabled": true
         },
         {
@@ -94,7 +88,7 @@
         },
         {
             "name": "commit_message_format",
-            "description": "Validates commit subject/body format, line lengths, footers, test-parity footers (Renamed-Tests:, Skipped-Dual-Tests:, forbidden Deleted-Tests:/Build-Only:), and NO_IFTTT lines (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt).",
+            "description": "Validates commit subject/body format, line lengths, footers, test-parity footers (Renamed-Tests:, Skipped-Dual-Tests:, forbidden Deleted-Tests:/Build-Only:), NO_IFTTT lines, and premature pre-upload Git commits (commit_subject_format, commit_subject_overstates_migration, commit_subject_broad_tag, missing_bazel_migration_target_footer, agent_added_no_ifttt, premature_pre_upload_git_commit).",
             "script_file": "commit_message_format.sh",
             "enabled": true
         },
@@ -130,7 +124,7 @@
         },
         {
             "name": "cc_header_deps_and_annotations",
-            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments on migrated attributes/targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
+            "description": "Requires comments on new @bazel2gn directives, disable_build_flags TODOs on rustc_* configs -= directives, LINT.IfChange guards on inlined file lists, preserved multi-line BUILD.gn explanatory comments and translated commented-out attributes on migrated targets, public header deps in `deps`, and upstream in-tree C/C++ headers declared in `hdrs` (undocumented_bazel2gn_directive, rustc_configs_remove_missing_todo, inlined_file_list_missing_ifttt, dropped_gn_comment_block, untranslated_gn_commented_attr, orphaned_test_env_todo_on_library, undeclared_upstream_cc_header, redundant_builtin_label_directive).",
             "script_file": "cc_header_deps_and_annotations.sh",
             "enabled": true
         },
@@ -150,6 +144,18 @@
             "name": "macro_api_parity",
             "description": "Audits changed symbolic macros and GN templates for API drift (macro_redeclares_inherited_attr, macro_list_attr_none_compare, gn_template_crate_name_not_forwarded).",
             "script_file": "macro_api_parity.sh",
+            "enabled": true
+        },
+        {
+            "name": "machinery_script_lint",
+            "description": "Audits active $PLANTER_PROJECT_DIR and modified repo planter shell/Python scripts, inline Python heredocs, and JSON manifests for syntax errors, undefined names/helper imports, and module-level use-before-assignment (machinery_shell_syntax_error, machinery_python_syntax_error, machinery_undefined_python_name, machinery_python_use_before_def, machinery_json_syntax_error).",
+            "script_file": "machinery_script_lint.sh",
+            "enabled": true
+        },
+        {
+            "name": "cq_reachability",
+            "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and aggregation test_suite(), and HEAD stacks cleanly without squashing prerequisite commits onto origin/main or composite dependency stack refs (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, squashed_prerequisite_commit, unstacked_depends_on_commit, prerequisite_bazel_targets_overwritten, upstream_rebase_conflict).",
+            "script_file": "cq_reachability.sh",
             "enabled": true
         }
     ]

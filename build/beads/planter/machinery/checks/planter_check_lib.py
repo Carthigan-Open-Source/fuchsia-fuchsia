@@ -6,6 +6,7 @@
 """Shared helpers for Planter deterministic check scripts and tools."""
 
 import ast
+import fcntl
 import json
 import os
 import re
@@ -58,6 +59,90 @@ GN_NON_TARGET_KEYWORDS = {
 }
 
 NOT_TARGETS = GN_NON_TARGET_KEYWORDS
+
+# Starlark rule and macro keyword attributes whose string values are path sentinels,
+# compiler/linker/CLI flags, visibility/license specs, target metadata, or bazel2gn
+# GN-conversion-only pass-through strings rather than Bazel target dependency labels.
+BAZEL_NON_DEP_LABEL_ATTRS = frozenset(
+    {
+        "additional_cpp_configs",
+        "api_area",
+        "applicable_licenses",
+        "args",
+        "binary_name",
+        "category",
+        "cmd",
+        "cmd_bash",
+        "component_name",
+        "configs",
+        "conlyopts",
+        "copts",
+        "crate_name",
+        "cxxopts",
+        "default_applicable_licenses",
+        "default_visibility",
+        "defines",
+        "depfile",
+        "env",
+        "fidl_library_name",
+        "friend",
+        "gn_output_name",
+        "idk_name",
+        "imports",
+        "include_base",
+        "include_dir",
+        "includes",
+        "inputs",
+        "install_root",
+        "ldflags",
+        "library_name",
+        "linkopts",
+        "local_defines",
+        "max_log_severity",
+        "mnemonic",
+        "name",
+        "non_fidl_deps",
+        "output_name",
+        "package_name",
+        "packages",
+        "public_configs",
+        "restricted_features",
+        "rustc_env",
+        "rustc_flags",
+        "stub_name",
+        "tags",
+        "test_args",
+        "test_rustc_flags",
+        "test_type",
+        "tool_output_name",
+        "visibility",
+    }
+)
+
+
+# Collect AST node IDs inside non-dependency keyword attributes or package_group calls.
+def collect_non_dep_ast_node_ids(tree, extra_attrs=()):
+    skip_attrs = (
+        BAZEL_NON_DEP_LABEL_ATTRS | frozenset(extra_attrs)
+        if extra_attrs
+        else BAZEL_NON_DEP_LABEL_ATTRS
+    )
+    node_ids = set()
+    for call_node in ast.walk(tree):
+        if isinstance(call_node, ast.Call):
+            if (
+                isinstance(call_node.func, ast.Name)
+                and call_node.func.id == "package_group"
+            ):
+                for sub in ast.walk(call_node):
+                    node_ids.add(id(sub))
+                continue
+            for kw in call_node.keywords:
+                if kw.arg in skip_attrs:
+                    for sub in ast.walk(kw.value):
+                        node_ids.add(id(sub))
+    return node_ids
+
 
 SENTINEL_RE = re.compile(
     r"^[ \t]*(?:##\s*BAZEL2GN SENTINEL[^\n]*|#LOCAL_BAZEL_BUILD_SENTINEL[^\n]*)",
@@ -200,15 +285,332 @@ def _is_ancestor(workdir, anc, desc):
 def _resolve_active_target_dirs(workdir, target_dirs=None):
     """Normalizes explicit `target_dirs` or `$PLANTER_TARGET_DIRS` / `$PLANTER_TARGET_DIR`."""
     if target_dirs is None:
-        target_dirs = (
-            os.environ.get("PLANTER_TARGET_DIRS", "").strip()
-            or os.environ.get("PLANTER_TARGET_DIR", "").strip()
+        env_wdir = os.environ.get("PLANTER_WORKDIR", "").strip()
+        if (
+            workdir
+            and env_wdir
+            and os.path.isdir(env_wdir)
+            and os.path.realpath(workdir) != os.path.realpath(env_wdir)
+        ):
+            return []
+        raw_dirs = os.environ.get("PLANTER_TARGET_DIRS", "").strip()
+        raw_dir = os.environ.get("PLANTER_TARGET_DIR", "").strip()
+        target_dirs = f"{raw_dirs} {raw_dir}".strip()
+    parsed = parse_target_dirs(target_dirs, workdir)
+    expanded = list(parsed)
+    for td in parsed:
+        if td.startswith("build/secondary/"):
+            sec = td[len("build/secondary/") :].strip("/")
+            if sec and sec not in expanded:
+                expanded.append(sec)
+    return expanded
+
+
+def with_overlaid_target_dirs(tdirs):
+    """Appends `<dir>` for each GN-overlay `build/secondary/<dir>` target dir.
+
+    A `build/secondary/<dir>` task migrates its code to `//<dir>`, so its commit
+    subject, `Bazel-Migration-Target:` footer, and committed files name `<dir>`.
+    """
+    out = list(tdirs or [])
+    for td in list(out):
+        if td.startswith("build/secondary/"):
+            stripped = td[len("build/secondary/") :]
+            if stripped and stripped not in out:
+                out.append(stripped)
+    return out
+
+
+_SHARED_INFRA_PREFIXES = (
+    "build/bazel/rules/",
+    "build/bazel/aspects/",
+    "build/bazel/toolchains/",
+    "build/bazel/starlark/",
+    "build/bazel/scripts/",
+    "tools/devshell/",
+)
+
+
+# Check whether the git working tree has uncommitted tracked or untracked task files.
+def has_uncommitted_worktree_edits(workdir):
+    """Returns True when `workdir` has tracked diffs or untracked non-artifact files."""
+    if not workdir or not os.path.isdir(workdir):
+        return False
+    raw = []
+    for args in (
+        ["diff", "--name-only", "HEAD"],
+        ["diff", "--cached", "--name-only"],
+        ["ls-files", "--others", "--exclude-standard"],
+    ):
+        raw.extend(_git_out(workdir, args).splitlines())
+    for entry in raw:
+        path = entry.strip()
+        if not path:
+            continue
+        if (
+            path.startswith("third_party/bazel_vendor/")
+            or "/__pycache__/" in path
+            or path.startswith("__pycache__/")
+            or path.endswith(".pyc")
+            or (
+                "/" not in path
+                and re.fullmatch(r"CoderReport[\w.-]*\.json", path)
+            )
+        ):
+            continue
+        return True
+    return False
+
+
+# Match a target directory against a `//<sdir>` commit-subject path token.
+def _matches_subject_dir_token(pkg, sdir):
+    if not pkg or not sdir:
+        return False
+    if sdir.startswith(".../"):
+        suf = sdir[4:]
+        return bool(suf) and (
+            pkg == suf or pkg.endswith("/" + suf) or f"/{suf}/" in f"/{pkg}/"
         )
-    return parse_target_dirs(target_dirs, workdir)
+    return (
+        pkg == sdir or pkg.startswith(sdir + "/") or sdir.startswith(pkg + "/")
+    )
+
+
+# Detect when HEAD is a stacked prerequisite commit rather than a task commit for `tdirs`.
+def is_stacked_prerequisite_head(head_subj, head_msg, head_files, tdirs):
+    """Returns True when HEAD is a prerequisite/infrastructure commit outside `tdirs`."""
+    if not tdirs:
+        return False
+    # A build/secondary/<dir> task migrates to //<dir> (commit_message_format.sh), so also
+    # match commit subjects and Bazel-Migration-Target footers against the overlaid <dir>.
+    tdirs = with_overlaid_target_dirs(tdirs)
+    subj = (head_subj or "").strip()
+    sdir = (
+        subj.split(" //", 1)[1]
+        .split()[0]
+        .split(":", 1)[0]
+        .strip()
+        .rstrip(".,;:")
+        .strip("/")
+        if " //" in subj
+        else ""
+    )
+    subj_matches = bool(sdir) and any(
+        _matches_subject_dir_token(td, sdir) for td in tdirs
+    )
+    if sdir and not subj_matches:
+        return True
+    bmt_pkgs = {
+        m.strip("/")
+        for m in re.findall(
+            r"(?mi)^Bazel-Migration-Target:\s*//([^:\s]+)", head_msg or ""
+        )
+        if m.strip("/")
+    }
+    if bmt_pkgs and not any(
+        bp == td or bp.startswith(td + "/") or td.startswith(bp + "/")
+        for bp in bmt_pkgs
+        for td in tdirs
+    ):
+        return True
+    if not subj.startswith("[bazel_migration]") and not subj_matches:
+        touches_shared_infra = any(
+            f.strip("/").startswith(_SHARED_INFRA_PREFIXES) for f in head_files
+        ) and not any(
+            td.startswith(_SHARED_INFRA_PREFIXES)
+            or any(p.startswith(td + "/") for p in _SHARED_INFRA_PREFIXES)
+            for td in tdirs
+        )
+        has_unrelated_bmt = any(
+            not any(
+                bp == td or bp.startswith(td + "/") or td.startswith(bp + "/")
+                for td in tdirs
+            )
+            for bp in bmt_pkgs
+        )
+        if touches_shared_infra or has_unrelated_bmt:
+            return True
+    return False
+
+
+# Check whether a changed path belongs directly to `td` rather than a nested subpackage.
+def _is_direct_target_pkg_file(workdir, rel_file, td, commit_files=()):
+    """Returns True if `rel_file` belongs to `td` rather than a nested build subpackage."""
+    if rel_file == td:
+        return True
+    if not rel_file.startswith(td + "/"):
+        return False
+    sub_rel = rel_file[len(td) + 1 :]
+    if "/" not in sub_rel:
+        return True
+    commit_set = set(commit_files)
+    parts = sub_rel.split("/")[:-1]
+    for idx in range(1, len(parts) + 1):
+        sub_pkg = td + "/" + "/".join(parts[:idx])
+        for bname in ("BUILD.bazel", "BUILD", "BUILD.gn"):
+            cand = f"{sub_pkg}/{bname}"
+            if cand in commit_set or os.path.isfile(
+                os.path.join(workdir, cand)
+            ):
+                return False
+    return True
+
+
+def _matches_migration_subject_pkg(pkg, sdir):
+    """Returns True if package `pkg` matches the `//<sdir>` target in a commit subject."""
+    if not pkg or not sdir:
+        return False
+    if sdir.startswith(".../"):
+        suf = sdir[4:]
+        return bool(suf) and (pkg == suf or pkg.endswith("/" + suf))
+    return pkg == sdir
+
+
+# Detect stacked prerequisite commits migrating child or upstream packages outside `tdirs`.
+def _is_prerequisite_stack_commit(
+    workdir, commit_msg, subj, commit_files, tdirs, check_untracked=False
+):
+    """Returns True when a migration commit belongs to a stacked prerequisite package."""
+    if not tdirs:
+        return False
+    tdir_set = set(tdirs)
+    commit_bazel_pkgs = {
+        os.path.dirname(f)
+        for f in commit_files
+        if os.path.basename(f) in ("BUILD.bazel", "BUILD")
+    }
+    if commit_bazel_pkgs & tdir_set:
+        return False
+    if check_untracked:
+        untracked = [
+            ln.strip()
+            for ln in _git_out(
+                workdir, ["ls-files", "--others", "--exclude-standard"]
+            ).splitlines()
+            if ln.strip()
+        ]
+        untracked_bazel_pkgs = {
+            os.path.dirname(f)
+            for f in untracked
+            if os.path.basename(f) in ("BUILD.bazel", "BUILD")
+        }
+        if untracked_bazel_pkgs & tdir_set:
+            return True
+    bmt_pkgs = {
+        m.group(1).strip("/")
+        for m in re.finditer(
+            r"(?mi)^Bazel-Migration-Target\s*:\s*@@?//([^:\s]+)", commit_msg
+        )
+        if m.group(1).strip("/")
+    }
+    if bmt_pkgs and not (bmt_pkgs & tdir_set):
+        return True
+    sdir = (
+        subj.split(" //", 1)[1]
+        .split()[0]
+        .split(":", 1)[0]
+        .strip()
+        .rstrip(".,;:")
+        .strip("/")
+        if " //" in subj
+        else ""
+    )
+    if (
+        sdir
+        and commit_bazel_pkgs
+        and not any(_matches_migration_subject_pkg(td, sdir) for td in tdirs)
+    ):
+        return True
+    return False
+
+
+# Resolve the repository `.git` directory without spawning a git subprocess on the fast path.
+def _resolve_git_dir_fast(workdir):
+    if not workdir or not os.path.isdir(workdir):
+        return ""
+    dot_git = os.path.join(workdir, ".git")
+    if os.path.isdir(dot_git):
+        return dot_git
+    if os.path.isfile(dot_git):
+        try:
+            with open(dot_git, encoding="utf-8") as fh:
+                first = fh.readline().strip()
+            if first.startswith("gitdir:"):
+                raw = first.split(":", 1)[1].strip()
+                return (
+                    raw
+                    if os.path.isabs(raw)
+                    else os.path.abspath(os.path.join(workdir, raw))
+                )
+        except OSError:
+            pass
+    return ""
+
+
+# Wait for any active `tests_json_parity` baseline working-tree reversion to restore files
+# (or run journal recovery if an interrupted run left `restore.json` behind) so concurrent
+# static checks never inspect a temporarily reverted checkout.
+def wait_for_tests_json_parity_restore(workdir, timeout_sec=180):
+    if os.environ.get("PLANTER_IN_TESTS_JSON_PARITY_RESTORE") == "1":
+        return
+    gdir = _resolve_git_dir_fast(workdir)
+    if not gdir:
+        return
+    parity_dir = os.path.join(gdir, "planter-tests-json-parity")
+    journal_path = os.path.join(parity_dir, "restore.json")
+    if not os.path.exists(journal_path):
+        return
+    lock_path = os.path.join(parity_dir, "lock")
+    deadline = time.monotonic() + timeout_sec
+    acquired_fd = None
+    while time.monotonic() < deadline:
+        if not os.path.exists(journal_path):
+            return
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired_fd = fd
+            break
+        except BlockingIOError:
+            os.close(fd)
+            time.sleep(0.25)
+    if acquired_fd is not None:
+        still_reverted = os.path.exists(journal_path)
+        try:
+            fcntl.flock(acquired_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(acquired_fd)
+        if still_reverted:
+            parity_sh = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "tests_json_parity.sh",
+            )
+            if os.path.isfile(parity_sh):
+                env = dict(
+                    os.environ,
+                    PLANTER_WORKDIR=os.path.abspath(workdir),
+                    PLANTER_SKIP_BUILD="1",
+                    PLANTER_IN_TESTS_JSON_PARITY_RESTORE="1",
+                )
+                subprocess.run(
+                    ["bash", parity_sh],
+                    cwd=workdir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
 
 
 def resolve_change_base(workdir, change_base=None, target_dirs=None):
     """Deterministically resolves the git change base for the current check run."""
+    wait_for_tests_json_parity_restore(workdir)
     env_resolved = os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
     raw = (
         change_base
@@ -254,6 +656,32 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
         if (origin_main and head_sha)
         else ""
     )
+    head_on_origin = bool(
+        origin_main
+        and head_sha
+        and (head_sha == origin_main or merge_base == head_sha)
+    )
+    tdirs = _resolve_active_target_dirs(workdir, target_dirs)
+    subj = _git_out(workdir, ["log", "-1", "--format=%s", "HEAD"])
+    head_msg = _git_out(workdir, ["log", "-1", "--format=%B", "HEAD"])
+    head_files = (
+        [
+            line.strip()
+            for line in _git_out(
+                workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
+            ).splitlines()
+            if line.strip()
+        ]
+        if parent_sha
+        else []
+    )
+    head_is_prereq = bool(
+        parent_sha
+        and not head_on_origin
+        and _is_prerequisite_stack_commit(
+            workdir, head_msg, subj, head_files, tdirs, check_untracked=True
+        )
+    )
 
     if (
         base_sha
@@ -266,7 +694,58 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
     elif (
         head_sha and base_sha and not _is_ancestor(workdir, base_sha, head_sha)
     ):
-        base = merge_base or ("HEAD~1" if parent_sha else base)
+        if head_is_prereq:
+            base = "HEAD"
+        else:
+            pair_mb = _git_out(workdir, ["merge-base", base_sha, head_sha])
+            parent_on_origin = bool(
+                origin_main
+                and parent_sha
+                and _is_ancestor(workdir, parent_sha, origin_main)
+            )
+            parent_is_prereq = False
+            if parent_sha and not parent_on_origin:
+                p_subj = _git_out(
+                    workdir, ["log", "-1", "--format=%s", "HEAD~1"]
+                )
+                p_msg = _git_out(
+                    workdir, ["log", "-1", "--format=%B", "HEAD~1"]
+                )
+                p_parent = _git_out(
+                    workdir,
+                    ["rev-parse", "--verify", "--quiet", "HEAD~2^{commit}"],
+                )
+                p_files = (
+                    [
+                        ln.strip()
+                        for ln in _git_out(
+                            workdir, ["diff", "--name-only", p_parent, "HEAD~1"]
+                        ).splitlines()
+                        if ln.strip()
+                    ]
+                    if p_parent
+                    else []
+                )
+                parent_is_prereq = _is_prerequisite_stack_commit(
+                    workdir,
+                    p_msg,
+                    p_subj,
+                    p_files,
+                    tdirs,
+                    check_untracked=False,
+                )
+            if pair_mb and (
+                not merge_base
+                or (
+                    pair_mb != merge_base
+                    and _is_ancestor(workdir, merge_base, pair_mb)
+                )
+            ):
+                base = pair_mb
+            elif parent_is_prereq:
+                base = "HEAD~1"
+            else:
+                base = merge_base or ("HEAD~1" if parent_sha else base)
         base_sha = _git_out(
             workdir, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"]
         )
@@ -274,14 +753,7 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
     # Do not step back to HEAD~1 when HEAD is already merged on origin/main
     # (e.g. an upstream [bazel_migration] commit at checkout base while edits
     # are uncommitted) or is a stacked prerequisite commit outside target_dirs.
-    head_on_origin = bool(
-        origin_main
-        and head_sha
-        and (head_sha == origin_main or merge_base == head_sha)
-    )
     if parent_sha and not head_on_origin:
-        subj = _git_out(workdir, ["log", "-1", "--format=%s", "HEAD"])
-        head_msg = _git_out(workdir, ["log", "-1", "--format=%B", "HEAD"])
         has_task_footer = bool(
             re.search(
                 r"^(?:TAG\s*[:=]\s*.*\bplanter\b|Bazel-Migration-Target\s*:)",
@@ -293,49 +765,87 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]"))
             or has_task_footer
         )
-        tdirs = _resolve_active_target_dirs(workdir, target_dirs)
+        tdirs = with_overlaid_target_dirs(
+            _resolve_active_target_dirs(workdir, target_dirs)
+        )
+        # Include submodule gitlink edits hidden by `.gitmodules` `ignore = all`.
         head_files = [
             line.strip()
             for line in _git_out(
-                workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
+                workdir,
+                [
+                    "diff",
+                    "--ignore-submodules=none",
+                    "--name-only",
+                    "HEAD~1",
+                    "HEAD",
+                ],
             ).splitlines()
             if line.strip()
         ]
         head_touches_tdirs = any(
-            f == td or f.startswith(td + "/")
+            _is_direct_target_pkg_file(workdir, f, td, head_files)
             for td in tdirs
             for f in head_files
         )
         # HEAD is not on origin/main here, so a HEAD commit touching target_dirs
-        # is a local task commit even without a migration subject or footer.
-        is_local_task_head = is_mig_subj or (
-            head_touches_tdirs and bool(origin_main)
+        # is a local task commit unless uncommitted edits sit on top of HEAD or
+        # HEAD is a stacked prerequisite commit.
+        is_prereq_head = head_is_prereq or is_stacked_prerequisite_head(
+            subj, head_msg, head_files, tdirs
         )
+        # Advance past a stacked prerequisite commit cherry-picked on top of a pinned base
+        # while the current task's edits remain in the working tree (or yet to be made).
+        if (
+            is_prereq_head
+            and base_sha
+            and base_sha != head_sha
+            and _is_ancestor(workdir, base_sha, head_sha)
+        ):
+            has_prereq_markers = " //" in subj or bool(
+                re.search(r"(?mi)^Bazel-Migration-Target:", head_msg)
+            )
+            if (
+                has_uncommitted_worktree_edits(workdir)
+                or not head_touches_tdirs
+                or has_prereq_markers
+            ):
+                return "HEAD"
+        is_local_task_head = not is_prereq_head and (
+            is_mig_subj or (head_touches_tdirs and bool(origin_main))
+        )
+        # Keep change_base at HEAD when tdirs is non-empty and HEAD touches none
+        # of them (including when tdirs were moved or deleted upstream and HEAD
+        # is a stacked prerequisite commit for a different package), or when HEAD
+        # already carries a merged Gerrit Reviewed-on: trailer.
+        if re.search(r"(?m)^Reviewed-on:\s*\S", head_msg):
+            return base
         if is_local_task_head and (base == "HEAD" or base_sha == head_sha):
-            active_tdirs = [
-                td
-                for td in tdirs
-                if os.path.exists(os.path.join(workdir, td))
-                or any(f == td or f.startswith(td + "/") for f in head_files)
-            ]
-            if not active_tdirs or head_touches_tdirs:
+            if has_uncommitted_worktree_edits(workdir):
+                return base
+            if not tdirs or head_touches_tdirs:
                 return "HEAD~1"
             return base
         if (
             is_local_task_head
-            and head_touches_tdirs
+            and (head_touches_tdirs or not head_files)
             and base_sha
             and base_sha != parent_sha
             and _is_ancestor(workdir, base_sha, parent_sha)
         ):
             head_cids = re.findall(r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", head_msg)
+            parent_subj = _git_out(
+                workdir, ["log", "-1", "--format=%s", "HEAD~1"]
+            )
             parent_msg = _git_out(
                 workdir, ["log", "-1", "--format=%B", "HEAD~1"]
             )
             parent_cids = re.findall(
                 r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", parent_msg
             )
-            if head_cids and parent_cids and head_cids[-1] != parent_cids[-1]:
+            if (
+                head_cids and parent_cids and head_cids[-1] != parent_cids[-1]
+            ) or (parent_cids and not head_cids):
                 return "HEAD~1"
             stack_out = _git_out(
                 workdir, ["diff", "--name-only", base_sha, "HEAD~1"]
@@ -343,8 +853,15 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             stack_files = [
                 ln.strip() for ln in stack_out.splitlines() if ln.strip()
             ]
+            if is_stacked_prerequisite_head(
+                parent_subj, parent_msg, stack_files, tdirs
+            ):
+                return "HEAD~1"
             if not any(
-                any(p == td or p.startswith(td + "/") for td in tdirs)
+                any(
+                    _is_direct_target_pkg_file(workdir, p, td, stack_files)
+                    for td in tdirs
+                )
                 for p in stack_files
             ):
                 return "HEAD~1"
@@ -432,6 +949,306 @@ def changed_files(workdir, change_base=None, target_dirs=None):
             result.append(rel)
 
     return result
+
+
+import builtins as _builtins
+import io as _io
+import tempfile as _tempfile
+
+_BUILD_FILENAME_RE = re.compile(
+    r"(?:^|/)(?:BUILD|BUILD\.gn|BUILD\.bazel|MODULE\.bazel|[^/]+\.(?:bzl|gni))$"
+)
+_REAL_OPEN = _builtins.open
+_truncated_blob_map = {}
+
+
+# Check whether a working-tree build file is 0-byte truncated or unlinked on disk.
+def _is_corrupted_worktree_build_candidate(full):
+    try:
+        if not os.path.lexists(full):
+            return False, True
+        if (
+            not os.path.islink(full)
+            and os.path.isfile(full)
+            and os.path.getsize(full) == 0
+        ):
+            return True, False
+    except OSError:
+        pass
+    return False, False
+
+
+# Exclude intentional Case 1 BUILD.gn removals where sibling or overlaid BUILD.bazel is non-empty.
+def _is_intentional_unstaged_gn_removal(wdir, full, rel, head_blob):
+    if os.path.basename(rel) != "BUILD.gn" or os.path.lexists(full):
+        return False
+    bz_cands = [os.path.join(os.path.dirname(full), "BUILD.bazel")]
+    pkg = os.path.dirname(rel).strip("/")
+    if pkg.startswith("build/secondary/"):
+        overlaid_pkg = pkg[len("build/secondary/") :].strip("/")
+        if overlaid_pkg:
+            bz_cands.append(os.path.join(wdir, overlaid_pkg, "BUILD.bazel"))
+    sib_ok = False
+    for bz_sib in bz_cands:
+        try:
+            if (
+                not os.path.islink(bz_sib)
+                and os.path.isfile(bz_sib)
+                and os.path.getsize(bz_sib) > 0
+            ):
+                sib_ok = True
+                break
+        except OSError:
+            pass
+    return sib_ok and b"bazel_test_suite(" not in head_blob
+
+
+# Collect tracked build files in `workdir` that were committed non-empty in a
+# local migration `HEAD` commit but truncated to 0 bytes or unlinked on disk
+# (for example after an interrupted write or revert on a degraded FUSE mount).
+def find_truncated_head_build_blobs(workdir):
+    """Maps paths of 0-byte or unlinked working-tree build files to `HEAD` bytes."""
+    if not workdir or not os.path.isdir(workdir):
+        return {}
+    wdir = os.path.abspath(workdir)
+    wait_for_tests_json_parity_restore(wdir)
+    wt_diff = _git_out(wdir, ["diff", "--name-only", "HEAD"])
+    if not wt_diff:
+        return {}
+    candidates = []
+    for raw_ln in wt_diff.splitlines():
+        rel = raw_ln.strip()
+        if not rel or not _BUILD_FILENAME_RE.search(rel):
+            continue
+        full = os.path.join(wdir, rel)
+        is_zero, is_missing = _is_corrupted_worktree_build_candidate(full)
+        if not is_zero and not is_missing:
+            continue
+        candidates.append((rel, full, is_missing))
+    if not candidates:
+        return {}
+
+    head_sha = _git_out(
+        wdir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+    )
+    parent_sha = _git_out(
+        wdir, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]
+    )
+    if not head_sha or not parent_sha:
+        return {}
+    origin_main = _git_out(
+        wdir, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
+    )
+    if origin_main and (
+        head_sha == origin_main
+        or _git_out(wdir, ["merge-base", origin_main, head_sha]) == head_sha
+    ):
+        return {}
+    subj = _git_out(wdir, ["log", "-1", "--format=%s", "HEAD"])
+    head_msg = _git_out(wdir, ["log", "-1", "--format=%B", "HEAD"])
+    if re.search(r"(?m)^Reviewed-on:\s*\S", head_msg):
+        return {}
+    tdirs = with_overlaid_target_dirs(_resolve_active_target_dirs(wdir, None))
+    head_files = [
+        line.strip()
+        for line in _git_out(
+            wdir,
+            [
+                "diff",
+                "--ignore-submodules=none",
+                "--name-only",
+                "HEAD~1",
+                "HEAD",
+            ],
+        ).splitlines()
+        if line.strip()
+    ]
+    if _is_prerequisite_stack_commit(
+        wdir, head_msg, subj, head_files, tdirs, check_untracked=True
+    ) or is_stacked_prerequisite_head(subj, head_msg, head_files, tdirs):
+        return {}
+    has_task_footer = bool(
+        re.search(
+            r"^(?:TAG\s*[:=]\s*.*\bplanter\b|Bazel-Migration-Target\s*:)",
+            head_msg,
+            re.M | re.I,
+        )
+    )
+    is_mig_subj = (
+        subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]"))
+        or has_task_footer
+    )
+    head_touches_tdirs = any(
+        _is_direct_target_pkg_file(wdir, f, td, head_files)
+        for td in tdirs
+        for f in head_files
+    )
+    if not (is_mig_subj or (head_touches_tdirs and bool(origin_main))):
+        return {}
+    if tdirs and not head_touches_tdirs:
+        return {}
+
+    staged = set(
+        _git_out(wdir, ["diff", "--cached", "--name-only"]).splitlines()
+    )
+    recovered = {}
+    for rel, full, is_missing in candidates:
+        if rel in staged:
+            continue
+        try:
+            blob = subprocess.check_output(
+                ["git", "-C", wdir, "cat-file", "blob", f"HEAD:{rel}"],
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            continue
+        if not blob:
+            continue
+        if is_missing and _is_intentional_unstaged_gn_removal(
+            wdir, full, rel, blob
+        ):
+            continue
+        recovered[os.path.abspath(full)] = blob
+        recovered[os.path.realpath(full)] = blob
+    return recovered
+
+
+# Return True if `path` has a recovered non-empty `HEAD` build blob in memory.
+def has_recovered_build_blob(path):
+    if not path:
+        return False
+    return os.path.abspath(path) in _truncated_blob_map
+
+
+# Probe whether `.git` and candidate workspace directories accept non-empty file
+# writes during full check runs, returning `(probe_dir, error)` on failure.
+def probe_workspace_write_error(workdir, extra_dirs=()):
+    skip_b = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
+    dry_r = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
+    if skip_b or dry_r or not workdir or not os.path.isdir(workdir):
+        return None
+    wdir = os.path.abspath(workdir)
+    probe_dirs = []
+    gdir = _git_out(wdir, ["rev-parse", "--absolute-git-dir"])
+    if gdir and os.path.isdir(gdir):
+        probe_dirs.append(gdir)
+    for raw_d in list(extra_dirs or ()) + [wdir]:
+        if not raw_d:
+            continue
+        cur = os.path.abspath(raw_d)
+        while cur and not os.path.isdir(cur):
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                cur = ""
+                break
+            cur = nxt
+        if cur and os.path.isdir(cur) and cur not in probe_dirs:
+            probe_dirs.append(cur)
+    probe_bytes = b"planter-write-probe\n"
+    for pdir in probe_dirs:
+        fd = None
+        probe_path = None
+        try:
+            fd, probe_path = _tempfile.mkstemp(
+                dir=pdir, prefix=".planter-write-probe."
+            )
+            os.write(fd, probe_bytes)
+            os.close(fd)
+            fd = None
+            with _REAL_OPEN(probe_path, "rb") as rf:
+                if rf.read() != probe_bytes:
+                    raise OSError("short write during writability probe")
+            os.unlink(probe_path)
+        except OSError as err:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if probe_path and os.path.lexists(probe_path):
+                try:
+                    os.unlink(probe_path)
+                except OSError:
+                    pass
+            return pdir, err
+    return None
+
+
+# Install a read-only open() fallback so static checks evaluate committed `HEAD`
+# bytes instead of emitting false-positive empty-file errors when a degraded
+# mount leaves 0-byte truncated build files in the working tree.
+def install_truncated_worktree_fallback(workdir=None):
+    """Installs an in-memory `HEAD` reader for 0-byte truncated build files."""
+    wdir = workdir or os.environ.get("PLANTER_WORKDIR", "").strip()
+    if not wdir:
+        return {}
+    blobs = find_truncated_head_build_blobs(wdir)
+    if not blobs:
+        return {}
+    _truncated_blob_map.update(blobs)
+
+    def _fallback_open(
+        file,
+        mode="r",
+        buffering=-1,
+        encoding=None,
+        errors=None,
+        newline=None,
+        closefd=True,
+        opener=None,
+    ):
+        if (
+            isinstance(file, (str, bytes, os.PathLike))
+            and "r" in mode
+            and not any(ch in mode for ch in ("w", "a", "x", "+"))
+        ):
+            try:
+                raw_p = os.fsdecode(file)
+                key = os.path.abspath(raw_p)
+            except Exception:
+                raw_p = None
+                key = None
+            data = _truncated_blob_map.get(key) if key else None
+            if data is not None and any(
+                _is_corrupted_worktree_build_candidate(key)
+            ):
+                raw_buf = _io.BytesIO(data)
+                if raw_p:
+                    try:
+                        raw_buf.name = raw_p
+                    except Exception:
+                        pass
+                if "b" in mode:
+                    return raw_buf
+                return _io.TextIOWrapper(
+                    raw_buf,
+                    encoding=encoding or "utf-8",
+                    errors=errors or "strict",
+                    newline=newline,
+                )
+        return _REAL_OPEN(
+            file,
+            mode=mode,
+            buffering=buffering,
+            encoding=encoding,
+            errors=errors,
+            newline=newline,
+            closefd=closefd,
+            opener=opener,
+        )
+
+    if _builtins.open is _REAL_OPEN:
+        _builtins.open = _fallback_open
+        _io.open = _fallback_open
+    return blobs
+
+
+if os.environ.get("PLANTER_WORKDIR", "").strip() and (
+    os.environ.get("PLANTER_TARGET_DIR", "").strip()
+    or os.environ.get("PLANTER_TARGET_DIRS", "").strip()
+    or os.environ.get("PLANTER_CHECK_NAME", "").strip()
+):
+    install_truncated_worktree_fallback()
 
 
 _review_diff_cache = {}
@@ -598,7 +1415,8 @@ def fuchsia_incompatible_ext_repos(workdir):
     incompat = {}
     mod_path = os.path.join(wdir, "build/bazel/toplevel.MODULE.bazel")
     try:
-        mod_txt = open(mod_path, encoding="utf-8").read()
+        with open(mod_path, encoding="utf-8") as mf:
+            mod_txt = mf.read()
     except OSError:
         mod_txt = None
     if mod_txt is not None:
@@ -622,7 +1440,8 @@ def fuchsia_incompatible_ext_repos(workdir):
         for mname, mroot in mod_dirs.items():
             mfile = os.path.join(mroot, "MODULE.bazel")
             try:
-                mtxt = open(mfile, encoding="utf-8").read()
+                with open(mfile, encoding="utf-8") as mf:
+                    mtxt = mf.read()
                 for dm in re.finditer(
                     r'bazel_dep\(\s*name\s*=\s*"([^"]+)"', mtxt
                 ):
@@ -633,9 +1452,10 @@ def fuchsia_incompatible_ext_repos(workdir):
                 if "BUILD.bazel" not in files:
                     continue
                 try:
-                    btxt = open(
+                    with open(
                         os.path.join(cur_root, "BUILD.bazel"), encoding="utf-8"
-                    ).read()
+                    ) as bf:
+                        btxt = bf.read()
                 except OSError:
                     continue
                 if "@fuchsia_sdk" in btxt or "//sdk/fidl/" in btxt:
@@ -645,9 +1465,8 @@ def fuchsia_incompatible_ext_repos(workdir):
                     if not os.path.isfile(sp):
                         continue
                     try:
-                        stxt = open(
-                            sp, encoding="utf-8", errors="ignore"
-                        ).read()
+                        with open(sp, encoding="utf-8", errors="ignore") as sf:
+                            stxt = sf.read()
                     except OSError:
                         continue
                     if "__Fuchsia__" in stxt and re.search(
@@ -820,6 +1639,52 @@ def find_closing_delim(code, open_idx, open_ch="{", close_ch="}"):
     return n
 
 
+def quote_bare_gn_list_ident(code, name, value):
+    """Replaces bare `name` identifiers used as GN list elements with `"value"`.
+
+    GN `foreach(name, list) { deps += [ name ] }` bodies reference the loop
+    variable without quotes; string-only interpolation would otherwise drop
+    those list elements. String literals and member accesses are left intact.
+    """
+    if not name or name not in code:
+        return code
+    out = []
+    i, n, depth = 0, len(code), 0
+    while i < n:
+        c = code[i]
+        if c == '"':
+            j = i + 1
+            while j < n and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            out.append(code[i : j + 1])
+            i = j + 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth = max(0, depth - 1)
+        elif depth > 0 and (c.isalpha() or c == "_"):
+            m = re.match(r"[A-Za-z_]\w*", code[i:])
+            tok = m.group(0)
+            prev = code[i - 1] if i else ""
+            end = i + len(tok)
+            nxt = code[end] if end < n else ""
+            if (
+                tok == name
+                and prev not in ".$"
+                and not prev.isalnum()
+                and nxt not in ".(["
+            ):
+                out.append('"' + value.replace('"', '\\"') + '"')
+            else:
+                out.append(tok)
+            i = end
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def extract_gn_targets(gn_text, include_templates=False):
     """Extracts GN target blocks from `gn_text`.
 
@@ -856,6 +1721,406 @@ def extract_gn_targets(gn_text, include_templates=False):
             }
         )
     return targets
+
+
+def read_imported_gni_text(
+    wdir, pkg_rel, raw_imp, base_rev="", prefer_base=False
+):
+    """Reads an imported `.gni` file from disk or `base_rev`, returning `(text, gni_dir)`."""
+    imp = (raw_imp or "").strip()
+    if not imp or not wdir:
+        return "", ""
+    clean_pkg = (pkg_rel or "").strip("/")
+    if imp.startswith("//"):
+        gni_rel = imp[2:].lstrip("/")
+    else:
+        gni_rel = os.path.normpath(os.path.join(clean_pkg, imp)).replace(
+            "\\", "/"
+        )
+    if not gni_rel or gni_rel.startswith(".."):
+        return "", ""
+    gni_dir = os.path.dirname(gni_rel).strip("/")
+    cands = [gni_rel]
+    if not gni_rel.startswith("build/secondary/"):
+        cands.append(f"build/secondary/{gni_rel}")
+
+    def _from_base(rel_path):
+        if not base_rev:
+            return None
+        try:
+            return subprocess.check_output(
+                ["git", "-C", wdir, "show", f"{base_rev}:{rel_path}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except Exception:
+            return None
+
+    def _from_disk(rel_path):
+        abs_path = os.path.join(wdir, rel_path)
+        if not os.path.isfile(abs_path):
+            return None
+        try:
+            with open(abs_path, encoding="utf-8") as gf:
+                return gf.read()
+        except OSError:
+            return None
+
+    readers = (
+        (_from_base, _from_disk) if prefer_base else (_from_disk, _from_base)
+    )
+    for cand_rel in cands:
+        for reader in readers:
+            txt = reader(cand_rel)
+            if txt is not None:
+                return txt, gni_dir
+    return "", ""
+
+
+def expand_gn_foreach_or_var_dep_items(
+    gn_items, wdir, pkg_rel, base_rev="", tname="", base_gn_text=None
+):
+    """Expands target-scoped GN `foreach(...)` and `$var`/`${var}` (including `.gni` imports)."""
+    if not gn_items or not any("$" in s for s in gn_items):
+        return gn_items, False
+    clean_pkg = (pkg_rel or "").strip("/")
+    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+    sec_rel = (
+        f"build/secondary/{gn_rel}"
+        if clean_pkg and not clean_pkg.startswith("build/secondary/")
+        else ""
+    )
+    gn_cands = [gn_rel] + ([sec_rel] if sec_rel else [])
+    base_gn = base_gn_text or ""
+    if not base_gn and wdir and base_rev:
+        for cand_rel in gn_cands:
+            try:
+                base_gn = subprocess.check_output(
+                    ["git", "-C", wdir, "show", f"{base_rev}:{cand_rel}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                if base_gn:
+                    break
+            except Exception:
+                base_gn = ""
+    if not base_gn and wdir:
+        for cand_rel in gn_cands:
+            gn_path = os.path.join(wdir, cand_rel)
+            if os.path.isfile(gn_path):
+                try:
+                    with open(gn_path, encoding="utf-8") as gf:
+                        base_gn = gf.read()
+                    if base_gn:
+                        break
+                except OSError:
+                    base_gn = ""
+    if not base_gn:
+        return gn_items, False
+    clean_gn = blank_comments(base_gn)
+    str_lit_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
+    gn_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"]+)"\s*\)\s*\{')
+    skip_blk_re = re.compile(
+        r"(?:template|declare_args|forward_variables_from)\s*\([^)]*\)\s*\{"
+    )
+    fe_blk_re = re.compile(
+        r"\bforeach\s*\(\s*([A-Za-z_]\w*)\s*,\s*(?:([A-Za-z_]\w*)|(\[[^\]]*\]))\s*\)\s*\{"
+    )
+    not_targets = {
+        "if",
+        "else",
+        "template",
+        "declare_args",
+        "foreach",
+        "forward_variables_from",
+    }
+    target_str_attrs = {
+        "name",
+        "output_name",
+        "crate_name",
+        "source_root",
+        "edition",
+        "package_name",
+        "component_name",
+        "manifest",
+        "test_type",
+    }
+
+    def _interp_gn_str(s, svars):
+        if not svars or "$" not in s:
+            return s
+        out = s
+        for _ in range(4):
+            prev = out
+            for k, v in svars.items():
+                out = out.replace(f"${{{k}}}", v)
+                out = re.sub(
+                    rf"\${re.escape(k)}(?![A-Za-z0-9_])",
+                    lambda _m, v=v: v,
+                    out,
+                )
+            if out == prev or "$" not in out:
+                break
+        return out
+
+    def _mask_gn_blocks(txt, mask_targets=True, mask_foreach=True):
+        chars = list(txt)
+        i, n, in_str = 0, len(txt), False
+        while i < n:
+            c = txt[i]
+            if in_str:
+                if c == "\\":
+                    i += 2
+                    continue
+                in_str = c != '"'
+                i += 1
+                continue
+            if c == '"':
+                in_str = True
+                i += 1
+                continue
+            if (c.isalpha() or c == "_") and (
+                i == 0 or not (txt[i - 1].isalnum() or txt[i - 1] == "_")
+            ):
+                fm = fe_blk_re.match(txt, i) if mask_foreach else None
+                sm = (
+                    skip_blk_re.match(txt, i)
+                    if not fm and mask_targets
+                    else None
+                )
+                tm = (
+                    gn_target_re.match(txt, i)
+                    if not fm and not sm and mask_targets
+                    else None
+                )
+                if fm or sm or (tm and tm.group(1) not in not_targets):
+                    b_open = (fm or sm or tm).end() - 1
+                    b_close = find_closing_delim(txt, b_open, "{", "}")
+                    for k in range(b_open + 1, min(b_close, n)):
+                        if chars[k] != "\n":
+                            chars[k] = " "
+                    i = b_close + 1
+                    continue
+            i += 1
+        return "".join(chars)
+
+    def _collect_scope(
+        masked_txt, base_strs=None, base_lists=None, in_target=False
+    ):
+        s_vars = dict(base_strs or {})
+        l_vars = {k: list(v) for k, v in (base_lists or {}).items()}
+        events = []
+        for sm in re.finditer(
+            r'(?m)^\s*([A-Za-z_]\w*)\s*=\s*"((?:[^"\\]|\\.)*)"', masked_txt
+        ):
+            events.append((sm.start(), "str", sm))
+        for vm in re.finditer(
+            r"(?m)^\s*([A-Za-z_]\w*)\s*(\+?=)\s*\[", masked_txt
+        ):
+            events.append((vm.start(), "list", vm))
+        events.sort(key=lambda e: e[0])
+        for _, kind, m in events:
+            vname = m.group(1)
+            if kind == "str":
+                if not (in_target and vname in target_str_attrs):
+                    s_vars[vname] = _interp_gn_str(m.group(2), s_vars)
+            else:
+                b_open = m.end() - 1
+                b_close = find_closing_delim(masked_txt, b_open, "[", "]")
+                vals = [
+                    _interp_gn_str(v, s_vars)
+                    for v in str_lit_re.findall(
+                        masked_txt[b_open + 1 : b_close]
+                    )
+                ]
+                if m.group(2) == "+=":
+                    l_vars.setdefault(vname, []).extend(vals)
+                else:
+                    l_vars[vname] = vals
+        return s_vars, l_vars
+
+    def _collect_foreach_headers(chunk, l_vars, s_vars):
+        fe_map = {}
+        for fm in fe_blk_re.finditer(chunk):
+            vals = (
+                l_vars.get(fm.group(2), [])
+                if fm.group(2)
+                else [
+                    _interp_gn_str(v, s_vars)
+                    for v in str_lit_re.findall(fm.group(3) or "")
+                ]
+            )
+            if vals:
+                fe_map[fm.group(1)] = vals
+        return fe_map
+
+    imp_strs, imp_lists, foreach_vars = {}, {}, {}
+    if wdir:
+        for raw_imp in re.findall(r'\bimport\(\s*"([^"$]+)"\s*\)', clean_gn):
+            gni_txt, _ = read_imported_gni_text(
+                wdir, clean_pkg, raw_imp, base_rev, prefer_base=bool(base_rev)
+            )
+            if gni_txt:
+                clean_gni = blank_comments(gni_txt)
+                imp_strs, imp_lists = _collect_scope(
+                    _mask_gn_blocks(clean_gni), imp_strs, imp_lists
+                )
+                foreach_vars.update(
+                    _collect_foreach_headers(
+                        _mask_gn_blocks(
+                            clean_gni, mask_targets=True, mask_foreach=False
+                        ),
+                        imp_lists,
+                        imp_strs,
+                    )
+                )
+
+    top_masked = _mask_gn_blocks(clean_gn)
+    gn_str_vars, gn_list_vars = _collect_scope(top_masked, imp_strs, imp_lists)
+    masked_no_fe = _mask_gn_blocks(
+        clean_gn, mask_targets=True, mask_foreach=False
+    )
+    masked_fe_only = _mask_gn_blocks(
+        clean_gn, mask_targets=False, mask_foreach=True
+    )
+
+    cand_names = [tname] if tname else [""]
+    if tname:
+        for suf in ("_unittest", "_test", "_bin"):
+            if tname.endswith(suf) and len(tname) > len(suf):
+                cand_names.append(tname[: -len(suf)])
+
+    matched_target = False
+    for want_tn in cand_names:
+        for fm in fe_blk_re.finditer(masked_no_fe):
+            if not want_tn:
+                break
+            lvar = fm.group(1)
+            b_open = fm.end() - 1
+            b_close = find_closing_delim(clean_gn, b_open, "{", "}")
+            fbody = clean_gn[b_open + 1 : b_close]
+            pre_strs, pre_lists = _collect_scope(
+                top_masked[: fm.start()], imp_strs, imp_lists
+            )
+            domain_vals = (
+                pre_lists.get(fm.group(2), gn_list_vars.get(fm.group(2), []))
+                if fm.group(2)
+                else [
+                    _interp_gn_str(v, pre_strs)
+                    for v in str_lit_re.findall(fm.group(3) or "")
+                ]
+            )
+            if not domain_vals:
+                continue
+            masked_fbody = _mask_gn_blocks(fbody)
+            for val in domain_vals:
+                iter_strs = dict(pre_strs)
+                iter_strs[lvar] = val
+                iter_strs, iter_lists = _collect_scope(
+                    masked_fbody, iter_strs, pre_lists
+                )
+                iter_strs[lvar] = val
+                for tm in gn_target_re.finditer(fbody):
+                    if tm.group(1) in not_targets:
+                        continue
+                    raw_tn = tm.group(2)
+                    if _interp_gn_str(raw_tn, iter_strs) == want_tn:
+                        matched_target = True
+                        tb_open = tm.end() - 1
+                        tb_close = find_closing_delim(fbody, tb_open, "{", "}")
+                        tbody = fbody[tb_open + 1 : tb_close]
+                        t_strs, t_lists = _collect_scope(
+                            _mask_gn_blocks(tbody),
+                            iter_strs,
+                            iter_lists,
+                            in_target=True,
+                        )
+                        if "$" in raw_tn:
+                            gn_str_vars.update(t_strs)
+                        else:
+                            gn_str_vars.update(
+                                {k: v for k, v in t_strs.items() if k != lvar}
+                            )
+                            foreach_vars[lvar] = domain_vals
+                        gn_list_vars.update(t_lists)
+                        foreach_vars.update(
+                            _collect_foreach_headers(tbody, t_lists, t_strs)
+                        )
+
+        t_cursor = 0
+        for tm in gn_target_re.finditer(masked_fe_only):
+            if tm.start() < t_cursor or tm.group(1) in not_targets:
+                continue
+            tb_open = tm.end() - 1
+            tb_close = find_closing_delim(clean_gn, tb_open, "{", "}")
+            t_cursor = tb_close + 1
+            pre_strs, pre_lists = _collect_scope(
+                top_masked[: tm.start()], imp_strs, imp_lists
+            )
+            resolved_tname = _interp_gn_str(tm.group(2), pre_strs)
+            if want_tn and resolved_tname != want_tn:
+                continue
+            matched_target = True
+            tbody = clean_gn[tb_open + 1 : tb_close]
+            t_strs, t_lists = _collect_scope(
+                _mask_gn_blocks(tbody), pre_strs, pre_lists, in_target=True
+            )
+            gn_str_vars.update(t_strs)
+            gn_list_vars.update(t_lists)
+            foreach_vars.update(
+                _collect_foreach_headers(tbody, t_lists, t_strs)
+            )
+        if matched_target:
+            break
+
+    if not matched_target:
+        foreach_vars.update(
+            _collect_foreach_headers(masked_no_fe, gn_list_vars, gn_str_vars)
+        )
+
+    var_token_re = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
+    expanded = []
+    did_expand = False
+    for raw in gn_items:
+        cur_list = [re.sub(r"\([^()]*\)$", "", raw).strip()]
+        for _ in range(4):
+            next_list = []
+            changed = False
+            for s in cur_list:
+                vm = var_token_re.search(s)
+                if not vm:
+                    next_list.append(s)
+                    continue
+                vname = vm.group(1) or vm.group(2)
+                tok_re = re.compile(
+                    rf"\$\{{{re.escape(vname)}\}}|\${re.escape(vname)}(?![A-Za-z0-9_])"
+                )
+                if vname in gn_str_vars and vname not in foreach_vars:
+                    val = gn_str_vars[vname]
+                    next_list.append(tok_re.sub(lambda _m, v=val: v, s))
+                    changed = True
+                    did_expand = True
+                else:
+                    vals = foreach_vars.get(vname) or gn_list_vars.get(vname)
+                    if vals:
+                        for v in vals:
+                            next_list.append(tok_re.sub(lambda _m, v=v: v, s))
+                        changed = True
+                        did_expand = True
+                    elif vname in gn_str_vars:
+                        val = gn_str_vars[vname]
+                        next_list.append(tok_re.sub(lambda _m, v=val: v, s))
+                        changed = True
+                        did_expand = True
+                    else:
+                        return gn_items, False
+            cur_list = next_list
+            if not changed:
+                break
+        if any("$" in s for s in cur_list):
+            return gn_items, False
+        expanded.extend(cur_list)
+    return expanded, did_expand
 
 
 def has_bazel2gn_skip_comment(src_lines, call_lineno):
@@ -1260,3 +2525,1265 @@ def execute_subprocess(cmd, cwd, env, label="", heartbeat_secs=60, log_fn=None):
         err.decode("utf-8", "replace"),
         err_text,
     )
+
+
+def extract_gn_decomposed_attr_items(base_gn, tname, gn_attr):
+    """Extracts string literals assigned to `gn_attr` on `tname` in `base_gn`.
+
+    Expands same-file GN `template(...)` wrappers invoked by `tname` and file or
+    target/template GN list variables. Returns `(resolved_ok, items)`.
+    """
+    clean_base = blank_comments(base_gn)
+    tmpl_bodies = {}
+    masked_chars = list(clean_base)
+    for tm in re.finditer(r'\btemplate\(\s*"([^"$]+)"\s*\)\s*\{', clean_base):
+        open_idx = tm.end() - 1
+        close_idx = find_closing_delim(clean_base, open_idx, "{", "}")
+        if close_idx and close_idx > open_idx:
+            tmpl_bodies[tm.group(1)] = clean_base[open_idx + 1 : close_idx]
+            for k in range(tm.start(), min(close_idx + 1, len(masked_chars))):
+                if masked_chars[k] != "\n":
+                    masked_chars[k] = " "
+    for cm in re.finditer(
+        r'\b([A-Za-z_]\w*)\(\s*"[^"$]*"\s*\)\s*\{', clean_base
+    ):
+        if cm.group(1) in GN_NON_TARGET_KEYWORDS:
+            continue
+        open_idx = cm.end() - 1
+        close_idx = find_closing_delim(clean_base, open_idx, "{", "}")
+        if close_idx and close_idx > open_idx:
+            for k in range(cm.start(), min(close_idx + 1, len(masked_chars))):
+                if masked_chars[k] != "\n":
+                    masked_chars[k] = " "
+
+    def _parse_gn_list_rhs(src, pos, known_vars, allow_invoker=False):
+        vals = []
+        n = len(src)
+        saw_term = False
+        while True:
+            while pos < n and src[pos].isspace():
+                pos += 1
+            if pos >= n:
+                return (vals, True) if saw_term else ([], False)
+            if src[pos] == "[":
+                end_b = find_closing_delim(src, pos, "[", "]")
+                if end_b <= pos or end_b >= n or src[end_b] != "]":
+                    return [], False
+                inner = src[pos + 1 : end_b]
+                if re.sub(r'"(?:[^"\\]|\\.)*"|[\s,]', "", inner):
+                    return [], False
+                vals.extend(re.findall(r'"((?:[^"\\]|\\.)*)"', inner))
+                pos = end_b + 1
+                saw_term = True
+            else:
+                idm = re.match(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)", src[pos:])
+                if not idm:
+                    return [], False
+                ident = idm.group(1)
+                pos += idm.end()
+                if pos < n and src[pos] == "(":
+                    return [], False
+                if allow_invoker and ident == f"invoker.{gn_attr}":
+                    saw_term = True
+                elif known_vars.get(ident) is not None:
+                    vals.extend(known_vars[ident])
+                    saw_term = True
+                else:
+                    return [], False
+            ws = pos
+            while ws < n and src[ws].isspace():
+                ws += 1
+            if (
+                ws < n
+                and src[ws] == "+"
+                and (ws + 1 >= n or src[ws + 1] != "=")
+            ):
+                pos = ws + 1
+                continue
+            break
+        return vals, saw_term
+
+    def _apply_gn_var_assign(var_map, vname, op, p_vals, ok, in_branch):
+        if not ok:
+            var_map[vname] = None
+        elif op == "=":
+            if not in_branch:
+                var_map[vname] = list(p_vals)
+            elif vname not in var_map:
+                var_map[vname] = list(p_vals)
+            elif var_map[vname] is not None:
+                var_map[vname].extend(p_vals)
+        elif op == "+=":
+            if var_map.get(vname) is not None:
+                var_map[vname].extend(p_vals)
+            else:
+                var_map[vname] = None
+
+    def _blank_gn_strings(src):
+        return re.sub(
+            r'"(?:\\.|[^"\\])*"', lambda m: " " * len(m.group(0)), src
+        )
+
+    masked_top = "".join(masked_chars)
+    masked_top_nostr = _blank_gn_strings(masked_top)
+    gn_list_vars = {}
+    for vm in re.finditer(r"(?m)^[ \t]*([A-Za-z_]\w*)\s*(\+?=)\s*", masked_top):
+        vname, op = vm.group(1), vm.group(2)
+        in_branch = masked_top_nostr.count(
+            "{", 0, vm.start()
+        ) > masked_top_nostr.count("}", 0, vm.start())
+        p_vals, ok = _parse_gn_list_rhs(masked_top, vm.end(), gn_list_vars)
+        _apply_gn_var_assign(gn_list_vars, vname, op, p_vals, ok, in_branch)
+
+    if re.search(r"\bforward_variables_from\s*\(", masked_top_nostr):
+        return False, []
+
+    known_builtin_tmpls = {
+        "rustc_library",
+        "rustc_binary",
+        "rustc_proc_macro",
+        "rustc_test",
+        "ffx_plugin",
+        "ffx_tool",
+        "idk_ffx_tool",
+        "rustc_binary_host_tool",
+        "idk_rustc_binary_host_tool",
+        "sdk_rustc_binary_host_tool",
+        "fuchsia_unittest_package",
+        "fuchsia_unittest_component",
+        "fuchsia_test_package",
+        "fuchsia_test_component",
+        "group",
+        "host_test_data",
+        "install_host_tools",
+    }
+    gn_ctrl_calls = {
+        "if",
+        "foreach",
+        "template",
+        "declare_args",
+        "set_defaults",
+        "set_default_toolchain",
+        "toolchain",
+        "config",
+        "pool",
+    }
+    items = []
+    found_owner = False
+    for gt in extract_gn_targets(base_gn):
+        if gt["name"] != tname:
+            continue
+        found_owner = True
+        tmpl_nm = gt.get("tmpl", "")
+        if not tmpl_nm:
+            return False, []
+        tmpl_chain = []
+        queue = [tmpl_nm]
+        seen_tmpls = set()
+        while queue:
+            cur_t = queue.pop(0)
+            if cur_t in seen_tmpls:
+                continue
+            seen_tmpls.add(cur_t)
+            if cur_t in tmpl_bodies:
+                t_body = tmpl_bodies[cur_t]
+                tmpl_chain.append(t_body)
+                t_nostr = _blank_gn_strings(t_body)
+                for cm in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", t_nostr):
+                    callee = cm.group(1)
+                    p_idx = cm.end()
+                    depth = 1
+                    while p_idx < len(t_nostr) and depth > 0:
+                        if t_nostr[p_idx] == "(":
+                            depth += 1
+                        elif t_nostr[p_idx] == ")":
+                            depth -= 1
+                        p_idx += 1
+                    while p_idx < len(t_nostr) and t_nostr[p_idx].isspace():
+                        p_idx += 1
+                    if (
+                        depth != 0
+                        or p_idx >= len(t_nostr)
+                        or t_nostr[p_idx] != "{"
+                    ):
+                        continue
+                    if callee in gn_ctrl_calls:
+                        continue
+                    if callee in tmpl_bodies:
+                        queue.append(callee)
+                    elif callee not in known_builtin_tmpls:
+                        return False, []
+            elif cur_t not in known_builtin_tmpls:
+                return False, []
+        for is_tmpl, body in [(True, tb) for tb in tmpl_chain] + [
+            (False, gt["clean_body"])
+        ]:
+            if not body:
+                continue
+            body_nostr = _blank_gn_strings(body)
+            for fm in re.finditer(
+                r"\bforward_variables_from\s*\(\s*(?:(invoker)\s*,)?",
+                body_nostr,
+            ):
+                if not is_tmpl or fm.group(1) != "invoker":
+                    return False, []
+            local_vars = {
+                k: (list(v) if v is not None else None)
+                for k, v in gn_list_vars.items()
+            }
+            for vm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*(\+?=)\s*", body):
+                vname, op = vm.group(1), vm.group(2)
+                if vname != gn_attr:
+                    in_branch = body_nostr.count(
+                        "{", 0, vm.start()
+                    ) > body_nostr.count("}", 0, vm.start())
+                    p_vals, ok = _parse_gn_list_rhs(
+                        body, vm.end(), local_vars, allow_invoker=is_tmpl
+                    )
+                    _apply_gn_var_assign(
+                        local_vars, vname, op, p_vals, ok, in_branch
+                    )
+                    continue
+                p_vals, ok = _parse_gn_list_rhs(
+                    body, vm.end(), local_vars, allow_invoker=is_tmpl
+                )
+                if not ok:
+                    return False, []
+                items.extend(p_vals)
+    if not found_owner:
+        return False, []
+    return True, items
+
+
+_RUST_CHAR_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+)
+
+
+def _skip_rust_string_or_char(text, i):
+    """Returns end index after a Rust string/char literal starting at `i`, else `i`."""
+    n = len(text)
+    at_boundary = i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+    if at_boundary:
+        raw_m = re.match(r'(?:b|c)?r(#*)"', text[i:])
+        if raw_m:
+            close_seq = '"' + raw_m.group(1)
+            j = text.find(close_seq, i + raw_m.end())
+            return n if j < 0 else j + len(close_seq)
+        if text.startswith("b'", i):
+            ch_m = _RUST_CHAR_RE.match(text, i + 1)
+            if ch_m:
+                return ch_m.end()
+    if text[i] == '"' or (at_boundary and text.startswith(('b"', 'c"'), i)):
+        k = i + (2 if text[i] != '"' else 1)
+        while k < n:
+            if text[k] == "\\":
+                k += 2
+                continue
+            if text[k] == '"':
+                return k + 1
+            k += 1
+        return n
+    if text[i] == "'":
+        ch_m = _RUST_CHAR_RE.match(text, i)
+        if ch_m:
+            return ch_m.end()
+    return i
+
+
+def _blank_preserving_newlines(chunk):
+    return "".join("\n" if ch == "\n" else " " for ch in chunk)
+
+
+def strip_rust_comments(text, blank_strings=False):
+    """Replaces Rust comments (and optionally string/char literals) with same-length spaces."""
+    if not text:
+        return ""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i + 2)
+            end = n if j < 0 else j
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if text.startswith("/*", i):
+            depth, k = 1, i + 2
+            while k < n and depth > 0:
+                if text.startswith("/*", k):
+                    depth, k = depth + 1, k + 2
+                elif text.startswith("*/", k):
+                    depth, k = depth - 1, k + 2
+                else:
+                    k += 1
+            out.append(_blank_preserving_newlines(text[i:k]))
+            i = k
+            continue
+        end_lit = _skip_rust_string_or_char(text, i)
+        if end_lit > i:
+            out.append(
+                _blank_preserving_newlines(text[i:end_lit])
+                if blank_strings
+                else text[i:end_lit]
+            )
+            i = end_lit
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _is_rust_cfg_test_only_attr(attr_inner):
+    s = attr_inner.strip()
+    if (
+        s == "test"
+        or re.match(
+            r"^(?:::\s*)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*\s*::\s*test(?:\s*\(.*\))?$",
+            s,
+            re.S,
+        )
+        or re.match(r"^(?:[\w:]+\s*::\s*)?test_case\s*\(.*\)$", s, re.S)
+    ):
+        return True
+    m = re.match(r"^cfg\s*\((.*)\)\s*$", s, re.S)
+    if not m:
+        return False
+    cfg_body = m.group(1).strip()
+    if cfg_body == "test":
+        return True
+    m_all = re.match(r"^all\s*\((.*)\)\s*$", cfg_body, re.S)
+    if not m_all:
+        return False
+    inner = m_all.group(1)
+    depth, start = 0, 0
+    k, n = 0, len(inner)
+    terms = []
+    while k < n:
+        end_lit = _skip_rust_string_or_char(inner, k)
+        if end_lit > k:
+            k = end_lit
+            continue
+        if inner[k] == "(":
+            depth += 1
+        elif inner[k] == ")" and depth > 0:
+            depth -= 1
+        elif inner[k] == "," and depth == 0:
+            terms.append(inner[start:k].strip())
+            start = k + 1
+        k += 1
+    terms.append(inner[start:].strip())
+    return "test" in terms
+
+
+def _find_rust_bracket_close(code, open_idx, open_ch, close_ch):
+    n = len(code)
+    depth = 1
+    k = open_idx + 1
+    while k < n and depth > 0:
+        end_lit = _skip_rust_string_or_char(code, k)
+        if end_lit > k:
+            k = end_lit
+            continue
+        if code[k] == open_ch:
+            depth += 1
+        elif code[k] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return n - 1
+
+
+def strip_rust_cfg_test(text):
+    """Strips Rust comments and `#[cfg(test)]` / `#[test]` items, preserving string literals."""
+    code = strip_rust_comments(text, blank_strings=False)
+    if not code:
+        return ""
+    chars = list(code)
+    i, n = 0, len(code)
+    top_brace_depth = 0
+    while i < n:
+        end_lit = _skip_rust_string_or_char(code, i)
+        if end_lit > i:
+            i = end_lit
+            continue
+        if code[i] == "{":
+            top_brace_depth += 1
+            i += 1
+            continue
+        if code[i] == "}":
+            if top_brace_depth > 0:
+                top_brace_depth -= 1
+            i += 1
+            continue
+        if code[i] == "#":
+            k = i + 1
+            while k < n and code[k].isspace():
+                k += 1
+            is_inner = False
+            if k < n and code[k] == "!":
+                is_inner = True
+                k += 1
+                while k < n and code[k].isspace():
+                    k += 1
+            if k < n and code[k] == "[":
+                b_close = _find_rust_bracket_close(code, k, "[", "]")
+                attr_inner = code[k + 1 : b_close]
+                if _is_rust_cfg_test_only_attr(attr_inner):
+                    if is_inner and top_brace_depth == 0:
+                        return _blank_preserving_newlines(code)
+                    if not is_inner:
+                        j = b_close + 1
+                        while j < n:
+                            while j < n and code[j].isspace():
+                                j += 1
+                            if j < n and code[j] == "#":
+                                a_pos = j + 1
+                                while a_pos < n and code[a_pos].isspace():
+                                    a_pos += 1
+                                if a_pos < n and code[a_pos] == "[":
+                                    j = (
+                                        _find_rust_bracket_close(
+                                            code, a_pos, "[", "]"
+                                        )
+                                        + 1
+                                    )
+                                    continue
+                            break
+                        rem = code[j:]
+                        semi_only = False
+                        m_kw = re.match(
+                            r"(?:pub(?:\s*\([^)]*\))?\s+)*(?:default\s+)?([A-Za-z_]\w*)\b",
+                            rem,
+                        )
+                        if m_kw:
+                            kw = m_kw.group(1)
+                            if kw in ("use", "type", "static", "let"):
+                                semi_only = True
+                            elif kw == "const" and not re.match(
+                                r"(?:pub(?:\s*\([^)]*\))?\s+)*const\s+(?:unsafe\s+|async\s+|extern(?:\s+\"[^\"]*\")?\s+)*fn\b",
+                                rem,
+                            ):
+                                semi_only = True
+                        end_item = n
+                        paren_d = bracket_d = brace_d = 0
+                        p = j
+                        while p < n:
+                            p_lit = _skip_rust_string_or_char(code, p)
+                            if p_lit > p:
+                                p = p_lit
+                                continue
+                            ch = code[p]
+                            if ch == "(":
+                                paren_d += 1
+                            elif ch == ")" and paren_d > 0:
+                                paren_d -= 1
+                            elif ch == "[":
+                                bracket_d += 1
+                            elif ch == "]" and bracket_d > 0:
+                                bracket_d -= 1
+                            elif ch == "{":
+                                if (
+                                    not semi_only
+                                    and paren_d == 0
+                                    and bracket_d == 0
+                                ):
+                                    end_item = (
+                                        _find_rust_bracket_close(
+                                            code, p, "{", "}"
+                                        )
+                                        + 1
+                                    )
+                                    break
+                                brace_d += 1
+                            elif ch == "}" and brace_d > 0:
+                                brace_d -= 1
+                            elif (
+                                ch == ";"
+                                and paren_d == 0
+                                and bracket_d == 0
+                                and brace_d == 0
+                            ):
+                                end_item = p + 1
+                                break
+                            p += 1
+                        for idx in range(i, min(end_item, n)):
+                            if chars[idx] != "\n":
+                                chars[idx] = " "
+                        i = end_item
+                        continue
+                i = b_close + 1
+                continue
+        i += 1
+    return "".join(chars)
+
+
+def extract_rust_submodules(text, include_cfg_test=True):
+    """Returns `(mod_name, explicit_paths)` for external `mod <name>;` items in `text`."""
+    code = (
+        strip_rust_comments(text, blank_strings=False)
+        if include_cfg_test
+        else strip_rust_cfg_test(text)
+    )
+    if not code:
+        return []
+    code_nostr = strip_rust_comments(code, blank_strings=True)
+    out = []
+    for mm in re.finditer(
+        r"(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        code_nostr,
+    ):
+        mod_name = mm.group(1)
+        pos = mm.start()
+        attr_start = pos
+        while True:
+            k = attr_start - 1
+            while k >= 0 and code_nostr[k].isspace():
+                k -= 1
+            if k < 0 or code_nostr[k] != "]":
+                break
+            depth = 1
+            k -= 1
+            while k >= 0 and depth > 0:
+                if code_nostr[k] == "]":
+                    depth += 1
+                elif code_nostr[k] == "[":
+                    depth -= 1
+                k -= 1
+            if depth != 0:
+                break
+            while k >= 0 and code_nostr[k].isspace():
+                k -= 1
+            if k < 0 or code_nostr[k] != "#":
+                break
+            attr_start = k
+        attr_blob = code[attr_start:pos]
+        explicit_paths = []
+        for pm in re.finditer(
+            r'(?<![\w.])path\s*=\s*(?:r(#*)"(.*?)"\1|"((?:\\.|[^"\\])*)")',
+            attr_blob,
+            re.S,
+        ):
+            val = pm.group(2) if pm.group(2) is not None else pm.group(3)
+            if val:
+                explicit_paths.append(val)
+        out.append((mod_name, explicit_paths))
+    return out
+
+
+def rust_target_non_test_sources_embed(
+    workdir, pkg_rel, tname, bz_text, base_name
+):
+    """True when non-`#[cfg(test)]` Rust sources of `tname` embed `base_name` via `include*!`."""
+    if not workdir or not base_name or not bz_text:
+        return False
+    clean_pkg = (pkg_rel or "").strip("/")
+    var_table = {}
+    try:
+        tree = ast.parse(bz_text)
+    except SyntaxError:
+        return False
+    for st in tree.body:
+        if isinstance(st, ast.Assign):
+            for tgt in st.targets:
+                if isinstance(tgt, ast.Name):
+                    var_table[tgt.id] = st.value
+    crate_specs = []
+    for bt in extract_bazel_targets(bz_text):
+        if bt["name"] != tname:
+            continue
+        kws = bt.get("keywords", {})
+        rule = bt.get("rule", "")
+        exec_roots = [
+            s
+            for rk in ("crate_root", "main")
+            for s in _extract_ast_strings(kws.get(rk), var_table)
+            if s.endswith(".rs")
+        ]
+        exec_srcs = [
+            s
+            for s in _extract_ast_strings(kws.get("srcs"), var_table)
+            if s.endswith(".rs")
+        ]
+        args_roots = [
+            s
+            for rk in ("args_crate_root", "args_source_root")
+            for s in _extract_ast_strings(kws.get(rk), var_table)
+            if s.endswith(".rs")
+        ]
+        args_srcs = [
+            s
+            for sk in ("args_srcs", "args_sources")
+            for s in _extract_ast_strings(kws.get(sk), var_table)
+            if s.endswith(".rs")
+        ]
+        if rule == "ffx_plugin":
+            has_exec = bool(
+                exec_roots
+                or exec_srcs
+                or (
+                    "srcs" in kws
+                    and not (
+                        isinstance(kws["srcs"], ast.List)
+                        and not kws["srcs"].elts
+                    )
+                )
+            )
+            if has_exec:
+                crate_specs.append(
+                    (
+                        exec_roots,
+                        exec_srcs,
+                        ("lib.rs", "main.rs"),
+                        ("src/lib.rs", "lib.rs"),
+                    )
+                )
+            crate_specs.append(
+                (
+                    args_roots,
+                    args_srcs,
+                    ("args.rs",),
+                    ("src/args.rs", "args.rs"),
+                )
+            )
+        else:
+            crate_specs.append(
+                (
+                    exec_roots,
+                    exec_srcs,
+                    ("lib.rs", "main.rs"),
+                    ("src/lib.rs", "src/main.rs", "lib.rs", "main.rs"),
+                )
+            )
+            if args_roots or args_srcs:
+                crate_specs.append(
+                    (
+                        args_roots,
+                        args_srcs,
+                        ("args.rs",),
+                        ("src/args.rs", "args.rs"),
+                    )
+                )
+
+    def _to_repo_rel(raw):
+        r = (raw or "").strip()
+        if not r or "$" in r or r.startswith("@"):
+            return ""
+        if r.startswith("//"):
+            p, sep, fpart = r[2:].partition(":")
+            cand = (
+                f"{p.strip('/')}/{fpart.lstrip('/')}" if sep else p.strip("/")
+            )
+        else:
+            fpart = r.lstrip(":/")
+            cand = f"{clean_pkg}/{fpart}".strip("/") if clean_pkg else fpart
+        cand = os.path.normpath(cand).replace("\\", "/").strip("/")
+        return "" if cand.startswith("..") else cand
+
+    def _cands_for_mod(cur_rs, mod_name, explicit_paths, is_seed=False):
+        bdir = os.path.dirname(cur_rs)
+        st = os.path.splitext(os.path.basename(cur_rs))[0]
+        sdirs = [bdir]
+        if st not in ("lib", "main", "mod", "args") and not is_seed:
+            sdirs.append(os.path.join(bdir, st))
+        cands = []
+        if explicit_paths:
+            for ep in explicit_paths:
+                for sd in dict.fromkeys([bdir, *sdirs]):
+                    cands.append(
+                        os.path.normpath(os.path.join(sd, ep)).replace(
+                            "\\", "/"
+                        )
+                    )
+        else:
+            for sd in sdirs:
+                cands.append(
+                    os.path.normpath(
+                        os.path.join(sd, f"{mod_name}.rs")
+                    ).replace("\\", "/")
+                )
+                cands.append(
+                    os.path.normpath(
+                        os.path.join(sd, mod_name, "mod.rs")
+                    ).replace("\\", "/")
+                )
+        return cands
+
+    def _resolve_crate_seeds(c_roots, c_srcs, std_names, default_cands):
+        c_seeds = []
+        for raw in c_roots:
+            rr = _to_repo_rel(raw)
+            if rr and os.path.isfile(os.path.join(workdir, rr)):
+                c_seeds.append(rr)
+        if not c_seeds and c_srcs:
+            norm_srcs = [
+                rr
+                for raw in c_srcs
+                for rr in (_to_repo_rel(raw),)
+                if rr and os.path.isfile(os.path.join(workdir, rr))
+            ]
+            std_roots = [
+                rr for rr in norm_srcs if os.path.basename(rr) in std_names
+            ]
+            if std_roots:
+                c_seeds = std_roots
+            else:
+                prod_mods, all_mods = set(), set()
+                for s_rs in norm_srcs:
+                    try:
+                        with open(
+                            os.path.join(workdir, s_rs),
+                            encoding="utf-8",
+                            errors="ignore",
+                        ) as sf:
+                            s_txt = sf.read()
+                    except OSError:
+                        continue
+                    for m_nm, ex_p in extract_rust_submodules(
+                        s_txt, include_cfg_test=True
+                    ):
+                        for c in _cands_for_mod(s_rs, m_nm, ex_p):
+                            if os.path.isfile(os.path.join(workdir, c)):
+                                all_mods.add(c)
+                    for m_nm, ex_p in extract_rust_submodules(
+                        s_txt, include_cfg_test=False
+                    ):
+                        for c in _cands_for_mod(s_rs, m_nm, ex_p):
+                            if os.path.isfile(os.path.join(workdir, c)):
+                                prod_mods.add(c)
+                cfg_test_only_mods = all_mods - prod_mods
+                c_seeds = [
+                    rr for rr in norm_srcs if rr not in cfg_test_only_mods
+                ]
+        if not c_seeds:
+            for cand_root in default_cands:
+                rr = (
+                    f"{clean_pkg}/{cand_root}".strip("/")
+                    if clean_pkg
+                    else cand_root
+                )
+                if os.path.isfile(os.path.join(workdir, rr)):
+                    c_seeds.append(rr)
+                    break
+        return c_seeds
+
+    seeds = []
+    for spec in crate_specs:
+        for rr in _resolve_crate_seeds(*spec):
+            if rr not in seeds:
+                seeds.append(rr)
+    if not seeds:
+        return False
+
+    def _has_own_build(rel_dir):
+        return (
+            os.path.isfile(os.path.join(workdir, rel_dir, "BUILD.bazel"))
+            or os.path.isfile(os.path.join(workdir, rel_dir, "BUILD.gn"))
+            or os.path.isfile(os.path.join(workdir, rel_dir, "BUILD"))
+        )
+
+    def _same_pkg(rel_rs):
+        cur = os.path.dirname(rel_rs).strip("/")
+        while (
+            cur
+            and cur != clean_pkg
+            and (not clean_pkg or cur.startswith(clean_pkg + "/"))
+        ):
+            if _has_own_build(cur):
+                return False
+            cur = os.path.dirname(cur).strip("/")
+        return cur == clean_pkg
+
+    inc_pat = re.compile(
+        r"include(?:_(?:str|bytes))?!\s*\([^)]*" + re.escape(base_name), re.S
+    )
+    seen = set(seeds)
+    queue = list(seeds)
+    while queue:
+        cur_rs = queue.pop(0)
+        try:
+            with open(
+                os.path.join(workdir, cur_rs), encoding="utf-8", errors="ignore"
+            ) as rf:
+                rs_txt = rf.read()
+        except OSError:
+            continue
+        prod_code = strip_rust_cfg_test(rs_txt)
+        if inc_pat.search(prod_code) or (
+            "concat!" in prod_code
+            and re.search(r"include(?:_(?:str|bytes))?!", prod_code)
+            and base_name in prod_code
+        ):
+            return True
+        for mod_name, explicit_paths in extract_rust_submodules(
+            rs_txt, include_cfg_test=False
+        ):
+            for cand in _cands_for_mod(
+                cur_rs, mod_name, explicit_paths, is_seed=(cur_rs in seeds)
+            ):
+                if (
+                    cand not in seen
+                    and not cand.startswith("..")
+                    and _same_pkg(cand)
+                    and os.path.isfile(os.path.join(workdir, cand))
+                ):
+                    seen.add(cand)
+                    queue.append(cand)
+    return False
+
+
+GENERIC_RUST_CALLABLE_SYMS = {
+    "build",
+    "create",
+    "default",
+    "from",
+    "get",
+    "init",
+    "into",
+    "load",
+    "main",
+    "new",
+    "open",
+    "parse",
+    "read",
+    "run",
+    "set",
+    "setup",
+    "start",
+    "test",
+    "try_from",
+    "try_into",
+    "update",
+    "write",
+}
+
+_RS_CONST_OR_STATIC_RE = re.compile(
+    r"\b(?:const|static)\s+([A-Za-z_]\w*)\b([^;]*);"
+)
+_RS_FN_SIG_RE = re.compile(r"\bfn\s+([A-Za-z_]\w*)\b")
+_RS_SELF_SKIP_WORDS = {
+    "mut",
+    "const",
+    "dyn",
+    "impl",
+    "unsafe",
+    "extern",
+    "fn",
+    "crate",
+    "super",
+    "self",
+}
+
+
+def extract_rust_impl_spans(clean):
+    """Returns `(open_brace, close_brace, self_type_ident)` for `impl` blocks in comment-stripped Rust `clean`."""
+    if not clean:
+        return []
+    n = len(clean)
+    spans = []
+
+    def _strip_leading_angles(s):
+        idx = 0
+        sn = len(s)
+        while idx < sn and s[idx].isspace():
+            idx += 1
+        if idx >= sn or s[idx] != "<":
+            return s[idx:]
+        ad = pd = bd = 0
+        k = idx
+        while k < sn:
+            lit = _skip_rust_string_or_char(s, k)
+            if lit > k:
+                k = lit
+                continue
+            if s.startswith(("->", "=>"), k):
+                k += 2
+                continue
+            ch = s[k]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif pd == 0 and bd == 0:
+                if ch == "<":
+                    ad += 1
+                elif ch == ">" and ad > 0:
+                    ad -= 1
+                    if ad == 0:
+                        return s[k + 1 :]
+            k += 1
+        return ""
+
+    for im in re.finditer(r"\bimpl\b", clean):
+        p = im.start()
+        while True:
+            while p > 0 and clean[p - 1].isspace():
+                p -= 1
+            m_prev = re.search(r"\b(?:unsafe|default)$", clean[:p])
+            if m_prev:
+                p = m_prev.start()
+                continue
+            break
+        if p > 0 and clean[p - 1] not in ";{}]":
+            continue
+        angle_d = paren_d = bracket_d = 0
+        open_b = -1
+        k = im.end()
+        while k < n:
+            lit = _skip_rust_string_or_char(clean, k)
+            if lit > k:
+                k = lit
+                continue
+            if clean.startswith(("->", "=>"), k):
+                k += 2
+                continue
+            ch = clean[k]
+            if ch == "(":
+                paren_d += 1
+            elif ch == ")" and paren_d > 0:
+                paren_d -= 1
+            elif ch == "[":
+                bracket_d += 1
+            elif ch == "]" and bracket_d > 0:
+                bracket_d -= 1
+            elif paren_d == 0 and bracket_d == 0:
+                if ch == "<":
+                    angle_d += 1
+                elif ch == ">" and angle_d > 0:
+                    angle_d -= 1
+                elif angle_d == 0:
+                    if ch == ";":
+                        break
+                    if ch == "{":
+                        open_b = k
+                        break
+            k += 1
+        if open_b < 0:
+            continue
+        close_b = _find_rust_bracket_close(clean, open_b, "{", "}")
+        hdr = _strip_leading_angles(clean[im.end() : open_b])
+        if not hdr:
+            continue
+        ad = pd = bd = 0
+        where_pos = None
+        for_end = None
+        hk, hn = 0, len(hdr)
+        while hk < hn:
+            lit = _skip_rust_string_or_char(hdr, hk)
+            if lit > hk:
+                hk = lit
+                continue
+            if hdr.startswith(("->", "=>"), hk):
+                hk += 2
+                continue
+            ch = hdr[hk]
+            if ch == "(":
+                pd += 1
+            elif ch == ")" and pd > 0:
+                pd -= 1
+            elif ch == "[":
+                bd += 1
+            elif ch == "]" and bd > 0:
+                bd -= 1
+            elif pd == 0 and bd == 0:
+                if ch == "<":
+                    ad += 1
+                elif ch == ">" and ad > 0:
+                    ad -= 1
+                elif ad == 0 and (
+                    hk == 0 or not (hdr[hk - 1].isalnum() or hdr[hk - 1] == "_")
+                ):
+                    if re.match(r"where\b", hdr[hk:]):
+                        where_pos = hk
+                        break
+                    if re.match(r"for\b(?!\s*<)", hdr[hk:]):
+                        for_end = hk + 3
+            hk += 1
+        if where_pos is not None:
+            hdr = hdr[:where_pos]
+            if for_end is not None and for_end > where_pos:
+                for_end = None
+        self_seg = hdr[for_end:] if for_end is not None else hdr
+        stripped_chars = []
+        ad = bd = 0
+        in_arr_len = False
+        sk, sn = 0, len(self_seg)
+        while sk < sn:
+            lit = _skip_rust_string_or_char(self_seg, sk)
+            if lit > sk:
+                sk = lit
+                continue
+            if self_seg.startswith(("->", "=>"), sk):
+                sk += 2
+                continue
+            ch = self_seg[sk]
+            if ad == 0 and ch == "[":
+                bd += 1
+                in_arr_len = False
+            elif ad == 0 and ch == "]" and bd > 0:
+                bd -= 1
+                in_arr_len = False
+            elif ad == 0 and bd > 0 and ch == ";":
+                in_arr_len = True
+            elif ch == "<":
+                ad += 1
+            elif ch == ">" and ad > 0:
+                ad -= 1
+            elif ad == 0 and not in_arr_len:
+                stripped_chars.append(ch)
+            sk += 1
+        no_lt = re.sub(r"'[A-Za-z_]\w*", " ", "".join(stripped_chars))
+        idents = [
+            tok
+            for tok in re.findall(r"[A-Za-z_]\w*", no_lt)
+            if tok not in _RS_SELF_SKIP_WORDS
+        ]
+        if idents:
+            spans.append((open_b, close_b, idents[-1]))
+    return spans
+
+
+def _rust_fn_body_span(clean, pos):
+    paren_d = bracket_d = angle_d = 0
+    i, n = pos, len(clean)
+    while i < n:
+        lit = _skip_rust_string_or_char(clean, i)
+        if lit > i:
+            i = lit
+            continue
+        if clean.startswith(("->", "=>"), i):
+            i += 2
+            continue
+        ch = clean[i]
+        if ch == "(":
+            paren_d += 1
+        elif ch == ")" and paren_d > 0:
+            paren_d -= 1
+        elif ch == "[":
+            bracket_d += 1
+        elif ch == "]" and bracket_d > 0:
+            bracket_d -= 1
+        elif paren_d == 0 and bracket_d == 0:
+            if ch == "<":
+                angle_d += 1
+            elif ch == ">" and angle_d > 0:
+                angle_d -= 1
+            elif angle_d == 0:
+                if ch == ";":
+                    return None
+                if ch == "{":
+                    close_b = _find_rust_bracket_close(clean, i, "{", "}")
+                    return i, close_b + 1
+        i += 1
+    return None
+
+
+def _load_pkg_rust_files_and_defs(workdir, pkg, rs_cache):
+    files_key = ("files", pkg)
+    defs_key = ("defs", pkg)
+    if defs_key in rs_cache:
+        return rs_cache[files_key], rs_cache[defs_key]
+    files = []
+    root = os.path.join(workdir, pkg)
+    if os.path.isdir(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                dn
+                for dn in dirnames
+                if not dn.startswith(".")
+                and not os.path.isfile(os.path.join(dirpath, dn, "BUILD.bazel"))
+                and not os.path.isfile(os.path.join(dirpath, dn, "BUILD"))
+            ]
+            for fn in sorted(filenames):
+                if not fn.endswith(".rs"):
+                    continue
+                fpath = os.path.join(dirpath, fn)
+                try:
+                    with open(fpath, encoding="utf-8", errors="ignore") as rf:
+                        raw = rf.read()
+                except OSError:
+                    continue
+                files.append(
+                    (
+                        os.path.relpath(fpath, root),
+                        strip_rust_comments(raw, blank_strings=False),
+                    )
+                )
+    crate_qual = os.path.basename(pkg.strip("/")).replace("-", "_") or None
+    defs = []
+    for rel_path, clean in files:
+        stem = os.path.splitext(os.path.basename(rel_path))[0]
+        mod_qual = stem if stem not in ("lib", "main", "mod") else crate_qual
+        impl_spans = extract_rust_impl_spans(clean)
+        for cm in _RS_CONST_OR_STATIC_RE.finditer(clean):
+            defs.append((cm.group(1), mod_qual, cm.group(2)))
+        for fm in _RS_FN_SIG_RE.finditer(clean):
+            span = _rust_fn_body_span(clean, fm.end())
+            if not span:
+                continue
+            b_start, b_end = span
+            impl_ty = next(
+                (ty for s, e, ty in impl_spans if s < fm.start() < e), None
+            )
+            defs.append(
+                (fm.group(1), impl_ty or mod_qual, clean[b_start:b_end])
+            )
+    rs_cache[files_key] = files
+    rs_cache[defs_key] = defs
+    return files, defs
+
+
+def _has_staged_leaf_token(text, leaf_tok):
+    if not text or not leaf_tok:
+        return False
+    return bool(
+        re.search(r"(?<![\w.-])" + re.escape(leaf_tok) + r"(?![\w.-])", text)
+    )
+
+
+def _matches_any_rust_callable(caller_clean, callables):
+    for ident, qual in callables:
+        if not re.search(r"\b" + re.escape(ident) + r"\b", caller_clean):
+            continue
+        if ident in GENERIC_RUST_CALLABLE_SYMS:
+            if qual and re.search(
+                r"\b" + re.escape(qual) + r"\b", caller_clean
+            ):
+                return True
+            continue
+        return True
+    return False
+
+
+def _pkg_consuming_rust_callables(
+    workdir,
+    pkg,
+    tokens,
+    rs_cache,
+    downstream_syms=None,
+    leaf=None,
+    other_leaves=None,
+):
+    rs_files, defs = _load_pkg_rust_files_and_defs(workdir, pkg, rs_cache)
+    if not rs_files:
+        return []
+    if not downstream_syms and not any(
+        tok in clean for _, clean in rs_files for tok in tokens
+    ):
+        return []
+    active_idx = set()
+    active_non_generic = set()
+
+    def _targets_other_sibling(body):
+        return bool(
+            leaf
+            and other_leaves
+            and not _has_staged_leaf_token(body, leaf)
+            and any(_has_staged_leaf_token(body, ol) for ol in other_leaves)
+        )
+
+    for idx, (ident, _qual, body) in enumerate(defs):
+        if _targets_other_sibling(body):
+            continue
+        hit = any(tok in body for tok in tokens) or (
+            bool(downstream_syms)
+            and _matches_any_rust_callable(body, downstream_syms)
+        )
+        if hit:
+            active_idx.add(idx)
+            if ident not in GENERIC_RUST_CALLABLE_SYMS:
+                active_non_generic.add(ident)
+    checked_syms = set()
+    while active_non_generic - checked_syms:
+        new_syms = sorted(active_non_generic - checked_syms)
+        checked_syms.update(new_syms)
+        pat = re.compile(
+            r"\b(?:" + "|".join(re.escape(s) for s in new_syms) + r")\b"
+        )
+        for idx, (ident, _qual, body) in enumerate(defs):
+            if idx in active_idx or _targets_other_sibling(body):
+                continue
+            if pat.search(body):
+                active_idx.add(idx)
+                if ident not in GENERIC_RUST_CALLABLE_SYMS:
+                    active_non_generic.add(ident)
+    seen = set()
+    out = []
+    for idx in sorted(active_idx):
+        pair = (defs[idx][0], defs[idx][1])
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def is_host_test_data_consumed_via_rust_deps(
+    workdir,
+    caller_clean,
+    direct_pkgs,
+    hop2_by_pkg,
+    tokens,
+    leaf=None,
+    other_leaves=None,
+    rs_cache=None,
+):
+    """True when `caller_clean` consumes `tokens` via helpers/consts in 1- or 2-hop Rust deps."""
+    if not caller_clean or not direct_pkgs or not tokens:
+        return False
+    cache = rs_cache if rs_cache is not None else {}
+    eff_tokens = set(tokens)
+    if leaf and other_leaves:
+        if not _has_staged_leaf_token(caller_clean, leaf) and any(
+            _has_staged_leaf_token(caller_clean, ol) for ol in other_leaves
+        ):
+            eff_tokens = {t for t in eff_tokens if t == leaf}
+            if not eff_tokens:
+                return False
+    hop2_callables = {}
+    for dpkg in direct_pkgs:
+        direct_callables = _pkg_consuming_rust_callables(
+            workdir,
+            dpkg,
+            eff_tokens,
+            cache,
+            leaf=leaf,
+            other_leaves=other_leaves,
+        )
+        if direct_callables and _matches_any_rust_callable(
+            caller_clean, direct_callables
+        ):
+            return True
+        hop2_syms = []
+        for hpkg in sorted((hop2_by_pkg or {}).get(dpkg) or ()):
+            if hpkg not in hop2_callables:
+                hop2_callables[hpkg] = _pkg_consuming_rust_callables(
+                    workdir,
+                    hpkg,
+                    eff_tokens,
+                    cache,
+                    leaf=leaf,
+                    other_leaves=other_leaves,
+                )
+            hop2_syms.extend(hop2_callables[hpkg])
+        if hop2_syms:
+            wrapped = _pkg_consuming_rust_callables(
+                workdir,
+                dpkg,
+                eff_tokens,
+                cache,
+                downstream_syms=hop2_syms,
+                leaf=leaf,
+                other_leaves=other_leaves,
+            )
+            if wrapped and _matches_any_rust_callable(caller_clean, wrapped):
+                return True
+            dpkg_files, _ = _load_pkg_rust_files_and_defs(workdir, dpkg, cache)
+            if any(
+                "pub use " in clean for _, clean in dpkg_files
+            ) and _matches_any_rust_callable(caller_clean, hop2_syms):
+                return True
+    return False

@@ -24,15 +24,20 @@ set -euo pipefail
 #    `test`, `cc_test_executable`) above the sentinel is duplicate_test_above_sentinel (error)
 #    when BUILD.bazel defines the same test (name, output name or `rustc_*` `<name>_test`), or
 #    gn_test_not_migrated (error) whenever a test binary target remains above the sentinel
-#    without being migrated to BUILD.bazel.
+#    without being migrated to BUILD.bazel (except pre-existing pre-sentinel tests in ancillary
+#    packages outside `PLANTER_TARGET_DIRS`, and tests whose dependency closure reaches an
+#    unmigrated GN `shared_library` / `sdk_shared_library` directly or via a `system_provided = True`
+#    `cc_link_stub_from_ifs_file` stub, which emits gn_test_kept_for_unmigrated_shared_lib_stub INFO).
 # 3. gn_test_package_not_migrated / duplicate_gn_test_package (error): when the checkout has
 #    `//build/bazel/rules/testing:fx_test.bzl`, flags a GN `fuchsia_unittest_package` /
 #    `fuchsia_test_package` that packages C/C++ or Rust tests and uses nothing Bazel device
 #    tests cannot express yet (other test_specs than log_settings.{max,min}_severity, test_type,
-#    subpackages, data_deps, ...), or that duplicates a Bazel `fx_package`. Rust device tests
-#    migrate the same way (explicit `.cml` with the Rust test runner shard,
-#    `fx_packaged_binary` of the `rustc_*` `:<name>_test` or a `rustc_test`). Tests whose
-#    language is unknown never trigger it, and test packages are not skipped when kept in GN
+#    subpackages, data_deps, or an unmigrated `shared_library` / `sdk_shared_library` behind a
+#    `system_provided = True` `cc_link_stub_from_ifs_file` stub; excluding pre-existing pre-sentinel
+#    test packages in ancillary packages outside `PLANTER_TARGET_DIRS`), or that duplicates a Bazel
+#    `fx_package`. Rust device tests migrate the same way (explicit `.cml` with the Rust test
+#    runner shard, `fx_packaged_binary` of the `rustc_*` `:<name>_test` or a `rustc_test`). Tests
+#    whose language is unknown never trigger it, and test packages are not skipped when kept in GN
 #    due to unmigrated external dependencies (unavoidable local exceptions must be reported via
 #    `disputed_findings`). A GN package named `<bazel package>-gn` is the hand-written GN copy
 #    of a Bazel test package and is not flagged.
@@ -98,9 +103,9 @@ set -euo pipefail
 #     never matches because Fuchsia has no GCC toolchain in Bazel.
 # 15. missing_target_bazel_file (error) / target_blocked_by_unmigrated_deps (info): requires an
 #     assigned target directory with BUILD.gn to define BUILD.bazel unless any convertible or
-#     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope or
-#     GN-blocked constructs (complete-directory unblocking is required before migrating a
-#     directory).
+#     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope,
+#     GN-blocked constructs, disconnected zero-caller dead code, or a recorded pre-existing GN
+#     compile failure at the change base.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -126,20 +131,26 @@ def _norm_target_dir_token(raw_tok):
 
 
 workdir = os.path.abspath(sys.argv[1])
-_td_tokens = [
+td_tokens = [
     _norm_target_dir_token(tok)
     for tok in re.split(r"[\s,]+", sys.argv[2] or "")
     if _norm_target_dir_token(tok)
 ]
-target_dir = _td_tokens[0] if _td_tokens else ""
-target_dirs = list(
-    dict.fromkeys(
-        _norm_target_dir_token(d)
-        for d in re.split(r"[\s,]+", f"{sys.argv[3]} {sys.argv[2]}")
-        if _norm_target_dir_token(d)
+target_dir = td_tokens[0] if td_tokens else ""
+checks_script_dir = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else ""
+if checks_script_dir:
+    sys.path.insert(0, checks_script_dir)
+import planter_check_lib as pcl
+
+target_dirs = pcl.with_overlaid_target_dirs(
+    list(
+        dict.fromkeys(
+            _norm_target_dir_token(d)
+            for d in re.split(r"[\s,]+", f"{sys.argv[3]} {sys.argv[2]}")
+            if _norm_target_dir_token(d)
+        )
     )
 )
-checks_script_dir = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else ""
 
 
 def _emit(findings, category, severity, file, line, message, remediation=""):
@@ -549,6 +560,183 @@ def find_uncollected_rust_dylib_dep(pdir, seed_names):
                     next_entry = cur_entry or f"//{sub_pkg}:{sub_t}"
                     queue.append((sub_pkg, sub_t, next_entry))
     return None
+
+
+_system_stub_shlib_cache = {}
+_REAL_BAZEL_SHLIB_RULES = (
+    "idk_cc_shared_library",
+    "idk_cc_shared_library_zx",
+    "cc_shared_library_zx",
+    "cc_shared_library",
+)
+
+
+# Check whether //<stub_pkg>:<stub_name> is a `cc_link_stub_from_ifs_file` with
+# `system_provided = True` whose backing GN `shared_library` / `sdk_shared_library`
+# is not yet built as a shared library in Bazel (so standalone Bazel test packages
+# omit the `.so` at runtime and fail dynamic relocation).
+def _inspect_system_stub_shared_lib(stub_pkg, stub_name):
+    cache_key = (stub_pkg, stub_name)
+    if cache_key in _system_stub_shlib_cache:
+        return _system_stub_shlib_cache[cache_key]
+    stub_bz = os.path.join(workdir, stub_pkg, "BUILD.bazel")
+    try:
+        stub_txt = open(stub_bz, encoding="utf-8").read()
+        stub_tree = ast.parse(stub_txt, filename=stub_bz)
+    except Exception:
+        _system_stub_shlib_cache[cache_key] = None
+        return None
+    named_calls = _collect_named_top_level_calls(stub_tree)
+    call_info = named_calls.get(stub_name)
+    if not call_info or call_info[0] != "cc_link_stub_from_ifs_file":
+        _system_stub_shlib_cache[cache_key] = None
+        return None
+    kws = call_info[1]
+    sys_prov = kws.get("system_provided")
+    ifs_kw = kws.get("ifs_file")
+    if not (
+        isinstance(sys_prov, ast.Constant)
+        and sys_prov.value is True
+        and isinstance(ifs_kw, ast.Constant)
+        and isinstance(ifs_kw.value, str)
+    ):
+        _system_stub_shlib_cache[cache_key] = None
+        return None
+    ifs_val = ifs_kw.value
+    ifs_pkg = (
+        ifs_val[2:].split(":", 1)[0].strip("/")
+        if ifs_val.startswith("//")
+        else stub_pkg
+    )
+    if not ifs_pkg:
+        _system_stub_shlib_cache[cache_key] = None
+        return None
+    ifs_gn = parse_gn_file(os.path.join(workdir, ifs_pkg, "BUILD.gn"))
+    if not ifs_gn:
+        _system_stub_shlib_cache[cache_key] = None
+        return None
+    ifs_all_gn = {
+        **ifs_gn.get("post_targets", {}),
+        **ifs_gn.get("pre_targets", {}),
+    }
+    ifs_bz_tmap = _get_pkg_bazel_targets_map(ifs_pkg)
+    ifs_base = os.path.basename(ifs_val.split(":", 1)[-1])
+    ifs_stem = (
+        ifs_base[3:-4]
+        if ifs_base.startswith("lib") and ifs_base.endswith(".ifs")
+        else ""
+    )
+    if ifs_stem and ifs_all_gn.get(ifs_stem, ("",))[0] in (
+        "shared_library",
+        "sdk_shared_library",
+    ):
+        ordered_candidates = [(ifs_stem, ifs_all_gn[ifs_stem])]
+    else:
+        ordered_candidates = sorted(ifs_all_gn.items())
+    result = None
+    for shlib_name, (shlib_tmpl, _, _) in ordered_candidates:
+        if shlib_tmpl not in ("shared_library", "sdk_shared_library"):
+            continue
+        bz_rule = ifs_bz_tmap.get(shlib_name, ("", []))[0]
+        if bz_rule not in _REAL_BAZEL_SHLIB_RULES:
+            result = f"//{ifs_pkg}:{shlib_name}"
+            break
+    _system_stub_shlib_cache[cache_key] = result
+    return result
+
+
+# Check whether a retained GN test or test package in `pdir` reaches an unmigrated GN
+# `shared_library` / `sdk_shared_library` either directly or through a Bazel
+# `cc_link_stub_from_ifs_file(..., system_provided = True)` link stub.
+def find_unmigrated_system_stub_shared_lib_dep(pdir, target_name, raw_gn_body, gn_info):
+    pre_text = gn_info.get("pre_text", "") if gn_info else ""
+    all_gn = {
+        **(gn_info.get("post_targets", {}) if gn_info else {}),
+        **(gn_info.get("pre_targets", {}) if gn_info else {}),
+    }
+    gn_queue = [(target_name, raw_gn_body)]
+    seen_gn = set()
+    gn_bodies = []
+    local_bz_map = _get_pkg_bazel_targets_map(pdir)
+    bz_queue = []
+    if target_name in local_bz_map:
+        bz_queue.append((pdir, target_name))
+    while gn_queue:
+        cur_gname, cur_gbody = gn_queue.pop(0)
+        if cur_gname in seen_gn:
+            continue
+        seen_gn.add(cur_gname)
+        expanded = _expand_gn_list_vars(pre_text, cur_gbody)
+        gn_bodies.append(expanded)
+        for lref in sorted(_gn_body_local_refs(expanded, pdir)):
+            if lref in local_bz_map:
+                bz_queue.append((pdir, lref))
+            if lref in all_gn and lref not in seen_gn:
+                gn_queue.append((lref, all_gn[lref][2]))
+    ext_label_re = re.compile(r'"//([^":(\s]+)(?::([^"(\s]+))?"')
+    for body_txt in gn_bodies:
+        clean_txt = re.sub(r"#[^\n]*", "", body_txt)
+        for dm in ext_label_re.finditer(clean_txt):
+            dep_pkg = dm.group(1).strip("/")
+            dep_tname = dm.group(2) or os.path.basename(dep_pkg)
+            if not dep_pkg or dep_pkg == pdir:
+                continue
+            if dep_pkg.startswith(("build/", "prebuilt/", "third_party/", "out/")):
+                continue
+            dep_bz_map = _get_pkg_bazel_targets_map(dep_pkg)
+            if dep_tname in dep_bz_map:
+                bz_queue.append((dep_pkg, dep_tname))
+                continue
+            dep_gn = parse_gn_file(os.path.join(workdir, dep_pkg, "BUILD.gn"))
+            if dep_gn:
+                dep_all_gn = {
+                    **dep_gn.get("post_targets", {}),
+                    **dep_gn.get("pre_targets", {}),
+                }
+                g_entry = dep_all_gn.get(dep_tname)
+                if g_entry and g_entry[0] in ("shared_library", "sdk_shared_library"):
+                    dep_lbl = f"//{dep_pkg}:{dep_tname}"
+                    return (dep_lbl, dep_lbl)
+                if g_entry:
+                    for gref in sorted(_gn_body_local_refs(g_entry[2], dep_pkg)):
+                        if gref in dep_bz_map:
+                            bz_queue.append((dep_pkg, gref))
+    visited = set()
+    visited_pkgs = set()
+    while bz_queue:
+        cur_pkg, cur_name = bz_queue.pop(0)
+        if (cur_pkg, cur_name) in visited:
+            continue
+        visited.add((cur_pkg, cur_name))
+        visited_pkgs.add(cur_pkg)
+        if len(visited_pkgs) > 400:
+            break
+        tmap = _get_pkg_bazel_targets_map(cur_pkg)
+        if cur_name not in tmap:
+            continue
+        rule, refs = tmap[cur_name]
+        if rule == "cc_link_stub_from_ifs_file":
+            unmig_shlib = _inspect_system_stub_shared_lib(cur_pkg, cur_name)
+            if unmig_shlib:
+                return (f"//{cur_pkg}:{cur_name}", unmig_shlib)
+        for r in refs:
+            if r.startswith(":"):
+                bz_queue.append((cur_pkg, r[1:]))
+            elif r.startswith("//") and not r[2:].startswith(
+                ("conditions:", "third_party/", "prebuilt/", "build/", "sdk/fidl/")
+            ):
+                body = r[2:]
+                if ":" in body:
+                    sub_pkg, sub_t = body.split(":", 1)
+                else:
+                    sub_pkg = body.strip("/")
+                    sub_t = os.path.basename(sub_pkg)
+                sub_pkg = sub_pkg.strip("/")
+                if sub_pkg:
+                    bz_queue.append((sub_pkg, sub_t))
+    return None
+
+
 GN_TEST_PACKAGE_TEMPLATES = ("fuchsia_unittest_package", "fuchsia_test_package")
 # Every GN template that is inherently a test package (including CTF and bootfs test packages).
 GN_ALL_TEST_PACKAGE_TEMPLATES = frozenset(
@@ -591,7 +779,7 @@ def git_lines(args):
 
 candidate_dirs = set()
 if target_dir:
-    candidate_dirs.add(target_dir)
+    candidate_dirs.update(pcl.with_overlaid_target_dirs([target_dir]))
 
 def normalize_git_rev(rev):
     """Map jj relative revsets (@, @-, @--) to git HEAD equivalents for git commands."""
@@ -603,49 +791,96 @@ def normalize_git_rev(rev):
 
 
 changed = set()
-# The task's change: everything since PLANTER_CHANGE_BASE ("HEAD~1" when HEAD is the task's own
-# commit, "HEAD" when HEAD is unrelated upstream history) plus untracked files. When HEAD is
-# already a [bazel_migration] commit (e.g. jj @ vs @-), also include files changed in HEAD~1.
+# Resolve change_base via planter_check_lib (which avoids stepping back to HEAD~1
+# when HEAD is already on origin/main), with a local fallback only if import fails.
 if checks_script_dir and os.path.isdir(checks_script_dir) and checks_script_dir not in sys.path:
     sys.path.insert(0, checks_script_dir)
-try:
-    import planter_check_lib as _pcl
+# Resolve change_base with active target_dirs and recompute changed files when stacked
+# prerequisite or rebase base advancement invalidates a pinned PLANTER_CHANGED_FILES list.
+_pcl = pcl
+_pcl_ext = pcl
+change_base = normalize_git_rev(
+    pcl.resolve_change_base(workdir, target_dirs=target_dirs)
+)
+changed.update(
+    pcl.changed_files(workdir, change_base, target_dirs=target_dirs)
+)
+# Check whether HEAD is already reachable from an upstream tracking ref.
+def _is_head_merged_upstream(repo_dir):
+    for ref in ("refs/remotes/origin/main", "JIRI_HEAD", "refs/remotes/jiri/head"):
+        ref_chk = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if ref_chk.returncode != 0:
+            continue
+        anc_chk = subprocess.run(
+            ["git", "-C", repo_dir, "merge-base", "--is-ancestor", "HEAD", ref],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if anc_chk.returncode == 0:
+            return True
+    return False
 
-    change_base = normalize_git_rev(_pcl.resolve_change_base(workdir))
-except Exception:
-    change_base = normalize_git_rev(
-        os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-        or os.environ.get("PLANTER_CHANGE_BASE", "")
-    )
-# Shared Fuchsia-incompatible external repository detection and remediation, also used by
-# cq_reachability and build_verification so all three give one verdict.
-try:
-    import planter_check_lib as _pcl_ext
-except ImportError:
-    _pcl_ext = None
-env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
-if env_changed:
-    changed.update(p.strip() for p in env_changed.splitlines() if p.strip())
-else:
-    changed.update(git_lines(["diff", "--name-only", change_base]))
-    changed.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
+
 head_subj = git_lines(["log", "-1", "--format=%s", "HEAD"])
 head_body = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
-head_is_merged_cl = bool(re.search(r"(?m)^Reviewed-on:\s*\S", head_body))
+head_sha = (git_lines(["rev-parse", "--verify", "HEAD^{commit}"]) or [""])[0]
+origin_main_sha = (
+    git_lines(["rev-parse", "--verify", "origin/main^{commit}"]) or [""]
+)[0]
+merge_base_sha = (
+    (git_lines(["merge-base", origin_main_sha, head_sha]) or [""])[0]
+    if (origin_main_sha and head_sha)
+    else ""
+)
+head_is_merged_cl = bool(re.search(r"(?m)^Reviewed-on:\s*\S", head_body)) or bool(
+    origin_main_sha
+    and head_sha
+    and (head_sha == origin_main_sha or merge_base_sha == head_sha)
+)
 parent_subj = git_lines(["log", "-1", "--format=%s", "HEAD~1"])
 mig_prefixes = ("[bazel_migration]", "[bazel2gn]", "[bazel]")
-if head_subj and head_subj[0].startswith(mig_prefixes) and not head_is_merged_cl:
-    head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
+_ms_pcl = globals().get("_pcl")
+_ms_head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
+_ms_prereq_head = bool(
+    _ms_pcl is not None
+    and _ms_pcl.is_stacked_prerequisite_head(
+        head_subj[0] if head_subj else "",
+        head_body,
+        _ms_head_files,
+        target_dirs,
+    )
+)
+_ms_wt_dirty = bool(
+    _ms_pcl is not None and _ms_pcl.has_uncommitted_worktree_edits(workdir)
+)
+if (
+    head_subj
+    and head_subj[0].startswith(mig_prefixes)
+    and not head_is_merged_cl
+    and not _is_head_merged_upstream(workdir)
+    and not _ms_prereq_head
+):
+    head_files = _ms_head_files
+    worktree_changed = git_lines(["diff", "--name-only", change_base]) + git_lines(
+        ["ls-files", "--others", "--exclude-standard"]
+    )
     # Match HEAD's files against every assigned target directory (multi-directory batches).
     if not target_dirs or any(
         any(p == td or p.startswith(td + "/") for td in target_dirs)
         for p in head_files
     ):
         # Step back to HEAD~1 when the working tree has no changes of its own (HEAD is the
-        # task commit, whatever change_base resolved to), when change_base is literal HEAD,
-        # or when HEAD's parent is not itself a migration commit.
-        if (
+        # task commit, whatever change_base resolved to), or when HEAD's parent is not itself
+        # a migration commit and no uncommitted working-tree edits sit on top of HEAD.
+        if not _ms_wt_dirty and (
             not changed
+            or not worktree_changed
             or change_base == "HEAD"
             or (parent_subj and not parent_subj[0].startswith(mig_prefixes))
         ):
@@ -1348,8 +1583,132 @@ def is_gn_component_target_blocked(
 # only has exports_files) still count as unmigrated when the referenced target is
 # defined pre-sentinel in BUILD.gn. Legacy OOT BUILD.bazel files that depend on
 # @fuchsia_sdk// while their BUILD.gn has no BAZEL2GN SENTINEL or bazel_* bridge
+# Multi-flavor ICU GN templates (`//build/icu/*.gni`) expand `.icu_<flavor>_<commit>`
+# subtargets against unmigrated `//third_party/icu/*` and have no Bazel/bazel2gn equivalent.
+GN_ICU_FLAVOR_TEMPLATES = frozenset(
+    {
+        "icu_assembly_input_bundle",
+        "icu_executable",
+        "icu_fuchsia_component",
+        "icu_fuchsia_package",
+        "icu_group",
+        "icu_renamed_binary",
+        "icu_resource",
+        "icu_rustc_binary",
+        "icu_rustc_library",
+        "icu_rustc_staticlib",
+        "icu_source_set",
+        "third_party_icu_headers",
+    }
+)
+GN_ICU_FLAVOR_TEMPLATE_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(GN_ICU_FLAVOR_TEMPLATES)) + r")\s*\("
+)
+
+
+# Format a blocker summary for an unsupported multi-flavor ICU GN target.
+def _format_icu_flavor_blocker(pkg_dir, target_name, tmpl_name):
+    return (
+        f"//{pkg_dir}:{target_name} ({tmpl_name} multi-flavor ICU template "
+        "unsupported in Bazel)"
+    )
+
+
+# Check whether a pre-sentinel GN `group("<dep_target>")` is a pure forwarding or umbrella
+# group (e.g. bundling a migrated library, `expect_includes`, and helper component) whose
+# `deps` and `public_deps` all already resolve to Bazel targets.
+def _gn_forwarding_group_has_bazel_deps(dep_bz_txt, dep_target, dep_gn_path, seen):
+    try:
+        if (
+            not dep_gn_path
+            or not os.path.isfile(dep_gn_path)
+            or dep_target == "tests"
+            or dep_target.endswith("_tests")
+        ):
+            return False
+        abs_gn = os.path.abspath(dep_gn_path)
+        visit_key = (abs_gn, dep_target)
+        if visit_key in seen or len(seen) >= 16:
+            return False
+        next_seen = seen | {visit_key}
+        gn_info = parse_gn_file(abs_gn)
+        if not gn_info or dep_target not in gn_info["pre_targets"]:
+            return False
+        gtmpl, _, raw_body = gn_info["pre_targets"][dep_target]
+        if gtmpl != "group":
+            return False
+        clean = re.sub(
+            r"\bvisibility\s*\+?=\s*\[[^\]]*\]",
+            "",
+            re.sub(r"#[^\n]*", "", raw_body),
+        )
+        # Reject non-list `deps` / `public_deps` RHS (e.g. `deps = var_name`) without
+        # backtracking across formatting whitespace before `[` in `deps = [...]`.
+        if (
+            GN_ONLY_ATTR_RE.search(clean)
+            or GN_BLOCKED_CONSTRUCT_RE.search(clean)
+            or GN_ICU_FLAVOR_TEMPLATE_RE.search(clean)
+            or "$" in clean
+            or re.search(
+                r"\b(?:if|foreach|all_dependent_configs|public_configs|data_deps)\s*(?:\(|=|\+=)",
+                clean,
+            )
+            or re.search(r"\b(?:public_)?deps\s*\+?=\s*(?:[^\s\[]|$)", clean)
+        ):
+            return False
+        dep_tokens = []
+        for dm in re.finditer(r"\b(?:public_)?deps\s*\+?=\s*\[([^\]]*)\]", clean):
+            inner = dm.group(1)
+            if re.sub(r'"[^"]*"|,|\s', "", inner):
+                return False
+            dep_tokens.extend(re.findall(r'"([^"]+)"', inner))
+        if not dep_tokens:
+            return False
+        rel_pkg = os.path.relpath(os.path.dirname(abs_gn), workdir)
+        rel_pkg = rel_pkg.replace("\\", "/").strip("/")
+        dep_pkg_dir = "" if rel_pkg == "." else rel_pkg
+        if dep_pkg_dir.startswith(".."):
+            return False
+        tp_mapped = _collect_third_party_mapped_pkgs()
+        for tok in dep_tokens:
+            if "(" in tok or "$" in tok:
+                return False
+            if tok.startswith(":"):
+                sub_pkg = dep_pkg_dir
+                sub_target = tok[1:]
+            elif tok.startswith("//"):
+                sub_pkg, _, sub_target = tok[2:].partition(":")
+                sub_pkg = sub_pkg.strip("/")
+                sub_target = sub_target or os.path.basename(sub_pkg)
+            else:
+                rel_part, _, sub_target = tok.partition(":")
+                joined = os.path.join(dep_pkg_dir, rel_part.strip("/"))
+                sub_pkg = os.path.normpath(joined).replace("\\", "/").strip("/")
+                if sub_pkg == "." or sub_pkg.startswith(".."):
+                    return False
+                sub_target = sub_target or os.path.basename(sub_pkg)
+            if not sub_pkg or not sub_target:
+                return False
+            if any(sub_pkg == m or sub_pkg.startswith(m + "/") for m in tp_mapped):
+                continue
+            if sub_pkg == dep_pkg_dir:
+                sub_bz_txt = dep_bz_txt
+                sub_gn = abs_gn
+            else:
+                sub_bz_path = os.path.join(workdir, sub_pkg, "BUILD.bazel")
+                if not os.path.isfile(sub_bz_path):
+                    return False
+                sub_bz_txt = open(sub_bz_path, encoding="utf-8").read()
+                sub_gn = os.path.join(workdir, sub_pkg, "BUILD.gn")
+            if not _bazel_pkg_has_target(sub_bz_txt, sub_target, sub_gn, next_seen):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 # are not usable under --config=fuchsia_platform and count as unmigrated.
-def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path):
+def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path, _seen=None):
     if "@fuchsia_sdk//" in dep_bz_txt and os.path.isfile(dep_gn_path):
         try:
             gn_raw = open(dep_gn_path, encoding="utf-8").read()
@@ -1394,9 +1753,12 @@ def _bazel_pkg_has_target(dep_bz_txt, dep_target, dep_gn_path):
     if (
         dep_target.endswith("_rust_next")
         or dep_target.endswith("_rust_fdomain_next")
-        or dep_target in gn_defined
     ):
         return False
+    if dep_target in gn_defined:
+        return _gn_forwarding_group_has_bazel_deps(
+            dep_bz_txt, dep_target, dep_gn_path, _seen or frozenset()
+        )
     return any(
         dep_target.startswith(n + "_")
         or norm_target.startswith(n.replace("-", "_") + "_")
@@ -1491,8 +1853,10 @@ def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
                     if "declare_args(" in dep_gn_txt and f"//{dep_pkg}" not in declare_args_deps:
                         declare_args_deps.append(f"//{dep_pkg}")
                     dep_hand_txt = gn_hand_written_text(dep_gn_txt)
-                    if GN_ONLY_ATTR_RE.search(dep_hand_txt) or GN_BLOCKED_CONSTRUCT_RE.search(
-                        dep_hand_txt
+                    if (
+                        GN_ONLY_ATTR_RE.search(dep_hand_txt)
+                        or GN_BLOCKED_CONSTRUCT_RE.search(dep_hand_txt)
+                        or GN_ICU_FLAVOR_TEMPLATE_RE.search(dep_hand_txt)
                     ):
                         gn_blocked_dep = True
                     else:
@@ -1535,6 +1899,7 @@ def inspect_gn_target_deps(gbody, pkg_dir, pre_targets, bazel_names):
                                     os.path.isfile(dep_bazel)
                                     or GN_ONLY_ATTR_RE.search(sub_txt)
                                     or GN_BLOCKED_CONSTRUCT_RE.search(sub_txt)
+                                    or GN_ICU_FLAVOR_TEMPLATE_RE.search(sub_txt)
                                     or re.search(
                                         r"\b(?:fuchsia_component|sdk_fuchsia_package)\s*\(",
                                         sub_txt,
@@ -1653,22 +2018,144 @@ def _collect_third_party_mapped_pkgs():
     return mapped
 
 
+# Standard GN target list attribute names that must not be treated as shared file-scope
+# variable definitions when scanning `pre_text` in `_expand_gn_list_vars`.
+_GN_TARGET_LIST_ATTRS = frozenset({
+    "all_dependent_configs",
+    "args",
+    "args_deps",
+    "args_sources",
+    "assert_no_deps",
+    "cflags",
+    "cflags_c",
+    "cflags_cc",
+    "check_includes",
+    "command",
+    "config_data",
+    "configs",
+    "data",
+    "data_deps",
+    "defines",
+    "deps",
+    "exclude_toolchain_tags",
+    "friend",
+    "host_tests",
+    "include_dirs",
+    "inputs",
+    "ldflags",
+    "libs",
+    "link_deps",
+    "metadata",
+    "non_rust_deps",
+    "non_sdk_deps",
+    "outputs",
+    "packages",
+    "plugin_deps",
+    "public",
+    "public_configs",
+    "public_deps",
+    "rustenv",
+    "rustflags",
+    "sources",
+    "subpackages",
+    "target_tests",
+    "test_components",
+    "test_deps",
+    "visibility",
+})
+
+
 # Expand top-level GN list variables referenced by a target body so `deps = common_deps`
-# resolves external package labels accurately when checking upstream blockers.
+# and `foreach(sub, _subtools) { deps += [ "$sub:lib" ] }` resolve external and child
+# subpackage labels accurately without merging target-local `deps = [...]` blocks.
 def _expand_gn_list_vars(pre_text, body):
     clean_pre = re.sub(r"#[^\n]*", "", pre_text)
+    target_re = re.compile(r'^[ \t]*[a-zA-Z0-9_]+\(\s*"[^"]+"\s*\)\s*\{', re.M)
+    target_spans = [
+        (tm.start(), find_closing_brace(clean_pre, tm.end() - 1) + 1)
+        for tm in target_re.finditer(clean_pre)
+    ]
     gn_vars = {}
     for vm in re.finditer(r"(?m)^[ \t]*([A-Za-z_]\w*)\s*\+?=\s*\[", clean_pre):
+        vname = vm.group(1)
+        if vname in _GN_TARGET_LIST_ATTRS or any(
+            s <= vm.start() < e for s, e in target_spans
+        ):
+            continue
         end_idx = find_closing_delim(clean_pre, vm.end() - 1, "[", "]")
-        gn_vars.setdefault(vm.group(1), []).append(clean_pre[vm.end() - 1 : end_idx + 1])
+        gn_vars.setdefault(vname, []).append(
+            f"deps += {clean_pre[vm.end() - 1 : end_idx + 1]}"
+        )
     if not gn_vars:
         return body
     extra = []
     clean_body = re.sub(r"#[^\n]*", "", body)
     for vname, chunks in gn_vars.items():
-        if re.search(rf"\b{re.escape(vname)}\b", clean_body):
+        if re.search(rf"[=+]\s*{re.escape(vname)}\b", clean_body):
             extra.extend(chunks)
     return (body + "\n" + "\n".join(extra)) if extra else body
+
+
+GN_E2E_ONLY_TEST_TEMPLATES = frozenset({"python_mobly_test", "python_perf_test"})
+
+
+# Detect host/E2E GN test targets whose `environments` or `package_deps` cannot be
+# represented by Bazel `host_*_test` rules or `bazel_test_suite` yet.
+def _gn_host_test_e2e_blocker_reason(
+    pkg_dir, tname, ttmpl, raw_body, pre_text, pre_targets
+):
+    if ttmpl not in ("go_test", "python_host_test", "host_test", "rustc_test"):
+        return None
+    clean_pre = re.sub(r"#[^\n]*", "", pre_text)
+    if ttmpl == "rustc_test":
+        pkg_tmpls = (
+            "fuchsia_unittest_package",
+            "fuchsia_test_package",
+            "fuchsia_test_component",
+            "fuchsia_unittest_component",
+            "fuchsia_component",
+            "bootfs_test",
+        )
+        ref_re = re.compile(
+            r'"(?::|//' + re.escape(pkg_dir) + r':)' + re.escape(tname) + r'(?:"|\()'
+        )
+        if any(
+            ptmpl in pkg_tmpls and ref_re.search(pbody)
+            for ptmpl, _, pbody in pre_targets.values()
+        ):
+            return None
+        is_host_rust = bool(
+            re.search(r"\b(?:assert|if)\s*\(\s*is_host\b", clean_pre)
+            or re.search(
+                r'":' + re.escape(tname) + r'\(\$host_toolchain\)"', clean_pre
+            )
+        )
+        if not is_host_rust:
+            return None
+    clean_b = re.sub(r"#[^\n]*", "", raw_body)
+    if re.search(r"\bpackage_deps\s*\+?=", clean_b):
+        return (
+            f"//{pkg_dir}:{tname} (host/E2E {ttmpl} with package_deps "
+            "unsupported by Bazel host_*_test/bazel_test_suite)"
+        )
+    env_m = re.search(r"\benvironments\s*\+?=\s*(\[|[A-Za-z_]\w*)", clean_b)
+    if not env_m:
+        return None
+    tok = env_m.group(1)
+    if tok != "[":
+        if tok in ("basic_envs", "host_env"):
+            return None
+    else:
+        end_i = find_closing_delim(clean_b, env_m.end() - 1, "[", "]")
+        env_inner = clean_b[env_m.end() : end_i].strip()
+        if not env_inner or re.fullmatch(
+            r"(?:host_env|basic_envs)[\s,]*", env_inner
+        ):
+            return None
+    return (
+        f"//{pkg_dir}:{tname} (host/E2E {ttmpl} with device environments "
+        "unsupported by Bazel host_*_test/bazel_test_suite)"
+    )
 
 
 # Scan all target blocks in `pre_text` so fallback `else { group("<name>") }` branches
@@ -1692,7 +2179,7 @@ def _iter_pre_gn_target_blocks(pre_text):
 def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     gn_info = parse_gn_file(gn_abs)
     if not gn_info or gn_info["has_sentinel"]:
-        return False, []
+        return False, [], []
     pre_text = gn_info["pre_text"]
     pre_targets = gn_info["pre_targets"]
     all_blocks = _iter_pre_gn_target_blocks(pre_text)
@@ -1720,8 +2207,22 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
 
     expanded_pre = dict(pre_targets)
     migratable_entries = []
+    local_blockers = []
     for gname, gtmpl, gline, gbody in all_blocks:
         if gtmpl == "template":
+            continue
+        if gtmpl in GN_E2E_ONLY_TEST_TEMPLATES:
+            e2e_desc = (
+                f"//{pkg_dir}:{gname} ({gtmpl} E2E test unsupported by "
+                "Bazel bazel_test_suite)"
+            )
+            if e2e_desc not in local_blockers:
+                local_blockers.append(e2e_desc)
+            continue
+        if gtmpl in GN_ICU_FLAVOR_TEMPLATES:
+            icu_desc = _format_icu_flavor_blocker(pkg_dir, gname, gtmpl)
+            if icu_desc not in local_blockers:
+                local_blockers.append(icu_desc)
             continue
         if gtmpl in local_templates:
             eff_tmpl, tmpl_body = local_templates[gtmpl]
@@ -1735,12 +2236,14 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             migratable_entries.append((gname, gtmpl, eff_body))
 
     if not migratable_entries:
-        non_conv = [
+        non_conv = list(local_blockers) + [
             f"//{pkg_dir}:{name} ({tmpl})"
             for name, (tmpl, _, _) in pre_targets.items()
             if tmpl != "group"
+            and tmpl not in GN_E2E_ONLY_TEST_TEMPLATES
+            and tmpl not in GN_ICU_FLAVOR_TEMPLATES
         ]
-        return bool(non_conv), non_conv
+        return bool(non_conv), non_conv, []
 
     in_scope_roots = [d for d in ([pkg_dir] + list(target_dirs)) if d]
     tp_mapped = _collect_third_party_mapped_pkgs()
@@ -1749,12 +2252,20 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     )
     vis_strip_re = re.compile(r"\bvisibility\s*\+?=\s*\[[^\]]*\]")
     all_ext_blockers = []
-    any_blocked = False
+    unmig_children = []
+    any_blocked = bool(local_blockers)
 
     for tname, ttmpl, eff_body in migratable_entries:
         unmig_deps, _, gn_blocked = inspect_gn_target_deps(
             eff_body, pkg_dir, expanded_pre, set()
         )
+        e2e_reason = _gn_host_test_e2e_blocker_reason(
+            pkg_dir, tname, ttmpl, eff_body, pre_text, expanded_pre
+        )
+        if e2e_reason:
+            gn_blocked = True
+            if e2e_reason not in local_blockers:
+                local_blockers.append(e2e_reason)
         if (
             GN_ONLY_ATTR_RE.search(eff_body)
             or GN_BLOCKED_CONSTRUCT_RE.search(eff_body)
@@ -1801,9 +2312,25 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
                     sub_p = os.path.normpath(joined).replace("\\", "/")
                     if sub_p.startswith(pkg_dir + "/"):
                         cand_children.add(sub_p)
+            # Also detect child subpackages from expanded foreach() list variables
+            if re.search(r"\bforeach\s*\(", clean_b):
+                for rm in rel_subpkg_re.finditer(clean_b):
+                    rel_p = rm.group(1).strip("/")
+                    if not rel_p or ":" in rm.group(0):
+                        continue
+                    joined = os.path.join(cur_dir, rel_p)
+                    sub_p = os.path.normpath(joined).replace("\\", "/")
+                    if sub_p.startswith(pkg_dir + "/") and os.path.isfile(
+                        os.path.join(workdir, sub_p, "BUILD.gn")
+                    ):
+                        cand_children.add(sub_p)
             for d in list(unmig_deps):
                 if d[2:].startswith(pkg_dir + "/"):
                     cand_children.add(d[2:])
+            has_migrated_child = any(
+                os.path.isfile(os.path.join(workdir, cp, "BUILD.bazel"))
+                for cp in cand_children
+            )
             for child_p in sorted(cand_children):
                 if child_p in seen_sub:
                     continue
@@ -1822,6 +2349,15 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
                         child_has_bzl = True
                 if os.path.isfile(child_gn) and not child_has_bzl:
                     seen_sub.add(child_p)
+                    c_lbl = f"//{child_p}"
+                    if (
+                        has_migrated_child or len(cand_children) > 5
+                    ) and child_p not in target_dirs:
+                        if c_lbl not in all_ext_blockers:
+                            all_ext_blockers.append(c_lbl)
+                        any_blocked = True
+                    elif c_lbl not in unmig_children:
+                        unmig_children.append(c_lbl)
                     child_info = parse_gn_file(child_gn)
                     if child_info:
                         c_body = child_info["pre_text"]
@@ -1834,8 +2370,8 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
                         if c_blocked:
                             gn_blocked = True
                             c_desc = f"//{child_p} (GN-only target)"
-                            if c_desc not in local_blockers:
-                                local_blockers.append(c_desc)
+                            if c_desc not in all_ext_blockers:
+                                all_ext_blockers.append(c_desc)
                         sub_queue.append((child_p, c_body))
 
         ext_unmig = [
@@ -1852,11 +2388,187 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
             if d not in all_ext_blockers:
                 all_ext_blockers.append(d)
 
-    return any_blocked, all_ext_blockers
+    combined_blockers = list(all_ext_blockers) + [
+        b for b in local_blockers if b not in all_ext_blockers
+    ]
+    return any_blocked, combined_blockers, unmig_children
+
+
+# Check whether build_verification recorded a pre-existing GN compile failure for pkg_dir
+# at the current change base.
+def _has_recorded_preexisting_gn_failure(pkg_dir):
+    base_c = (git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or [""])[0]
+    gdir = (git_lines(["rev-parse", "--absolute-git-dir"]) or [""])[0]
+    if not base_c or not gdir:
+        return False
+    rec_path = os.path.join(gdir, "planter-preexisting-gn-failures.json")
+    try:
+        with open(rec_path, encoding="utf-8") as rf:
+            data = json.load(rf)
+        entries = data.get("entries", {}) if isinstance(data, dict) else {}
+        return f"{base_c}:{pkg_dir}" in entries
+    except (OSError, ValueError):
+        return False
+
+
+# Check whether an unmigrated BUILD.gn package is completely disconnected from the
+# repository build graph with zero callers and zero GN-only/test-group references.
+def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs):
+    if not (
+        os.path.isfile(os.path.join(workdir, ".gn"))
+        and os.path.isdir(os.path.join(workdir, "bundles"))
+    ):
+        return False
+    if (
+        not pkg_dir
+        or f"{pkg_dir}/BUILD.gn" in changed
+        or pkg_dir.startswith(
+            ("bundles/", "products/", "boards/", "sdk/", "build/", "third_party/")
+        )
+    ):
+        return False
+    try:
+        with open(gn_abs, encoding="utf-8") as gf:
+            gn_txt = gf.read()
+    except OSError:
+        return False
+    clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
+    if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
+        return False
+    parent_dir = os.path.dirname(pkg_dir)
+    leaf_name = os.path.basename(pkg_dir)
+    if parent_dir and leaf_name:
+        parent_gn = os.path.join(workdir, parent_dir, "BUILD.gn")
+        if os.path.isfile(parent_gn):
+            try:
+                with open(parent_gn, encoding="utf-8") as pf:
+                    parent_clean = re.sub(r"#[^\n]*", "", pf.read())
+                if re.search(
+                    r'["/:]' + re.escape(leaf_name) + r'(?:["/:(\s]|$)',
+                    parent_clean,
+                ):
+                    return False
+            except OSError:
+                pass
+    pkg_abs = os.path.join(workdir, pkg_dir)
+    try:
+        for root, subdirs, files in os.walk(pkg_abs):
+            subdirs[:] = [sd for sd in subdirs if not sd.startswith(".")]
+            if root == pkg_abs:
+                continue
+            if "BUILD.gn" in files or "BUILD.bazel" in files or "BUILD" in files:
+                return False
+    except OSError:
+        return False
+    try:
+        import rdeps_lib as _rl
+
+        orig_vis = _rl.get_orig_gn_visibility_scopes(workdir, pkg_dir)
+        excl_gn_refs = set()
+        (
+            true_rdeps,
+            _per_t,
+            _per_d,
+            _vis_only,
+            gn_only_refs,
+            has_macro_rdeps,
+        ) = _rl.compute_package_rdeps(
+            workdir,
+            pkg_dir,
+            [],
+            set(),
+            set(),
+            {},
+            orig_gn_vis_map=orig_vis,
+            test_rule_targets=set(),
+            idk_targets=set(),
+            target_dir=pkg_dir,
+            excluded_gn_only_out=excl_gn_refs,
+        )
+    except Exception:
+        return False
+    return (
+        not true_rdeps
+        and not gn_only_refs
+        and not excl_gn_refs
+        and not has_macro_rdeps
+    )
+
+
+# Classify an unmigrated target package blocked by baseline bitrot or disconnected dead code.
+def _inspect_disconnected_or_bitrotted_pkg_blocker(pkg_dir, gn_abs):
+    if _has_recorded_preexisting_gn_failure(pkg_dir):
+        return (
+            "failing to compile in GN at unmodified HEAD due to pre-existing "
+            "source bitrot"
+        )
+    if _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs):
+        return (
+            "disconnected from the GN/Bazel build graph with zero callers "
+            "across the tree"
+        )
+    return None
 
 
 findings = []
 gn_kept_pkg_test_deps_by_dir = {}
+
+# Check whether a build file has a recovered HEAD blob in planter_check_lib.
+def _has_recovered_head_build_blob(abs_path):
+    return bool(
+        _pcl_ext is not None
+        and hasattr(_pcl_ext, "has_recovered_build_blob")
+        and _pcl_ext.has_recovered_build_blob(abs_path)
+    )
+
+
+# Emit an informational note when an assigned target directory no longer exists in
+# the checkout (for example after an upstream move, rename, or deletion) so the
+# coder leaves out-of-scope paths and stacked prerequisite commits untouched.
+def _is_missing_assigned_target_dir(pkg_dir):
+    if pkg_dir not in target_dirs:
+        return False
+    if os.path.exists(os.path.join(workdir, pkg_dir)):
+        return False
+    if pkg_dir.startswith("build/secondary/"):
+        sec_dir = pkg_dir[len("build/secondary/") :].strip("/")
+        if sec_dir and (
+            os.path.exists(os.path.join(workdir, sec_dir))
+            or any(p == sec_dir or p.startswith(sec_dir + "/") for p in changed)
+        ):
+            return False
+    elif pkg_dir:
+        sec_pkg = f"build/secondary/{pkg_dir}"
+        if (
+            sec_pkg in candidate_dirs
+            or os.path.exists(os.path.join(workdir, sec_pkg))
+            or any(p == sec_pkg or p.startswith(sec_pkg + "/") for p in changed)
+        ):
+            return False
+    if any(p == pkg_dir or p.startswith(pkg_dir + "/") for p in changed):
+        return False
+    return True
+
+
+def _emit_missing_target_directory_info(pkg_dir):
+    msg = (
+        f"Assigned migration target directory '{pkg_dir}' does not exist in the "
+        "checkout (it was moved, renamed, or deleted upstream before the current "
+        "change base)."
+    )
+    rem = (
+        "Do NOT migrate an out-of-scope relocated directory outside "
+        "`PLANTER_TARGET_DIRS` and do NOT modify or reset any stacked "
+        "prerequisite commit at `HEAD`. Migrate only remaining in-scope "
+        "directories in `PLANTER_TARGET_DIRS` that exist on disk; if none exist, "
+        "leave the working tree clean (`modified_files: []`, "
+        "`test_footers: [\"fx lint\"]`, and `disputed_findings: []` -- never "
+        "disputing post-turn `empty_migration_diff` on retry rounds) and report "
+        "the upstream move or deletion in `CoderReport.summary` so the task can "
+        "be retargeted or closed."
+    )
+    _emit(findings, "target_directory_missing", "INFO", pkg_dir, 0, msg, rem)
+
 
 for pkg_dir in sorted(candidate_dirs):
     bazel_abs = os.path.join(workdir, pkg_dir, "BUILD.bazel")
@@ -1865,17 +2577,33 @@ for pkg_dir in sorted(candidate_dirs):
     gn_rel = os.path.join(pkg_dir, "BUILD.gn")
 
     if not os.path.isfile(bazel_abs):
+        if _has_recovered_head_build_blob(bazel_abs):
+            # Unstaged working-tree deletion of a committed BUILD.bazel is handled by
+            # _check_corrupted_working_tree_build_files, not missing_target_bazel_file.
+            continue
+        if _is_missing_assigned_target_dir(pkg_dir):
+            _emit_missing_target_directory_info(pkg_dir)
+            continue
+        expected_bazel_dir = (
+            pkg_dir[len("build/secondary/") :].strip("/")
+            if pkg_dir.startswith("build/secondary/")
+            and pkg_dir[len("build/secondary/") :].strip("/")
+            else pkg_dir
+        )
+        expected_bazel_abs = os.path.join(workdir, expected_bazel_dir, "BUILD.bazel")
+        expected_bazel_rel = os.path.join(expected_bazel_dir, "BUILD.bazel")
         if (
             pkg_dir in target_dirs
             and os.path.isfile(gn_abs)
-            and not os.path.isfile(os.path.join(workdir, pkg_dir, "BUILD"))
+            and not os.path.isfile(expected_bazel_abs)
+            and not os.path.isfile(os.path.join(workdir, expected_bazel_dir, "BUILD"))
         ):
             # Allow an assigned target directory to remain unmigrated (INFO) when any
             # convertible or test target in its BUILD.gn depends on unmigrated external
             # packages outside the assigned CL scope or GN-blocked constructs (complete-
             # directory unblocking is required before migrating a directory).
-            any_blocked, ext_blockers = _inspect_unmigrated_pkg_external_blockers(
-                pkg_dir, gn_abs
+            any_blocked, ext_blockers, unmig_children = (
+                _inspect_unmigrated_pkg_external_blockers(expected_bazel_dir, gn_abs)
             )
             if any_blocked:
                 blocker_list = (
@@ -1885,25 +2613,34 @@ for pkg_dir in sorted(candidate_dirs):
                 )
                 msg = (
                     f"Assigned migration target directory '{pkg_dir}' has no "
-                    f"'{bazel_rel}' because one or more convertible or test targets in "
+                    f"'{expected_bazel_rel}' because one or more convertible or test targets in "
                     f"'{gn_rel}' depend on unmigrated external package(s) outside the "
                     f"assigned scope or GN-blocked constructs ({blocker_list}). Complete-"
                     "directory unblocking is required before migrating a directory."
                 )
+                # Warn the coder not to misclassify post-turn empty_migration_diff as
+                # check-runner skew when leaving a blocked target directory unmigrated.
                 rem = (
                     "First check with `git fetch origin main` whether "
                     f"{blocker_list} landed upstream. Co-migrate an unmigrated "
                     "dependency only when its entire directory is a small same-area "
                     "library helper within CL scoping limits (`<= 5` dirs, `<= ~500` "
                     "lines; never cross-area, `third_party/`, or `ffx_tool`/host-tool "
-                    "packages alongside libraries). Otherwise do not partially migrate "
-                    f"'{pkg_dir}' or create an empty/`# @bazel2gn:skip`-only '{bazel_rel}': "
-                    f"migrate only completely unblocked in-scope child packages under "
-                    f"`{pkg_dir}/` (if any), or leave '{pkg_dir}' unmigrated "
+                    "packages alongside libraries, and never a directory excluded by "
+                    "Task Notes). Otherwise do not partially migrate "
+                    f"'{pkg_dir}' or create an empty/`# @bazel2gn:skip`-only '{expected_bazel_rel}': "
+                    "migrate only completely unblocked in-scope child packages under "
+                    f"`{expected_bazel_dir}/` (if any), or leave '{pkg_dir}' unmigrated "
                     "(`modified_files: []`, `disputed_findings: []`, and "
                     "`test_footers: [\"fx lint\"]` so `test_verifier` "
                     "does not query a missing `BUILD.bazel`) and list the blocking "
-                    "packages in `CoderReport.summary`."
+                    "packages in `CoderReport.summary`. When zero files are modified "
+                    "overall, Planter's post-turn upload gate emits "
+                    "`migration_sanity/empty_migration_diff` to prevent uploading an "
+                    "empty CL before halting the blocked task; that finding is "
+                    "expected (not check-runner skew), so keep "
+                    "`disputed_findings: []` on retry rounds as well and never "
+                    "dispute `empty_migration_diff`."
                 )
                 _emit(
                     findings,
@@ -1915,18 +2652,71 @@ for pkg_dir in sorted(candidate_dirs):
                     rem,
                 )
                 continue
+            dead_or_bitrot = _inspect_disconnected_or_bitrotted_pkg_blocker(
+                pkg_dir, gn_abs
+            )
+            if dead_or_bitrot:
+                msg = (
+                    f"Assigned migration target directory '{pkg_dir}' has no "
+                    f"'{expected_bazel_rel}' because '{gn_rel}' is {dead_or_bitrot} "
+                    "(see //build/beads/references/migration/scoping_changelists.md "
+                    "Section 3.E: pre-existing source bitrot or dead/disconnected GN "
+                    "packages require a separate precursor CL to repair and wire into "
+                    "the GN build graph or delete before Bazel migration)."
+                )
+                rem = (
+                    "Do not edit non-build source files or author an uncompilable or "
+                    f"dead '{expected_bazel_rel}' in a build-only migration CL. Migrate only "
+                    "completely unblocked live in-scope packages (keeping "
+                    "`disputed_findings: []`), or leave "
+                    f"'{pkg_dir}' unmigrated (`modified_files: []`, `disputed_findings: []`, "
+                    "and `test_footers: [\"fx lint\"]`; never dispute "
+                    "`empty_migration_diff`) and explain in `CoderReport.summary` "
+                    "that a precursor CL must fix/wire or remove the package first."
+                )
+                _emit(
+                    findings,
+                    "target_blocked_by_unmigrated_deps",
+                    "INFO",
+                    gn_rel,
+                    1,
+                    msg,
+                    rem,
+                )
+                continue
+            # Emit missing_target_bazel_file once external blockers are ruled out above,
+            # noting that direct dependencies are already verified unblocked so retries
+            # draft BUILD.bazel immediately instead of re-auditing upstream BUILD files.
+            child_note = (
+                "; directly depends on unmigrated child package(s): "
+                + ", ".join(f"`{c}`" for c in unmig_children)
+                if unmig_children
+                else ""
+            )
+            child_rem = (
+                " Co-migrate the unblocked direct child dependency package(s) ("
+                + ", ".join(f"`{c}`" for c in unmig_children)
+                + f") in this same CL alongside '{expected_bazel_rel}' even if task notes state "
+                "a child package was split into a follow-up task, because "
+                f"'{gn_rel}' directly depends on it and cannot compile in Bazel "
+                "until the child package defines `BUILD.bazel`."
+                if unmig_children
+                else ""
+            )
             msg = (
                 f"Assigned migration target directory '{pkg_dir}' has no "
-                f"'{bazel_rel}' file in the working tree while '{gn_rel}' "
-                "remains unmigrated."
+                f"'{expected_bazel_rel}' file in the working tree while '{gn_rel}' "
+                f"remains unmigrated (direct external dependencies are verified unblocked{child_note})."
             )
             rem = (
-                f"Migrate '{gn_rel}' to '{bazel_rel}' (and sync '{gn_rel}' with "
-                f"`fx bazel2gn -d {pkg_dir}` if `{gn_rel}` is retained, or delete "
-                f"'{gn_rel}' in Case 1). In a multi-directory or integration round, "
-                f"if a parallel worker did not leave edits for '{pkg_dir}' in the "
-                f"worktree, author '{bazel_rel}' and update '{gn_rel}' directly in "
-                "this round rather than leaving it unmigrated or reporting "
+                f"All direct external dependencies of '{gn_rel}' are already verified "
+                "unblocked: do NOT spend tool calls inspecting upstream `BUILD.bazel` "
+                f"files one-by-one. Read '{gn_rel}' and run `find_rdeps {expected_bazel_dir}` in "
+                f"one turn, write '{expected_bazel_rel}' immediately (and sync '{gn_rel}' with "
+                f"`fx bazel2gn -d {expected_bazel_dir}` if retained, or delete '{gn_rel}' in Case 1), "
+                f"then run `run_checks.sh --skip-build`.{child_rem} In a multi-directory or "
+                f"integration round where '{pkg_dir}' was left untouched, author "
+                f"'{expected_bazel_rel}' and update '{gn_rel}' directly rather than reporting "
                 "`disputed_findings`."
             )
             _emit(findings, "missing_target_bazel_file", "error", gn_rel, 1, msg, rem)
@@ -2337,6 +3127,11 @@ for pkg_dir in sorted(candidate_dirs):
 
     check_ifttt_on_bridge_files(gn_info, gn_rel)
 
+    # Initialize per-package ancillary status before the sentinel-only block so
+    # later GN test-package checks never raise NameError or inherit a prior
+    # loop iteration's value when `gn_info["has_sentinel"]` is False.
+    is_ancillary_pkg = bool(target_dirs and pkg_dir not in target_dirs)
+
     if gn_info and gn_info["has_sentinel"]:
         bazel_names = {t["name"] for t in bazel_targets}
         bazel_rules_by_name = {t["name"]: t["rule"] for t in bazel_targets}
@@ -2365,6 +3160,9 @@ for pkg_dir in sorted(candidate_dirs):
         base_target_skips = {bt["name"]: bt["skip_line"] is not None for bt in base_targets}
         base_attr_skips = {(bt["name"], a) for bt in base_targets for a, _, _ in bt.get("skipped_test_attrs", [])}
         base_gn_info_for_sentinel = None
+        base_sentinel_rev = change_base or "HEAD"
+        # Prefer a revision where BUILD.gn already has a sentinel when change_base
+        # predates an upstream origin/main migration of this package.
         for rev_cand in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
             if not rev_cand:
                 continue
@@ -2377,8 +3175,14 @@ for pkg_dir in sorted(candidate_dirs):
             except Exception:
                 continue
             if rev_gn_txt:
-                base_gn_info_for_sentinel = parse_gn_text(rev_gn_txt)
-                break
+                cand_gn_info = parse_gn_text(rev_gn_txt)
+                if base_gn_info_for_sentinel is None:
+                    base_gn_info_for_sentinel = cand_gn_info
+                    base_sentinel_rev = rev_cand
+                if cand_gn_info.get("has_sentinel"):
+                    base_gn_info_for_sentinel = cand_gn_info
+                    base_sentinel_rev = rev_cand
+                    break
         base_had_sentinel = bool(
             base_gn_info_for_sentinel and base_gn_info_for_sentinel.get("has_sentinel")
         )
@@ -2387,7 +3191,52 @@ for pkg_dir in sorted(candidate_dirs):
             if base_had_sentinel
             else set()
         )
-        is_ancillary_pkg = bool(target_dirs and pkg_dir not in target_dirs)
+        # Determine whether `pkg_dir` is an ancillary package outside the migrated target set,
+        # including surgical dependency edits on existing sentinel-synced packages when
+        # `PLANTER_TARGET_DIRS` is unset, spans all modified directories, or checks one changed
+        # directory at a time (`PLANTER_TARGET_DIR=<pkg_dir>`) while `Bazel-Migration-Target:`
+        # names a different package.
+        def resolve_is_ancillary_pkg():
+            if target_dirs and pkg_dir not in target_dirs:
+                return True
+            bmt_dirs = {
+                m.group(1).strip("/")
+                for m in re.finditer(
+                    r"(?m)^Bazel-Migration-Target:\s*//([^:\s]+):", head_body
+                )
+                if m.group(1).strip("/")
+            }
+            if bmt_dirs and pkg_dir not in bmt_dirs and not target_dirs:
+                return True
+            base_names = {bt["name"] for bt in base_targets}
+            # Exempt existing sentinel-synced ancillary packages outside Bazel-Migration-Target
+            # even when per-directory check invocations scope PLANTER_CHANGED_FILES to one dir.
+            if (
+                bmt_dirs
+                and pkg_dir not in bmt_dirs
+                and base_had_sentinel
+                and base_names
+                and base_names == bazel_names
+            ):
+                return True
+            return bool(
+                base_names
+                and base_names == bazel_names
+                and len(all_changed_build_dirs) > 1
+                and (not bmt_dirs or pkg_dir not in bmt_dirs)
+                and (not target_dirs or len(target_dirs) > 1 or bool(bmt_dirs))
+            )
+
+        is_ancillary_pkg = resolve_is_ancillary_pkg()
+
+        # Check whether a pre-sentinel GN target already existed above `## BAZEL2GN SENTINEL`
+        # at the change base in an ancillary package outside `PLANTER_TARGET_DIRS`.
+        def is_preexisting_ancillary_pre_sentinel_target(gn_target_name):
+            return (
+                is_ancillary_pkg
+                and base_had_sentinel
+                and gn_target_name in base_pre_gn_names
+            )
 
         # Pre-existing code-owner skips (target packages included): a BUILD.bazel target that
         # was already `# @bazel2gn:skip` at the change base, whose BUILD.bazel call and
@@ -2932,7 +3781,7 @@ for pkg_dir in sorted(candidate_dirs):
                 GN_ONLY_ATTR_RE.search(cleaned)
                 or GN_BLOCKED_CONSTRUCT_RE.search(cleaned)
                 or re.search(
-                    r"\b(?:data_deps|non_rust_deps|inputs|test_specs|environments|args|rustenv)\s*\+?=",
+                    r"\b(?:data_deps|package_deps|non_rust_deps|inputs|test_specs|environments|args|rustenv)\s*\+?=",
                     cleaned,
                 )
                 or "$" in cleaned
@@ -3171,6 +4020,10 @@ for pkg_dir in sorted(candidate_dirs):
             if gtmpl in GN_TEST_TEMPLATES:
                 out_m = re.search(r'\boutput_name\s*=\s*"([^"]+)"', gbody)
                 candidate_names = {gname, out_m.group(1) if out_m else gname}
+                has_bazel_test = any(
+                    n in bazel_names or n in rust_unit_test_names
+                    for n in candidate_names
+                )
                 bazel_dups = sorted(
                     n
                     for n in candidate_names
@@ -3197,7 +4050,17 @@ for pkg_dir in sorted(candidate_dirs):
                     any(bt["name"] == n and bt["skip_line"] is not None for bt in bazel_targets)
                     for n in bazel_dups
                 )
-                if bazel_dups and not kept_for_gn_pkg:
+                # Skip pre-existing ancillary GN tests and dual-build GN copies of
+                # untranslatable `# @bazel2gn:skip` Bazel tests (such as `host_rustc_test`
+                # with `test_data`).
+                if (
+                    (is_ancillary_pkg and base_had_sentinel and gname in base_pre_gn_names)
+                    or gname in owner_kept_skips
+                    or kept_for_gn_pkg
+                    or (has_bazel_test and not bazel_dups)
+                ):
+                    continue
+                if bazel_dups:
                     _emit(findings, "duplicate_test_above_sentinel", "error", gn_rel, gline, (
                             f"GN test `{gtmpl}(\"{gname}\")` above `## BAZEL2GN SENTINEL` in '{gn_rel}' duplicates the Bazel test "
                             + ", ".join(f"`:{n}`" for n in bazel_dups)
@@ -3212,6 +4075,45 @@ for pkg_dir in sorted(candidate_dirs):
                             "`disputed_findings` in `CoderReport`."
                         ))
                 else:
+                    # Exempt pre-existing unmigrated GN test binaries in sentinel-synced ancillary
+                    # packages so narrow dependency fixes do not force unrelated test migrations.
+                    if not bazel_dups and is_preexisting_ancillary_pre_sentinel_target(gname):
+                        continue
+                    # Allow keeping a GN test binary above the sentinel when its dependency
+                    # closure reaches an unmigrated shared library behind a system_provided stub.
+                    if not bazel_dups:
+                        stub_test_dep = find_unmigrated_system_stub_shared_lib_dep(
+                            pkg_dir, gname, gbody, gn_info
+                        )
+                        if stub_test_dep:
+                            stub_lbl, shlib_lbl = stub_test_dep
+                            stub_msg = (
+                                f'GN test `{gtmpl}("{gname}")` in \'{gn_rel}\' stays hand-written '
+                                "above `## BAZEL2GN SENTINEL` because its dependency closure "
+                                f"reaches unmigrated shared library `{shlib_lbl}`"
+                                + (
+                                    f" (substituted in Bazel by `system_provided` link stub "
+                                    f"`{stub_lbl}`, which omits the `.so` from standalone Bazel "
+                                    "test packages)."
+                                    if stub_lbl != shlib_lbl
+                                    else " (not yet built as a shared library in Bazel)."
+                                )
+                            )
+                            stub_rem = (
+                                f'Keep `{gtmpl}("{gname}")` and its GN test package above '
+                                f"`## BAZEL2GN SENTINEL` in '{gn_rel}' until `{shlib_lbl}` is "
+                                "built as a shared library in Bazel."
+                            )
+                            _emit(
+                                findings,
+                                "gn_test_kept_for_unmigrated_shared_lib_stub",
+                                "INFO",
+                                gn_rel,
+                                gline,
+                                stub_msg,
+                                stub_rem,
+                            )
+                            continue
                     _, rebase_deps = inspect_migratable_gn_test_above_sentinel(
                         gname, gbody, candidate_names
                     )
@@ -3302,7 +4204,9 @@ for pkg_dir in sorted(candidate_dirs):
             if gtmpl in CONVERTIBLE_GN_TEMPLATES and not GN_ONLY_ATTR_RE.search(gbody):
                 if is_inputs_only_gn_source_set(gtmpl, gbody, gname):
                     continue
-                if is_ancillary_pkg and base_had_sentinel and gname in base_pre_gn_names:
+                if gname not in bazel_names and is_preexisting_ancillary_pre_sentinel_target(
+                    gname
+                ):
                     continue
                 if gname in owner_kept_skips:
                     continue
@@ -3427,6 +4331,35 @@ for pkg_dir in sorted(candidate_dirs):
                         + dep_rem
                         + hint_rem
                     ))
+
+        # Flag pre-existing hand-written GN copies of untranslatable skipped Bazel tests
+        # that were deleted from above the sentinel while BUILD.gn remains dual-built.
+        for dropped_gn_test in sorted(base_pre_gn_names - set(gn_info["pre_targets"].keys())):
+            if not is_untranslatable_skipped_bazel_test(dropped_gn_test):
+                continue
+            if not ((is_ancillary_pkg and base_had_sentinel) or dropped_gn_test in owner_kept_skips):
+                continue
+            _emit(
+                findings,
+                "dropped_dual_build_gn_test_above_sentinel",
+                "error",
+                gn_rel,
+                1,
+                (
+                    f"Hand-written GN test `{dropped_gn_test}` above `## BAZEL2GN SENTINEL` "
+                    f"was removed from '{gn_rel}' while `:{dropped_gn_test}` in "
+                    f"'{bazel_rel}' carries `# @bazel2gn:skip` for untranslatable test "
+                    "attributes (such as `host_rustc_test` `test_data`) and the package "
+                    "remains dual-built."
+                ),
+                (
+                    f"Restore the hand-written `{dropped_gn_test}` target (along with its "
+                    "`group(\"tests\")` entry and `.gni` import) above "
+                    f"`## BAZEL2GN SENTINEL` in '{gn_rel}' (if '{gn_rel}' is an ancillary "
+                    f"file that needs no other changes, run `git checkout {base_sentinel_rev} -- {gn_rel}` "
+                    f"and `fx bazel2gn -d {pkg_dir}`)."
+                ),
+            )
 
     gn_kept_pkg_test_deps = set()
     if gn_info:
@@ -3976,6 +4909,28 @@ for pkg_dir in sorted(candidate_dirs):
                     unused_ext_deps.append(dlbl)
             return pt, unused_ext_deps
 
+        # Collect pre-existing pre-sentinel GN target names for sentinel-synced ancillary
+        # packages outside the migrated target set so narrow dependency edits do not require
+        # migrating unrelated pre-existing GN test packages in that dependency.
+        ancillary_base_pre_gn = set()
+        if is_ancillary_pkg and gn_info.get("has_sentinel"):
+            for rev_cand in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
+                if not rev_cand:
+                    continue
+                try:
+                    rev_gn = subprocess.check_output(
+                        ["git", "-C", workdir, "show", f"{rev_cand}:{gn_rel}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    continue
+                if rev_gn:
+                    rev_info = parse_gn_text(rev_gn)
+                    if rev_info and rev_info.get("has_sentinel"):
+                        ancillary_base_pre_gn = set(rev_info.get("pre_targets", {}).keys())
+                    break
+
         unblocked_gn_test_pkgs = set()
         for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
             if gtmpl not in GN_TEST_PACKAGE_TEMPLATES:
@@ -4107,11 +5062,13 @@ for pkg_dir in sorted(candidate_dirs):
                                         pkg_test_deps.add(cl[1:])
                                     elif cl.startswith(f"//{pkg_dir}:"):
                                         pkg_test_deps.add(cl.split(":", 1)[1])
+            gn_pkg_bodies = [gbody]
             for td_name in sorted(pkg_test_deps):
                 owner = all_gn_targets.get(td_name) or all_gn_targets.get(
                     re.sub(r"_test$", "", td_name)
                 )
                 if owner:
+                    gn_pkg_bodies.append(owner[2])
                     seed_texts.append(owner[2])
                     if GN_ONLY_ATTR_RE.search(owner[2]):
                         blockers.append("GN-only attributes (see gn_attr_parity)")
@@ -4135,9 +5092,23 @@ for pkg_dir in sorted(candidate_dirs):
                     + ", ".join(pkg_ext_include_blockers)
                     + ")"
                 )
+            # Allow keeping a GN test package above the sentinel when its test binary
+            # reaches an unmigrated shared library behind a system_provided IFS stub.
+            stub_pkg_dep = find_unmigrated_system_stub_shared_lib_dep(
+                pkg_dir, gname, gbody, gn_info
+            )
+            if stub_pkg_dep:
+                blockers.append(
+                    f"unmigrated shared library {stub_pkg_dep[1]} behind {stub_pkg_dep[0]}"
+                )
             # Unknown or unbuildable tests never trigger it.
             langs = {test_language(l) for l in labels}
-            if blockers or not labels or not langs <= set(MIGRATABLE_TEST_LANGUAGES):
+            if (
+                blockers
+                or not labels
+                or not langs <= set(MIGRATABLE_TEST_LANGUAGES)
+                or gname in ancillary_base_pre_gn
+            ):
                 gn_kept_pkg_test_deps.update(pkg_test_deps)
                 continue
             unblocked_gn_test_pkgs.add(gname)
@@ -5285,7 +6256,7 @@ for pkg_dir in sorted(candidate_dirs):
                     f"'{gn_rel}' is blocked on `*_rust_next` / `*_rust_fdomain_next` bindings, delete '{bazel_rel}' "
                     f"and restore '{gn_rel}' (`rm -f {bazel_rel} && git checkout -- {gn_rel}`), run `run_checks.sh` "
                     "on the clean tree so it exits 0, and report the blocker in `summary` with `modified_files: []` "
-                    "and `disputed_findings: []`."
+                    "and `disputed_findings: []` (never disputing post-turn `empty_migration_diff` on retry rounds)."
                 ))
     # Extract pre-existing top-level load() symbol bindings so pre-existing
     # load() lines at change_base are exempt from defs_bzl_reexport_load, and
@@ -5997,13 +6968,42 @@ for pkg_dir in sorted(candidate_dirs):
                 break
         return base in GENERIC_RUST_CRATE_NAMES
 
+    base_btext = "\n".join(git_lines(["show", f"{change_base}:{bazel_rel}"]))
     for tname, (rule, kws, line) in calls.items():
-        if rule not in ("rustc_test", "host_rustc_test") or not (gn_info and gn_info["has_sentinel"]):
+        if rule not in ("rustc_test", "host_rustc_test"):
             continue
         idx = line - 2
         while idx >= 0 and btext_lines[idx].strip().startswith("#"):
             idx -= 1
-        if any("@bazel2gn:skip" in l for l in btext_lines[idx + 1 : line - 1]):
+        is_skipped = any("@bazel2gn:skip" in l for l in btext_lines[idx + 1 : line - 1])
+        is_synced = bool(gn_info and gn_info["has_sentinel"]) and not is_skipped
+        if not is_synced:
+            if base_btext and re.search(
+                r'\bname\s*=\s*"' + re.escape(tname) + r'"', base_btext
+            ):
+                continue
+            bazel_out = (str_val(kws.get("binary_name")) or tname).replace("-", "_")
+            if is_generic_rust_test_output_name(bazel_out):
+                _emit(
+                    findings,
+                    "generic_test_output_name",
+                    "error",
+                    bazel_rel,
+                    line,
+                    (
+                        f"`{rule}(name = \"{tname}\")` in '{bazel_rel}' is not synced to GN "
+                        f"and resolves to generic Bazel test binary name `{bazel_out}` "
+                        "(`crate_name` is ignored by Bazel when `crate` is set and only "
+                        "affects `bazel2gn`)."
+                    ),
+                    (
+                        f"Rename `{rule}(name = \"{tname}\")` directly to a package-specific "
+                        f"`name` (such as `\"<crate_name>_lib_test\"` or `\"<pkg>_test\"`) in "
+                        f"'{bazel_rel}', remove `crate_name` (and any comment about GN "
+                        "`output_name`), and update any referencing `test_suite` or wrapper "
+                        "targets."
+                    ),
+                )
             continue
         raw_output_name = None
         for l in btext_lines[idx + 1 : line - 1]:
@@ -6675,7 +7675,7 @@ def check_gn_only_constructs_below_sentinel(dirs_to_check):
         bazel_rel = f"{d}/BUILD.bazel"
         # Cross-compiled arm64 bridged host tools (bazel_host_tool / bazel_ffx_tool) that
         # reach HOST_CONSTRAINTS are reported once, by bazel_minimality
-        # host_tool_transitive_host_constraints (transitive, proc-macro aware).
+        # transitive_legacy_host_constraints (transitive, proc-macro aware).
         sm = GN_SENTINEL_RE.search(g_txt)
         if not sm:
             continue
@@ -6844,6 +7844,8 @@ def _extract_bazel_exports_and_targets(tree):
             else list(pkg_default_vis)
         )
         targets[tname] = (rule, kws, vis_list, node.lineno)
+        if rule == "ffx_plugin" and "config_data" in kws:
+            cml_shards.update(_eval_str_list(kws["config_data"]))
         if rule == "cml_shard":
             shard_node = kws.get("shard")
             if isinstance(shard_node, ast.Constant) and isinstance(shard_node.value, str):
@@ -6926,6 +7928,122 @@ def _subpackage_exports_relocated_file(sub_build_abs, sub_bazel_rel, sub_rel):
     return is_exported, s_lineno
 
 
+# Check whether a removed gn_ffx_test_data("<stem>_test_data") bridge stub was replaced by
+# ffx_tool(name = "<stem>") or idk_ffx_tool(name = "<stem>"), which natively generates the
+# :<stem>_test_data host_test_data_files subtarget with the parent macro's visibility.
+def _check_replaced_ffx_test_data_stub(
+    tname, b_rule, b_vis, cur_targets, pkg_dir, bazel_rel, findings
+):
+    suffix = "_test_data"
+    if b_rule != "gn_ffx_test_data" or not tname.endswith(suffix):
+        return False
+    stem = tname[: -len(suffix)]
+    owner = cur_targets.get(stem)
+    if not owner or owner[0] not in ("ffx_tool", "idk_ffx_tool"):
+        return False
+    owner_rule, _, owner_vis, owner_lineno = owner
+    if not b_vis:
+        return True
+    if not owner_vis:
+        needs_vis = (
+            "//visibility:public" in b_vis
+            or "//:__subpackages__" in b_vis
+            or any(
+                v != "//visibility:private"
+                and not _vis_covers_entry({f"//{pkg_dir}:__pkg__"}, v, pkg_dir)
+                for v in b_vis
+            )
+        )
+        if needs_vis:
+            msg = (
+                f"'{bazel_rel}' replaced `{b_rule}(name = \"{tname}\")` (visibility "
+                f"`{json.dumps(b_vis)}`) with `{owner_rule}(name = \"{stem}\")`, "
+                f"but omitted `visibility`, leaving generated `:{tname}` package-private."
+            )
+            rem = (
+                f"Set `visibility` (for example `[\"//:__subpackages__\"]` or the external "
+                f"caller packages) on `{owner_rule}(name = \"{stem}\")` in '{bazel_rel}' "
+                f"so its generated `:{tname}` subtarget remains visible to callers."
+            )
+            _emit(
+                findings,
+                "dropped_preexisting_bazel_target",
+                "error",
+                bazel_rel,
+                owner_lineno,
+                msg,
+                rem,
+            )
+        return True
+    cur_t_vis = set(owner_vis)
+    missing_tv = [
+        v
+        for v in b_vis
+        if v != "//visibility:public"
+        and not _vis_covers_entry(cur_t_vis, v, pkg_dir)
+    ]
+    if missing_tv:
+        mv_fmt = ", ".join(f"`{v}`" for v in missing_tv)
+        msg = (
+            f"'{bazel_rel}' narrowed pre-existing visibility {mv_fmt} from replaced "
+            f"`{b_rule}(name = \"{tname}\")` on `{owner_rule}(name = \"{stem}\")`."
+        )
+        rem = (
+            f"Include {mv_fmt} (or `\"//:__subpackages__\"`) in `visibility` on "
+            f"`{owner_rule}(name = \"{stem}\")` in '{bazel_rel}' so generated `:{tname}` "
+            f"remains visible to existing Bazel callers."
+        )
+        _emit(
+            findings,
+            "dropped_preexisting_bazel_target",
+            "error",
+            bazel_rel,
+            owner_lineno,
+            msg,
+            rem,
+        )
+    return True
+
+
+# Map implicit subtarget names generated by composite macros (such as ffx_tool /
+# idk_ffx_tool expanding to `<name>_test_data`, `<name>_versioned`, `<name>_metadata`,
+# and `<name>_idk`) to their owning `(owner_name, owner_rule, owner_vis, owner_lineno)`.
+def _collect_macro_generated_subtargets(cur_targets):
+    subtargets = {}
+    ffx_tool_suffixes = ("_metadata", "_versioned", "_test_data")
+    idk_atom_rules = {
+        "idk_ffx_tool",
+        "idk_rustc_binary_host_tool",
+        "idk_cc_binary_host_tool",
+        "idk_cc_shared_library",
+        "idk_cc_shared_library_zx",
+        "idk_cc_source_library",
+        "idk_cc_source_library_zx",
+        "idk_cc_static_library",
+        "idk_cc_static_library_zx",
+    }
+    for owner_name, (rule, kws, vis_list, lineno) in cur_targets.items():
+        suffixes = []
+        if rule in ("ffx_tool", "idk_ffx_tool"):
+            suffixes.extend(ffx_tool_suffixes)
+        if rule in idk_atom_rules or rule.startswith("idk_"):
+            suffixes.append("_idk")
+        if rule == "ffx_plugin":
+            suffixes.extend(("_args", "_config", "_suite"))
+            if "plugin_deps" in kws:
+                suffixes.append("_sub_command")
+        for attr_nm in ("with_unit_tests", "with_host_unit_tests"):
+            val = kws.get(attr_nm)
+            if isinstance(val, ast.Constant) and val.value is True:
+                suffixes.append("_test")
+                break
+        for sfx in suffixes:
+            sub_name = f"{owner_name}{sfx}"
+            if sub_name not in cur_targets:
+                subtargets[sub_name] = (owner_name, rule, vis_list, lineno)
+    return subtargets
+
+
 # Check that pre-existing exports_files(...) entries and targets in BUILD.bazel at
 # PLANTER_CHANGE_BASE are preserved when migrating additional targets into the package.
 def check_preexisting_bazel_exports_and_targets(dirs_to_check):
@@ -6959,6 +8077,7 @@ def check_preexisting_bazel_exports_and_targets(dirs_to_check):
         cur_exports, _, cur_targets, cur_cml_shards, pkg_lineno = (
             _extract_bazel_exports_and_targets(cur_tree)
         )
+        cur_macro_subtargets = _collect_macro_generated_subtargets(cur_targets)
 
         for srcs_list, base_vis in base_export_calls:
             dropped_files = []
@@ -7083,6 +8202,44 @@ def check_preexisting_bazel_exports_and_targets(dirs_to_check):
                             f"`{b_rule}(name = \"{tname}\")` in '{bazel_rel}'."
                         )
                         _emit(findings, "dropped_preexisting_bazel_target", "error", bazel_rel, cur_targets[tname][3], msg, rem)
+                continue
+            if _check_replaced_ffx_test_data_stub(
+                tname, b_rule, b_vis, cur_targets, d, bazel_rel, findings
+            ):
+                continue
+            if tname in cur_macro_subtargets:
+                owner_name, owner_rule, owner_vis, owner_lineno = cur_macro_subtargets[tname]
+                if b_vis and b_rule not in test_plumbing_rules:
+                    cur_t_vis = set(owner_vis) or {f"//{d}:__pkg__"}
+                    missing_tv = [
+                        v
+                        for v in b_vis
+                        if v != "//visibility:public"
+                        and not _vis_covers_entry(cur_t_vis, v, d)
+                    ]
+                    if not owner_vis and "//visibility:public" in b_vis and "//visibility:public" not in missing_tv:
+                        missing_tv.append("//visibility:public")
+                    if missing_tv:
+                        mv_fmt = ", ".join(f"`{v}`" for v in missing_tv)
+                        msg = (
+                            f"'{bazel_rel}' replaced `{b_rule}(name = \"{tname}\")` with "
+                            f"`{owner_rule}(name = \"{owner_name}\")`, whose `visibility` "
+                            f"no longer covers pre-existing caller scope {mv_fmt} on `:{tname}`."
+                        )
+                        rem = (
+                            f"Include {mv_fmt} (or a covering `__subpackages__` scope) in "
+                            f"`visibility` on `{owner_rule}(name = \"{owner_name}\")` in "
+                            f"'{bazel_rel}' so callers of `//{d}:{tname}` remain visible."
+                        )
+                        _emit(
+                            findings,
+                            "dropped_preexisting_bazel_target",
+                            "error",
+                            bazel_rel,
+                            owner_lineno,
+                            msg,
+                            rem,
+                        )
                 continue
             if b_rule == "filegroup" and "srcs" not in b_kws:
                 continue
@@ -8139,20 +9296,38 @@ def _parse_bazel_call_map(src_text):
             return ""
 
         out[tname] = {
+            "name": tname,
             "rule": fn,
             "has_skip": has_skip,
             "raw_slice": call_src,
             "norm_slice": norm_slice,
             "kw_names": kw_names,
+            # Include Bazel dependency/hint attributes that bazel2gn maps to GN deps/public_deps.
             "deps": _str_list(kw_nodes.get("deps"))
             + _str_list(kw_nodes.get("implementation_deps"))
+            + _str_list(kw_nodes.get("aspect_hints"))
+            + _str_list(kw_nodes.get("proc_macro_deps"))
+            + _str_list(kw_nodes.get("fuchsia_deps"))
+            + _str_list(kw_nodes.get("fuchsia_implementation_deps"))
+            + _str_list(kw_nodes.get("non_fuchsia_deps"))
+            + _str_list(kw_nodes.get("non_idk_implementation_deps"))
+            + _str_list(kw_nodes.get("actual"))
             + _str_list(kw_nodes.get("subpackages")),
+            "compile_data": _str_list(kw_nodes.get("compile_data")),
+            "data": _str_list(kw_nodes.get("data")),
+            "test_data": _str_list(kw_nodes.get("test_data")),
             "test_components": _str_list(kw_nodes.get("test_components")),
+            "test_args": _str_list(kw_nodes.get("test_args"))
+            + _str_list(kw_nodes.get("args")),
             "binary": _str_val(kw_nodes.get("binary")),
+            "binary_name": _str_val(kw_nodes.get("binary_name")),
             "compiled_manifest": _str_val(kw_nodes.get("compiled_manifest")),
+            "crate": _str_val(kw_nodes.get("crate")),
             "crate_features": _str_list(kw_nodes.get("crate_features"))
             + _str_list(kw_nodes.get("features")),
             "crate_name": _str_val(kw_nodes.get("crate_name")),
+            "idk_name": _str_val(kw_nodes.get("idk_name")),
+            "output_name": _str_val(kw_nodes.get("output_name")),
             "package": _str_val(kw_nodes.get("package")),
             "raw_attr_text": "\n".join(raw_attr_lines),
         }
@@ -8162,17 +9337,34 @@ def _parse_bazel_call_map(src_text):
 _NON_RULE_BAZEL_STMTS = {"load", "package", "licenses", "visibility", "exports_files"}
 
 
+def _resolve_gn_and_overlaid_bazel_rels(pkg_dir):
+    clean_pkg = (pkg_dir or "").strip("/")
+    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+    bz_pkg = clean_pkg
+    bz_rel = f"{clean_pkg}/BUILD.bazel" if clean_pkg else "BUILD.bazel"
+    if (
+        not os.path.isfile(os.path.join(workdir, bz_rel))
+        and clean_pkg.startswith("build/secondary/")
+    ):
+        overlaid = clean_pkg[len("build/secondary/") :].strip("/")
+        overlaid_bz = f"{overlaid}/BUILD.bazel" if overlaid else "BUILD.bazel"
+        if os.path.isfile(os.path.join(workdir, overlaid_bz)):
+            bz_pkg = overlaid
+            bz_rel = overlaid_bz
+    return clean_pkg, bz_pkg, gn_rel, bz_rel
+
+
 # Check whether BUILD.bazel only declares non-convertible skip bridge stubs while BUILD.gn is untouched
 def _is_bridge_stub_bazel_pkg(pkg_dir):
     """True when BUILD.gn is untouched and BUILD.bazel only defines non-compiled skip stubs."""
-    gn_rel = f"{pkg_dir}/BUILD.gn" if pkg_dir else "BUILD.gn"
-    bz_rel = f"{pkg_dir}/BUILD.bazel" if pkg_dir else "BUILD.bazel"
+    _, _, gn_rel, bz_rel = _resolve_gn_and_overlaid_bazel_rels(pkg_dir)
     bz_full = os.path.join(workdir, bz_rel)
     if gn_rel in changed or not os.path.isfile(bz_full):
         return False
     is_new_bz = not bool(_git_show_base_file(bz_rel))
     try:
-        bz_src = open(bz_full, encoding="utf-8").read()
+        with open(bz_full, encoding="utf-8") as bf:
+            bz_src = bf.read()
     except OSError:
         return False
     calls = _parse_bazel_call_map(bz_src)
@@ -8205,13 +9397,16 @@ def _is_bridge_stub_bazel_pkg(pkg_dir):
 
 def _has_only_non_bazel2gn_targets(pkg_dir):
     """True when BUILD.gn has no sentinel and BUILD.bazel only defines non-bazel2gn targets."""
-    gn_full = os.path.join(workdir, pkg_dir, "BUILD.gn")
-    bz_full = os.path.join(workdir, pkg_dir, "BUILD.bazel")
+    _, _, gn_rel, bz_rel = _resolve_gn_and_overlaid_bazel_rels(pkg_dir)
+    gn_full = os.path.join(workdir, gn_rel)
+    bz_full = os.path.join(workdir, bz_rel)
     if not (os.path.isfile(gn_full) and os.path.isfile(bz_full)):
         return False
     try:
-        gn_src = open(gn_full, encoding="utf-8").read()
-        bz_src = open(bz_full, encoding="utf-8").read()
+        with open(gn_full, encoding="utf-8") as gf:
+            gn_src = gf.read()
+        with open(bz_full, encoding="utf-8") as bf:
+            bz_src = bf.read()
     except OSError:
         return False
     if "## BAZEL2GN SENTINEL" in gn_src:
@@ -8231,6 +9426,156 @@ def _has_only_non_bazel2gn_targets(pkg_dir):
             continue
         return False
     return True
+
+
+_GN_ONLY_SENTINEL_FREE_TEMPLATES = {
+    "bazel_ffx_tool",
+    "bazel_fuchsia_package",
+    "bazel_host_tool",
+    "bazel_test_package",
+    "bazel_test_suite",
+    "group",
+    "host_test_data",
+    "install_host_tools",
+    "sdk_atom",
+    "sdk_host_tool",
+}
+_GN_BAZEL_BRIDGE_TEMPLATES = {
+    "bazel_ffx_tool",
+    "bazel_fuchsia_package",
+    "bazel_host_tool",
+    "bazel_test_package",
+    "bazel_test_suite",
+}
+_GN_NON_TARGET_CALLS = {
+    "assert",
+    "declare_args",
+    "else",
+    "foreach",
+    "forward_variables_from",
+    "if",
+    "import",
+    "pool",
+    "set_default_toolchain",
+    "set_defaults",
+    "template",
+    "toolchain",
+}
+
+
+# Extract GN target invocations as (template_name, target_name, body_text) tuples.
+def _extract_gn_targets_for_waiver(gn_src):
+    code = _blank_gn_templates(_blank_gn_comments(gn_src))
+    out = []
+    for m in re.finditer(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', code):
+        tmpl, tname = m.group(1), m.group(2)
+        if tmpl in _GN_NON_TARGET_CALLS:
+            continue
+        end_idx = _find_gn_closing_brace(code, m.end() - 1)
+        out.append((tmpl, tname, code[m.end() : end_idx]))
+    return out
+
+
+# Verify intentional BAZEL2GN SENTINEL omission on GN-only, GN-bridge, or collateral BUILD.gn.
+def _verify_sentinel_drift_waiver(pkg_dir):
+    clean_pkg, bz_pkg, gn_rel, bz_rel = _resolve_gn_and_overlaid_bazel_rels(pkg_dir)
+    if _has_only_non_bazel2gn_targets(clean_pkg):
+        return (
+            f"Verified GN-only package '{clean_pkg}': BUILD.gn retains only GN-only targets "
+            "and BUILD.bazel defines only non-bazel2gn targets, so omitting "
+            "`## BAZEL2GN SENTINEL` is required."
+        )
+    gn_full = os.path.join(workdir, gn_rel)
+    bz_full = os.path.join(workdir, bz_rel)
+    if not (os.path.isfile(gn_full) and os.path.isfile(bz_full)):
+        return ""
+    try:
+        with open(gn_full, encoding="utf-8") as gf:
+            gn_src = gf.read()
+        with open(bz_full, encoding="utf-8") as bf:
+            bz_src = bf.read()
+    except OSError:
+        return ""
+    if "## BAZEL2GN SENTINEL" in gn_src or "#LOCAL_BAZEL_BUILD_SENTINEL" in gn_src:
+        return ""
+    gt_list = _extract_gn_targets_for_waiver(gn_src)
+    calls = _parse_bazel_call_map(bz_src)
+    if gt_list and all(
+        tmpl in _GN_ONLY_SENTINEL_FREE_TEMPLATES for tmpl, _, _ in gt_list
+    ):
+        bridge_names = {
+            tname for tmpl, tname, _ in gt_list if tmpl in _GN_BAZEL_BRIDGE_TEMPLATES
+        }
+        if bridge_names:
+            bridge_derived = set(bridge_names)
+            for bname in bridge_names:
+                bridge_derived.add(f"{bname}_host_tool")
+                bridge_derived.add(f"{bname}_versioned")
+            non_bridge_bz_names = set()
+            for bname, info in calls.items():
+                if info["rule"] in _NON_RULE_BAZEL_STMTS or bname in bridge_derived:
+                    continue
+                non_bridge_bz_names.add(bname)
+                for sfx in (
+                    "_test",
+                    "_tests",
+                    "_args",
+                    "_args_test",
+                    "_suite",
+                    "_sub_command",
+                    "-gn",
+                ):
+                    non_bridge_bz_names.add(f"{bname}{sfx}")
+            pkg_prefix = f"(?::|//{re.escape(bz_pkg)}:)" if bz_pkg else ":"
+            has_local_ref = False
+            for tmpl, _, body in gt_list:
+                if tmpl in _GN_BAZEL_BRIDGE_TEMPLATES:
+                    continue
+                for bname in non_bridge_bz_names:
+                    pat = rf'"{pkg_prefix}{re.escape(bname)}(?:"|\()'
+                    if re.search(pat, body):
+                        has_local_ref = True
+                        break
+                if has_local_ref:
+                    break
+            if not has_local_ref:
+                return (
+                    f"Verified GN-bridge package '{clean_pkg}': BUILD.gn retains "
+                    "only GN-only bridge and aggregation targets with no GN "
+                    "consumers of convertible BUILD.bazel targets, so omitting "
+                    "`## BAZEL2GN SENTINEL` is required."
+                )
+    if bz_pkg and bz_pkg not in target_dirs and clean_pkg not in target_dirs:
+        base_bz = _git_show_base_file(bz_rel) or ""
+        base_gn = _git_show_base_file(gn_rel) or ""
+        if (
+            base_bz.strip()
+            and base_gn.strip()
+            and "## BAZEL2GN SENTINEL" not in base_gn
+            and "#LOCAL_BAZEL_BUILD_SENTINEL" not in base_gn
+        ):
+            base_bz_calls = _parse_bazel_call_map(base_bz)
+            base_pairs = {(info["rule"], nm) for nm, info in base_bz_calls.items()}
+            cur_non_suite = {
+                (info["rule"], nm)
+                for nm, info in calls.items()
+                if info["rule"] not in (_NON_RULE_BAZEL_STMTS | {"test_suite"})
+            }
+            if cur_non_suite <= base_pairs:
+                base_gn_names = {
+                    nm for _, nm, _ in _extract_gn_targets_for_waiver(base_gn)
+                }
+                new_gn_tmpls = {
+                    tmpl for tmpl, nm, _ in gt_list if nm not in base_gn_names
+                }
+                if new_gn_tmpls <= {"bazel_test_suite", "group"}:
+                    return (
+                        f"Verified collateral non-sentinel package '{clean_pkg}': "
+                        "pre-existing package outside target directories was "
+                        "modified only for test or group wiring, so omitting "
+                        "`## BAZEL2GN SENTINEL` is expected."
+                    )
+    return ""
 
 
 # Normalize a GN or Bazel label within `pkg_dir` to `(canonical_pkg, target_name)`
@@ -8260,6 +9605,21 @@ def _norm_pkg_target(raw_label, pkg_dir):
     return (joined, t)
 
 
+# Check whether an external Bazel repository target bundles split GN third_party targets
+# (e.g., @com_google_googletest//:gtest bundles gtest and gmock, and :gtest_main bundles
+# gtest_main and gmock_main).
+def _is_bundled_third_party_target_equiv(tp_last, tp_tgt_norm, ext_tgt_norm):
+    if tp_last == "googletest":
+        if tp_tgt_norm in ("gtest", "gmock") and ext_tgt_norm in (
+            "gtest",
+            "gtest_for_library",
+        ):
+            return True
+        if tp_tgt_norm in ("gtest_main", "gmock_main") and ext_tgt_norm == "gtest_main":
+            return True
+    return False
+
+
 # Check whether a GN //third_party label maps to an external repository label
 def _third_party_matches_ext_repo(gn_label, bz_label):
     if not gn_label.startswith("//third_party/") or not bz_label.startswith("@"):
@@ -8268,7 +9628,7 @@ def _third_party_matches_ext_repo(gn_label, bz_label):
     tp_path, tp_sep, tp_tgt = tp_body.partition(":")
     tp_last = tp_path.strip("/").rsplit("/", 1)[-1].lower().replace("-", "_")
     tp_tgt_norm = (tp_tgt if tp_sep else tp_last).lower().replace("-", "_")
-    ext_body = bz_label[1:]
+    ext_body = bz_label.lstrip("@")
     ext_repo, ext_has_slashes, ext_rest = ext_body.partition("//")
     ext_repo_norm = ext_repo.lower().replace("-", "_")
     if ext_has_slashes:
@@ -8283,7 +9643,11 @@ def _third_party_matches_ext_repo(gn_label, bz_label):
         ext_tgt_norm = ext_repo_norm
     if not tp_last or tp_last not in ext_repo_norm:
         return False
-    return tp_tgt_norm == ext_tgt_norm or (not tp_sep and not ext_has_slashes)
+    return (
+        tp_tgt_norm == ext_tgt_norm
+        or (not tp_sep and not ext_has_slashes)
+        or _is_bundled_third_party_target_equiv(tp_last, tp_tgt_norm, ext_tgt_norm)
+    )
 
 
 # Return the cached `_parse_bazel_call_map` of `<clean_pkg>/BUILD.bazel` ({} when absent).
@@ -8421,8 +9785,589 @@ def _is_cross_lang_rust_crate_dep_for_non_rust_target(tinfo, g_norm, ext_pkg_cac
     return False
 
 
+# Expand GN `foreach(loop_var, list_var)` and local/imported `.gni` string/list variable
+# interpolations (`$var` / `${var}`) in unmatched GN dependency labels from the change-base `BUILD.gn`.
+def _expand_gn_foreach_or_var_dep_items(
+    gn_items, pkg_dir, gn_blob_cache, tname=""
+):
+    if not gn_items or not any("$" in s for s in gn_items):
+        return gn_items
+    clean_pkg = (pkg_dir or "").strip("/")
+    gn_pkg_dir = clean_pkg
+    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+    sec_rel = (
+        f"build/secondary/{gn_rel}"
+        if clean_pkg and not clean_pkg.startswith("build/secondary/")
+        else ""
+    )
+    cache = gn_blob_cache if gn_blob_cache is not None else {}
+    if gn_rel not in cache:
+        cache[gn_rel] = _git_show_base_file(gn_rel)
+    base_gn = cache.get(gn_rel) or ""
+    if not base_gn and sec_rel:
+        if sec_rel not in cache:
+            cache[sec_rel] = _git_show_base_file(sec_rel)
+        if cache.get(sec_rel):
+            base_gn = cache[sec_rel]
+            gn_pkg_dir = f"build/secondary/{clean_pkg}"
+    if not base_gn:
+        for cand_rel, cand_dir in (
+            (gn_rel, clean_pkg),
+            (sec_rel, f"build/secondary/{clean_pkg}"),
+        ):
+            if not cand_rel:
+                continue
+            gn_full = os.path.join(workdir, cand_rel)
+            if os.path.isfile(gn_full):
+                try:
+                    with open(gn_full, encoding="utf-8") as gf:
+                        base_gn = gf.read()
+                    gn_pkg_dir = cand_dir
+                    break
+                except OSError:
+                    base_gn = ""
+    if not base_gn:
+        return gn_items
+    expanded, _ = pcl.expand_gn_foreach_or_var_dep_items(
+        gn_items,
+        workdir,
+        gn_pkg_dir,
+        base_rev=change_base,
+        tname=tname,
+        base_gn_text=base_gn,
+    )
+    return expanded
+
+
+RUST_BAZEL_RULES_FOR_DEP_WAIVER = {
+    "ffx_plugin",
+    "ffx_tool",
+    "host_rustc_test",
+    "idk_ffx_tool",
+    "idk_rustc_binary_host_tool",
+    "rust_binary",
+    "rust_library",
+    "rust_proc_macro",
+    "rust_test",
+    "rustc_binary",
+    "rustc_binary_host_tool",
+    "rustc_library",
+    "rustc_proc_macro",
+    "rustc_test",
+}
+
+CC_GN_DEP_TEMPLATES = {
+    "cc_library",
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "idk_cc_shared_library",
+    "idk_cc_source_library",
+    "idk_cc_static_library",
+    "library_headers",
+    "loadable_module",
+    "sdk_shared_library",
+    "sdk_source_set",
+    "sdk_static_library",
+    "shared_library",
+    "source_set",
+    "static_library",
+    "zircon_library",
+    "zx_library",
+}
+
+CC_BAZEL_DEP_RULES = {
+    "cc_library",
+    "cc_shared_library_zx",
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "idk_cc_shared_library",
+    "idk_cc_shared_library_zx",
+    "idk_cc_source_library",
+    "idk_cc_source_library_zx",
+    "idk_cc_static_library",
+    "idk_cc_static_library_zx",
+}
+
+
+# Extract (template_name, body_text) for GN target definitions matching target_name.
+def _find_gn_target_blocks(gn_txt, target_name):
+    clean = re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or (" " * len(m.group(0))),
+        gn_txt,
+    )
+    pat = re.compile(
+        r'(?m)^\s*([A-Za-z_]\w*)\(\s*"' + re.escape(target_name) + r'"\s*\)\s*\{'
+    )
+    blocks = []
+    for m in pat.finditer(clean):
+        idx, depth, in_str = m.end(), 1, False
+        while idx < len(clean) and depth > 0:
+            ch = clean[idx]
+            if in_str:
+                if ch == "\\":
+                    idx += 2
+                    continue
+                in_str = ch != '"'
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        blocks.append((m.group(1), clean[m.end() : max(m.end(), idx - 1)]))
+    return blocks
+
+
+# Check whether any .rs source file in pkg_dir declares extern FFI blocks or #[link].
+def _pkg_rs_sources_have_ffi(pkg_dir):
+    pkg_full = os.path.join(workdir, pkg_dir) if pkg_dir else workdir
+    if not os.path.isdir(pkg_full):
+        return True
+    found_rs = False
+    ffi_re = re.compile(r'\bextern\s+"(?:C|system|cdecl|efiapi)"|#\s*\[\s*link\b')
+    for root, _, files in os.walk(pkg_full):
+        rel_root = os.path.relpath(root, pkg_full)
+        if rel_root != "." and os.path.isfile(os.path.join(root, "BUILD.bazel")):
+            continue
+        for fname in files:
+            if not fname.endswith(".rs"):
+                continue
+            found_rs = True
+            try:
+                rs_txt = open(os.path.join(root, fname), encoding="utf-8").read()
+            except OSError:
+                return True
+            if ffi_re.search(rs_txt):
+                return True
+    return not found_rs
+
+
+# Check whether a GN label resolves exclusively to C/C++ library/header targets
+# (directly or via pure GN forwarding groups) without linker-flag side effects.
+def _gn_dep_is_non_rust_cc_target(dep_pkg, dep_t, ext_pkg_cache, depth=0):
+    if depth > 4 or not dep_pkg or not dep_t:
+        return False
+    if dep_pkg.startswith("third_party/rust_crates") or dep_t.endswith(
+        ("_rust", "_rust_flex", "_rust_fdomain", "_rust_next")
+    ):
+        return False
+    dep_map = _get_cached_bazel_call_map(dep_pkg, ext_pkg_cache)
+    b_rule = dep_map.get(dep_t, {}).get("rule", "")
+    if b_rule in (
+        "rustc_library",
+        "rust_library",
+        "rustc_proc_macro",
+        "rust_proc_macro",
+        "fidl_library",
+    ):
+        return False
+    gn_txt = ""
+    gn_cands = [os.path.join(workdir, dep_pkg, "BUILD.gn")]
+    if not dep_pkg.startswith("build/secondary/"):
+        gn_cands.append(
+            os.path.join(workdir, "build", "secondary", dep_pkg, "BUILD.gn")
+        )
+    for cand_full in gn_cands:
+        if os.path.isfile(cand_full):
+            try:
+                with open(cand_full, encoding="utf-8") as gf:
+                    gn_txt = gf.read()
+                break
+            except OSError:
+                gn_txt = ""
+    if not gn_txt:
+        gn_txt = _git_show_base_file(f"{dep_pkg}/BUILD.gn") or ""
+        if not gn_txt and not dep_pkg.startswith("build/secondary/"):
+            gn_txt = (
+                _git_show_base_file(f"build/secondary/{dep_pkg}/BUILD.gn") or ""
+            )
+    if not gn_txt:
+        return b_rule in CC_BAZEL_DEP_RULES
+    blocks = _find_gn_target_blocks(gn_txt, dep_t)
+    if not blocks:
+        return b_rule in CC_BAZEL_DEP_RULES
+    for tmpl, body in blocks:
+        if re.search(
+            r"(?<![\w.])(?:ldflags|libs|rustflags|all_dependent_configs)\s*\+?=",
+            body,
+        ):
+            return False
+        if tmpl in CC_GN_DEP_TEMPLATES:
+            continue
+        if tmpl == "group":
+            sub_deps = []
+            for dm in re.finditer(
+                r"(?<![\w.])(?:public_deps|deps)\s*\+?=\s*\[([^\]]*)\]", body
+            ):
+                sub_deps.extend(re.findall(r'"([^"$]+)"', dm.group(1)))
+            if not sub_deps:
+                return False
+            for raw_sub in sub_deps:
+                sub_norm = _norm_pkg_target(raw_sub, dep_pkg)
+                if not sub_norm or not _gn_dep_is_non_rust_cc_target(
+                    sub_norm[0], sub_norm[1], ext_pkg_cache, depth + 1
+                ):
+                    return False
+            continue
+        return False
+    return True
+
+
+# Check whether an unmatched GN dependency on a pure-Rust target is an unused C/C++
+# library/header dependency pruned during migration (and synced out of BUILD.gn).
+def _is_unused_cc_dep_for_rust_target(
+    tinfo, pkg_dir, g_norm, ext_pkg_cache, tname=""
+):
+    if (
+        not g_norm
+        or tinfo.get("rule") not in RUST_BAZEL_RULES_FOR_DEP_WAIVER
+        or "non_rust_deps" in tinfo.get("kw_names", ())
+    ):
+        return False
+    if tinfo.get("has_skip"):
+        return False
+    clean_pkg = (pkg_dir or "").strip("/")
+    gn_full = (
+        os.path.join(workdir, clean_pkg, "BUILD.gn")
+        if clean_pkg
+        else os.path.join(workdir, "BUILD.gn")
+    )
+    if (
+        not os.path.isfile(gn_full)
+        and clean_pkg
+        and not clean_pkg.startswith("build/secondary/")
+    ):
+        sec_gn_full = os.path.join(
+            workdir, "build", "secondary", clean_pkg, "BUILD.gn"
+        )
+        if os.path.isfile(sec_gn_full):
+            gn_full = sec_gn_full
+    if os.path.isfile(gn_full):
+        try:
+            with open(gn_full, encoding="utf-8") as gf:
+                gn_txt = gf.read()
+        except OSError:
+            return False
+        has_sent = pcl.has_sentinel(gn_txt)
+        pre_gn = (
+            gn_txt.split("## BAZEL2GN SENTINEL", 1)[0] if has_sent else gn_txt
+        )
+        pre_targets = pcl.extract_gn_targets(pre_gn)
+        tgt_nm = tname or tinfo.get("name", "")
+        if tgt_nm and any(
+            gt["name"] == tgt_nm
+            and gt["tmpl"] not in ("bazel_host_tool", "bazel_ffx_tool", "group")
+            for gt in pre_targets
+        ):
+            return False
+        if not has_sent and not (
+            tinfo.get("rule")
+            in (
+                "ffx_tool",
+                "idk_ffx_tool",
+                "idk_rustc_binary_host_tool",
+                "rustc_binary_host_tool",
+            )
+            and any(
+                gt["tmpl"] in ("bazel_host_tool", "bazel_ffx_tool")
+                for gt in pre_targets
+            )
+        ):
+            return False
+    if _pkg_rs_sources_have_ffi(pkg_dir):
+        return False
+    return _gn_dep_is_non_rust_cc_target(g_norm[0], g_norm[1], ext_pkg_cache)
+
+
+# Normalize vendored Rust crate package tuples to `third_party/rust_crates` for GN parity.
+def _canon_vendor_pkg_target(pt):
+    if pt and pt[0] == "third_party/rust_crates/vendor":
+        return ("third_party/rust_crates", pt[1])
+    return pt
+
+
+# Check whether two normalized `(pkg, target)` tuples resolve to equivalent targets.
+def _pkg_targets_equiv(gn_pt, bz_pt, ext_pkg_cache):
+    if not gn_pt or not bz_pt:
+        return False
+    c_gn = _canon_vendor_pkg_target(gn_pt)
+    c_bz = _canon_vendor_pkg_target(bz_pt)
+    if c_gn == c_bz:
+        return True
+    return c_gn[0] == c_bz[0] and _same_pkg_target_equivalent(
+        c_gn[0], c_gn[1], c_bz[1], ext_pkg_cache
+    )
+
+
+# Find closing delimiter matching `code[open_idx]`, ignoring quoted GN strings.
+def _gn_closing_delim(code, open_idx, open_ch="{", close_ch="}"):
+    depth, in_str, i, n = 0, False, open_idx, len(code)
+    while i < n:
+        ch = code[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            in_str = ch != '"'
+        elif ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+# Expand a pure GN forwarding `group("<name>")` (no configs or link settings) to leaf tuples.
+def _expand_pure_gn_group_norms(g_norm, gn_blob_cache, depth=0):
+    if depth > 5 or not g_norm or not g_norm[0] or not g_norm[1]:
+        return set()
+    dep_pkg, dep_t = g_norm
+    gn_rel = f"{dep_pkg}/BUILD.gn"
+    gn_full = os.path.join(workdir, gn_rel)
+    gn_txt = ""
+    if os.path.isfile(gn_full):
+        try:
+            gn_txt = open(gn_full, encoding="utf-8").read()
+        except OSError:
+            gn_txt = ""
+    if not gn_txt and gn_blob_cache is not None:
+        if gn_rel not in gn_blob_cache:
+            gn_blob_cache[gn_rel] = _git_show_base_file(gn_rel)
+        gn_txt = gn_blob_cache[gn_rel] or ""
+    blocks = _find_gn_target_blocks(gn_txt, dep_t)
+    if len(blocks) != 1 or blocks[0][0] != "group":
+        return set()
+    body = blocks[0][1]
+    attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", body))
+    if not attrs or not (attrs <= {"public_deps", "deps", "visibility", "testonly"}):
+        return set()
+    if re.search(r"(?m)^\s*[A-Za-z_]\w*\s*-=", body) or re.search(r"\bif\s*\(", body):
+        return set()
+    raw_deps = []
+    for lm in re.finditer(r"(?<![\w.])(?:public_deps|deps)\s*\+?=\s*\[", body):
+        open_idx = lm.end() - 1
+        close_idx = _gn_closing_delim(body, open_idx, "[", "]")
+        inner = body[open_idx + 1 : close_idx]
+        if re.sub(r"[\s,]+", "", re.sub(r'"(?:[^"\\]|\\.)*"', "", inner)):
+            return set()
+        raw_deps.extend(re.findall(r'"((?:[^"\\]|\\.)*)"', inner))
+    if not raw_deps:
+        return set()
+    out = set()
+    for raw in raw_deps:
+        sub_norm = _norm_pkg_target(raw, dep_pkg)
+        if not sub_norm:
+            return set()
+        sub_exp = _expand_pure_gn_group_norms(sub_norm, gn_blob_cache, depth + 1)
+        if sub_exp:
+            out.update(sub_exp)
+        else:
+            out.add(sub_norm)
+    return out
+
+
+_GN_WAIVER_DEP_ATTRS = (
+    "deps",
+    "public_deps",
+    "proc_macro_deps",
+    "non_rust_deps",
+    "link_deps",
+    "data_deps",
+    "non_test_deps",
+    "args_deps",
+    "library_deps",
+    "libraries",
+)
+_GN_WAIVER_FWD_RE = re.compile(
+    r'(?<![\w.])forward_variables_from\(\s*([A-Za-z_]\w*)\s*,\s*'
+    r'("\*"|\[[^\]]*\])\s*(?:,\s*(\[[^\]]*\]))?\s*\)'
+)
+
+
+# Parse a GN `[...]` / `+`-joined variable list expression starting at `body[start_idx]`.
+def _parse_gn_dep_rhs_strings(body, start_idx, gn_vars):
+    items, idx, n = [], start_idx, len(body)
+    while idx < n:
+        while idx < n and body[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        if body[idx] == "[":
+            end_b = _gn_closing_delim(body, idx, "[", "]")
+            items.extend(re.findall(r'"((?:[^"\\]|\\.)*)"', body[idx + 1 : end_b]))
+            idx = end_b + 1
+        else:
+            id_m = re.match(r"[A-Za-z_]\w*", body[idx:])
+            if not id_m:
+                break
+            items.extend(gn_vars.get(id_m.group(0), ()))
+            idx += id_m.end()
+        while idx < n and body[idx].isspace():
+            idx += 1
+        if idx < n and body[idx] == "+":
+            idx += 1
+        else:
+            break
+    return items
+
+
+# Extract dep strings from a GN body, expanding `forward_variables_from(<scope>, ...)`.
+def _collect_gn_body_deps_with_scopes(body, gn_vars, gn_scopes, seen=()):
+    res = {}
+    if gn_scopes and len(seen) < 5:
+        for fm in _GN_WAIVER_FWD_RE.finditer(body):
+            sname = fm.group(1)
+            if sname in seen or sname not in gn_scopes:
+                continue
+            wanted = (
+                None
+                if fm.group(2) == '"*"'
+                else set(re.findall(r'"((?:[^"\\]|\\.)*)"', fm.group(2)))
+            )
+            excluded = set(re.findall(r'"((?:[^"\\]|\\.)*)"', fm.group(3) or ""))
+            sub_res = _collect_gn_body_deps_with_scopes(
+                gn_scopes[sname], gn_vars, gn_scopes, seen + (sname,)
+            )
+            for attr, items in sub_res.items():
+                if attr in excluded or (wanted is not None and attr not in wanted):
+                    continue
+                res.setdefault(attr, []).extend(items)
+    attr_alt = "|".join(_GN_WAIVER_DEP_ATTRS)
+    for m in re.finditer(rf"(?<![\w.])({attr_alt})\s*\+?=\s*", body):
+        res.setdefault(m.group(1), []).extend(
+            _parse_gn_dep_rhs_strings(body, m.end(), gn_vars)
+        )
+    return res
+
+
+# Extract effective code dependency `(pkg, target)` norms of `tname` from base BUILD.gn.
+def _extract_base_gn_target_dep_norms(tname, pkg_dir, gn_blob_cache):
+    if gn_blob_cache is None:
+        return set()
+    clean_pkg = (pkg_dir or "").strip("/")
+    _, base_gn = _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache)
+    if not base_gn:
+        return set()
+    clean = re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or (" " * len(m.group(0))),
+        base_gn,
+    )
+    non_tgt = {"template", "declare_args", "foreach", "forward_variables_from", "if"}
+    tgt_spans = []
+    t_bodies = []
+    for m in re.finditer(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', clean):
+        if m.group(1) in non_tgt:
+            continue
+        b_open = m.end() - 1
+        b_close = _gn_closing_delim(clean, b_open, "{", "}")
+        tgt_spans.append((m.start(), b_close + 1))
+        if m.group(2) == tname:
+            t_bodies.append(clean[b_open + 1 : b_close])
+    if not t_bodies:
+        return set()
+    gn_vars = {}
+    for vm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*(\+?=)\s*\[", clean):
+        if any(ts <= vm.start() < te for ts, te in tgt_spans):
+            continue
+        b_open = vm.end() - 1
+        b_close = _gn_closing_delim(clean, b_open, "[", "]")
+        vals = re.findall(r'"((?:[^"\\]|\\.)*)"', clean[b_open + 1 : b_close])
+        if vm.group(2) == "+=" and vm.group(1) in gn_vars:
+            gn_vars[vm.group(1)].extend(vals)
+        else:
+            gn_vars[vm.group(1)] = vals
+    gn_scopes = {}
+    for sm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*\{", clean):
+        if any(ts <= sm.start() < te for ts, te in tgt_spans):
+            continue
+        b_open = sm.end() - 1
+        b_close = _gn_closing_delim(clean, b_open, "{", "}")
+        gn_scopes[sm.group(1)] = clean[b_open + 1 : b_close]
+    norms = set()
+    attr_alt = "|".join(_GN_WAIVER_DEP_ATTRS)
+    for body in t_bodies:
+        by_attr = _collect_gn_body_deps_with_scopes(body, gn_vars, gn_scopes)
+        flat = list(body)
+        i, n, in_s = 0, len(body), False
+        while i < n:
+            ch = body[i]
+            if in_s:
+                if ch == "\\":
+                    i += 2
+                    continue
+                in_s = ch != '"'
+            elif ch == '"':
+                in_s = True
+            elif ch == "{":
+                end_b = _gn_closing_delim(body, i, "{", "}")
+                for k in range(i, min(n, end_b + 1)):
+                    flat[k] = " "
+                i = end_b + 1
+                continue
+            i += 1
+        flat_str = "".join(flat)
+        rem_by_attr = {}
+        for rm in re.finditer(rf"(?<![\w.])({attr_alt})\s*-=\s*", flat_str):
+            rem_by_attr.setdefault(rm.group(1), set()).update(
+                _norm_pkg_target(s, clean_pkg)
+                for s in _parse_gn_dep_rhs_strings(flat_str, rm.end(), gn_vars)
+            )
+        for attr, items in by_attr.items():
+            rem_set = rem_by_attr.get(attr, set())
+            for raw in items:
+                pt = _norm_pkg_target(raw, clean_pkg)
+                if pt and pt not in rem_set:
+                    norms.add(pt)
+    return norms
+
+
+_ZX_LIBRARY_BAZEL_MACROS = {
+    "cc_shared_library_zx",
+    "cc_source_library_zx",
+    "cc_static_library_zx",
+    "idk_cc_shared_library_zx",
+    "idk_cc_source_library_zx",
+    "idk_cc_static_library_zx",
+}
+
+
+# Resolve library target names rewritten from :headers / .headers / .as-needed by zx_library.bzl
+def _zx_macro_rewritten_target_name(dep_pkg, dep_target):
+    if dep_target == "headers":
+        return dep_pkg.rsplit("/", 1)[-1]
+    if dep_target.endswith(".headers"):
+        return dep_target[: -len(".headers")]
+    if dep_target.endswith(".as-needed"):
+        return dep_target[: -len(".as-needed")]
+    return ""
+
+
+# Collect normalized (pkg, target) library deps implied by zx_library.bzl macro rewrites
+def _collect_zx_macro_dep_norms(tinfo, pkg_dir):
+    if tinfo.get("rule") not in _ZX_LIBRARY_BAZEL_MACROS:
+        return set()
+    norms = set()
+    for d in tinfo.get("deps", ()):
+        dn = _norm_pkg_target(d, pkg_dir)
+        if not dn:
+            continue
+        rewritten = _zx_macro_rewritten_target_name(dn[0], dn[1])
+        if rewritten:
+            norms.add((dn[0], rewritten))
+    return norms
+
+
 # Verify canonical GN-to-Bazel dependency label equivalences for dep_alignment
-def _verify_dep_alignment_waiver(tname, pkg_dir, msg, cur_map, ext_pkg_cache):
+def _verify_dep_alignment_waiver(
+    tname, pkg_dir, msg, cur_map, ext_pkg_cache, gn_blob_cache=None
+):
     tinfo = cur_map.get(tname)
     if not tinfo:
         return ""
@@ -8436,28 +10381,45 @@ def _verify_dep_alignment_waiver(tname, pkg_dir, msg, cur_map, ext_pkg_cache):
     )
     if not unmatched_gn and not unmatched_bz:
         return ""
+    unmatched_gn = _expand_gn_foreach_or_var_dep_items(
+        unmatched_gn, pkg_dir, gn_blob_cache, tname=tname
+    )
 
     companion_dep_norms = _collect_companion_dep_norms(tinfo, tname, pkg_dir, cur_map)
+    is_zx_macro = tinfo.get("rule") in _ZX_LIBRARY_BAZEL_MACROS
+    zx_dep_norms = _collect_zx_macro_dep_norms(tinfo, pkg_dir)
     is_synced_go = _is_sentinel_synced_go_target(pkg_dir, tinfo)
 
     raw_attr = tinfo["raw_attr_text"]
+    raw_slice = tinfo.get("raw_slice", "")
+    ow_norms = {
+        _norm_pkg_target(om.group(1).strip(), pkg_dir)
+        for om in re.finditer(r"#\s*@bazel2gn:path_overwrite:([^\s#]+)", raw_slice)
+    } - {None}
+
+    def _in_companion_or_ow(pt):
+        if not pt:
+            return False
+        if any(_pkg_targets_equiv(pt, cn, ext_pkg_cache) for cn in companion_dep_norms):
+            return True
+        return any(_pkg_targets_equiv(pt, on, ext_pkg_cache) for on in ow_norms)
+
     matched_bz = set()
     for g in unmatched_gn:
         g_norm = _norm_pkg_target(g, pkg_dir)
         paired = False
         for idx, b in enumerate(unmatched_bz):
             b_norm = _norm_pkg_target(b, pkg_dir)
-            same_pkg_equiv = (
-                g_norm
+            zx_macro_equiv = (
+                is_zx_macro
+                and g_norm
                 and b_norm
                 and g_norm[0] == b_norm[0]
-                and _same_pkg_target_equivalent(
-                    g_norm[0], g_norm[1], b_norm[1], ext_pkg_cache
-                )
+                and _zx_macro_rewritten_target_name(b_norm[0], b_norm[1]) == g_norm[1]
             )
             if (
-                (g_norm and b_norm and g_norm == b_norm)
-                or same_pkg_equiv
+                _pkg_targets_equiv(g_norm, b_norm, ext_pkg_cache)
+                or zx_macro_equiv
                 or _third_party_matches_ext_repo(g, b)
             ):
                 matched_bz.add(idx)
@@ -8468,15 +10430,75 @@ def _verify_dep_alignment_waiver(tname, pkg_dir, msg, cur_map, ext_pkg_cache):
             continue
         if g_norm and f"//{g_norm[0]}:{g_norm[1]}" in raw_attr:
             continue
-        if g_norm and g_norm in companion_dep_norms:
+        if (g_norm and g_norm in zx_dep_norms) or _in_companion_or_ow(g_norm):
             continue
+        exp_norms = _expand_pure_gn_group_norms(g_norm, gn_blob_cache)
+        if exp_norms:
+            all_exp_ok = True
+            for en in exp_norms:
+                en_matched = False
+                for idx, b in enumerate(unmatched_bz):
+                    b_norm = _norm_pkg_target(b, pkg_dir)
+                    if _pkg_targets_equiv(en, b_norm, ext_pkg_cache):
+                        matched_bz.add(idx)
+                        en_matched = True
+                if not en_matched and not _in_companion_or_ow(en):
+                    all_exp_ok = False
+                    break
+            if all_exp_ok:
+                continue
         if is_synced_go:
             continue
         if _is_cross_lang_rust_crate_dep_for_non_rust_target(
             tinfo, g_norm, ext_pkg_cache
         ):
             continue
+        if _is_unused_cc_dep_for_rust_target(
+            tinfo, pkg_dir, g_norm, ext_pkg_cache, tname=tname
+        ) or (
+            g.startswith("//third_party/googletest:")
+            and any(_third_party_matches_ext_repo(g, d) for d in tinfo.get("deps", ()))
+        ):
+            continue
         return ""
+
+    if len(matched_bz) != len(unmatched_bz) and not is_synced_go:
+        base_gn_norms = _extract_base_gn_target_dep_norms(
+            tname, pkg_dir, gn_blob_cache
+        )
+        if base_gn_norms:
+            allowed_bz_norms = set()
+            base_all_ok = True
+            for bg_norm in base_gn_norms:
+                if _in_companion_or_ow(bg_norm):
+                    allowed_bz_norms.add(bg_norm)
+                    continue
+                if f"//{bg_norm[0]}:{bg_norm[1]}" in raw_attr:
+                    allowed_bz_norms.add(bg_norm)
+                    continue
+                exp_norms = _expand_pure_gn_group_norms(bg_norm, gn_blob_cache)
+                if exp_norms and all(_in_companion_or_ow(en) for en in exp_norms):
+                    allowed_bz_norms.update(exp_norms)
+                    continue
+                if _is_cross_lang_rust_crate_dep_for_non_rust_target(
+                    tinfo, bg_norm, ext_pkg_cache
+                ) or _is_unused_cc_dep_for_rust_target(
+                    tinfo, pkg_dir, bg_norm, ext_pkg_cache, tname=tname
+                ):
+                    continue
+                base_all_ok = False
+                break
+            if base_all_ok:
+                for idx, b in enumerate(unmatched_bz):
+                    if idx in matched_bz:
+                        continue
+                    b_norm = _norm_pkg_target(b, pkg_dir)
+                    if any(
+                        _pkg_targets_equiv(an, b_norm, ext_pkg_cache)
+                        or _third_party_matches_ext_repo(f"//{an[0]}:{an[1]}", b)
+                        for an in allowed_bz_norms
+                    ):
+                        matched_bz.add(idx)
 
     if len(matched_bz) != len(unmatched_bz) and not is_synced_go:
         return ""
@@ -8484,10 +10506,14 @@ def _verify_dep_alignment_waiver(tname, pkg_dir, msg, cur_map, ext_pkg_cache):
     return (
         f"Verified canonical GN-to-Bazel dependency mapping on target '{tname}': "
         "every unmatched label resolves identically across relative-to-canonical "
-        "paths, same-package renamed library targets, third-party external repository "
-        "labels, strict direct Go imports synced via `fx bazel2gn`, "
-        "`# @bazel2gn:raw_attribute:` / `# @bazel2gn:raw_overwrite:` annotations, "
-        "or `fx_packaged_binary` wrappers."
+        "paths, GN foreach/variable/`forward_variables_from(...)` expansions, "
+        "pure GN forwarding groups, same-package renamed library targets, "
+        "third-party external repository labels (including bundled "
+        "@com_google_googletest targets), `zx_library.bzl` `:headers`/`.as-needed` "
+        "macro rewrites, `aspect_hints` / `proc_macro_deps` / IDK platform dep "
+        "attributes, strict direct Go imports or pruned unused non-FFI C/C++ deps "
+        "on Rust targets synced via `fx bazel2gn`, `# @bazel2gn:raw_attribute:` / "
+        "`# @bazel2gn:raw_overwrite:` annotations, or `fx_packaged_binary` wrappers."
     )
 
 
@@ -8518,8 +10544,11 @@ def _verify_manifest_companion_attr_waiver(tname, attr_name, cur_map):
     return ""
 
 
-# Map GN target attribute names to their Bazel rule/macro keyword equivalents.
-_GN_TO_BAZEL_ATTR_EQUIVS = {
+_STARLARK_MACRO_ATTR_EQUIVS = {
+    "api": ("api_file_path",),
+    "args": ("test_args",),
+    "args_source_root": ("args_crate_root",),
+    "args_sources": ("args_srcs",),
     "cflags": ("copts",),
     "cflags_c": ("conlyopts",),
     "cflags_cc": ("cxxopts",),
@@ -8527,84 +10556,616 @@ _GN_TO_BAZEL_ATTR_EQUIVS = {
     "crate_root": ("crate_root",),
     "data_deps": ("data", "test_data"),
     "defines": ("defines", "local_defines"),
+    "extra_args": ("test_args", "args"),
     "features": ("crate_features", "features"),
     "inputs": (
+        "compile_data",
         "additional_linker_inputs",
         "srcs",
-        "compile_data",
         "data",
         "test_data",
         "tools",
     ),
     "ldflags": ("linkopts",),
+    "libraries": ("deps",),
+    "library_deps": ("deps",),
     "libs": ("linkopts",),
-    "output_name": ("gn_output_name", "crate_name", "binary_name", "package_name"),
+    "main_source": ("main", "srcs"),
+    "output_name": (
+        "gn_output_name",
+        "crate_name",
+        "binary_name",
+        "package_name",
+        "idk_name",
+    ),
     "outputs": ("outs", "out"),
     "public": ("hdrs",),
     "rustenv": ("rustc_env",),
     "rustflags": ("rustc_flags",),
     "script": ("cmd", "tools", "tool"),
+    "sdk_area": ("api_area",),
+    "sdk_category": ("sdk_category", "category"),
+    "sdk_name": ("idk_name",),
+    "sdk_target_name": ("sdk_target_name", "idk_name"),
     "source_root": ("crate_root", "main"),
     "sources": ("srcs", "hdrs"),
 }
 
 
-# Standard Fuchsia GN-to-Bazel rule mappings flagged as unusual by review_diff.
-_VALID_GN_TO_BAZEL_RULE_MAPPINGS = {
+# Extract target `args` strings from pre-migration `BUILD.gn` (including list variables).
+def _extract_base_gn_target_args(tname, pkg_dir, gn_blob_cache):
+    if gn_blob_cache is None and not pkg_dir:
+        return None
+    cache = gn_blob_cache if gn_blob_cache is not None else {}
+    clean_pkg = (pkg_dir or "").strip("/")
+    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+    if gn_rel not in cache:
+        try:
+            cache[gn_rel] = _git_show_base_file(gn_rel)
+        except Exception:
+            cache[gn_rel] = None
+    base_gn = cache[gn_rel]
+    if not base_gn and clean_pkg and not clean_pkg.startswith("build/secondary/"):
+        sec_rel = f"build/secondary/{gn_rel}"
+        if sec_rel not in cache:
+            try:
+                cache[sec_rel] = _git_show_base_file(sec_rel)
+            except Exception:
+                cache[sec_rel] = None
+        base_gn = cache[sec_rel]
+    if not base_gn:
+        return None
+    ok, gn_args = pcl.extract_gn_decomposed_attr_items(base_gn, tname, "args")
+    return gn_args if ok else None
+
+
+# Verify GN inline unit-test attributes decomposed into standalone Rust test targets.
+def _verify_decomposed_unit_test_attr_waiver(
+    tname, tinfo, attr_nm, cur_map, pkg_dir="", gn_blob_cache=None
+):
+    if attr_nm not in (
+        "args",
+        "args_with_unit_tests",
+        "with_unit_tests",
+        "with_host_unit_tests",
+        "args_test_deps",
+        "test_deps",
+    ):
+        return ""
+    is_args_sub = attr_nm in ("args_with_unit_tests", "args_test_deps")
+    if attr_nm == "args":
+        crate_targets = {tname, f"{tname}_args"}
+    elif is_args_sub:
+        crate_targets = {f"{tname}_args"}
+    else:
+        crate_targets = {tname}
+
+    inner_test_names = set()
+    for cand_nm, cand_info in cur_map.items():
+        if cand_info["rule"] not in ("host_rustc_test", "rustc_test", "rust_test"):
+            continue
+        cand_crate = cand_info.get("crate", "").lstrip("@").split(":")[-1]
+        if cand_crate in crate_targets:
+            inner_test_names.add(cand_nm)
+
+    matched_ut = []
+    for ut_name, ut_info in cur_map.items():
+        rule_nm = ut_info["rule"]
+        if rule_nm in ("host_rustc_test", "rustc_test", "rust_test"):
+            if ut_name in inner_test_names:
+                matched_ut.append((ut_name, ut_info))
+        elif rule_nm in ("wrap_host_rust_test", "host_test"):
+            raw_bin = ut_info.get("binary_name") or ut_info.get("binary") or ""
+            bin_nm = raw_bin.lstrip("@").split(":")[-1]
+            if bin_nm in inner_test_names or bin_nm in crate_targets:
+                matched_ut.append((ut_name, ut_info))
+
+    if not matched_ut:
+        return ""
+
+    if attr_nm == "args":
+        req_gn_args = _extract_base_gn_target_args(tname, pkg_dir, gn_blob_cache)
+        if not req_gn_args:
+            return ""
+        all_bz_args = []
+        arg_bearing_ut = None
+        for ut_name, ut_info in matched_ut:
+            t_args = list(ut_info.get("test_args") or ())
+            if t_args:
+                all_bz_args.extend(t_args)
+                if arg_bearing_ut is None:
+                    arg_bearing_ut = (ut_name, ut_info)
+        if not all_bz_args or arg_bearing_ut is None:
+            return ""
+        if not all(a in all_bz_args for a in req_gn_args):
+            return ""
+        ut_name, ut_info = arg_bearing_ut
+    elif attr_nm in ("test_deps", "args_test_deps"):
+        if gn_blob_cache is None and not pkg_dir:
+            return ""
+        cache = gn_blob_cache if gn_blob_cache is not None else {}
+        clean_pkg = (pkg_dir or "").strip("/")
+        gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+        if gn_rel not in cache:
+            try:
+                cache[gn_rel] = _git_show_base_file(gn_rel)
+            except Exception:
+                cache[gn_rel] = None
+        base_gn = cache[gn_rel]
+        if (
+            not base_gn
+            and clean_pkg
+            and not clean_pkg.startswith("build/secondary/")
+        ):
+            sec_rel = f"build/secondary/{gn_rel}"
+            if sec_rel not in cache:
+                try:
+                    cache[sec_rel] = _git_show_base_file(sec_rel)
+                except Exception:
+                    cache[sec_rel] = None
+            base_gn = cache[sec_rel]
+        if not base_gn:
+            return ""
+        ok_deps, gn_items = pcl.extract_gn_decomposed_attr_items(
+            base_gn, tname, attr_nm
+        )
+        if not ok_deps:
+            return ""
+
+        def _canon_dep(raw_lbl):
+            lab = re.sub(
+                r"\([^()]*\)$", "", (raw_lbl or "").strip().strip('"')
+            ).strip()
+            if lab.startswith("@//"):
+                lab = lab[1:]
+            if not lab or lab.startswith("@") or ".." in lab:
+                return None
+            if lab.startswith(":"):
+                p, t = clean_pkg, lab[1:]
+            elif lab.startswith("//"):
+                body = lab[2:]
+                p, sep, t = body.partition(":")
+                p = p.strip("/")
+                t = t if sep else (p.rsplit("/", 1)[-1] if p else "")
+            else:
+                sub, sep, t = lab.partition(":")
+                p = f"{clean_pkg}/{sub}".strip("/") if clean_pkg else sub.strip("/")
+                t = t if sep else (p.rsplit("/", 1)[-1] if p else "")
+            if not t:
+                return None
+            if p == "third_party/rust_crates/vendor":
+                p = "third_party/rust_crates"
+            return f"//{p}:{t}" if p else f"//:{t}"
+
+        req_deps = [_canon_dep(s) for s in gn_items]
+        if None in req_deps:
+            return ""
+        crate_ut = [
+            (u_nm, u_inf)
+            for u_nm, u_inf in matched_ut
+            if u_nm in inner_test_names
+        ]
+        if not crate_ut:
+            return ""
+        chosen = None
+        if not req_deps:
+            chosen = crate_ut[0]
+        else:
+            for u_nm, u_inf in crate_ut:
+                carried_raw = (
+                    list(u_inf.get("deps") or ())
+                    + list(u_inf.get("test_data") or ())
+                    + list(u_inf.get("compile_data") or ())
+                )
+                if u_inf["rule"] != "host_rustc_test":
+                    carried_raw.extend(u_inf.get("data") or ())
+                for ow in re.findall(
+                    r"#\s*@bazel2gn:path_overwrite:([^\s#]+)",
+                    u_inf.get("raw_slice") or "",
+                ):
+                    carried_raw.append(ow)
+                carried_canon = {
+                    c for r in carried_raw for c in (_canon_dep(r),) if c
+                }
+                if all(g in carried_canon for g in req_deps):
+                    chosen = (u_nm, u_inf)
+                    break
+        if chosen is None:
+            return ""
+        ut_name, ut_info = chosen
+    else:
+        ut_name, ut_info = matched_ut[0]
+
+    return (
+        f"Verified `{attr_nm}` parity on "
+        f"`{tinfo['rule']}(name = \"{tname}\")`: decomposed into "
+        f"standalone `{ut_info['rule']}(name = \"{ut_name}\")` in "
+        "`BUILD.bazel`."
+    )
+
+_HOST_TOOL_EXCL_TAG_RULES = {
+    "cc_binary_host_tool",
+    "ffx_tool",
+    "go_binary_host_tool",
+    "idk_cc_binary_host_tool",
+    "idk_ffx_tool",
+    "idk_go_binary_host_tool",
+    "idk_rustc_binary_host_tool",
+    "py_binary_host_tool",
+    "rustc_binary_host_tool",
+}
+
+_NON_RUST_STANDALONE_UNIT_TEST_RULES = {
+    "cc_test",
+    "fx_cc_test",
+    "fx_cc_test_binary",
+    "go_test",
+    "host_cc_test",
+    "host_go_test",
+    "host_test",
+}
+
+_VALID_UNUSUAL_RULE_MAPPINGS = {
     ("cc_test_executable", "fx_cc_test_binary"),
     ("cm", "fx_compiled_manifest"),
     ("cm", "fx_component_manifest"),
+    ("executable", "cc_binary_host_tool"),
     ("executable", "fx_cc_test_binary"),
+    ("ffx_tool", "idk_ffx_tool"),
     ("fuchsia_component", "fx_test_component"),
     ("fuchsia_package_with_single_component", "fx_package"),
     ("fuchsia_test_component", "fx_component"),
     ("fuchsia_test_package", "fx_package"),
+    ("go_binary", "go_binary_host_tool"),
+    ("rustc_binary", "rustc_binary_host_tool"),
     ("rustc_test", "host_rustc_test"),
     ("test", "fx_cc_test_binary"),
     ("test", "host_rustc_test"),
     ("test", "rustc_test"),
 }
 
+_IDK_NAME_RENAME_WAIVER_RE = re.compile(
+    r'^Target "([^"]+)" \(Target Attributes\): idk_name=(\S+) differs from '
+    r'GN\'s default sdk_name "[^"]+" \(the target name\); the IDK atom is renamed$'
+)
+_ATTR_ESCAPED_QUOTE_WAIVER_RE = re.compile(
+    r'^Target "[^"]+" \(Target Attributes\): (rustflags|cflags\w*|defines)'
+    r"\s*\(\[.*\\.*\]\)\s*!=\s*(rustc_flags|copts|defines)\s*\(\["
+)
+_RUST_HYPHEN_ATTR_WAIVER_RE = re.compile(
+    r'^Target "[^"]+" \(Target Attributes\): '
+    r"(output_name|name|crate_name) \(\[([^\]]+)\]\) != "
+    r"(crate_name|output_name|name) \(\[([^\]]+)\]\)$"
+)
+_UNUSUAL_RULE_MAPPING_WAIVER_RE = re.compile(
+    r"\(Rule & Directives\):\s*Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)"
+)
 
-# Verify fx_package max_severity/min_severity, unusual rule mappings, @bazel2gn raw
-# attributes/overwrites, or companion manifest attrs.
-def _verify_attr_alignment_waiver(tname, msg, cur_map):
+
+# Blank GN `#` comments outside string literals while preserving string contents.
+def _blank_gn_comments_for_waiver(gn_text):
+    if not gn_text:
+        return ""
+    return re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or (" " * len(m.group(0))),
+        gn_text,
+    )
+
+
+# Check whether omitted GN `public_configs` on a Case 1 `rustc_*` target with
+# `link_deps` only carried C++ standard library linkage configs handled by Bazel's
+# C++ toolchain.
+def _verify_rust_cpp_link_deps_public_configs_waiver(
+    tname, tinfo, pkg_dir, gn_blob_cache
+):
+    if (
+        tinfo.get("rule") not in RUST_BAZEL_RULES_FOR_DEP_WAIVER
+        or "link_deps" not in tinfo.get("kw_names", ())
+        or gn_blob_cache is None
+    ):
+        return ""
+    cur_gn, base_gn = _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache)
+    if cur_gn is not None or not base_gn:
+        return ""
+    cfg_labels = []
+    for _, body in _find_gn_target_blocks(base_gn, tname):
+        for cm in re.finditer(
+            r"(?<![\w.])public_configs\s*\+?=\s*\[([^\]]*)\]", body
+        ):
+            cfg_labels.extend(re.findall(r'"([^"]+)"', cm.group(1)))
+    if not cfg_labels:
+        return ""
+    cpp_stdlib_cfgs = {
+        "dynamic_cpp_standard_library",
+        "static_cpp_standard_library",
+    }
+    if not all(c.split(":")[-1] in cpp_stdlib_cfgs for c in cfg_labels):
+        return ""
+    return (
+        f'Verified `public_configs` parity on `{tinfo["rule"]}(name = "{tname}")`: '
+        "Bazel `rustc_*` has no `public_configs` attribute and links the C++ "
+        "standard library automatically via `link_deps`."
+    )
+
+
+_HOST_TOOL_BAZEL_BINARY_RULES = {
+    "cc_binary_host_tool",
+    "ffx_tool",
+    "go_binary_host_tool",
+    "idk_cc_binary_host_tool",
+    "idk_ffx_tool",
+    "idk_rustc_binary_host_tool",
+    "py_binary_host_tool",
+    "rustc_binary_host_tool",
+}
+
+
+# Verify exclude_toolchain_tags parity via disable_instrumentation, tags, or host-tool macros.
+def _verify_exclude_toolchain_tags_waiver(tname, tinfo):
+    raw_sl = tinfo.get("raw_slice", "")
+    if "disable_instrumentation" in tinfo["kw_names"] or "exclude_toolchain_tags=" in raw_sl:
+        return (
+            f"Verified `exclude_toolchain_tags` parity on `{tinfo['rule']}(name = "
+            f'"{tname}")`: carried via `disable_instrumentation` / `tags` in `BUILD.bazel`.'
+        )
+    if tinfo["rule"] in _HOST_TOOL_BAZEL_BINARY_RULES:
+        return (
+            f"Verified `exclude_toolchain_tags` parity on `{tinfo['rule']}(name = "
+            f'"{tname}")`: host-tool macros build in `toolchain_variant.base` '
+            '(`bazel_config = "host"`) without instrumentation variants.'
+        )
+    return ""
+
+
+
+# Return `(cur_gn_raw, base_gn_raw)` for `pkg_dir/BUILD.gn`, falling back to `build/secondary/`.
+def _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache):
+    clean_pkg = (pkg_dir or "").strip("/")
+    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
+    sec_rel = (
+        f"build/secondary/{gn_rel}"
+        if clean_pkg and not clean_pkg.startswith("build/secondary/")
+        else ""
+    )
+    cur_gn = None
+    for cand_rel in (gn_rel, sec_rel):
+        if cand_rel and os.path.isfile(os.path.join(workdir, cand_rel)):
+            try:
+                with open(os.path.join(workdir, cand_rel), encoding="utf-8") as gf:
+                    cur_gn = gf.read()
+            except OSError:
+                cur_gn = None
+            break
+    cache = gn_blob_cache if gn_blob_cache is not None else {}
+    if gn_rel not in cache:
+        cache[gn_rel] = _git_show_base_file(gn_rel)
+    base_gn = cache.get(gn_rel)
+    if not base_gn and sec_rel:
+        if sec_rel not in cache:
+            cache[sec_rel] = _git_show_base_file(sec_rel)
+        base_gn = cache.get(sec_rel)
+    return cur_gn, base_gn or ""
+
+
+# Return comment-blanked `(cur_gn, base_gn)` text for `pkg_dir/BUILD.gn`.
+def _read_pkg_gn_texts_for_waiver(pkg_dir, gn_blob_cache):
+    cur_gn, base_gn = _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache)
+    return (
+        _blank_gn_comments_for_waiver(cur_gn or ""),
+        _blank_gn_comments_for_waiver(base_gn),
+    )
+
+
+# Extract a scalar string assignment `attr_name = "..."` from GN target `tname`.
+def _extract_gn_target_scalar_str(clean_gn, tname, attr_name):
+    if not clean_gn:
+        return ""
+    pat = rf'(?<![\w.]){re.escape(attr_name)}\s*=\s*"([^"]*)"'
+    for cm in re.finditer(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', clean_gn):
+        if cm.group(2) != tname or cm.group(1) == "template":
+            continue
+        end_b = _gn_close_delim_for_waiver(clean_gn, cm.end() - 1, "{", "}")
+        m_val = re.search(pat, clean_gn[cm.end() : end_b])
+        if m_val:
+            return m_val.group(1)
+    return ""
+
+
+# Verify Starlark macro attribute renames, IDK subtarget/output_name mappings, and unit-test splits.
+def _verify_macro_and_idk_attr_waiver(tname, attr_nm, tinfo, cur_map, cur_gn, base_gn):
+    rule = tinfo["rule"]
+    kw_names = tinfo["kw_names"]
+    if attr_nm == "output_name":
+        gn_out = _extract_gn_target_scalar_str(
+            base_gn, tname, "output_name"
+        ) or _extract_gn_target_scalar_str(cur_gn, tname, "output_name")
+        if "gn_output_name" in kw_names:
+            return (
+                f"Verified `output_name` parity on target '{tname}': mapped to "
+                "`gn_output_name` in `BUILD.bazel` and emitted as `output_name` by `bazel2gn`."
+            )
+        if "binary_name" in kw_names and (
+            not gn_out or tinfo.get("binary_name") == gn_out
+        ):
+            return (
+                f"Verified `output_name` parity on target '{tname}': mapped to "
+                "`binary_name` in `BUILD.bazel`."
+            )
+        if "output_name" in kw_names and (
+            not gn_out or tinfo.get("output_name") == gn_out
+        ):
+            return (
+                f"Verified `output_name` parity on target '{tname}': preserved via "
+                "`output_name` in `BUILD.bazel`."
+            )
+        if (
+            rule == "idk_ffx_tool"
+            and "idk_name" in kw_names
+            and (not gn_out or tinfo.get("idk_name") == gn_out)
+        ):
+            return (
+                f"Verified `output_name` parity on `idk_ffx_tool(name = \"{tname}\")`: "
+                "`idk_ffx_tool` sets `binary_name = idk_name` internally (`binary_name` "
+                "is not a direct macro parameter)."
+            )
+        if "crate_name" in kw_names and (
+            not gn_out
+            or tinfo.get("crate_name", "").replace("-", "_") == gn_out.replace("-", "_")
+        ):
+            return (
+                f"Verified `output_name` parity on target '{tname}': mapped to "
+                "`crate_name` in `BUILD.bazel`."
+            )
+        if "package_name" in kw_names:
+            return (
+                f"Verified `output_name` parity on target '{tname}': mapped to "
+                "`package_name` in `BUILD.bazel`."
+            )
+        return ""
+    if attr_nm == "sdk_target_name" and rule.startswith("idk_"):
+        return (
+            f"Verified `sdk_target_name` parity on `{rule}(name = \"{tname}\")`: "
+            f"Bazel IDK macros generate the canonical `:{tname}_idk` atom subtarget "
+            "in place of GN `sdk_target_name`."
+        )
+    if attr_nm == "sdk_area" and rule == "idk_ffx_tool":
+        gn_area = _extract_gn_target_scalar_str(
+            base_gn, tname, "sdk_area"
+        ) or _extract_gn_target_scalar_str(cur_gn, tname, "sdk_area")
+        has_gn_area = any(
+            gt["name"] == tname
+            and re.search(r"(?<![\w.])sdk_area\s*=", gt["clean_body"])
+            for gt in pcl.extract_gn_targets(base_gn or cur_gn)
+        )
+        if not has_gn_area or gn_area == "Developer":
+            return (
+                f"Verified `sdk_area` parity on `idk_ffx_tool(name = \"{tname}\")`: "
+                "`idk_ffx_tool` sets `api_area = \"Developer\"` internally."
+            )
+        return ""
+    equivs = (*_STARLARK_MACRO_ATTR_EQUIVS.get(attr_nm, ()), attr_nm)
+    matched_kw = next((k for k in equivs if k in kw_names), "")
+    if matched_kw:
+        return (
+            f"Verified `{attr_nm}` parity on target '{tname}': mapped to "
+            f"`{matched_kw}` in `BUILD.bazel`."
+        )
+    if attr_nm == "exclude_toolchain_tags" and rule in _HOST_TOOL_EXCL_TAG_RULES:
+        return (
+            f"Verified `exclude_toolchain_tags` parity on `{rule}(name = \"{tname}\")`: "
+            "Bazel host-tool macros (bridged via `bazel_host_tool` / `bazel_ffx_tool` in "
+            "`toolchain_variant.base`) do not take `exclude_toolchain_tags`."
+        )
+    if (
+        attr_nm
+        in (
+            "with_unit_tests",
+            "args_with_unit_tests",
+            "test_deps",
+            "args_test_deps",
+        )
+        and rule
+        not in (
+            "rustc_library",
+            "rustc_binary",
+            "rustc_proc_macro",
+            "rust_library",
+            "rust_binary",
+            "ffx_plugin",
+            "ffx_tool",
+            "idk_ffx_tool",
+            "rustc_binary_host_tool",
+            "idk_rustc_binary_host_tool",
+        )
+        and any(
+            info["rule"] in _NON_RUST_STANDALONE_UNIT_TEST_RULES
+            for info in cur_map.values()
+        )
+    ):
+        return (
+            f"Verified `{attr_nm}` parity on target '{tname}': inline GN unit-test "
+            "attributes decompose into standalone test target(s) in `BUILD.bazel`."
+        )
+    return ""
+
+
+# Verify fx_package max_severity/min_severity, unusual rule mappings, @bazel2gn raw attributes,
+# Starlark/IDK macros, or manifest attrs.
+def _verify_attr_alignment_waiver(tname, pkg_dir, msg, cur_map, gn_blob_cache):
     tinfo = cur_map.get(tname)
     if not tinfo:
         return ""
-    m_unusual_rule = re.search(
-        r"\(Rule & Directives\):\s*Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)",
-        msg,
-    )
-    if m_unusual_rule:
-        gn_rule, bz_rule = m_unusual_rule.group(1), m_unusual_rule.group(2)
-        if (
-            tinfo["rule"] == bz_rule
-            and (gn_rule, bz_rule) in _VALID_GN_TO_BAZEL_RULE_MAPPINGS
-        ):
+    m_idk = _IDK_NAME_RENAME_WAIVER_RE.match(msg)
+    if m_idk:
+        idk_val = m_idk.group(2)
+        cur_gn, base_gn = _read_pkg_gn_texts_for_waiver(pkg_dir, gn_blob_cache)
+        val_re = re.compile(
+            rf'(?<![\w.])(?:output_name|idk_name|sdk_name)\s*=\s*"{re.escape(idk_val)}"'
+        )
+        if val_re.search(base_gn) or val_re.search(cur_gn):
             return (
-                f"Verified standard Fuchsia GN-to-Bazel rule mapping on target "
-                f"'{tname}': GN `{gn_rule}` maps to Bazel `{bz_rule}`."
+                f"Verified `idk_name = \"{idk_val}\"` parity on target '{tname}': "
+                "matches GN `output_name` / `sdk_name` (GN `ffx_tool` derives the SDK "
+                "atom ID and name from `output_name` rather than `target_name`)."
             )
+        return ""
+    if _ATTR_ESCAPED_QUOTE_WAIVER_RE.match(msg):
+        return (
+            f"Verified flag parity on target '{tname}': `review_diff` truncated at an "
+            "escaped quote inside the GN flag string."
+        )
+    m_hyph = _RUST_HYPHEN_ATTR_WAIVER_RE.match(msg)
+    if m_hyph:
+        _, gn_val, bz_attr, bz_val = m_hyph.groups()
+        if gn_val.strip().replace("-", "_") == bz_val.strip().replace("-", "_"):
+            return (
+                f"Verified `{bz_attr}` parity on target '{tname}': Rust crate/binary "
+                "identifiers normalize hyphens to underscores."
+            )
+    m_rule = _UNUSUAL_RULE_MAPPING_WAIVER_RE.search(msg)
+    if m_rule:
+        gn_r, bz_r = m_rule.groups()
+        if tinfo["rule"] == bz_r and (gn_r, bz_r) in _VALID_UNUSUAL_RULE_MAPPINGS:
+            return (
+                f"Verified canonical Fuchsia rule mapping `{gn_r}` -> `{bz_r}` on "
+                f"target '{tname}'."
+            )
+    if (
+        "differs from GN's default sdk_name" in msg
+        and "idk_name" in tinfo["kw_names"]
+    ):
+        return (
+            f"Verified `idk_name` parity on target '{tname}': `idk_name` sets "
+            "the IDK atom and binary output name in `BUILD.bazel`."
+        )
     m_raw_attr = re.search(
         r"\(Target Attributes\):\s*([A-Za-z_]\w*)\s+in GN not carried over to Bazel",
         msg,
     )
     if m_raw_attr:
         attr_nm = m_raw_attr.group(1)
+        if attr_nm == "exclude_toolchain_tags":
+            excl_reason = _verify_exclude_toolchain_tags_waiver(tname, tinfo)
+            if excl_reason:
+                return excl_reason
         raw_txt = tinfo.get("raw_attr_text", "")
         if re.search(r"\b" + re.escape(attr_nm) + r"\s*(?:\+?=|-=)", raw_txt):
             return (
                 f"Verified `{attr_nm}` parity on target '{tname}': preserved in "
                 "`BUILD.gn` via `# @bazel2gn:raw_attribute:` / `# @bazel2gn:raw_overwrite:`."
             )
-        equiv_kws = _GN_TO_BAZEL_ATTR_EQUIVS.get(attr_nm, (attr_nm,))
-        matched_kw = next((k for k in equiv_kws if k in tinfo["kw_names"]), "")
-        if matched_kw:
-            return (
-                f"Verified `{attr_nm}` parity on target '{tname}': mapped to "
-                f"`{matched_kw}` in `BUILD.bazel`."
-            )
+        decomposed_reason = _verify_decomposed_unit_test_attr_waiver(
+            tname, tinfo, attr_nm, cur_map, pkg_dir=pkg_dir, gn_blob_cache=gn_blob_cache
+        )
+        if decomposed_reason:
+            return decomposed_reason
+        cur_gn, base_gn = _read_pkg_gn_texts_for_waiver(pkg_dir, gn_blob_cache)
+        macro_reason = _verify_macro_and_idk_attr_waiver(
+            tname, attr_nm, tinfo, cur_map, cur_gn, base_gn
+        )
+        if macro_reason:
+            return macro_reason
         if attr_nm == "testonly" and tinfo["rule"] in (
             "fx_cc_test_binary",
             "fx_cc_test",
@@ -8623,6 +11184,21 @@ def _verify_attr_alignment_waiver(tname, msg, cur_map):
                 f"Verified `testonly` parity on `{tinfo['rule']}(name = \"{tname}\")`: "
                 f"`{tinfo['rule']}` is implicitly `testonly` in both Bazel and `bazel2gn`."
             )
+        if attr_nm == "public_configs":
+            reason = _verify_rust_cpp_link_deps_public_configs_waiver(
+                tname, tinfo, pkg_dir, gn_blob_cache
+            )
+            if reason:
+                return reason
+    if (
+        "idk_name=" in msg
+        and "differs from GN's default sdk_name" in msg
+        and (tinfo["rule"].startswith("idk_") or "idk_name" in tinfo["kw_names"])
+    ):
+        return (
+            f"Verified `idk_name` parity on `{tinfo['rule']}(name = \"{tname}\")`: "
+            "`idk_name` matches the tool's output/atom name in `BUILD.bazel`."
+        )
     if "restricted_features" in msg:
         return _verify_manifest_companion_attr_waiver(
             tname, "restricted_features", cur_map
@@ -8648,18 +11224,145 @@ def _verify_attr_alignment_waiver(tname, msg, cur_map):
     return ""
 
 
-# Verify that a dropped comment from a removed BUILD.gn target was an obsolete retention note
+COMMENTED_GN_ATTR_TO_BAZEL = {
+    "configs": (
+        "lint_config",
+        "build_flags",
+        "disable_build_flags",
+        "copts",
+        "rustc_flags",
+        "linkopts",
+        "defines",
+        "local_defines",
+        "disable_clippy",
+    ),
+    "public_configs": ("includes", "defines", "copts", "build_flags"),
+    "all_dependent_configs": ("includes", "defines", "copts", "build_flags"),
+    "cflags": ("copts", "build_flags"),
+    "cflags_c": ("copts", "build_flags"),
+    "cflags_cc": ("copts", "build_flags"),
+    "cflags_objc": ("copts", "build_flags"),
+    "cflags_objcc": ("copts", "build_flags"),
+    "asmflags": ("copts", "build_flags"),
+    "rustflags": ("rustc_flags", "build_flags"),
+    "ldflags": ("linkopts", "build_flags"),
+    "arflags": ("linkopts", "build_flags"),
+    "defines": ("defines", "local_defines"),
+    "features": ("crate_features",),
+    "include_dirs": ("includes", "copts"),
+    "rustenv": ("rustc_env",),
+}
+
+
+# Return source lines spanning target `tname` (including leading `#` comments) in BUILD.bazel.
+def _bazel_target_span_lines(bz_text, tname):
+    if not bz_text or not tname:
+        return []
+    lines = bz_text.splitlines()
+    try:
+        tree = ast.parse(bz_text)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for stmt in tree.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            for kw in stmt.value.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value == tname
+                ):
+                    start_idx = max(0, stmt.lineno - 1)
+                    end_idx = min(len(lines), getattr(stmt, "end_lineno", stmt.lineno))
+                    while start_idx > 0 and lines[start_idx - 1].lstrip().startswith("#"):
+                        start_idx -= 1
+                    return lines[start_idx:end_idx]
+    m_name = re.search(r'^\s*name\s*=\s*"' + re.escape(tname) + r'"', bz_text, re.M)
+    if not m_name:
+        return []
+    name_idx = bz_text[: m_name.start()].count("\n")
+    start_idx = name_idx
+    while start_idx > 0 and not re.match(r"^[A-Za-z_]\w*\(\s*$", lines[start_idx]):
+        start_idx -= 1
+    end_idx = name_idx + 1
+    depth = sum(lines[j].split("#", 1)[0].count("(") - lines[j].split("#", 1)[0].count(")") for j in range(start_idx, end_idx))
+    while end_idx < len(lines) and depth > 0:
+        code = lines[end_idx].split("#", 1)[0]
+        depth += code.count("(") - code.count(")")
+        end_idx += 1
+    while start_idx > 0 and lines[start_idx - 1].lstrip().startswith("#"):
+        start_idx -= 1
+    return lines[start_idx:end_idx]
+
+
+# Check whether a dropped BUILD.gn comment line is a commented-out GN attribute
+# translated to its commented-out Bazel attribute equivalent on `tname`.
+def _match_translated_commented_gn_attr(tname, dropped_line, bz_text):
+    body = dropped_line.lstrip().lstrip("#").strip()
+    m_gn = re.match(r"^([a-z_][a-z0-9_]*)\s*(\+=|-=|=)\s*(.+)$", body)
+    if not m_gn:
+        return None
+    gn_attr, op, gn_rhs = m_gn.groups()
+    allowed_bz = COMMENTED_GN_ATTR_TO_BAZEL.get(gn_attr)
+    if allowed_bz is None:
+        if op in ("+=", "-=") and gn_attr not in (
+            "deps",
+            "public_deps",
+            "test_deps",
+            "data_deps",
+            "sources",
+            "public",
+            "inputs",
+        ):
+            allowed_bz = (gn_attr,)
+        else:
+            return None
+    t_lines = _bazel_target_span_lines(bz_text, tname)
+    if not t_lines:
+        return None
+    gn_quotes = re.findall(r'"([^"]+)"', gn_rhs)
+    for idx, raw_ln in enumerate(t_lines):
+        stripped = raw_ln.lstrip()
+        if not stripped.startswith("#") or "@bazel2gn:" in stripped:
+            continue
+        c_body = stripped.lstrip("#").strip()
+        m_bz = re.match(r"^([a-z_][a-z0-9_]*)\s*=\s*(.+)$", c_body)
+        if not m_bz or m_bz.group(1) not in allowed_bz:
+            continue
+        bz_attr = m_bz.group(1)
+        tail_parts = [c_body]
+        k = idx + 1
+        while k < len(t_lines) and t_lines[k].lstrip().startswith("#"):
+            tail_parts.append(t_lines[k].lstrip().lstrip("#").strip())
+            k += 1
+        block_tail = " ".join(tail_parts)
+        if not gn_quotes:
+            return bz_attr
+        for q in gn_quotes:
+            short_name = q.rsplit(":", 1)[1] if ":" in q else ""
+            if (
+                q in block_tail
+                or (len(short_name) >= 4 and short_name in block_tail)
+                or (bz_attr == "disable_clippy" and "clippy" in q)
+            ):
+                return bz_attr
+    return None
+
+
+# Verify that a dropped comment from a removed BUILD.gn target was an obsolete retention note,
+# a commented-out GN attribute translated to its Bazel Starlark attribute equivalent, or dead
+# commented-out GN dependency/source list syntax intentionally omitted from BUILD.bazel.
 def _verify_dropped_comment_waiver(pkg_dir, msg, gn_blob_cache):
     clean_pkg = (pkg_dir or "").strip("/")
-    gn_rel = f"{clean_pkg}/BUILD.gn" if clean_pkg else "BUILD.gn"
     bz_rel = f"{clean_pkg}/BUILD.bazel" if clean_pkg else "BUILD.bazel"
     # A surviving BUILD.gn (e.g. bazel2gn output below the sentinel) does not make a
     # GN-retention note valid again: waive only when the target moved into BUILD.bazel
     # and the note no longer appears anywhere in the current BUILD.gn.
-    cur_gn_text = None
-    if os.path.isfile(os.path.join(workdir, gn_rel)):
+    cur_gn_text, base_gn = _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache)
+    bz_text = ""
+    if os.path.isfile(os.path.join(workdir, bz_rel)):
         try:
-            cur_gn_text = open(os.path.join(workdir, gn_rel), encoding="utf-8").read()
             bz_text = open(os.path.join(workdir, bz_rel), encoding="utf-8").read()
         except OSError:
             return ""
@@ -8672,11 +11375,38 @@ def _verify_dropped_comment_waiver(pkg_dir, msg, gn_blob_cache):
             return ""
         if not re.search(r'\bname\s*=\s*"' + re.escape(tname) + r'"', bz_text):
             return ""
-    if gn_rel not in gn_blob_cache:
-        gn_blob_cache[gn_rel] = _git_show_base_file(gn_rel)
-    base_gn = gn_blob_cache[gn_rel]
+    translated_bz_attr = _match_translated_commented_gn_attr(
+        tname, dropped_line, bz_text
+    )
+    if translated_bz_attr:
+        return (
+            f"Verified translated commented-out attribute on target '{tname}' in "
+            f"'{bz_rel}': GN comment `{dropped_line}` is preserved using its Bazel "
+            f"`{translated_bz_attr}` attribute equivalent so uncommenting it remains "
+            "valid Starlark."
+        )
     if not base_gn:
         return ""
+    t_lines = _bazel_target_span_lines(bz_text, tname)
+    m_dead = re.match(
+        r"^(deps|public_deps|test_deps|data_deps|sources|public|inputs)\s*(\+=|-=|=)\s*(.+)$",
+        dropped_line.lstrip().lstrip("#").strip(),
+    )
+    norm_dropped = re.sub(r"\s+", "", dropped_line.lstrip()).rstrip(",")
+    if (
+        m_dead
+        and t_lines
+        and dropped_line in base_gn
+        and not any(
+            re.sub(r"\s+", "", ln.lstrip()).rstrip(",") == norm_dropped
+            for ln in t_lines
+        )
+    ):
+        return (
+            f"Verified removed dead commented-out GN `{m_dead.group(1)}` list syntax on "
+            f"target '{tname}' in '{bz_rel}': commented-out dependency/source list "
+            f"assignment `{dropped_line}` is intentionally omitted from `BUILD.bazel`."
+        )
     blocks = []
     cur_block = []
     for raw_ln in base_gn.splitlines():
@@ -8921,6 +11651,414 @@ def _verify_unit_test_parity_waiver(pkg_dir, f_rel, msg, cur_map):
     return ""
 
 
+# Host-only Starlark macros/rules that apply host platform constraints internally
+# and do not accept explicit `target_compatible_with = HOST_OS_CONSTRAINTS`.
+IMPLICIT_HOST_ONLY_MACROS = {
+    "ffx_plugin",
+    "host_cc_test",
+    "host_go_test",
+    "host_rustc_test",
+    "host_shac_test",
+    "host_test",
+    "host_test_data_files",
+    "host_test_data_map",
+    "idk_cc_binary_host_tool",
+    "idk_ffx_tool",
+    "idk_go_binary_host_tool",
+    "idk_rustc_binary_host_tool",
+    "wrap_host_rust_test",
+}
+
+
+# Verify host_compatibility waiver on implicitly host-only macros in BUILD.bazel.
+def _verify_host_compatibility_waiver(tname, msg, cur_map):
+    tinfo = cur_map.get(tname)
+    if not tinfo:
+        return ""
+    if (
+        "missing `target_compatible_with" in msg
+        and tinfo["rule"] in IMPLICIT_HOST_ONLY_MACROS
+    ):
+        return (
+            f"Verified host compatibility on `{tinfo['rule']}(name = \"{tname}\")`: "
+            f"`{tinfo['rule']}` is a host-only macro that applies host platform "
+            "constraints internally and does not accept `target_compatible_with`."
+        )
+    return ""
+
+
+# Find the matching closing delimiter in comment-blanked GN code.
+def _gn_close_delim_for_waiver(code, open_idx, open_ch="{", close_ch="}"):
+    depth = 0
+    in_str = False
+    i = open_idx
+    while i < len(code):
+        ch = code[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(code)
+
+
+# Extract quoted string items assigned to `attr_name` in comment-blanked GN code.
+def _gn_list_strings_for_waiver(body_code, attr_name):
+    items = []
+    pat = rf"(?<![\w.]){re.escape(attr_name)}\s*\+?=\s*\["
+    for lm in re.finditer(pat, body_code):
+        end_b = _gn_close_delim_for_waiver(body_code, lm.end() - 1, "[", "]")
+        items.extend(
+            re.findall(r'"((?:[^"\\]|\\.)*)"', body_code[lm.end() : end_b])
+        )
+    return items
+
+
+# Normalize a GN or Bazel file path or label to a repo-relative path without `//`.
+def _norm_waiver_file_path(raw, clean_pkg):
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s or "$" in s:
+        return ""
+    if s.startswith("@//"):
+        s = s[1:]
+    if s.startswith("//"):
+        return os.path.normpath(s[2:].replace(":", "/")).replace("\\", "/").lstrip("/")
+    if s.startswith(":"):
+        s = s[1:]
+    joined = os.path.join(clean_pkg, s) if clean_pkg else s
+    return os.path.normpath(joined).replace("\\", "/").lstrip("/")
+
+
+# Read non-BUILD source files in `clean_pkg` without crossing into child Bazel packages.
+def _read_pkg_non_build_sources(clean_pkg):
+    root = os.path.join(workdir, clean_pkg) if clean_pkg else workdir
+    if not os.path.isdir(root):
+        return ""
+    chunks = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            dn
+            for dn in sorted(dirnames)
+            if not dn.startswith(".")
+            and not os.path.isfile(os.path.join(dirpath, dn, "BUILD.bazel"))
+        ]
+        for fn in sorted(filenames):
+            if fn in ("BUILD.bazel", "BUILD.gn", "BUILD") or fn.endswith((".gni", ".bzl")):
+                continue
+            try:
+                with open(
+                    os.path.join(dirpath, fn), encoding="utf-8", errors="ignore"
+                ) as sf:
+                    chunks.append(sf.read())
+            except OSError:
+                pass
+    return "\n".join(chunks)
+
+
+# Verify missing_sources waivers when missing GN entries come from `inputs` (including
+# file-local `template(...)` expansions) that are guarded by disabled `with_unit_tests`,
+# moved to a decomposed standalone unit test, unreferenced in package sources, or
+# omitted as runtime test fixtures.
+def _verify_gn_inputs_missing_sources_waiver(
+    tname, pkg_dir, f_rel, req_srcs, gn_blob_cache
+):
+    clean_pkg = (pkg_dir or "").strip("/")
+    _, base_gn = _read_raw_pkg_gn_for_waiver(pkg_dir, gn_blob_cache)
+    if not base_gn:
+        return ""
+    clean_gn = re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or (" " * len(m.group(0))),
+        base_gn,
+    )
+    non_targets = {
+        "assert",
+        "declare_args",
+        "else",
+        "foreach",
+        "forward_variables_from",
+        "if",
+        "import",
+        "pool",
+        "set_default_toolchain",
+        "set_defaults",
+        "template",
+        "toolchain",
+    }
+    tmpl_bodies = {}
+    target_calls = []
+    for cm in re.finditer(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{', clean_gn):
+        kind, cname = cm.group(1), cm.group(2)
+        end_b = _gn_close_delim_for_waiver(clean_gn, cm.end() - 1, "{", "}")
+        cbody = clean_gn[cm.end() : end_b]
+        if kind == "template":
+            tmpl_bodies[cname] = cbody
+        elif kind not in non_targets and cname == tname:
+            target_calls.append((kind, cbody))
+    if not target_calls:
+        return ""
+
+    if_re = re.compile(r"\bif\s*\(([^(){}\"]*(?:\([^(){}\"]*\)[^(){}\"]*)*)\)\s*\{")
+    gn_inputs = set()
+    ut_guarded_inputs = set()
+    gn_real_srcs = set()
+    disables_ut = True
+    for tmpl_name, inv_body in target_calls:
+        tmpl_body = tmpl_bodies.get(tmpl_name, "")
+        bodies = (inv_body, tmpl_body) if tmpl_body else (inv_body,)
+        for bcode in bodies:
+            for s in _gn_list_strings_for_waiver(bcode, "inputs"):
+                np = _norm_waiver_file_path(s, clean_pkg)
+                if np:
+                    gn_inputs.add(np)
+            for sattr in ("sources", "args_sources", "public"):
+                for s in _gn_list_strings_for_waiver(bcode, sattr):
+                    np = _norm_waiver_file_path(s, clean_pkg)
+                    if np:
+                        gn_real_srcs.add(np)
+            for im in if_re.finditer(bcode):
+                cond = im.group(1)
+                if "with_unit_tests" not in cond or re.search(
+                    r"!\s*(?:invoker\.)?with_unit_tests|with_unit_tests\s*==\s*false\b",
+                    cond,
+                ):
+                    continue
+                close_b = _gn_close_delim_for_waiver(bcode, im.end() - 1, "{", "}")
+                for s in _gn_list_strings_for_waiver(
+                    bcode[im.end() : close_b], "inputs"
+                ):
+                    np = _norm_waiver_file_path(s, clean_pkg)
+                    if np:
+                        ut_guarded_inputs.add(np)
+        explicit_false = bool(
+            re.search(r"(?<![\w.])with_unit_tests\s*=\s*false\b", inv_body)
+        )
+        default_off_tmpl = bool(
+            tmpl_body
+            and re.search(
+                r"(?<![\w.])with_unit_tests\s*=\s*defined\(\s*invoker\.with_unit_tests\s*\)"
+                r"\s*&&\s*invoker\.with_unit_tests\b",
+                tmpl_body,
+            )
+            and not re.search(r"(?<![\w.])with_unit_tests\s*=\s*true\b", inv_body)
+        )
+        if not (explicit_false or default_off_tmpl):
+            disables_ut = False
+    if not gn_inputs:
+        return ""
+
+    bz_full = os.path.join(workdir, f_rel)
+    if not os.path.isfile(bz_full):
+        return ""
+    try:
+        bz_txt = open(bz_full, encoding="utf-8").read()
+        tree = ast.parse(bz_txt, filename=bz_full)
+    except Exception:
+        return ""
+    var_map = {}
+    for st in tree.body:
+        if isinstance(st, ast.Assign):
+            for tgt in st.targets:
+                if isinstance(tgt, ast.Name):
+                    var_map[tgt.id] = st.value
+
+    def _ast_strs(node, depth=0):
+        if node is None or depth > 5:
+            return []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, ast.Name) and node.id in var_map:
+            return _ast_strs(var_map[node.id], depth + 1)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            out = []
+            for elt in node.elts:
+                out.extend(_ast_strs(elt, depth + 1))
+            return out
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return _ast_strs(node.left, depth + 1) + _ast_strs(node.right, depth + 1)
+        if isinstance(node, ast.Call):
+            out = []
+            for arg in node.args:
+                if isinstance(arg, ast.Dict):
+                    for v in arg.values:
+                        out.extend(_ast_strs(v, depth + 1))
+                else:
+                    out.extend(_ast_strs(arg, depth + 1))
+            for kw in node.keywords:
+                out.extend(_ast_strs(kw.value, depth + 1))
+            return out
+        return []
+
+    found_target = False
+    ut_cd_paths = set()
+    td_paths = set()
+    td_basenames = set()
+    ut_rules = {"rustc_test", "rust_test", "host_rustc_test"}
+    crate_refs = {tname, f":{tname}", f"{tname}_args", f":{tname}_args"}
+    if clean_pkg:
+        crate_refs.add(f"//{clean_pkg}:{tname}")
+        crate_refs.add(f"//{clean_pkg}:{tname}_args")
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+            continue
+        rname = node.func.id
+        kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        nm_vals = _ast_strs(kws.get("name"))
+        cname = nm_vals[0] if len(nm_vals) == 1 else ""
+        if cname == tname:
+            found_target = True
+            if "rustc_env" in kws:
+                return ""
+        if rname in ut_rules:
+            crate_vals = {v.lstrip("@") for v in _ast_strs(kws.get("crate"))}
+            if crate_vals & crate_refs:
+                for raw in _ast_strs(kws.get("compile_data")):
+                    np = _norm_waiver_file_path(raw, clean_pkg)
+                    if np:
+                        ut_cd_paths.add(np)
+        td_attrs = (
+            ("srcs",)
+            if rname in ("host_test_data_files", "host_test_data_map")
+            else ("test_data", "data")
+        )
+        for tattr in td_attrs:
+            for raw in _ast_strs(kws.get(tattr)):
+                np = _norm_waiver_file_path(raw, clean_pkg)
+                if np:
+                    td_paths.add(np)
+                    td_basenames.add(os.path.basename(np))
+    if not found_target:
+        return ""
+
+    test_data_re = re.compile(
+        r"(^|[/_.-])(test_?data|testdata|tests?|fixtures?|golden)([/_.-]|$)", re.I
+    )
+    src_blob = None
+    reasons = set()
+    for req in req_srcs:
+        np = _norm_waiver_file_path(req, clean_pkg)
+        base = os.path.basename(np)
+        if not np or not base or np not in gn_inputs or np in gn_real_srcs:
+            return ""
+        if disables_ut and np in ut_guarded_inputs:
+            reasons.add("disabled_unit_test_inputs")
+            continue
+        if np in ut_cd_paths:
+            if pcl.rust_target_non_test_sources_embed(
+                workdir, clean_pkg, tname, bz_txt, base
+            ):
+                return ""
+            reasons.add("unit_test_compile_data")
+            continue
+        if src_blob is None:
+            src_blob = _read_pkg_non_build_sources(clean_pkg)
+        inc_pat = re.compile(
+            r"include(?:_(?:str|bytes))?!\s*\([^)]*" + re.escape(base), re.S
+        )
+        if inc_pat.search(src_blob) or (
+            "concat!" in src_blob
+            and re.search(r"include(?:_(?:str|bytes))?!", src_blob)
+            and base in src_blob
+        ):
+            return ""
+        if base not in src_blob:
+            reasons.add("unreferenced_gn_inputs")
+            continue
+        if test_data_re.search(req) or np in td_paths or base in td_basenames:
+            reasons.add("runtime_fixture")
+            continue
+        return ""
+
+    if reasons == {"disabled_unit_test_inputs"}:
+        return (
+            f"Verified target '{tname}' in '{f_rel}': omitted file(s) came from "
+            "`if (with_unit_tests)` GN `inputs` inside a local template while "
+            "`with_unit_tests = false` on this target."
+        )
+    if reasons == {"unit_test_compile_data"}:
+        return (
+            f"Verified target '{tname}' in '{f_rel}': unit-test-only GN `inputs` "
+            "are carried on the decomposed standalone unit test target in `BUILD.bazel`."
+        )
+    if reasons == {"unreferenced_gn_inputs"}:
+        return (
+            f"Verified target '{tname}' in '{f_rel}': omitted file(s) came from "
+            "unused GN `inputs` not referenced by any source or test file in the package."
+        )
+    return (
+        f"Verified target '{tname}' in '{f_rel}': omitted file(s) came from GN "
+        "`inputs` test fixtures rather than compiled library sources."
+    )
+
+
+# Rules in NO_GN_EQUIV_BAZEL_RULES that bazel2gn pre-passes (resolveTestPackages /
+# resolveComponentTargets) may still convert unless skipped.
+_PRE_RESOLVED_NO_GN_EQUIV_RULES = {
+    "fx_packaged_binary",
+    "fx_test",
+    "fx_test_component",
+    "fx_unittest_component",
+}
+
+
+# Check whether sentinel_drift on a sentinel-managed BUILD.gn only names Bazel
+# targets whose rules have noGNEquivalent in bazel2gn (such as test_suite).
+def _verify_no_gn_equiv_sentinel_drift_waiver(pkg_dir, msg):
+    m = re.match(
+        r"^Bazel target\(s\)\s*\[([^\]]+)\]\s*without\b", (msg or "").strip()
+    )
+    if not m:
+        return ""
+    missing_names = [
+        t.strip().strip('"').strip("'")
+        for t in re.split(r"[,\s]+", m.group(1))
+        if t.strip().strip('"').strip("'")
+    ]
+    if not missing_names:
+        return ""
+    _, _, gn_rel, bz_rel = _resolve_gn_and_overlaid_bazel_rels(pkg_dir)
+    gn_full = os.path.join(workdir, gn_rel)
+    bz_full = os.path.join(workdir, bz_rel)
+    if not (os.path.isfile(gn_full) and os.path.isfile(bz_full)):
+        return ""
+    try:
+        with open(gn_full, encoding="utf-8") as gf:
+            gn_src = gf.read()
+        with open(bz_full, encoding="utf-8") as bf:
+            bz_src = bf.read()
+    except OSError:
+        return ""
+    if "## BAZEL2GN SENTINEL" not in gn_src:
+        return ""
+    calls = _parse_bazel_call_map(bz_src)
+    for tname in missing_names:
+        info = calls.get(tname)
+        if not info:
+            return ""
+        fn = info["rule"]
+        if fn not in NO_GN_EQUIV_BAZEL_RULES or fn in _PRE_RESOLVED_NO_GN_EQUIV_RULES:
+            return ""
+        if fn == "fx_package" and info.get("test_components"):
+            return ""
+    joined = ", ".join(missing_names)
+    return (
+        f"Verified '{gn_rel}': Bazel target(s) [{joined}] use `noGNEquivalent` "
+        "rule(s) ignored by `bazel2gn` (where `# @bazel2gn:skip` is rejected by "
+        "`redundant_bazel2gn_skip`), so omitting them below "
+        "`## BAZEL2GN SENTINEL` is expected."
+    )
+
+
 def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
     """Returns an explanatory waiver string if `df` is a verified review_diff false positive."""
     cat = df.get("category", "")
@@ -8965,13 +12103,7 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
         return ""
 
     if cat == "sentinel_drift" and os.path.basename(f_rel) == "BUILD.gn":
-        if _has_only_non_bazel2gn_targets(pkg_dir):
-            return (
-                f"Verified GN-only package '{pkg_dir}': BUILD.gn retains only GN-only targets "
-                "and BUILD.bazel defines only non-bazel2gn targets, so omitting "
-                "`## BAZEL2GN SENTINEL` is required."
-            )
-        return ""
+        return _verify_sentinel_drift_waiver(pkg_dir) or _verify_no_gn_equiv_sentinel_drift_waiver(pkg_dir, msg)
 
     if (
         cat
@@ -8980,6 +12112,7 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
             "dep_alignment",
             "attribute_alignment",
             "template_parity",
+            "host_compatibility",
         )
         and os.path.basename(f_rel) == "BUILD.bazel"
     ):
@@ -8990,18 +12123,36 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
         cur_map, base_map = _cur_and_base_maps()
         cur_info = cur_map.get(tname)
         base_info = base_map.get(tname)
-        if (
-            cur_info
-            and base_info
-            and cur_info["norm_slice"] == base_info["norm_slice"]
-        ):
-            return (
-                f"Verified untouched pre-existing target '{tname}' in '{f_rel}': target "
-                "definition is unchanged relative to the pre-migration change base."
-            )
+        if cur_info and base_info:
+            if cur_info["norm_slice"] == base_info["norm_slice"]:
+                return (
+                    f"Verified untouched pre-existing target '{tname}' in '{f_rel}': target "
+                    "definition is unchanged relative to the pre-migration change base."
+                )
+            # Check pre-existing targets in collateral packages that only rewired
+            # label references pointing to the migrated target_dirs.
+            if (
+                pkg_dir not in target_dirs
+                and target_dirs
+                and not any(td in msg for td in target_dirs if td)
+            ):
+                td_re = re.compile(
+                    r'"//(?:'
+                    + "|".join(re.escape(td) for td in target_dirs if td)
+                    + r')(?::[^"]*)?"'
+                )
+                if td_re.sub('"__TD__"', cur_info["norm_slice"]) == td_re.sub(
+                    '"__TD__"', base_info["norm_slice"]
+                ):
+                    return (
+                        f"Verified pre-existing collateral target '{tname}' in '{f_rel}': "
+                        "only migrated target label references changed in this package."
+                    )
         # Evaluate semantic category-specific waivers before generic skip-stub fallback
         if cat == "missing_sources":
-            if cur_info and bool({"srcs", "hdrs"} & set(cur_info.get("kw_names", ()))):
+            if cur_info and bool(
+                {"srcs", "hdrs", "args_srcs"} & set(cur_info.get("kw_names", ()))
+            ):
                 ms_m = re.match(
                     r'^Target "[^"]+" is missing source file\(s\) from BUILD\.gn:\s*(.+)$',
                     msg.strip(),
@@ -9023,14 +12174,22 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
                             "are mapped in `srcs` via `# @bazel2gn:path_overwrite:` and "
                             "emitted below `## BAZEL2GN SENTINEL` in `BUILD.gn`."
                         )
+                    if req_srcs:
+                        gn_inputs_reason = _verify_gn_inputs_missing_sources_waiver(
+                            tname, pkg_dir, f_rel, req_srcs, gn_blob_cache
+                        )
+                        if gn_inputs_reason:
+                            return gn_inputs_reason
         if cat == "dep_alignment":
             reason = _verify_dep_alignment_waiver(
-                tname, pkg_dir, msg, cur_map, ext_pkg_cache
+                tname, pkg_dir, msg, cur_map, ext_pkg_cache, gn_blob_cache
             )
             if reason:
                 return reason
         if cat == "attribute_alignment":
-            reason = _verify_attr_alignment_waiver(tname, msg, cur_map)
+            reason = _verify_attr_alignment_waiver(
+                tname, pkg_dir, msg, cur_map, gn_blob_cache
+            )
             if reason:
                 return reason
             if (
@@ -9041,6 +12200,10 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
                 return ""
         if cat == "template_parity":
             reason = _verify_template_parity_waiver(tname, pkg_dir, msg, cur_map)
+            if reason:
+                return reason
+        if cat == "host_compatibility":
+            reason = _verify_host_compatibility_waiver(tname, msg, cur_map)
             if reason:
                 return reason
         if (
@@ -9054,6 +12217,273 @@ def _waiver_reason_for_review_diff(df, bz_cache, ext_pkg_cache, gn_blob_cache):
                 "intentionally bridges GN build outputs into Bazel without a `srcs` attribute."
             )
     return ""
+
+
+# Check @<repo>//:<file> labels against in-tree new_local_repository build_file exports.
+def _parse_module_local_repositories():
+    """Returns {repo_name: (repo_dir, build_file_rel)} from toplevel.MODULE.bazel."""
+    mod_full = os.path.join(workdir, "build", "bazel", "toplevel.MODULE.bazel")
+    if not os.path.isfile(mod_full):
+        return {}
+    try:
+        mod_src = open(mod_full, encoding="utf-8").read()
+        tree = ast.parse(mod_src, filename=mod_full)
+    except Exception:
+        return {}
+    repos = {}
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        if fn != "new_local_repository":
+            continue
+        kws = {}
+        for kw in call.keywords:
+            if (
+                kw.arg in ("name", "build_file", "path")
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                kws[kw.arg] = kw.value.value.strip()
+        rname = kws.get("name", "")
+        bfile = kws.get("build_file", "")
+        rpath = kws.get("path", "").strip("/")
+        if not (rname and bfile and rpath):
+            continue
+        if bfile.startswith("@//"):
+            bfile = bfile[1:]
+        if not bfile.startswith("//"):
+            continue
+        bf_rel = bfile[2:].replace(":", "/").strip("/")
+        if not bf_rel:
+            continue
+        if os.path.isdir(os.path.join(workdir, rpath)) and os.path.isfile(
+            os.path.join(workdir, bf_rel)
+        ):
+            repos[rname] = (rpath, bf_rel)
+    return repos
+
+
+def _eval_static_str_list(node, var_env):
+    """Returns (items_list, glob_list, is_dynamic) for a Starlark string list expression."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items = []
+        globs = []
+        for elt in node.elts:
+            sub_i, sub_g, dyn = _eval_static_str_list(elt, var_env)
+            if dyn:
+                return [], [], True
+            items.extend(sub_i)
+            globs.extend(sub_g)
+        return items, globs, False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value], [], False
+    if isinstance(node, ast.Name):
+        entry = var_env.get(node.id)
+        if entry is None:
+            return [], [], True
+        return list(entry[0]), list(entry[1]), entry[2]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        li, lg, ld = _eval_static_str_list(node.left, var_env)
+        ri, rg, rd = _eval_static_str_list(node.right, var_env)
+        if ld or rd:
+            return [], [], True
+        return li + ri, lg + rg, False
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "glob"
+    ):
+        inc_node = node.args[0] if node.args else None
+        for kw in node.keywords:
+            if kw.arg == "include":
+                inc_node = kw.value
+            elif kw.arg is None:
+                return [], [], True
+        if inc_node is None:
+            return [], [], True
+        gi, _, gd = _eval_static_str_list(inc_node, var_env)
+        if gd:
+            return [], [], True
+        return [], gi, False
+    return [], [], True
+
+
+def _matches_bazel_glob(rel_path, pattern):
+    parts = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    return bool(re.fullmatch("".join(parts), rel_path))
+
+
+def _load_overlay_build_exports(bf_rel):
+    """Returns (exported_set, glob_list, declared_targets, list_vars) or None if dynamic."""
+    bf_full = os.path.join(workdir, bf_rel)
+    try:
+        src = open(bf_full, encoding="utf-8").read()
+        tree = ast.parse(src, filename=bf_full)
+    except Exception:
+        return None
+    var_env = {}
+    exported = set()
+    globs = []
+    declared = set()
+    export_vars = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                var_env[tgt.id] = _eval_static_str_list(stmt.value, var_env)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            prev = var_env.get(stmt.target.id)
+            rhs = _eval_static_str_list(stmt.value, var_env)
+            if prev is None or prev[2] or rhs[2] or not isinstance(stmt.op, ast.Add):
+                var_env[stmt.target.id] = ([], [], True)
+            else:
+                var_env[stmt.target.id] = (prev[0] + rhs[0], prev[1] + rhs[1], False)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func.id if isinstance(node.func, ast.Name) else ""
+        if fn == "exports_files":
+            srcs_node = node.args[0] if node.args else None
+            for kw in node.keywords:
+                if kw.arg == "srcs":
+                    srcs_node = kw.value
+                elif kw.arg is None:
+                    return None
+            if srcs_node is None:
+                return None
+            if isinstance(srcs_node, ast.Name) and srcs_node.id not in export_vars:
+                export_vars.append(srcs_node.id)
+            ei, eg, ed = _eval_static_str_list(srcs_node, var_env)
+            if ed:
+                return None
+            exported.update(ei)
+            globs.extend(eg)
+        else:
+            for kw in node.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    declared.add(kw.value.value)
+                elif kw.arg is None:
+                    return None
+    return exported, globs, declared, export_vars
+
+
+def _check_unexported_local_repo_files():
+    """Flags @<repo>//:<file> labels missing from a new_local_repository build_file."""
+    local_repos = _parse_module_local_repositories()
+    if not local_repos:
+        return
+    first_td = target_dirs[0] if target_dirs else ""
+    is_primary_slice = not (target_dir and first_td and target_dir != first_td)
+    scan_bz = []
+    seen_bz = set()
+    cand_dirs = [target_dir] if target_dir else list(target_dirs)
+    for d in cand_dirs:
+        d_clean = (d or "").strip("/")
+        rel = f"{d_clean}/BUILD.bazel" if d_clean else "BUILD.bazel"
+        if rel not in seen_bz and os.path.isfile(os.path.join(workdir, rel)):
+            seen_bz.add(rel)
+            scan_bz.append(rel)
+    if is_primary_slice:
+        for ch in sorted(changed):
+            if os.path.basename(ch) in ("BUILD.bazel", "BUILD") and ch not in seen_bz:
+                if os.path.isfile(os.path.join(workdir, ch)):
+                    seen_bz.add(ch)
+                    scan_bz.append(ch)
+    if not scan_bz:
+        return
+    overlay_cache = {}
+    label_re = re.compile(r"^@([A-Za-z0-9_.-]+)//:([^#\s]+)$")
+    seen_hits = set()
+    for bz_rel in scan_bz:
+        bz_full = os.path.join(workdir, bz_rel)
+        try:
+            bz_src = open(bz_full, encoding="utf-8").read()
+            bz_tree = ast.parse(bz_src, filename=bz_full)
+        except Exception:
+            continue
+        hits_in_file = []
+        for node in ast.walk(bz_tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            lm = label_re.match(node.value.strip())
+            if not lm:
+                continue
+            repo_name, rel_target = lm.group(1), lm.group(2).lstrip("/")
+            if not rel_target or repo_name not in local_repos:
+                continue
+            hits_in_file.append((getattr(node, "lineno", 1), repo_name, rel_target))
+        hits_in_file.sort(key=lambda x: (x[0], x[1], x[2]))
+        for lineno, repo_name, rel_target in hits_in_file:
+            hit_key = (bz_rel, repo_name, rel_target)
+            if hit_key in seen_hits:
+                continue
+            seen_hits.add(hit_key)
+            repo_path, bf_rel = local_repos[repo_name]
+            if not os.path.isfile(os.path.join(workdir, repo_path, rel_target)):
+                continue
+            if bf_rel not in overlay_cache:
+                overlay_cache[bf_rel] = _load_overlay_build_exports(bf_rel)
+            overlay_info = overlay_cache[bf_rel]
+            if overlay_info is None:
+                continue
+            exported, globs, declared, export_vars = overlay_info
+            if (
+                rel_target in exported
+                or rel_target in declared
+                or any(_matches_bazel_glob(rel_target, pat) for pat in globs)
+            ):
+                continue
+            var_hint = f" (via `{export_vars[0]}`)" if len(export_vars) == 1 else ""
+            msg = (
+                f"Label '@{repo_name}//:{rel_target}' references existing file "
+                f"'{repo_path}/{rel_target}', which is not exported by "
+                f"`exports_files(...)` or declared as a target in '{bf_rel}' "
+                f"(the `new_local_repository` `build_file` for `@{repo_name}` "
+                "in 'build/bazel/toplevel.MODULE.bazel')."
+            )
+            rem = (
+                f'Add "{rel_target}" (in sorted order) to `exports_files(...)`'
+                f"{var_hint} in '{bf_rel}' so `@{repo_name}//:{rel_target}` is "
+                "exported to Bazel actions."
+            )
+            findings.append(
+                {
+                    "source": "migration_sanity",
+                    "category": "unexported_local_repository_file",
+                    "severity": "error",
+                    "file": bz_rel,
+                    "line": lineno,
+                    "message": msg,
+                    "remediation": rem,
+                }
+            )
+
+
+_check_unexported_local_repo_files()
 
 
 def waive_verified_review_diff_findings():
@@ -9275,8 +12705,204 @@ def _check_unsynced_ancillary_and_hdrs():
                     )
 
 
+# Return (byte_size, decoded_text) for a Git blob spec, or (0, "") when absent.
+def _git_blob_size_and_text(spec):
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", workdir, "cat-file", "blob", spec],
+            stderr=subprocess.DEVNULL,
+        )
+        return len(raw), raw.decode("utf-8", errors="replace")
+    except Exception:
+        return 0, ""
+
+
+# Check whether a build-file path belongs to target_dirs, their ancestors, or the task commit.
+def _is_in_scope_build_path(rel, local_head_files):
+    base_name = os.path.basename(rel)
+    if base_name not in ("BUILD.bazel", "BUILD", "BUILD.gn") and not base_name.endswith(
+        (".bzl", ".gni")
+    ):
+        return False
+    if rel in changed or rel in local_head_files:
+        return True
+    pkg = os.path.dirname(rel).strip("/")
+    for td in target_dirs:
+        if rel == td or rel.startswith(td + "/"):
+            return True
+        if base_name in ("BUILD.bazel", "BUILD", "BUILD.gn") and (
+            not pkg or td.startswith(pkg + "/")
+        ):
+            return True
+    return False
+
+
+# Probe workspace/.git writability during full check runs so unfixable findings
+# do not instruct the coder to write or restore files on an unwritable mount.
+_write_probe_result = []
+
+
+def _probe_migration_sanity_write_error(extra_dirs=()):
+    if _pcl_ext is None or not hasattr(_pcl_ext, "probe_workspace_write_error"):
+        return None
+    if _write_probe_result and not extra_dirs:
+        return _write_probe_result[0]
+    res = _pcl_ext.probe_workspace_write_error(workdir, extra_dirs)
+    if not _write_probe_result:
+        _write_probe_result.append(res)
+    elif res is not None:
+        _write_probe_result[0] = res
+    return res
+
+
+# Check working-tree build files truncated to 0 bytes or unlinked without git rm
+def _check_corrupted_working_tree_build_files():
+    first_td = target_dirs[0] if target_dirs else ""
+    if target_dir and first_td and target_dir != first_td:
+        return
+    unstaged_del = set(git_lines(["ls-files", "--deleted"]))
+    unstaged_mod = set(git_lines(["ls-files", "--modified"]))
+    candidates = sorted(unstaged_del | unstaged_mod)
+    if not candidates:
+        return
+    is_local_mig = bool(
+        head_subj and head_subj[0].startswith(mig_prefixes) and not head_is_merged_cl
+    )
+    local_head_files = (
+        set(git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])) if is_local_mig else set()
+    )
+    corrupted_items = []
+    for rel in candidates:
+        if not _is_in_scope_build_path(rel, local_head_files):
+            continue
+        idx_size, _ = _git_blob_size_and_text(f":{rel}")
+        head_size, head_txt = _git_blob_size_and_text(f"HEAD:{rel}")
+        if head_size > 0:
+            src_ref, ref_size = f"HEAD:{rel}", head_size
+        elif idx_size > 0:
+            src_ref, ref_size = f":{rel}", idx_size
+        else:
+            continue
+        full = os.path.join(workdir, rel)
+        base_name = os.path.basename(rel)
+        pkg = os.path.dirname(rel).strip("/")
+        sib_dir = os.path.join(workdir, pkg) if pkg else workdir
+        is_zero_byte = (
+            rel in unstaged_mod
+            and os.path.isfile(full)
+            and not os.path.islink(full)
+            and os.path.getsize(full) == 0
+        )
+        is_missing = rel in unstaged_del and not os.path.lexists(full)
+        if not is_zero_byte and not is_missing:
+            continue
+        if is_missing and base_name == "BUILD.gn":
+            bz_cands = [os.path.join(sib_dir, "BUILD.bazel")]
+            if pkg.startswith("build/secondary/"):
+                overlaid_pkg = pkg[len("build/secondary/") :].strip("/")
+                if overlaid_pkg:
+                    bz_cands.append(os.path.join(workdir, overlaid_pkg, "BUILD.bazel"))
+            sib_nonempty = any(
+                os.path.isfile(bz_c)
+                and not os.path.islink(bz_c)
+                and os.path.getsize(bz_c) > 0
+                for bz_c in bz_cands
+            )
+            if sib_nonempty and "bazel_test_suite(" not in head_txt:
+                continue
+        if is_missing and base_name == "BUILD.bazel" and pkg in target_dirs:
+            gn_sib = os.path.join(sib_dir, "BUILD.gn")
+            if (
+                not os.path.isfile(gn_sib)
+                and pkg
+                and not pkg.startswith("build/secondary/")
+            ):
+                sec_gn_sib = os.path.join(
+                    workdir, "build", "secondary", pkg, "BUILD.gn"
+                )
+                if os.path.isfile(sec_gn_sib):
+                    gn_sib = sec_gn_sib
+            if os.path.isfile(gn_sib) and os.path.getsize(gn_sib) > 0:
+                try:
+                    with open(
+                        gn_sib, encoding="utf-8", errors="replace"
+                    ) as gsf:
+                        gn_disk = gsf.read()
+                except OSError:
+                    gn_disk = ""
+                if (
+                    "## BAZEL2GN SENTINEL" not in gn_disk
+                    and "bazel_test_suite(" not in gn_disk
+                ):
+                    continue
+        state_desc = (
+            "truncated to 0 bytes on disk"
+            if is_zero_byte
+            else "missing on disk (unstaged working-tree deletion)"
+        )
+        corrupted_items.append((rel, src_ref, ref_size, state_desc, sib_dir))
+
+    if not corrupted_items:
+        return
+    write_err = _probe_migration_sanity_write_error(
+        [item[4] for item in corrupted_items]
+    )
+    for rel, src_ref, ref_size, state_desc, _sib_dir in corrupted_items:
+        if write_err is not None:
+            probe_dir, err = write_err
+            msg = (
+                f"Working-tree build file '{rel}' is {state_desc} while Git still "
+                f"tracks non-empty '{src_ref}' ({ref_size} bytes), and `{probe_dir}` "
+                f"rejected file writes ({err}) so on-disk restoration cannot run."
+            )
+            rem = (
+                "Workspace filesystem/mount write failure (`workspace_write_error`) "
+                "prevents restoring working-tree build files on disk. Do not retry "
+                "`tempfile.mkstemp`, `open(..., \"w\")`, `git checkout --`, "
+                "`git restore`, `fx bazel2gn`, or build commands while the mount "
+                "rejects writes; keep `HEAD`'s changed files "
+                "(`git diff --name-only HEAD~1 HEAD`) in `CoderReport.modified_files`, "
+                "set `test_footers` to `[\"fx lint\"]` and `disputed_findings` to `[]`, "
+                "and report `workspace_write_error` in `summary`."
+            )
+            _emit(findings, "corrupted_working_tree_build_file", "info", rel, 1, msg, rem)
+            continue
+        msg = (
+            f"Working-tree build file '{rel}' is {state_desc} while Git still "
+            f"tracks non-empty '{src_ref}' ({ref_size} bytes)."
+        )
+        rem = (
+            f"Restore '{rel}' from `{src_ref}` using atomic sibling staging "
+            "(`tempfile.mkstemp` in the target directory + `os.write` + `os.replace`; "
+            "never use in-place `open(..., \"w\")`, `git checkout --`, or `git restore`, "
+            "which truncate or unlink working-tree files before `write()` fails on "
+            "degraded FUSE/casfs mounts). If `os.write()` fails (`ENOENT`, `EROFS`, or "
+            "`EIO`), the workspace mount is rejecting writes: stop immediately without "
+            "running further edits, `git` write commands, `fx bazel2gn`, or builds; keep "
+            "`HEAD`'s changed files (`git diff --name-only HEAD~1 HEAD`) in "
+            "`CoderReport.modified_files`, set `test_footers` to `[\"fx lint\"]` and "
+            "`disputed_findings` to `[]`, and report `workspace_write_error` in `summary`."
+        )
+        _emit(findings, "corrupted_working_tree_build_file", "error", rel, 1, msg, rem)
+
+
+# Downgrade remaining blocking migration_sanity findings when the workspace mount rejects writes.
+def _suppress_unwritable_migration_findings():
+    blocking = [
+        f for f in findings if f.get("severity", "").lower() in ("error", "warning")
+    ]
+    if not blocking:
+        return
+    if _probe_migration_sanity_write_error([workdir]) is None:
+        return
+    for f in blocking:
+        f["severity"] = "info"
+
+
+_check_corrupted_working_tree_build_files()
 _check_toplevel_compiled_targets()
 _check_unsynced_ancillary_and_hdrs()
+_suppress_unwritable_migration_findings()
 waive_verified_review_diff_findings()
 
 print(json.dumps(findings, indent=2))

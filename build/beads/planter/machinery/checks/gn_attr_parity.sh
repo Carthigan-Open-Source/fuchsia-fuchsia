@@ -1578,25 +1578,122 @@ def match_bazel_target_for_gn(name, gn_top, before_targets, bazel_targets, top_v
     return None, None
 
 
+# Check whether a parsed BUILD.bazel target tuple is annotated with `# @bazel2gn:skip`.
+def _bazel_call_has_skip(bt_val, bazel_lines):
+    if not bt_val or not bazel_lines or len(bt_val) < 3:
+        return False
+    bt_line, bt_end_line = bt_val[1], bt_val[2]
+    if bt_line <= 0:
+        return False
+    start_idx = max(0, bt_line - 1)
+    while start_idx > 0 and bazel_lines[start_idx - 1].strip().startswith("#"):
+        start_idx -= 1
+    span_txt = "\n".join(bazel_lines[start_idx : max(bt_line, bt_end_line)])
+    return bool(re.search(r"#\s*@bazel2gn:skip\b", span_txt))
+
+
+UNIT_TEST_FLAG_RE = re.compile(
+    r"(?<![\w.])(?:with_unit_tests|with_host_unit_tests|args_with_unit_tests)\s*=\s*true\b"
+)
+GN_TEST_ARGS_TEMPLATES = ("rustc_test", "go_test", "host_test", "test")
+
+
+# Collect post-migration GN test targets in `new_targets` corresponding to `name`.
+def _matching_gn_test_targets(name, new_targets, carrying_entries):
+    cand_names = {
+        name,
+        f"{name}_test",
+        f"{name}_lib_test",
+        f"{name}_bin_test",
+        f"{name}_host_test",
+        f"{name}_unittest",
+        f"{name}_args_test",
+        f"{name}_args_lib_test",
+    }
+    for bname, _, _, _, _, wrapped_bins in carrying_entries:
+        cand_names.add(bname)
+        cand_names.update(wrapped_bins)
+    matched = []
+    for nname, (ntmpl, _, nbody) in new_targets.items():
+        if nname not in cand_names:
+            continue
+        if ntmpl in GN_TEST_ARGS_TEMPLATES or UNIT_TEST_FLAG_RE.search(nbody):
+            matched.append((nname, ntmpl, nbody))
+    return matched
+
+
+# Check whether post-migration BUILD.gn still defines (or should define via bazel2gn)
+# a GN test target corresponding to `name` that must carry `old_args` in `args = [...]`.
+def _requires_gn_test_args_sync(
+    name,
+    new_targets,
+    carrying_entries,
+    bazel_rustc_test_skips,
+    has_gn_sentinel=False,
+):
+    if not new_targets:
+        return False
+    if _matching_gn_test_targets(name, new_targets, carrying_entries):
+        return True
+    if has_gn_sentinel and carrying_entries:
+        for _, brule, _, _, has_skip, wrapped_bins in carrying_entries:
+            if has_skip:
+                continue
+            if brule in ("rustc_test", "host_rustc_test", "host_go_test"):
+                return True
+            if brule == "wrap_host_rust_test" and any(
+                wb in bazel_rustc_test_skips and not bazel_rustc_test_skips[wb]
+                for wb in wrapped_bins
+            ):
+                return True
+    return False
+
+
 # Verify that Rust host test `test_args`/`args` do not use `"env RUST_BACKTRACE=0"` (which
 # GN's `rustc_test.gni` overrides by appending `"env RUST_BACKTRACE=1"` after `args`), and
-# that `args = [...]` on base GN targets (or `with_unit_tests` targets) are preserved on
-# the migrated test target.
+# that `args = [...]` on base GN test or unit-tested targets are preserved on the migrated
+# Bazel test target (and on the GN test target when dual-run in GN).
 def check_test_args_parity(
-    pkg, gn_rel, bazel_rel, before_targets, new_targets, bazel_targets, top_vars
+    pkg,
+    gn_rel,
+    bazel_rel,
+    before_targets,
+    new_targets,
+    bazel_targets,
+    top_vars,
+    bazel_lines=None,
+    before_top_lists=None,
+    after_top_lists=None,
+    has_gn_sentinel=False,
 ):
     out = []
     rust_test_rules = ("host_rustc_test", "wrap_host_rust_test", "rustc_test", "rust_test")
     all_bazel_test_args = set()
+    bazel_test_entries = []
+    bazel_rustc_test_skips = {}
     for bname, bt_val in sorted(bazel_targets.items()):
         brule, bline, bkws = bt_val[0], bt_val[1], bt_val[-1]
         if brule not in BAZEL_TEST_RULES:
             continue
+        has_skip = _bazel_call_has_skip(bt_val, bazel_lines)
+        if brule == "rustc_test":
+            bazel_rustc_test_skips[bname] = has_skip
         b_args = (
             eval_starlark(bkws.get("test_args"), top_vars)
             + eval_starlark(bkws.get("args"), top_vars)
         )
+        wrapped_bins = [
+            s.split(":")[-1].strip()
+            for s in (
+                eval_starlark(bkws.get("binary_name"), top_vars)
+                + eval_starlark(bkws.get("binary"), top_vars)
+            )
+            if s.strip()
+        ]
         all_bazel_test_args.update(b_args)
+        bazel_test_entries.append(
+            (bname, brule, bline, set(b_args), has_skip, wrapped_bins)
+        )
         if brule in rust_test_rules and "env RUST_BACKTRACE=0" in b_args:
             _emit(
                 out,
@@ -1619,42 +1716,75 @@ def check_test_args_parity(
             )
 
     all_new_gn_test_args = set()
-    for nname, (ntmpl, _, nbody) in new_targets.items():
-        ntop = parse_gn_top_attrs(nbody)
+    for _, (ntmpl, _, nbody) in new_targets.items():
+        if ntmpl not in GN_TEST_ARGS_TEMPLATES and not UNIT_TEST_FLAG_RE.search(nbody):
+            continue
+        ntop = parse_gn_top_attrs(nbody, after_top_lists)
         all_new_gn_test_args.update(ntop.get("args", []))
 
     for name, (tmpl, line, body) in sorted(before_targets.items()):
         if tmpl in ("action", "action_foreach", "compiled_action"):
             continue
-        if tmpl not in ("rustc_test", "host_test", "test") and not WITH_UNIT_TESTS.search(body):
+        if tmpl not in GN_TEST_ARGS_TEMPLATES and not UNIT_TEST_FLAG_RE.search(body):
             continue
-        gn_top = parse_gn_top_attrs(body)
+        gn_top = parse_gn_top_attrs(body, before_top_lists)
         old_args = gn_top.get("args", [])
         if not old_args:
             continue
+        # Only require BUILD.gn to carry `args` when a corresponding GN test target (or
+        # target with `with_unit_tests = true`) still exists in BUILD.gn; decomposed unit
+        # tests marked `# @bazel2gn:skip` in BUILD.bazel emit no GN test target.
         missing_bz = [a for a in old_args if a not in all_bazel_test_args]
-        missing_gn = (
-            [a for a in old_args if a not in all_new_gn_test_args]
-            if new_targets
+        carrying_entries = [
+            e for e in bazel_test_entries if e[3] & set(old_args)
+        ]
+        needs_gn_sync = _requires_gn_test_args_sync(
+            name,
+            new_targets,
+            carrying_entries,
+            bazel_rustc_test_skips,
+            has_gn_sentinel=has_gn_sentinel,
+        )
+        matched_gn_tests = (
+            _matching_gn_test_targets(name, new_targets, carrying_entries)
+            if needs_gn_sync
             else []
+        )
+        if matched_gn_tests:
+            gn_test_args = set()
+            for _, _, mbody in matched_gn_tests:
+                gn_test_args.update(
+                    parse_gn_top_attrs(mbody, after_top_lists).get("args", [])
+                )
+        else:
+            gn_test_args = all_new_gn_test_args
+        missing_gn = (
+            [a for a in old_args if a not in gn_test_args] if needs_gn_sync else []
         )
         if missing_bz or missing_gn:
             shown = ", ".join(f'"{a}"' for a in old_args)
+            rep_line = (
+                carrying_entries[0][2]
+                if carrying_entries
+                else (bazel_test_entries[0][2] if bazel_test_entries else 1)
+            )
             _emit(
                 out,
                 "test_args_dropped_or_modified",
                 "error",
                 bazel_rel,
-                1,
+                rep_line,
                 (
                     f'`{tmpl}("{name}")` in //{pkg} had `args = [{shown}]` at the '
                     "change base, but the migrated test target in BUILD.bazel/BUILD.gn "
                     "dropped or modified those test arguments."
                 ),
                 (
-                    f"Preserve `test_args = [{shown}]` on the migrated test target in "
-                    f"{bazel_rel} (and `args = [{shown}]` on the GN test target in "
-                    f"{gn_rel} via `fx bazel2gn -d {pkg}`)."
+                    f"Preserve `test_args = [{shown}]` on the migrated host test target "
+                    f"(or `args = [{shown}]` on `rustc_test`) in {bazel_rel}, and keep "
+                    f"`args = [{shown}]` on the GN test target in {gn_rel} via "
+                    f"`fx bazel2gn -d {pkg}` when dual-run in GN (including on an "
+                    "unskipped inner `rustc_test` wrapped by `wrap_host_rust_test`)."
                 ),
             )
     return out
@@ -2168,9 +2298,27 @@ for pkg in sorted(d for d in dirs if d):
                                 )
                 except Exception:
                     pass
+            has_after_sentinel = bool(
+                after
+                and (
+                    pcl.has_sentinel(after)
+                    if pcl is not None
+                    else "## BAZEL2GN SENTINEL" in after
+                )
+            )
             findings.extend(
                 check_test_args_parity(
-                    pkg, gn_rel, bazel_rel, before_targets, new_targets, bazel_targets, top_vars
+                    pkg,
+                    gn_rel,
+                    bazel_rel,
+                    before_targets,
+                    new_targets,
+                    bazel_targets,
+                    top_vars,
+                    bazel_lines,
+                    before_top_lists,
+                    after_top_lists,
+                    has_gn_sentinel=has_after_sentinel,
                 )
             )
             for name, (tmpl, gn_line, body) in sorted(before_targets.items()):
@@ -2368,6 +2516,126 @@ def _load_review_diff_findings_with_fallback():
 # "Retained in GN" comments are verified (more strictly) by migration_sanity
 # waive_verified_review_diff_findings and tools/run_checks.sh, so they are not
 # re-waived here.
+# Check that GN `disable_rustdoc = true` on Rust targets is preserved below
+# `## BAZEL2GN SENTINEL` when `BUILD.gn` still defines the target in dual builds.
+# In Case 1 (`BUILD.gn` deleted), Bazel Rust rules do not generate rustdoc by
+# default, so no Bazel attribute is required.
+DISABLE_RUSTDOC_TEMPLATES = {
+    "rustc_library",
+    "rustc_binary",
+    "rustc_macro",
+    "rustc_staticlib",
+}
+DISABLE_RUSTDOC_TRUE_RE = re.compile(r"(?<![\w.])disable_rustdoc\s*=\s*true\b")
+BAZEL_RUST_RULE_RE = re.compile(
+    r"(?m)^\s*(rustc_library|rustc_binary|rustc_binary_host_tool|"
+    r"idk_rustc_binary_host_tool|ffx_tool|idk_ffx_tool|ffx_plugin|"
+    r"rustc_proc_macro|rustc_staticlib|rustc_test|host_rustc_test)\s*\("
+)
+
+
+def _collect_changed_gn_files_for_rustdoc():
+    paths = set()
+    diff_out = git(["diff", "--name-only", change_base]) or ""
+    for rel in diff_out.splitlines():
+        rel = rel.strip()
+        if rel == "BUILD.gn" or rel.endswith("/BUILD.gn"):
+            paths.add(rel)
+    raw_tdirs = os.environ.get("PLANTER_TARGET_DIRS", "") or target_dir
+    for td in re.split(r"[\s,]+", raw_tdirs):
+        td = td.strip().strip("/")
+        if td:
+            paths.add(f"{td}/BUILD.gn")
+    return sorted(paths)
+
+
+def check_retained_gn_disable_rustdoc():
+    for gn_rel in _collect_changed_gn_files_for_rustdoc():
+        gn_abs = os.path.join(workdir, gn_rel)
+        if not os.path.isfile(gn_abs):
+            continue
+        before_txt = git(["show", f"{change_base}:{gn_rel}"])
+        if not before_txt or "disable_rustdoc" not in before_txt:
+            continue
+        try:
+            after_txt = open(gn_abs, encoding="utf-8").read()
+        except OSError:
+            continue
+        if "## BAZEL2GN SENTINEL" not in after_txt:
+            continue
+        above_after, below_after = after_txt.split("## BAZEL2GN SENTINEL", 1)
+        before_targets = targets(before_txt)
+        below_targets = targets(below_after)
+        sentinel_lines = above_after.count("\n")
+        pkg_dir = os.path.dirname(gn_rel)
+        bz_rel = f"{pkg_dir}/BUILD.bazel" if pkg_dir else "BUILD.bazel"
+        for tname, (btmpl, _, bbody) in sorted(before_targets.items()):
+            if btmpl not in DISABLE_RUSTDOC_TEMPLATES:
+                continue
+            if not DISABLE_RUSTDOC_TRUE_RE.search(bbody):
+                continue
+            if tname not in below_targets:
+                continue
+            _, rel_line, abody = below_targets[tname]
+            if DISABLE_RUSTDOC_TRUE_RE.search(abody):
+                continue
+            gn_line = sentinel_lines + rel_line
+            attr_hint = (
+                "set `gn_disable_rustdoc = True` on the `rustc_staticlib` target"
+                if btmpl == "rustc_staticlib"
+                else (
+                    "add `# @bazel2gn:raw_attribute:disable_rustdoc = true` "
+                    "(preceded by a brief `# ...` explanation comment) directly "
+                    "above the target"
+                )
+            )
+            msg = (
+                f"Target `{tname}` in `{gn_rel}` had `disable_rustdoc = true` at "
+                "the change base, but the `bazel2gn`-generated target below "
+                "`## BAZEL2GN SENTINEL` drops `disable_rustdoc = true`, re-enabling "
+                "GN rustdoc generation under `include_rustdoc`."
+            )
+            rem = (
+                f"In `{bz_rel}`, {attr_hint} for `{tname}` and re-run `fx bazel2gn` "
+                "so `disable_rustdoc = true` is preserved in `BUILD.gn`."
+            )
+            _emit(findings, "gn_only_attr_dropped", "error", gn_rel, gn_line, msg, rem)
+
+
+# Verify that `review_diff` `attribute_alignment` on `disable_rustdoc` is safe to
+# waive because Bazel Rust rules do not build rustdoc by default and any retained
+# GN target in `BUILD.gn` still preserves `disable_rustdoc = true`.
+def _verify_disable_rustdoc_waiver(pkg_dir, tname, bz_txt):
+    if not (tname and bz_txt and BAZEL_RUST_RULE_RE.search(bz_txt)):
+        return None
+    if not re.search(r'(?m)^\s*name\s*=\s*"' + re.escape(tname) + r'"', bz_txt):
+        return None
+    gn_abs = (
+        os.path.join(workdir, pkg_dir, "BUILD.gn")
+        if pkg_dir
+        else os.path.join(workdir, "BUILD.gn")
+    )
+    if os.path.isfile(gn_abs):
+        try:
+            with open(gn_abs, encoding="utf-8") as gf:
+                gn_txt = gf.read()
+        except OSError:
+            return None
+        cur_gn_targets = targets(gn_txt)
+        if tname in cur_gn_targets and cur_gn_targets[tname][0] in DISABLE_RUSTDOC_TEMPLATES:
+            if not DISABLE_RUSTDOC_TRUE_RE.search(cur_gn_targets[tname][2]):
+                return None
+            return (
+                "Bazel Rust rules do not generate rustdoc by default, and "
+                "`disable_rustdoc = true` is preserved on the generated GN target "
+                "in `BUILD.gn`."
+            )
+    return (
+        "Bazel Rust rules do not generate rustdoc by default, so GN "
+        "`disable_rustdoc = true` needs no Bazel attribute."
+    )
+
+
 def waive_false_positive_review_diff_warnings():
     rd_findings = _load_review_diff_findings_with_fallback()
     for rf in rd_findings:
@@ -2403,6 +2671,8 @@ def waive_false_positive_review_diff_warnings():
                     "`cc_link_stub_from_ifs_file` is the canonical Bazel equivalent of "
                     "GN `ifs_shared_library`."
                 )
+            elif "disable_rustdoc in GN not carried over to Bazel" in rmsg:
+                waiver_reason = _verify_disable_rustdoc_waiver(pkg_dir, tname, bz_txt)
         elif cat == "dep_alignment" and tname and "unmatched in GN:" in rmsg:
             m_unm = re.search(r"unmatched in GN:\s*\[([^\]]+)\]", rmsg)
             unm_items = (
@@ -2434,6 +2704,7 @@ def waive_false_positive_review_diff_warnings():
             })
 
 
+check_retained_gn_disable_rustdoc()
 waive_false_positive_review_diff_warnings()
 
 deduped_findings = []

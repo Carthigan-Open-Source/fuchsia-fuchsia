@@ -575,6 +575,38 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         rendered_twice = vtp.build_product_args_gn(rendered)
         self.assertEqual(rendered, rendered_twice)
 
+        # Synthetic `# planter-managed` test label lines (single-line and
+        # gn-formatted multi-line) are stripped from both product and scoped
+        # `args.gn` so host-only baseline `BUILD.gn` files are never evaluated
+        # in `$default_toolchain` via `target_labels` and severed parent
+        # `group("tests")` edges are never masked.
+        with_planter_managed = (
+            original
+            + "max_build_concurrency = 192\n"
+            + 'target_labels += [ "//src/foo/subtool:tests" ]'
+            + "  # planter-managed test label (task sample-subtool)\n"
+            + "# planter-managed test label (task sample-wrapped)\n"
+            + "target_labels +=\n"
+            + '    [ "//src/bar/subtool:tests" ]\n'
+        )
+        rendered_pm = vtp.build_product_args_gn(with_planter_managed)
+        self.assertIn("max_build_concurrency = 192", rendered_pm)
+        self.assertIn(
+            'target_labels += ["//bundles/buildbot/core"]', rendered_pm
+        )
+        self.assertIn('host_labels += ["//bundles/buildbot/host"]', rendered_pm)
+        self.assertNotIn("subtool:tests", rendered_pm)
+        self.assertNotIn("planter-managed", rendered_pm)
+
+        scoped_pm = vtp.build_scoped_args_gn(
+            with_planter_managed,
+            host_roots=["//src/foo/subtool:tests"],
+            device_roots=[],
+        )
+        self.assertIn('host_labels += ["//src/foo/subtool:tests"]', scoped_pm)
+        self.assertNotIn("target_labels +=", scoped_pm)
+        self.assertNotIn("planter-managed", scoped_pm)
+
     def test_02_blind_spot_1_severed_parent_tests_edge_caught_immediately(
         self,
     ) -> None:
@@ -982,7 +1014,7 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
     def _init_git_repo(self, root: pathlib.Path) -> None:
         for cmd in (
             ["git", "init", "-q"],
-            ["git", "config", "user.email", "test@example.com"],
+            ["git", "config", "user.email", "test-user"],
             ["git", "config", "user.name", "Test User"],
         ):
             subprocess.run(cmd, cwd=root, check=True)
@@ -1489,6 +1521,73 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
                 if str(f.get("severity", "")).lower() == "error"
             ]
             self.assertEqual(cq_errors, [])
+
+    def test_15_multiline_planter_managed_args_gn_and_large_scoped_error(
+        self,
+    ) -> None:
+        mixed_plus_eq = (
+            "host_labels += [\n"
+            '  "//bundles/buildbot/host",\n'
+            '  "//src/foo:tests",  # planter-managed\n'
+            "  # planter-managed test label (task bar)\n"
+            '  "//src/bar:tests",\n'
+            "]\n"
+        )
+        stripped_plus_eq = vtp.strip_planter_managed_args_gn(mixed_plus_eq)
+        self.assertIn('"//bundles/buildbot/host"', stripped_plus_eq)
+        self.assertNotIn("//src/foo:tests", stripped_plus_eq)
+        self.assertNotIn("//src/bar:tests", stripped_plus_eq)
+        self.assertNotIn("planter-managed", stripped_plus_eq)
+
+        preceding_eq_only = (
+            "host_labels = [\n"
+            "  # planter-managed\n"
+            '  "//src/foo:tests",\n'
+            "]\n"
+        )
+        self.assertEqual(
+            vtp.strip_planter_managed_args_gn(preceding_eq_only),
+            "host_labels = []\n",
+        )
+
+        preceding_eq_mixed = (
+            "host_labels = [\n"
+            "  # planter-managed\n"
+            '  "//src/foo:tests",\n'
+            '  "//src/keep:tests",\n'
+            "]\n"
+        )
+        stripped_eq_mixed = vtp.strip_planter_managed_args_gn(
+            preceding_eq_mixed
+        )
+        self.assertIn('"//src/keep:tests"', stripped_eq_mixed)
+        self.assertNotIn("//src/foo:tests", stripped_eq_mixed)
+
+        compound_args = (
+            "host_labels = base_labels + [\n"
+            '  "//src/foo:tests",  # planter-managed\n'
+            "]\n"
+            'developer_test_labels = dev_base + [ "//src/bar:tests" ]  # planter-managed\n'
+            "target_labels += extra_base + [\n"
+            '  "//src/baz:baz",  # planter-managed\n'
+            "]\n"
+            'universe_package_labels = ["//src/keep:pkg"] + ["//src/drop:pkg"]  # planter-managed\n'
+        )
+        self.assertEqual(
+            vtp.strip_planter_managed_args_gn(compound_args),
+            "host_labels = base_labels + []\n"
+            "developer_test_labels = dev_base + []\n"
+            "target_labels += extra_base + []\n"
+            'universe_package_labels = ["//src/keep:pkg"] + []\n',
+        )
+
+        sh_path = _CHECKS_DIR / "tests_json_parity.sh"
+        sh_txt = sh_path.read_text(encoding="utf-8")
+        self.assertIn("elif total_scoped > 8:", sh_txt)
+        self.assertIn(
+            'scoped developer-root `fx gen` failed: "',
+            sh_txt,
+        )
 
 
 def main() -> None:

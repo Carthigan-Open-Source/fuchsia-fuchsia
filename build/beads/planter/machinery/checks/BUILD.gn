@@ -30,6 +30,8 @@ if (is_host) {
       "commit_message_format.sh",
       "cq_reachability.sh",
       "planter_check_lib.py",
+      "rdeps_lib.py",
+      "tests_json_parity.sh",
     ]
     outputs = [ "$target_out_dir/check_scripts/{{source_file_part}}" ]
   }

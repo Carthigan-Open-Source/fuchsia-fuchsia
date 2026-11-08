@@ -340,7 +340,59 @@ class PlanterCheckLibTest(unittest.TestCase):
                     pcl.resolve_change_base(tmpdir, target_dirs=["src/other"]),
                     "HEAD",
                 )
+                # Target directories relocated or removed upstream (absent on disk)
+                # must also keep change_base at a stacked prerequisite HEAD.
+                self.assertEqual(
+                    pcl.resolve_change_base(
+                        tmpdir, target_dirs=["src/relocated_upstream"]
+                    ),
+                    "HEAD",
+                )
                 self.assertEqual(pcl.resolve_change_base(tmpdir), "HEAD~1")
+
+                # Uncommitted edits in an umbrella target_dir stacked on top of
+                # a committed subpackage migration must keep change_base at HEAD.
+                os.makedirs(os.path.join(tmpdir, "src", "area", "sub"))
+                with open(
+                    os.path.join(tmpdir, "src", "area", "sub", "BUILD.bazel"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write("# sub\n")
+                subprocess.run(
+                    ["git", "-C", tmpdir, "add", "src/area/sub/BUILD.bazel"],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        tmpdir,
+                        "commit",
+                        "-q",
+                        "-m",
+                        "[bazel_migration] //src/area/sub",
+                    ],
+                    check=True,
+                )
+                with open(
+                    os.path.join(tmpdir, "src", "area", "BUILD.bazel"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write("# umbrella\n")
+                self.assertEqual(
+                    pcl.resolve_change_base(
+                        tmpdir, change_base="HEAD", target_dirs=["src/area"]
+                    ),
+                    "HEAD",
+                )
+                self.assertEqual(
+                    pcl.changed_files(
+                        tmpdir, change_base="HEAD", target_dirs=["src/area"]
+                    ),
+                    ["src/area/BUILD.bazel"],
+                )
 
     def test_external_repo_test_blockers(self):
         """Shared external-repo detection used by migration_sanity and cq_reachability."""
@@ -1331,9 +1383,15 @@ rustc_library(
                     "category": "test_dropped_from_tests_json",
                     "file": "",
                 },
+                {
+                    "source": "tests_json_parity",
+                    "category": "dual_build_bazel_variant_missing",
+                    "file": "src/foo/BUILD.gn",
+                },
             ]
             self.assertTrue(is_disp(sample_findings[1], sample_findings))
             self.assertTrue(is_disp(sample_findings[2], sample_findings))
+            self.assertTrue(is_disp(sample_findings[3], sample_findings))
             sample_with_unrelated = sample_findings + [
                 {
                     "source": "tests_json_parity",

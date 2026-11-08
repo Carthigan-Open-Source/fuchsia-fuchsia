@@ -842,9 +842,52 @@ def sso_https_git_config_args(repo):
     ]
 
 
+# Probe whether a repository's git directory accepts non-empty file writes before
+# running `git fetch`, preventing 0-byte `.git/FETCH_HEAD` truncation and repeated
+# failing network fetches when a FUSE/casfs mount rejects write().
+def _is_repo_git_dir_writable(repo):
+    try:
+        gdir = subprocess.check_output(
+            ["git", "-C", repo, "rev-parse", "--absolute-git-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if not gdir or not os.path.isdir(gdir):
+        return False
+    probe_bytes = b"planter-write-probe\n"
+    fd = None
+    probe_path = None
+    try:
+        fd, probe_path = tempfile.mkstemp(
+            dir=gdir, prefix=".planter-fetch-probe."
+        )
+        if os.write(fd, probe_bytes) != len(probe_bytes):
+            raise OSError("short write during git fetch writability probe")
+        os.close(fd)
+        fd = None
+        os.unlink(probe_path)
+        return True
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if probe_path and os.path.lexists(probe_path):
+            try:
+                os.unlink(probe_path)
+            except OSError:
+                pass
+        return False
+
+
 def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
     """Refreshes origin/main at most once per TTL unless PLANTER_SKIP_FETCH is set."""
     if os.environ.get("PLANTER_SKIP_FETCH", "").strip() not in ("", "0"):
+        return
+    if os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0"):
         return
     if os.environ.get("PLANTER_AGENT_ROLE", "").strip() == "evolver":
         return
@@ -865,6 +908,8 @@ def maybe_refresh_repo_origin_main(repo, ttl_secs=FETCH_TTL_SECS):
                 return
     except (OSError, ValueError):
         pass
+    if not _is_repo_git_dir_writable(repo):
+        return
 
     fetch_ok = False
     try:
@@ -2838,11 +2883,6 @@ def compute_package_rdeps(
                 for bt in gn_forwarding_groups[sub]:
                     per_target_rdeps[bt].add(norm_caller)
                 continue
-            if sub in gn_only_targets and sub not in bazel_targets:
-                if excluded_gn_only_out is not None:
-                    excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
-                gn_only_ref_packages.add(caller_pkg)
-                continue
             is_pkg_target = sub in package_targets or (
                 sub == default_target
                 and len(bazel_targets) == 1
@@ -2861,6 +2901,17 @@ def compute_package_rdeps(
                 and len(bazel_targets) == 1
             ):
                 owner = bazel_targets[0]
+            # Keep Bazel callers of macro-generated `<owner>_<suffix>` sub-targets even when
+            # `BUILD.gn` retains a same-named GN bridge target above the sentinel.
+            if (
+                sub in gn_only_targets
+                and sub not in bazel_targets
+                and (rel.endswith((".gn", ".gni")) or owner is None)
+            ):
+                if excluded_gn_only_out is not None:
+                    excluded_gn_only_out.add(f"//{caller_pkg} (:{sub})")
+                gn_only_ref_packages.add(caller_pkg)
+                continue
             if is_idk_generated_ref(sub, owner, idk_targets):
                 continue
             if is_gn_only_target_ref(

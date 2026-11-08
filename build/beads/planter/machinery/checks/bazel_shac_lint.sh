@@ -12,7 +12,7 @@
 # is skipped. Prints a JSON array of findings on stdout.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
-CHANGE_BASE="${PLANTER_CHANGE_BASE:-HEAD}"
+CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
 python3 - "$WORKDIR" "$CHANGE_BASE" <<'PYEOF'
 import json

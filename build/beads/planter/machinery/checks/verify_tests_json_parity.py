@@ -55,12 +55,14 @@ GN_DIRECT_TEST_TEMPLATES = frozenset(
     {
         "test",
         "cc_test",
+        "cc_test_executable",
         "rustc_test",
         "go_test",
         "python_host_test",
         "host_test",
         "fuchsia_unittest_package",
         "fuchsia_test_package",
+        "fuchsia_fuzzer_package",
     }
 )
 GN_RUST_UNIT_TEST_TEMPLATES = frozenset(
@@ -89,7 +91,8 @@ REMEDIATION = (
     "package `test_suite()` in `BUILD.bazel` (omitting `visibility` until the "
     "aggregation package is known; never guess an aggregation directory) and "
     "report the resulting `cq_reachability/unexported_bazel_test` and "
-    "`tests_json_parity/test_dropped_from_tests_json` findings in "
+    "`tests_json_parity/test_dropped_from_tests_json` (or "
+    "`tests_json_parity/dual_build_bazel_variant_missing` in Case 2) findings in "
     "`CoderReport.disputed_findings` and `summary`, asking the reviewer which "
     "aggregation `test_suite()` the package's `test_suite()`(s) should be "
     "added to. Otherwise, coding agents MUST NEVER waive dropped tests via "
@@ -484,12 +487,21 @@ def _kept_gn_test_names_above_sentinel(
     any_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     post_names = {m.group(2) for m in any_target_re.finditer(clean_post)}
     bazel_names = set(re.findall(r'\bname\s*=\s*"([^"]+)"', clean_bazel))
+    # Record unmigrated pre-sentinel GN targets and fuzzer `*_package` subtargets.
+    fuzzer_pkg_templates = ("fuchsia_fuzzer_package", "fuzzer_package")
     for match in any_target_re.finditer(clean_pre):
         tmpl, tname = match.group(1), match.group(2)
         if tmpl in ("group", "bazel_test_suite", "standardized_test_groups"):
             continue
         if tname not in post_names and tname not in bazel_names:
             kept.add(tname)
+            if tmpl in fuzzer_pkg_templates or tmpl.endswith("_fuzzer_package"):
+                pkg_subtarget = f"{tname}_package"
+                if (
+                    pkg_subtarget not in post_names
+                    and pkg_subtarget not in bazel_names
+                ):
+                    kept.add(pkg_subtarget)
     # Exclude `<pkg>-gn` dual-build wrapper packages from unmigrated GN-only set.
     target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     for match in target_re.finditer(clean_pre):
@@ -501,6 +513,7 @@ def _kept_gn_test_names_above_sentinel(
             r'\bpackage_name\s*=\s*"[^"]+-gn"', body
         ):
             kept.discard(tname)
+            kept.discard(f"{tname}_package")
     return kept
 
 
@@ -526,9 +539,372 @@ def detect_package_mode(
     return "gn_only"
 
 
+# Strip synthetic `# planter-managed` label assignments from `<build dir>/args.gn`
+# so baseline/post-change `fx gen` runs against true CQ product and scoped roots.
+PLANTER_MANAGED_COMMENT_RE = re.compile(r"#\s*planter-managed\b", re.I)
+_GN_LABEL_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*_labels)\s*(\+?=|-=)")
+
+
+def _gn_bracket_delta(clean_line: str) -> int:
+    """Returns net `([{` minus `)]}` count outside GN string literals."""
+    delta = 0
+    in_str = False
+    i = 0
+    while i < len(clean_line):
+        ch = clean_line[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "([{":
+            delta += 1
+        elif ch in ")]}":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _consume_gn_statement(raw_lines: Sequence[str], start: int) -> int:
+    """Returns the line index past the GN statement starting at `start`."""
+    n = len(raw_lines)
+    clean_first = _blank_gn_comments(raw_lines[start])
+    depth = _gn_bracket_delta(clean_first)
+    needs_rhs = bool(re.search(r"(?<![=!<>])=\s*$", clean_first))
+    idx = start + 1
+    while idx < n and (depth > 0 or needs_rhs):
+        clean_ln = _blank_gn_comments(raw_lines[idx])
+        depth = max(0, depth + _gn_bracket_delta(clean_ln))
+        needs_rhs = bool(re.search(r"(?<![=!<>])=\s*$", clean_ln))
+        idx += 1
+    return idx
+
+
+def _find_top_gn_bracket_spans(clean_stmt: str) -> list[tuple[int, int]]:
+    """Returns `(open_idx, close_idx)` character spans for top-level `[...]` lists."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    in_str = False
+    cur_open = -1
+    ci = 0
+    while ci < len(clean_stmt):
+        ch = clean_stmt[ci]
+        if in_str:
+            if ch == "\\":
+                ci += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "[":
+            if depth == 0:
+                cur_open = ci
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+            if depth == 0 and cur_open >= 0:
+                spans.append((cur_open, ci))
+                cur_open = -1
+        ci += 1
+    return spans
+
+
+def _strip_pm_comment_from_tail(tail: str) -> str:
+    nl = "\n" if tail.endswith("\n") else ""
+    body = tail[:-1] if nl else tail
+    if PLANTER_MANAGED_COMMENT_RE.search(body):
+        clean_b = _blank_gn_comments(body)
+        # Keep non-comment GN code before `#`, strip trailing `# ...` and spaces.
+        code_len = len(clean_b.rstrip(" \t"))
+        return body[:code_len].rstrip(" \t") + nl
+    return tail
+
+
+def _filter_planter_managed_list_stmt(
+    var_name: str,
+    op: str,
+    stmt_lines: Sequence[str],
+    whole_stmt_managed: bool = False,
+) -> str:
+    full_stmt = "".join(stmt_lines)
+    clean_full = _blank_gn_comments(full_stmt)
+    spans = _find_top_gn_bracket_spans(clean_full)
+    if not spans:
+        if whole_stmt_managed or PLANTER_MANAGED_COMMENT_RE.search(full_stmt):
+            return "" if op in ("+=", "-=") else f"{var_name} = []\n"
+        return full_stmt
+
+    pure_list_assign = (
+        len(spans) == 1
+        and bool(
+            re.match(
+                r"^\s*[A-Za-z_]\w*\s*(?:\+=|-=|=)\s*$",
+                clean_full[: spans[0][0]],
+            )
+        )
+        and not clean_full[spans[0][1] + 1 :].strip()
+    )
+
+    out_stmt = full_stmt
+    changed_any = False
+    single_kept_elems = 0
+    for idx in range(len(spans) - 1, -1, -1):
+        open_idx, close_idx = spans[idx]
+        open_line_start = full_stmt.rfind("\n", 0, open_idx) + 1
+        open_nl = full_stmt.find("\n", open_idx)
+        open_line_end = len(full_stmt) if open_nl < 0 else open_nl + 1
+        close_line_start = full_stmt.rfind("\n", 0, close_idx) + 1
+        close_nl = full_stmt.find("\n", close_idx)
+        close_line_end = len(full_stmt) if close_nl < 0 else close_nl + 1
+
+        prev_bound = 0
+        if idx > 0:
+            prev_nl = full_stmt.find("\n", spans[idx - 1][1])
+            prev_bound = (
+                min(open_idx, prev_nl + 1)
+                if prev_nl >= 0
+                else spans[idx - 1][1] + 1
+            )
+        next_bound = (
+            spans[idx + 1][0] if idx + 1 < len(spans) else len(full_stmt)
+        )
+        same_line_brackets = open_line_start == close_line_start
+        last_on_close_line = next_bound >= close_line_end
+
+        before_open_pm = bool(
+            PLANTER_MANAGED_COMMENT_RE.search(full_stmt[prev_bound:open_idx])
+        )
+        open_rest_code = clean_full[open_idx + 1 : open_line_end].strip()
+        close_pre_code = clean_full[close_line_start:close_idx].strip()
+        open_hdr_pm = (
+            not same_line_brackets
+            and not open_rest_code
+            and bool(
+                PLANTER_MANAGED_COMMENT_RE.search(
+                    full_stmt[open_idx + 1 : open_line_end]
+                )
+            )
+        )
+        close_ftr_pm = (
+            not same_line_brackets
+            and not close_pre_code
+            and last_on_close_line
+            and bool(
+                PLANTER_MANAGED_COMMENT_RE.search(
+                    full_stmt[close_idx + 1 : close_line_end]
+                )
+            )
+        )
+        after_close_pm = last_on_close_line and bool(
+            PLANTER_MANAGED_COMMENT_RE.search(
+                full_stmt[close_line_end:next_bound]
+            )
+        )
+        same_line_pm = same_line_brackets and (
+            bool(
+                PLANTER_MANAGED_COMMENT_RE.search(
+                    full_stmt[open_idx : close_idx + 1]
+                )
+            )
+            or (
+                last_on_close_line
+                and bool(
+                    PLANTER_MANAGED_COMMENT_RE.search(
+                        full_stmt[close_idx + 1 : close_line_end]
+                    )
+                )
+            )
+        )
+        span_whole_managed = (
+            whole_stmt_managed
+            or before_open_pm
+            or same_line_pm
+            or open_hdr_pm
+            or close_ftr_pm
+            or after_close_pm
+        )
+
+        if span_whole_managed:
+            changed_any = True
+            single_kept_elems = 0
+            rep_end = close_line_end if last_on_close_line else close_idx + 1
+            tail = (
+                _strip_pm_comment_from_tail(
+                    out_stmt[close_idx + 1 : close_line_end]
+                )
+                if last_on_close_line
+                else ""
+            )
+            out_stmt = out_stmt[:open_idx] + "[]" + tail + out_stmt[rep_end:]
+            continue
+
+        if same_line_brackets:
+            single_kept_elems = 1
+            continue
+
+        segments: list[tuple[str, str]] = []
+        if open_rest_code:
+            seg = full_stmt[open_idx + 1 : open_line_end]
+            if not seg.endswith("\n"):
+                seg += "\n"
+            segments.append(
+                (
+                    "  " + seg.lstrip(" "),
+                    full_stmt[open_line_start:open_line_end],
+                )
+            )
+        for mid_ln in full_stmt[open_line_end:close_line_start].splitlines(
+            keepends=True
+        ):
+            segments.append((mid_ln, mid_ln))
+        if close_pre_code:
+            seg = full_stmt[close_line_start:close_idx].rstrip() + "\n"
+            segments.append((seg, full_stmt[close_line_start:close_line_end]))
+
+        kept_segs: list[str] = []
+        kept_elems = 0
+        dropped_in_span = False
+        pending_comments: list[str] = []
+        drop_next = False
+        si = 0
+        while si < len(segments):
+            seg_txt, chk_ln = segments[si]
+            stripped = seg_txt.strip()
+            if not stripped:
+                if not drop_next:
+                    pending_comments.append(seg_txt)
+                si += 1
+                continue
+            if stripped.startswith("#"):
+                if PLANTER_MANAGED_COMMENT_RE.search(chk_ln):
+                    drop_next = True
+                else:
+                    pending_comments.append(seg_txt)
+                si += 1
+                continue
+            elem_segs = [(seg_txt, chk_ln)]
+            edepth = _gn_bracket_delta(_blank_gn_comments(seg_txt))
+            si += 1
+            while si < len(segments) and edepth > 0:
+                n_txt, n_chk = segments[si]
+                elem_segs.append((n_txt, n_chk))
+                edepth = max(
+                    0, edepth + _gn_bracket_delta(_blank_gn_comments(n_txt))
+                )
+                si += 1
+            elem_pm = drop_next or any(
+                PLANTER_MANAGED_COMMENT_RE.search(c) for _, c in elem_segs
+            )
+            if not elem_pm:
+                kept_segs.extend(pending_comments)
+                kept_segs.extend(t for t, _ in elem_segs)
+                kept_elems += 1
+            else:
+                dropped_in_span = True
+            pending_comments = []
+            drop_next = False
+
+        single_kept_elems = kept_elems
+        if not dropped_in_span:
+            continue
+        changed_any = True
+        rep_end = close_line_end if last_on_close_line else close_idx + 1
+        tail = out_stmt[close_idx + 1 : rep_end]
+        if last_on_close_line and (close_pre_code or kept_elems == 0):
+            tail = _strip_pm_comment_from_tail(tail)
+        if kept_elems == 0:
+            out_stmt = out_stmt[:open_idx] + "[]" + tail + out_stmt[rep_end:]
+        else:
+            kept_segs.extend(pending_comments)
+            open_hdr_tail = (
+                "\n"
+                if open_rest_code
+                else full_stmt[open_idx + 1 : open_line_end]
+            )
+            close_indent = (
+                "" if close_pre_code else full_stmt[close_line_start:close_idx]
+            )
+            rebuilt_span = (
+                "[" + open_hdr_tail + "".join(kept_segs) + close_indent + "]"
+            )
+            out_stmt = (
+                out_stmt[:open_idx] + rebuilt_span + tail + out_stmt[rep_end:]
+            )
+
+    if not changed_any:
+        return full_stmt
+    if pure_list_assign and single_kept_elems == 0:
+        return "" if op in ("+=", "-=") else f"{var_name} = []\n"
+    if not out_stmt.endswith("\n"):
+        out_stmt += "\n"
+    return out_stmt
+
+
+def strip_planter_managed_args_gn(original_args: str) -> str:
+    """Strips `# planter-managed` label entries from `args.gn` content."""
+    if not PLANTER_MANAGED_COMMENT_RE.search(original_args):
+        return original_args
+
+    raw_lines = original_args.splitlines(keepends=True)
+    kept_lines: list[str] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        line = raw_lines[i]
+        if line.lstrip().startswith("#") and PLANTER_MANAGED_COMMENT_RE.search(
+            line
+        ):
+            while (
+                i < n
+                and raw_lines[i].lstrip().startswith("#")
+                and PLANTER_MANAGED_COMMENT_RE.search(raw_lines[i])
+            ):
+                i += 1
+            if i < n:
+                m_next = _GN_LABEL_ASSIGN_RE.match(
+                    _blank_gn_comments(raw_lines[i])
+                )
+                if m_next:
+                    var_name, op = m_next.group(1), m_next.group(2)
+                    end = _consume_gn_statement(raw_lines, i)
+                    rewritten = _filter_planter_managed_list_stmt(
+                        var_name, op, raw_lines[i:end], whole_stmt_managed=True
+                    )
+                    if rewritten:
+                        kept_lines.append(rewritten)
+                    i = end
+            continue
+
+        m_stmt = _GN_LABEL_ASSIGN_RE.match(_blank_gn_comments(line))
+        if m_stmt:
+            var_name, op = m_stmt.group(1), m_stmt.group(2)
+            end = _consume_gn_statement(raw_lines, i)
+            stmt_lines = raw_lines[i:end]
+            i = end
+            if any(PLANTER_MANAGED_COMMENT_RE.search(ln) for ln in stmt_lines):
+                rewritten = _filter_planter_managed_list_stmt(
+                    var_name, op, stmt_lines
+                )
+                if rewritten:
+                    kept_lines.append(rewritten)
+                continue
+            kept_lines.extend(stmt_lines)
+            continue
+
+        kept_lines.append(line)
+        i += 1
+
+    return "".join(kept_lines)
+
+
 def build_product_args_gn(original_args: str) -> str:
     """Appends true CQ product roots without per-directory `:tests` injection."""
-    clean = _blank_gn_comments(original_args)
+    base_args = strip_planter_managed_args_gn(original_args)
+    clean = _blank_gn_comments(base_args)
     lines: list[str] = []
     for var, root_lbl in (
         ("target_labels", PRODUCT_TARGET_ROOT),
@@ -539,8 +915,8 @@ def build_product_args_gn(original_args: str) -> str:
         op = "+=" if re.search(rf"^\s*{var}\s*\+?=", clean, re.M) else "="
         lines.append(f"{var} {op} {json.dumps([root_lbl])}")
     if not lines:
-        return original_args
-    return original_args + "\n".join([f"\n{ROOTS_MARKER}"] + lines) + "\n"
+        return base_args
+    return base_args + "\n".join([f"\n{ROOTS_MARKER}"] + lines) + "\n"
 
 
 def build_scoped_args_gn(
@@ -549,7 +925,8 @@ def build_scoped_args_gn(
     device_roots: Sequence[str],
 ) -> str:
     """Appends enclosing group roots for off-CQ developer tests."""
-    clean = _blank_gn_comments(original_args)
+    base_args = strip_planter_managed_args_gn(original_args)
+    clean = _blank_gn_comments(base_args)
     host_filtered = sorted(
         {lbl for lbl in host_roots if lbl and f'"{lbl}"' not in clean}
     )
@@ -565,8 +942,8 @@ def build_scoped_args_gn(
             op = "+=" if re.search(rf"^\s*{var}\s*\+?=", clean, re.M) else "="
             lines.append(f"{var} {op} {json.dumps(labels)}")
     if not lines:
-        return original_args
-    return original_args + "\n".join([f"\n{ROOTS_MARKER}"] + lines) + "\n"
+        return base_args
+    return base_args + "\n".join([f"\n{ROOTS_MARKER}"] + lines) + "\n"
 
 
 def find_uncovered_gn_test_targets(
@@ -590,11 +967,22 @@ def find_uncovered_gn_test_targets(
         pkg = package_of(lbl)
         if lbl in covered_labels:
             continue
-        # Inner binary (`rustc_test` / `test`) packaged into a covered device
-        # test package in the same directory is already covered.
+        # Inner test binary (including `rustc_*` `with_unit_tests = true`
+        # `<name>_test` targets and `cc_test_executable`) packaged into a
+        # covered device test package in the same directory is already covered.
         if (
             not tgt.get("is_host")
-            and tgt["template"] in ("test", "cc_test", "rustc_test", "go_test")
+            and (
+                tgt["template"]
+                in (
+                    "test",
+                    "cc_test",
+                    "cc_test_executable",
+                    "rustc_test",
+                    "go_test",
+                )
+                or tgt["template"] in GN_RUST_UNIT_TEST_TEMPLATES
+            )
             and pkg in covered_pkgs_with_device_tests
         ):
             continue
@@ -701,6 +1089,25 @@ def resolve_highest_enclosing_groups(
 
     host_roots: set[str] = set()
     device_roots: set[str] = set()
+    refs_cache: dict[str, Sequence[str]] = {}
+    max_gn_refs_queries = 25
+    product_root_labels = {
+        normalize_label(PRODUCT_TARGET_ROOT),
+        normalize_label(PRODUCT_HOST_ROOT),
+    }
+
+    # Query `gn_refs_fn` with memoization and a hard subprocess cap so upward
+    # group discovery never stalls for tens of minutes on large GN graphs.
+    def _cached_gn_refs(lbl: str) -> Sequence[str]:
+        if gn_refs_fn is None:
+            return ()
+        if lbl in refs_cache:
+            return refs_cache[lbl]
+        if len(refs_cache) >= max_gn_refs_queries:
+            return ()
+        res = list(gn_refs_fn(lbl))
+        refs_cache[lbl] = res
+        return res
 
     for tgt in uncovered_targets:
         start_lbl = normalize_label(tgt["label"])
@@ -716,9 +1123,13 @@ def resolve_highest_enclosing_groups(
                 continue
             visited.add((cur, cur_is_host))
 
+            if cur in product_root_labels and cur != start_lbl:
+                top_groups.add((cur, cur_is_host))
+                continue
+
             parents_with_host: dict[str, bool] = {}
             if gn_refs_fn is not None:
-                for raw_ref in gn_refs_fn(cur):
+                for raw_ref in _cached_gn_refs(cur):
                     ref_has_host_tc = (
                         "(" in raw_ref and "host" in raw_ref.split("(", 1)[1]
                     )
@@ -739,12 +1150,21 @@ def resolve_highest_enclosing_groups(
                     parents_with_host.get(grp_parent, False) or edge_host
                 )
 
+            # Once inside a GN group (with `read_gn_fn` available to index
+            # parent BUILD.gn files), only ascend through enclosing GN groups.
+            require_group_parent = (
+                cur in known_groups and read_gn_fn is not None
+            )
             next_steps = [
                 (p, p_host)
                 for p, p_host in sorted(parents_with_host.items())
                 if (
                     p in known_groups
-                    or (gn_refs_fn is not None and (p, p_host) not in visited)
+                    or (
+                        not require_group_parent
+                        and gn_refs_fn is not None
+                        and (p, p_host) not in visited
+                    )
                 )
             ]
             if not next_steps:
@@ -829,22 +1249,45 @@ def host_pkg_stems(rec: Mapping[str, Any]) -> set[tuple[str, str, str, str]]:
         "unittest",
         "unittests",
     }
+
+    # Peel stacked test wrapper suffixes (e.g. `<stem>_test_host_test` ->
+    # `<stem>_test` -> `<stem>`) so Bazel `host_test()` wrappers around shared
+    # `*_test` binaries match their baseline GN host test entries 1:1.
+    def _peel_host_stems(norm_tok: str) -> list[str]:
+        peeled: list[str] = []
+        cur = norm_tok
+        while True:
+            matched_sfx = next(
+                (s for s in suffixes if cur.endswith(s) and len(cur) > len(s)),
+                None,
+            )
+            if matched_sfx is None:
+                break
+            cur = cur[: -len(matched_sfx)]
+            peeled.append(cur)
+            if cur in generic:
+                break
+        return peeled or [norm_tok]
+
     pkg_stem = os.path.basename(pkg).replace("-", "_")
     for tok in raw_tokens:
         norm = tok.replace("-", "_")
-        stem = norm
-        for sfx in suffixes:
-            if norm.endswith(sfx) and len(norm) > len(sfx):
-                stem = norm[: -len(sfx)]
-                break
-        if stem in generic:
-            if pkg_stem:
-                stems.add((rec["os"], rec["cpu"], pkg, pkg_stem))
-        elif stem:
-            stems.add((rec["os"], rec["cpu"], pkg, stem))
-            for mid in ("_lib", "_bin", "_host"):
-                if stem.endswith(mid) and len(stem) > len(mid):
-                    stems.add((rec["os"], rec["cpu"], pkg, stem[: -len(mid)]))
+        for stem in _peel_host_stems(norm):
+            if stem in generic:
+                if pkg_stem:
+                    stems.add((rec["os"], rec["cpu"], pkg, pkg_stem))
+            elif stem:
+                stems.add((rec["os"], rec["cpu"], pkg, stem))
+                for mid in ("_lib", "_bin", "_host"):
+                    if stem.endswith(mid) and len(stem) > len(mid):
+                        trimmed = stem[: -len(mid)]
+                        if trimmed in generic:
+                            if pkg_stem:
+                                stems.add(
+                                    (rec["os"], rec["cpu"], pkg, pkg_stem)
+                                )
+                        else:
+                            stems.add((rec["os"], rec["cpu"], pkg, trimmed))
     return stems
 
 

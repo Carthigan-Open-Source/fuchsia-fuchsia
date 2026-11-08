@@ -34,19 +34,28 @@ emit findings to re-litigate rules owned by passing checks:
   passes (INFO `cc_test_executable_converted`), do not flag `template_parity` for a GN
   `cc_test_executable()` migrated to `fx_cc_binary(testonly = True)` that keeps
   `build_flags = ["//build/config/lto:no-fat-lto-objects-linking"]`.
-- **Cross-language GN metadata deps** (`gn_dep_parity`): When it passes, do not flag `dep_alignment`
-  when a C/C++ (`fx_cc_*`, `cc_*`) or component/package target (`fx_component`, `fx_test_component`,
-  `fx_package`) omits a GN `deps` entry on a Rust crate (`rustc_library`) used in GN only for
-  transitive `expect_includes` manifest metadata (especially when the manifest already includes that
-  `.shard.cml`); these Bazel rules cannot depend on `CrateInfo` targets.
+- **Cross-language GN metadata & unused C/C++ deps on Rust targets** (`gn_dep_parity`): When it
+  passes, do not flag `dep_alignment` when a C/C++ (`fx_cc_*`, `cc_*`) or component/package target
+  (`fx_component`, `fx_test_component`, `fx_package`) omits a GN `deps` entry on a Rust crate
+  (`rustc_library`) used in GN only for transitive `expect_includes` manifest metadata (especially
+  when the manifest already includes that `.shard.cml`), or when a pure-Rust target (`rustc_*`,
+  `host_rustc_test`) with no `extern` FFI blocks prunes unused non-Rust C/C++ library/header GN
+  `deps` (since Bazel `rustc_*` `deps` requires `CrateInfo` and `fx bazel2gn` syncs the pruned
+  `deps` list below `## BAZEL2GN SENTINEL`).
 - **Unit test non-crate `test_deps` parity** (`gn_dep_parity`, `test_data_attribute`,
-  `migration_sanity`): When these checks pass, do not flag missing `test_deps` on a `rustc_test`
-  for pre-migration GN `test_deps` entries that are non-crate GN package/component/resource targets
-  (`fuchsia_package`, `fuchsia_package_with_single_component`, `fuchsia_component`,
-  `fuchsia_test_component`, `resource`) or unused `host_test_data` targets, because Bazel
-  `rustc_test(deps)` only accepts `CrateInfo` targets. DO flag non-crate package/component/resource
-  entries that were dropped instead of packaged with the Bazel test (`fx_unittest_component` +
-  `fx_package` + `fx_test`; never accept "unused" for those).
+  `migration_sanity`): When these checks pass, do not flag missing `test_deps` on a `rustc_test` or
+  `host_rustc_test` for pre-migration GN `test_deps` entries that are non-crate GN
+  package/component/resource targets (`fuchsia_package`, `fuchsia_package_with_single_component`,
+  `fuchsia_component`, `fuchsia_test_component`, `resource`), unused `host_test_data` targets, or
+  unused non-crate GN binary/host-tool targets (`executable`, `rustc_binary`, `go_binary`,
+  `ffx_tool`, `sdk_host_tool`), because Bazel Rust test `deps` only accepts `CrateInfo` targets. DO
+  flag non-crate package/component/resource entries dropped instead of packaged with a device test
+  (`fx_unittest_component` + `fx_package` + `fx_test`; never accept "unused" for those), or host
+  tool binaries actually invoked at runtime by unit tests without `test_data` staging.
+- **Host-tool `exclude_toolchain_tags` parity** (`gn_attr_parity`): When `gn_attr_parity` passes, do
+  not flag missing `exclude_toolchain_tags` on a host binary or `ffx` tool migrated to
+  `*_binary_host_tool`, `ffx_tool`, or `idk_ffx_tool` (bridged via `bazel_host_tool` /
+  `bazel_ffx_tool` in `BUILD.gn`, which builds in `toolchain_variant.base`).
 - **Formatting, Starlark style & non-build file scope** (`bazel_minimality`, `bazel_shac_lint`,
   `gn_format`, `confidentiality_check`, `build_only_scope`, `lint_config_parity`): Do not nitpick
   buildifier formatting, load paths, or copyright years, and defer to `build_only_scope` on
@@ -88,10 +97,13 @@ emit findings to re-litigate rules owned by passing checks:
      targets, `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` separates hand-written
      GN-only constructs above from `fx bazel2gn`-generated targets below, with zero hand-edited
      drift below the sentinel.
-   - **Package-Only `BUILD.bazel` Exception**: `bazel2gn` does not translate non-test `fx_package`,
-     `fx_unittest_component` outside a test `fx_package`, or `resource`. If `BUILD.bazel` defines
-     only Bazel-only `fx_package`/test targets with no GN consumers while `BUILD.gn` retains only
-     GN-only targets (`group("tests")` or a GN-blocked test/library), `BUILD.gn` must NOT have
+   - **Sentinel-Free GN Bridge / Package-Only Exception**: `bazel2gn` does not translate non-test
+     `fx_package`, `fx_unittest_component` outside a test `fx_package`, `ffx_tool`, `idk_ffx_tool`,
+     `*_binary_host_tool`, or `resource`. When convertible targets in `BUILD.bazel` have no
+     remaining GN consumers and `BUILD.gn` retains only GN-only bridge, aggregation, or blocked
+     targets (`bazel_ffx_tool`, `bazel_host_tool`, `bazel_fuchsia_package`, `bazel_test_suite`,
+     `sdk_atom`, `host_test_data`, forwarding `group`s such as `group("tests")`, or a GN-blocked
+     test/library), `BUILD.gn` has nothing to generate below a sentinel and must NOT have
      `## BAZEL2GN SENTINEL`. (When a package defines both `"tests"` and `"host_tests"`, verify they
      are referenced in the same aggregation package / `BUILD.bazel` file; never require or suggest
      a per-package `bazel_test_suite()` in an
@@ -100,10 +112,19 @@ emit findings to re-litigate rules owned by passing checks:
      package's `test_suite()`(s) should be added to.)
 
 ## 2. Source, Attribute, Flag & Condition Equivalence
-1. **Sources & Go `*_test.go` Split**:
+1. **Sources, Subtool Macros & Go `*_test.go` Split**:
    - Verify every source file and header from `BUILD.gn` is preserved in `BUILD.bazel`, including
      conditional sources (`select()`). In `ffx_plugin`, GN `sources` and `args_sources` map to
-     Bazel `srcs` and `args_srcs` (`bazel2gn` converts `args_srcs` back to `args_sources`).
+     Bazel `srcs` and `args_srcs` (`bazel2gn` converts `args_srcs` back to `args_sources`), while
+     GN `with_unit_tests`, `args_with_unit_tests`, `test_deps`, and `args_test_deps` decompose into
+     standalone `host_rustc_test`/`rustc_test` targets (`crate = ":<name>"` or `":<name>_args"`)
+     because Bazel `ffx_plugin` does not generate inline unit tests.
+   - In `ffx_tool` / `idk_ffx_tool` (bridged in `BUILD.gn` via `bazel_ffx_tool`), GN `output_name`
+     maps to `binary_name` (`ffx_tool`) or `idk_name` (`idk_ffx_tool`, setting both the versioned
+     binary name and the IDK atom name matching GN `ffx_tool`'s `output_name`-derived atom),
+     `sdk_category` maps to `category`, `sdk_area = "Developer"` is set internally by
+     `idk_ffx_tool`, and `sdk_target_name` is replaced by `:<name>_idk` in Bazel (with `sdk_atom`
+     retained in `BUILD.gn` bridged via `:<name>_versioned`).
    - When GN `sources` reference external/third-party files via a `.gni` path variable (e.g.
      `${<var>}/...`) and `BUILD.bazel` includes those files in `srcs`/`hdrs` via `@<repo>//...`
      labels annotated with `# @bazel2gn:path_overwrite:${<var>}/...` (which `fx bazel2gn` emits as
@@ -125,11 +146,15 @@ emit findings to re-litigate rules owned by passing checks:
      guards via `HOST_OS_CONSTRAINTS` or `@platforms//os:fuchsia` `select()` branches.
 3. **GN-Only Attributes on Generated Targets**:
    - Targets with `exclude_toolchain_tags`, `configs -=`, `disable_syslog_backend`,
-     `concurrent_jobs`, toolchain-qualified `assert_no_deps`/`deps` labels, or embedded generated
-     files (`rustenv`/`inputs`) should stay generated below the sentinel using
-     `disable_instrumentation`, `disable_build_flags`, dedicated `bazel2gn` tags, or
-     `# @bazel2gn:raw_attribute:` / `raw_overwrite` / `value_overwrite` annotations unless no
-     annotation can express the construct.
+     `concurrent_jobs`, toolchain-qualified `assert_no_deps`/`deps` labels, embedded generated
+     files (`rustenv`/`inputs`), or `public_configs` on `rustc_*` (which has no Bazel
+     `public_configs` attribute, unlike `fx_cc_*`; when `rustc_library(with_unit_tests = true)` is
+     decomposed into `rustc_test(crate = ":<lib>")`, `bazel2gn` also requires `configs +=` via
+     `raw_attribute` on the `rustc_test` because GN `rustc_test` inlines `:<lib>`'s `sources` and
+     `link_deps` without a `deps` edge that inherits `public_configs`) should stay generated below
+     the sentinel using `disable_instrumentation`, `disable_build_flags`, dedicated `bazel2gn`
+     tags, or `# @bazel2gn:raw_attribute:` / `raw_overwrite` / `value_overwrite` annotations unless
+     no annotation can express the construct.
 
 ## 3. Dependency Label & Edge-Kind Semantics
 1. **No Silently Dropped or Swapped Link-Affecting Dependencies**:
@@ -140,8 +165,15 @@ emit findings to re-litigate rules owned by passing checks:
      `//third_party/...` GN label automatically (adding `# @bazel2gn:path_overwrite:...` for
      entries in `third_party_target_map.json` is redundant and rejected by `bazel_minimality`).
    - Do **NOT** flag a dependency conditional on a GN-only toolchain branch (e.g. `is_kernel` /
-     `toolchain_environment`) as missing from `BUILD.bazel` `deps` when it is preserved in
-     `BUILD.gn` below `## BAZEL2GN SENTINEL` via `# @bazel2gn:raw_attribute:`.
+     `toolchain_environment`) or a split GN third-party target bundled into an external Bazel
+     target as missing from `BUILD.bazel` `deps` when preserved below `## BAZEL2GN SENTINEL` via
+     `# @bazel2gn:raw_attribute:` or `# @bazel2gn:path_overwrite:` (or when `BUILD.gn` is deleted).
+     In particular, `@com_google_googletest` defines no `:gmock` or `:gmock_main` target in Bazel
+     (`:gtest` and `:gtest_main` compile and export GoogleMock directly, despite legacy `:gmock`
+     entries in `third_party_target_map.json`), so mapping `//third_party/googletest:gmock` to
+     `@com_google_googletest//:gtest` (with `# @bazel2gn:path_overwrite:` alone, or
+     `# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]` alongside `:gtest`)
+     is valid and must not be flagged as `dep_alignment`.
 2. **Public vs. Private Dependency Edges**:
    - In C/C++, `bazel2gn` maps `deps` to GN `public_deps` and `implementation_deps` to GN `deps`.
      Any dependency whose headers are `#include`d by public `hdrs` must be in `deps`.

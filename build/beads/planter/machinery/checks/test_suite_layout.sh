@@ -28,18 +28,22 @@ set -euo pipefail
 #    verifies all relevant tests were included (agents must not resolve that
 #    comment).
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
-CHANGE_BASE="${PLANTER_CHANGE_BASE:-HEAD}"
+CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
-python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, sys.argv[4])
+import planter_check_lib as pcl
 
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
@@ -93,54 +97,10 @@ def is_ancestor(anc, desc):
     )
 
 
+# Delegate change-base resolution to planter_check_lib so stacked prerequisite commits
+# on child subpackages are not conflated with the parent package's migration diff.
 def resolve_effective_diff_base():
-    head_sha = git_out(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-    parent_sha = git_out(["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"])
-    origin_main = git_out(
-        ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
-    )
-    base_sha = git_out(
-        ["rev-parse", "--verify", "--quiet", f"{change_base}^{{commit}}"]
-    )
-    merge_base = (
-        git_out(["merge-base", origin_main, head_sha])
-        if (origin_main and head_sha)
-        else ""
-    )
-    head_on_origin = bool(
-        origin_main and head_sha and is_ancestor(head_sha, origin_main)
-    )
-    wt_files = git_lines(["diff", "--name-only", "HEAD"]) + git_lines(
-        ["ls-files", "--others", "--exclude-standard"]
-    )
-    head_files = (
-        git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
-        if parent_sha
-        else []
-    )
-    head_touches_target = bool(target_dirs) and any(
-        any(p.startswith(td + "/") for td in target_dirs) for p in head_files
-    )
-    if (
-        base_sha
-        and merge_base
-        and base_sha != merge_base
-        and is_ancestor(base_sha, merge_base)
-    ):
-        return merge_base
-    if parent_sha and (
-        not base_sha
-        or (
-            change_base == "HEAD"
-            and base_sha == head_sha
-            and not head_on_origin
-            and not wt_files
-            and head_touches_target
-        )
-        or not is_ancestor(base_sha, head_sha)
-    ):
-        return merge_base or "HEAD~1"
-    return change_base
+    return pcl.resolve_change_base(workdir, change_base, target_dirs=target_dirs)
 
 
 effective_base = resolve_effective_diff_base()
@@ -157,7 +117,7 @@ def read_worktree_file(rel_path):
 def read_base_file(rel_path):
     refs = [effective_base]
     if effective_base == "HEAD":
-        refs = ["HEAD~1", "HEAD"]
+        refs = ["HEAD", "HEAD~1"]
     for ref in refs:
         if not ref:
             continue

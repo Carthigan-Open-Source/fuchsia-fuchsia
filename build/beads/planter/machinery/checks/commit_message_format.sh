@@ -13,8 +13,8 @@
 #   Test: footers: `fx bazel` commands need --config=..., Bazel labels start
 #            with @//, no redundant //a/b:b labels, shac/bazel2gn verification is
 #            the single line `Test: fx lint`, listed last.
-# Validates HEAD when it is the task's commit, and flags uncommitted target migrations
-# without Bazel-Migration-Target: footers during full check runs.
+# Validates HEAD when it is the task's commit (or @ in .jj checkouts); leaves uncommitted
+# pre-upload Git working-tree migrations unflagged so Planter creates the commit on upload.
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
@@ -91,6 +91,24 @@ def matches_subject_dir(pkg, sdir):
     return pkg == sdir or pkg.startswith(sdir + "/") or sdir.startswith(pkg + "/")
 
 
+# Check whether the working tree has uncommitted tracked or untracked task files.
+def has_uncommitted_worktree_edits():
+    raw = (
+        git("diff", "--name-only", "HEAD").splitlines()
+        + git("diff", "--cached", "--name-only").splitlines()
+        + git("ls-files", "--others", "--exclude-standard").splitlines()
+    )
+    return any(
+        p.strip()
+        and not p.strip().startswith("third_party/bazel_vendor/")
+        and "/__pycache__/" not in p
+        and not p.strip().startswith("__pycache__/")
+        and not p.strip().endswith(".pyc")
+        and ("/" in p.strip() or not re.fullmatch(r"CoderReport[\w.-]*\.json", p.strip()))
+        for p in raw
+    )
+
+
 # Verify that a migration HEAD commit belongs to this task's target
 # directories rather than an upstream commit or stacked parent migration commit.
 def is_task_migration_head(head_sha, parent_sha, subj):
@@ -135,6 +153,33 @@ def is_task_migration_head(head_sha, parent_sha, subj):
         else ""
     )
     subj_matches = bool(sdir) and any(matches_subject_dir(td, sdir) for td in check_dirs)
+    if sdir and not subj_matches:
+        return False
+    bmt_pkgs = {
+        m.strip("/")
+        for m in re.findall(r"(?mi)^Bazel-Migration-Target:\s*//([^:\s]+)", head_msg)
+        if m.strip("/")
+    }
+    if bmt_pkgs and not any(matches_subject_dir(td, bp) for bp in bmt_pkgs for td in check_dirs):
+        return False
+    if not subj.startswith("[bazel_migration]") and not subj_matches:
+        infra_prefixes = (
+            "build/bazel/rules/",
+            "build/bazel/aspects/",
+            "build/bazel/toolchains/",
+            "build/bazel/starlark/",
+            "build/bazel/scripts/",
+            "tools/devshell/",
+        )
+        touches_infra = any(f.strip("/").startswith(infra_prefixes) for f in head_files) and not any(
+            td.startswith(infra_prefixes) or any(p.startswith(td + "/") for p in infra_prefixes)
+            for td in check_dirs
+        )
+        has_unrelated_bmt = any(
+            not any(matches_subject_dir(td, bp) for td in check_dirs) for bp in bmt_pkgs
+        )
+        if touches_infra or has_unrelated_bmt:
+            return False
     sdir_in_head = bool(sdir) and any(matches_subject_dir(hp, sdir) for hp in head_pkgs)
     if sdir_in_head and not subj_matches and not (head_bazel_pkgs & set(check_dirs)):
         return False
@@ -173,8 +218,60 @@ if (
 
 parent_rev = git("rev-parse", "--verify", f"{head}~1^{{commit}}") if head else ""
 head_subj = git("log", "-1", "--format=%s", head) if head else ""
-if is_task_migration_head(head, parent_rev, head_subj) and (not base_rev or base_rev == head):
+is_jj = os.path.isdir(os.path.join(workdir, ".jj"))
+if (
+    is_task_migration_head(head, parent_rev, head_subj)
+    and (not base_rev or base_rev == head)
+    and (is_jj or not has_uncommitted_worktree_edits())
+):
     base_rev = parent_rev
+
+# Detect when a commit is a stacked prerequisite CL outside check_dirs rather than
+# the current task's migration commit.
+def is_stacked_prerequisite_commit(commit_sha, prev_sha, subj):
+    if not (commit_sha and prev_sha and check_dirs):
+        return False
+    commit_msg = git("log", "-1", "--format=%B", commit_sha)
+    commit_files = [
+        f for f in git("diff", "--name-only", prev_sha, commit_sha).splitlines() if f
+    ]
+    sdir = (
+        subj.split(" //", 1)[1].split()[0].split(":", 1)[0].strip().rstrip(".,;:").strip("/")
+        if " //" in subj
+        else ""
+    )
+    subj_matches = bool(sdir) and any(matches_subject_dir(td, sdir) for td in check_dirs)
+    if sdir and not subj_matches:
+        return True
+    bmt_pkgs = {
+        m.strip("/")
+        for m in re.findall(r"(?mi)^Bazel-Migration-Target:\s*//([^:\s]+)", commit_msg)
+        if m.strip("/")
+    }
+    if bmt_pkgs and not any(matches_subject_dir(td, bp) for bp in bmt_pkgs for td in check_dirs):
+        return True
+    if not subj.startswith("[bazel_migration]") and not subj_matches:
+        infra_prefixes = (
+            "build/bazel/rules/",
+            "build/bazel/aspects/",
+            "build/bazel/toolchains/",
+            "build/bazel/starlark/",
+            "build/bazel/scripts/",
+            "tools/devshell/",
+        )
+        touches_infra = any(
+            f.strip("/").startswith(infra_prefixes) for f in commit_files
+        ) and not any(
+            td.startswith(infra_prefixes) or any(p.startswith(td + "/") for p in infra_prefixes)
+            for td in check_dirs
+        )
+        has_unrelated_bmt = any(
+            not any(matches_subject_dir(td, bp) for td in check_dirs) for bp in bmt_pkgs
+        )
+        if touches_infra or has_unrelated_bmt:
+            return True
+    return False
+
 
 # Advance a pre-rebase or pre-amend base revision to HEAD~1 (or the origin/main
 # merge-base) so upstream commits pulled in by `git rebase origin/main` or prior
@@ -182,11 +279,52 @@ if is_task_migration_head(head, parent_rev, head_subj) and (not base_rev or base
 def advance_rebased_base(cur_head, cur_base):
     if not (cur_head and cur_base and cur_head != cur_base):
         return cur_base
+    try:
+        is_anc = (
+            subprocess.run(
+                ["git", "-C", workdir, "merge-base", "--is-ancestor", cur_base, cur_head],
+                capture_output=True,
+                timeout=15,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        is_anc = True
+    # When HEAD itself is a stacked prerequisite commit cherry-picked above cur_base
+    # (or above merge-base(HEAD, origin/main) when origin/main advanced) while task
+    # edits are uncommitted (or carry prerequisite markers), advance to HEAD so the
+    # prerequisite commit message is not audited as the task commit.
+    mb = git("merge-base", cur_head, "origin/main")
+    if (
+        parent_rev
+        and (is_anc or bool(mb and mb != cur_head))
+        and is_stacked_prerequisite_commit(cur_head, parent_rev, head_subj)
+    ):
+        head_files = [
+            f for f in git("diff", "--name-only", parent_rev, cur_head).splitlines() if f
+        ]
+        head_touches_dirs = any(
+            f == td or f.startswith(td + "/") for td in check_dirs for f in head_files
+        )
+        head_msg = git("log", "-1", "--format=%B", cur_head)
+        has_prereq_markers = " //" in head_subj or bool(
+            re.search(r"(?mi)^Bazel-Migration-Target:", head_msg)
+        )
+        if has_uncommitted_worktree_edits() or not head_touches_dirs or has_prereq_markers:
+            return cur_head
+    parent_prev = git("rev-parse", "--verify", f"{parent_rev}~1^{{commit}}") if parent_rev else ""
+    parent_subj = git("log", "-1", "--format=%s", parent_rev) if parent_rev else ""
+    parent_is_prereq = bool(
+        parent_rev
+        and parent_prev
+        and is_stacked_prerequisite_commit(parent_rev, parent_prev, parent_subj)
+    )
     is_mig = bool(
         parent_rev
         and (
             is_task_migration_head(cur_head, parent_rev, head_subj)
-            or head_subj.startswith("[bazel_migration]")
+            or (head_subj.startswith("[bazel_migration]") and not check_dirs)
+            or parent_is_prereq
         )
     )
     if is_mig and cur_base != parent_rev:
@@ -206,18 +344,6 @@ def advance_rebased_base(cur_head, cur_base):
                 return parent_rev
         except Exception:
             pass
-    try:
-        is_anc = (
-            subprocess.run(
-                ["git", "-C", workdir, "merge-base", "--is-ancestor", cur_base, cur_head],
-                capture_output=True,
-                timeout=15,
-            ).returncode
-            == 0
-        )
-    except Exception:
-        is_anc = True
-    mb = git("merge-base", cur_head, "origin/main")
     if not is_anc:
         if is_mig:
             return parent_rev
@@ -319,8 +445,99 @@ def check_unindexed_working_tree_test_packages():
             })
 
 
+# Reject premature local Git commits created before upload when PLANTER_CHANGE_BASE is HEAD
+# and HEAD lacks `TAG: planter`. Planter's host upload gate does not resolve
+# PLANTER_RESOLVED_CHANGE_BASE to HEAD~1 without `TAG: planter`; it diffs the working tree
+# against HEAD and fails upload with `migration_sanity/empty_migration_diff`.
+def check_premature_pre_upload_git_commit(commit_msg):
+    raw_cb = (
+        os.environ["PLANTER_ORIG_CHANGE_BASE"]
+        if "PLANTER_ORIG_CHANGE_BASE" in os.environ
+        else os.environ.get("PLANTER_CHANGE_BASE", "")
+    ).strip()
+    if raw_cb != "HEAD":
+        return False
+    if os.environ.get("PLANTER_UPLOADED_COMMIT", "").strip() or uploaded_rev:
+        return False
+    if os.path.isdir(os.path.join(workdir, ".jj")):
+        return False
+    if not is_task_migration_head(head, parent_rev, head_subj):
+        return False
+    if re.search(r"(?mi)^(?:TAG\s*[:=]\s*.*\bplanter\b|Reviewed-on\s*:)", commit_msg):
+        return False
+    git_dir = git("rev-parse", "--absolute-git-dir")
+    if git_dir and not os.access(git_dir, os.W_OK):
+        return False
+    origin_main_rev = resolve_rev("origin/main")
+    if origin_main_rev:
+        if head == origin_main_rev:
+            return False
+        try:
+            anc = subprocess.run(
+                ["git", "-C", workdir, "merge-base", "--is-ancestor", head, origin_main_rev],
+                capture_output=True,
+                timeout=15,
+            )
+            if anc.returncode == 0:
+                return False
+        except Exception:
+            pass
+    short_head = head[:12]
+    msg_text = (
+        f"Pre-upload Git migration changes are committed at `HEAD` (`{short_head}`) without a "
+        "`TAG: planter` trailer while `PLANTER_CHANGE_BASE=HEAD`. Planter's host upload gate "
+        "keeps `PLANTER_RESOLVED_CHANGE_BASE=HEAD` when `HEAD` lacks `TAG: planter` (it does "
+        "NOT adopt `HEAD~1..HEAD`), leaving an empty working-tree diff that fails upload with "
+        "`migration_sanity/empty_migration_diff`."
+    )
+    rem_text = (
+        "Run `git reset HEAD~1` (mixed reset, without `--hard`) so all migrated files "
+        "return uncommitted to the working tree, then re-run `run_checks.sh` (uncommitted "
+        "Git working trees pass live `commit_message_format`, and Planter creates the "
+        "commit and footers on upload). Do NOT run `git commit`, do NOT add a manual "
+        "`TAG: planter` line, and NEVER dispute `premature_pre_upload_git_commit`. If a "
+        "stale post-turn check snapshot still reports uncommitted-Git "
+        "`commit_message_format/missing_bazel_migration_target_footer` while live "
+        "`run_checks.sh` passes `commit_message_format`, keep the working tree uncommitted "
+        "and dispute `commit_message_format/missing_bazel_migration_target_footer` "
+        "(`file: \"/COMMIT_MSG\"`) as check-runner skew in `CoderReport.disputed_findings`."
+    )
+    add("premature_pre_upload_git_commit", 1, msg_text, rem_text, severity="error")
+    return True
+
+
+# Skip validating a non-task Git HEAD commit (e.g. a stacked parent CL or upstream commit
+# ahead of PLANTER_CHANGE_BASE) while this task's migration edits remain uncommitted in the
+# working tree, since Planter creates this task's commit and footers on upload.
+def has_uncommitted_git_task_on_foreign_head():
+    if not check_dirs or os.path.isdir(os.path.join(workdir, ".jj")):
+        return False
+    if uploaded_rev and head == uploaded_rev:
+        return False
+    if is_task_migration_head(head, parent_rev, head_subj):
+        return False
+    if parent_rev:
+        head_files = [
+            f for f in git("diff", "--name-only", parent_rev, head).splitlines() if f
+        ]
+        if any(
+            f == td or f.startswith(td + "/") for td in check_dirs for f in head_files
+        ):
+            return False
+    return bool(git("status", "--porcelain", "--", *check_dirs))
+
+
 check_unindexed_working_tree_test_packages()
-if head and base_rev and head != base_rev:
+has_head_commit_to_validate = (
+    bool(head and base_rev and head != base_rev)
+    and not has_uncommitted_git_task_on_foreign_head()
+)
+is_premature_git_commit = (
+    check_premature_pre_upload_git_commit(git("log", "-1", "--format=%B", head))
+    if has_head_commit_to_validate
+    else False
+)
+if has_head_commit_to_validate and not is_premature_git_commit:
     msg = git("log", "-1", "--format=%B", head)
     lines = msg.splitlines()
     subject = lines[0] if lines else ""
@@ -1295,7 +1512,21 @@ if head and base_rev and head != base_rev:
         "if",
         "assert",
     }
+    # Treat test and fuzzer GN rules (including fuzzers kept above the sentinel
+    # while Bazel fuzzer support is unavailable) as test-only targets rather than
+    # unmigrated production targets for partial-directory subject checks.
     gn_test_only_rules = {
+        "cc_test",
+        "cc_test_executable",
+        "cpp_fuzzer",
+        "fuchsia_cc_fuzzer",
+        "fuchsia_fuzzer_component",
+        "fuchsia_fuzzer_package",
+        "fuchsia_library_fuzzer",
+        "fuchsia_rust_fuzzer",
+        "fuzzer",
+        "fuzzer_package",
+        "rust_fuzzer",
         "fuchsia_test_package",
         "fuchsia_unittest_package",
         "fuchsia_test_component",
@@ -1434,7 +1665,13 @@ if head and base_rev and head != base_rev:
             ):
                 continue
             bz_names.add(tname)
-            if rule not in ("package", "exports_files", "fx_packaged_binary", "fx_unittest_component"):
+            if rule not in (
+                "package",
+                "exports_files",
+                "fx_packaged_binary",
+                "fx_unittest_component",
+                "test_suite",
+            ):
                 if tname not in base_bz_names:
                     new_bz_labels.append(f"//{rel_dir}:{tname}")
         if not gtxt:
@@ -2084,6 +2321,67 @@ if head and base_rev and head != base_rev:
                 "(parent BUILD files, `*.gni` lists) need no mention. Keep the body in "
                 "sync as changes are added or removed during review. First confirm the shared edit is needed at "
                 "all (e.g. test-only files belong in `test_data`, not in a rule edit forwarding `data`).")
+    # Collect target names defined in current or pre-migration BUILD.bazel / BUILD.gn files
+    # so target names like `rustc_test("rust_test")` or `:cc_test` are not mistaken for rules.
+    def collect_package_target_names(pkg_dirs):
+        names = set()
+        gn_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)')
+        bz_name_re = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.M)
+        for pkg_d in pkg_dirs:
+            try:
+                with open(f"{workdir}/{pkg_d}/BUILD.bazel", encoding="utf-8") as fh:
+                    bz_txt = fh.read()
+            except OSError:
+                bz_txt = ""
+            if bz_txt:
+                bz_names = bz_name_re.findall(bz_txt)
+                names.update(bz_names)
+                if re.search(r"\bwith_(?:host_)?unit_tests\b", bz_txt):
+                    names.update(f"{n}_test" for n in bz_names)
+            gn_sources = []
+            try:
+                with open(f"{workdir}/{pkg_d}/BUILD.gn", encoding="utf-8") as fh:
+                    gn_sources.append(fh.read())
+            except OSError:
+                pass
+            if base_rev:
+                gn_sources.append(git("show", f"{base_rev}:{pkg_d}/BUILD.gn"))
+            for gn_txt in gn_sources:
+                if not gn_txt:
+                    continue
+                has_unit_tests = bool(re.search(r"\bwith_unit_tests\s*=\s*true\b", gn_txt))
+                for tmpl, tname in gn_target_re.findall(gn_txt):
+                    if tmpl == "import":
+                        continue
+                    names.add(tname)
+                    if has_unit_tests and tmpl.startswith("rustc_"):
+                        names.add(f"{tname}_test")
+        return names
+
+    # Check commit body for uncalled raw rules while ignoring target labels and target names.
+    def find_uncalled_body_rules(body_text, called_rules, pkg_target_names):
+        raw_rule_re = re.compile(
+            r"(?<![\w.:/])"
+            r"(rust_(?:library|binary|test|proc_macro)|cc_(?:library|binary|test))"
+            r"(?![\w.])"
+        )
+        call_arg_prefix_re = re.compile(r"""[A-Za-z_]\w*\(\s*["'`]?$""")
+        target_kw_prefix_re = re.compile(r"""(?:\btarget|\bname\s*=)\s*["'`]?$""", re.I)
+        explicit_rule_suffix_re = re.compile(r"""^(?:\s*\(|["'`]?\s+(?:rule|macro)s?\b)""", re.I)
+        bad_rules = set()
+        for m in raw_rule_re.finditer(body_text):
+            cand = m.group(1)
+            if cand in called_rules:
+                continue
+            prefix = body_text[max(0, m.start() - 64) : m.start()]
+            suffix = body_text[m.end() : m.end() + 24]
+            if call_arg_prefix_re.search(prefix) or target_kw_prefix_re.search(prefix):
+                continue
+            if cand in pkg_target_names and not explicit_rule_suffix_re.search(suffix):
+                continue
+            bad_rules.add(cand)
+        return sorted(bad_rules)
+
     # Body: name only the rules/macros actually called in the migrated BUILD.bazel files.
     called = set()
     for d in dirs:
@@ -2093,14 +2391,19 @@ if head and base_rev and head != base_rev:
         except OSError:
             pass
     if dirs and called:
-        for rule in sorted(set(re.findall(r"(?<![\w.])(rust_(?:library|binary|test|proc_macro)|cc_(?:library|binary|test))(?![\w.])", body))):
-            if rule not in called:
-                add("commit_body_uncalled_rule", 1,
-                    f"The commit body names `{rule}`, which no migrated BUILD.bazel calls directly.",
-                    "Name only the rules/macros that define targets in BUILD.bazel, written as `rustc_library()`; "
-                    "say which attribute generates implicit targets (e.g. `with_host_unit_tests = True` generates "
-                    "\"lib_test\"). Refer to targets by name and give the crate name separately when different "
-                    "(target \"lib\" (crate name \"foo\")); put identifiers in backticks or quotes.")
+        pkg_target_names = collect_package_target_names(dirs)
+        for rule in find_uncalled_body_rules(body, called, pkg_target_names):
+            uncalled_msg = (
+                f"The commit body names `{rule}`, which no migrated BUILD.bazel calls directly."
+            )
+            uncalled_rem = (
+                "Name only the rules/macros that define targets in BUILD.bazel, written as "
+                "`rustc_library()`; say which attribute generates implicit targets (e.g. "
+                '`with_host_unit_tests = True` generates "lib_test"). Refer to targets by '
+                'name and give the crate name separately when different (target "lib" '
+                '(crate name "foo")); put identifiers in backticks or quotes.'
+            )
+            add("commit_body_uncalled_rule", 1, uncalled_msg, uncalled_rem)
     # Body: a crate_name that differs from its target name must not be presented as a target name.
     crates = {}
     for d in dirs:
@@ -2145,6 +2448,7 @@ if head and base_rev and head != base_rev:
         "config_setting",
         "fx_packaged_binary",
         "fx_unittest_component",
+        "test_suite",
     }
     synth_component_rules = {"fx_component_manifest", "fx_test_component", "cml_shard"}
     # Bazel-only test-data helpers synthesized for migrated tests are not migrated GN
@@ -2213,27 +2517,35 @@ if head and base_rev and head != base_rev:
             if grule == "template"
             and re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody)
         }
-        base_gn_names = set()
-        # Names GN defined before this commit. Unlike base_gn_names, this leaves out the
-        # bazel2gn output below the sentinel, which also holds helper targets that exist
-        # only because of the migration (e.g. `<stem>_manifest` or `.shard`).
-        orig_gn_names = set()
-        for grule, gname, gbody in iter_gn_targets(base_gtxt):
-            if grule not in gn_meta_constructs:
-                orig_gn_names.add(gname)
-                if (
+        # Collect GN target names and implicit unit-test/args sub-target names
+        # defined before the migration (orig_gn_names) or synced below the sentinel.
+        def collect_gn_migrated_names(gn_blob):
+            out = set()
+            for grule, gname, gbody in iter_gn_targets(gn_blob):
+                if grule in gn_meta_constructs:
+                    continue
+                out.add(gname)
+                has_ut = (
                     grule in base_ut_tmpls
-                    or re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody)
-                ):
-                    orig_gn_names.add(f"{gname}_test")
-        for grule, gname, gbody in iter_gn_targets(base_gtxt + "\n" + post_gtxt):
-            if grule not in gn_meta_constructs:
-                base_gn_names.add(gname)
-                if (
-                    grule in base_ut_tmpls
-                    or re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody)
-                ):
-                    base_gn_names.add(f"{gname}_test")
+                    or bool(re.search(r"\bwith_(?:host_)?unit_tests\s*=\s*true\b", gbody))
+                )
+                if has_ut:
+                    out.add(f"{gname}_test")
+                    m_cn = re.search(
+                        r'^\s*(?:name|output_name)\s*=\s*"([^"$]+)"', gbody, re.M
+                    )
+                    if m_cn:
+                        cn = m_cn.group(1).replace("-", "_")
+                        out.add(f"{cn}_test")
+                        out.add(f"{cn}_{gname}_test")
+                if re.search(r"\bargs_sources\s*=", gbody):
+                    out.add(f"{gname}_args")
+                if re.search(r"\bargs_with_unit_tests\s*=\s*true\b", gbody):
+                    out.add(f"{gname}_args_test")
+            return out
+
+        orig_gn_names = collect_gn_migrated_names(base_gtxt)
+        base_gn_names = collect_gn_migrated_names(base_gtxt + "\n" + post_gtxt)
         blocks = list(re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", btxt, re.M | re.S))
         explicit_names = set()
         test_wrapped_pkgs = set()
@@ -2268,6 +2580,26 @@ if head and base_rev and head != base_rev:
                         wrapped_test_bins.add(b)
                         if b not in base_gn_names:
                             wrapped_bins.add(b)
+        # Check whether a unit-test target tests an implicit `:<macro>_args` sub-crate
+        # generated inside a newly migrated parent macro (such as `ffx_plugin`), rather
+        # than an explicit standalone `BUILD.bazel` library target; such sub-crate unit
+        # tests may be listed in `Bazel-Migration-Target:` footers, but omitting them when
+        # the parent macro target is already recorded is also valid.
+        def is_implicit_args_subcrate_test(
+            target_blk, pkg_explicit_names, pkg_base_bazel_names
+        ):
+            m_cr = re.search(r'^\s*crate\s*=\s*":([^"]+)"', target_blk, re.M)
+            if not m_cr:
+                return False
+            crate_lbl = m_cr.group(1)
+            if not crate_lbl.endswith("_args") or crate_lbl in pkg_explicit_names:
+                return False
+            parent_name = crate_lbl[: -len("_args")]
+            return (
+                parent_name in pkg_explicit_names
+                and parent_name not in pkg_base_bazel_names
+            )
+
         all_dir_targets, new_dir_targets, dir_required_bmt = [], [], []
         new_dir_rules = {}
         for m in blocks:
@@ -2300,8 +2632,12 @@ if head and base_rev and head != base_rev:
                 or tname in wrapped_bins
             ):
                 excluded_bmt[lbl] = (
-                    "is an internal Bazel packaging/test-wrapper helper target, "
-                    "not a migrated GN target"
+                    "is a Bazel `test_suite()` aggregation target, not a migrated GN target"
+                    if rule == "test_suite"
+                    else (
+                        "is an internal Bazel packaging/test-wrapper helper target, "
+                        "not a migrated GN target"
+                    )
                 )
                 continue
             all_dir_targets.append(lbl)
@@ -2312,9 +2648,16 @@ if head and base_rev and head != base_rev:
             if tname not in base_bazel_names and not is_synth_test_data:
                 new_dir_targets.append(lbl)
                 new_dir_rules[lbl] = rule
+                m_crate = re.search(r'^\s*crate\s*=\s*":([^"]+)"', blk, re.M)
+                is_migrated_crate_ut = bool(
+                    m_crate and f"{m_crate.group(1)}_test" in base_gn_names
+                )
                 if (
-                    tname in base_gn_names
+                    (tname in base_gn_names or is_migrated_crate_ut)
                     and tname not in wrapped_test_bins
+                    and not is_implicit_args_subcrate_test(
+                        blk, explicit_names, base_bazel_names
+                    )
                     and rule != "test_suite"
                 ):
                     dir_required_bmt.append(lbl)
@@ -2323,6 +2666,8 @@ if head and base_rev and head != base_rev:
                 all_dir_targets.append(tlbl)
                 if f"{tname}_test" not in base_bazel_names:
                     new_dir_targets.append(tlbl)
+                    if f"{tname}_test" in base_gn_names:
+                        dir_required_bmt.append(tlbl)
         for tname, grule in kept_gn_targets.items():
             lbl = f"//{d}:{tname}"
             if lbl not in excluded_bmt and tname not in explicit_names:
@@ -2392,7 +2737,7 @@ if head and base_rev and head != base_rev:
         footer_ln = test_lines[-1][0] if test_lines else max(1, len(lines))
         example_bmt = ", ".join(
             f"`Bazel-Migration-Target: {t}`"
-            for t in (migrated_targets or [f"//{first}:<target>"])
+            for t in (required_bmt_targets or migrated_targets or [f"//{first}:<target>"])
         )
         requires_bmt_footer = bool(
             dirs or migrated_targets or required_bmt_targets or m_tag or m_none
@@ -3036,9 +3381,20 @@ if head and base_rev and head != base_rev:
                         severity="error",
                     )
 elif head:
-    skip_b = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
-    dry_r = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
-    if not (skip_b or dry_r):
+    # Check undescribed .jj working-copy migrations only when PLANTER_CHANGE_BASE is "@-".
+    # In Git checkouts with no `TAG: planter` commit at HEAD, edits must remain uncommitted
+    # in the working tree so Planter creates the commit on upload without `empty_migration_diff`.
+    def is_jj_working_copy_check_enabled():
+        raw_cb = os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+        skip_b = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
+        dry_r = os.environ.get("PLANTER_BUILD_DRY_RUN", "").strip() not in ("", "0")
+        return (
+            not (skip_b or dry_r)
+            and raw_cb == "@-"
+            and os.path.isdir(os.path.join(workdir, ".jj"))
+        )
+
+    if is_jj_working_copy_check_enabled():
         wt_changed = [f for f in git("diff", "--name-only", "HEAD").splitlines() if f]
         wt_untracked = [
             f for f in git("ls-files", "--others", "--exclude-standard").splitlines() if f
@@ -3282,28 +3638,26 @@ elif head:
                 wt_mig_dirs.append(d)
         wt_migrated = list(dict.fromkeys(wt_migrated))
         if wt_migrated:
-            use_jj = os.path.isdir(os.path.join(workdir, ".jj")) and (
-                base == "@-" or base_rev == resolve_rev("@-")
-            )
             example_bmt = ", ".join(
                 f"`Bazel-Migration-Target: {t}`" for t in wt_migrated
             )
             t_list = ", ".join(f"`{t}`" for t in wt_migrated)
             first_wt = wt_mig_dirs[0] if wt_mig_dirs else (dirs[0] if dirs else "<dir>")
-            vcs_cmd = (
-                "`jj describe -m ...`"
-                if use_jj
-                else "`git add` and `git commit` (omitting `TAG:` so Planter adopts the commit on upload)"
+            msg_text = (
+                "Undescribed `.jj` working-copy migration has no commit message recording "
+                f"`Bazel-Migration-Target:` footer(s) for migrated target(s): {t_list}."
+            )
+            rem_text = (
+                "Describe the working-copy commit via `jj describe -m ...` with a "
+                f"`[bazel_migration]... //{first_wt}` subject, concise rationale body, "
+                "`Test:` footers, and one `Bazel-Migration-Target: //<dir>:<target>` line "
+                f"per migrated GN target in the final contiguous footer block (e.g. {example_bmt})."
             )
             add(
                 "missing_bazel_migration_target_footer",
                 1,
-                "Uncommitted Bazel migration changes have no local task commit recording "
-                f"`Bazel-Migration-Target:` footer(s) for migrated target(s): {t_list}.",
-                f"Create the task commit locally via {vcs_cmd} with a "
-                f"`[bazel_migration]... //{first_wt}` subject, concise rationale body, "
-                "`Test:` footers, and one `Bazel-Migration-Target: //<dir>:<target>` line "
-                f"per migrated GN target in the final contiguous footer block (e.g. {example_bmt}).",
+                msg_text,
+                rem_text,
                 severity="error",
             )
 

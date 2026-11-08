@@ -50,8 +50,9 @@ set -euo pipefail
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-python3 - "$WORKDIR" "$TARGET_DIRS" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$SCRIPT_DIR" <<'PYEOF'
 import json
 import os
 import re
@@ -61,6 +62,8 @@ import sys
 
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
+sys.path.insert(0, os.path.abspath(sys.argv[3]))
+import planter_check_lib as pcl
 target_dirs = [
     d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")
 ]
@@ -94,49 +97,7 @@ def git_out(args):
         return ""
 
 
-def is_ancestor(anc, desc):
-    if not anc or not desc:
-        return False
-    return (
-        subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        == 0
-    )
-
-
-def resolve_effective_change_base(raw_base):
-    """Advance change_base to merge-base(origin/main, HEAD) when HEAD was rebased onto a newer
-    origin/main after PLANTER_CHANGE_BASE was pinned, so upstream commits are not flagged."""
-    base = (raw_base or "").strip() or "HEAD"
-    head_sha = git_out(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-    base_sha = git_out(["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
-    origin_main = git_out(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"])
-    merge_base = (
-        git_out(["merge-base", origin_main, head_sha]) if (origin_main and head_sha) else ""
-    )
-    if (
-        base_sha
-        and merge_base
-        and base_sha != merge_base
-        and is_ancestor(base_sha, merge_base)
-    ):
-        return merge_base
-    if head_sha and base_sha and not is_ancestor(base_sha, head_sha):
-        return merge_base or "HEAD~1"
-    return base
-
-
 changed = set()
-# The task's change: everything since PLANTER_CHANGE_BASE ("HEAD~1" when HEAD is the task's own
-# commit, "HEAD" when HEAD is unrelated upstream history or a stacked parent commit) plus untracked files.
-change_base = (
-    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    or resolve_effective_change_base(os.environ.get("PLANTER_CHANGE_BASE", ""))
-)
 # Resolve target package directories from environment overrides or CLI arguments
 raw_tdirs = re.split(
     r"[\s,]+",
@@ -153,70 +114,9 @@ for d in raw_tdirs:
         check_dirs.append(nd)
         if nd.startswith("build/secondary/"):
             check_dirs.append(nd[len("build/secondary/"):])
-head_subj = (git_lines(["log", "-1", "--format=%s", "HEAD"]) or [""])[0]
-# Like planter_check_lib.resolve_change_base, never step back from a HEAD that is already
-# merged on origin/main (an upstream [bazel_migration] commit at the checkout base while
-# the task's edits are uncommitted): its edits are pre-existing, not the task's.
-_bos_head = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) or [""])[0]
-_bos_origin = (
-    git_lines(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]) or [""]
-)[0]
-_bos_head_on_origin = bool(
-    _bos_head
-    and _bos_origin
-    and (
-        _bos_head == _bos_origin
-        or (git_lines(["merge-base", _bos_origin, _bos_head]) or [""])[0] == _bos_head
-    )
-)
-if head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")) and not _bos_head_on_origin:
-    head_sha = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) or [""])[0]
-    parent_sha = (git_lines(["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]) or [""])[0]
-    base_sha = (
-        git_lines(["rev-parse", "--verify", "--quiet", f"{change_base}^{{commit}}"]) or [""]
-    )[0]
-    head_files = (
-        git_lines(["diff", "--ignore-submodules=none", "--name-only", "HEAD~1", "HEAD"])
-        if parent_sha
-        else []
-    )
-    head_pkgs = {
-        os.path.dirname(f)
-        for f in head_files
-        if os.path.basename(f) in ("BUILD.bazel", "BUILD.gn", "BUILD")
-    }
-    sdir = (
-        head_subj.split(" //", 1)[1].split(":", 1)[0].strip().rstrip(".").strip("/")
-        if " //" in head_subj
-        else ""
-    )
-    subj_matches = bool(sdir) and any(
-        (td == sdir[4:] or td.endswith("/" + sdir[4:]))
-        if sdir.startswith(".../")
-        else (sdir == td)
-        for td in check_dirs
-    )
-    is_task_head = not check_dirs or (
-        not (sdir and sdir in head_pkgs and not subj_matches)
-        and (
-            (bool(head_pkgs & set(check_dirs)) or subj_matches)
-            if head_pkgs
-            else (
-                any(f == td or f.startswith(td + "/") for td in check_dirs for f in head_files)
-                or subj_matches
-            )
-        )
-    )
-    if parent_sha and is_task_head and (change_base == "HEAD" or base_sha == head_sha):
-        change_base = "HEAD~1"
-    elif parent_sha and is_task_head and base_sha and base_sha != parent_sha:
-        rc = subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", base_sha, parent_sha],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        if rc == 0:
-            change_base = "HEAD~1"
+# The task's change: everything since the resolved change base ("HEAD~1" when HEAD is the task's
+# own commit, "HEAD" when HEAD is unrelated upstream history or a stacked prerequisite commit).
+change_base = pcl.resolve_change_base(workdir, target_dirs=check_dirs)
 # Pass --no-renames so moved files deterministically appear in both added and deleted sets.
 # Fuchsia .gitmodules sets `ignore = all`, which hides 160000 submodule gitlink changes from
 # default `git diff`. Query `--cached --ignore-submodules=none` against `change_base` as well
@@ -961,6 +861,97 @@ def check_allowed_assembly_scrutiny_golden_edit(path: str):
     )
 
 
+# Check whether a modified verification test file under `<area>/build/tests/**` only
+# updates subtool/artifact list entries paired with cutting over a `gn_ffx_test_data`
+# or `@gn_targets` bridge stub in a modified `BUILD.bazel` to native Bazel.
+def check_allowed_gn_bridge_cutover_test_edit(path: str):
+    if path in added or path in deleted or not path.endswith((".go", ".py", ".rs", ".sh")):
+        return None
+    norm = path.strip("/")
+    full_norm = os.path.join(workdir, norm)
+    if not os.path.isfile(full_norm):
+        return None
+    owner_pkg = os.path.dirname(norm).strip("/")
+    while owner_pkg and not os.path.isfile(os.path.join(workdir, owner_pkg, "BUILD.bazel")):
+        parent = os.path.dirname(owner_pkg).strip("/")
+        if parent == owner_pkg:
+            owner_pkg = ""
+            break
+        owner_pkg = parent
+    if not owner_pkg or not re.search(r"(?:^|/)build/tests?(?:/|$)", owner_pkg):
+        return None
+    try:
+        with open(os.path.join(workdir, owner_pkg, "BUILD.bazel"), encoding="utf-8") as f:
+            owner_bz_txt = f.read()
+    except OSError:
+        return None
+    rel_src = os.path.relpath(norm, owner_pkg).replace("\\", "/")
+    if rel_src not in owner_bz_txt:
+        return None
+    bridge_re = re.compile(r"\bgn_ffx_test_data\b|@gn_targets//")
+    changed_bz_pkgs = sorted(
+        {
+            os.path.dirname(p.strip("/"))
+            for p in changed
+            if os.path.basename(p) == "BUILD.bazel" and os.path.dirname(p.strip("/"))
+        }
+    )
+    cutover_tds = []
+    for td in changed_bz_pkgs:
+        if not re.search(r"//" + re.escape(td) + r'(?=[:"/\s\'])', owner_bz_txt):
+            continue
+        td_bz_rel = f"{td}/BUILD.bazel"
+        base_td_bz = git_out(["show", f"{change_base}:{td_bz_rel}"])
+        if not base_td_bz or not bridge_re.search(base_td_bz):
+            continue
+        try:
+            with open(os.path.join(workdir, td_bz_rel), encoding="utf-8") as f:
+                cur_td_bz = f.read()
+        except OSError:
+            continue
+        if not bridge_re.search(cur_td_bz):
+            cutover_tds.append((td, base_td_bz, cur_td_bz))
+    if not cutover_tds:
+        return None
+    diff_lines = git_lines(["diff", "-U0", change_base, "--", norm])
+    removed = [
+        ln[1:].strip()
+        for ln in diff_lines
+        if ln.startswith("-") and not ln.startswith("---") and ln[1:].strip()
+    ]
+    added_lines = [
+        ln[1:].strip()
+        for ln in diff_lines
+        if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip()
+    ]
+    if not (removed or added_lines) or len(removed) + len(added_lines) > 20:
+        return None
+    ignored_vals = {"2021", "2024", "0.1.0", "partner", "internal", "host-tools"}
+    cutover_tokens = set()
+    for _td, base_td_bz, cur_td_bz in cutover_tds:
+        for tok in re.findall(r'"([A-Za-z0-9_.-]+)"', base_td_bz + "\n" + cur_td_bz):
+            if len(tok) >= 3 and tok not in ignored_vals:
+                cutover_tokens.add(tok)
+    if not cutover_tokens:
+        return None
+    combined = "\n".join(removed + added_lines)
+    if not any(f'"{tok}"' in combined for tok in cutover_tokens):
+        return None
+
+    def _strip_literals(lines):
+        blob = "\n".join(lines)
+        for tok in sorted(cutover_tokens, key=len, reverse=True):
+            blob = blob.replace(f'"{tok}"', "")
+        return re.sub(r"[,\s]+", "", blob)
+
+    if _strip_literals(removed) != _strip_literals(added_lines):
+        return None
+    return (
+        f"Allowed GN-bridge cutover verification test update in '{path}' "
+        f"(package '//{owner_pkg}') paired with replacing a GN bridge stub in BUILD.bazel."
+    )
+
+
 # Emit findings for changed non-build files and relocated manifests.
 for path in sorted(changed):
     if (
@@ -968,6 +959,17 @@ for path in sorted(changed):
         or is_new_test_manifest(path)
         or is_package_readme_label_update(path)
     ):
+        continue
+    gn_bridge_test_note = check_allowed_gn_bridge_cutover_test_edit(path)
+    if gn_bridge_test_note is not None:
+        findings.append({
+            "source": "build_only_scope",
+            "category": "allowed_gn_bridge_cutover_test_edit",
+            "severity": "INFO",
+            "file": path,
+            "line": 0,
+            "message": gn_bridge_test_note,
+        })
         continue
     scrutiny_golden_note = check_allowed_assembly_scrutiny_golden_edit(path)
     if scrutiny_golden_note is not None:

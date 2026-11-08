@@ -37,8 +37,10 @@ set -euo pipefail
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-python3 - "$WORKDIR" "$TARGET_DIR" "$TARGET_DIRS" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIR" "$TARGET_DIRS" "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -46,11 +48,15 @@ import subprocess
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-target_dirs = list(
-    dict.fromkeys(
-        d.strip().strip("/")
-        for d in re.split(r"[,\s]+", f"{sys.argv[2]} {sys.argv[3]}")
-        if d.strip().strip("/")
+sys.path.insert(0, os.path.abspath(sys.argv[4]))
+import planter_check_lib as pcl
+target_dirs = pcl.with_overlaid_target_dirs(
+    list(
+        dict.fromkeys(
+            d.strip().strip("/")
+            for d in re.split(r"[,\s]+", f"{sys.argv[2]} {sys.argv[3]}")
+            if d.strip().strip("/")
+        )
     )
 )
 
@@ -116,9 +122,24 @@ _GENERIC_SEGMENTS = {
 }
 
 
+# Add a staged destination path and its non-generic directory/segment tokens.
+def _add_dest_path_tokens(tokens, dd):
+    dd = dd.strip().strip("/")
+    if not dd:
+        return
+    tokens.add(dd)
+    parent = os.path.dirname(dd)
+    if parent and parent not in _GENERIC_SEGMENTS:
+        tokens.add(parent)
+    for seg in dd.split("/"):
+        if seg and seg not in _GENERIC_SEGMENTS:
+            tokens.add(seg)
+
+
 def host_test_data_info(pkg):
     if pkg not in _htd_cache:
         info = {}
+        dest_dirs = {}
         p = os.path.join(workdir, pkg, "BUILD.bazel")
         if os.path.isfile(p):
             t = open(p, encoding="utf-8").read()
@@ -128,24 +149,32 @@ def host_test_data_info(pkg):
                 if not nm:
                     continue
                 tokens = set()
+                dd = ""
                 dm = re.search(r'^\s+dest_dir\s*=\s*"([^"]+)"', blk, re.M)
                 if dm:
                     dd = dm.group(1).strip().strip("/")
-                    if dd:
-                        tokens.add(dd)
-                        parent = os.path.dirname(dd)
-                        if parent and parent not in _GENERIC_SEGMENTS:
-                            tokens.add(parent)
-                        for seg in dd.split("/"):
-                            if seg and seg not in _GENERIC_SEGMENTS:
-                                tokens.add(seg)
+                    _add_dest_path_tokens(tokens, dd)
+                fm_m = re.search(r"^\s+files_map\s*=\s*\{(.*?)\}", blk, re.M | re.S)
+                if fm_m:
+                    for dest_key, _ in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', fm_m.group(1)):
+                        dclean = dest_key.strip().strip("/")
+                        _add_dest_path_tokens(tokens, os.path.dirname(dclean))
+                        dbase = os.path.basename(dclean)
+                        if dbase and dbase not in _GENERIC_SEGMENTS:
+                            tokens.add(dbase)
                 for src in list_attr(blk, "srcs") or []:
                     base = os.path.basename(src.split(":", 1)[-1]).strip()
                     if base and not tokens:
                         tokens.add(base)
                 info[nm.group(1)] = tokens
-        _htd_cache[pkg] = info
-    return _htd_cache[pkg]
+                dest_dirs[nm.group(1)] = dd
+        _htd_cache[pkg] = (info, dest_dirs)
+    return _htd_cache[pkg][0]
+
+
+def host_test_data_dest_dirs(pkg):
+    host_test_data_info(pkg)
+    return _htd_cache[pkg][1]
 
 
 def host_test_data_names(pkg):
@@ -168,41 +197,289 @@ def is_host_test_data_label(label, pkg):
     return parse_host_test_data_label(label, pkg) is not None
 
 
+_pkg_src_files_cache = {}
+
+
 # Read all non-BUILD source files in package `pkg` to verify test_data consumption.
+def package_source_files(pkg):
+    if pkg not in _pkg_src_files_cache:
+        files = []
+        root = os.path.join(workdir, pkg)
+        if os.path.isdir(root):
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [
+                    dn
+                    for dn in dirnames
+                    if not dn.startswith(".")
+                    and not os.path.isfile(os.path.join(dirpath, dn, "BUILD.bazel"))
+                ]
+                for fn in filenames:
+                    if fn in ("BUILD.bazel", "BUILD.gn", "BUILD"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    try:
+                        files.append(open(fpath, encoding="utf-8", errors="ignore").read())
+                    except OSError:
+                        pass
+        _pkg_src_files_cache[pkg] = files
+    return _pkg_src_files_cache[pkg]
+
+
 def package_source_blob(pkg):
-    chunks = []
-    root = os.path.join(workdir, pkg)
-    if not os.path.isdir(root):
-        return ""
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            dn
-            for dn in dirnames
-            if not dn.startswith(".")
-            and not os.path.isfile(os.path.join(dirpath, dn, "BUILD.bazel"))
-        ]
-        for fn in filenames:
-            if fn in ("BUILD.bazel", "BUILD.gn", "BUILD"):
+    return "\n".join(package_source_files(pkg))
+
+
+# Extract all Bazel target labels (`//...` or `:...`) assigned to `attr` in `block`,
+# including expressions using `+ select({...})`, while ignoring `#` comments and
+# `select({...})` condition-key labels.
+def _attr_labels(block, attr):
+    m = re.search(r"(?:^\s+|\(\s*|,\s*)" + re.escape(attr) + r"\s*=\s*", block, re.M)
+    if not m:
+        return []
+    scalar_attr = attr in ("crate", "actual")
+    depth = 0
+    list_depth = 0
+    in_str = False
+    str_start = -1
+    out = []
+    i = m.end()
+    while i < len(block):
+        ch = block[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
                 continue
-            fpath = os.path.join(dirpath, fn)
-            try:
-                chunks.append(open(fpath, encoding="utf-8", errors="ignore").read())
-            except OSError:
-                pass
-    return "\n".join(chunks)
+            if ch == '"':
+                if str_start >= 0 and (scalar_attr or list_depth > 0):
+                    lit = block[str_start:i]
+                    if lit.startswith(("//", ":")):
+                        out.append(lit)
+                in_str = False
+                str_start = -1
+        elif ch == "#":
+            nl = block.find("\n", i)
+            if nl < 0:
+                break
+            i = nl + 1
+            continue
+        else:
+            if depth == 0 and ch in (",", ")"):
+                break
+            if ch == '"':
+                in_str = True
+                str_start = i + 1
+            elif ch in "([{":
+                depth += 1
+                if ch == "[":
+                    list_depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                if ch == "]" and list_depth > 0:
+                    list_depth -= 1
+                depth -= 1
+        i += 1
+    return out
+
+
+_pkg_rules_cache = {}
+_TOP_RULE_RE = re.compile(r"^([A-Za-z_]\w*)\(", re.M)
+_NON_TARGET_CALLS = {"load", "package", "exports_files"}
+_SKIP_DEP_PKG_PREFIXES = (
+    "third_party/",
+    "build/",
+    "sdk/fidl/",
+    "conditions",
+    "visibility",
+)
+_RUST_DEP_ATTRS = (
+    "deps",
+    "test_deps",
+    "args_deps",
+    "args_test_deps",
+    "plugin_deps",
+    "proc_macro_deps",
+)
+
+
+# Map target `name` -> rule call block for all top-level rules in `<pkg>/BUILD.bazel`.
+def _pkg_rule_blocks(pkg, fallback_text=None):
+    if pkg not in _pkg_rules_cache:
+        rules = {}
+        txt = fallback_text
+        if txt is None:
+            bz = os.path.join(workdir, pkg, "BUILD.bazel")
+            if os.path.isfile(bz):
+                try:
+                    txt = open(bz, encoding="utf-8", errors="ignore").read()
+                except OSError:
+                    txt = ""
+        if txt:
+            for rm in _TOP_RULE_RE.finditer(txt):
+                if rm.group(1) in _NON_TARGET_CALLS:
+                    continue
+                open_p = txt.find("(", rm.start())
+                if open_p < 0:
+                    continue
+                rblk = block_at(txt, open_p)
+                nm = re.search(r'(?:^\s+|\(\s*|,\s*)name\s*=\s*"([^"]+)"', rblk, re.M)
+                if nm and nm.group(1) not in rules:
+                    rules[nm.group(1)] = rblk
+        _pkg_rules_cache[pkg] = rules
+    return _pkg_rules_cache[pkg]
+
+
+# Resolve `tname` in `rules`, falling back to parent macro blocks (e.g. `ffx_plugin`)
+# for generated subtargets (`_args`, `_suite`, `_sub_command`).
+def _lookup_rule_block(rules, tname):
+    if tname in rules:
+        return rules[tname]
+    for suf in ("_args", "_suite", "_sub_command"):
+        if tname.endswith(suf) and len(tname) > len(suf):
+            base = tname[: -len(suf)]
+            if base in rules:
+                return rules[base]
+    return None
+
+
+# Parse a Bazel label into `(pkg, target_name)` relative to `cur_pkg`, skipping non-library
+# or external trees (`//third_party`, `//build`, `//sdk/fidl`).
+def _resolve_intree_label(label, cur_pkg):
+    lbl = label[1:] if label.startswith("@//") else label
+    if lbl.startswith(":"):
+        pkg, tname = cur_pkg, lbl[1:]
+    elif lbl.startswith("//"):
+        body = lbl[2:]
+        if ":" in body:
+            pkg, tname = body.split(":", 1)
+        else:
+            pkg = body.strip("/")
+            tname = os.path.basename(pkg)
+    else:
+        return None
+    pkg = pkg.strip("/")
+    if not pkg or pkg.startswith(_SKIP_DEP_PKG_PREFIXES):
+        return None
+    return pkg, tname
+
+
+# Collect direct in-tree Rust dependency packages (and one transitive hop) reachable from a
+# `host_rustc_test` block and its underlying `crate` target in package `d`.
+def _collect_test_dep_graph(test_block, d, fallback_text=None):
+    seed_labels = []
+    for attr in ("crate",) + _RUST_DEP_ATTRS:
+        seed_labels.extend(_attr_labels(test_block, attr))
+
+    local_seen = set()
+    queue = list(seed_labels)
+    direct_targets = []
+    local_rules = _pkg_rule_blocks(d, fallback_text=fallback_text)
+    while queue:
+        lbl = queue.pop()
+        resolved = _resolve_intree_label(lbl, d)
+        if not resolved:
+            continue
+        lpkg, ltname = resolved
+        if lpkg == d:
+            if ltname in local_seen:
+                continue
+            local_seen.add(ltname)
+            lblk = _lookup_rule_block(local_rules, ltname)
+            if lblk:
+                for attr in ("actual", "crate") + _RUST_DEP_ATTRS:
+                    queue.extend(_attr_labels(lblk, attr))
+        else:
+            direct_targets.append((lpkg, ltname))
+
+    direct_pkgs = []
+    hop2_by_pkg = {}
+    for dpkg, dtname in direct_targets:
+        if dpkg not in hop2_by_pkg:
+            direct_pkgs.append(dpkg)
+            hop2_by_pkg[dpkg] = set()
+        drules = _pkg_rule_blocks(dpkg)
+        seen_t = set()
+        tqueue = [dtname]
+        while tqueue:
+            cur_t = tqueue.pop()
+            if cur_t in seen_t:
+                continue
+            seen_t.add(cur_t)
+            dblk = _lookup_rule_block(drules, cur_t)
+            if not dblk:
+                continue
+            for actual_lbl in _attr_labels(dblk, "actual"):
+                ar = _resolve_intree_label(actual_lbl, dpkg)
+                if ar and ar[0] == dpkg:
+                    tqueue.append(ar[1])
+                elif ar and ar[0] != d:
+                    hop2_by_pkg[dpkg].add(ar[0])
+            for attr in ("deps", "args_deps", "plugin_deps", "proc_macro_deps"):
+                for dlbl in _attr_labels(dblk, attr):
+                    dr = _resolve_intree_label(dlbl, dpkg)
+                    if not dr:
+                        continue
+                    if dr[0] == dpkg:
+                        tqueue.append(dr[1])
+                    elif dr[0] != d:
+                        hop2_by_pkg[dpkg].add(dr[0])
+    return direct_pkgs, hop2_by_pkg
+
+
+_rs_shared_cache = {}
+
+
+# Check whether `caller_clean` consumes `tokens` through helper functions or constants
+# exposed by reachable in-tree Rust dependency packages.
+def _is_consumed_via_rust_deps(
+    caller_clean, direct_pkgs, hop2_by_pkg, tokens, lpkg="", htd_name=""
+):
+    if not caller_clean or not direct_pkgs:
+        return False
+    leaf = None
+    other_leaves = None
+    if lpkg and htd_name:
+        dest_dirs = host_test_data_dest_dirs(lpkg)
+        dd = dest_dirs.get(htd_name, "")
+        parent = os.path.dirname(dd) if dd else ""
+        cur_leaf = os.path.basename(dd) if dd else ""
+        if parent and cur_leaf:
+            sibs = {
+                os.path.basename(other_dd)
+                for other_dd in dest_dirs.values()
+                if other_dd
+                and os.path.dirname(other_dd) == parent
+                and os.path.basename(other_dd)
+            }
+            if len(sibs) >= 2 and cur_leaf in sibs:
+                leaf = cur_leaf
+                other_leaves = sibs - {cur_leaf}
+    return pcl.is_host_test_data_consumed_via_rust_deps(
+        workdir,
+        caller_clean,
+        direct_pkgs,
+        hop2_by_pkg,
+        tokens,
+        leaf=leaf,
+        other_leaves=other_leaves,
+        rs_cache=_rs_shared_cache,
+    )
 
 
 # Check that host_test_data targets listed in `test_data` of a host_rustc_test are actually
-# referenced by at least one source or test file in the package.
+# referenced by at least one source or test file in the package (directly or via helper
+# functions/constants in its reachable in-tree Rust library dependencies).
 def check_unused_host_test_data(text, d):
     src_blob = None
+    caller_clean = None
     for m in HOST_RUST_TEST_RE.finditer(text):
         block = block_at(text, m.end() - 1)
-        td_entries = list_attr(block, "test_data") or []
+        td_entries = _attr_labels(block, "test_data")
         if not td_entries:
             continue
         name_m = re.search(r'^\s+name\s*=\s*"([^"]+)"', block, re.M)
         name = name_m.group(1) if name_m else "?"
+        dep_graph = None
         unused = []
         for entry in td_entries:
             parsed = parse_host_test_data_label(entry, d)
@@ -214,8 +491,19 @@ def check_unused_host_test_data(text, d):
                 continue
             if src_blob is None:
                 src_blob = package_source_blob(d)
-            if not any(tok in src_blob for tok in tokens):
-                unused.append((entry, lpkg, htd_name))
+            if any(tok in src_blob for tok in tokens):
+                continue
+            if caller_clean is None:
+                caller_clean = pcl.strip_rust_comments(
+                    src_blob, blank_strings=False
+                )
+            if dep_graph is None:
+                dep_graph = _collect_test_dep_graph(block, d, fallback_text=text)
+            if _is_consumed_via_rust_deps(
+                caller_clean, dep_graph[0], dep_graph[1], tokens, lpkg, htd_name
+            ):
+                continue
+            unused.append((entry, lpkg, htd_name))
         if not unused:
             continue
         labels_desc = ", ".join(u[0] for u in unused)
@@ -234,8 +522,9 @@ def check_unused_host_test_data(text, d):
             text[: m.start()].count("\n") + 1,
             (
                 f'host_rustc_test(name = "{name}") specifies `test_data` entries '
-                f"({labels_desc}), but no source or test file in //{d} references or "
-                "consumes their staged test data paths."
+                f"({labels_desc}), but no source or test file in //{d} (directly or via "
+                "helper functions in its Rust library deps) references or consumes their "
+                "staged test data paths."
             ),
             (
                 f"Remove the unused `test_data` entry/attribute ({labels_desc}) from "
@@ -462,42 +751,7 @@ def git_lines(args):
 
 # Resolve the effective base revision for diffing task changes against pre-migration state.
 def resolve_change_base():
-    raw = (
-        os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-        or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
-        or "HEAD"
-    )
-    m_jj = re.fullmatch(r"@(-*)", raw)
-    if m_jj:
-        raw = f"HEAD~{len(m_jj.group(1))}" if m_jj.group(1) else "HEAD"
-    subj = (git_lines(["log", "-1", "--format=%s", "HEAD"]) or [""])[0]
-    if subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]")):
-        parent_ok = bool(git_lines(["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]))
-        if parent_ok:
-            head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
-            if not target_dirs or any(
-                f == td or f.startswith(td + "/") for td in target_dirs for f in head_files
-            ):
-                head_sha = (git_lines(["rev-parse", "HEAD"]) or [""])[0]
-                base_sha = (git_lines(["rev-parse", "--verify", "--quiet", raw]) or [""])[0]
-                origin_sha = (
-                    git_lines(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"])
-                    or [""]
-                )[0]
-                # Like planter_check_lib.resolve_change_base, never step back from a HEAD
-                # already merged on origin/main: its edits are pre-existing upstream code.
-                head_on_origin = bool(
-                    head_sha
-                    and origin_sha
-                    and (
-                        head_sha == origin_sha
-                        or (git_lines(["merge-base", origin_sha, head_sha]) or [""])[0]
-                        == head_sha
-                    )
-                )
-                if (raw == "HEAD" or base_sha == head_sha) and not head_on_origin:
-                    return "HEAD~1"
-    return raw
+    return pcl.resolve_change_base(workdir, target_dirs=target_dirs)
 
 
 # Blank out GN comments outside string literals while preserving line numbers and offsets.
@@ -1003,12 +1257,9 @@ def check_omitted_host_test_data_entries(text, d, gn_by_dest, bazel_by_dest):
             )
 
 
-# Repo-relative paths changed since `change_base` (`$PLANTER_CHANGED_FILES` when set).
+# Repo-relative paths changed since `change_base` (`$PLANTER_CHANGED_FILES` when valid).
 def changed_files(change_base):
-    env_changed = os.environ.get("PLANTER_CHANGED_FILES")
-    if env_changed is not None:
-        return [l.strip() for l in env_changed.splitlines() if l.strip()]
-    return git_lines(["diff", "--name-only", change_base])
+    return pcl.changed_files(workdir, change_base, target_dirs=target_dirs)
 
 
 change_base = resolve_change_base()

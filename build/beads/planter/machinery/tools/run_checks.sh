@@ -144,18 +144,24 @@ else:
         target_dirs = pcl.parse_target_dirs(os.environ["PLANTER_TARGET_DIR"], workdir)
 
 # Fetch origin/main at most once up front, then export PLANTER_SKIP_FETCH=1 to all checks.
-if os.environ.get("PLANTER_SKIP_FETCH", "").strip() in ("", "0"):
+allow_origin_fetch = os.environ.get("PLANTER_SKIP_FETCH", "").strip() in ("", "0")
+if allow_origin_fetch:
     for repo in rl.discover_git_repos(workdir):
         rl.maybe_refresh_repo_origin_main(repo)
 os.environ["PLANTER_SKIP_FETCH"] = "1"
 
+# Preserve the caller's raw PLANTER_CHANGE_BASE before resolving PLANTER_RESOLVED_CHANGE_BASE
+# so child checks can detect premature pre-upload Git commits when PLANTER_CHANGE_BASE=HEAD.
+os.environ.setdefault("PLANTER_ORIG_CHANGE_BASE", os.environ.get("PLANTER_CHANGE_BASE", ""))
+os.environ["PLANTER_IN_RUN_CHECKS"] = "1"
+
 # Resolve PLANTER_RESOLVED_CHANGE_BASE and PLANTER_CHANGED_FILES once up front.
 change_base = pcl.resolve_change_base(workdir, target_dirs=target_dirs)
+resolved_changed_files = pcl.changed_files(
+    workdir, change_base, target_dirs=target_dirs
+)
 os.environ["PLANTER_RESOLVED_CHANGE_BASE"] = change_base
-if "PLANTER_CHANGED_FILES" not in os.environ:
-    os.environ["PLANTER_CHANGED_FILES"] = "\n".join(
-        pcl.changed_files(workdir, change_base, target_dirs=target_dirs)
-    )
+os.environ["PLANTER_CHANGED_FILES"] = "\n".join(resolved_changed_files)
 
 signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
 
@@ -175,6 +181,7 @@ MACRO_ATTR_EQUIVALENTS = {
     "args": ("test_args",),
     "args_source_root": ("args_crate_root",),
     "args_sources": ("args_srcs",),
+    "cm_label": ("compiled_manifest", "cm_label"),
     "extra_args": ("test_args", "args"),
     "features": ("crate_features",),
     "inputs": ("compile_data",),
@@ -209,16 +216,14 @@ IMPLICIT_TESTONLY_BAZEL_RULES = (
     pcl.BAZEL_TEST_RULES - {"host_py_test", "host_test_data_files"}
 ) | {"test_suite"}
 
-# Host-only Starlark macros/rules that apply host constraints internally and do not
-# take explicit `target_compatible_with = HOST_OS_CONSTRAINTS` in BUILD.bazel.
-# Note: `host_py_test` (`legacy_host_py_test`) forwards `**kwargs` to its inner
-# `py_binary` without setting `target_compatible_with` or `tags = ["manual"]`, so it
-# requires `target_compatible_with = HOST_OS_CONSTRAINTS`.
+# Host-only Starlark macros/rules that apply host constraints internally and reject
+# explicit `target_compatible_with = HOST_OS_CONSTRAINTS` in BUILD.bazel.
+# Note: `ffx_tool`, `cc_binary_host_tool`, `rustc_binary_host_tool`,
+# `go_binary_host_tool`, `py_binary_host_tool`, and `host_py_test` accept (or require)
+# `target_compatible_with = HOST_OS_CONSTRAINTS`, so they must set it explicitly when
+# migrating `if (is_host)` GN targets rather than disputing `review_diff`.
 IMPLICIT_HOST_ONLY_MACROS = {
-    "cc_binary_host_tool",
     "ffx_plugin",
-    "ffx_tool",
-    "go_binary_host_tool",
     "host_cc_test",
     "host_go_test",
     "host_rustc_test",
@@ -228,9 +233,66 @@ IMPLICIT_HOST_ONLY_MACROS = {
     "idk_ffx_tool",
     "idk_go_binary_host_tool",
     "idk_rustc_binary_host_tool",
+    "wrap_host_rust_test",
+}
+
+FORBID_TCW_HOST_ONLY_MACROS = {
+    "ffx_plugin",
+    "host_cc_test",
+    "host_rustc_test",
+    "host_shac_test",
+    "idk_cc_binary_host_tool",
+    "idk_ffx_tool",
+    "idk_rustc_binary_host_tool",
+    "wrap_host_rust_test",
+}
+
+# GN binary/host-tool templates and Bazel binary/unit-test rules for parity checks.
+NON_CRATE_GN_BINARY_TEMPLATES = {
+    "bazel_ffx_tool",
+    "bazel_host_tool",
+    "cc_binary",
+    "cc_test_executable",
+    "executable",
+    "ffx_tool",
+    "go_binary",
+    "install_host_tools",
+    "python_binary",
+    "rustc_binary",
+    "sdk_executable_host_tool",
+    "sdk_go_binary_host_tool",
+    "sdk_host_tool",
+    "sdk_rustc_binary_host_tool",
+}
+BAZEL_HOST_TOOL_BINARY_RULES = {
+    "cc_binary_host_tool",
+    "ffx_tool",
+    "go_binary_host_tool",
+    "idk_cc_binary_host_tool",
+    "idk_ffx_tool",
+    "idk_go_binary_host_tool",
+    "idk_rustc_binary_host_tool",
     "py_binary_host_tool",
     "rustc_binary_host_tool",
-    "wrap_host_rust_test",
+}
+BAZEL_PLAIN_BINARY_RULES = {
+    "cc_binary",
+    "fx_cc_binary",
+    "go_binary",
+    "py_binary",
+    "rust_binary",
+    "rustc_binary",
+}
+RUST_UNIT_TEST_RULES = {
+    "ffx_plugin",
+    "host_rustc_test",
+    "rust_library",
+    "rust_proc_macro",
+    "rust_test",
+    "rustc_binary",
+    "rustc_library",
+    "rustc_proc_macro",
+    "rustc_test",
 }
 
 ATTR_ALIGN_MSG_RE = re.compile(
@@ -252,17 +314,27 @@ ATTR_ALIGN_UNUSUAL_RULE_RE = re.compile(
     r'^Target "([^"]+)" \(Rule & Directives\): '
     r"Unusual rule mapping from ([A-Za-z_]\w*) to ([A-Za-z_]\w*)$"
 )
+ATTR_ALIGN_COMPAT_SELECT_RE = re.compile(
+    r'^Target "([^"]+)" \(Compatibility\): GN `default` has no platform restriction, '
+    r"but Bazel adds target_compatible_with = select\(\{(.+)\}\); "
+    r"verify the restriction is intended$"
+)
 
 # Standard Fuchsia GN-to-Bazel rule mappings flagged as unusual by review_diff.
 VALID_GN_TO_BAZEL_RULE_MAPPINGS = {
     ("cc_test_executable", "fx_cc_test_binary"),
     ("cm", "fx_compiled_manifest"),
     ("cm", "fx_component_manifest"),
+    ("executable", "cc_binary_host_tool"),
     ("executable", "fx_cc_test_binary"),
+    ("ffx_plugin", "rustc_library"),
+    ("ffx_tool", "idk_ffx_tool"),
     ("fuchsia_component", "fx_test_component"),
     ("fuchsia_package_with_single_component", "fx_package"),
     ("fuchsia_test_component", "fx_component"),
     ("fuchsia_test_package", "fx_package"),
+    ("go_binary", "go_binary_host_tool"),
+    ("rustc_binary", "rustc_binary_host_tool"),
     ("rustc_test", "host_rustc_test"),
     ("test", "fx_cc_test_binary"),
     ("test", "host_rustc_test"),
@@ -297,6 +369,7 @@ KNOWN_GN_TARGET_ATTRS = {
     "all_dependent_configs",
     "api",
     "args",
+    "args_deps",
     "args_source_root",
     "args_sources",
     "args_test_deps",
@@ -359,9 +432,11 @@ KNOWN_GN_TARGET_ATTRS = {
     "script",
     "sdk_area",
     "sdk_category",
+    "sdk_deps",
     "sdk_headers_for_internal_use",
     "sdk_name",
     "sdk_publishable",
+    "sdk_target_name",
     "source_root",
     "sources",
     "test_deps",
@@ -407,6 +482,11 @@ def _canon_dep_label(raw, pkg_dir=""):
         lbl = lbl[1:]
     if lbl.startswith("@"):
         mapped = _load_third_party_target_map().get(lbl)
+        if not mapped and lbl in (
+            "@com_google_googletest//:gtest_for_library",
+            "@googletest//:gtest_for_library",
+        ):
+            mapped = "//third_party/googletest:gtest"
         if not mapped:
             return None
         lbl = mapped
@@ -431,57 +511,152 @@ def _canon_dep_label(raw, pkg_dir=""):
     return f"//{path}:{name}" if name else None
 
 
-# Read a package's BUILD.gn at base_rev (before migration edits or deletion).
+# Read a package's BUILD.gn at base_rev (before migration edits or deletion),
+# Resolve `<pkg_rel>/BUILD.gn` on disk, falling back to `build/secondary/<pkg_rel>/BUILD.gn`.
+def _resolve_pkg_gn_path(wdir, pkg_rel):
+    clean_pkg = (pkg_rel or "").strip("/")
+    primary = (
+        os.path.join(wdir, clean_pkg, "BUILD.gn")
+        if clean_pkg
+        else os.path.join(wdir, "BUILD.gn")
+    )
+    if (
+        os.path.isfile(primary)
+        or not clean_pkg
+        or clean_pkg.startswith("build/secondary/")
+    ):
+        return primary
+    sec = os.path.join(wdir, "build", "secondary", clean_pkg, "BUILD.gn")
+    return sec if os.path.isfile(sec) else primary
+
+
+# Read `<base_rev>:<pkg_rel>/BUILD.gn`,
+# falling back to `build/secondary/<pkg_rel>/BUILD.gn` for secondary-tree packages.
 def _read_base_pkg_gn(wdir, pkg_rel, base_rev):
-    if not wdir or not pkg_rel or not base_rev:
+    clean_pkg = (pkg_rel or "").strip("/")
+    if not wdir or not clean_pkg or not base_rev:
         return ""
-    try:
-        return subprocess.check_output(
-            ["git", "-C", wdir, "show", f"{base_rev}:{pkg_rel}/BUILD.gn"],
-            stderr=subprocess.DEVNULL,
-            text=True,
+    cands = [f"{clean_pkg}/BUILD.gn"]
+    if not clean_pkg.startswith("build/secondary/"):
+        cands.append(f"build/secondary/{clean_pkg}/BUILD.gn")
+    for rel_gn in cands:
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", wdir, "show", f"{base_rev}:{rel_gn}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            if out:
+                return out
+        except Exception:
+            continue
+    return ""
+
+
+# Map a GN target attribute and assignment operator (=, +=, -=) to the Bazel
+# target attributes that carry its semantics after migration.
+def _gn_consumer_bazel_equivalents(gn_consumer, op):
+    if gn_consumer == "configs":
+        if op == "-=":
+            return (
+                "disable_build_flags",
+                "disable_instrumentation",
+                "disable_lto",
+            )
+        return (
+            "build_flags",
+            "copts",
+            "cxxopts",
+            "conlyopts",
+            "linkopts",
+            "rustc_flags",
+            "defines",
+            "local_defines",
+            "lint_config",
+            "disable_lto",
         )
-    except Exception:
-        return ""
+    if gn_consumer == "public_configs":
+        return ("public_configs", "defines", "includes", "copts", "build_flags")
+    if gn_consumer in ("cflags", "cflags_c", "cflags_cc"):
+        return ("copts", "conlyopts", "cxxopts", "build_flags")
+    if gn_consumer == "ldflags":
+        return ("linkopts", "build_flags")
+    if gn_consumer == "deps":
+        return (
+            "deps",
+            "implementation_deps",
+            "link_deps",
+            "proc_macro_deps",
+            "public_deps",
+            "embed",
+            "data",
+            "test_data",
+            "compile_data",
+        )
+    if gn_consumer == "public_deps":
+        return ("deps", "public_deps")
+    if gn_consumer == "sources":
+        return ("srcs", "hdrs")
+    return MACRO_ATTR_EQUIVALENTS.get(gn_consumer, (gn_consumer,))
 
 
 # Check whether gn_attr was a local GN helper variable in base BUILD.gn whose
-# interpolated target attribute(s) are already carried on the Bazel target.
-def _is_base_gn_local_helper_var(wdir, pkg_rel, base_rev, gn_attr, bz_attrs):
-    if gn_attr in KNOWN_GN_TARGET_ATTRS or not bz_attrs:
+# interpolated or subtracted target attribute(s) are carried on the Bazel target.
+def _is_base_gn_local_helper_var(
+    wdir, pkg_rel, base_rev, gn_attr, bz_attrs, span_lines=()
+):
+    if gn_attr in KNOWN_GN_TARGET_ATTRS or not (bz_attrs or span_lines):
         return False
     base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
     if not base_gn:
         return False
     clean_base = pcl.blank_comments(base_gn)
-    if not re.search(rf"(?m)^\s*{re.escape(gn_attr)}\s*=", clean_base):
+    if not re.search(rf"(?m)^\s*{re.escape(gn_attr)}\s*\+?=(?!=)", clean_base):
         return False
     var_ref_re = re.compile(
         rf"(?:\$\{{?{re.escape(gn_attr)}\}}?|(?<![\w.$]){re.escape(gn_attr)}(?![\w]))"
     )
-    consumer_attrs = set()
+    consumer_ops = set()
     for am in re.finditer(
-        r"(?m)^\s*([A-Za-z_]\w*)\s*\+?=\s*(\[[^\]]*\]|[^\n]+)", clean_base
+        r"(?m)^\s*([A-Za-z_]\w*)\s*([+-]?=)(?!=)\s*(\[[^\]]*\]|[^\n]+)", clean_base
     ):
-        other_attr, rhs = am.group(1), am.group(2)
+        other_attr, op, rhs = am.group(1), am.group(2), am.group(3)
         if other_attr != gn_attr and var_ref_re.search(rhs):
-            consumer_attrs.add(other_attr)
-    if not consumer_attrs:
+            consumer_ops.add((other_attr, op))
+    if not consumer_ops:
         return False
+    raw_ow_re = re.compile(
+        r"#\s*@bazel2gn:(?:value_overwrite|raw_overwrite|raw_attribute):(.+)$"
+    )
+    raw_directives = [
+        om.group(1) for ln in span_lines for om in (raw_ow_re.search(ln),) if om
+    ]
     return all(
-        any(eq in bz_attrs for eq in MACRO_ATTR_EQUIVALENTS.get(ca, (ca,)))
-        for ca in consumer_attrs
+        any(eq in bz_attrs for eq in _gn_consumer_bazel_equivalents(ca, op))
+        or any(
+            re.search(rf"\b{re.escape(ca)}\s*[+-]?=(?!=)", d) for d in raw_directives
+        )
+        for ca, op in consumer_ops
     )
 
 
-# Check whether gn_attr is a unit-test generation or test-deps attribute decomposed
-# into standalone Rust test target(s) in BUILD.bazel (e.g. ffx_plugin args_with_unit_tests).
+# Extract string literals assigned to `gn_attr` on `tname` (including any same-file
+# GN `template(...)` wrapper invoked by `tname` and file/block GN list variables)
+# in `base_gn`. Returns `(resolved_ok, items)`.
+def _extract_base_gn_decomposed_attr_items(base_gn, tname, gn_attr):
+    return pcl.extract_gn_decomposed_attr_items(base_gn, tname, gn_attr)
+
+
+# Check whether gn_attr is a unit-test generation, test-args, or test-deps attribute
+# decomposed into standalone test target(s) in BUILD.bazel (e.g. args -> test_args).
 def _is_decomposed_unit_test_attr_false_positive(
     wdir, rel_bz, pkg_rel, base_rev, tname, gn_attr, bz_text, bz_targets
 ):
     if gn_attr not in (
+        "args",
         "args_with_unit_tests",
         "with_unit_tests",
+        "with_host_unit_tests",
         "args_test_deps",
         "test_deps",
     ):
@@ -504,7 +679,7 @@ def _is_decomposed_unit_test_attr_false_positive(
         )
         if any(cv.lstrip("@") in crate_forms for cv in crate_vals):
             matched_tests.append(bt["name"])
-    if gn_attr in ("args_with_unit_tests", "with_unit_tests"):
+    if gn_attr in ("args_with_unit_tests", "with_unit_tests", "with_host_unit_tests"):
         if matched_tests:
             return True
         base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
@@ -543,12 +718,49 @@ def _is_decomposed_unit_test_attr_false_positive(
     base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
     if not base_gn:
         return False
-    gn_items = []
-    found_owner_gn = False
-    for gt in pcl.extract_gn_targets(base_gn):
-        if gt["name"] == tname:
-            found_owner_gn = True
-            gn_items.extend(_extract_gn_target_list_strings(gt["clean_body"], gn_attr))
+    if gn_attr == "args":
+        arg_crate_forms = set(crate_forms) | {f":{tname}_args", f"{tname}_args"}
+        if pkg_rel:
+            arg_crate_forms.add(f"//{pkg_rel}:{tname}_args")
+        carrier_names = set(matched_tests)
+        for bt in bz_targets:
+            if bt["rule"] in ("host_rustc_test", "rustc_test", "rust_test"):
+                crate_vals = pcl._extract_ast_strings(
+                    bt.get("keywords", {}).get("crate"), var_table
+                )
+                if any(cv.lstrip("@") in arg_crate_forms for cv in crate_vals):
+                    carrier_names.add(bt["name"])
+        for bt in bz_targets:
+            if bt["rule"] not in ("host_test", "wrap_host_rust_test"):
+                continue
+            kws = bt.get("keywords", {})
+            bin_vals = pcl._extract_ast_strings(
+                kws.get("binary"), var_table
+            ) + pcl._extract_ast_strings(kws.get("binary_name"), var_table)
+            for bv in bin_vals:
+                bv_clean = bv.lstrip("@")
+                if bv_clean in arg_crate_forms or bv_clean.split(":")[-1] in carrier_names:
+                    carrier_names.add(bt["name"])
+        if not carrier_names:
+            return False
+        ok_args, gn_args = _extract_base_gn_decomposed_attr_items(
+            base_gn, tname, "args"
+        )
+        if not ok_args or not gn_args:
+            return False
+        carried_args = set()
+        for bt in bz_targets:
+            if bt["name"] not in carrier_names:
+                continue
+            kws = bt.get("keywords", {})
+            for arg_kw in ("test_args", "args"):
+                carried_args.update(
+                    pcl._extract_ast_strings(kws.get(arg_kw), var_table)
+                )
+        return set(gn_args) <= carried_args
+    found_owner_gn, gn_items = _extract_base_gn_decomposed_attr_items(
+        base_gn, tname, gn_attr
+    )
     if found_owner_gn and not gn_items:
         return True
     if not gn_items or not matched_tests:
@@ -573,8 +785,24 @@ def _is_decomposed_unit_test_attr_false_positive(
                 g_norm in overwrites and (overwrites[g_norm] & stop_set)
             ):
                 continue
+            if (
+                _is_unused_host_test_data_in_pkg(
+                    wdir, base_rev, pkg_rel, g_lbl, code_deps
+                )
+                or _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, g_lbl)
+                or _is_non_crate_gn_binary_target(wdir, base_rev, g_lbl)
+            ):
+                continue
             exp = _expand_pure_gn_forwarding_group(g_lbl, wdir, base_rev, stop_set)
-            if not exp or not (exp <= stop_set):
+            if not exp or not all(
+                e_lbl in stop_set
+                or _is_unused_host_test_data_in_pkg(
+                    wdir, base_rev, pkg_rel, e_lbl, code_deps
+                )
+                or _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, e_lbl)
+                or _is_non_crate_gn_binary_target(wdir, base_rev, e_lbl)
+                for e_lbl in exp
+            ):
                 all_ok = False
                 break
         if all_ok:
@@ -582,13 +810,68 @@ def _is_decomposed_unit_test_attr_false_positive(
     return False
 
 
+# Check whether base BUILD.gn set `check_references = false` on a component target
+# migrated to `resource(src = ..., dest = ...)` or `fx_*component` in BUILD.bazel.
+def _is_check_references_false_component_resource(wdir, pkg_rel, base_rev, tname, bt):
+    if bt.get("rule") not in ("resource", "fx_component", "fx_test_component"):
+        return False
+    if bt.get("rule") == "resource" and not (
+        {"src", "dest"} <= set(bt.get("attrs", ()))
+    ):
+        return False
+    base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+    if not base_gn:
+        return False
+    return any(
+        gt["name"] == tname
+        and gt["tmpl"] in ("fuchsia_component", "fuchsia_test_component")
+        and re.search(r"(?<![\w.])check_references\s*=\s*false\b", gt["clean_body"])
+        for gt in pcl.extract_gn_targets(base_gn)
+    )
+
+
+# Check whether a `target_compatible_with = select(...)` Compatibility warning on a
+# Bazel target preserves an `if ([!]is_<variant>)` guard from base BUILD.gn.
+def _match_group_guarded_compat_select(msg, wdir, pkg_rel, base_rev):
+    m_cs = ATTR_ALIGN_COMPAT_SELECT_RE.match(msg)
+    if not m_cs:
+        return None
+    tname, select_body = m_cs.group(1), m_cs.group(2)
+    cond_vars = re.findall(
+        r"//build/bazel/config/select/(is_[A-Za-z0-9_]+):(?:true|false)",
+        select_body,
+    )
+    if not cond_vars:
+        return None
+    base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+    if not base_gn:
+        return None
+    clean_base = pcl.blank_comments(base_gn)
+    pkg_leaf = pkg_rel.rsplit("/", 1)[-1] if pkg_rel else ""
+    ref_pat = (
+        rf'"(?::|(?:[^"]*/)?{re.escape(pkg_leaf)}:){re.escape(tname)}"'
+        if pkg_leaf
+        else rf'":{re.escape(tname)}"'
+    )
+    if not re.search(ref_pat, clean_base):
+        return None
+    if not all(re.search(rf"\b{re.escape(cv)}\b", clean_base) for cv in cond_vars):
+        return None
+    return (tname, "target_compatible_with", "group_variant_guard")
+
+
 # Check whether an unusual rule mapping attribute_alignment finding uses a valid Fuchsia rule pair.
-def _match_verified_unusual_rule_mapping(msg, wdir, rel_bz):
+def _match_verified_unusual_rule_mapping(msg, wdir, rel_bz, base_rev=""):
     m_rule = ATTR_ALIGN_UNUSUAL_RULE_RE.match(msg)
     if not m_rule:
         return None
     tname, gn_rule, bz_rule = m_rule.group(1), m_rule.group(2), m_rule.group(3)
-    if (gn_rule, bz_rule) not in VALID_GN_TO_BAZEL_RULE_MAPPINGS:
+    is_std_pair = (gn_rule, bz_rule) in VALID_GN_TO_BAZEL_RULE_MAPPINGS
+    is_check_ref_pair = (
+        gn_rule in ("fuchsia_component", "fuchsia_test_component")
+        and bz_rule == "resource"
+    )
+    if not (is_std_pair or is_check_ref_pair):
         return None
     bz_path = os.path.join(wdir, rel_bz)
     if not os.path.isfile(bz_path):
@@ -598,10 +881,47 @@ def _match_verified_unusual_rule_mapping(msg, wdir, rel_bz):
             bz_text = bf.read()
     except OSError:
         return None
-    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
-        if bt["name"] == tname and bt["rule"] == bz_rule:
+    pkg_rel = os.path.dirname(rel_bz).strip("/")
+    bz_targets = pcl.extract_bazel_targets(bz_text, filename=rel_bz)
+    if (gn_rule, bz_rule) == ("ffx_plugin", "rustc_library") and not any(
+        bt["name"] == f"{tname}_args" and bt["rule"] == "rustc_library"
+        for bt in bz_targets
+    ):
+        return None
+    for bt in bz_targets:
+        if bt["name"] != tname or bt["rule"] != bz_rule:
+            continue
+        if is_std_pair:
             return (tname, f"{gn_rule} -> {bz_rule}", "rule_mapping")
+        if _is_check_references_false_component_resource(
+            wdir, pkg_rel, base_rev, tname, bt
+        ):
+            return (
+                tname,
+                f"{gn_rule}(check_references = false) -> {bz_rule}",
+                "rule_mapping",
+            )
     return None
+
+
+# Check whether gn_attr on a GN ffx_plugin("<tname>") is carried by its decomposed
+# companion targets (`rustc_library("<tname>_args")` and `json_merge("<tname>_config")`).
+def _is_decomposed_ffx_plugin_attr_false_positive(tname, gn_attr, bt, by_name):
+    if bt.get("rule") != "rustc_library":
+        return False
+    args_bt = by_name.get(f"{tname}_args")
+    if not args_bt or args_bt.get("rule") != "rustc_library":
+        return False
+    if gn_attr == "sdk_category":
+        return True
+    if gn_attr in ("args_sources", "args_source_root"):
+        return "srcs" in args_bt.get("attrs", ())
+    if gn_attr == "args_deps":
+        return "deps" in args_bt.get("attrs", ())
+    if gn_attr == "config_data":
+        cfg_bt = by_name.get(f"{tname}_config")
+        return bool(cfg_bt and "srcs" in cfg_bt.get("attrs", ()))
+    return False
 
 
 # Return the 0-based [first, end) line slice of Bazel target `bt`, including the
@@ -615,9 +935,93 @@ def _bazel_target_lines_with_leading_comments(lines, bt):
     return idx + 1, end_ln
 
 
+HOST_TOOL_BINARY_MACROS = BAZEL_HOST_TOOL_BINARY_RULES
+PLAIN_BINARY_RULES = BAZEL_PLAIN_BINARY_RULES
+
+
+# Check whether GN exclude_toolchain_tags is satisfied via Bazel tags/disable_instrumentation
+# or by migrating a host tool to a host-tool macro / bazel_host_tool / bazel_ffx_tool bridge.
+def _is_host_tool_exclude_tags_false_positive(pkg_dir, tname, gn_attr, bt, gn_path=""):
+    if gn_attr != "exclude_toolchain_tags":
+        return None
+    kws = bt.get("keywords", {})
+    if "disable_instrumentation" in bt.get("attrs", ()):
+        return "macro_attr"
+    for tag_str in pcl._extract_ast_strings(kws.get("tags"), {}):
+        if tag_str.startswith("exclude_toolchain_tags="):
+            return "macro_attr"
+    gn_path = gn_path or os.path.join(pkg_dir, "BUILD.gn")
+    gn_cur = ""
+    if os.path.isfile(gn_path):
+        try:
+            with open(gn_path, encoding="utf-8") as gf:
+                gn_cur = gf.read()
+        except OSError:
+            return None
+    gn_targets = pcl.extract_gn_targets(gn_cur) if gn_cur else []
+    for gt in gn_targets:
+        if gt["name"] == tname and gt["tmpl"] not in (
+            "bazel_host_tool",
+            "bazel_ffx_tool",
+            "group",
+        ):
+            return None
+    has_gn_bridge = any(
+        gt["tmpl"] in ("bazel_host_tool", "bazel_ffx_tool") for gt in gn_targets
+    )
+    rule = bt.get("rule", "")
+    if rule in HOST_TOOL_BINARY_MACROS or (rule in PLAIN_BINARY_RULES and has_gn_bridge):
+        return "host_tool_exclude_tags"
+    return None
+
+
+# Check whether omitted GN `public_configs` on a Case 1 `rustc_*` target with
+# `link_deps` only carried C++ standard library linkage configs handled by Bazel's
+# C++ toolchain.
+def _is_rust_cpp_link_deps_public_configs_false_positive(
+    wdir, pkg_rel, base_rev, gn_path, tname, gn_attr, bt
+):
+    if (
+        gn_attr != "public_configs"
+        or os.path.isfile(gn_path)
+        or os.path.isfile(_resolve_pkg_gn_path(wdir, pkg_rel))
+        or bt.get("rule")
+        not in (
+            "host_rustc_test",
+            "rust_binary",
+            "rust_library",
+            "rust_proc_macro",
+            "rust_test",
+            "rustc_binary",
+            "rustc_library",
+            "rustc_proc_macro",
+            "rustc_test",
+        )
+        or "link_deps" not in bt.get("attrs", ())
+    ):
+        return False
+    base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+    if not base_gn:
+        return False
+    cfg_items = []
+    for gt in pcl.extract_gn_targets(base_gn):
+        if gt["name"] == tname:
+            cfg_items.extend(
+                _extract_gn_target_list_strings(gt["clean_body"], "public_configs")
+            )
+    if not cfg_items:
+        return False
+    cpp_stdlib_cfgs = {
+        "dynamic_cpp_standard_library",
+        "static_cpp_standard_library",
+    }
+    return all(c.split(":")[-1] in cpp_stdlib_cfgs for c in cfg_items)
+
+
 # Check whether attribute_alignment is a Starlark macro rename, IDK name rename, companion
 # manifest attribute, valid GN-to-Bazel rule mapping, escaped-quote flag, decomposed unit-test
-# attribute, or local GN helper var false positive.
+# attribute, host-tool exclude_toolchain_tags bridge, @bazel2gn raw_attribute,
+# Case 1 rustc_* link_deps C++ stdlib config, or local GN helper var false positive.
 def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
     """Returns (target_name, gn_attr, kind) when BUILD.bazel / bazel2gn already carries gn_attr."""
     if finding.get("category") != "attribute_alignment":
@@ -636,7 +1040,7 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         val_re = re.compile(
             rf'(?<![\w.])(?:output_name|idk_name|sdk_name)\s*=\s*"{re.escape(idk_val)}"'
         )
-        gn_path = os.path.join(pkg_dir, "BUILD.gn")
+        gn_path = _resolve_pkg_gn_path(wdir, pkg_rel)
         gn_cur = ""
         if os.path.isfile(gn_path):
             try:
@@ -648,7 +1052,7 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         if val_re.search(pcl.blank_comments(gn_cur)) or val_re.search(
             pcl.blank_comments(gn_base)
         ):
-            return (tname, "idk_name", "macro_attr")
+            return (tname, "idk_name", "idk_macro")
         return None
     m_esc = ATTR_ALIGN_ESCAPED_QUOTE_RE.match(msg)
     if m_esc:
@@ -659,9 +1063,14 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         if gn_val.strip().replace("-", "_") == bz_val.strip().replace("-", "_"):
             return (tname, bz_attr, "rust_crate_hyphen")
         return None
-    matched_rule = _match_verified_unusual_rule_mapping(msg, wdir, rel_bz)
+    matched_rule = _match_verified_unusual_rule_mapping(msg, wdir, rel_bz, base_rev)
     if matched_rule:
         return matched_rule
+    matched_compat = _match_group_guarded_compat_select(
+        msg, wdir, pkg_rel, base_rev
+    )
+    if matched_compat:
+        return matched_compat
     m = ATTR_ALIGN_MSG_RE.match(msg)
     if not m:
         return None
@@ -671,7 +1080,9 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
     )
 
     # Check 1: Dual-build BUILD.gn has gn_attr synced or referenced via pre-sentinel var on tname.
-    gn_path = os.path.join(pkg_dir, "BUILD.gn")
+    gn_path = _resolve_pkg_gn_path(wdir, pkg_rel)
+    gn_text = ""
+    synced_below_sentinel = False
     if os.path.isfile(gn_path):
         try:
             with open(gn_path, encoding="utf-8") as gf:
@@ -680,7 +1091,7 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
             gn_text = ""
         if pcl.has_sentinel(gn_text):
             above, below = pcl.split_sentinel(gn_text)
-            attr_re = re.compile(rf"(?<![\w.]){re.escape(gn_attr)}\s*\+?=")
+            attr_re = re.compile(rf"(?<![\w.]){re.escape(gn_attr)}\s*[+-]?=(?!=)")
             above_has_var = (
                 gn_attr not in KNOWN_GN_TARGET_ATTRS
                 and bool(
@@ -693,7 +1104,8 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                 if gt["name"] != tname:
                     continue
                 if attr_re.search(gt["clean_body"]):
-                    return (tname, gn_attr, "macro_attr")
+                    synced_below_sentinel = True
+                    break
                 if above_has_var and var_ref_re.search(gt["clean_body"]):
                     return (tname, gn_attr, "local_gn_var")
 
@@ -716,8 +1128,51 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
         for bt in bz_targets:
             if bt["name"] != tname:
                 continue
+            bt_rule = bt.get("rule", "")
+            if (gn_attr == "sdk_target_name" and bt_rule.startswith("idk_")) or (
+                gn_attr == "output_name"
+                and bt_rule == "idk_ffx_tool"
+                and "idk_name" in bt["attrs"]
+            ):
+                return (tname, gn_attr, "idk_macro")
+            if gn_attr == "sdk_area" and bt_rule == "idk_ffx_tool":
+                base_gn_src = _read_base_pkg_gn(wdir, pkg_rel, base_rev) or gn_text
+                t_bodies = [
+                    gt["clean_body"]
+                    for gt in pcl.extract_gn_targets(base_gn_src)
+                    if gt["name"] == tname
+                ]
+                scan_gn = (
+                    "\n".join(t_bodies)
+                    if t_bodies
+                    else pcl.blank_comments(base_gn_src)
+                )
+                area_m = re.search(
+                    r'(?<![\w.])sdk_area\s*=\s*"([^"]*)"', scan_gn
+                )
+                if not re.search(r"(?<![\w.])sdk_area\s*=", scan_gn) or (
+                    area_m and area_m.group(1) == "Developer"
+                ):
+                    return (tname, gn_attr, "idk_macro")
+            if _is_decomposed_ffx_plugin_attr_false_positive(
+                tname, gn_attr, bt, by_name
+            ):
+                return (tname, gn_attr, "decomposed_ffx_plugin")
             if any(a in bt["attrs"] for a in equivs):
                 return (tname, gn_attr, "macro_attr")
+            if gn_attr in (
+                "check_references",
+                "cm_label",
+            ) and _is_check_references_false_component_resource(
+                wdir, pkg_rel, base_rev, tname, bt
+            ):
+                return (tname, gn_attr, "check_references_false")
+            if (
+                gn_attr == "rustflags"
+                and bt["rule"] == "rust_lint_config"
+                and any(a in bt["attrs"] for a in ("clippy", "rustc"))
+            ):
+                return (tname, gn_attr, "rust_lint_config")
             if gn_attr == "testonly" and bt["rule"] in IMPLICIT_TESTONLY_BAZEL_RULES:
                 return (tname, gn_attr, "macro_attr")
             # fx_component / fx_test_component delegates component_name and manifest to
@@ -774,7 +1229,16 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
             for raw_ln in lines[span_first:span_end]:
                 om = ow_var_re.search(raw_ln)
                 if om and raw_assign_re.search(om.group(1)):
-                    return (tname, gn_attr, "macro_attr")
+                    return (tname, gn_attr, "raw_attribute")
+            excl_kind = _is_host_tool_exclude_tags_false_positive(
+                pkg_dir, tname, gn_attr, bt, gn_path=gn_path
+            )
+            if excl_kind:
+                return (tname, gn_attr, excl_kind)
+            if _is_rust_cpp_link_deps_public_configs_false_positive(
+                wdir, pkg_rel, base_rev, gn_path, tname, gn_attr, bt
+            ):
+                return (tname, gn_attr, "rust_cpp_link_deps_config")
             if _is_decomposed_unit_test_attr_false_positive(
                 wdir, rel_bz, pkg_rel, base_rev, tname, gn_attr, bz_text, bz_targets
             ):
@@ -785,9 +1249,16 @@ def is_macro_synced_attr_false_positive(finding, wdir, base_rev=""):
                     if om and var_ref_re.search(om.group(1)):
                         return (tname, gn_attr, "local_gn_var")
                 if _is_base_gn_local_helper_var(
-                    wdir, pkg_rel, base_rev, gn_attr, bt["attrs"]
+                    wdir,
+                    pkg_rel,
+                    base_rev,
+                    gn_attr,
+                    bt["attrs"],
+                    lines[span_first:span_end],
                 ):
                     return (tname, gn_attr, "local_gn_var")
+    if synced_below_sentinel:
+        return (tname, gn_attr, "macro_attr")
     return None
 
 
@@ -815,6 +1286,15 @@ def is_host_only_macro_compat_false_positive(finding, wdir):
         return None
     for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
         if bt["name"] == tname and bt["rule"] in IMPLICIT_HOST_ONLY_MACROS:
+            if bt["rule"] == "idk_go_binary_host_tool":
+                gn_sib = os.path.join(os.path.dirname(bz_path), "BUILD.gn")
+                try:
+                    if os.path.isfile(gn_sib) and "## BAZEL2GN SENTINEL" in open(
+                        gn_sib, encoding="utf-8", errors="ignore"
+                    ).read():
+                        return None
+                except OSError:
+                    pass
             return (tname, bt["rule"])
     return None
 
@@ -829,6 +1309,7 @@ BAZEL_CODE_DEP_ATTRS = (
     "implementation_deps",
     "public_deps",
     "embed",
+    "aspect_hints",
 )
 BAZEL_DATA_DEP_ATTRS = (
     "data",
@@ -854,23 +1335,14 @@ def _norm_vendor_crate_label(canon_lbl):
 
 # Read a dependency package's BUILD.gn from disk, falling back to base_rev when deleted.
 def _read_dep_pkg_gn(wdir, dep_pkg, base_rev):
-    gn_path = os.path.join(wdir, dep_pkg, "BUILD.gn")
+    gn_path = _resolve_pkg_gn_path(wdir, dep_pkg)
     if os.path.isfile(gn_path):
         try:
             with open(gn_path, encoding="utf-8") as gf:
                 return gf.read()
         except OSError:
             return ""
-    if not base_rev:
-        return ""
-    try:
-        return subprocess.check_output(
-            ["git", "-C", wdir, "show", f"{base_rev}:{dep_pkg}/BUILD.gn"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        return ""
+    return _read_base_pkg_gn(wdir, dep_pkg, base_rev)
 
 
 # Expand a pure GN forwarding `group("<name>")` (no configs or link settings) to its targets.
@@ -929,7 +1401,7 @@ def _expand_pure_gn_forwarding_group(canon_lbl, wdir, base_rev, stop_set, seen=(
 
 
 # Collect canonical Bazel deps, @bazel2gn:path_overwrite mappings, and @bazel2gn:raw_attribute
-# dependency labels on target `tname`.
+# dependency labels on target `tname` (resolving top-level Starlark list variables).
 def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
     bz_path = os.path.join(wdir, rel_bz)
     if not os.path.isfile(bz_path):
@@ -945,6 +1417,7 @@ def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
     lines = bz_text.splitlines()
     ow_re = re.compile(r'"([^"]+)"\s*,?\s*#\s*@bazel2gn:path_overwrite:(\S+)')
     raw_attr_re = re.compile(r"#\s*@bazel2gn:raw_(?:attribute|overwrite):(.+)$")
+    var_table = _parse_bazel_var_table(bz_text, filename=rel_bz)
     bz_targets = pcl.extract_bazel_targets(bz_text, filename=rel_bz)
     # Map same-package fx_packaged_binary targets to their wrapped binary labels.
     pkg_bin_by_name = {}
@@ -953,23 +1426,27 @@ def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
             b_node = bt.get("keywords", {}).get("binary")
             if isinstance(b_node, ast.Constant) and isinstance(b_node.value, str):
                 pkg_bin_by_name[bt["name"]] = b_node.value
+    target_line_ranges = []
     for bt in bz_targets:
         if bt["name"] != tname:
             continue
-        for d in bt.get("deps", ()):
-            c = _canon_dep_label(d, pkg_rel)
-            if c:
-                norm_c = _norm_vendor_crate_label(c)
-                existing.add(norm_c)
-                d_name = d[1:] if d.startswith(":") else ""
-                if d_name and d_name in pkg_bin_by_name:
-                    inner_c = _canon_dep_label(pkg_bin_by_name[d_name], pkg_rel)
-                    if inner_c:
-                        norm_inner = _norm_vendor_crate_label(inner_c)
-                        existing.add(norm_inner)
-                        overwrites.setdefault(norm_inner, set()).add(norm_c)
+        kws = bt.get("keywords", {})
+        for attr in BAZEL_DEP_LIST_ATTRS:
+            for d in pcl._extract_ast_strings(kws.get(attr), var_table):
+                c = _canon_dep_label(d, pkg_rel)
+                if c:
+                    norm_c = _norm_vendor_crate_label(c)
+                    existing.add(norm_c)
+                    d_name = d[1:] if d.startswith(":") else ""
+                    if d_name and d_name in pkg_bin_by_name:
+                        inner_c = _canon_dep_label(pkg_bin_by_name[d_name], pkg_rel)
+                        if inner_c:
+                            norm_inner = _norm_vendor_crate_label(inner_c)
+                            existing.add(norm_inner)
+                            overwrites.setdefault(norm_inner, set()).add(norm_c)
         start_ln = max(1, bt.get("line", 1))
         span_first, end_ln = _bazel_target_lines_with_leading_comments(lines, bt)
+        target_line_ranges.append((start_ln, end_ln))
         for raw_ln in lines[span_first:end_ln]:
             rm = raw_attr_re.search(raw_ln)
             if rm:
@@ -986,36 +1463,173 @@ def _collect_bazel_target_dep_context(wdir, rel_bz, tname, pkg_rel):
                     c = _canon_dep_label(raw, pkg_rel)
                     if c:
                         existing.add(_norm_vendor_crate_label(c))
-        for ln in lines[start_ln - 1 : end_ln]:
-            om = ow_re.search(ln)
-            if om:
-                bz_c = _canon_dep_label(om.group(1), pkg_rel)
-                gn_c = _canon_dep_label(om.group(2), pkg_rel)
-                if bz_c and gn_c:
-                    overwrites.setdefault(_norm_vendor_crate_label(gn_c), set()).add(
-                        _norm_vendor_crate_label(bz_c)
-                    )
+    for idx_ln, ln in enumerate(lines, 1):
+        om = ow_re.search(ln)
+        if not om:
+            continue
+        bz_c = _canon_dep_label(om.group(1), pkg_rel)
+        gn_c = _canon_dep_label(om.group(2), pkg_rel)
+        if not (bz_c and gn_c):
+            continue
+        bz_norm = _norm_vendor_crate_label(bz_c)
+        in_target_span = any(s <= idx_ln <= e for s, e in target_line_ranges)
+        if in_target_span or bz_norm in existing:
+            overwrites.setdefault(_norm_vendor_crate_label(gn_c), set()).add(bz_norm)
     return existing, overwrites, raw_attr_deps
+
+
+# Collect canonical dep labels gated inside `select(...)` expressions on `tname`.
+def _collect_bazel_target_select_dep_norms(wdir, rel_bz, pkg_rel, tname):
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return set()
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return set()
+    var_table = _parse_bazel_var_table(bz_text, filename=rel_bz)
+    select_norms = set()
+
+    def _walk_expr(node, in_select=False, seen_vars=()):
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if node.id in var_table and node.id not in seen_vars:
+                _walk_expr(var_table[node.id], in_select, seen_vars + (node.id,))
+            return
+        if isinstance(node, ast.Call):
+            func = node.func
+            is_sel = in_select or (isinstance(func, ast.Name) and func.id == "select")
+            for arg in node.args:
+                _walk_expr(arg, is_sel, seen_vars)
+            for kw in node.keywords:
+                _walk_expr(kw.value, is_sel, seen_vars)
+            return
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            _walk_expr(node.left, in_select, seen_vars)
+            _walk_expr(node.right, in_select, seen_vars)
+            return
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for elt in node.elts:
+                _walk_expr(elt, in_select, seen_vars)
+            return
+        if isinstance(node, ast.Dict):
+            for v in node.values:
+                _walk_expr(v, in_select, seen_vars)
+            return
+        if in_select and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            c = _canon_dep_label(node.value, pkg_rel)
+            if c:
+                select_norms.add(_norm_vendor_crate_label(c))
+
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] != tname:
+            continue
+        kws = bt.get("keywords", {})
+        for attr in BAZEL_DEP_LIST_ATTRS:
+            _walk_expr(kws.get(attr))
+    return select_norms
+
+
+# Read an imported `.gni` file from disk or base_rev for conditional dep verification.
+def _read_imported_gni_text(wdir, pkg_rel, raw_imp, base_rev):
+    return pcl.read_imported_gni_text(wdir, pkg_rel, raw_imp, base_rev)
+
+
+ZX_LIBRARY_BAZEL_MACROS = {
+    "cc_shared_library_zx",
+    "cc_source_library_zx",
+    "cc_static_library_zx",
+    "idk_cc_shared_library_zx",
+    "idk_cc_source_library_zx",
+    "idk_cc_static_library_zx",
+}
+
+
+# Collect (bazel_dep_norm, rewritten_lib_norm) pairs from zx_library.bzl :headers / .as-needed
+# dependency rewrites on *_zx C++ library macros.
+def _collect_zx_macro_rewritten_dep_pairs(wdir, rel_bz, tname, pkg_rel):
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return set()
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return set()
+    pairs = set()
+    lines = bz_text.splitlines()
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] != tname or bt.get("rule") not in ZX_LIBRARY_BAZEL_MACROS:
+            continue
+        raw_labels = list(bt.get("deps", ()))
+        start_ln = max(1, bt.get("line", 1))
+        _, end_ln = _bazel_target_lines_with_leading_comments(lines, bt)
+        block_text = "\n".join(lines[start_ln - 1 : end_ln])
+        for attr in BAZEL_DEP_LIST_ATTRS:
+            for am in re.finditer(
+                rf"(?m)^\s*{re.escape(attr)}\s*=\s*\[([^\]]*)\]", block_text
+            ):
+                raw_labels.extend(re.findall(r'"([^"]+)"', am.group(1)))
+        for raw in raw_labels:
+            c = _canon_dep_label(raw, pkg_rel)
+            if not c or not c.startswith("//") or ":" not in c:
+                continue
+            dep_pkg, _, dep_name = c[2:].partition(":")
+            main_raw = ""
+            if dep_name == "headers":
+                main_raw = f"//{dep_pkg}"
+            elif dep_name.endswith(".headers"):
+                main_raw = f"//{dep_pkg}:{dep_name[:-len('.headers')]}"
+            elif dep_name.endswith(".as-needed"):
+                main_raw = f"//{dep_pkg}:{dep_name[:-len('.as-needed')]}"
+            if main_raw:
+                mc = _canon_dep_label(main_raw, pkg_rel)
+                if mc:
+                    pairs.add(
+                        (_norm_vendor_crate_label(c), _norm_vendor_crate_label(mc))
+                    )
+    return pairs
 
 
 # Verify whether Bazel-only unmatched deps come from a shared `select(...)` list
 # that was already present in conditional GN `deps` at base_rev and synced via bazel2gn.
-def _is_conditional_select_dep_false_positive(wdir, pkg_rel, base_rev, bz_canon):
+def _is_conditional_select_dep_false_positive(
+    wdir, pkg_rel, base_rev, bz_canon, rel_bz="", tname=""
+):
     if not wdir or not pkg_rel or not bz_canon:
         return False
+    bz_norms = {_norm_vendor_crate_label(c) for c in bz_canon}
+    if rel_bz and tname:
+        select_norms = _collect_bazel_target_select_dep_norms(
+            wdir, rel_bz, pkg_rel, tname
+        )
+        if not (bz_norms <= select_norms):
+            return False
     base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
     if not base_gn:
         return False
+    clean_base = pcl.blank_comments(base_gn)
     base_norms = {
         _norm_vendor_crate_label(c)
-        for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', pcl.blank_comments(base_gn))
+        for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', clean_base)
         for c in (_canon_dep_label(raw, pkg_rel),)
         if c
     }
-    bz_norms = {_norm_vendor_crate_label(c) for c in bz_canon}
     if not (bz_norms <= base_norms):
-        return False
-    gn_path = os.path.join(wdir, pkg_rel, "BUILD.gn")
+        for raw_imp in re.findall(r'\bimport\(\s*"([^"$]+)"\s*\)', clean_base):
+            gni_txt, gni_dir = _read_imported_gni_text(wdir, pkg_rel, raw_imp, base_rev)
+            if not gni_txt:
+                continue
+            for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', pcl.blank_comments(gni_txt)):
+                for ctx_dir in (pkg_rel, gni_dir):
+                    c = _canon_dep_label(raw, ctx_dir)
+                    if c:
+                        base_norms.add(_norm_vendor_crate_label(c))
+        if not (bz_norms <= base_norms):
+            return False
+    gn_path = _resolve_pkg_gn_path(wdir, pkg_rel)
     if os.path.isfile(gn_path):
         try:
             with open(gn_path, encoding="utf-8") as gf:
@@ -1024,9 +1638,19 @@ def _is_conditional_select_dep_false_positive(wdir, pkg_rel, base_rev, bz_canon)
             cur_gn = ""
         if pcl.has_sentinel(cur_gn):
             _, below = pcl.split_sentinel(cur_gn)
+            t_blocks = (
+                [gt for gt in pcl.extract_gn_targets(below) if gt["name"] == tname]
+                if tname
+                else []
+            )
+            scan_text = (
+                "\n".join(gt["clean_body"] for gt in t_blocks)
+                if t_blocks
+                else pcl.blank_comments(below)
+            )
             below_norms = {
                 _norm_vendor_crate_label(c)
-                for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', pcl.blank_comments(below))
+                for raw in re.findall(r'"((?:[^"\\]|\\.)*)"', scan_text)
                 for c in (_canon_dep_label(raw, pkg_rel),)
                 if c
             }
@@ -1113,9 +1737,604 @@ def _is_cross_lang_rust_dep_on_non_rust_target(wdir, rel_bz, tname, gn_canon, ba
     return True
 
 
-# Check whether dep_alignment WARNING is a verified label-normalization, pure GN
+# Expand GN `foreach(loop_var, list_var)` and local/imported `.gni` string/list variable
+# interpolations (`$var` / `${var}`) in unmatched GN dependency labels from base `BUILD.gn`.
+def _expand_gn_foreach_or_var_dep_items(
+    gn_items, wdir, pkg_rel, base_rev="", tname=""
+):
+    if not gn_items or not any("$" in s for s in gn_items):
+        return gn_items, False
+    base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+    return pcl.expand_gn_foreach_or_var_dep_items(
+        gn_items,
+        wdir,
+        pkg_rel,
+        base_rev=base_rev,
+        tname=tname,
+        base_gn_text=base_gn or None,
+    )
+
+
+RUST_TARGET_RULES_OMITTING_UNUSED_CC = {
+    "ffx_plugin",
+    "ffx_tool",
+    "host_rustc_test",
+    "idk_ffx_tool",
+    "idk_rustc_binary_host_tool",
+    "rust_binary",
+    "rust_library",
+    "rust_proc_macro",
+    "rust_test",
+    "rustc_binary",
+    "rustc_binary_host_tool",
+    "rustc_library",
+    "rustc_proc_macro",
+    "rustc_test",
+}
+
+CC_DEP_GN_TEMPLATES = {
+    "cc_library",
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "idk_cc_shared_library",
+    "idk_cc_source_library",
+    "idk_cc_static_library",
+    "library_headers",
+    "loadable_module",
+    "sdk_shared_library",
+    "sdk_source_set",
+    "sdk_static_library",
+    "shared_library",
+    "source_set",
+    "static_library",
+    "zircon_library",
+    "zx_library",
+}
+
+CC_DEP_BAZEL_RULES = {
+    "cc_library",
+    "cc_shared_library_zx",
+    "fx_cc_library",
+    "fx_cc_library_headers",
+    "idk_cc_shared_library",
+    "idk_cc_shared_library_zx",
+    "idk_cc_source_library",
+    "idk_cc_source_library_zx",
+    "idk_cc_static_library",
+    "idk_cc_static_library_zx",
+}
+
+
+# Extract (template_name, body_text) for GN target definitions matching target_name.
+def _gn_target_blocks_for_name(gn_text, target_name):
+    if not gn_text:
+        return []
+    clean = re.sub(
+        r'("(?:\\.|[^"\\])*")|#[^\n]*',
+        lambda m: m.group(1) or (" " * len(m.group(0))),
+        gn_text,
+    )
+    pat = re.compile(
+        r'(?m)^\s*([A-Za-z_]\w*)\(\s*"' + re.escape(target_name) + r'"\s*\)\s*\{'
+    )
+    blocks = []
+    for m in pat.finditer(clean):
+        idx, depth, in_str = m.end(), 1, False
+        while idx < len(clean) and depth > 0:
+            ch = clean[idx]
+            if in_str:
+                if ch == "\\":
+                    idx += 2
+                    continue
+                in_str = ch != '"'
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        blocks.append((m.group(1), clean[m.end() : max(m.end(), idx - 1)]))
+    return blocks
+
+
+# Check whether any .rs source file in pkg_rel declares extern FFI blocks or #[link].
+def _pkg_rust_sources_declare_ffi(wdir, pkg_rel):
+    pkg_full = os.path.join(wdir, pkg_rel) if pkg_rel else wdir
+    if not os.path.isdir(pkg_full):
+        return True
+    found_rs = False
+    ffi_re = re.compile(r'\bextern\s+"(?:C|system|cdecl|efiapi)"|#\s*\[\s*link\b')
+    for root, _, files in os.walk(pkg_full):
+        rel_root = os.path.relpath(root, pkg_full)
+        if rel_root != "." and os.path.isfile(os.path.join(root, "BUILD.bazel")):
+            continue
+        for fname in files:
+            if not fname.endswith(".rs"):
+                continue
+            found_rs = True
+            try:
+                with open(os.path.join(root, fname), encoding="utf-8") as rf:
+                    rs_txt = rf.read()
+            except OSError:
+                return True
+            if ffi_re.search(rs_txt):
+                return True
+    return not found_rs
+
+
+# Check whether canon_lbl resolves exclusively to C/C++ library/header targets
+# (directly or via pure GN forwarding groups) without linker-flag side effects.
+def _gn_label_resolves_to_non_rust_cc(wdir, canon_lbl, base_rev="", depth=0):
+    if depth > 4 or not canon_lbl or not canon_lbl.startswith("//"):
+        return False
+    if _is_bazel_rust_crate_target(wdir, canon_lbl):
+        return False
+    dep_pkg, _, dep_name = canon_lbl[2:].partition(":")
+    if not dep_pkg or not dep_name:
+        return False
+    b_rule = ""
+    bz_path = os.path.join(wdir, dep_pkg, "BUILD.bazel")
+    if os.path.isfile(bz_path):
+        try:
+            with open(bz_path, encoding="utf-8") as bf:
+                dep_bz = bf.read()
+            for bt in pcl.extract_bazel_targets(dep_bz, filename=bz_path):
+                if bt["name"] == dep_name:
+                    b_rule = bt["rule"]
+                    break
+        except OSError:
+            b_rule = ""
+    gn_path = _resolve_pkg_gn_path(wdir, dep_pkg)
+    gn_text = ""
+    if os.path.isfile(gn_path):
+        try:
+            with open(gn_path, encoding="utf-8") as gf:
+                gn_text = gf.read()
+        except OSError:
+            gn_text = ""
+    if not gn_text:
+        gn_text = _read_dep_pkg_gn(wdir, dep_pkg, base_rev)
+    blocks = _gn_target_blocks_for_name(gn_text, dep_name)
+    if not blocks:
+        return b_rule in CC_DEP_BAZEL_RULES
+    for tmpl, body in blocks:
+        if re.search(
+            r"(?<![\w.])(?:ldflags|libs|rustflags|all_dependent_configs)\s*\+?=",
+            body,
+        ):
+            return False
+        if tmpl in CC_DEP_GN_TEMPLATES:
+            continue
+        if tmpl == "group":
+            sub_deps = []
+            for dm in re.finditer(
+                r"(?<![\w.])(?:public_deps|deps)\s*\+?=\s*\[([^\]]*)\]", body
+            ):
+                sub_deps.extend(re.findall(r'"([^"$]+)"', dm.group(1)))
+            if not sub_deps:
+                return False
+            for raw_sub in sub_deps:
+                sub_canon = _canon_dep_label(raw_sub, dep_pkg)
+                if not sub_canon or not _gn_label_resolves_to_non_rust_cc(
+                    wdir, sub_canon, base_rev, depth + 1
+                ):
+                    return False
+            continue
+        return False
+    return True
+
+
+# Check whether an unmatched GN dependency on a pure-Rust target is an unused C/C++
+# library/header dependency pruned during migration (and synced out of BUILD.gn).
+def _is_unused_cc_dep_on_rust_target(
+    wdir, rel_bz, pkg_rel, tname, gn_canon, base_rev=""
+):
+    if not wdir or not gn_canon:
+        return False
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return False
+    t_bt = None
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] == tname:
+            t_bt = bt
+            break
+    if (
+        not t_bt
+        or t_bt["rule"] not in RUST_TARGET_RULES_OMITTING_UNUSED_CC
+        or "non_rust_deps" in t_bt.get("attrs", ())
+    ):
+        return False
+    gn_path = _resolve_pkg_gn_path(wdir, pkg_rel)
+    if os.path.isfile(gn_path):
+        try:
+            with open(gn_path, encoding="utf-8") as gf:
+                gn_text = gf.read()
+        except OSError:
+            return False
+        has_sent = pcl.has_sentinel(gn_text)
+        pre_gn = (
+            gn_text.split("## BAZEL2GN SENTINEL", 1)[0] if has_sent else gn_text
+        )
+        pre_targets = pcl.extract_gn_targets(pre_gn)
+        if any(
+            gt["name"] == tname
+            and gt["tmpl"] not in ("bazel_host_tool", "bazel_ffx_tool", "group")
+            for gt in pre_targets
+        ):
+            return False
+        if not has_sent and not (
+            t_bt["rule"]
+            in (
+                "ffx_tool",
+                "idk_ffx_tool",
+                "idk_rustc_binary_host_tool",
+                "rustc_binary_host_tool",
+            )
+            and any(
+                gt["tmpl"] in ("bazel_host_tool", "bazel_ffx_tool")
+                for gt in pre_targets
+            )
+        ):
+            return False
+    if _pkg_rust_sources_declare_ffi(wdir, pkg_rel):
+        return False
+    return all(
+        _gn_label_resolves_to_non_rust_cc(wdir, g_lbl, base_rev)
+        for g_lbl in gn_canon
+    )
+
+
+# Collect canonical `aspect_hints` labels on Bazel target `tname` (such as
+# `expect_includes` targets synced to GN `deps` below `## BAZEL2GN SENTINEL`).
+def _collect_bazel_target_aspect_hints(wdir, rel_bz, tname, pkg_rel):
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return set()
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return set()
+    var_table = _parse_bazel_var_table(bz_text, filename=rel_bz)
+    hints = set()
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] != tname:
+            continue
+        raw_hints = pcl._extract_ast_strings(
+            bt.get("keywords", {}).get("aspect_hints"), var_table
+        )
+        for raw in raw_hints:
+            c = _canon_dep_label(raw, pkg_rel)
+            if c:
+                hints.add(_norm_vendor_crate_label(c))
+    return hints
+
+
+GN_CODE_DEP_ATTRS = (
+    "deps",
+    "public_deps",
+    "proc_macro_deps",
+    "non_rust_deps",
+    "link_deps",
+    "data_deps",
+    "non_test_deps",
+    "args_deps",
+    "library_deps",
+    "libraries",
+)
+GN_FORWARD_VARS_RE = re.compile(
+    r'(?<![\w.])forward_variables_from\(\s*([A-Za-z_]\w*)\s*,\s*'
+    r'("\*"|\[[^\]]*\])\s*(?:,\s*(\[[^\]]*\]))?\s*\)'
+)
+
+
+# Parse a GN `[...]` or `+`-joined list variable expression starting at `body[start_idx]`.
+def _parse_gn_list_expr(body, start_idx, gn_vars):
+    items, idx, n = [], start_idx, len(body)
+    while idx < n:
+        while idx < n and body[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        if body[idx] == "[":
+            end_b = pcl.find_closing_delim(body, idx, "[", "]")
+            items.extend(re.findall(r'"((?:[^"\\]|\\.)*)"', body[idx + 1 : end_b]))
+            idx = end_b + 1
+        else:
+            id_m = re.match(r"[A-Za-z_]\w*", body[idx:])
+            if not id_m:
+                break
+            items.extend(gn_vars.get(id_m.group(0), ()))
+            idx += id_m.end()
+        while idx < n and body[idx].isspace():
+            idx += 1
+        if idx < n and body[idx] == "+":
+            idx += 1
+        else:
+            break
+    return items
+
+
+# Extract file-level GN list variables and scope literals outside target blocks.
+def _extract_gn_scope_and_var_tables(gn_text):
+    code = pcl.blank_comments(gn_text)
+    gt_all = pcl.extract_gn_targets(gn_text)
+    spans = [(gt["start"], gt["end"]) for gt in gt_all]
+    gn_vars = {}
+    for vm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*(\+?=)\s*\[", code):
+        if any(ts <= vm.start() < te for ts, te in spans):
+            continue
+        b_open = vm.end() - 1
+        b_close = pcl.find_closing_delim(code, b_open, "[", "]")
+        vals = re.findall(r'"((?:[^"\\]|\\.)*)"', code[b_open + 1 : b_close])
+        if vm.group(2) == "+=" and vm.group(1) in gn_vars:
+            gn_vars[vm.group(1)].extend(vals)
+        else:
+            gn_vars[vm.group(1)] = vals
+    gn_scopes = {}
+    for sm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*=\s*\{", code):
+        if any(ts <= sm.start() < te for ts, te in spans):
+            continue
+        b_open = sm.end() - 1
+        b_close = pcl.find_closing_delim(code, b_open, "{", "}")
+        gn_scopes[sm.group(1)] = code[b_open + 1 : b_close]
+    return gt_all, gn_vars, gn_scopes
+
+
+# Collect GN code dep lists from `body`, expanding `forward_variables_from(<scope>, ...)`.
+def _collect_gn_body_code_deps(body, gn_vars, gn_scopes, seen=()):
+    res = {}
+    if gn_scopes and len(seen) < 5:
+        for fm in GN_FORWARD_VARS_RE.finditer(body):
+            sname = fm.group(1)
+            if sname in seen or sname not in gn_scopes:
+                continue
+            wanted = (
+                None
+                if fm.group(2) == '"*"'
+                else set(re.findall(r'"((?:[^"\\]|\\.)*)"', fm.group(2)))
+            )
+            excluded = set(re.findall(r'"((?:[^"\\]|\\.)*)"', fm.group(3) or ""))
+            sub_res = _collect_gn_body_code_deps(
+                gn_scopes[sname], gn_vars, gn_scopes, seen + (sname,)
+            )
+            for attr, items in sub_res.items():
+                if attr in excluded or (wanted is not None and attr not in wanted):
+                    continue
+                res.setdefault(attr, []).extend(items)
+    attr_alt = "|".join(GN_CODE_DEP_ATTRS)
+    for m in re.finditer(rf"(?<![\w.])({attr_alt})\s*\+?=\s*", body):
+        res.setdefault(m.group(1), []).extend(
+            _parse_gn_list_expr(body, m.end(), gn_vars)
+        )
+    return res
+
+
+# Collect canonical effective GN code dependencies of target `tname` at `base_rev`.
+def _collect_base_gn_target_code_deps(wdir, pkg_rel, base_rev, tname):
+    base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+    if not base_gn:
+        return []
+    gt_all, gn_vars, gn_scopes = _extract_gn_scope_and_var_tables(base_gn)
+    t_blocks = [gt for gt in gt_all if gt["name"] == tname]
+    if not t_blocks:
+        return []
+    canon_set = set()
+    attr_alt = "|".join(GN_CODE_DEP_ATTRS)
+    for gt in t_blocks:
+        body = gt["clean_body"]
+        by_attr = _collect_gn_body_code_deps(body, gn_vars, gn_scopes)
+        flat = list(body)
+        i, n, in_s = 0, len(body), False
+        while i < n:
+            ch = body[i]
+            if in_s:
+                if ch == "\\":
+                    i += 2
+                    continue
+                in_s = ch != '"'
+            elif ch == '"':
+                in_s = True
+            elif ch == "{":
+                end_b = pcl.find_closing_delim(body, i, "{", "}")
+                for k in range(i, min(n, end_b + 1)):
+                    flat[k] = " "
+                i = end_b + 1
+                continue
+            i += 1
+        flat_str = "".join(flat)
+        rem_by_attr = {}
+        for rm in re.finditer(rf"(?<![\w.])({attr_alt})\s*-=\s*", flat_str):
+            rem_by_attr.setdefault(rm.group(1), set()).update(
+                c
+                for s in _parse_gn_list_expr(flat_str, rm.end(), gn_vars)
+                for c in (_canon_dep_label(s, pkg_rel),)
+                if c
+            )
+        for attr, items in by_attr.items():
+            rem_set = rem_by_attr.get(attr, set())
+            for raw in items:
+                c = _canon_dep_label(raw, pkg_rel)
+                if c and c not in rem_set:
+                    canon_set.add(c)
+    return sorted(canon_set)
+
+
+# Check whether dep_alignment WARNING is caused by `forward_variables_from(...)` or
+# file-level GN list variables combined with pure GN forwarding-group expansions.
+def _is_forwarded_gn_scope_dep_false_positive(
+    wdir, rel_bz, pkg_rel, base_rev, tname, unmatched_gn_canon, unmatched_bz_canon
+):
+    if not wdir or not tname:
+        return False
+    base_gn_canon = _collect_base_gn_target_code_deps(wdir, pkg_rel, base_rev, tname)
+    if not base_gn_canon:
+        return False
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return False
+    bz_matches = [
+        bt
+        for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz)
+        if bt["name"] == tname
+    ]
+    if not bz_matches:
+        return False
+    if not any(bt.get("has_bazel2gn_skip") for bt in bz_matches):
+        gn_path = _resolve_pkg_gn_path(wdir, pkg_rel)
+        if os.path.isfile(gn_path):
+            try:
+                with open(gn_path, encoding="utf-8") as gf:
+                    cur_gn = gf.read()
+            except OSError:
+                cur_gn = ""
+            if pcl.has_sentinel(cur_gn):
+                _, below = pcl.split_sentinel(cur_gn)
+                if not any(
+                    gt["name"] == tname for gt in pcl.extract_gn_targets(below)
+                ):
+                    return False
+    existing_bz, overwrites, raw_attr_deps = _collect_bazel_target_dep_context(
+        wdir, rel_bz, tname, pkg_rel
+    )
+    aspect_hint_deps = _collect_bazel_target_aspect_hints(
+        wdir, rel_bz, tname, pkg_rel
+    )
+    bz_norm_set = {_norm_vendor_crate_label(c) for c in unmatched_bz_canon}
+    stop_set = bz_norm_set | existing_bz | aspect_hint_deps | raw_attr_deps
+    if not stop_set:
+        return False
+    base_norm_set = {_norm_vendor_crate_label(c) for c in base_gn_canon}
+    if unmatched_gn_canon and not (
+        {_norm_vendor_crate_label(c) for c in unmatched_gn_canon} <= base_norm_set
+    ):
+        return False
+    expanded_gn = set()
+    for g_lbl in base_gn_canon:
+        g_norm = _norm_vendor_crate_label(g_lbl)
+        if g_norm in stop_set:
+            expanded_gn.add(g_norm)
+        elif g_norm in overwrites and (overwrites[g_norm] & stop_set):
+            expanded_gn.update(overwrites[g_norm] & stop_set)
+        else:
+            exp = _expand_pure_gn_forwarding_group(g_lbl, wdir, base_rev, stop_set)
+            if exp:
+                expanded_gn.update(exp)
+            elif _is_cross_lang_rust_dep_on_non_rust_target(
+                wdir, rel_bz, tname, [g_lbl], base_rev
+            ) or _is_unused_cc_dep_on_rust_target(
+                wdir, rel_bz, pkg_rel, tname, [g_lbl], base_rev
+            ):
+                continue
+            else:
+                return False
+    return expanded_gn <= stop_set and bz_norm_set <= expanded_gn
+
+
+
+# Collect canonical GN sibling labels bundled into an external Bazel repository target
+# when third_party_target_map.json lists sibling @repo//:sub -> //pkg:sub entries whose
+# target names do not exist separately in the repository's BUILD.bazel (e.g. GoogleMock
+# compiled directly into @com_google_googletest//:gtest and :gtest_main).
+def _bundled_ext_repo_gn_deps(wdir, bz_items):
+    bundled = set()
+    if not wdir or not bz_items:
+        return bundled
+    tp_map = _load_third_party_target_map(wdir)
+    if not tp_map:
+        return bundled
+    for raw in bz_items:
+        lbl = raw.strip().strip('"').strip("'")
+        if lbl.startswith("@@"):
+            lbl = lbl[1:]
+        if not lbl.startswith("@") or lbl.startswith("@//") or "//:" not in lbl:
+            continue
+        mapped = tp_map.get(lbl)
+        if not mapped or not mapped.startswith("//"):
+            continue
+        repo_prefix, bz_tname = lbl.split("//:", 1)
+        gn_pkg = mapped[2:].split(":", 1)[0].strip("/")
+        repo_bz_text = ""
+        for cand_rel in (f"{gn_pkg}/src/BUILD.bazel", f"{gn_pkg}/BUILD.bazel"):
+            cand_path = os.path.join(wdir, cand_rel)
+            if os.path.isfile(cand_path):
+                try:
+                    with open(cand_path, encoding="utf-8") as rf:
+                        repo_bz_text = rf.read()
+                    break
+                except OSError:
+                    pass
+        if not repo_bz_text:
+            continue
+        defined_names = {
+            bt["name"]
+            for bt in pcl.extract_bazel_targets(repo_bz_text, filename="BUILD.bazel")
+        }
+        if bz_tname not in defined_names:
+            continue
+        is_main = bz_tname.endswith("_main")
+        for other_bz, other_gn in tp_map.items():
+            if not other_bz.startswith(repo_prefix + "//:"):
+                continue
+            other_tname = other_bz.split("//:", 1)[1]
+            if other_tname in defined_names or (other_tname.endswith("_main") != is_main):
+                continue
+            c = _canon_dep_label(other_gn, gn_pkg)
+            if c and c.startswith(f"//{gn_pkg}:"):
+                bundled.add(_norm_vendor_crate_label(c))
+    return bundled
+
+
+# Check whether unmatched GN/Bazel googletest/googlemock labels are equivalent because
+# @com_google_googletest//:gtest bundles gtest + gmock and :gtest_main bundles
+# gtest_main + gmock_main (with optional # @bazel2gn:raw_attribute: in dual builds).
+def _is_bundled_googletest_dep_match(
+    gn_norm_set, bz_norm_set, existing_bz, raw_attr_deps
+):
+    if not gn_norm_set:
+        return False
+    gtest_lbl = "//third_party/googletest:gtest"
+    gmock_lbl = "//third_party/googletest:gmock"
+    gtest_main_lbl = "//third_party/googletest:gtest_main"
+    gmock_main_lbl = "//third_party/googletest:gmock_main"
+    gtest_pair = {gtest_lbl, gmock_lbl}
+    main_pair = {gtest_main_lbl, gmock_main_lbl}
+    all_bz = bz_norm_set | existing_bz
+    covered_bz = set()
+    bundled_gn = set()
+    if gtest_lbl in all_bz and (
+        gtest_lbl not in bz_norm_set or bool(gn_norm_set & gtest_pair)
+    ):
+        covered_bz.add(gtest_lbl)
+        bundled_gn.update(gtest_pair)
+    if gtest_main_lbl in all_bz and (
+        gtest_main_lbl not in bz_norm_set or bool(gn_norm_set & main_pair)
+    ):
+        covered_bz.add(gtest_main_lbl)
+        bundled_gn.update(gtest_pair | main_pair)
+    if not (gn_norm_set & {gmock_lbl, gmock_main_lbl}):
+        return False
+    if not (bz_norm_set <= (covered_bz | gn_norm_set)):
+        return False
+    allowed_gn = bundled_gn | bz_norm_set | existing_bz | raw_attr_deps
+    return gn_norm_set <= allowed_gn
+
+
 # Check whether dep_alignment WARNING is a verified label-normalization, pure GN
 # forwarding-group expansion, conditional select(), Python library_deps/libraries rename,
+# unused C/C++ dep on a pure Rust target, bundled third_party repo target,
 # @bazel2gn:path_overwrite, or @bazel2gn:raw_attribute false positive.
 def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
     """Returns (target_name, kind) when unmatched GN/Bazel dep lists are equivalent."""
@@ -1133,10 +2352,22 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
         bz_items = [s.strip() for s in m_bz_only.group(2).split(",") if s.strip()]
         bz_canon = [_canon_dep_label(s, pkg_rel) for s in bz_items]
         if (
+            wdir
+            and pkg_rel
+            and bz_canon == [f"//{pkg_rel}:{tname}_args"]
+            and any(
+                gt["name"] == tname and gt["tmpl"] == "ffx_plugin"
+                for gt in pcl.extract_gn_targets(
+                    _read_base_pkg_gn(wdir, pkg_rel, base_rev)
+                )
+            )
+        ):
+            return (tname, "decomposed_ffx_plugin_args")
+        if (
             bz_canon
             and None not in bz_canon
             and _is_conditional_select_dep_false_positive(
-                wdir, pkg_rel, base_rev, bz_canon
+                wdir, pkg_rel, base_rev, bz_canon, rel_bz=rel_bz, tname=tname
             )
         ):
             return (tname, "conditional_select")
@@ -1156,29 +2387,77 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
             py_gn_canon = [_canon_dep_label(s, pkg_rel) for s in py_gn_items]
             if py_gn_canon and None not in py_gn_canon and set(py_gn_canon) == set(bz_canon):
                 return (tname, "slash_or_shorthand")
+            if _is_forwarded_gn_scope_dep_false_positive(
+                wdir, rel_bz, pkg_rel, base_rev, tname, [], bz_canon
+            ):
+                return (tname, "forwarded_gn_scope")
         return None
     m = DEP_ALIGN_UNMATCHED_RE.match(finding.get("message", ""))
     if not m:
         return None
     tname = m.group(1)
-    gn_items = [s.strip() for s in m.group(2).split(",") if s.strip()]
+    raw_gn_items = [s.strip() for s in m.group(2).split(",") if s.strip()]
     bz_items = [s.strip() for s in (m.group(3) or "").split(",") if s.strip()]
+    gn_items, expanded_gn_vars = _expand_gn_foreach_or_var_dep_items(
+        raw_gn_items, wdir, pkg_rel, base_rev, tname
+    )
     gn_canon = [_canon_dep_label(s, pkg_rel) for s in gn_items]
     bz_canon = [_canon_dep_label(s, pkg_rel) for s in bz_items]
     if None in gn_canon or None in bz_canon:
         return None
-    if gn_canon and bz_canon and set(gn_canon) == set(bz_canon):
+    if gn_canon and bz_canon and (
+        set(gn_canon) == set(bz_canon)
+        or (
+            expanded_gn_vars
+            and {_norm_vendor_crate_label(c) for c in gn_canon}
+            == {_norm_vendor_crate_label(c) for c in bz_canon}
+        )
+    ):
         if any(s.startswith("@") and not s.startswith("@//") for s in bz_items):
             return (tname, "third_party_ext_repo")
+        if expanded_gn_vars:
+            return (tname, "gn_foreach_expansion")
         return (tname, "slash_or_shorthand")
     if not wdir:
         return None
     existing_bz, overwrites, raw_attr_deps = _collect_bazel_target_dep_context(
         wdir, rel_bz, tname, pkg_rel
     )
+    aspect_hint_deps = _collect_bazel_target_aspect_hints(
+        wdir, rel_bz, tname, pkg_rel
+    )
+    existing_bz = existing_bz | aspect_hint_deps
+    zx_pairs = _collect_zx_macro_rewritten_dep_pairs(wdir, rel_bz, tname, pkg_rel)
+    zx_rewritten_deps = {mc for _, mc in zx_pairs}
     gn_norm_set = {_norm_vendor_crate_label(c) for c in gn_canon}
-    if not bz_canon and gn_canon and raw_attr_deps and gn_norm_set <= (
-        raw_attr_deps | existing_bz
+    bz_norm_set = {_norm_vendor_crate_label(c) for c in bz_canon}
+    zx_sources_for_gn = {src for src, mc in zx_pairs if mc in gn_norm_set}
+    if (
+        not bz_canon
+        and gn_canon
+        and (gn_norm_set & aspect_hint_deps)
+        and gn_norm_set <= (aspect_hint_deps | existing_bz | raw_attr_deps)
+    ):
+        return (tname, "aspect_hints")
+    if (
+        gn_canon
+        and zx_rewritten_deps
+        and bz_norm_set <= (gn_norm_set | zx_sources_for_gn)
+        and bool(gn_norm_set & zx_rewritten_deps)
+        and gn_norm_set
+        <= (bz_norm_set | existing_bz | raw_attr_deps | zx_rewritten_deps)
+    ):
+        return (tname, "zx_headers_rewrite")
+    if _is_bundled_googletest_dep_match(
+        gn_norm_set, bz_norm_set, existing_bz, raw_attr_deps
+    ):
+        return (tname, "bundled_third_party_ext_repo")
+    if (
+        gn_canon
+        and raw_attr_deps
+        and bz_norm_set <= gn_norm_set
+        and gn_norm_set <= (bz_norm_set | raw_attr_deps | existing_bz)
+        and (not bz_canon or bool(gn_norm_set & raw_attr_deps))
     ):
         return (tname, "raw_attribute")
     if _is_sentinel_synced_go_target_in_wdir(wdir, rel_bz, pkg_rel, tname):
@@ -1187,11 +2466,23 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
         wdir, rel_bz, tname, gn_canon, base_rev
     ):
         return (tname, "cross_lang_rust_dep")
-    if not gn_canon or not bz_canon:
+    if not bz_canon and _is_unused_cc_dep_on_rust_target(
+        wdir, rel_bz, pkg_rel, tname, gn_canon, base_rev
+    ):
+        return (tname, "unused_cc_dep_on_rust_target")
+    if not gn_canon:
         return None
-    bz_norm_set = {_norm_vendor_crate_label(c) for c in bz_canon}
+    if not os.path.isfile(os.path.join(wdir, pkg_rel, "BUILD.gn")):
+        bundled_gn = _bundled_ext_repo_gn_deps(wdir, bz_items)
+        if (
+            bundled_gn
+            and (gn_norm_set & bundled_gn)
+            and gn_norm_set <= (bz_norm_set | existing_bz | bundled_gn)
+        ):
+            return (tname, "third_party_ext_repo")
     stop_set = bz_norm_set | existing_bz | raw_attr_deps
     expanded_gn = set()
+    all_expanded = True
     for g_lbl in gn_canon:
         g_norm = _norm_vendor_crate_label(g_lbl)
         if g_norm in stop_set:
@@ -1201,10 +2492,15 @@ def is_verified_dep_alignment_false_positive(finding, wdir="", base_rev=""):
         else:
             exp = _expand_pure_gn_forwarding_group(g_lbl, wdir, base_rev, stop_set)
             if not exp:
-                return None
+                all_expanded = False
+                break
             expanded_gn.update(exp)
-    if expanded_gn <= stop_set and bz_norm_set <= expanded_gn:
-        return (tname, "forwarding_group")
+    if all_expanded and expanded_gn <= stop_set and bz_norm_set <= expanded_gn:
+        return (tname, "gn_foreach_expansion" if expanded_gn_vars else "forwarding_group")
+    if _is_forwarded_gn_scope_dep_false_positive(
+        wdir, rel_bz, pkg_rel, base_rev, tname, gn_canon, bz_canon
+    ):
+        return (tname, "forwarded_gn_scope")
     return None
 
 
@@ -1300,6 +2596,66 @@ def _collect_unit_test_bazel_context(wdir, rel_bz, lib_name, test_name, pkg_rel)
     overwrites = {}
     lines = bz_text.splitlines()
     ow_re = re.compile(r'"([^"]+)"\s*,?\s*#\s*@bazel2gn:path_overwrite:(\S+)')
+    def _load_pkg_bz(p_rel):
+        if p_rel == pkg_rel:
+            return by_name, var_table
+        p_path = os.path.join(wdir, p_rel, "BUILD.bazel")
+        if not os.path.isfile(p_path):
+            return {}, {}
+        try:
+            with open(p_path, encoding="utf-8") as pf:
+                p_txt = pf.read()
+        except OSError:
+            return {}, {}
+        p_vt = _parse_bazel_var_table(p_txt, filename=p_path)
+        p_by_name = {
+            t["name"]: t for t in pcl.extract_bazel_targets(p_txt, filename=p_path)
+        }
+        return p_by_name, p_vt
+
+    def _add_crate_owner_deps(raw_crate_lbl):
+        cur_canon = _canon_dep_label(raw_crate_lbl, pkg_rel)
+        for _ in range(4):
+            if not cur_canon or not cur_canon.startswith("//"):
+                return
+            c_pkg, _, c_name = cur_canon[2:].partition(":")
+            c_pkg = c_pkg.strip("/")
+            if not c_pkg or not c_name or c_pkg.startswith("third_party/"):
+                return
+            code_deps.add(_norm_vendor_crate_label(cur_canon))
+            c_by_name, c_vt = _load_pkg_bz(c_pkg)
+            c_bt = c_by_name.get(c_name)
+            c_attrs = BAZEL_CODE_DEP_ATTRS
+            if c_bt is None:
+                if c_name.endswith("_args") and len(c_name) > 5:
+                    c_bt = c_by_name.get(c_name[:-5])
+                    c_attrs = ("args_deps", "plugin_deps")
+                elif c_name.endswith("_sub_command") and len(c_name) > 12:
+                    c_bt = c_by_name.get(c_name[:-12])
+                    c_attrs = ("plugin_deps", "args_deps")
+                elif c_name.endswith("_suite") and len(c_name) > 6:
+                    c_bt = c_by_name.get(c_name[:-6])
+            if c_bt is None:
+                return
+            c_kws = c_bt.get("keywords", {})
+            if c_bt.get("rule") == "alias":
+                acts = pcl._extract_ast_strings(c_kws.get("actual"), c_vt)
+                if not acts:
+                    return
+                cur_canon = _canon_dep_label(acts[0], c_pkg)
+                continue
+            for attr in c_attrs:
+                for raw in pcl._extract_ast_strings(c_kws.get(attr), c_vt):
+                    dc = _canon_dep_label(raw, c_pkg)
+                    if dc:
+                        code_deps.add(_norm_vendor_crate_label(dc))
+            for attr in ("compile_data", "test_data", "test_compile_data"):
+                for raw in pcl._extract_ast_strings(c_kws.get(attr), c_vt):
+                    dc = _canon_dep_label(raw, c_pkg)
+                    if dc:
+                        data_deps.add(_norm_vendor_crate_label(dc))
+            return
+
     for t_nm in matched_names:
         bt = by_name[t_nm]
         kws = bt.get("keywords", {})
@@ -1308,6 +2664,8 @@ def _collect_unit_test_bazel_context(wdir, rel_bz, lib_name, test_name, pkg_rel)
                 c = _canon_dep_label(raw, pkg_rel)
                 if c:
                     code_deps.add(_norm_vendor_crate_label(c))
+        for raw_crate in pcl._extract_ast_strings(kws.get("crate"), var_table):
+            _add_crate_owner_deps(raw_crate)
         for attr in BAZEL_DATA_DEP_ATTRS:
             for raw in pcl._extract_ast_strings(kws.get(attr), var_table):
                 c = _canon_dep_label(raw, pkg_rel)
@@ -1350,6 +2708,8 @@ def _collect_unit_test_bazel_context(wdir, rel_bz, lib_name, test_name, pkg_rel)
             if c:
                 data_deps.add(_norm_vendor_crate_label(c))
         fmap = hkws.get("files_map")
+        if isinstance(fmap, ast.Name) and fmap.id in var_table:
+            fmap = var_table[fmap.id]
         if isinstance(fmap, ast.Dict):
             for vnode in fmap.values:
                 for raw in pcl._extract_ast_strings(vnode, var_table):
@@ -1452,11 +2812,27 @@ def _host_test_data_target_tokens(wdir, base_rev, canon_lbl):
                         kws.get("dest_dir"), var_table
                     ):
                         _add_test_data_dir_tokens(tokens, dd)
+                    fmap = kws.get("files_map")
+                    if isinstance(fmap, ast.Name) and fmap.id in var_table:
+                        fmap = var_table[fmap.id]
+                    if isinstance(fmap, ast.Dict):
+                        for knode in fmap.keys:
+                            for dkey in pcl._extract_ast_strings(knode, var_table):
+                                dclean = dkey.strip().strip("/")
+                                _add_test_data_dir_tokens(
+                                    tokens, os.path.dirname(dclean)
+                                )
+                                dbase = os.path.basename(dclean)
+                                if (
+                                    dbase
+                                    and dbase not in _GENERIC_TEST_DATA_SEGMENTS
+                                ):
+                                    tokens.add(dbase)
                     for src in pcl._extract_ast_strings(kws.get("srcs"), var_table):
                         base = os.path.basename(src.split(":", 1)[-1]).strip()
                         if base and not tokens:
                             tokens.add(base)
-    if not is_htd:
+    if not is_htd or not tokens:
         gn_text = _read_dep_pkg_gn(wdir, dep_pkg, base_rev)
         for gt in pcl.extract_gn_targets(gn_text):
             if gt["name"] == dep_name and gt["tmpl"] == "host_test_data":
@@ -1477,13 +2853,163 @@ def _host_test_data_target_tokens(wdir, base_rev, canon_lbl):
     return res
 
 
-# Check whether canon_lbl is a host_test_data target whose staged paths are unused in pkg_rel.
-def _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, canon_lbl):
+# Check whether canon_lbl is a host_test_data target whose staged paths are unused in pkg_rel
+# (both directly in pkg_rel sources and indirectly via helper functions in code_deps).
+def _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, canon_lbl, code_deps=()):
     tokens = _host_test_data_target_tokens(wdir, base_rev, canon_lbl)
     if not tokens:
         return False
     src_blob = _package_non_build_source_blob(wdir, pkg_rel)
-    return not any(tok in src_blob for tok in tokens)
+    if any(tok in src_blob for tok in tokens):
+        return False
+    dep_pkg, _, dep_name = canon_lbl[2:].partition(":")
+    dest_dirs = {}
+    bz_path = os.path.join(wdir, dep_pkg, "BUILD.bazel")
+    if os.path.isfile(bz_path):
+        try:
+            with open(bz_path, encoding="utf-8") as bf:
+                bz_text = bf.read()
+        except OSError:
+            bz_text = ""
+        if bz_text:
+            var_table = _parse_bazel_var_table(bz_text, filename=bz_path)
+            for bt in pcl.extract_bazel_targets(bz_text, filename=bz_path):
+                if bt["rule"] in ("host_test_data_files", "host_test_data_map"):
+                    dds = pcl._extract_ast_strings(
+                        bt.get("keywords", {}).get("dest_dir"), var_table
+                    )
+                    if dds:
+                        dest_dirs[bt["name"]] = dds[0].strip().strip("/")
+    dd = dest_dirs.get(dep_name, "")
+    parent = os.path.dirname(dd) if dd else ""
+    leaf = os.path.basename(dd) if dd else ""
+    sibling_leaves = (
+        {
+            os.path.basename(other_dd)
+            for other_dd in dest_dirs.values()
+            if other_dd
+            and os.path.dirname(other_dd) == parent
+            and os.path.basename(other_dd)
+        }
+        if parent
+        else set()
+    )
+    if len(sibling_leaves) < 2:
+        sibling_leaves = set()
+    direct_pkgs = []
+    hop2_by_pkg = {}
+    pkg_bz_cache = {}
+
+    def _get_pkg_bz_map(p_rel):
+        if p_rel in pkg_bz_cache:
+            return pkg_bz_cache[p_rel]
+        p_path = os.path.join(wdir, p_rel, "BUILD.bazel")
+        if not os.path.isfile(p_path):
+            pkg_bz_cache[p_rel] = ({}, {})
+            return pkg_bz_cache[p_rel]
+        try:
+            with open(p_path, encoding="utf-8") as pf:
+                p_txt = pf.read()
+        except OSError:
+            pkg_bz_cache[p_rel] = ({}, {})
+            return pkg_bz_cache[p_rel]
+        p_vt = _parse_bazel_var_table(p_txt, filename=p_path)
+        p_map = {
+            t["name"]: t for t in pcl.extract_bazel_targets(p_txt, filename=p_path)
+        }
+        pkg_bz_cache[p_rel] = (p_map, p_vt)
+        return pkg_bz_cache[p_rel]
+
+    dep_queue = [(cl, 0, None) for cl in (code_deps or ())]
+    seen_dep_lbls = set()
+    while dep_queue:
+        cur_lbl, hop, origin_dp = dep_queue.pop(0)
+        resolved_dp = ""
+        abt = None
+        p_vt = {}
+        valid = False
+        for _ in range(4):
+            if (
+                not cur_lbl
+                or (cur_lbl, hop, origin_dp) in seen_dep_lbls
+                or not cur_lbl.startswith("//")
+                or cur_lbl.startswith("//third_party/")
+            ):
+                break
+            seen_dep_lbls.add((cur_lbl, hop, origin_dp))
+            dp_raw, _, dn = cur_lbl[2:].partition(":")
+            dp = dp_raw.strip("/")
+            if not dp:
+                break
+            dn = dn or os.path.basename(dp)
+            if not dn:
+                break
+            p_map, cur_vt = _get_pkg_bz_map(dp)
+            cur_abt = p_map.get(dn)
+            if cur_abt is None:
+                for suf in ("_args", "_suite", "_sub_command", "_config"):
+                    if dn.endswith(suf) and len(dn) > len(suf):
+                        cur_abt = p_map.get(dn[: -len(suf)])
+                        if cur_abt is not None:
+                            break
+            if cur_abt and cur_abt.get("rule") == "alias":
+                acts = pcl._extract_ast_strings(
+                    cur_abt.get("keywords", {}).get("actual"), cur_vt
+                )
+                nxt = _canon_dep_label(acts[0], dp) if acts else ""
+                if nxt and nxt != cur_lbl:
+                    cur_lbl = nxt
+                    continue
+                break
+            resolved_dp = dp
+            abt = cur_abt
+            p_vt = cur_vt
+            valid = True
+            break
+        if not valid or not resolved_dp:
+            continue
+        if resolved_dp == pkg_rel:
+            if hop == 0 and abt:
+                akws = abt.get("keywords", {})
+                for dattr in ("deps", "args_deps", "plugin_deps", "proc_macro_deps"):
+                    for draw in pcl._extract_ast_strings(akws.get(dattr), p_vt):
+                        dlbl = _canon_dep_label(draw, resolved_dp)
+                        if dlbl:
+                            dep_queue.append((dlbl, 0, None))
+            continue
+        if hop == 0:
+            if resolved_dp not in hop2_by_pkg:
+                direct_pkgs.append(resolved_dp)
+                hop2_by_pkg[resolved_dp] = set()
+            if abt:
+                akws = abt.get("keywords", {})
+                for dattr in ("deps", "args_deps", "plugin_deps", "proc_macro_deps"):
+                    for draw in pcl._extract_ast_strings(akws.get(dattr), p_vt):
+                        dlbl = _canon_dep_label(draw, resolved_dp)
+                        if not dlbl:
+                            continue
+                        if (
+                            dlbl.startswith(f"//{resolved_dp}:")
+                            or dlbl == f"//{resolved_dp}"
+                        ):
+                            dep_queue.append((dlbl, 0, None))
+                        else:
+                            dep_queue.append((dlbl, 1, resolved_dp))
+        elif hop == 1 and origin_dp and resolved_dp != origin_dp:
+            hop2_by_pkg.setdefault(origin_dp, set()).add(resolved_dp)
+
+    caller_clean = pcl.strip_rust_comments(src_blob, blank_strings=False)
+    eff_leaf = leaf if (sibling_leaves and leaf in sibling_leaves) else None
+    other_leaves = (sibling_leaves - {leaf}) if eff_leaf else None
+    return not pcl.is_host_test_data_consumed_via_rust_deps(
+        wdir,
+        caller_clean,
+        direct_pkgs,
+        hop2_by_pkg,
+        tokens,
+        leaf=eff_leaf,
+        other_leaves=other_leaves,
+    )
 
 
 # Check whether test_name was an explicit standalone `rustc_test("<test_name>")` in base
@@ -1512,6 +3038,22 @@ def _is_explicit_gn_rustc_test_omitting_template_deps(
     return all(_norm_vendor_crate_label(g) not in test_body_norms for g in gn_canon)
 
 
+# Check whether `test_name` or `lib_name` in `rel_bz` is a Rust target/unit test.
+def _is_rust_unit_test_target(wdir, rel_bz, lib_name, test_name):
+    bz_path = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_path):
+        return False
+    try:
+        with open(bz_path, encoding="utf-8") as bf:
+            bz_text = bf.read()
+    except OSError:
+        return False
+    for bt in pcl.extract_bazel_targets(bz_text, filename=rel_bz):
+        if bt["name"] in (test_name, lib_name) and bt["rule"] in RUST_UNIT_TEST_RULES:
+            return True
+    return False
+
+
 # Check whether canon_lbl is a non-crate GN package/component/resource target that
 # cannot be added to Bazel rustc_test(deps = [...]).
 def _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, canon_lbl):
@@ -1537,10 +3079,43 @@ def _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, canon_lbl):
     return False
 
 
+# Check whether canon_lbl is a non-crate GN/Bazel binary or host-tool target (which
+# provides no CrateInfo for Bazel rustc_test / host_rustc_test deps).
+def _is_non_crate_gn_binary_target(wdir, base_rev, canon_lbl):
+    if not canon_lbl or not canon_lbl.startswith("//") or ":" not in canon_lbl or not wdir:
+        return False
+    dep_pkg, dep_name = canon_lbl[2:].split(":", 1)
+    if not dep_pkg or not dep_name or _is_bazel_rust_crate_target(wdir, canon_lbl):
+        return False
+    gn_text = _read_dep_pkg_gn(wdir, dep_pkg, base_rev)
+    for gt in pcl.extract_gn_targets(gn_text):
+        if gt["name"] == dep_name and gt["tmpl"] in NON_CRATE_GN_BINARY_TEMPLATES:
+            return True
+        if (
+            dep_name.endswith("_host_tool")
+            and gt["name"] == dep_name[: -len("_host_tool")]
+            and gt["tmpl"] == "ffx_tool"
+        ):
+            return True
+    bz_path = os.path.join(wdir, dep_pkg, "BUILD.bazel")
+    if os.path.isfile(bz_path):
+        try:
+            with open(bz_path, encoding="utf-8") as bf:
+                bz_text = bf.read()
+        except OSError:
+            bz_text = ""
+        for bt in pcl.extract_bazel_targets(bz_text, filename=bz_path):
+            if bt["name"] == dep_name and bt["rule"] in (
+                BAZEL_HOST_TOOL_BINARY_RULES | BAZEL_PLAIN_BINARY_RULES
+            ):
+                return True
+    return False
+
+
 # Check whether unit_test_parity ERROR/WARNING is a false positive on non-Rust
 # runtime/compile test data (`data`/`test_data`/`compile_data`), mapped test deps,
-# explicit standalone GN `rustc_test` targets, non-crate GN package/component test_deps,
-# or unused GN `host_test_data` `test_deps`.
+# explicit standalone GN `rustc_test` targets, non-crate GN package/component/binary
+# test_deps, or unused GN `host_test_data` `test_deps`.
 def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
     """Returns (test_name, kind) when reported GN test_deps are carried on test_name."""
     if finding.get("category") != "unit_test_parity":
@@ -1592,10 +3167,12 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
         wdir, base_rev, pkg_rel, lib_name, test_name, gn_canon
     ):
         return (test_name, "explicit_gn_rustc_test")
+    is_rust_ut = _is_rust_unit_test_target(wdir, rel_bz, lib_name, test_name)
     stop_set = code_deps | data_deps
     used_runtime_data = False
     dropped_unused_test_data = False
     dropped_non_crate_gn_target = False
+    dropped_non_crate_gn_binary = False
     for g_lbl in gn_canon:
         g_norm = _norm_vendor_crate_label(g_lbl)
         if g_norm in code_deps:
@@ -1611,11 +3188,16 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
             if ow_data and any(not _is_bazel_rust_crate_target(wdir, b) for b in ow_data):
                 used_runtime_data = True
                 continue
-        if _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, g_lbl):
+        if _is_unused_host_test_data_in_pkg(
+            wdir, base_rev, pkg_rel, g_lbl, code_deps
+        ):
             dropped_unused_test_data = True
             continue
         if _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, g_lbl):
             dropped_non_crate_gn_target = True
+            continue
+        if is_rust_ut and _is_non_crate_gn_binary_target(wdir, base_rev, g_lbl):
+            dropped_non_crate_gn_binary = True
             continue
         exp = _expand_pure_gn_forwarding_group(g_lbl, wdir, base_rev, stop_set)
         if not exp:
@@ -1626,15 +3208,22 @@ def is_verified_unit_test_parity_false_positive(finding, wdir="", base_rev=""):
             if e_lbl in data_deps and not _is_bazel_rust_crate_target(wdir, e_lbl):
                 used_runtime_data = True
                 continue
-            if _is_unused_host_test_data_in_pkg(wdir, base_rev, pkg_rel, e_lbl):
+            if _is_unused_host_test_data_in_pkg(
+                wdir, base_rev, pkg_rel, e_lbl, code_deps
+            ):
                 dropped_unused_test_data = True
                 continue
             if _is_non_crate_gn_pkg_or_component_target(wdir, base_rev, e_lbl):
                 dropped_non_crate_gn_target = True
                 continue
+            if is_rust_ut and _is_non_crate_gn_binary_target(wdir, base_rev, e_lbl):
+                dropped_non_crate_gn_binary = True
+                continue
             return None
     if dropped_non_crate_gn_target:
         return (test_name, "non_crate_gn_target")
+    if dropped_non_crate_gn_binary:
+        return (test_name, "non_crate_gn_binary")
     if dropped_unused_test_data:
         return (test_name, "unused_host_test_data")
     return (test_name, "runtime_data" if used_runtime_data else "code_or_forwarding")
@@ -1704,12 +3293,29 @@ def _is_collateral_preexisting_bazel_pkg(pkg_rel, cur_bz_text, wdir, base_rev=""
 
 
 # Canonicalize a named top-level Starlark target call, ignoring collateral
-# `visibility` and `HOST_CONSTRAINTS` <-> `HOST_OS_CONSTRAINTS` edits.
-def _canon_collateral_bazel_target(bz_text, tname, filename="<BUILD.bazel>"):
+# `visibility`, `HOST_CONSTRAINTS` <-> `HOST_OS_CONSTRAINTS`, and optionally
+# label references pointing to migrated `target_dirs` packages.
+def _canon_collateral_bazel_target(
+    bz_text, tname, filename="<BUILD.bazel>", norm_target_dirs=False
+):
     try:
         tree = ast.parse(bz_text, filename=filename)
     except SyntaxError:
         return None
+
+    def _dump_node(node):
+        dumped = ast.dump(node)
+        if not norm_target_dirs or not target_dirs:
+            return dumped
+        for td in target_dirs:
+            if td:
+                dumped = re.sub(
+                    r"'//" + re.escape(td) + r"(?:[:/][^']*)?'",
+                    "'__TARGET_DIR_REF__'",
+                    dumped,
+                )
+        return dumped
+
     matches = []
     for stmt in tree.body:
         if not (
@@ -1743,8 +3349,8 @@ def _canon_collateral_bazel_target(bz_text, tname, filename="<BUILD.bazel>"):
             ):
                 norm_kws.append((k, "HOST_COMPAT"))
             else:
-                norm_kws.append((k, ast.dump(v)))
-        matches.append((fn, [ast.dump(a) for a in call.args], norm_kws))
+                norm_kws.append((k, _dump_node(v)))
+        matches.append((fn, [_dump_node(a) for a in call.args], norm_kws))
     return matches if matches else None
 
 
@@ -1759,7 +3365,8 @@ TARGET_HEAD_MSG_RE = re.compile(r'^(?:Target|Unit tests of) "([^"]+)"')
 
 
 # Check whether a target-level review_diff finding flags an untouched pre-existing
-# target in a collateral-modified non-target BUILD.bazel package.
+# target (or one modified only to rewire label references to `target_dirs`) in a
+# collateral-modified non-target BUILD.bazel package.
 def is_preexisting_collateral_target_false_positive(
     finding, wdir="", base_rev=""
 ):
@@ -1773,7 +3380,8 @@ def is_preexisting_collateral_target_false_positive(
         or not wdir
     ):
         return None
-    m = TARGET_HEAD_MSG_RE.match(finding.get("message", ""))
+    msg = finding.get("message", "") or ""
+    m = TARGET_HEAD_MSG_RE.match(msg)
     if not m:
         return None
     tname = m.group(1)
@@ -1795,23 +3403,91 @@ def is_preexisting_collateral_target_false_positive(
         base_bz, tname, filename=rel_bz
     )
     cur_canon = _canon_collateral_bazel_target(cur_bz, tname, filename=rel_bz)
-    if not base_canon or base_canon != cur_canon:
-        return None
-    return tname
+    if base_canon and base_canon == cur_canon:
+        return tname
+    if target_dirs and not any(td in msg for td in target_dirs if td):
+        base_td_canon = _canon_collateral_bazel_target(
+            base_bz, tname, filename=rel_bz, norm_target_dirs=True
+        )
+        cur_td_canon = _canon_collateral_bazel_target(
+            cur_bz, tname, filename=rel_bz, norm_target_dirs=True
+        )
+        if base_td_canon and base_td_canon == cur_td_canon:
+            return tname
+    return None
+
+
+_NO_GN_EQUIV_CACHE = {}
+_PRE_RESOLVED_NO_GN_EQUIV_RULES = {
+    "fx_packaged_binary",
+    "fx_test",
+    "fx_test_component",
+    "fx_unittest_component",
+}
+
+
+# Load Bazel rule names mapped to `noGNEquivalent` in build/tools/bazel2gn/*.go.
+def _load_bazel2gn_no_gn_equiv_rules(wdir):
+    if wdir in _NO_GN_EQUIV_CACHE:
+        return _NO_GN_EQUIV_CACHE[wdir]
+    rules = {
+        "cml_shard",
+        "exports_files",
+        "ffx_tool",
+        "fx_bootfs_files_package",
+        "fx_package",
+        "fx_runner_shard",
+        "host_cc_test",
+        "host_py_test",
+        "host_shac_test",
+        "host_test",
+        "host_test_data_files",
+        "idk_ffx_tool",
+        "test_suite",
+        "wrap_host_rust_test",
+    }
+    b2gn_dir = os.path.join(wdir, "build", "tools", "bazel2gn")
+    try:
+        for fn in sorted(os.listdir(b2gn_dir)):
+            if not fn.endswith(".go") or fn.endswith("_test.go"):
+                continue
+            with open(os.path.join(b2gn_dir, fn), encoding="utf-8") as gf:
+                rules.update(
+                    re.findall(r'"([A-Za-z0-9_]+)"\s*:\s*noGNEquivalent\b', gf.read())
+                )
+    except OSError:
+        pass
+    _NO_GN_EQUIV_CACHE[wdir] = rules
+    return rules
 
 
 def is_verified_sentinel_drift_false_positive(finding, wdir="", base_rev=""):
-    """Returns reason kind when BUILD.gn intentionally omits BAZEL2GN SENTINEL."""
+    """Returns reason kind when sentinel_drift flags non-synced or noGNEquivalent targets."""
     if finding.get("category") != "sentinel_drift":
         return None
     if finding.get("severity") not in ("ERROR", "WARNING"):
         return None
-    rel_gn = finding.get("file", "")
+    rel_gn = (finding.get("file", "") or "").strip("/")
     if not rel_gn.endswith("BUILD.gn") or not wdir:
         return None
     gn_path = os.path.join(wdir, rel_gn)
-    pkg_dir = os.path.dirname(gn_path)
-    bz_path = os.path.join(pkg_dir, "BUILD.bazel")
+    raw_pkg_rel = os.path.dirname(rel_gn).strip("/")
+    pkg_rel = raw_pkg_rel
+    bz_path = (
+        os.path.join(wdir, raw_pkg_rel, "BUILD.bazel")
+        if raw_pkg_rel
+        else os.path.join(wdir, "BUILD.bazel")
+    )
+    if not os.path.isfile(bz_path) and raw_pkg_rel.startswith("build/secondary/"):
+        overlaid_rel = raw_pkg_rel[len("build/secondary/") :].strip("/")
+        overlaid_bz = (
+            os.path.join(wdir, overlaid_rel, "BUILD.bazel")
+            if overlaid_rel
+            else os.path.join(wdir, "BUILD.bazel")
+        )
+        if os.path.isfile(overlaid_bz):
+            bz_path = overlaid_bz
+            pkg_rel = overlaid_rel
     if not (os.path.isfile(gn_path) and os.path.isfile(bz_path)):
         return None
     try:
@@ -1822,8 +3498,34 @@ def is_verified_sentinel_drift_false_positive(finding, wdir="", base_rev=""):
     except OSError:
         return None
     if pcl.has_sentinel(gn_text):
-        return None
-    pkg_rel = os.path.dirname(rel_gn).strip("/")
+        m_sd = re.match(
+            r"^Bazel target\(s\)\s*\[([^\]]+)\]\s*without\b",
+            (finding.get("message") or "").strip(),
+        )
+        if not m_sd:
+            return None
+        missing_names = [
+            t.strip().strip('"').strip("'")
+            for t in re.split(r"[,\s]+", m_sd.group(1))
+            if t.strip().strip('"').strip("'")
+        ]
+        if not missing_names:
+            return None
+        no_gn_equiv = _load_bazel2gn_no_gn_equiv_rules(wdir)
+        bz_by_name = {
+            bt["name"]: bt
+            for bt in pcl.extract_bazel_targets(bz_text, filename=bz_path)
+        }
+        for tname in missing_names:
+            bt = bz_by_name.get(tname)
+            if not bt:
+                return None
+            rname = bt["rule"]
+            if rname not in no_gn_equiv or rname in _PRE_RESOLVED_NO_GN_EQUIV_RULES:
+                return None
+            if rname == "fx_package" and "test_components" in bt.get("keywords", {}):
+                return None
+        return "no_gn_equiv_targets"
     gt_list = pcl.extract_gn_targets(gn_text)
     if gt_list and all(
         gt["tmpl"] in GN_ONLY_SENTINEL_FREE_TEMPLATES for gt in gt_list
@@ -1839,11 +3541,22 @@ def is_verified_sentinel_drift_false_positive(finding, wdir="", base_rev=""):
                 bridge_derived.add(f"{bname}_host_tool")
                 bridge_derived.add(f"{bname}_versioned")
             bz_targets = pcl.extract_bazel_targets(bz_text, filename=bz_path)
-            non_bridge_bz_names = {
-                bt["name"]
-                for bt in bz_targets
-                if bt["name"] not in bridge_derived
-            }
+            non_bridge_bz_names = set()
+            for bt in bz_targets:
+                bname = bt["name"]
+                if bname in bridge_derived:
+                    continue
+                non_bridge_bz_names.add(bname)
+                for sfx in (
+                    "_test",
+                    "_tests",
+                    "_args",
+                    "_args_test",
+                    "_suite",
+                    "_sub_command",
+                    "-gn",
+                ):
+                    non_bridge_bz_names.add(f"{bname}{sfx}")
             has_local_ref = False
             for gt in gt_list:
                 if gt["tmpl"] in GN_BAZEL_BRIDGE_TEMPLATES:
@@ -1919,7 +3632,7 @@ def _collect_bazel_test_data_files(bz_text, pkg_rel, filename="<BUILD.bazel>"):
         attrs = (
             ("srcs",)
             if bt["rule"] in ("host_test_data_files", "host_test_data_map")
-            else ("test_data",)
+            else ("test_data", "data")
         )
         for attr in attrs:
             for raw in pcl._extract_ast_strings(kws.get(attr), var_table):
@@ -1927,13 +3640,114 @@ def _collect_bazel_test_data_files(bz_text, pkg_rel, filename="<BUILD.bazel>"):
                 if np:
                     paths.add(np)
                     basenames.add(os.path.basename(np))
+        if bt["rule"] == "host_test_data_map":
+            fmap = kws.get("files_map")
+            if isinstance(fmap, ast.Name) and fmap.id in var_table:
+                fmap = var_table[fmap.id]
+            if isinstance(fmap, ast.Dict):
+                for vnode in fmap.values:
+                    for raw in pcl._extract_ast_strings(vnode, var_table):
+                        np = _norm_repo_file_path(raw, pkg_rel)
+                        if np:
+                            paths.add(np)
+                            basenames.add(os.path.basename(np))
     return paths, basenames
 
 
-# Check whether missing_sources ERROR/WARNING only reports base GN `inputs` entries
-# that are runtime test fixtures omitted from `compile_data`.
+# Extract GN `inputs`, `sources`/`public`, and `if (...with_unit_tests...)` guarded `inputs`
+# for `tname`, expanding any file-local `template(...)` wrapper invoked by `tname`.
+def _collect_gn_target_inputs_and_sources(base_gn, tname, pkg_rel):
+    all_blocks = pcl.extract_gn_targets(base_gn, include_templates=True)
+    tmpl_bodies = {
+        b["name"]: b["clean_body"] for b in all_blocks if b["tmpl"] == "template"
+    }
+    gt_blocks = [
+        b for b in all_blocks if b["tmpl"] != "template" and b["name"] == tname
+    ]
+    if not gt_blocks:
+        return set(), set(), set(), False
+    if_re = re.compile(r"\bif\s*\(([^(){}\"]*(?:\([^(){}\"]*\)[^(){}\"]*)*)\)\s*\{")
+    gn_inputs = set()
+    ut_guarded_inputs = set()
+    gn_real_srcs = set()
+    all_disable_ut = True
+    for gt in gt_blocks:
+        inv_body = gt["clean_body"]
+        tmpl_body = tmpl_bodies.get(gt["tmpl"], "")
+        combined_bodies = (inv_body, tmpl_body) if tmpl_body else (inv_body,)
+        for body_code in combined_bodies:
+            for s in _extract_gn_target_list_strings(body_code, "inputs"):
+                np = _norm_repo_file_path(s, pkg_rel)
+                if np:
+                    gn_inputs.add(np)
+            for src_attr in ("sources", "args_sources", "public"):
+                for s in _extract_gn_target_list_strings(body_code, src_attr):
+                    np = _norm_repo_file_path(s, pkg_rel)
+                    if np:
+                        gn_real_srcs.add(np)
+            for im in if_re.finditer(body_code):
+                cond = im.group(1)
+                if "with_unit_tests" not in cond or re.search(
+                    r"!\s*(?:invoker\.)?with_unit_tests|with_unit_tests\s*==\s*false\b",
+                    cond,
+                ):
+                    continue
+                close_b = pcl.find_closing_delim(body_code, im.end() - 1, "{", "}")
+                for s in _extract_gn_target_list_strings(
+                    body_code[im.end() : close_b], "inputs"
+                ):
+                    np = _norm_repo_file_path(s, pkg_rel)
+                    if np:
+                        ut_guarded_inputs.add(np)
+        explicit_false = bool(
+            re.search(r"(?<![\w.])with_unit_tests\s*=\s*false\b", inv_body)
+        )
+        default_off_tmpl = bool(
+            tmpl_body
+            and re.search(
+                r"(?<![\w.])with_unit_tests\s*=\s*defined\(\s*invoker\.with_unit_tests\s*\)"
+                r"\s*&&\s*invoker\.with_unit_tests\b",
+                tmpl_body,
+            )
+            and not re.search(r"(?<![\w.])with_unit_tests\s*=\s*true\b", inv_body)
+        )
+        if not (explicit_false or default_off_tmpl):
+            all_disable_ut = False
+    return gn_inputs, ut_guarded_inputs, gn_real_srcs, all_disable_ut
+
+
+# Collect normalized `compile_data` paths declared on `crate`-linked standalone Bazel
+# unit test targets associated with `tname`.
+def _collect_decomposed_unit_test_compile_data(bz_text, tname, pkg_rel, filename):
+    var_table = _parse_bazel_var_table(bz_text, filename=filename)
+    ut_rules = {"rustc_test", "rust_test", "host_rustc_test"}
+    crate_refs = {tname, f":{tname}", f"{tname}_args", f":{tname}_args"}
+    if pkg_rel:
+        crate_refs.add(f"//{pkg_rel}:{tname}")
+        crate_refs.add(f"//{pkg_rel}:{tname}_args")
+    paths = set()
+    for bt in pcl.extract_bazel_targets(bz_text, filename=filename):
+        if bt["rule"] not in ut_rules:
+            continue
+        kws = bt.get("keywords", {})
+        crate_vals = {
+            v.lstrip("@")
+            for v in pcl._extract_ast_strings(kws.get("crate"), var_table)
+        }
+        if not (crate_vals & crate_refs):
+            continue
+        for raw in pcl._extract_ast_strings(kws.get("compile_data"), var_table):
+            np = _norm_repo_file_path(raw, pkg_rel)
+            if np:
+                paths.add(np)
+    return paths
+
+
+# Check whether missing_sources ERROR/WARNING only reports base GN `inputs` entries that
+# were guarded by disabled `with_unit_tests`, moved to a decomposed unit test, unreferenced
+# in package sources, or omitted as runtime test fixtures.
 def is_verified_missing_sources_false_positive(finding, wdir="", base_rev=""):
-    """Returns target_name when missing GN files are runtime test fixtures from `inputs`."""
+    """Returns (target_name, kind) when missing GN files are verified `inputs` false positives."""
     if finding.get("category") != "missing_sources":
         return None
     if finding.get("severity") not in ("ERROR", "WARNING"):
@@ -1952,21 +3766,9 @@ def is_verified_missing_sources_false_positive(finding, wdir="", base_rev=""):
     base_gn = _read_base_pkg_gn(wdir, pkg_rel, base_rev)
     if not base_gn:
         return None
-    gt_blocks = [gt for gt in pcl.extract_gn_targets(base_gn) if gt["name"] == tname]
-    if not gt_blocks:
-        return None
-    gn_inputs = set()
-    gn_real_srcs = set()
-    for gt in gt_blocks:
-        for s in _extract_gn_target_list_strings(gt["clean_body"], "inputs"):
-            np = _norm_repo_file_path(s, pkg_rel)
-            if np:
-                gn_inputs.add(np)
-        for src_attr in ("sources", "args_sources", "public"):
-            for s in _extract_gn_target_list_strings(gt["clean_body"], src_attr):
-                np = _norm_repo_file_path(s, pkg_rel)
-                if np:
-                    gn_real_srcs.add(np)
+    gn_inputs, ut_guarded_inputs, gn_real_srcs, disables_ut = (
+        _collect_gn_target_inputs_and_sources(base_gn, tname, pkg_rel)
+    )
     if not gn_inputs:
         return None
     bz_path = os.path.join(wdir, rel_bz)
@@ -1984,19 +3786,31 @@ def is_verified_missing_sources_false_positive(finding, wdir="", base_rev=""):
     ]
     if not bz_targets or any("rustc_env" in bt["attrs"] for bt in bz_targets):
         return None
+    ut_cd_paths = _collect_decomposed_unit_test_compile_data(
+        bz_text, tname, pkg_rel, filename=rel_bz
+    )
     td_paths, td_basenames = _collect_bazel_test_data_files(
         bz_text, pkg_rel, filename=rel_bz
     )
-    src_blob = _package_non_build_source_blob(wdir, pkg_rel)
+    src_blob = None
+    reasons = set()
     for item in missing_items:
         np = _norm_repo_file_path(item, pkg_rel)
         base = os.path.basename(np)
         if not np or not base or np in gn_real_srcs or np not in gn_inputs:
             return None
-        if not (
-            TEST_DATA_PATH_RE.search(item) or np in td_paths or base in td_basenames
-        ):
-            return None
+        if disables_ut and np in ut_guarded_inputs:
+            reasons.add("disabled_unit_test_inputs")
+            continue
+        if np in ut_cd_paths:
+            if pcl.rust_target_non_test_sources_embed(
+                wdir, pkg_rel, tname, bz_text, base
+            ):
+                return None
+            reasons.add("unit_test_compile_data")
+            continue
+        if src_blob is None:
+            src_blob = _package_non_build_source_blob(wdir, pkg_rel)
         inc_pat = re.compile(
             r"include(?:_(?:str|bytes))?!\s*\([^)]*" + re.escape(base), re.S
         )
@@ -2006,7 +3820,22 @@ def is_verified_missing_sources_false_positive(finding, wdir="", base_rev=""):
             and base in src_blob
         ):
             return None
-    return tname
+        if base not in src_blob:
+            reasons.add("unreferenced_gn_inputs")
+            continue
+        if TEST_DATA_PATH_RE.search(item) or np in td_paths or base in td_basenames:
+            reasons.add("runtime_fixture")
+            continue
+        return None
+    for ordered_kind in (
+        "disabled_unit_test_inputs",
+        "unit_test_compile_data",
+        "unreferenced_gn_inputs",
+        "runtime_fixture",
+    ):
+        if len(reasons) == 1 and ordered_kind in reasons:
+            return (tname, ordered_kind)
+    return (tname, "runtime_fixture")
 # Check whether a review_diff/missing_sources finding only names GN source paths that are
 # explicitly mapped via `# @bazel2gn:path_overwrite:<gn_path>` in `BUILD.bazel`.
 def is_path_overwrite_missing_sources_false_positive(f, wdir):
@@ -2180,6 +4009,147 @@ GN_RETENTION_DROPPED_COMMENT_RE = re.compile(
     re.I,
 )
 
+COMMENTED_GN_ATTR_TO_BAZEL = {
+    "configs": (
+        "lint_config",
+        "build_flags",
+        "disable_build_flags",
+        "copts",
+        "rustc_flags",
+        "linkopts",
+        "defines",
+        "local_defines",
+        "disable_clippy",
+    ),
+    "public_configs": ("includes", "defines", "copts", "build_flags"),
+    "all_dependent_configs": ("includes", "defines", "copts", "build_flags"),
+    "cflags": ("copts", "build_flags"),
+    "cflags_c": ("copts", "build_flags"),
+    "cflags_cc": ("copts", "build_flags"),
+    "cflags_objc": ("copts", "build_flags"),
+    "cflags_objcc": ("copts", "build_flags"),
+    "asmflags": ("copts", "build_flags"),
+    "rustflags": ("rustc_flags", "build_flags"),
+    "ldflags": ("linkopts", "build_flags"),
+    "arflags": ("linkopts", "build_flags"),
+    "defines": ("defines", "local_defines"),
+    "features": ("crate_features",),
+    "include_dirs": ("includes", "copts"),
+    "rustenv": ("rustc_env",),
+}
+
+
+# Extract lines spanning target `tname` (plus leading `#` comments) in a BUILD.bazel file.
+def _extract_bazel_target_span_lines(bz_txt, tname):
+    if not bz_txt or not tname:
+        return []
+    lines = bz_txt.splitlines()
+    try:
+        tree = ast.parse(bz_txt)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for stmt in tree.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            for kw in stmt.value.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value == tname
+                ):
+                    start_idx = max(0, stmt.lineno - 1)
+                    end_idx = min(len(lines), getattr(stmt, "end_lineno", stmt.lineno))
+                    while start_idx > 0 and lines[start_idx - 1].lstrip().startswith("#"):
+                        start_idx -= 1
+                    return lines[start_idx:end_idx]
+    return []
+
+
+# Classify a review_diff/dropped_comment finding on a commented-out GN attribute line.
+# Returns ("translated", tname, bz_attr) when translated to Bazel syntax on `tname`,
+# ("missing", tname, (gn_attr, allowed_bz)) when dropped without translation, or None.
+def _classify_commented_gn_attr_dropped_comment(finding, wdir):
+    if finding.get("category") != "dropped_comment":
+        return None
+    if finding.get("severity") not in ("ERROR", "WARNING"):
+        return None
+    rel_bz = finding.get("file", "") or ""
+    if not rel_bz.endswith("BUILD.bazel") or not wdir:
+        return None
+    m = re.match(
+        r'^Target "([^"]+)" dropped comment from BUILD\.gn:\s*(.+)$',
+        finding.get("message") or "",
+    )
+    if not m:
+        return None
+    tname, dropped_line = m.group(1), m.group(2).strip()
+    body = dropped_line.lstrip().lstrip("#").strip()
+    m_gn = re.match(r"^([a-z_][a-z0-9_]*)\s*(\+=|-=|=)\s*(.+)$", body)
+    if not m_gn:
+        return None
+    gn_attr, op, gn_rhs = m_gn.groups()
+    dead_list_attrs = {
+        "deps",
+        "public_deps",
+        "test_deps",
+        "data_deps",
+        "sources",
+        "public",
+        "inputs",
+    }
+    bz_full = os.path.join(wdir, rel_bz)
+    if not os.path.isfile(bz_full):
+        return None
+    try:
+        bz_txt = open(bz_full, encoding="utf-8").read()
+    except OSError:
+        return None
+    t_lines = _extract_bazel_target_span_lines(bz_txt, tname)
+    if not t_lines:
+        return None
+    if gn_attr in dead_list_attrs:
+        norm_dropped = re.sub(r"\s+", "", dropped_line.lstrip()).rstrip(",")
+        if not any(
+            re.sub(r"\s+", "", ln.lstrip()).rstrip(",") == norm_dropped
+            for ln in t_lines
+        ):
+            return ("removed_dead_list_attr", tname, gn_attr)
+        return None
+    allowed_bz = COMMENTED_GN_ATTR_TO_BAZEL.get(gn_attr)
+    if allowed_bz is None:
+        if op in ("+=", "-="):
+            allowed_bz = (gn_attr,)
+        else:
+            return None
+    gn_quotes = re.findall(r'"([^"]+)"', gn_rhs)
+    for idx, raw_ln in enumerate(t_lines):
+        stripped = raw_ln.lstrip()
+        if not stripped.startswith("#") or "@bazel2gn:" in stripped:
+            continue
+        c_body = stripped.lstrip("#").strip()
+        m_bz = re.match(r"^([a-z_][a-z0-9_]*)\s*=\s*(.+)$", c_body)
+        if not m_bz or m_bz.group(1) not in allowed_bz:
+            continue
+        bz_attr = m_bz.group(1)
+        tail_parts = [c_body]
+        k = idx + 1
+        while k < len(t_lines) and t_lines[k].lstrip().startswith("#"):
+            tail_parts.append(t_lines[k].lstrip().lstrip("#").strip())
+            k += 1
+        block_tail = " ".join(tail_parts)
+        if not gn_quotes:
+            return ("translated", tname, bz_attr)
+        for q in gn_quotes:
+            short_name = q.rsplit(":", 1)[1] if ":" in q else ""
+            if (
+                q in block_tail
+                or (len(short_name) >= 4 and short_name in block_tail)
+                or (bz_attr == "disable_clippy" and "clippy" in q)
+            ):
+                return ("translated", tname, bz_attr)
+    return ("missing", tname, (gn_attr, allowed_bz))
+
 
 # Collect (file, target_name) pairs whose review_diff/dropped_comment findings
 # come from an obsolete "Retained in GN / stay in GN" comment block on a migrated target.
@@ -2199,8 +4169,16 @@ def _collect_gn_retention_dropped_comment_targets(diff_findings, wdir):
         if not rel_bz.endswith("BUILD.bazel") or not wdir:
             continue
         bz_full = os.path.join(wdir, rel_bz)
-        gn_full = os.path.join(wdir, os.path.dirname(rel_bz), "BUILD.gn")
-        if not os.path.isfile(gn_full):
+        pkg_rel = os.path.dirname(rel_bz).strip("/")
+        gn_full = os.path.join(wdir, pkg_rel, "BUILD.gn")
+        sec_gn_full = (
+            os.path.join(wdir, "build/secondary", pkg_rel, "BUILD.gn")
+            if pkg_rel and not pkg_rel.startswith("build/secondary/")
+            else ""
+        )
+        if not os.path.isfile(gn_full) and not (
+            sec_gn_full and os.path.isfile(sec_gn_full)
+        ):
             verified.add((rel_bz, tname))
             continue
         if os.path.isfile(bz_full):
@@ -2226,12 +4204,29 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
         f_path = f.get("file", "")
         f_cat = f.get("category", "")
         matched_dropped_comment = None
+        missing_commented_gn_attr = None
         if f_cat == "dropped_comment" and f.get("severity") in ("ERROR", "WARNING"):
             m_dc = re.match(r'^Target "([^"]+)"', f.get("message") or "")
             if m_dc and (f_path, m_dc.group(1)) in gn_retention_dropped:
-                matched_dropped_comment = m_dc.group(1)
+                matched_dropped_comment = (m_dc.group(1), "gn_retention", "")
+            else:
+                classified_dc = _classify_commented_gn_attr_dropped_comment(f, wdir)
+                if classified_dc and classified_dc[0] == "translated":
+                    matched_dropped_comment = (
+                        classified_dc[1],
+                        "translated_attr",
+                        classified_dc[2],
+                    )
+                elif classified_dc and classified_dc[0] == "removed_dead_list_attr":
+                    matched_dropped_comment = (
+                        classified_dc[1],
+                        "removed_dead_list_attr",
+                        classified_dc[2],
+                    )
+                elif classified_dc and classified_dc[0] == "missing":
+                    missing_commented_gn_attr = (classified_dc[1], classified_dc[2])
         # Evaluate verifiers in priority order; each runs only if no earlier one matched.
-        prior = matched_dropped_comment
+        prior = matched_dropped_comment or missing_commented_gn_attr
         matched_attr = (
             None if prior else is_macro_synced_attr_false_positive(f, wdir, base_rev)
         )
@@ -2278,18 +4273,57 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
             else is_preexisting_collateral_target_false_positive(f, wdir, base_rev)
         )
         if matched_dropped_comment:
-            tname = matched_dropped_comment
+            tname, dc_kind, dc_detail = matched_dropped_comment
+            if dc_kind == "translated_attr":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` translates this commented-out GN '
+                    f"attribute into its Bazel `{dc_detail}` equivalent so uncommenting "
+                    "it during local development remains valid Starlark. Once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/dropped_comment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dropped_comment"`, `file: "{f_path}"`) using a short, '
+                    "factual justification addressed to the human reviewer."
+                )
+            elif dc_kind == "removed_dead_list_attr":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` intentionally omits dead '
+                    f"commented-out GN `{dc_detail}` list syntax from `BUILD.bazel` "
+                    "(carrying commented-out GN dependency/source lists into "
+                    "`BUILD.bazel` is rejected by "
+                    "`cc_header_deps_and_annotations/untranslated_gn_commented_attr` "
+                    "and `bazel_minimality/commented_out_dependency`). Once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/dropped_comment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dropped_comment"`, `file: "{f_path}"`) using a short, '
+                    "factual justification addressed to the human reviewer."
+                )
+            else:
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is now migrated to `BUILD.bazel`, so '
+                    "its transitional GN-retention comment from `BUILD.gn` is obsolete "
+                    "(carrying it into `BUILD.bazel` is rejected by "
+                    "`cc_header_deps_and_annotations/stale_gn_retention_comment_in_bazel`). "
+                    "Once all deterministic check scripts pass, dispute this "
+                    "`review_diff/dropped_comment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dropped_comment"`, `file: "{f_path}"`) using a short, '
+                    "factual justification addressed to the human reviewer."
+                )
+        elif missing_commented_gn_attr:
+            # Not a false positive: guide translation to valid Bazel Starlark syntax.
+            tname, (gn_attr, allowed_bz) = missing_commented_gn_attr
+            suggested = ", ".join(f"`# {a} = ...`" for a in allowed_bz[:3])
             f["remediation"] = (
-                f'Target "{tname}" in `{f_path}` is now migrated to `BUILD.bazel`, so '
-                "its transitional GN-retention comment from `BUILD.gn` is obsolete "
-                "(carrying it into `BUILD.bazel` is rejected by "
-                "`cc_header_deps_and_annotations/stale_gn_retention_comment_in_bazel`). "
-                "Once all deterministic check scripts pass, dispute this "
-                "`review_diff/dropped_comment` false positive in "
-                '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                f'`category: "dropped_comment"`, `file: "{f_path}"`) using a short, '
-                "factual justification addressed to the human reviewer."
+                f'Translate the commented-out GN `{gn_attr}` attribute from `BUILD.gn` '
+                f'into its commented-out Bazel Starlark equivalent ({suggested}) on '
+                f'target "{tname}" in `{f_path}` (preserving any accompanying '
+                "local-development comment) rather than copying raw GN syntax or "
+                "dropping it, then re-run `run_checks.sh`. Do NOT dispute this "
+                "finding while the commented-out attribute is missing."
             )
+            continue
         elif matched_path_ow_srcs:
             tname = matched_path_ow_srcs
             f["remediation"] = (
@@ -2341,26 +4375,47 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
             elif attr_kind == "local_gn_var":
                 f["remediation"] = (
                     f'In `{f_path}`, `{gn_attr}` was a local GN helper variable '
-                    "(not a standalone target parameter) whose value is already "
-                    f'carried on "{tname}" (and preserved via `@bazel2gn` overwrite '
+                    "(not a standalone target parameter) whose effect is already "
+                    f'carried on "{tname}" in Bazel (and synced via `bazel2gn` '
                     "when dual-built), so this `review_diff/attribute_alignment` "
                     "finding is a parser false positive that check scripts cannot "
-                    "waive. Once all deterministic check scripts pass, dispute it in "
+                    "waive. First amend `HEAD` with `Test:` and "
+                    "`Bazel-Migration-Target:` footers when `HEAD` carries "
+                    "`TAG: planter` (otherwise keep Git edits uncommitted), "
+                    "and run full `run_checks.sh` (without `--skip-build` or "
+                    "`--only`); once all fixable deterministic check scripts "
+                    "pass, dispute it in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
-                    "short, factual justification addressed to the human reviewer. Never "
-                    "put instructions to other agents in `reason`."
+                    "short, factual justification addressed to the human reviewer. "
+                    "Never put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "decomposed_ffx_plugin":
+                f["remediation"] = (
+                    f'In `{f_path}`, GN `ffx_plugin("{tname}")` is decomposed into '
+                    f'`rustc_library("{tname}")`, `rustc_library("{tname}_args")`, '
+                    f'and `json_merge("{tname}_config")` (carrying `{gn_attr}` on '
+                    "the decomposed target(s), or omitting GN-only plugin "
+                    "`sdk_category`), so this `review_diff/attribute_alignment` "
+                    "WARNING is a false positive that check scripts cannot waive. "
+                    "Once all deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) using '
+                    "a short, factual justification addressed to the human reviewer."
                 )
             elif attr_kind == "decomposed_unit_test":
                 f["remediation"] = (
                     f'In `{f_path}`, GN `{gn_attr}` on "{tname}" is decomposed '
-                    "into standalone `host_rustc_test`/`rustc_test` target(s) "
-                    "(since the Bazel macro/rule does not accept inline unit-test "
-                    "generation attributes), so this `review_diff/attribute_alignment` "
-                    "WARNING is a parser false positive that check scripts cannot "
-                    "waive. Once all deterministic check scripts pass, dispute it in "
+                    "into standalone `host_rustc_test`/`rustc_test`/`host_test` "
+                    "target(s) (carrying unit-test `args` as `test_args` and "
+                    "`test_deps` as `deps`, since the Bazel library/binary rule "
+                    "does not accept inline unit-test attributes), so this "
+                    "`review_diff/attribute_alignment` WARNING is a parser false "
+                    "positive that check scripts cannot waive. Once all "
+                    "deterministic check scripts pass, dispute it in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                    f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) using '
+                    "a short, factual justification addressed to the human reviewer."
                 )
             elif attr_kind == "rust_crate_hyphen":
                 f["remediation"] = (
@@ -2374,10 +4429,105 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     'it in `CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "attribute_alignment"`, `file: "{f_path}"`).'
                 )
+            elif attr_kind == "host_tool_exclude_tags":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a host tool (bridged via '
+                    "`bazel_host_tool` / `bazel_ffx_tool` in `BUILD.gn` when "
+                    "dual-built, which builds in `toolchain_variant.base` rather "
+                    "than instrumented variant toolchains; `gn_attr_parity` verifies "
+                    "this), so check scripts cannot waive this "
+                    "`review_diff/attribute_alignment` WARNING. Once all "
+                    "deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with a '
+                    "short, factual justification addressed to the human reviewer. "
+                    "Never put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "idk_macro":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses a Bazel `idk_*` macro '
+                    "(where `idk_name` sets the IDK atom/binary name matching GN "
+                    "`output_name`/`sdk_name`, `:<name>_idk` replaces GN "
+                    "`sdk_target_name`, and `idk_ffx_tool` sets `binary_name` and "
+                    "`api_area` internally), so this `review_diff/attribute_alignment` "
+                    "WARNING is a macro false positive that check scripts cannot drop "
+                    "from `review_diff`. Once all deterministic check scripts pass, "
+                    'dispute it in `CoderReport.disputed_findings` (`source: '
+                    f'"review_diff"`, `category: "attribute_alignment"`, `file: '
+                    f'"{f_path}"`) using a short, factual justification addressed to '
+                    "the human reviewer. Never put instructions to other agents in "
+                    "`reason`."
+                )
+            elif attr_kind == "rust_lint_config":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a `@rules_rust` '
+                    "`rust_lint_config` rule, which expresses GN `config()` "
+                    "`rustflags` lint settings via `clippy` and `rustc` attribute "
+                    "dicts rather than a `rustflags` list (`lint_config_parity` "
+                    "verifies default lint parity), so this "
+                    "`review_diff/attribute_alignment` WARNING is a rule-schema "
+                    "false positive that check scripts cannot waive. Once all "
+                    "deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with '
+                    "a short, factual justification addressed to the human reviewer."
+                )
+            elif attr_kind == "raw_attribute":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` has no Bazel `{gn_attr}` '
+                    f"attribute on its rule and preserves GN `{gn_attr}` below "
+                    "`## BAZEL2GN SENTINEL` via `# @bazel2gn:raw_attribute:` / "
+                    "`# @bazel2gn:raw_overwrite:`, so this "
+                    "`review_diff/attribute_alignment` WARNING is a rule-schema "
+                    "false positive that check scripts cannot waive. Once all "
+                    "deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with '
+                    "a short, factual justification addressed to the human reviewer. "
+                    "Never put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "rust_cpp_link_deps_config":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a Bazel `rustc_*` target '
+                    "(which has no `public_configs` attribute) that links the C++ "
+                    "standard library transitively through `link_deps` via the C++ "
+                    "toolchain, so this `review_diff/attribute_alignment` WARNING is "
+                    "a rule-schema false positive that check scripts cannot waive. "
+                    "Once all deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with '
+                    "a short, factual justification addressed to the human reviewer. "
+                    "Never put instructions to other agents in `reason`."
+                )
+            elif attr_kind == "check_references_false":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` translates a GN component '
+                    "that set `check_references = false` (unsupported on Bazel "
+                    "`fx_package` `components`), staging the compiled manifest "
+                    "without binary reference validation, so this "
+                    "`review_diff/attribute_alignment` WARNING is a rule-schema "
+                    "false positive that check scripts cannot waive. Once all "
+                    "deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with '
+                    "a short, factual justification addressed to the human reviewer."
+                )
+            elif attr_kind == "group_variant_guard":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses `target_compatible_with '
+                    "= select(...)` to preserve a conditional variant guard (e.g. "
+                    "`if (!is_<variant>)` in `group(\"tests\")`) from the original "
+                    "`BUILD.gn`, so this `review_diff/attribute_alignment` WARNING "
+                    "is a false positive that check scripts cannot waive. Once all "
+                    "deterministic check scripts pass, dispute it in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "attribute_alignment"`, `file: "{f_path}"`) with '
+                    "a short, factual justification addressed to the human reviewer."
+                )
             else:
                 f["remediation"] = (
                     f'Target "{tname}" already carries `{gn_attr}` in `{f_path}` '
-                    "(and below `## BAZEL2GN SENTINEL` when dual-built), so this "
+                    "(and in `BUILD.gn` when dual-built or bridged), so this "
                     "`review_diff/attribute_alignment` WARNING is a Starlark macro "
                     "parser false positive that check scripts cannot waive. Once all "
                     "deterministic check scripts pass, dispute it in "
@@ -2388,11 +4538,21 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                 )
         elif matched_host:
             tname, rule_name = matched_host
+            if rule_name in FORBID_TCW_HOST_ONLY_MACROS:
+                tcw_detail = (
+                    "applies host platform constraints internally and does not "
+                    "accept `target_compatible_with` (passing it fails Bazel "
+                    "loading)"
+                )
+            else:
+                tcw_detail = (
+                    "already defaults and applies `HOST_OS_CONSTRAINTS` "
+                    "internally to its generated targets, so repeating "
+                    "`target_compatible_with = HOST_OS_CONSTRAINTS` is redundant"
+                )
             f["remediation"] = (
                 f'Target "{tname}" uses host-only macro `{rule_name}`, which '
-                "applies host platform constraints internally and does not take "
-                "`target_compatible_with` (adding it breaks Bazel loading and "
-                "`fx bazel2gn`). Do NOT add `target_compatible_with`; once all "
+                f"{tcw_detail}. Keep `target_compatible_with` omitted; once all "
                 "deterministic check scripts pass, dispute this `review_diff` "
                 "false positive in `CoderReport.disputed_findings` "
                 f'(`source: "review_diff"`, `category: "host_compatibility"`, '
@@ -2400,33 +4560,90 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
             )
         elif matched_dep:
             tname, dep_kind = matched_dep
+            commit_gate_note = (
+                "First amend `HEAD` with `Test:` and `Bazel-Migration-Target:` "
+                "footers when `HEAD` carries `TAG: planter` (otherwise keep Git "
+                "edits uncommitted), and run full `run_checks.sh` (without "
+                "`--skip-build` or `--only`); once all fixable deterministic "
+                "check scripts pass, "
+            )
             if dep_kind == "third_party_ext_repo":
                 f["remediation"] = (
                     f'Target "{tname}" in `{f_path}` maps GN `//third_party/...` '
                     "dependency target(s) to their Bazel external repository "
                     "counterpart(s) from "
                     "`build/tools/bazel2gn/third_party_target_map.json` (which "
-                    "`bazel2gn` translates back to GN). Once all deterministic "
-                    "check scripts pass, dispute this `review_diff/dep_alignment` "
+                    f"`bazel2gn` translates back to GN). {commit_gate_note}"
+                    "dispute this `review_diff/dep_alignment` "
                     'false positive in `CoderReport.disputed_findings` (`source: '
                     f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "gn_foreach_expansion":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` unrolls the GN `foreach(...)` / '
+                    "variable-interpolated dependency list into explicit Bazel labels "
+                    "(matching the `bazel2gn` output below `## BAZEL2GN SENTINEL`). "
+                    "Once all deterministic check scripts pass, dispute this "
+                    "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "bundled_third_party_ext_repo":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` maps split GN '
+                    "`//third_party/googletest` targets (`gtest`/`gmock` or "
+                    "`gtest_main`/`gmock_main`) to `@com_google_googletest` (which "
+                    "bundles GoogleMock into `:gtest` and `:gtest_main`, with "
+                    "`# @bazel2gn:raw_attribute:` preserving any split GN dependency "
+                    "below `## BAZEL2GN SENTINEL` in dual builds). Because check "
+                    "scripts cannot waive `dep_alignment` in `review_diff`, once all "
+                    "deterministic check scripts pass, dispute this "
+                    "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`) using a short, '
+                    "factual justification addressed to the human reviewer."
                 )
             elif dep_kind == "slash_or_shorthand":
                 f["remediation"] = (
                     f'Target "{tname}" has identical dependencies in GN and Bazel '
                     "after normalizing duplicate slashes (`//` inside package paths, "
-                    "which Bazel rejects) and shorthand target labels. Once all "
-                    "deterministic check scripts pass, dispute this "
+                    "which Bazel rejects) and shorthand target labels. "
+                    f"{commit_gate_note}dispute this "
                     "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "zx_headers_rewrite":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` uses a `*_zx` library macro '
+                    "that rewrites `:headers` / `:<lib>.headers` in `deps` and "
+                    "`:<lib>.as-needed` in `implementation_deps` to their main "
+                    "library targets in Bazel (do NOT duplicate them in "
+                    "`implementation_deps`, which strips them from public `deps`), "
+                    "while any conditional GN `deps` are preserved via "
+                    f"`# @bazel2gn:raw_attribute:`. {commit_gate_note}dispute this "
+                    "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "aspect_hints":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` carries the GN '
+                    "`expect_includes` / hint dependency target(s) in `aspect_hints` "
+                    "(which `fx bazel2gn` syncs back to `BUILD.gn` `deps` below "
+                    "`## BAZEL2GN SENTINEL`, as Bazel `deps` rejects non-code hint "
+                    "targets). Once all deterministic check scripts pass, dispute "
+                    "this `review_diff/dep_alignment` false positive in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "dep_alignment"`, `file: "{f_path}"`).'
                 )
             elif dep_kind == "raw_attribute":
                 f["remediation"] = (
                     f'Target "{tname}" in `{f_path}` preserves the GN-only '
-                    "toolchain dependency in `BUILD.gn` below `## BAZEL2GN SENTINEL` "
-                    "via `# @bazel2gn:raw_attribute:`. Once all deterministic check "
-                    "scripts pass, dispute this `review_diff/dep_alignment` false "
+                    "or split third-party dependency in `BUILD.gn` below "
+                    "`## BAZEL2GN SENTINEL` via `# @bazel2gn:raw_attribute:` "
+                    f"(verified by `gn_dep_parity`). {commit_gate_note}"
+                    "dispute this `review_diff/dep_alignment` false "
                     'positive in `CoderReport.disputed_findings` (`source: '
                     f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
                 )
@@ -2435,10 +4652,33 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     f'Target "{tname}" in `{f_path}` is a sentinel-synced Go target '
                     "whose `BUILD.bazel` `deps` use canonical package labels and list "
                     "strict direct Go package imports synced to `BUILD.gn` below "
-                    "`## BAZEL2GN SENTINEL` via `fx bazel2gn`. Once all deterministic "
-                    "check scripts pass, dispute this `review_diff/dep_alignment` "
+                    f"`## BAZEL2GN SENTINEL` via `fx bazel2gn`. {commit_gate_note}"
+                    "dispute this `review_diff/dep_alignment` "
                     "false positive in `CoderReport.disputed_findings` (`source: "
                     f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "conditional_select":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` gates these platform-conditional '
+                    "dependencies behind `select(...)` (matching the conditional GN "
+                    "`if (...)` branch synced below `## BAZEL2GN SENTINEL`, which "
+                    "`review_diff` omits when GN only instantiates one toolchain for "
+                    "the target). Once all deterministic check scripts pass, dispute "
+                    "this `review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`) using a short, '
+                    "factual justification addressed to the human reviewer."
+                )
+            elif dep_kind == "decomposed_ffx_plugin_args":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` explicitly depends on '
+                    f'`:{tname}_args` because GN `ffx_plugin("{tname}")` implicitly '
+                    f'injected `:{tname}_args` into `:{tname}` `deps` and the plugin '
+                    "is decomposed into explicit `rustc_library` targets in Bazel. "
+                    "Once all deterministic check scripts pass, dispute this "
+                    "`review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`).'
                 )
             elif dep_kind == "cross_lang_rust_dep":
                 f["remediation"] = (
@@ -2446,10 +4686,35 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "component/package target that omits a GN Rust crate dependency "
                     "(used in GN only for transitive `expect_includes` manifest "
                     "metadata, as Bazel non-Rust rules cannot depend on `CrateInfo` "
-                    "targets). Once all deterministic check scripts pass, dispute this "
+                    f"targets). {commit_gate_note}dispute this "
                     "`review_diff/dep_alignment` false positive in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "unused_cc_dep_on_rust_target":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` is a pure-Rust target with no '
+                    "`extern` FFI declarations that prunes unused non-Rust C/C++ "
+                    "library/header GN dependencies (which Bazel `rustc_*` `deps` "
+                    "rejects without `CrateInfo`, and `fx bazel2gn` syncs out of "
+                    "`BUILD.gn` below `## BAZEL2GN SENTINEL`). Once all deterministic "
+                    "check scripts pass, dispute this `review_diff/dep_alignment` "
+                    "false positive in `CoderReport.disputed_findings` (`source: "
+                    f'"review_diff"`, `category: "dep_alignment"`, `file: "{f_path}"`).'
+                )
+            elif dep_kind == "forwarded_gn_scope":
+                f["remediation"] = (
+                    f'Target "{tname}" in `{f_path}` inherits shared GN '
+                    "dependencies via `forward_variables_from(...)` or file-level "
+                    "GN list variables (which `review_diff` does not expand "
+                    "statically), and all effective GN and Bazel dependencies "
+                    "match (including any expanded pure GN forwarding groups, "
+                    "`proc_macro_deps`, or `aspect_hints`), as verified by "
+                    "`gn_dep_parity`. Once all deterministic check scripts pass, "
+                    "dispute this `review_diff/dep_alignment` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "dep_alignment"`, `file: "{f_path}"`) using a '
+                    "short, factual justification addressed to the human reviewer."
                 )
             else:
                 f["remediation"] = (
@@ -2457,7 +4722,7 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "group dependency target(s) directly to their underlying Bazel "
                     "target(s) (or maps them via `# @bazel2gn:path_overwrite:`), "
                     "which `gn_dep_parity` verifies and check scripts cannot waive "
-                    "in `review_diff`. Once all deterministic check scripts pass, "
+                    f"in `review_diff`. {commit_gate_note}"
                     "dispute this `review_diff/dep_alignment` false positive in "
                     '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                     f'`category: "dep_alignment"`, `file: "{f_path}"`).'
@@ -2492,6 +4757,20 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                     "short, factual justification addressed to the human reviewer "
                     "(dropping any stale dispute entries for check scripts that now "
                     "pass)."
+                )
+            elif ut_kind == "non_crate_gn_binary":
+                f["remediation"] = (
+                    f'Target "{test_name}" in `{f_path}` omits non-crate GN '
+                    "executable/host-tool `test_deps` entry/entries that do not "
+                    "provide `CrateInfo` for Bazel `rustc_test` / `host_rustc_test` "
+                    "`deps`. If any unit test invokes the binary at runtime, stage "
+                    "it via `host_test_data_files` / `host_test_data_map` in "
+                    "`test_data` (do NOT dispute); otherwise, once all deterministic "
+                    "check scripts and unit tests pass without it, dispute this "
+                    "`review_diff/unit_test_parity` false positive in "
+                    '`CoderReport.disputed_findings` (`source: "review_diff"`, '
+                    f'`category: "unit_test_parity"`, `file: "{f_path}"`) using a '
+                    "short, factual justification addressed to the human reviewer."
                 )
             elif ut_kind == "unused_host_test_data":
                 f["remediation"] = (
@@ -2602,6 +4881,19 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                 '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                 f'`category: "sentinel_drift"`, `file: "{f_path}"`).'
             )
+        elif matched_sentinel == "no_gn_equiv_targets":
+            f["remediation"] = (
+                f"`{f_path}` is synced with `fx bazel2gn`; the listed Bazel "
+                "target(s) use `noGNEquivalent` rule(s) (such as `test_suite`) "
+                "that `bazel2gn` ignores and where `# @bazel2gn:skip` is "
+                "rejected as redundant by "
+                "`migration_sanity/redundant_bazel2gn_skip`. Do NOT add "
+                "`# @bazel2gn:skip` to them; once all deterministic check "
+                "scripts pass, dispute this `review_diff/sentinel_drift` false "
+                'positive in `CoderReport.disputed_findings` (`source: '
+                f'"review_diff"`, `category: "sentinel_drift"`, `file: '
+                f'"{f_path}"`).'
+            )
         elif matched_sentinel:
             f["remediation"] = (
                 f"`{f_path}` retains only GN-only bridge/group targets (such as "
@@ -2615,17 +4907,38 @@ def annotate_review_diff_macro_false_positives(diff_findings, wdir, base_rev="")
                 f'`category: "sentinel_drift"`, `file: "{f_path}"`).'
             )
         elif matched_missing_src:
+            ms_tname, ms_kind = matched_missing_src
+            if ms_kind == "disabled_unit_test_inputs":
+                ms_detail = (
+                    f'Target "{ms_tname}" in `{f_path}` sets `with_unit_tests = false` in '
+                    "`BUILD.gn`, so `inputs` guarded by `if (with_unit_tests)` inside its "
+                    "local GN template never applied to this target"
+                )
+            elif ms_kind == "unit_test_compile_data":
+                ms_detail = (
+                    f'Target "{ms_tname}" in `{f_path}` moves unit-test-only GN `inputs` to '
+                    "its decomposed standalone unit test target in `BUILD.bazel`"
+                )
+            elif ms_kind == "unreferenced_gn_inputs":
+                ms_detail = (
+                    f'Target "{ms_tname}" in `{f_path}` omits unused GN `inputs` entry/entries '
+                    "that no source or test file in the package references"
+                )
+            else:
+                ms_detail = (
+                    f'Target "{ms_tname}" in `{f_path}` intentionally omits runtime test '
+                    "fixture(s) listed in GN `inputs` at the change base (adding runtime "
+                    "fixtures to `compile_data` is rejected by "
+                    "`test_data_attribute/runtime_test_data_in_compile_data`; they belong "
+                    "on the test target via `test_data` / `host_test_data_*`)"
+                )
             f["remediation"] = (
-                f'Target "{matched_missing_src}" in `{f_path}` intentionally omits '
-                "runtime test fixture(s) that were listed in GN `inputs` at the "
-                "change base (adding runtime test fixtures to `compile_data` is "
-                "rejected by `test_data_attribute/runtime_test_data_in_compile_data`; "
-                "they belong on the test target via `test_data` / "
-                "`host_test_data_*`), which check scripts cannot waive in "
-                "`review_diff`. Once all deterministic check scripts pass, dispute "
-                "this `review_diff/missing_sources` false positive in "
+                f"{ms_detail}, which check scripts cannot suppress in `review_diff`. "
+                "Once all deterministic check scripts pass, dispute this "
+                "`review_diff/missing_sources` false positive in "
                 '`CoderReport.disputed_findings` (`source: "review_diff"`, '
-                f'`category: "missing_sources"`, `file: "{f_path}"`).'
+                f'`category: "missing_sources"`, `file: "{f_path}"`) using a short, '
+                "factual justification addressed to the human reviewer."
             )
         elif matched_preexisting:
             f["remediation"] = (
@@ -2817,7 +5130,12 @@ try:
             f_cat, f_path = f.get("category", ""), f.get("file", "")
             f["remediation"] = (
                 f"{w_reason} Because planter's upload gate requires an explicit "
-                f"dispute for `review_diff/{f_cat}`, list this finding in "
+                f"dispute for `review_diff/{f_cat}`, first amend `HEAD` with "
+                "`Test:` and `Bazel-Migration-Target:` footers when `HEAD` "
+                "carries `TAG: planter` (otherwise keep Git edits uncommitted), "
+                "and run full `run_checks.sh` (without `--skip-build` or "
+                "`--only`); once all fixable deterministic checks pass, list "
+                "this finding in "
                 '`CoderReport.disputed_findings` (`source: "review_diff"`, '
                 f'`category: "{f_cat}"`, `file: "{f_path}"`) using a short, '
                 "factual justification of the build structure addressed to the "
@@ -2834,12 +5152,71 @@ except KeyboardInterrupt:
     log("interrupted")
     sys.exit(130)
 
-# Downgrade unamendable commit-message findings when a workspace write error occurred,
-# or when build_verification built the `test` host tool during the same run.
-if any(f["category"] == "workspace_write_error" for f in all_findings):
-    for f in all_findings:
-        if f["source"] == "commit_message_format" and pcl.is_blocking_finding(f):
+# Annotate review_diff findings caused by unlinked or 0-byte working-tree build files so
+# the coder gets consistent recovery or workspace_write_error instructions instead of
+# misdiagnosing missing on-disk files as unmigrated GN targets.
+def annotate_corrupted_worktree_review_diff(findings_list):
+    has_write_err = any(f["category"] == "workspace_write_error" for f in findings_list)
+    corrupted_dirs = {
+        os.path.dirname(f["file"]).strip("/")
+        for f in findings_list
+        if f["category"] == "corrupted_working_tree_build_file" and f.get("file")
+    }
+    if not corrupted_dirs:
+        return
+    for f in findings_list:
+        if f["source"] != "review_diff" or not pcl.is_blocking_finding(f):
+            continue
+        f_dir = os.path.dirname(f.get("file") or "").strip("/")
+        if f_dir not in corrupted_dirs:
+            continue
+        if has_write_err:
+            f["remediation"] = (
+                f"Caused by missing or 0-byte working-tree build file(s) in '{f_dir}' while "
+                "`workspace_write_error` prevents disk writes (`HEAD` still holds the "
+                "committed files). Do not edit build files, run `git checkout`/`git restore`, "
+                "or list `review_diff` in `CoderReport.disputed_findings` while "
+                "`workspace_write_error` is active; keep `HEAD`'s changed files in "
+                "`modified_files`, set `test_footers` to `[\"fx lint\"]` and "
+                "`disputed_findings` to `[]`, and report `workspace_write_error` in `summary`."
+            )
+        else:
+            f["remediation"] = (
+                f"Caused by missing or 0-byte working-tree build file(s) in '{f_dir}' "
+                "(see `migration_sanity/corrupted_working_tree_build_file`). Restore the "
+                "working-tree build file(s) from `HEAD` via atomic sibling `tempfile.mkstemp` "
+                "+ `os.write` + `os.replace` (never `open(..., \"w\")` or `git checkout --`), "
+                "then re-run `run_checks.sh`."
+            )
+
+
+annotate_corrupted_worktree_review_diff(all_findings)
+
+# Downgrade unamendable commit-message and corrupted working-tree findings when a
+# workspace write error occurred, or when build_verification built `test` during the run.
+def _downgrade_unwritable_workspace_findings(findings_list):
+    if not any(f["category"] == "workspace_write_error" for f in findings_list):
+        return
+    unwritable_corrupted_rem = (
+        "Workspace filesystem/mount write failure (`workspace_write_error`) prevents "
+        "restoring working-tree build files on disk (`HEAD` still holds the committed "
+        "files). Do not retry `tempfile.mkstemp`, `open(..., \"w\")`, "
+        "`git checkout`/`git restore`, `fx bazel2gn`, or builds; keep `HEAD`'s changed "
+        "files in `CoderReport.modified_files`, set `test_footers` to `[\"fx lint\"]` "
+        "and `disputed_findings` to `[]`, and report `workspace_write_error` in "
+        "`summary`."
+    )
+    for f in findings_list:
+        if not pcl.is_blocking_finding(f):
+            continue
+        if f["source"] == "commit_message_format":
             f["severity"] = "INFO"
+        elif f["category"] == "corrupted_working_tree_build_file":
+            f["severity"] = "INFO"
+            f["remediation"] = unwritable_corrupted_rem
+
+
+_downgrade_unwritable_workspace_findings(all_findings)
 if not builds_skipped and not any(f["category"] == "unbuilt_fx_test_tool" for f in all_findings):
     for f in all_findings:
         if (
@@ -2896,7 +5273,7 @@ if blocking_findings:
         print()
 others = [f for f in all_findings if not pcl.is_blocking_finding(f)]
 if others:
-    print(f"\nNon-blocking informational/waived notes ({len(others)}) — already satisfied, do NOT dispute:\n")
+    print(f"\nNon-blocking informational/waived notes ({len(others)}) -- already satisfied, do NOT dispute:\n")
     for f in others:
         print_finding("- ", f)
         print()
@@ -2920,6 +5297,8 @@ def _dir_in_any_subtree(sub_dir, parent_dirs):
     )
 
 
+# Check whether a finding is an expected human-disputable test-suite finding
+# (missing area aggregation test_suite() in Case 1/Case 2 or expanded empty test_suite()).
 def _is_missing_agg_disputable_finding(f, findings_list):
     rem = f.get("remediation") or ""
     if (
@@ -2934,10 +5313,14 @@ def _is_missing_agg_disputable_finding(f, findings_list):
     ):
         return True
     missing_dirs = _missing_agg_disputable_dirs(findings_list)
+    parity_cats = (
+        "test_dropped_from_tests_json",
+        "dual_build_bazel_variant_missing",
+    )
     if (
         missing_dirs
         and f.get("source") == "tests_json_parity"
-        and f.get("category") == "test_dropped_from_tests_json"
+        and f.get("category") in parity_cats
     ):
         f_path = f.get("file") or ""
         if f_path:
@@ -2948,7 +5331,7 @@ def _is_missing_agg_disputable_finding(f, findings_list):
             os.path.dirname(g["file"]).strip("/")
             for g in findings_list
             if g.get("source") == "tests_json_parity"
-            and g.get("category") == "test_dropped_from_tests_json"
+            and g.get("category") in parity_cats
             and g.get("file")
             and not _dir_in_any_subtree(
                 os.path.dirname(g["file"]).strip("/"), missing_dirs
@@ -2960,6 +5343,8 @@ def _is_missing_agg_disputable_finding(f, findings_list):
 
 # Format deterministic check script blocking items for the run_checks.sh summary footer.
 def _format_script_blocking_summary(findings_list):
+    if any(f.get("category") == "workspace_write_error" for f in findings_list):
+        return None
     script_blocking = [
         f
         for f in findings_list
@@ -2977,6 +5362,19 @@ def _format_script_blocking_summary(findings_list):
             for f in script_blocking
         }
     )
+    premature_note = ""
+    if any(
+        f.get("category") == "premature_pre_upload_git_commit"
+        for f in script_blocking
+    ):
+        premature_note = (
+            " Run `git reset HEAD~1` (without `--hard`) to move the local "
+            "commit back into the uncommitted working tree before re-running "
+            "`run_checks.sh`: Planter's host upload gate keeps "
+            "`PLANTER_CHANGE_BASE=HEAD` without `TAG: planter`, so leaving "
+            "`HEAD` committed fails upload with `empty_migration_diff` and "
+            "`premature_pre_upload_git_commit` is never check-runner skew."
+        )
     extra = ""
     if any(_is_missing_agg_disputable_finding(f, findings_list) for f in findings_list):
         extra = (
@@ -2990,10 +5388,65 @@ def _format_script_blocking_summary(findings_list):
         f"finding(s) ({', '.join(item_labels)}) in the workspace and re-run "
         "`run_checks.sh` BEFORE submitting `CoderReport` (including on rebased or "
         "follow-up patchsets). Do NOT stop early or submit `disputed_findings` "
-        f"while any fixable deterministic check script reports ERROR/WARNING.{extra}"
+        "while any fixable deterministic check script reports "
+        f"ERROR/WARNING.{premature_note}{extra}"
     )
 
 
+# Format the clean-pass footer, distinguishing an intentionally unmigrated
+# blocked or upstream-relocated target (where Planter's post-turn upload gate
+# emits expected empty_migration_diff) from a normal non-empty migration diff.
+def _format_clean_pass_summary(findings_list, changed_raw):
+    has_changed = bool((changed_raw or "").strip())
+    is_blocked_unmigrated = any(
+        f.get("category")
+        in ("target_blocked_by_unmigrated_deps", "target_directory_missing")
+        for f in findings_list
+    )
+    if not has_changed and is_blocked_unmigrated:
+        return (
+            "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
+            "checks (target directory is blocked by unmigrated upstream "
+            "dependencies or no longer exists in the checkout, and has no "
+            "migration diff). Keep `modified_files` set to `[]`, `test_footers` "
+            "set to `[\"fx lint\"]`, and `disputed_findings` set to `[]` in "
+            "`CoderReport` (including on retry rounds). Planter's post-turn "
+            "upload gate emits `migration_sanity/empty_migration_diff` whenever "
+            "`modified_files` is empty so no empty CL is uploaded before halting "
+            "the task; `empty_migration_diff` is the expected host empty-CL "
+            "guard, NOT check-runner skew, so NEVER add `empty_migration_diff` "
+            "to `disputed_findings`."
+        )
+    if not has_changed:
+        return (
+            "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
+            "checks (working tree currently has no modified files). If leaving "
+            "a blocked or pre-existing broken target unmigrated on purpose, "
+            "keep `modified_files: []`, `test_footers: [\"fx lint\"]`, and "
+            "`disputed_findings: []` (post-turn "
+            "`migration_sanity/empty_migration_diff` is Planter's expected "
+            "empty-CL halt guard, NOT check-runner skew, and must NEVER be "
+            "disputed). Otherwise author the migration edits in "
+            "`$PLANTER_WORKDIR` and re-run `run_checks.sh` before reporting."
+        )
+    # Allow disputing prior-round post-turn check-runner skew absent from live
+    # run_checks.sh (such as stale uncommitted-Git missing_bazel_migration_target_footer).
+    return (
+        "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` "
+        "checks. Set `disputed_findings` to `[]` in `CoderReport` unless a "
+        "prior-round post-turn check finding is absent from `run_checks.sh` "
+        "(other than `empty_migration_diff`, `premature_pre_upload_git_commit`, "
+        "`outside_changes`, or `task_prompt`; e.g. a stale uncommitted-Git "
+        "`commit_message_format/missing_bazel_migration_target_footer` on "
+        "`/COMMIT_MSG`), in which case report that check-runner skew in "
+        "`disputed_findings` (without running `git commit`) so the stale pin "
+        "or runner is refreshed."
+    )
+
+
+has_workspace_write_error = any(
+    f["category"] == "workspace_write_error" for f in blocking_findings
+)
 if blocking_findings:
     sources = sorted({f["source"] for f in blocking_findings})
     print(f"RESULT: FAIL: {len(blocking_findings)} blocking finding(s) ({counts(blocking_findings)}) from {', '.join(sources)}.")
@@ -3007,12 +5460,16 @@ if blocking_findings:
     # and only disputable check findings (missing-aggregation test findings or
     # expanded_empty_test_suite) and/or review_diff WARNINGs or verified
     # review_diff false positives remain.
-    if not script_action_note and (
-        missing_agg_findings
-        or all(
-            f["source"] == "review_diff"
-            and (f["severity"] == "WARNING" or id(f) in verified_diff_fp_ids)
-            for f in blocking_findings
+    if (
+        not script_action_note
+        and not has_workspace_write_error
+        and (
+            missing_agg_findings
+            or all(
+                f["source"] == "review_diff"
+                and (f["severity"] == "WARNING" or id(f) in verified_diff_fp_ids)
+                for f in blocking_findings
+            )
         )
     ):
         dispute_parts = []
@@ -3037,50 +5494,90 @@ if blocking_findings:
             dispute_parts.append(
                 f"verified macro/forwarding-group/label false positive(s) ({items_str})"
             )
-        elif any(f["source"] == "review_diff" for f in blocking_findings):
-            dispute_parts.append("`review_diff` WARNING / verified false positive(s)")
-        print(
-            "NOTE: all fixable deterministic check scripts passed; only "
-            + " and ".join(dispute_parts)
-            + " remain. Ensure the package `test_suite()` is defined with explicit "
-            "`tests = [...]` (omitting `visibility` until the aggregation package is "
-            "known when unexported; never add a per-package `bazel_test_suite` or "
-            "guess an aggregation directory) and list each remaining item in "
-            "`CoderReport.disputed_findings` (plus `summary`: for "
-            "`expanded_empty_test_suite`, request that a human reviewer ensure that "
-            "all relevant tests in the package have been included and state that "
-            "agents must not resolve that comment; for `unexported_bazel_test`, ask "
-            "the reviewer which aggregation `test_suite()` -- or where a new one, "
-            "with a matching `bazel_test_suite` in `BUILD.gn`, should be added if "
-            "none exists -- the package's `test_suite()`(s) should be added to, "
-            "suggesting asking the Build team if they do not know). Drop stale "
-            "`disputed_findings` entries for checks that now pass (never drop "
-            "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
-            "expansion remains in the change, and keep any post-turn check finding "
-            "absent from `run_checks.sh` repeating across consecutive rounds due to "
-            "host/container check-runner skew). Each `reason` in "
-            "`disputed_findings` is posted directly to the human reviewer as a "
-            "Gerrit review thread, so write a short, factual message addressed to "
-            "a human."
-        )
+        other_diff_warnings = []
+        seen_other_diff = set(macro_dispute_items)
+        for f in blocking_findings:
+            if f["source"] == "review_diff" and id(f) not in verified_diff_fp_ids:
+                k = (f.get("category", ""), f.get("file", ""))
+                if k not in seen_other_diff:
+                    seen_other_diff.add(k)
+                    other_diff_warnings.append(k)
+        if other_diff_warnings:
+            warn_str = ", ".join(
+                f"`review_diff/{cat}` (`{p}`)" if p else f"`review_diff/{cat}`"
+                for cat, p in other_diff_warnings
+            )
+            dispute_parts.append(f"`review_diff` WARNING(s) ({warn_str})")
+        # Never instruct the coder to emit disputed_findings during partial preview runs.
+        if builds_skipped or only:
+            print(
+                "NOTE: partial check preview only (`--skip-build` / `--only`): only "
+                + " and ".join(dispute_parts)
+                + " remain in the checks run so far, but build verification and "
+                "commit-message checks were skipped. Do NOT submit `CoderReport` or "
+                "populate `disputed_findings` after a `--skip-build` or `--only` run: "
+                "finish targeted build/test verification, amend `HEAD` with `Test:` "
+                "and `Bazel-Migration-Target:` footers when `HEAD` carries `TAG: planter` "
+                "(otherwise keep Git edits uncommitted), and run full `run_checks.sh` "
+                "(with no flags) before reporting any remaining `disputed_findings`."
+            )
+        else:
+            print(
+                "NOTE: all fixable deterministic check scripts passed; only "
+                + " and ".join(dispute_parts)
+                + " remain. Ensure the package `test_suite()` is defined with explicit "
+                "`tests = [...]` (omitting `visibility` until the aggregation package is "
+                "known when unexported; never add a per-package `bazel_test_suite` or "
+                "guess an aggregation directory) and list each remaining item in "
+                "`CoderReport.disputed_findings` (plus `summary`: for "
+                "`expanded_empty_test_suite`, request that a human reviewer ensure that "
+                "all relevant tests in the package have been included and state that "
+                "agents must not resolve that comment; for `unexported_bazel_test`, ask "
+                "the reviewer which aggregation `test_suite()` -- or where a new one, "
+                "with a matching `bazel_test_suite` in `BUILD.gn`, should be added if "
+                "none exists -- the package's `test_suite()`(s) should be added to, "
+                "suggesting asking the Build team if they do not know). Include one "
+                "`disputed_findings` entry per `(source, category, file)` across ALL "
+                "applicable items together (both the `review_diff` / human-review "
+                "finding(s) above AND any prior-round post-turn check finding absent "
+                "from `run_checks.sh`, other than `empty_migration_diff`, "
+                "`premature_pre_upload_git_commit`, `outside_changes`, or "
+                "`task_prompt` -- e.g. uncommitted-Git "
+                "`commit_message_format/missing_bazel_migration_target_footer` on "
+                "`/COMMIT_MSG`, without running `git commit` -- caused by "
+                "host/container check-runner skew). Drop only entries for previously "
+                "failing `run_checks.sh` checks that you fixed (never drop post-turn "
+                "skew or an active `test_suite_layout/expanded_empty_test_suite`). "
+                "Each `reason` in `disputed_findings` is posted directly to the human "
+                "reviewer as a Gerrit review thread, so write a short, factual "
+                "message addressed to a human."
+            )
 else:
-    # Distinguish one-turn mid-turn pin lag from persistent host/container check skew.
     print(
-        "RESULT: PASS: no blocking findings in live `$PLANTER_PROJECT_DIR` checks. "
-        "Set `disputed_findings` to `[]` in `CoderReport` (including once if a mid-turn "
-        "machinery update missed the prior round's start-of-turn check snapshot). Only if "
-        "the exact same post-turn check finding absent from `run_checks.sh` repeats across "
-        "consecutive clean rounds with no mid-turn update, report that persistent check-"
-        "runner skew in `disputed_findings` so the stale pin or runner is refreshed."
+        _format_clean_pass_summary(
+            all_findings, os.environ.get("PLANTER_CHANGED_FILES", "")
+        )
     )
 if any(f["category"] == "workspace_write_error" for f in blocking_findings):
     print(
         "NOTE: workspace filesystem/mount write failure detected (`workspace_write_error`). "
-        "Stop retrying build or `git commit` write commands, set `test_footers` to "
-        "`[\"fx lint\"]` and `disputed_findings` to `[]` in `CoderReport` "
-        "(empty `test_footers` fails `test_verifier` with `missing_test_footer`, while "
-        "target-bearing `Test:` commands trigger spurious query errors on an unwritable "
-        "mount), and report the mount write failure in `summary`."
+        "Stop retrying build or `git commit` write commands, keep `HEAD~1..HEAD` changed "
+        "files in `CoderReport.modified_files` when `HEAD` already holds this task's local "
+        "migration commit (never `[]`, which triggers `empty_migration_diff` when "
+        "`PLANTER_CHANGE_BASE=HEAD`), set `test_footers` to `[\"fx lint\"]` and "
+        "`disputed_findings` to `[]` in `CoderReport` (empty `test_footers` fails "
+        "`test_verifier` with `missing_test_footer`, while target-bearing `Test:` commands "
+        "trigger spurious query errors on an unwritable mount), and report the mount write "
+        "failure in `summary`."
+    )
+if any(f["category"] == "rbe_auth_error" for f in blocking_findings):
+    print(
+        "NOTE: remote build (RBE) authentication failure detected (`rbe_auth_error`). "
+        "Do not retry failing RBE `fx build` or `fx bazel` commands; fix all static "
+        "check findings, keep pre-upload Git edits uncommitted in the working tree "
+        "(or `git commit --amend` only when `HEAD` already carries `TAG: planter`), "
+        "keep all changed files in `CoderReport.modified_files`, and note the RBE "
+        "credential error in `summary`."
     )
 if only:
     print("NOTE: only some checks ran (--only). Run all of them before reporting.")
