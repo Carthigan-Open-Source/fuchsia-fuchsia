@@ -33,6 +33,7 @@ pub fn target_to_gn_conditional(target: &str) -> Result<String> {
         let (target_arch, target_os) = match target {
             "aarch64-apple-darwin" => ("aarch64", "macos"),
             "aarch64-linux-android" => ("aarch64", "android"),
+            "arm64ec-pc-windows-msvc" => ("arm64ec", "windows"),
             "riscv32i-unknown-none-elf" => ("riscv32i", "unknown"),
             "riscv32imc-unknown-none-elf" => ("riscv32imc", "unknown"),
             "thumbv6m-none-eabi" => ("thumbv6m", "unknown"),

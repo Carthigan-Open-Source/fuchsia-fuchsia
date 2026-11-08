@@ -342,6 +342,12 @@ CRATE_ANNOTATIONS = {
             ],
         ),
     ],
+    "psm": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
     "ref-cast": [
         crate.annotation(
             version = "1.0.27",
@@ -412,6 +418,12 @@ CRATE_ANNOTATIONS = {
             rustc_flags = [
                 '--cfg=fast_arithmetic="64"',
             ],
+        ),
+    ],
+    "stacker": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
         ),
     ],
     "thiserror": [

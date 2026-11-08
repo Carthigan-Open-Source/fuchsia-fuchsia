@@ -200,4 +200,16 @@ CRATE_ANNOTATION_OVERWRITES = {
             gen_build_script = False,
         ),
     ],
+    "psm": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
+    "stacker": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
 }

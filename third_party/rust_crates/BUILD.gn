@@ -1480,19 +1480,19 @@ group("percent-encoding-2.3.2") {
 }
 
 group("pest") {
-  public_deps = [ ":pest-v2_9_2" ]
+  public_deps = [ ":pest-v2_9_4" ]
 }
 
-group("pest-2.9.2") {
-  public_deps = [ ":pest-v2_9_2" ]
+group("pest-2.9.4") {
+  public_deps = [ ":pest-v2_9_4" ]
 }
 
 group("pest_derive") {
-  public_deps = [ ":pest_derive-v2_9_2($host_toolchain)" ]
+  public_deps = [ ":pest_derive-v2_9_4($host_toolchain)" ]
 }
 
-group("pest_derive-2.9.2") {
-  public_deps = [ ":pest_derive-v2_9_2" ]
+group("pest_derive-2.9.4") {
+  public_deps = [ ":pest_derive-v2_9_4" ]
 }
 
 if (!(current_os == "fuchsia")) {
@@ -10735,8 +10735,8 @@ rustc_library("handlebars-v6_4_4") {
   deps += [ ":derive_builder-v0_20_2" ]
   deps += [ ":log-v0_4_34" ]
   deps += [ ":num-order-v1_2_0" ]
-  deps += [ ":pest-v2_9_2" ]
-  deps += [ ":pest_derive-v2_9_2($host_toolchain)" ]
+  deps += [ ":pest-v2_9_4" ]
+  deps += [ ":pest_derive-v2_9_4($host_toolchain)" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":thiserror-v2_0_21" ]
@@ -15668,18 +15668,18 @@ rustc_library("percent-encoding-v2_3_2") {
   applicable_licenses = [ ":percent-encoding-v2_3_2.license" ]
 }
 
-license("pest-v2_9_2.license") {
+license("pest-v2_9_4.license") {
   public_package_name = "pest"
   license_files = [
-    "//third_party/rust_crates/vendor/pest-2.9.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pest-2.9.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pest-2.9.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pest-2.9.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("pest-v2_9_2") {
+rustc_library("pest-v2_9_4") {
   crate_name = "pest"
-  source_root = "//third_party/rust_crates/vendor/pest-2.9.2/src/lib.rs"
-  output_name = "pest-e1385ff735a6c61"
+  source_root = "//third_party/rust_crates/vendor/pest-2.9.4/src/lib.rs"
+  output_name = "pest-bb996c5587409d5f"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -15687,14 +15687,16 @@ rustc_library("pest-v2_9_2") {
 
   deps = []
   deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":psm-v0_1_24" ]
+  deps += [ ":stacker-v0_1_25" ]
   deps += [ ":ucd-trie-v0_1_7" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=e1385ff735a6c61",
-    "-Cextra-filename=-e1385ff735a6c61",
+    "-Cmetadata=bb996c5587409d5f",
+    "-Cextra-filename=-bb996c5587409d5f",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"memchr\"",
     "--cfg=feature=\"std\"",
@@ -15702,116 +15704,116 @@ rustc_library("pest-v2_9_2") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pest-v2_9_2.license" ]
+  applicable_licenses = [ ":pest-v2_9_4.license" ]
 }
 
-license("pest_derive-v2_9_2.license") {
+license("pest_derive-v2_9_4.license") {
   public_package_name = "pest_derive"
   license_files = [
-    "//third_party/rust_crates/vendor/pest_derive-2.9.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pest_derive-2.9.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pest_derive-2.9.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pest_derive-2.9.4/LICENSE-MIT",
   ]
 }
 
-rustc_macro("pest_derive-v2_9_2") {
+rustc_macro("pest_derive-v2_9_4") {
   crate_name = "pest_derive"
-  source_root = "//third_party/rust_crates/vendor/pest_derive-2.9.2/src/lib.rs"
-  output_name = "pest_derive-ae35ffbea348c0ce"
+  source_root = "//third_party/rust_crates/vendor/pest_derive-2.9.4/src/lib.rs"
+  output_name = "pest_derive-e3e6e0292f544b3c"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pest-v2_9_2" ]
-  deps += [ ":pest_generator-v2_9_2" ]
+  deps += [ ":pest-v2_9_4" ]
+  deps += [ ":pest_generator-v2_9_4" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=ae35ffbea348c0ce",
-    "-Cextra-filename=-ae35ffbea348c0ce",
+    "-Cmetadata=e3e6e0292f544b3c",
+    "-Cextra-filename=-e3e6e0292f544b3c",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pest_derive-v2_9_2.license" ]
+  applicable_licenses = [ ":pest_derive-v2_9_4.license" ]
 }
 
-license("pest_generator-v2_9_2.license") {
+license("pest_generator-v2_9_4.license") {
   public_package_name = "pest_generator"
   license_files = [
-    "//third_party/rust_crates/vendor/pest_generator-2.9.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pest_generator-2.9.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pest_generator-2.9.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pest_generator-2.9.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("pest_generator-v2_9_2") {
+rustc_library("pest_generator-v2_9_4") {
   crate_name = "pest_generator"
   source_root =
-      "//third_party/rust_crates/vendor/pest_generator-2.9.2/src/lib.rs"
-  output_name = "pest_generator-780c969821cb6a80"
+      "//third_party/rust_crates/vendor/pest_generator-2.9.4/src/lib.rs"
+  output_name = "pest_generator-1a0ee128a4c5c1cf"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pest-v2_9_2" ]
-  deps += [ ":pest_meta-v2_9_2" ]
+  deps += [ ":pest-v2_9_4" ]
+  deps += [ ":pest_meta-v2_9_4" ]
   deps += [ ":proc-macro2-v1_0_107" ]
   deps += [ ":quote-v1_0_47" ]
-  deps += [ ":syn-v2_0_119" ]
+  deps += [ ":syn-v3_0_9" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=780c969821cb6a80",
-    "-Cextra-filename=-780c969821cb6a80",
+    "-Cmetadata=1a0ee128a4c5c1cf",
+    "-Cextra-filename=-1a0ee128a4c5c1cf",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pest_generator-v2_9_2.license" ]
+  applicable_licenses = [ ":pest_generator-v2_9_4.license" ]
 }
 
-license("pest_meta-v2_9_2.license") {
+license("pest_meta-v2_9_4.license") {
   public_package_name = "pest_meta"
   license_files = [
-    "//third_party/rust_crates/vendor/pest_meta-2.9.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pest_meta-2.9.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pest_meta-2.9.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pest_meta-2.9.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("pest_meta-v2_9_2") {
+rustc_library("pest_meta-v2_9_4") {
   crate_name = "pest_meta"
-  source_root = "//third_party/rust_crates/vendor/pest_meta-2.9.2/src/lib.rs"
-  output_name = "pest_meta-573814beae716ea6"
+  source_root = "//third_party/rust_crates/vendor/pest_meta-2.9.4/src/lib.rs"
+  output_name = "pest_meta-33e67f4617ddea04"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pest-v2_9_2" ]
+  deps += [ ":pest-v2_9_4" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=573814beae716ea6",
-    "-Cextra-filename=-573814beae716ea6",
+    "-Cmetadata=33e67f4617ddea04",
+    "-Cextra-filename=-33e67f4617ddea04",
     "--cfg=feature=\"default\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pest_meta-v2_9_2.license" ]
+  applicable_licenses = [ ":pest_meta-v2_9_4.license" ]
 }
 
 license("petgraph-v0_8_3.license") {
@@ -17331,6 +17333,38 @@ rustc_library("psl-types-v2_0_11") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":psl-types-v2_0_11.license" ]
+}
+
+license("psm-v0_1_24.license") {
+  public_package_name = "psm"
+  license_files = [
+    "//third_party/rust_crates/vendor/psm-0.1.24/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/psm-0.1.24/LICENSE-MIT",
+  ]
+}
+
+rustc_library("psm-v0_1_24") {
+  crate_name = "psm"
+  source_root = "//third_party/rust_crates/vendor/psm-0.1.24/src/lib.rs"
+  output_name = "psm-f73fcb7fdc4e7746"
+  edition = "2015"
+  disable_clippy = true
+  enforce_source_listing = false
+  configs -= [ "//build/config/rust:2018_idioms" ]
+
+  deps = []
+
+  rustenv = []
+
+  rustflags = [
+    "--cap-lints=allow",
+    "-Cmetadata=f73fcb7fdc4e7746",
+    "-Cextra-filename=-f73fcb7fdc4e7746",
+  ]
+
+  visibility = [ ":*" ]
+
+  applicable_licenses = [ ":psm-v0_1_24.license" ]
 }
 
 license("ptr_meta-v0_3_2.license") {
@@ -20893,8 +20927,8 @@ rustc_library("serde_json5-v0_2_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pest-v2_9_2" ]
-  deps += [ ":pest_derive-v2_9_2($host_toolchain)" ]
+  deps += [ ":pest-v2_9_4" ]
+  deps += [ ":pest_derive-v2_9_4($host_toolchain)" ]
   deps += [ ":serde-v1_0_229" ]
 
   rustenv = []
@@ -22023,6 +22057,47 @@ rustc_library("stable_deref_trait-v1_2_1") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":stable_deref_trait-v1_2_1.license" ]
+}
+
+license("stacker-v0_1_25.license") {
+  public_package_name = "stacker"
+  license_files = [
+    "//third_party/rust_crates/vendor/stacker-0.1.25/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/stacker-0.1.25/LICENSE-MIT",
+  ]
+}
+
+rustc_library("stacker-v0_1_25") {
+  crate_name = "stacker"
+  source_root = "//third_party/rust_crates/vendor/stacker-0.1.25/src/lib.rs"
+  output_name = "stacker-6dc756799b24c685"
+  edition = "2021"
+  disable_clippy = true
+  enforce_source_listing = false
+  configs -= [ "//build/config/rust:2018_idioms" ]
+
+  deps = []
+  deps += [ ":libc-v0_2_190" ]
+  deps += [ ":cfg-if-v1_0_5" ]
+  deps += [ ":psm-v0_1_24" ]
+  if (false && false) {
+    deps += [ ":windows-sys-v0_61_2" ]
+  }
+  if (false && !false) {
+    deps += [ ":windows-sys-v0_61_2" ]
+  }
+
+  rustenv = []
+
+  rustflags = [
+    "--cap-lints=allow",
+    "-Cmetadata=6dc756799b24c685",
+    "-Cextra-filename=-6dc756799b24c685",
+  ]
+
+  visibility = [ ":*" ]
+
+  applicable_licenses = [ ":stacker-v0_1_25.license" ]
 }
 
 license("static_assertions-v1_1_0.license") {
