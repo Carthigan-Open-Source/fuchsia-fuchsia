@@ -1,0 +1,348 @@
+#!/usr/bin/env fuchsia-vendored-python
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for empty_build_bazel and includecode checks in migration_sanity.sh."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "migration_sanity.sh"
+)
+
+HEADER = """\
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""
+
+
+def _git(repo: str, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", repo, *args], text=True
+    ).strip()
+
+
+def _init_repo(tmpdir: str, files: dict[str, str]) -> str:
+    _git(tmpdir, "init", "-q")
+    _git(tmpdir, "config", "user.email", "test@example.com")
+    _git(tmpdir, "config", "user.name", "Test User")
+    for rel_path, content in files.items():
+        full_path = os.path.join(tmpdir, rel_path)
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(content)
+    _git(tmpdir, "add", ".")
+    _git(tmpdir, "commit", "-q", "-m", "base")
+    return _git(tmpdir, "rev-parse", "HEAD")
+
+
+def _write_file(repo: str, rel_path: str, content: str) -> None:
+    full_path = os.path.join(repo, rel_path)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _run_migration_sanity(
+    repo: str, base_sha: str, target_dir: str, changed_files: list[str]
+) -> list[dict]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")}
+    env.update(
+        {
+            "PLANTER_WORKDIR": repo,
+            "PLANTER_TARGET_DIR": target_dir,
+            "PLANTER_TARGET_DIRS": target_dir,
+            "PLANTER_CHANGE_BASE": base_sha,
+            "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+            "PLANTER_CHANGED_FILES": "\n".join(changed_files),
+        }
+    )
+    out = subprocess.run(
+        ["bash", SCRIPT], env=env, capture_output=True, text=True, check=True
+    )
+    return json.loads(out.stdout)
+
+
+class MigrationSanityIncludecodeAndEmptyBazelTest(unittest.TestCase):
+    def test_empty_build_bazel_flagged_when_no_targets_or_bzl_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": HEADER
+                    + 'source_set("foo") {\n  sources = [ "foo.cc" ]\n}\n',
+                },
+            )
+            bz_rel = "src/foo/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'package(default_applicable_licenses = ["//:license"])\n',
+            )
+            findings = _run_migration_sanity(tmpdir, base, "src/foo", [bz_rel])
+            cats = [f["category"] for f in findings]
+            self.assertIn("empty_build_bazel", cats, findings)
+            empty_f = next(
+                f for f in findings if f["category"] == "empty_build_bazel"
+            )
+            self.assertEqual(empty_f["severity"], "error")
+            self.assertEqual(empty_f["file"], bz_rel)
+
+    def test_bzl_package_boundary_and_exports_files_not_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"README.md": "init\n"})
+            bzl_pkg_bz = "tools/rules/BUILD.bazel"
+            _write_file(tmpdir, "tools/rules/helper.bzl", 'HELPER = "ok"\n')
+            _write_file(
+                tmpdir,
+                bzl_pkg_bz,
+                HEADER
+                + 'package(default_applicable_licenses = ["//:license"])\n',
+            )
+            exp_bz = "src/data/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                exp_bz,
+                HEADER
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + 'exports_files(["config.json"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "src/data", [bzl_pkg_bz, exp_bz]
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("empty_build_bazel", cats, findings)
+
+    def test_includecode_region_tag_removed_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "examples/echo/BUILD.gn"
+            doc_rel = "docs/development/echo.md"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + "# [START bin]\n"
+                    + 'executable("bin") {\n  sources = [ "main.cc" ]\n}\n'
+                    + "# [END bin]\n"
+                    + "# [START unused]\n"
+                    + 'group("extra") {}\n'
+                    + "# [END unused]\n",
+                    doc_rel: "# Echo\n\n"
+                    + "{% includecode\n"
+                    + '   gerrit_path="examples/echo/BUILD.gn"\n'
+                    + '   region_tag="bin" %}\n',
+                },
+            )
+            bz_rel = "examples/echo/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_binary")\n\n'
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + 'fx_cc_binary(\n    name = "bin",\n    srcs = ["main.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                gn_rel,
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'executable("bin") {\n  sources = [ "main.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "examples/echo", [gn_rel, bz_rel]
+            )
+            inc_findings = [
+                f
+                for f in findings
+                if f["category"] == "includecode_region_tag_removed"
+            ]
+            self.assertEqual(len(inc_findings), 1, findings)
+            self.assertEqual(inc_findings[0]["severity"], "error")
+            self.assertIn("bin", inc_findings[0]["message"])
+            self.assertIn(doc_rel, inc_findings[0]["message"])
+            self.assertNotIn("unused", inc_findings[0]["message"])
+
+    def test_includecode_preserved_above_sentinel_passes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "examples/echo/BUILD.gn"
+            doc_rel = "docs/development/echo.md"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + "#[START pkg]\n"
+                    + 'fuchsia_package("echo_pkg") {\n  deps = [ ":lib" ]\n}\n'
+                    + "#[END pkg]\n"
+                    + 'source_set("lib") {\n  sources = [ "lib.cc" ]\n}\n',
+                    doc_rel: "# Echo\n\n"
+                    + '{% includecode gerrit_path="examples/echo/BUILD.gn" region_tag="pkg" %}\n',
+                },
+            )
+            bz_rel = "examples/echo/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'load("//build/bazel/rules/cc:defs.bzl", "fx_cc_library")\n\n'
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + 'fx_cc_library(\n    name = "lib",\n    srcs = ["lib.cc"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                gn_rel,
+                HEADER
+                + "#[START pkg]\n"
+                + 'fuchsia_package("echo_pkg") {\n  deps = [ ":lib" ]\n}\n'
+                + "#[END pkg]\n\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'source_set("lib") {\n  sources = [ "lib.cc" ]\n}\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "examples/echo", [gn_rel, bz_rel]
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn("includecode_region_tag_removed", cats, findings)
+
+    def test_deleted_build_gn_with_whole_file_includecode_flagged(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "examples/tool/BUILD.gn"
+            doc_rel = "docs/development/tool.md"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + 'rustc_binary("tool") {\n  sources = [ "src/main.rs" ]\n}\n',
+                    doc_rel: '{% includecode gerrit_path="examples/tool/BUILD.gn" %}\n',
+                },
+            )
+            os.remove(os.path.join(tmpdir, gn_rel))
+            bz_rel = "examples/tool/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_binary")\n\n'
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + 'rustc_binary(\n    name = "tool",\n    srcs = ["src/main.rs"],\n    edition = "2024",\n)\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "examples/tool", [gn_rel, bz_rel]
+            )
+            inc_findings = [
+                f
+                for f in findings
+                if f["category"] == "includecode_region_tag_removed"
+            ]
+            self.assertEqual(len(inc_findings), 1, findings)
+            self.assertIn("whole file", inc_findings[0]["message"])
+
+    def test_unmigrated_target_dir_with_docs_includecode_emits_blocked_info(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_blocked = "examples/fidl/client_sync/BUILD.gn"
+            gn_unblocked = "examples/fidl/plain/BUILD.gn"
+            doc_rel = "docs/tutorials/sync-client.md"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_blocked: HEADER
+                    + "# [START bin]\n"
+                    + 'executable("bin") {\n  sources = [ "main.cc" ]\n}\n'
+                    + "# [END bin]\n",
+                    gn_unblocked: HEADER
+                    + 'executable("plain") {\n  sources = [ "main.cc" ]\n}\n',
+                    doc_rel: '{% includecode gerrit_path="examples/fidl/client_sync/BUILD.gn" region_tag="bin" %}\n',
+                },
+            )
+            blocked_findings = _run_migration_sanity(
+                tmpdir, base, "examples/fidl/client_sync", []
+            )
+            blocked_cats = [
+                (f["category"], f["severity"]) for f in blocked_findings
+            ]
+            self.assertIn(
+                ("target_blocked_by_unmigrated_deps", "INFO"),
+                blocked_cats,
+                blocked_findings,
+            )
+            self.assertNotIn(
+                ("missing_target_bazel_file", "error"),
+                blocked_cats,
+                blocked_findings,
+            )
+
+            plain_findings = _run_migration_sanity(
+                tmpdir, base, "examples/fidl/plain", []
+            )
+            plain_cats = [
+                (f["category"], f["severity"]) for f in plain_findings
+            ]
+            self.assertIn(
+                ("missing_target_bazel_file", "error"),
+                plain_cats,
+                plain_findings,
+            )
+
+    def test_untracked_binary_doc_and_unindexed_tag_on_deleted_build_gn(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gn_rel = "examples/custom/BUILD.gn"
+            doc_rel = "docs/development/custom.md"
+            base = _init_repo(
+                tmpdir,
+                {
+                    gn_rel: HEADER
+                    + 'rustc_binary("custom") {\n  sources = [ "src/main.rs" ]\n}\n',
+                    doc_rel: '{% includecode gerrit_path="examples/custom/BUILD.gn" region_tag="unindexed_tag" %}\n',
+                },
+            )
+            png_path = os.path.join(tmpdir, "docs/images/diagram.png")
+            os.makedirs(os.path.dirname(png_path), exist_ok=True)
+            with open(png_path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x80")
+
+            blocked_findings = _run_migration_sanity(
+                tmpdir, base, "examples/custom", []
+            )
+            blocked_cats = [
+                (f["category"], f["severity"]) for f in blocked_findings
+            ]
+            self.assertIn(
+                ("target_blocked_by_unmigrated_deps", "INFO"),
+                blocked_cats,
+                blocked_findings,
+            )
+
+            os.remove(os.path.join(tmpdir, gn_rel))
+            bz_rel = "examples/custom/BUILD.bazel"
+            _write_file(
+                tmpdir,
+                bz_rel,
+                HEADER
+                + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_binary")\n\n'
+                + 'package(default_applicable_licenses = ["//:license"])\n\n'
+                + 'rustc_binary(\n    name = "custom",\n    srcs = ["src/main.rs"],\n    edition = "2024",\n)\n',
+            )
+            del_findings = _run_migration_sanity(
+                tmpdir, base, "examples/custom", [gn_rel, bz_rel]
+            )
+            inc_findings = [
+                f
+                for f in del_findings
+                if f["category"] == "includecode_region_tag_removed"
+            ]
+            self.assertEqual(len(inc_findings), 1, del_findings)
+            self.assertIn("unindexed_tag", inc_findings[0]["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

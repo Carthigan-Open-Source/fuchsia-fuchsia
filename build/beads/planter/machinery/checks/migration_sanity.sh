@@ -104,8 +104,14 @@ set -euo pipefail
 # 15. missing_target_bazel_file (error) / target_blocked_by_unmigrated_deps (info): requires an
 #     assigned target directory with BUILD.gn to define BUILD.bazel unless any convertible or
 #     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope,
-#     GN-blocked constructs, disconnected zero-caller dead code, or a recorded pre-existing GN
-#     compile failure at the change base.
+#     GN-blocked constructs, //docs/ `{% includecode %}` references to BUILD.gn, disconnected
+#     zero-caller dead code, or a recorded pre-existing GN compile failure at the change base.
+# 16. empty_build_bazel (error): flags a newly created (or newly emptied) BUILD.bazel file that
+#     contains only metadata calls (`load`, `package`, `licenses`) in a directory without `.bzl`
+#     or workspace boundary files.
+# 17. includecode_region_tag_removed (error): flags deleting a BUILD.gn file or removing a
+#     `# [START <tag>]` / `# [END <tag>]` region from BUILD.gn when referenced by `{% includecode %}`
+#     under //docs/.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -2510,6 +2516,67 @@ def _inspect_disconnected_or_bitrotted_pkg_blocker(pkg_dir, gn_abs):
     return None
 
 
+_GN_REGION_MARKER_RE = re.compile(
+    r"(?m)^[ \t]*#[ \t]*\[(START|END)[ \t]+([A-Za-z0-9_.-]+)\]"
+)
+_DOC_INCLUDECODE_RE = re.compile(r"\{%\s*includecode\b(.*?)%\}", re.S)
+_DOC_GERRIT_PATH_RE = re.compile(r'\bgerrit_path\s*=\s*"([^"]+)"')
+_DOC_REGION_TAG_RE = re.compile(r'\bregion_tag\s*=\s*"([^"]+)"')
+_docs_includecode_cache = {}
+
+
+def _extract_gn_region_tags(text):
+    starts = set()
+    ends = set()
+    for m in _GN_REGION_MARKER_RE.finditer(text or ""):
+        if m.group(1) == "START":
+            starts.add(m.group(2))
+        else:
+            ends.add(m.group(2))
+    return starts & ends
+
+
+def _find_docs_includecode_refs(gn_rel):
+    """Returns `(doc_rel, region_tag)` pairs in `docs/` that includecode `gn_rel`."""
+    norm_gn = gn_rel.strip("/")
+    if norm_gn in _docs_includecode_cache:
+        return _docs_includecode_cache[norm_gn]
+    docs_abs = os.path.join(workdir, "docs")
+    if not norm_gn or not os.path.isdir(docs_abs):
+        _docs_includecode_cache[norm_gn] = []
+        return []
+    cand_docs = set(
+        git_lines(["grep", "-Fl", "--fixed-strings", norm_gn, "--", "docs/"])
+    )
+    for untrk in git_lines(
+        ["ls-files", "--others", "--exclude-standard", "--", "docs/"]
+    ):
+        cand_docs.add(untrk)
+    refs = []
+    for doc_rel in sorted(cand_docs):
+        doc_abs = os.path.join(workdir, doc_rel)
+        if not os.path.isfile(doc_abs):
+            continue
+        try:
+            doc_txt = open(doc_abs, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        if norm_gn not in doc_txt:
+            continue
+        for m in _DOC_INCLUDECODE_RE.finditer(doc_txt):
+            attrs = m.group(1)
+            gp_m = _DOC_GERRIT_PATH_RE.search(attrs)
+            if not gp_m or gp_m.group(1).strip("/") != norm_gn:
+                continue
+            rt_m = _DOC_REGION_TAG_RE.search(attrs)
+            rtag = rt_m.group(1).strip() if rt_m else ""
+            pair = (doc_rel, rtag)
+            if pair not in refs:
+                refs.append(pair)
+    _docs_includecode_cache[norm_gn] = refs
+    return refs
+
+
 findings = []
 gn_kept_pkg_test_deps_by_dir = {}
 
@@ -2605,6 +2672,15 @@ for pkg_dir in sorted(candidate_dirs):
             any_blocked, ext_blockers, unmig_children = (
                 _inspect_unmigrated_pkg_external_blockers(expected_bazel_dir, gn_abs)
             )
+            if not any_blocked:
+                doc_refs = _find_docs_includecode_refs(gn_rel)
+                if doc_refs:
+                    any_blocked = True
+                    for d_rel, rtag in doc_refs:
+                        tag_note = f' region_tag="{rtag}"' if rtag else ""
+                        lbl = f"//{d_rel} (includecode {gn_rel}{tag_note})"
+                        if lbl not in ext_blockers:
+                            ext_blockers.append(lbl)
             if any_blocked:
                 blocker_list = (
                     ", ".join(f"`{d}`" for d in ext_blockers[:6])
@@ -12578,6 +12654,94 @@ def _check_toplevel_compiled_targets():
         )
 
 
+# Check whether an AST module contains any call other than `load`, `package`, or `licenses`.
+def _has_productive_bazel_call(ast_tree):
+    for n in ast.walk(ast_tree):
+        if isinstance(n, ast.Call):
+            fn = n.func
+            cname = fn.id if isinstance(fn, ast.Name) else ast.unparse(fn)
+            if cname not in ("load", "package", "licenses"):
+                return True
+    return False
+
+
+# Check removed `# [START ...]` / `# [END ...]` region tags (or deleted BUILD.gn files)
+# referenced by `{% includecode ... %}` directives under //docs/.
+def _check_removed_includecode_regions():
+    for gn_rel in sorted(changed):
+        if os.path.basename(gn_rel) != "BUILD.gn":
+            continue
+        pkg = os.path.dirname(gn_rel).strip("/")
+        base_gn_txt = _git_show_base_file(gn_rel)
+        if not base_gn_txt:
+            continue
+        gn_full = os.path.join(workdir, gn_rel)
+        has_gn = os.path.isfile(gn_full)
+        cur_gn_txt = ""
+        if has_gn:
+            try:
+                cur_gn_txt = open(
+                    gn_full, encoding="utf-8", errors="replace"
+                ).read()
+            except OSError:
+                continue
+        base_tags = _extract_gn_region_tags(base_gn_txt)
+        cur_tags = _extract_gn_region_tags(cur_gn_txt) if has_gn else set()
+        removed_tags = base_tags - cur_tags
+        if has_gn and not removed_tags:
+            continue
+        doc_refs = _find_docs_includecode_refs(gn_rel)
+        if not doc_refs:
+            continue
+        broken = []
+        for doc_rel, rtag in doc_refs:
+            if not has_gn:
+                broken.append((doc_rel, rtag))
+            elif rtag and rtag in removed_tags:
+                broken.append((doc_rel, rtag))
+        if not broken:
+            continue
+        sent_m = GN_SENTINEL_RE.search(cur_gn_txt) if has_gn else None
+        line_no = (cur_gn_txt.count("\n", 0, sent_m.start()) + 1) if sent_m else 1
+        ref_descs = [
+            f'`{d_rel}` (`region_tag="{rt}"`)' if rt else f"`{d_rel}` (whole file)"
+            for d_rel, rt in broken
+        ]
+        ref_summary = ", ".join(ref_descs[:5])
+        bz_rel = f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel"
+        if not has_gn:
+            msg = (
+                f"'{gn_rel}' was deleted, breaking `{{% includecode %}}` "
+                f"reference(s) in {ref_summary}."
+            )
+        else:
+            missing_list = ", ".join(
+                f"`{rt}`" for rt in dict.fromkeys(rt for _, rt in broken if rt)
+            )
+            msg = (
+                f"'{gn_rel}' removes `# [START ...]` / `# [END ...]` region tag(s) "
+                f"{missing_list} referenced via `{{% includecode %}}` in {ref_summary}."
+            )
+        rem = (
+            "`doc-checker` fails CQ when a `//docs/` `{% includecode %}` target file "
+            "or region tag disappears, and `build_only_scope` forbids editing `//docs/` "
+            "in a migration CL. If the enclosed GN block legitimately stays hand-written "
+            "above `## BAZEL2GN SENTINEL`, restore its `# [START <tag>]` and `# [END <tag>]` "
+            f"comments in '{gn_rel}'. Otherwise revert '{pkg or '.'}' "
+            f"(`git checkout HEAD -- {gn_rel}` and remove any newly created '{bz_rel}') "
+            f"to leave the package unmigrated until {ref_summary} is updated in a separate CL."
+        )
+        _emit(
+            findings,
+            "includecode_region_tag_removed",
+            "error",
+            gn_rel,
+            line_no,
+            msg,
+            rem,
+        )
+
+
 # Check unsynchronized out-of-target BUILD.bazel files and public headers placed in srcs
 def _check_unsynced_ancillary_and_hdrs():
     for bz_rel in sorted(changed):
@@ -12599,7 +12763,50 @@ def _check_unsynced_ancillary_and_hdrs():
         has_gn = os.path.isfile(gn_full)
         gn_txt = open(gn_full, encoding="utf-8").read() if has_gn else ""
         has_sent = "## BAZEL2GN SENTINEL" in gn_txt
-        is_new_bz = not bool(_git_show_base_file(bz_rel))
+        base_bz_txt = _git_show_base_file(bz_rel)
+        is_new_bz = not bool(base_bz_txt)
+        if not pkg.startswith("third_party/bazel_vendor/") and not _has_productive_bazel_call(
+            tree
+        ):
+            try:
+                sibling_names = os.listdir(os.path.dirname(bz_full))
+            except OSError:
+                sibling_names = []
+            is_bzl_or_repo_marker = any(
+                sn.endswith(".bzl")
+                or sn
+                in (
+                    "MODULE.bazel",
+                    "REPO.bazel",
+                    "WORKSPACE.bazel",
+                    "WORKSPACE.bzlmod",
+                )
+                for sn in sibling_names
+            )
+            base_had_calls = False
+            if base_bz_txt:
+                try:
+                    base_had_calls = _has_productive_bazel_call(
+                        ast.parse(base_bz_txt, filename=bz_full)
+                    )
+                except Exception:
+                    base_had_calls = False
+            if not is_bzl_or_repo_marker and (is_new_bz or base_had_calls):
+                _emit(
+                    findings,
+                    "empty_build_bazel",
+                    "error",
+                    bz_rel,
+                    1,
+                    f"'{bz_rel}' contains no Bazel targets, `exports_files(...)`, or "
+                    f"Starlark macro calls (and '{pkg}' defines no `.bzl` files requiring "
+                    "a package boundary).",
+                    f"Either migrate the targets in '{gn_rel}' into '{bz_rel}' "
+                    f"(synchronizing '{gn_rel}' with `fx bazel2gn -d {pkg}` if retained), "
+                    f"or delete the targetless '{bz_rel}' file (`rm {bz_rel}`) and leave "
+                    "blocked directories unmigrated (`modified_files: []`, "
+                    "`test_footers: [\"fx lint\"]`).",
+                )
         b_targets = parse_bazel_targets(bz_full, pkg_dir=pkg, text=bz_txt)
 
         # Check newly created ancillary BUILD.bazel files with unsynced skipped convertible rules
@@ -12901,6 +13108,7 @@ def _suppress_unwritable_migration_findings():
 
 _check_corrupted_working_tree_build_files()
 _check_toplevel_compiled_targets()
+_check_removed_includecode_regions()
 _check_unsynced_ancillary_and_hdrs()
 _suppress_unwritable_migration_findings()
 waive_verified_review_diff_findings()

@@ -16,7 +16,7 @@
         },
         {
             "name": "migration_sanity",
-            "description": "Checks sentinel sync, @bazel2gn:skip rules, unexported new_local_repository build_file sources, and truncated/unlinked working-tree build files (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unexported_local_repository_file, unnecessary_manual_tag, corrupted_working_tree_build_file).",
+            "description": "Checks sentinel sync, @bazel2gn:skip rules, unexported new_local_repository build_file sources, truncated/unlinked working-tree build files, targetless BUILD.bazel files, and //docs/ includecode region tags (skipped_convertible_target, unjustified_test_skip, redundant_bazel2gn_skip, unexported_local_repository_file, unnecessary_manual_tag, corrupted_working_tree_build_file, empty_build_bazel, includecode_region_tag_removed).",
             "script_file": "migration_sanity.sh",
             "enabled": true
         },
