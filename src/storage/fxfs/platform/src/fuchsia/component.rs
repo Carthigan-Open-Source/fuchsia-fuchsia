@@ -338,7 +338,7 @@ impl Component {
         // TODO(https://fxbug.dev/42063349) Add support for block sizes greater than the page size.
         let page_size = page_size();
         assert!(client.block_size() <= page_size.get() as u32);
-        assert!(page_size == MIN_BLOCK_SIZE);
+        assert!(page_size.get() == MIN_BLOCK_SIZE.get());
 
         let fs = FxFilesystemBuilder::new()
             .fsck_after_every_transaction(options.fsck_after_every_transaction.unwrap_or(false))

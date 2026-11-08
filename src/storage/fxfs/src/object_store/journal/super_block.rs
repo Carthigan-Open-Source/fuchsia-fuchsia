@@ -1018,7 +1018,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_generation_comparison_wrapping() {
-        const BLOCK_SIZE: BlockSize = BlockSize::new(MIN_SUPER_BLOCK_SIZE as u32).unwrap();
+        const BLOCK_SIZE: BlockSize = BlockSize::new(MIN_SUPER_BLOCK_SIZE).unwrap();
         let device =
             DeviceHolder::new(FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, BLOCK_SIZE.get() as u32));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
@@ -1373,7 +1373,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_invalid_object_ids_validation() {
-        const BLOCK_SIZE: BlockSize = BlockSize::new(MIN_SUPER_BLOCK_SIZE as u32).unwrap();
+        const BLOCK_SIZE: BlockSize = BlockSize::new(MIN_SUPER_BLOCK_SIZE).unwrap();
         let device =
             DeviceHolder::new(FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, BLOCK_SIZE.get() as u32));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");

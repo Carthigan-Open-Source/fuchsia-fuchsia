@@ -864,7 +864,7 @@ impl<K: FuzzyHash> LayerData<K> {
         if &header.magic != PERSISTENT_LAYER_MAGIC {
             return Err(anyhow!(FxfsError::Inconsistent).context("Invalid layer file magic"));
         }
-        let block_size = BlockSize::from_u64(header.block_size).ok_or_else(|| {
+        let block_size = BlockSize::new(header.block_size).ok_or_else(|| {
             anyhow!(FxfsError::Inconsistent)
                 .context(format!("Invalid block size {}", header.block_size))
         })?;
@@ -1446,7 +1446,7 @@ impl<K: Key, V: LayerValue> Layer<K, V> for SyncPersistentLayer<K, V> {
 }
 
 // This ensures that item_count can't be overflowed below.
-const_assert!(MAX_BLOCK_SIZE.size() <= u16::MAX as u64 + 1);
+const_assert!(MAX_BLOCK_SIZE.get() <= u16::MAX as u64 + 1);
 
 // -- Writer support --
 
@@ -1983,7 +1983,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_overlarge_block_size() {
         // At the upper end of the supported size.
-        const BLOCK_SIZE: BlockSize = BlockSize::from_u64(MAX_BLOCK_SIZE.size() * 2).unwrap();
+        const BLOCK_SIZE: BlockSize = BlockSize::new(MAX_BLOCK_SIZE.get() * 2).unwrap();
 
         let handle = FakeObjectHandle::new_with_block_size(Arc::new(FakeObject::new()), BLOCK_SIZE);
         PersistentLayerWriter::<_, i32, i32>::new(Writer::new(&handle).await, 0, BLOCK_SIZE)
@@ -2215,7 +2215,7 @@ mod tests {
         // At the upper end of the supported size.
         const BLOCK_SIZE: BlockSize = BlockSize::SIZE_512B;
         const ITEMS_PER_PHASE: u64 = 50;
-        const ITEM_COUNT: u64 = ITEMS_PER_PHASE * ((BLOCK_SIZE.size() / 8) + 2);
+        const ITEM_COUNT: u64 = ITEMS_PER_PHASE * ((BLOCK_SIZE.get() / 8) + 2);
 
         let mut to_find = Vec::new();
 
@@ -2266,7 +2266,7 @@ mod tests {
         const ITEMS_PER_PHASE: u64 = 50;
 
         // How many entries there are in a seek table block.
-        const SEEK_TABLE_ENTRIES: u64 = BLOCK_SIZE.size() / 8;
+        const SEEK_TABLE_ENTRIES: u64 = BLOCK_SIZE.get() / 8;
 
         // Number of entries to fill a seek block would need one more block of entries, but we're
         // starting low here on purpose to do a range and make sure we hit the size we are

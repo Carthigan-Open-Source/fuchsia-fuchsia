@@ -494,8 +494,8 @@ impl FxFilesystemBuilder {
 
         let image_builder_mode = self.options.image_builder_mode;
 
-        let device_block_size =
-            BlockSize::new(device.block_size()).expect("Device block size is not a power of 2");
+        let device_block_size = BlockSize::new(device.block_size() as u64)
+            .expect("Device block size is not a power of 2");
         let block_size = std::cmp::max(device_block_size, MIN_BLOCK_SIZE);
         assert!(block_size <= MAX_BLOCK_SIZE, "Max supported block size is 64KiB");
 
