@@ -5,20 +5,26 @@
 //! Fake UFS host controller and device for unit and integration tests.
 
 use crate::UfsError;
-use crate::constants::{GEOMETRY_SIZE_UNIT, MIN_LOGICAL_BLOCK_SIZE, UTRD_OCS_MASK};
+use crate::constants::{GEOMETRY_SIZE_UNIT, MIN_LOGICAL_BLOCK_SIZE, OCS_OFFSET, UTRD_OCS_MASK};
 use crate::descriptors::{DescriptorType, DeviceDescriptor, GeometryDescriptor};
 use crate::registers::{
-    HostControllerEnableReg, HostControllerStatusReg, InterruptStatusReg, PowerModeStatus,
-    UicCommandArgument2Reg, UicCommandArgument3Reg, UicCommandReg, UtrListDoorBellReg,
+    HostControllerEnableReg, HostControllerStatusReg, HostUicErrorCodeDataLinkLayerReg,
+    HostUicErrorCodeDmeReg, HostUicErrorCodeNetworkLayerReg, HostUicErrorCodePhyAdapterLayerReg,
+    HostUicErrorCodeTransportLayerReg, InterruptStatusReg, PowerModeStatus, UicCommandArgument2Reg,
+    UicCommandArgument3Reg, UicCommandReg, UtrListDoorBellReg,
 };
 use crate::request_list::{DataDirection, TransferRequestDescriptor};
 use crate::scsi::{InquiryData, ReadCapacity10Data, ScsiOpcode};
 use crate::transfer_request_processor::TransferRequestProcessor;
+use fuchsia_sync::Mutex;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
 use mmio::{Mmio, MmioError, ReadableRegister, Register, WritableRegister};
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 use zerocopy::byteorder::big_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -120,23 +126,38 @@ impl FakeUfs {
 }
 
 /// Driver-side MMIO backed by a plain VMO that emulates the register semantics the driver relies
-/// on: `IS` is write-1-to-clear and `UTRLDBR` is write-1-to-set. Other registers are plain memory;
-/// the fake hardware updates them through [`FakeUtp::regs`] or its own VMO mapping.
+/// on: `IS` is write-1-to-clear, `UTRLDBR` is write-1-to-set, and `UECPA..UECDME` clear on read.
+/// Other registers are plain memory; the fake hardware updates them through [`FakeUtp::regs`] or
+/// its own VMO mapping.
 pub struct FakeMmio {
     inner: MmioRegion<VmoMemory>,
+    clear_inner: Mutex<MmioRegion<VmoMemory>>,
     hce_stuck: bool,
+    uic_error_reads: AtomicU32,
 }
 
 impl FakeMmio {
     /// Maps `size` bytes of `vmo`.
     pub fn new(vmo: &zx::Vmo, size: usize) -> Self {
-        let vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-        Self { inner: VmoMapping::map(0, size, vmo).unwrap(), hce_stuck: false }
+        let mapped_vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let clear_vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        Self {
+            inner: VmoMapping::map(0, size, mapped_vmo).unwrap(),
+            clear_inner: Mutex::new(VmoMapping::map(0, size, clear_vmo).unwrap()),
+            hce_stuck: false,
+            uic_error_reads: AtomicU32::new(0),
+        }
     }
 
     /// When `stuck` is `true`, ignores writes that clear `HCE` (`bit 0 == 0`).
     pub fn set_hce_stuck(&mut self, stuck: bool) {
         self.hce_stuck = stuck;
+    }
+
+    /// Number of driver reads across `UECPA..UECDME`.
+    pub fn uic_error_reads(&self) -> u32 {
+        // ORDERING: Standalone test counter tracking read-to-clear UIC register accesses.
+        self.uic_error_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -158,7 +179,22 @@ impl Mmio for FakeMmio {
     }
 
     fn try_load32(&self, offset: usize) -> Result<u32, MmioError> {
-        self.inner.try_load32(offset)
+        let val = self.inner.try_load32(offset)?;
+        if matches!(
+            offset,
+            HostUicErrorCodePhyAdapterLayerReg::OFFSET
+                | HostUicErrorCodeDataLinkLayerReg::OFFSET
+                | HostUicErrorCodeNetworkLayerReg::OFFSET
+                | HostUicErrorCodeTransportLayerReg::OFFSET
+                | HostUicErrorCodeDmeReg::OFFSET
+        ) {
+            // ORDERING: Standalone test counter tracking read-to-clear UIC register accesses.
+            self.uic_error_reads.fetch_add(1, Ordering::Relaxed);
+            if val != 0 {
+                self.clear_inner.lock().store32(offset, 0);
+            }
+        }
+        Ok(val)
     }
 
     fn try_load64(&self, offset: usize) -> Result<u64, MmioError> {
@@ -199,16 +235,16 @@ impl Mmio for FakeMmio {
 }
 
 /// Upper bound on any fake-hardware wait, so a driver regression fails instead of hanging.
-pub const FAKE_HW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const FAKE_HW_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Polls `condition` every 100 us until it holds or [`FAKE_HW_TIMEOUT`] passes.
 pub fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while !condition() {
         if start.elapsed() > FAKE_HW_TIMEOUT {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        thread::sleep(Duration::from_micros(100));
     }
     true
 }
@@ -257,12 +293,12 @@ impl FakeUtp {
                 processor.service_interrupt();
             }
         });
-        let list = processor.request_list.lock();
+        let list = processor.request_list().lock();
         Self {
             regs: map_vmo(mmio_vmo, mmio_size),
-            utrl: map_vmo(list.io_buffer.vmo(), list.io_buffer.size()),
+            utrl: map_vmo(list.io_buffer().vmo(), list.io_buffer().size()),
             ucds: list
-                .request_slots
+                .request_slots()
                 .iter()
                 .map(|slot| {
                     map_vmo(slot.command_descriptor_io.vmo(), slot.command_descriptor_io.size())
@@ -290,13 +326,12 @@ impl FakeUtp {
 
     /// Returns `slot`'s UTRD.
     pub fn utrd(&self, slot: u8) -> TransferRequestDescriptor {
-        load_struct(&self.utrl, slot as usize * std::mem::size_of::<TransferRequestDescriptor>())
+        load_struct(&self.utrl, slot as usize * size_of::<TransferRequestDescriptor>())
     }
 
     /// Writes `ocs` into `slot`'s UTRD. Raises no interrupt.
     pub fn set_ocs(&mut self, slot: u8, ocs: u8) {
-        let offset = slot as usize * std::mem::size_of::<TransferRequestDescriptor>()
-            + TransferRequestDescriptor::OCS_OFFSET;
+        let offset = slot as usize * size_of::<TransferRequestDescriptor>() + OCS_OFFSET;
         let dword2 = self.utrl.load32(offset);
         self.utrl.store32(offset, (dword2 & !UTRD_OCS_MASK) | ocs as u32);
     }
@@ -315,7 +350,7 @@ impl FakeUtp {
 
     /// Reads the request UPIU of `slot` as a `T`.
     pub fn request<T: FromBytes>(&self, slot: u8) -> T {
-        T::read_from_bytes(&self.read_ucd(slot, 0, std::mem::size_of::<T>())).unwrap()
+        T::read_from_bytes(&self.read_ucd(slot, 0, size_of::<T>())).unwrap()
     }
 
     /// Sets `IS.UTRCS` and delivers the interrupt to the processor, as the controller and IRQ

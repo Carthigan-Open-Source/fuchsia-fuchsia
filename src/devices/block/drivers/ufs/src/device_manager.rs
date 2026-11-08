@@ -5,6 +5,15 @@
 //! UFS device initialization, descriptor/flag/attribute queries, UniPro link configuration and
 //! device features.
 
+use std::sync::Arc;
+
+use fidl_fuchsia_hardware_ufs as fufs;
+use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
+use fuchsia_async as fasync;
+use fuchsia_inspect::Property;
+use log::{error, info, warn};
+use mmio::Mmio;
+
 use crate::UfsError;
 use crate::constants::{
     DEVICE_INIT_POLL_INTERVAL, DEVICE_INIT_TIMEOUT, DL_AFC0_REQ_TIMEOUT_VAL,
@@ -14,9 +23,9 @@ use crate::constants::{
     HS_GEAR_ADAPT_MIN, HS_SERIES_B, INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY,
     INTEL_VENDOR_ID, LINK_STARTUP_ATTEMPTS, LINK_STARTUP_RETRY_DELAY, LINK_STATE_ACTIVE,
     LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32,
-    MAX_TRANSFER_BYTES, MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT,
-    PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
+    MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES,
+    PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO,
+    PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
     PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR,
     PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION,
     POWER_CONDITION_ACTIVE, POWER_MODE_CHANGE_TIMEOUT, QEMU_UFS_DEVICE_ID, REDHAT_VENDOR_ID,
@@ -25,12 +34,9 @@ use crate::constants::{
 use crate::descriptors::{
     Descriptor, DeviceDescriptor, GeometryDescriptor, UnitDescriptor, WriteBoosterBufferType,
 };
+use crate::inspect::{DeviceFlags, DeviceInspect};
 use crate::query::{Attribute, Flag, QueryUpiu, RefClkFreq};
 use crate::transfer_request_processor::TransferRequestProcessor;
-use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
-use fuchsia_inspect::{self as inspect, Property};
-use log::{error, info, warn};
-use mmio::Mmio;
 
 /// Host controller quirks, detected from the PCI vendor and device IDs or implied by the platform
 /// device bus.
@@ -59,26 +65,17 @@ impl Quirks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UfsPowerMode {
-    /// Idle.
-    Idle = 0x00,
-    /// Entering `Active`.
-    PreActive = 0x10,
-    /// Active.
+    /// Normal operational state serving commands and background operations (`0x11`).
     Active = 0x11,
-    /// Entering `Sleep`.
-    PreSleep = 0x20,
-    /// Sleep.
+    /// Low-power `UFS-Sleep` state with logic retention (`0x21`).
+    #[cfg(test)]
     Sleep = 0x21,
-    /// Entering `PowerDown`.
-    PrePowerDown = 0x30,
-    /// PowerDown.
-    PowerDown = 0x33,
 }
 
 /// A Unit Descriptor read by [`DeviceManager::discover_unit_descriptors`] together with the LUN
 /// it was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiscoveredUnit {
+pub struct DiscoveredUnit {
     /// LUN index (`0..lun_scan_count()`).
     pub lun: u8,
     /// The LUN's Unit Descriptor.
@@ -87,111 +84,11 @@ pub(crate) struct DiscoveredUnit {
 
 /// Returns the number of LUNs a device may have, from Geometry `bMaxNumberLU` (UFS 3.1/4.0 section
 /// 14.1.4.4: 0 means 8 logical units, 1 means 32), or `None` for a reserved value.
-fn lun_scan_count_from_max_number_lu(max_number_lu: u8) -> Option<u8> {
+fn lun_scan_count(max_number_lu: u8) -> Option<u8> {
     match max_number_lu {
         MAX_NUMBER_LU_8 => Some(LUN_SCAN_COUNT_8),
         MAX_NUMBER_LU_32 => Some(LUN_SCAN_COUNT_32),
         _ => None,
-    }
-}
-
-/// Inspect nodes and properties owned by [`DeviceManager`] under `root/ufs/controller`.
-#[derive(Debug, Default)]
-struct DeviceInspect {
-    _controller_node: inspect::Node,
-    _attributes_node: inspect::Node,
-    _unipro_node: inspect::Node,
-    _background_op_node: inspect::Node,
-    _writebooster_node: inspect::Node,
-    _max_transfer_bytes: inspect::UintProperty,
-    logical_unit_count: inspect::UintProperty,
-    reference_clock: inspect::StringProperty,
-    power_condition: inspect::UintProperty,
-    link_state: inspect::UintProperty,
-    b_boot_lun_en: inspect::UintProperty,
-    b_current_power_mode: inspect::UintProperty,
-    b_active_icc_level: inspect::UintProperty,
-    remote_version: inspect::UintProperty,
-    local_version: inspect::UintProperty,
-    host_t_activate: inspect::UintProperty,
-    device_t_activate: inspect::UintProperty,
-    host_granularity: inspect::UintProperty,
-    device_granularity: inspect::UintProperty,
-    pa_active_tx_data_lanes: inspect::UintProperty,
-    pa_active_rx_data_lanes: inspect::UintProperty,
-    pa_max_rx_hs_gear: inspect::UintProperty,
-    pa_tx_gear: inspect::UintProperty,
-    pa_rx_gear: inspect::UintProperty,
-    tx_termination: inspect::BoolProperty,
-    rx_termination: inspect::BoolProperty,
-    pa_hs_series: inspect::UintProperty,
-    power_mode: inspect::UintProperty,
-    is_background_op_enabled: inspect::BoolProperty,
-    is_write_booster_enabled: inspect::BoolProperty,
-    writebooster_buffer_flush_during_hibernate: inspect::BoolProperty,
-    writebooster_buffer_flush_enabled: inspect::BoolProperty,
-    write_booster_buffer_type: inspect::UintProperty,
-    user_space_configuration_option: inspect::UintProperty,
-    write_booster_dedicated_lu: inspect::UintProperty,
-    write_booster_buffer_size_in_bytes: inspect::UintProperty,
-}
-
-impl DeviceInspect {
-    fn new(ufs_node: &inspect::Node) -> Self {
-        let controller_node = ufs_node.create_child("controller");
-        let attributes_node = controller_node.create_child("attributes");
-        let unipro_node = controller_node.create_child("unipro");
-        let background_op_node = controller_node.create_child("background_operations");
-        let writebooster_node = controller_node.create_child("writebooster");
-        Self {
-            _max_transfer_bytes: controller_node
-                .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
-            logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
-            reference_clock: controller_node.create_string("reference_clock", ""),
-            power_condition: controller_node.create_uint("PowerCondition", POWER_CONDITION_ACTIVE),
-            link_state: controller_node.create_uint("LinkState", LINK_STATE_ACTIVE),
-            b_boot_lun_en: attributes_node.create_uint("bBootLunEn", 0),
-            b_current_power_mode: attributes_node
-                .create_uint("bCurrentPowerMode", UfsPowerMode::Active as u64),
-            b_active_icc_level: attributes_node
-                .create_uint("bActiveICCLevel", u64::from(HIGHEST_ACTIVE_ICC_LEVEL)),
-            remote_version: unipro_node.create_uint("remote_version", 0),
-            local_version: unipro_node.create_uint("local_version", 0),
-            host_t_activate: unipro_node.create_uint("host_t_activate", 0),
-            device_t_activate: unipro_node.create_uint("device_t_activate", 0),
-            host_granularity: unipro_node.create_uint("host_granularity", 0),
-            device_granularity: unipro_node.create_uint("device_granularity", 0),
-            pa_active_tx_data_lanes: unipro_node.create_uint("PA_ActiveTxDataLanes", 0),
-            pa_active_rx_data_lanes: unipro_node.create_uint("PA_ActiveRxDataLanes", 0),
-            pa_max_rx_hs_gear: unipro_node.create_uint("PA_MaxRxHSGear", 0),
-            pa_tx_gear: unipro_node.create_uint("PA_TxGear", 0),
-            pa_rx_gear: unipro_node.create_uint("PA_RxGear", 0),
-            tx_termination: unipro_node.create_bool("tx_termination", false),
-            rx_termination: unipro_node.create_bool("rx_termination", false),
-            pa_hs_series: unipro_node.create_uint("PA_HSSeries", 0),
-            power_mode: unipro_node.create_uint("power_mode", 0),
-            is_background_op_enabled: background_op_node
-                .create_bool("is_background_op_enabled", false),
-            is_write_booster_enabled: writebooster_node
-                .create_bool("is_write_booster_enabled", false),
-            writebooster_buffer_flush_during_hibernate: writebooster_node
-                .create_bool("writebooster_buffer_flush_during_hibernate", false),
-            writebooster_buffer_flush_enabled: writebooster_node
-                .create_bool("writebooster_buffer_flush_enabled", false),
-            write_booster_buffer_type: writebooster_node
-                .create_uint("write_booster_buffer_type", 0),
-            user_space_configuration_option: writebooster_node
-                .create_uint("user_space_configuration_option", 0),
-            write_booster_dedicated_lu: writebooster_node
-                .create_uint("write_booster_dedicated_lu", 0),
-            write_booster_buffer_size_in_bytes: writebooster_node
-                .create_uint("write_booster_buffer_size_in_bytes", 0),
-            _controller_node: controller_node,
-            _attributes_node: attributes_node,
-            _unipro_node: unipro_node,
-            _background_op_node: background_op_node,
-            _writebooster_node: writebooster_node,
-        }
     }
 }
 
@@ -207,6 +104,8 @@ pub struct DeviceManager {
     lun_scan_count: u8,
     /// LUN index of the active WriteBooster buffer (`0` for shared buffers).
     write_booster_buffer_lun: u8,
+    /// Shared with [`crate::server::UfsServer`], which records client flag mutations here.
+    flags: Arc<DeviceFlags>,
     inspect: DeviceInspect,
 }
 
@@ -216,17 +115,23 @@ impl DeviceManager {
         Self { quirks, ..Default::default() }
     }
 
-    /// Attaches the `controller` Inspect subtree and properties under `ufs_node`.
-    pub fn init_inspect(&mut self, ufs_node: &inspect::Node) {
-        self.inspect = DeviceInspect::new(ufs_node);
+    /// Returns the feature flag cache shared with [`crate::server::UfsServer`].
+    pub fn flags(&self) -> &Arc<DeviceFlags> {
+        &self.flags
     }
 
-    /// Records the number of bound logical units in `controller/logical_unit_count`.
-    pub fn record_logical_unit_count(&self, count: usize) {
-        self.inspect.logical_unit_count.set(count as u64);
+    /// Returns the device's Inspect properties.
+    pub fn inspect(&self) -> &DeviceInspect {
+        &self.inspect
+    }
+
+    /// Installs the device's Inspect properties.
+    pub fn set_inspect(&mut self, inspect: DeviceInspect) {
+        self.inspect = inspect;
     }
 
     /// Returns the cached Device Descriptor.
+    #[cfg(test)]
     pub fn device_descriptor(&self) -> &DeviceDescriptor {
         &self.device_descriptor
     }
@@ -238,22 +143,19 @@ impl DeviceManager {
 
     /// Installs descriptors without reading them from a device.
     #[cfg(test)]
-    pub(crate) fn set_descriptors(
-        &mut self,
-        device: DeviceDescriptor,
-        geometry: GeometryDescriptor,
-    ) {
+    pub fn set_descriptors(&mut self, device: DeviceDescriptor, geometry: GeometryDescriptor) {
         self.device_descriptor = device;
         self.geometry_descriptor = geometry;
     }
 
     /// Returns `bNumberLU` from the cached Device Descriptor.
+    #[cfg(test)]
     pub fn logical_unit_count(&self) -> u8 {
         self.device_descriptor.number_lu
     }
 
     /// Returns the number of LUNs to scan, from Geometry `bMaxNumberLU` (`0` before
-    /// [`Self::read_device_and_geometry_descriptors`]).
+    /// [`Self::read_descriptors`]).
     pub fn lun_scan_count(&self) -> u8 {
         self.lun_scan_count
     }
@@ -264,7 +166,7 @@ impl DeviceManager {
         processor: &TransferRequestProcessor<M>,
         req: &QueryUpiu,
     ) -> Result<QueryUpiu, UfsError> {
-        let resp = processor.send_query_request_upiu(req).await?;
+        let resp = processor.send_query_upiu(req).await?;
         if resp.header.response != 0 {
             warn!(
                 opcode = req.opcode,
@@ -308,15 +210,6 @@ impl DeviceManager {
         self.send_checked_query(processor, &QueryUpiu::set_flag_at_index(flag, index))
             .await
             .map(|_| ())
-    }
-
-    /// Clears a device flag at index 0.
-    pub async fn clear_flag<M: Mmio>(
-        &self,
-        processor: &TransferRequestProcessor<M>,
-        flag: Flag,
-    ) -> Result<(), UfsError> {
-        self.clear_flag_at_index(processor, flag, 0).await
     }
 
     /// Clears a device flag at `index` (LUN index for LU-dedicated WriteBooster flags).
@@ -369,7 +262,7 @@ impl DeviceManager {
     }
 
     /// Reads the Unit Descriptors of LUNs `0..lun_scan_count()`, skipping unreadable ones.
-    pub(crate) async fn discover_unit_descriptors<M: Mmio>(
+    pub async fn discover_unit_descriptors<M: Mmio>(
         &self,
         processor: &TransferRequestProcessor<M>,
     ) -> Vec<DiscoveredUnit> {
@@ -410,7 +303,7 @@ impl DeviceManager {
                 error!("Timed out waiting for fDeviceInit to clear");
                 return Err(UfsError::Timeout);
             }
-            fuchsia_async::Timer::new(zx::MonotonicInstant::after(DEVICE_INIT_POLL_INTERVAL)).await;
+            fasync::Timer::new(zx::MonotonicInstant::after(DEVICE_INIT_POLL_INTERVAL)).await;
         }
     }
 
@@ -418,10 +311,7 @@ impl DeviceManager {
     /// attribute write when the device already reports the target frequency. Best-effort: query
     /// failures are logged as warnings so devices that reject `bRefClkFreq` do not abort bring-up
     /// or `PowerDown` resume.
-    pub async fn init_reference_clock<M: Mmio>(
-        &self,
-        processor: &TransferRequestProcessor<M>,
-    ) -> Result<(), UfsError> {
+    pub async fn init_reference_clock<M: Mmio>(&self, processor: &TransferRequestProcessor<M>) {
         let (frequency, label) = if self.quirks.intel {
             (RefClkFreq::Freq19_2MHz, "19.2 MHz")
         } else {
@@ -435,17 +325,16 @@ impl DeviceManager {
                     self.write_attribute(processor, Attribute::RefClkFreq, 0, target).await
                 {
                     warn!(frequency:?, err:? = e; "Failed to write bRefClkFreq");
-                    return Ok(());
+                    return;
                 }
                 info!(frequency:?; "bRefClkFreq set");
             }
             Err(e) => {
                 warn!(err:? = e; "Failed to read bRefClkFreq");
-                return Ok(());
+                return;
             }
         }
         self.inspect.reference_clock.set(label);
-        Ok(())
     }
 
     /// Reads and caches the Device and Geometry Descriptors and derives the LUN scan bound.
@@ -453,7 +342,7 @@ impl DeviceManager {
     /// # Errors
     ///
     /// Returns `InvalidParameter` if Geometry `bMaxNumberLU` is neither 0 nor 1.
-    pub async fn read_device_and_geometry_descriptors<M: Mmio>(
+    pub async fn read_descriptors<M: Mmio>(
         &mut self,
         processor: &TransferRequestProcessor<M>,
     ) -> Result<(), UfsError> {
@@ -473,7 +362,7 @@ impl DeviceManager {
             total_raw_device_capacity = geometry.total_raw_device_capacity.get();
             "GeometryDescriptor read"
         );
-        self.lun_scan_count = match lun_scan_count_from_max_number_lu(geometry.max_number_lu) {
+        self.lun_scan_count = match lun_scan_count(geometry.max_number_lu) {
             Some(count) => count,
             None => {
                 error!(value = geometry.max_number_lu; "Invalid Geometry Descriptor bMaxNumberLU");
@@ -593,10 +482,7 @@ impl DeviceManager {
                 Ok(()) => break,
                 Err(e) if attempt < LINK_STARTUP_ATTEMPTS => {
                     warn!(attempt, err:? = e; "UIC power mode change attempt failed");
-                    fuchsia_async::Timer::new(zx::MonotonicInstant::after(
-                        LINK_STARTUP_RETRY_DELAY,
-                    ))
-                    .await;
+                    fasync::Timer::new(zx::MonotonicInstant::after(LINK_STARTUP_RETRY_DELAY)).await;
                 }
                 Err(e) => {
                     error!(err:? = e; "UIC power mode change failed");
@@ -607,8 +493,7 @@ impl DeviceManager {
 
         if self.quirks.intel {
             // Intel workaround: settle the link and clear pending DME errors via a probe.
-            fuchsia_async::Timer::new(zx::MonotonicInstant::after(INTEL_POST_POWER_MODE_DELAY))
-                .await;
+            fasync::Timer::new(zx::MonotonicInstant::after(INTEL_POST_POWER_MODE_DELAY)).await;
             controller.dme_peer_get(PA_GRANULARITY, 0).await?;
         }
         self.inspect.pa_active_tx_data_lanes.set(u64::from(tx_lanes));
@@ -654,37 +539,39 @@ impl DeviceManager {
         if let Err(e) = self.clear_flag_at_index(processor, Flag::WbBufferFlushEn, lun).await {
             warn!(lun, err:? = e; "Failed to clear fWBBufferFlushEn");
         }
-        self.inspect.writebooster_buffer_flush_enabled.set(false);
+        self.flags.set(fufs::FlagType::WriteBoosterBufferFlushEn, false);
         if let Err(e) =
             self.clear_flag_at_index(processor, Flag::WbBufferFlushDuringHibernate, lun).await
         {
             warn!(lun, err:? = e; "Failed to clear fWBBufferFlushDuringHibernate");
         }
-        self.inspect.writebooster_buffer_flush_during_hibernate.set(false);
+        self.flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, false);
         if let Err(e) = self.clear_flag_at_index(processor, Flag::WriteBoosterEn, lun).await {
             warn!(lun, err:? = e; "Failed to clear fWriteBoosterEn");
         }
-        self.inspect.is_write_booster_enabled.set(false);
+        self.flags.set(fufs::FlagType::WriteBoosterEn, false);
+        self.flags.set_wb_dedicated_lun(None);
         self.inspect.write_booster_dedicated_lu.set(0);
         self.inspect.write_booster_buffer_size_in_bytes.set(0);
     }
 
     /// Enables background operations and, if supported and usable, WriteBooster. `units` are the
     /// discovered Unit Descriptors (for LU-dedicated WriteBooster buffers).
-    pub(crate) async fn configure_features<M: Mmio>(
+    pub async fn configure_features<M: Mmio>(
         &mut self,
         processor: &TransferRequestProcessor<M>,
         units: &[DiscoveredUnit],
     ) {
-        self.inspect.is_background_op_enabled.set(false);
-        self.inspect.is_write_booster_enabled.set(false);
-        self.inspect.writebooster_buffer_flush_during_hibernate.set(false);
-        self.inspect.writebooster_buffer_flush_enabled.set(false);
+        self.flags.set_wb_dedicated_lun(None);
+        self.flags.set(fufs::FlagType::BackgroundOpsEn, false);
+        self.flags.set(fufs::FlagType::WriteBoosterEn, false);
+        self.flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, false);
+        self.flags.set(fufs::FlagType::WriteBoosterBufferFlushEn, false);
         self.inspect.write_booster_dedicated_lu.set(0);
         self.inspect.write_booster_buffer_size_in_bytes.set(0);
         match self.set_flag(processor, Flag::BackgroundOpsEn).await {
             Ok(()) => {
-                self.inspect.is_background_op_enabled.set(true);
+                self.flags.set(fufs::FlagType::BackgroundOpsEn, true);
                 info!("Background operations enabled");
             }
             Err(e) => warn!(err:? = e; "Failed to enable fBackgroundOpsEn"),
@@ -749,7 +636,10 @@ impl DeviceManager {
             self.disable_write_booster(processor).await;
             return;
         }
-        self.inspect.is_write_booster_enabled.set(true);
+        self.flags.set_wb_dedicated_lun(
+            (buffer_type == WriteBoosterBufferType::LuDedicated).then_some(buffer_lun),
+        );
+        self.flags.set(fufs::FlagType::WriteBoosterEn, true);
         if let Err(e) =
             self.set_flag_at_index(processor, Flag::WbBufferFlushDuringHibernate, buffer_lun).await
         {
@@ -757,7 +647,7 @@ impl DeviceManager {
             self.disable_write_booster(processor).await;
             return;
         }
-        self.inspect.writebooster_buffer_flush_during_hibernate.set(true);
+        self.flags.set(fufs::FlagType::WriteBoosterBufferFlushHibernate, true);
         if buffer_type == WriteBoosterBufferType::LuDedicated {
             self.inspect.write_booster_dedicated_lu.set(u64::from(buffer_lun));
         }
@@ -779,22 +669,26 @@ impl DeviceManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{mem, thread};
+
+    use fuchsia_inspect as inspect;
+    use zerocopy::IntoBytes;
+    use zerocopy::byteorder::big_endian::{U16, U32, U64};
+
     use super::*;
     use crate::UfsError;
     use crate::constants::PA_PWRMODE;
     use crate::descriptors::DescriptorType;
     use crate::query::{QueryOpcode, QueryUpiu};
-    use crate::registers::{CapabilityReg, PowerModeStatus, VersionReg};
-    use crate::testing::fake_ufs::{CAP_AUTO_HIBERNATE_SUPPORT, hcs_power_mode_status};
+    use crate::registers::PowerModeStatus;
+    use crate::testing::fake_ufs::hcs_power_mode_status;
     use crate::testing::{
-        ADMIN_SLOT, OCS_SUCCESS, UicRecord, answer_queries, create_test_processor, fake_uic_device,
-        fake_utp,
+        ADMIN_SLOT, OCS_SUCCESS, POWER_MODE_CHANGE_UIC_COMMANDS_G4, UicRecord, answer_queries,
+        create_test_processor, fake_uic_device, fake_utp, link_capabilities,
     };
     use crate::uic::UicCommandOpcode;
     use crate::upiu::UpiuTransactionCode;
-    use mmio::Register;
-    use zerocopy::IntoBytes;
-    use zerocopy::byteorder::big_endian::{U16, U32, U64};
 
     #[fuchsia::test]
     fn test_quirks_from_pci_ids() {
@@ -833,9 +727,6 @@ mod tests {
         assert_eq!(device_manager.logical_block_size(&unit(13)), Some(8192));
     }
 
-    /// UIC commands issued by `init_uic_power_mode` for an HS-G4 link: 3 `DME_GET`s, 1
-    /// `DME_PEER_GET`, 17 `DME_SET`s (HS-G4 adds `PA_TxHsAdaptType`) and the `PA_PWRMode` set.
-    const POWER_MODE_CHANGE_UIC_COMMANDS_G4: usize = 22;
     /// As [`POWER_MODE_CHANGE_UIC_COMMANDS_G4`] for an HS-G3 peer (no `PA_TxHsAdaptType`).
     const POWER_MODE_CHANGE_UIC_COMMANDS_G3: usize = 21;
     /// UIC commands issued by `init_unipro_attributes`: 4 `DME_GET`s and 2 `DME_PEER_GET`s.
@@ -847,20 +738,6 @@ mod tests {
             .iter()
             .find(|r| r.opcode == opcode as u32 && r.attribute == attribute)
             .map(|r| r.arg3)
-    }
-
-    /// Link capabilities for [`fake_uic_device`]: 2 lanes, local HS-G`local_gear` and peer
-    /// HS-G`peer_gear`.
-    fn link_capabilities(
-        local_gear: u32,
-        peer_gear: u32,
-    ) -> impl Fn(u32, u16) -> u32 + Send + 'static {
-        move |opcode, attribute| match attribute {
-            PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
-            PA_MAXRXHSGEAR if opcode == UicCommandOpcode::DmePeerGet as u32 => peer_gear,
-            PA_MAXRXHSGEAR => local_gear,
-            _ => 0,
-        }
     }
 
     #[fuchsia::test]
@@ -982,7 +859,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             // SetFlag, ReadFlag, ReadDescriptor(Device), ReadDescriptor(Geometry).
             for _ in 0..4 {
                 assert!(utp.wait_for_doorbell(ADMIN_SLOT), "admin query not issued");
@@ -1001,7 +878,7 @@ mod tests {
                             && idn == DescriptorType::Device as u8 =>
                     {
                         DeviceDescriptor {
-                            length: std::mem::size_of::<DeviceDescriptor>() as u8,
+                            length: mem::size_of::<DeviceDescriptor>() as u8,
                             descriptor_idn: DescriptorType::Device as u8,
                             number_lu: 8,
                             spec_version: U16::new(0x0310),
@@ -1015,7 +892,7 @@ mod tests {
                             && idn == DescriptorType::Geometry as u8 =>
                     {
                         GeometryDescriptor {
-                            length: std::mem::size_of::<GeometryDescriptor>() as u8,
+                            length: mem::size_of::<GeometryDescriptor>() as u8,
                             descriptor_idn: DescriptorType::Geometry as u8,
                             max_number_lu: 1,
                             total_raw_device_capacity: U64::new(2_000_000),
@@ -1038,7 +915,7 @@ mod tests {
         assert_eq!(device_manager.lun_scan_count(), 0);
         device_manager.device_init(&processor).await.expect("Failed to initialize device");
         device_manager
-            .read_device_and_geometry_descriptors(&processor)
+            .read_descriptors(&processor)
             .await
             .expect("Failed to read device descriptors");
         hardware.join().unwrap();
@@ -1083,7 +960,7 @@ mod tests {
                 }
             });
             let device_manager = DeviceManager::new(quirks);
-            assert_eq!(device_manager.init_reference_clock(&processor).await, Ok(()));
+            device_manager.init_reference_clock(&processor).await;
             let requests = hardware.join().unwrap();
             assert_eq!(requests[0].opcode, QueryOpcode::ReadAttribute as u8);
             assert_eq!(requests[0].idn, Attribute::RefClkFreq as u8);
@@ -1096,7 +973,7 @@ mod tests {
             let hardware = answer_queries(fake_utp(&mmio_vmo, &processor), 1, move |resp| {
                 resp.value = U32::new(target);
             });
-            assert_eq!(device_manager.init_reference_clock(&processor).await, Ok(()));
+            device_manager.init_reference_clock(&processor).await;
             let requests = hardware.join().unwrap();
             assert_eq!(requests[0].opcode, QueryOpcode::ReadAttribute as u8);
             assert_eq!(requests[0].idn, Attribute::RefClkFreq as u8);
@@ -1109,7 +986,7 @@ mod tests {
         let hardware = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |response| {
             let descriptor = if response.idn == DescriptorType::Device as u8 {
                 DeviceDescriptor {
-                    length: std::mem::size_of::<DeviceDescriptor>() as u8,
+                    length: mem::size_of::<DeviceDescriptor>() as u8,
                     descriptor_idn: DescriptorType::Device as u8,
                     ..Default::default()
                 }
@@ -1117,7 +994,7 @@ mod tests {
                 .to_vec()
             } else {
                 GeometryDescriptor {
-                    length: std::mem::size_of::<GeometryDescriptor>() as u8,
+                    length: mem::size_of::<GeometryDescriptor>() as u8,
                     descriptor_idn: DescriptorType::Geometry as u8,
                     max_number_lu: 2,
                     ..Default::default()
@@ -1129,118 +1006,27 @@ mod tests {
             response.length = U16::new(descriptor.len() as u16);
         });
         let mut device_manager = DeviceManager::new(Quirks::default());
-        let result = device_manager.read_device_and_geometry_descriptors(&processor).await;
+        let result = device_manager.read_descriptors(&processor).await;
         assert_eq!(result, Err(UfsError::InvalidParameter));
         assert_eq!(device_manager.lun_scan_count(), 0);
         hardware.join().unwrap();
     }
 
     #[fuchsia::test]
-    async fn test_inspect_hierarchy_recording() {
-        let (mmio_vmo, processor) = create_test_processor();
-        processor.controller().with_mmio(|mmio| {
-            mmio.store32(VersionReg::OFFSET, 4 << 8);
-            mmio.store32(
-                CapabilityReg::OFFSET,
-                CAP_AUTO_HIBERNATE_SUPPORT | (1 << 24) | (7 << 16) | (15 << 8) | 31,
-            );
-        });
-        let inspector = inspect::Inspector::default();
-        let ufs_node = inspector.root().create_child("ufs");
-        processor.controller().record_inspect(&ufs_node);
-
-        let mut device_manager = DeviceManager::new(Quirks::default());
-        device_manager.init_inspect(&ufs_node);
-        device_manager.record_logical_unit_count(3);
-
-        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
-        let hardware = fake_uic_device(
-            &mmio_vmo,
-            hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4,
-            link_capabilities(4, 4),
-        );
-        assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
-        hardware.join().unwrap();
-        inspector.root().record(ufs_node);
-
-        diagnostics_assertions::assert_data_tree!(inspector, root: {
-            ufs: {
-                version: {
-                    major_version_number: 4u64,
-                    minor_version_number: 0u64,
-                    version_suffix: 0u64,
-                },
-                capabilities: {
-                    crypto_support: false,
-                    uic_dme_test_mode_command_supported: false,
-                    out_of_order_data_delivery_supported: false,
-                    "64_bit_addressing_supported": true,
-                    auto_hibernation_support: true,
-                    number_of_utp_task_management_request_slots: 7u64,
-                    number_of_outstanding_rtt_requests_supported: 15u64,
-                    number_of_utp_transfer_request_slots: 31u64,
-                },
-                controller: {
-                    max_transfer_bytes: MAX_TRANSFER_BYTES,
-                    logical_unit_count: 3u64,
-                    reference_clock: "",
-                    PowerCondition: 1u64,
-                    LinkState: 1u64,
-                    attributes: {
-                        bBootLunEn: 0u64,
-                        bCurrentPowerMode: UfsPowerMode::Active as u64,
-                        bActiveICCLevel: u64::from(HIGHEST_ACTIVE_ICC_LEVEL),
-                    },
-                    unipro: {
-                        remote_version: 0u64,
-                        local_version: 0u64,
-                        host_t_activate: 0u64,
-                        device_t_activate: 0u64,
-                        host_granularity: 0u64,
-                        device_granularity: 0u64,
-                        PA_ActiveTxDataLanes: 2u64,
-                        PA_ActiveRxDataLanes: 2u64,
-                        PA_MaxRxHSGear: 4u64,
-                        PA_TxGear: 4u64,
-                        PA_RxGear: 4u64,
-                        tx_termination: true,
-                        rx_termination: true,
-                        PA_HSSeries: u64::from(HS_SERIES_B),
-                        power_mode: u64::from(FAST_PWR_MODE),
-                    },
-                    background_operations: {
-                        is_background_op_enabled: false,
-                    },
-                    writebooster: {
-                        is_write_booster_enabled: false,
-                        writebooster_buffer_flush_during_hibernate: false,
-                        writebooster_buffer_flush_enabled: false,
-                        write_booster_buffer_type: 0u64,
-                        user_space_configuration_option: 0u64,
-                        write_booster_dedicated_lu: 0u64,
-                        write_booster_buffer_size_in_bytes: 0u64,
-                    },
-                },
-            }
-        });
-    }
-
-    #[fuchsia::test]
     async fn test_device_init_polls_until_cleared() {
         let (mmio_vmo, processor) = create_test_processor();
-        let poll_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let poll_count_clone = std::sync::Arc::clone(&poll_count);
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_clone = Arc::clone(&poll_count);
         // SetFlag(DeviceInit), then two ReadFlag(DeviceInit) == 1 before clearing to 0.
         let hardware = answer_queries(fake_utp(&mmio_vmo, &processor), 4, move |resp| {
             if resp.opcode == QueryOpcode::ReadFlag as u8 {
-                let idx = poll_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let idx = poll_count_clone.fetch_add(1, Ordering::SeqCst);
                 resp.value = U32::new(u32::from(idx < 2));
             }
         });
         let device_manager = DeviceManager::new(Quirks::default());
         assert_eq!(device_manager.device_init(&processor).await, Ok(()));
-        assert_eq!(poll_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 3);
         hardware.join().unwrap();
     }
 
@@ -1314,6 +1100,9 @@ mod tests {
         assert!(!reqs.iter().any(|r| {
             r.opcode == QueryOpcode::SetFlag as u8 && r.idn == Flag::WbBufferFlushEn as u8
         }));
+        assert!(device_manager.flags().background_ops_enabled());
+        assert!(device_manager.flags().wb_enabled());
+        assert!(!device_manager.flags().wb_flush_enabled());
 
         // 4. Exceeded WriteBooster lifetime disables WriteBooster without setting WriteBoosterEn.
         let hardware = answer_queries(fake_utp(&mmio_vmo, &processor), 5, |resp| {
@@ -1325,5 +1114,6 @@ mod tests {
         let reqs = hardware.join().unwrap();
         assert_eq!(reqs[1].idn, Attribute::WbBufferLifeTimeEst as u8);
         assert_eq!(reqs[2].opcode, QueryOpcode::ClearFlag as u8);
+        assert!(!device_manager.flags().wb_enabled());
     }
 }

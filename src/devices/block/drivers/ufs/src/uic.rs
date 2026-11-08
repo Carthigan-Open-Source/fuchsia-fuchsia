@@ -17,7 +17,9 @@ use crate::registers::{
     HostControllerStatusReg, InterruptStatusReg, PowerModeStatus, UicCommandArgument1Reg,
     UicCommandArgument2Reg, UicCommandArgument3Reg, UicCommandReg,
 };
+use fuchsia_async as fasync;
 use mmio::{Mmio, ReadableRegister, Register, WritableRegister};
+use std::hint::spin_loop;
 
 /// UIC command opcodes (UFSHCI 3.0/4.0 section 5.6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +113,7 @@ pub async fn poll_until<T>(
 /// # Errors
 ///
 /// Returns `Timeout` if `step` has not returned `Some` after `timeout`.
-pub(crate) async fn poll_until_with_interval<T>(
+pub async fn poll_until_with_interval<T>(
     timeout: zx::MonotonicDuration,
     interval: zx::MonotonicDuration,
     step: impl FnMut() -> Option<T>,
@@ -139,10 +141,10 @@ async fn poll_with_spin_and_interval<T>(
             return Err(UfsError::Timeout);
         }
         if now < spin_until {
-            std::hint::spin_loop();
+            spin_loop();
             continue;
         }
-        fuchsia_async::Timer::new(zx::MonotonicInstant::after(interval)).await;
+        fasync::Timer::new(zx::MonotonicInstant::after(interval)).await;
     }
 }
 

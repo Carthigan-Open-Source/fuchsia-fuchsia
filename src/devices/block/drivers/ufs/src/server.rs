@@ -10,6 +10,7 @@
 use crate::constants::{
     DESCRIPTOR_HEADER_SIZE, DWORD_ALIGN_MASK, MAX_DESCRIPTOR_LENGTH, MAX_PRDT_ENTRIES,
 };
+use crate::inspect::DeviceFlags;
 use crate::query::{QueryOpcode, QueryUpiu};
 use crate::request_list::DataDirection;
 use crate::scsi::{self, ScsiOpcode};
@@ -20,23 +21,25 @@ use fidl_fuchsia_hardware_ufs as fufs;
 use futures::StreamExt;
 use log::{error, warn};
 use mmio::Mmio;
+use std::fmt;
 use std::sync::Arc;
 
 /// Serves `fuchsia.hardware.ufs/Ufs`.
 pub struct UfsServer<M: Mmio = DriverMmio> {
     processor: Arc<TransferRequestProcessor<M>>,
+    flags: Arc<DeviceFlags>,
 }
 
-impl<M: Mmio> std::fmt::Debug for UfsServer<M> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<M: Mmio> fmt::Debug for UfsServer<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UfsServer").finish_non_exhaustive()
     }
 }
 
 impl<M: Mmio> UfsServer<M> {
     /// Creates a server issuing requests through `processor`.
-    pub fn new(processor: Arc<TransferRequestProcessor<M>>) -> Self {
-        Self { processor }
+    pub fn new(processor: Arc<TransferRequestProcessor<M>>, flags: Arc<DeviceFlags>) -> Self {
+        Self { processor, flags }
     }
 
     /// Serves `stream` until it closes; returns `IoError` on a FIDL stream error.
@@ -84,7 +87,7 @@ impl<M: Mmio> UfsServer<M> {
 
     /// Sends a query and maps a non-zero `Query Response` to the matching `QueryErrorCode`.
     async fn send_query(&self, req: &QueryUpiu) -> Result<QueryUpiu, fufs::QueryErrorCode> {
-        let resp = self.processor.send_query_request_upiu(req).await.map_err(|err| {
+        let resp = self.processor.send_query_upiu(req).await.map_err(|err| {
             warn!(opcode = req.opcode, idn = req.idn, err:?; "FIDL query request transport failed");
             fufs::QueryErrorCode::GeneralFailure
         })?;
@@ -115,7 +118,11 @@ impl<M: Mmio> UfsServer<M> {
         let (index, selector) = Self::index_and_selector(flag.identifier.as_ref());
         let req = QueryUpiu::new(opcode, flag_type.into_primitive(), index, selector);
         let resp = self.send_query(&req).await?;
-        Ok(resp.flag_value() as u8)
+        let value = resp.flag_value();
+        if opcode != QueryOpcode::ReadFlag {
+            self.flags.set_from_query(flag_type, index, value);
+        }
+        Ok(value as u8)
     }
 
     /// Reads `descriptor.length` (defaulting to [`MAX_DESCRIPTOR_LENGTH`]) bytes of a descriptor.
@@ -320,19 +327,29 @@ impl<M: Mmio> UfsServer<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_manager::{DeviceManager, Quirks};
+    use crate::scsi::ScsiStatus;
     use crate::testing::{
-        PAGE_SIZE, TestProcessor, answer_queries, create_test_processor, fake_utp,
+        OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_queries, create_test_processor, fake_utp,
+        scsi_response, wait_for_any_doorbell,
     };
-    use zerocopy::byteorder::big_endian::U32;
+    use crate::upiu::{CommandUpiu, UpiuTransactionCode};
+    use diagnostics_assertions::assert_data_tree;
+    use fidl::endpoints::create_proxy_and_stream;
+    use fuchsia_async as fasync;
+    use fuchsia_inspect::Inspector;
+    use std::thread;
+    use zerocopy::IntoBytes;
+    use zerocopy::byteorder::big_endian::{U16, U32};
 
     /// Serves `fuchsia.hardware.ufs/Ufs` on `processor` from a local task.
     fn serve_ufs(
         processor: Arc<TestProcessor>,
-    ) -> (fidl_fuchsia_hardware_ufs::UfsProxy, fuchsia_async::Task<()>) {
-        let server = Arc::new(UfsServer::new(processor));
-        let (client, stream) =
-            fidl::endpoints::create_proxy_and_stream::<fidl_fuchsia_hardware_ufs::UfsMarker>();
-        let task = fuchsia_async::Task::local(async move {
+        flags: Arc<DeviceFlags>,
+    ) -> (fufs::UfsProxy, fasync::Task<()>) {
+        let server = Arc::new(UfsServer::new(processor, flags));
+        let (client, stream) = create_proxy_and_stream::<fufs::UfsMarker>();
+        let task = fasync::Task::local(async move {
             let _ = server.serve(stream).await;
         });
         (client, task)
@@ -342,7 +359,7 @@ mod tests {
     async fn test_ufs_server_security_allowlists() {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
-        let (client, _server_task) = serve_ufs(processor);
+        let (client, _server_task) = serve_ufs(processor, Arc::new(DeviceFlags::default()));
 
         // 1. Reject writing Configuration Descriptor; a missing type is an invalid IDN.
         let desc = fufs::Descriptor {
@@ -423,7 +440,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_ufs_server_send_uic_command_not_supported() {
         let (_mmio_vmo, processor) = create_test_processor();
-        let (client, _server_task) = serve_ufs(processor);
+        let (client, _server_task) = serve_ufs(processor, Arc::new(DeviceFlags::default()));
         for opcode in [
             fufs::UicCommandOpcode::DmeGet,
             fufs::UicCommandOpcode::DmeSet,
@@ -444,7 +461,7 @@ mod tests {
     async fn test_ufs_server_maps_query_response() {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
-        let (client, _server_task) = serve_ufs(processor);
+        let (client, _server_task) = serve_ufs(processor, Arc::new(DeviceFlags::default()));
 
         let hardware = answer_queries(utp, 3, |response| {
             response.header.response = match response.opcode {
@@ -472,15 +489,9 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_ufs_server_operations() {
-        use crate::scsi::ScsiStatus;
-        use crate::testing::{OCS_SUCCESS, scsi_response, wait_for_any_doorbell};
-        use crate::upiu::CommandUpiu;
-        use zerocopy::IntoBytes;
-        use zerocopy::byteorder::big_endian::U16;
-
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
-        let (client, _server_task) = serve_ufs(processor);
+        let (client, _server_task) = serve_ufs(processor, Arc::new(DeviceFlags::default()));
 
         // Invalid descriptor lengths are rejected locally before touching hardware.
         for bad_len in [0u16, 1, MAX_DESCRIPTOR_LENGTH + 1] {
@@ -495,12 +506,12 @@ mod tests {
             );
         }
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let mut utp = utp;
             // 1. ReadDescriptor (Device, length 4).
             let slot = wait_for_any_doorbell(&utp);
             let mut resp: QueryUpiu = utp.request(slot);
-            resp.header.trans_type = crate::upiu::UpiuTransactionCode::QueryResponse as u8;
+            resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
             resp.length = U16::new(4);
             resp.command_data[..4].copy_from_slice(&[4, 0, 0xAA, 0xBB]);
             utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
@@ -509,7 +520,7 @@ mod tests {
             for val in [1u32, 0, 1] {
                 let slot = wait_for_any_doorbell(&utp);
                 let mut resp: QueryUpiu = utp.request(slot);
-                resp.header.trans_type = crate::upiu::UpiuTransactionCode::QueryResponse as u8;
+                resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
                 resp.value = U32::new(val);
                 utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
             }
@@ -549,6 +560,84 @@ mod tests {
             client.write_buffer(0, fscsi::WriteBufferMode::Data, 0, 0, 4, vmo()).await.unwrap(),
             Ok(())
         );
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_ufs_server_flag_mutation_updates_device_flags_and_inspect() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let inspector = Inspector::default();
+        let mut device_manager = DeviceManager::new(Quirks::default());
+        device_manager.init_inspect(inspector.root());
+        let (client, _server_task) = serve_ufs(processor, Arc::clone(device_manager.flags()));
+
+        let hardware = answer_queries(utp, 5, |response| {
+            response.value = U32::new(u32::from(response.opcode == QueryOpcode::SetFlag as u8));
+        });
+        let flag =
+            fufs::Flag { type_: Some(fufs::FlagType::BackgroundOpsEn), ..Default::default() };
+        assert_eq!(client.set_flag(&flag).await.unwrap(), Ok(1));
+        assert!(device_manager.flags().background_ops_enabled());
+        assert_data_tree!(inspector, root: contains {
+            controller: contains {
+                background_operations: {
+                    is_background_op_enabled: true,
+                },
+            },
+        });
+
+        assert_eq!(client.clear_flag(&flag).await.unwrap(), Ok(0));
+        assert!(!device_manager.flags().background_ops_enabled());
+        assert_data_tree!(inspector, root: contains {
+            controller: contains {
+                background_operations: {
+                    is_background_op_enabled: false,
+                },
+            },
+        });
+
+        // With LU-dedicated WriteBooster on LUN 1, client WriteBooster flag writes targeting LUN 0
+        // do not clobber the cached/Inspect state for LUN 1, whereas writes targeting LUN 1 update
+        // both `wb_enabled` and `writebooster_buffer_flush_during_hibernate`.
+        device_manager.flags().set_wb_dedicated_lun(Some(1));
+        let wb_lun0 = fufs::Flag {
+            type_: Some(fufs::FlagType::WriteBoosterEn),
+            identifier: Some(fufs::Identifier { index: Some(0), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(client.set_flag(&wb_lun0).await.unwrap(), Ok(1));
+        assert!(!device_manager.flags().wb_enabled());
+        assert_data_tree!(inspector, root: contains {
+            controller: contains {
+                writebooster: contains {
+                    is_write_booster_enabled: false,
+                    writebooster_buffer_flush_during_hibernate: false,
+                },
+            },
+        });
+
+        let wb_lun1 = fufs::Flag {
+            type_: Some(fufs::FlagType::WriteBoosterEn),
+            identifier: Some(fufs::Identifier { index: Some(1), ..Default::default() }),
+            ..Default::default()
+        };
+        let wb_hib_lun1 = fufs::Flag {
+            type_: Some(fufs::FlagType::WriteBoosterBufferFlushHibernate),
+            identifier: Some(fufs::Identifier { index: Some(1), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(client.set_flag(&wb_lun1).await.unwrap(), Ok(1));
+        assert_eq!(client.set_flag(&wb_hib_lun1).await.unwrap(), Ok(1));
+        assert!(device_manager.flags().wb_enabled());
+        assert_data_tree!(inspector, root: contains {
+            controller: contains {
+                writebooster: contains {
+                    is_write_booster_enabled: true,
+                    writebooster_buffer_flush_during_hibernate: true,
+                },
+            },
+        });
         hardware.join().unwrap();
     }
 }

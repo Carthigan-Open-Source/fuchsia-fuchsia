@@ -7,17 +7,20 @@
 
 use crate::UfsError;
 use crate::constants::{
-    COMMAND_TYPE_UFS_STORAGE, MAX_REQUEST_LIST_SIZE, OCS_OFFSET, UTP_COMMAND_DESCRIPTOR_SIZE,
-    UTRD_COMMAND_TYPE_MASK, UTRD_COMMAND_TYPE_SHIFT, UTRD_DATA_DIRECTION_MASK,
-    UTRD_DATA_DIRECTION_SHIFT, UTRD_INTERRUPT_BIT, UTRD_OCS_MASK,
+    MAX_REQUEST_LIST_SIZE, UTP_COMMAND_DESCRIPTOR_SIZE, UTRD_COMMAND_TYPE_MASK,
+    UTRD_COMMAND_TYPE_SHIFT, UTRD_DATA_DIRECTION_MASK, UTRD_DATA_DIRECTION_SHIFT,
+    UTRD_INTERRUPT_BIT, UTRD_OCS_MASK,
 };
 use crate::dma_buffer::ContiguousDmaBuffer;
-use crate::transfer_request_processor::{BlockIoOp, IoCompletion, ReadBack};
+use crate::inspect::BlockIoOp;
+use crate::transfer_request_processor::{IoCompletion, ReadBack};
 use static_assertions::const_assert_eq;
+use std::mem::size_of;
+use std::task::Waker;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// Bitmask with the low `count` bits set (`0..=64`).
-pub(crate) const fn slot_mask(count: u8) -> u64 {
+pub const fn slot_mask(count: u8) -> u64 {
     if count >= 64 { u64::MAX } else { (1u64 << count) - 1 }
 }
 
@@ -98,15 +101,11 @@ pub struct TransferRequestDescriptor {
     pub prdt_offset_and_length: u32,
 }
 
-const_assert_eq!(std::mem::size_of::<TransferRequestDescriptor>(), 32);
+const_assert_eq!(size_of::<TransferRequestDescriptor>(), 32);
 
 impl TransferRequestDescriptor {
-    /// Byte offset of DW2 (`OCS`) within the descriptor.
-    pub const OCS_OFFSET: usize = OCS_OFFSET;
-    /// UFS Storage command type.
-    pub const COMMAND_TYPE_UFS_STORAGE: u8 = COMMAND_TYPE_UFS_STORAGE;
-
     /// Returns the Interrupt (`I`) bit.
+    #[cfg(test)]
     pub fn interrupt(&self) -> bool {
         (self.dword0 & UTRD_INTERRUPT_BIT) != 0
     }
@@ -121,6 +120,7 @@ impl TransferRequestDescriptor {
     }
 
     /// Returns the raw 2-bit Data Direction (`DD`) field.
+    #[cfg(test)]
     pub fn data_direction(&self) -> u32 {
         (self.dword0 >> UTRD_DATA_DIRECTION_SHIFT) & UTRD_DATA_DIRECTION_MASK
     }
@@ -132,6 +132,7 @@ impl TransferRequestDescriptor {
     }
 
     /// Returns the Command Type (`CT`) field.
+    #[cfg(test)]
     pub fn command_type(&self) -> u8 {
         ((self.dword0 >> UTRD_COMMAND_TYPE_SHIFT) & UTRD_COMMAND_TYPE_MASK) as u8
     }
@@ -143,6 +144,7 @@ impl TransferRequestDescriptor {
     }
 
     /// Returns the raw Overall Command Status (`OCS`) field.
+    #[cfg(test)]
     pub fn overall_command_status(&self) -> u8 {
         (self.dword2 & UTRD_OCS_MASK) as u8
     }
@@ -153,11 +155,13 @@ impl TransferRequestDescriptor {
     }
 
     /// Returns the Response UPIU offset in dwords.
+    #[cfg(test)]
     pub fn response_upiu_offset(&self) -> u16 {
         (self.response_upiu_offset_and_length >> 16) as u16
     }
 
     /// Returns the Response UPIU length in dwords.
+    #[cfg(test)]
     pub fn response_upiu_length(&self) -> u16 {
         (self.response_upiu_offset_and_length & 0xFFFF) as u16
     }
@@ -168,11 +172,13 @@ impl TransferRequestDescriptor {
     }
 
     /// Returns the PRDT offset in dwords.
+    #[cfg(test)]
     pub fn prdt_offset(&self) -> u16 {
         (self.prdt_offset_and_length >> 16) as u16
     }
 
     /// Returns the PRDT entry count.
+    #[cfg(test)]
     pub fn prdt_length(&self) -> u16 {
         (self.prdt_offset_and_length & 0xFFFF) as u16
     }
@@ -209,28 +215,23 @@ pub struct SlotCompletion {
 /// Per-slot state and UCD buffer.
 #[derive(Debug)]
 pub struct RequestSlot {
-    pub(crate) state: SlotState,
+    pub state: SlotState,
     /// UCD holding the request UPIU, response UPIU and PRDT.
-    pub(crate) command_descriptor_io: ContiguousDmaBuffer,
+    pub command_descriptor_io: ContiguousDmaBuffer,
     /// Completion state populated while the slot is in [`SlotState::Scheduled`], and `None` while
     /// `Free` or `Reserved`.
     pub completion: Option<SlotCompletion>,
     /// Read transfer whose CPU cache is invalidated after DMA completes (`DeviceToHost` only).
-    pub(crate) read_back: Option<ReadBack>,
+    pub read_back: Option<ReadBack>,
     /// Instant after which the stall watchdog logs a diagnostic error for this slot.
-    pub(crate) deadline: Option<zx::MonotonicInstant>,
+    pub deadline: Option<zx::MonotonicInstant>,
     /// Set once the stall watchdog has logged this scheduled request so it logs at most once.
-    pub(crate) stall_logged: bool,
+    pub stall_logged: bool,
     /// Pin of the client data VMO for the current request.
-    pub(crate) pmt: Option<zx::Pmt>,
+    pub pmt: Option<zx::Pmt>,
 }
 
 impl RequestSlot {
-    /// Returns the current state.
-    pub fn state(&self) -> SlotState {
-        self.state
-    }
-
     /// Resets the slot to `Free` and takes `(read_back, pmt)` for post-lock cleanup.
     pub fn release(&mut self) -> (Option<ReadBack>, Option<zx::Pmt>) {
         self.state = SlotState::Free;
@@ -248,27 +249,27 @@ impl RequestSlot {
 #[derive(Debug)]
 pub struct RequestList {
     /// Array of [`TransferRequestDescriptor`]s.
-    pub(crate) io_buffer: ContiguousDmaBuffer,
-    pub(crate) request_slots: Vec<RequestSlot>,
+    io_buffer: ContiguousDmaBuffer,
+    request_slots: Vec<RequestSlot>,
     /// Bitmask of slots currently in [`SlotState::Free`].
-    pub(crate) free_mask: u64,
+    free_mask: u64,
     /// Bitmask of slots currently in [`SlotState::Scheduled`].
-    pub(crate) scheduled_mask: u64,
+    scheduled_mask: u64,
     /// Set by [`crate::transfer_request_processor::TransferRequestProcessor::close_submissions`];
     /// rejects new reservations while in-flight `Scheduled` slots finish via interrupts.
-    pub(crate) closing: bool,
+    closing: bool,
     /// Set once the controller is quiesced; no further submissions or completions run.
-    pub(crate) stopped: bool,
+    stopped: bool,
     /// Set while [`TransferRequestProcessor::run_io_timeout_task`] has an armed timer (or has been
     /// woken to arm one), avoiding redundant wakeups on subsequent submissions.
     ///
     /// [`TransferRequestProcessor::run_io_timeout_task`]:
     ///     crate::transfer_request_processor::TransferRequestProcessor::run_io_timeout_task
-    pub watchdog_armed: bool,
+    watchdog_armed: bool,
     /// Tasks to wake when any slot is released (async I/O and admin reservations).
-    pub(crate) slot_wakers: Vec<std::task::Waker>,
+    slot_wakers: Vec<Waker>,
     /// Threads blocked in a synchronous I/O slot reservation.
-    pub(crate) blocked_reservers: usize,
+    blocked_reservers: usize,
 }
 
 impl RequestList {
@@ -284,7 +285,7 @@ impl RequestList {
         }
         let io_buffer = ContiguousDmaBuffer::new(
             bti,
-            slot_count as usize * std::mem::size_of::<TransferRequestDescriptor>(),
+            slot_count as usize * size_of::<TransferRequestDescriptor>(),
         )?;
         let mut request_slots = Vec::with_capacity(slot_count as usize);
         for _ in 0..slot_count {
@@ -311,38 +312,130 @@ impl RequestList {
         })
     }
 
+    /// Returns the UTRL descriptor DMA buffer.
+    pub fn io_buffer(&self) -> &ContiguousDmaBuffer {
+        &self.io_buffer
+    }
+
+    /// Returns the UTRL descriptor DMA buffer and per-slot array together for split borrows.
+    pub fn io_buffer_and_slots_mut(&mut self) -> (&mut ContiguousDmaBuffer, &mut [RequestSlot]) {
+        (&mut self.io_buffer, &mut self.request_slots)
+    }
+
+    /// Returns the per-slot array for test inspection and fake hardware mapping.
+    #[cfg(test)]
+    pub fn request_slots(&self) -> &[RequestSlot] {
+        &self.request_slots
+    }
+
+    /// Bitmask of slots currently in [`SlotState::Free`].
+    pub fn free_mask(&self) -> u64 {
+        self.free_mask
+    }
+
     /// Bitmask of slots currently in [`SlotState::Scheduled`].
-    pub(crate) fn scheduled_mask(&self) -> u64 {
+    pub fn scheduled_mask(&self) -> u64 {
         self.scheduled_mask
     }
 
-    pub(crate) fn set_slot_state(&mut self, slot: u8, state: SlotState) {
+    /// Marks new reservations closed.
+    pub fn begin_closing(&mut self) {
+        self.closing = true;
+    }
+
+    /// Returns whether the processor has been stopped by `quiesce`.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Marks the processor stopped and closes new reservations.
+    pub fn mark_stopped(&mut self) {
+        self.closing = true;
+        self.stopped = true;
+    }
+
+    /// Fails with `IoError` once submissions are closed or the processor is stopped.
+    pub fn check_open(&self) -> Result<(), UfsError> {
+        if self.stopped || self.closing { Err(UfsError::IoError) } else { Ok(()) }
+    }
+
+    /// Returns whether the timeout watchdog task currently has an armed timer.
+    #[cfg(test)]
+    pub fn watchdog_armed(&self) -> bool {
+        self.watchdog_armed
+    }
+
+    /// Sets whether the timeout watchdog task has an armed timer, returning the prior value.
+    pub fn replace_watchdog_armed(&mut self, armed: bool) -> bool {
+        std::mem::replace(&mut self.watchdog_armed, armed)
+    }
+
+    /// Returns the number of synchronous submitters currently blocked waiting for a free I/O slot.
+    pub fn blocked_reservers(&self) -> usize {
+        self.blocked_reservers
+    }
+
+    /// Increments the count of synchronous submitters blocked on I/O slot exhaustion.
+    pub fn inc_blocked_reservers(&mut self) {
+        self.blocked_reservers += 1;
+    }
+
+    /// Decrements the count of synchronous submitters blocked on I/O slot exhaustion.
+    pub fn dec_blocked_reservers(&mut self) {
+        self.blocked_reservers -= 1;
+    }
+
+    /// Registers `waker` to be woken when a slot is released, unless an equivalent waker is
+    /// already queued.
+    pub fn register_slot_waker(&mut self, waker: &Waker) {
+        if !self.slot_wakers.iter().any(|existing| existing.will_wake(waker)) {
+            self.slot_wakers.push(waker.clone());
+        }
+    }
+
+    /// Wakes every task waiting for a slot to become available.
+    pub fn wake_all_slot_wakers(&mut self) {
+        for waker in self.slot_wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    /// Unpins the UTRL and every slot's UCD buffer once the caller has confirmed `HCE == 0`.
+    ///
+    /// # Safety
+    ///
+    /// Host controller DMA must be disabled (`HCE == 0`).
+    pub unsafe fn unpin_all_descriptors(&mut self, mut on_error: impl FnMut(zx::Status)) {
+        for buffer in std::iter::once(&mut self.io_buffer)
+            .chain(self.request_slots.iter_mut().map(|s| &mut s.command_descriptor_io))
+        {
+            // SAFETY: Guaranteed by the caller (`HCE == 0`).
+            if let Err(status) = unsafe { buffer.unpin() } {
+                on_error(status);
+            }
+        }
+    }
+
+    pub fn set_slot_state(&mut self, slot: u8, state: SlotState) {
         let bit = 1u64 << slot;
         self.request_slots[slot as usize].state = state;
+        self.free_mask &= !bit;
+        self.scheduled_mask &= !bit;
         match state {
-            SlotState::Free => {
-                self.free_mask |= bit;
-                self.scheduled_mask &= !bit;
-            }
-            SlotState::Reserved => {
-                self.free_mask &= !bit;
-                self.scheduled_mask &= !bit;
-            }
-            SlotState::Scheduled => {
-                self.free_mask &= !bit;
-                self.scheduled_mask |= bit;
-            }
+            SlotState::Free => self.free_mask |= bit,
+            SlotState::Reserved => {}
+            SlotState::Scheduled => self.scheduled_mask |= bit,
         }
         #[cfg(any(debug_assertions, test))]
         self.assert_masks_consistent();
     }
 
-    pub(crate) fn reserve_slot(&mut self, slot: u8) {
+    pub fn reserve_slot(&mut self, slot: u8) {
         self.set_slot_state(slot, SlotState::Reserved);
     }
 
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn assert_masks_consistent(&self) {
+    pub fn assert_masks_consistent(&self) {
         let mut expected_free = 0u64;
         let mut expected_scheduled = 0u64;
         for (i, slot) in self.request_slots.iter().enumerate() {
@@ -361,16 +454,17 @@ impl RequestList {
         self.request_slots.get(slot as usize).ok_or(UfsError::InvalidSlot(slot as u32))
     }
 
-    pub(crate) fn slot_mut(&mut self, slot: u8) -> Result<&mut RequestSlot, UfsError> {
+    pub fn slot_mut(&mut self, slot: u8) -> Result<&mut RequestSlot, UfsError> {
         self.request_slots.get_mut(slot as usize).ok_or(UfsError::InvalidSlot(slot as u32))
     }
 
+    #[cfg(test)]
     pub fn slot_count(&self) -> u8 {
         self.request_slots.len() as u8
     }
 
     /// Returns the earliest deadline of a `Scheduled` slot not yet logged by the stall watchdog.
-    pub(crate) fn next_timeout_task_deadline(&self) -> Option<zx::MonotonicInstant> {
+    pub fn next_timeout_task_deadline(&self) -> Option<zx::MonotonicInstant> {
         let mut earliest: Option<zx::MonotonicInstant> = None;
         let mut remaining = self.scheduled_mask;
         while remaining != 0 {
@@ -429,7 +523,7 @@ mod tests {
         let list = RequestList::new(&bti, 32).expect("Failed to create RequestList");
         assert_eq!(list.slot_count(), 32);
         let slot = list.slot(0).unwrap();
-        assert_eq!(slot.state(), SlotState::Free);
+        assert_eq!(slot.state, SlotState::Free);
         assert_eq!(slot.command_descriptor_io.size(), 8192);
         assert_eq!(list.slot(32).unwrap_err(), UfsError::InvalidSlot(32));
 

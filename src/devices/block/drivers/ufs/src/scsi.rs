@@ -445,13 +445,13 @@ pub struct UnmapParameterList {
 
 impl UnmapParameterList {
     /// Byte length of the `UNMAP DATA LENGTH` field itself (excluded from `unmap_data_length`).
-    const DATA_LENGTH_FIELD_BYTES: usize = std::mem::size_of::<U16>();
+    const DATA_LENGTH_FIELD_BYTES: usize = size_of::<U16>();
 
     /// Creates a 24-byte UNMAP parameter list containing a single block range descriptor.
     pub fn new(lba: u64, num_blocks: u32) -> Self {
-        const DATA_LEN: u16 = (std::mem::size_of::<UnmapParameterList>()
-            - UnmapParameterList::DATA_LENGTH_FIELD_BYTES) as u16;
-        const DESC_LEN: u16 = std::mem::size_of::<UnmapBlockDescriptor>() as u16;
+        const DATA_LEN: u16 =
+            (size_of::<UnmapParameterList>() - UnmapParameterList::DATA_LENGTH_FIELD_BYTES) as u16;
+        const DESC_LEN: u16 = size_of::<UnmapBlockDescriptor>() as u16;
         Self {
             unmap_data_length: U16::new(DATA_LEN),
             unmap_block_descriptor_data_length: U16::new(DESC_LEN),

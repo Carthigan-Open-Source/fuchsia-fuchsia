@@ -35,6 +35,7 @@ see [UFS_SPECIFICATION.md](UFS_SPECIFICATION.md).
 | `src/constants.rs` | JEDEC UFS, UFSHCI, MIPI UniPro, and SCSI constants, bitmasks, and timeouts. |
 | `src/controller.rs` | Controller reset (`HCE`), `IS`, Auto-Hibernate (`AHIT`), and UIC commands. |
 | `src/device_manager.rs` | `fDeviceInit`, `bRefClkFreq`, HS gear switch, descriptors, features. |
+| `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, and `BlockIoStats`). |
 | `src/transfer_request_processor.rs` | 32-slot UTRL engine, slot pool, BTI pinning, and ISR. |
 | `src/request_list.rs` | UTRD ring (`RequestList`), per-slot UCDs (`RequestSlot`), `SlotState`. |
 | `src/dma_buffer.rs` | Contiguous uncached DMA buffer (`ContiguousDmaBuffer`) with volatile I/O. |

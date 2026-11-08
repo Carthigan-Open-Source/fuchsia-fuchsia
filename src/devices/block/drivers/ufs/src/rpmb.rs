@@ -8,6 +8,7 @@
 //! (`0xB5`) command and receiving `rx_frames` in a single `SECURITY PROTOCOL IN` (`0xA2`,
 //! protocol `0xEC`, specific `0x0001`) command.
 
+use crate::DriverMmio;
 use crate::constants::{
     COPY_CHUNK_SIZE, DEFAULT_RPMB_SIZE_UNITS, MAX_FRAMES_PER_TRANSFER,
     MAX_RPMB_LOGICAL_BLOCK_SIZE_SHIFT, MAX_RPMB_RELIABLE_WRITE_SECTORS, MAX_RPMB_TRANSFER_SIZE,
@@ -19,13 +20,13 @@ use crate::device_manager::DeviceManager;
 use crate::request_list::DataDirection;
 use crate::scsi::ScsiOpcode;
 use crate::transfer_request_processor::{DataTransfer, TransferRequestProcessor};
-use crate::{DriverMmio, test_unit_ready};
 use fidl_fuchsia_hardware_rpmb as frpmb;
 use futures::StreamExt;
 use futures::lock::Mutex as AsyncMutex;
 use log::{info, warn};
 use mmio::Mmio;
 use std::sync::Arc;
+use std::{cmp, fmt};
 
 /// Server for the `fuchsia.hardware.rpmb/Rpmb` protocol on UFS well-known LU 0xC4.
 pub struct UfsRpmbServer<M: Mmio = DriverMmio> {
@@ -40,8 +41,8 @@ pub struct UfsRpmbServer<M: Mmio = DriverMmio> {
     staging_vmo: AsyncMutex<Arc<zx::Vmo>>,
 }
 
-impl<M: Mmio> std::fmt::Debug for UfsRpmbServer<M> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<M: Mmio> fmt::Debug for UfsRpmbServer<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UfsRpmbServer")
             .field("device_info", &self.device_info)
             .field("max_frames_per_transfer", &self.max_frames_per_transfer)
@@ -73,7 +74,7 @@ impl<M: Mmio> UfsRpmbServer<M> {
     /// Sends TEST UNIT READY to the RPMB well-known LU, retrying to clear any pending Unit
     /// Attention. Returns whether the LU is ready.
     pub async fn probe_rpmb_lun(processor: &TransferRequestProcessor<M>) -> bool {
-        match test_unit_ready(processor, RPMB_LUN).await {
+        match processor.send_test_unit_ready(RPMB_LUN).await {
             Ok(()) => {
                 info!(lun = RPMB_LUN; "UFS RPMB well-known LU ready");
                 true
@@ -240,7 +241,7 @@ impl<M: Mmio> UfsRpmbServer<M> {
 
         while frames_sent < tx_frame_count {
             let frames_to_send =
-                std::cmp::min(tx_frame_count - frames_sent, self.max_frames_per_transfer);
+                cmp::min(tx_frame_count - frames_sent, self.max_frames_per_transfer);
             let chunk_size = (frames_to_send * RPMB_FRAME_SIZE) as u32;
             let chunk_offset = frames_sent * RPMB_FRAME_SIZE;
 
@@ -296,15 +297,18 @@ impl<M: Mmio> UfsRpmbServer<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::QueryUpiu;
     use crate::scsi::ScsiStatus;
     use crate::testing::fake_ufs::{FakeMmio, FakeUfs};
     use crate::testing::{
         OCS_SUCCESS, PAGE_SIZE, create_test_device_manager, create_test_processor, fake_utp,
         scsi_response, wait_for_any_doorbell,
     };
-    use crate::upiu::CommandUpiu;
+    use crate::upiu::{CommandUpiu, UpiuTransactionCode};
+    use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_mem::Range;
     use fuchsia_async as fasync;
+    use std::thread;
     use zerocopy::IntoBytes;
 
     #[fuchsia::test]
@@ -346,7 +350,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let mut utp = utp;
             // 1. probe_rpmb_lun issues TEST UNIT READY on RPMB_LUN.
             let slot = wait_for_any_doorbell(&utp);
@@ -362,8 +366,8 @@ mod tests {
             // 2. UfsRpmbServer::new reads the RPMB Unit Descriptor via Query Request on ADMIN_SLOT;
             //    answer with a non-zero response to exercise the DEFAULT_RPMB_SIZE_UNITS fallback.
             let slot = wait_for_any_doorbell(&utp);
-            let mut query_resp: crate::query::QueryUpiu = utp.request(slot);
-            query_resp.header.trans_type = crate::upiu::UpiuTransactionCode::QueryResponse as u8;
+            let mut query_resp: QueryUpiu = utp.request(slot);
+            query_resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
             query_resp.header.response = 1;
             utp.complete(slot, query_resp.as_bytes(), OCS_SUCCESS);
 
@@ -400,7 +404,7 @@ mod tests {
 
         assert!(UfsRpmbServer::probe_rpmb_lun(&processor).await);
         let server = Arc::new(UfsRpmbServer::new(&device_manager, processor).await.unwrap());
-        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<frpmb::RpmbMarker>();
+        let (proxy, stream) = create_proxy_and_stream::<frpmb::RpmbMarker>();
         let server_task = fasync::Task::local(server.serve(stream));
 
         let info = proxy.get_device_info().await.unwrap();

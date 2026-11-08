@@ -1,6 +1,7 @@
 // Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+#![cfg_attr(test, recursion_limit = "256")]
 
 //! Universal Flash Storage (UFS) host controller driver entry point and node topology.
 //!
@@ -8,71 +9,79 @@
 //! `pdev`, `phy` and optional `ufs-interconnect` parents) and `ufs-rust-pci` (PCI composite with
 //! a `pci` parent).
 
-pub mod block_device;
+// JEDEC UFS, UFSHCI, and SCSI protocol definitions.
 pub mod constants;
-pub mod controller;
 pub mod descriptors;
-pub mod device_manager;
-pub mod dma_buffer;
 pub mod query;
 pub mod registers;
-pub mod request_list;
-pub(crate) mod rpmb;
 pub mod scsi;
-pub(crate) mod server;
-pub mod transfer;
-pub mod transfer_request_processor;
 pub mod uic;
 pub mod upiu;
+
+mod block_device;
+mod controller;
+mod device_manager;
+mod dma_buffer;
+mod inspect;
+mod request_list;
+mod rpmb;
+mod server;
+mod transfer;
+mod transfer_request_processor;
 
 use crate::block_device::{BlockServerCompleter, LunBlockServer, UfsBlockDevice};
 use crate::constants::{
     AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, INTERCONNECT_AVG_BANDWIDTH_BPS,
     INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS, INTERCONNECT_TAG_UFS,
     IRQ_SCHEDULER_ROLE, LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE,
-    TEST_UNIT_READY_ATTEMPTS, WORKER_SCHEDULER_ROLE,
+    WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::UfsController;
 use crate::device_manager::{DeviceManager, DiscoveredUnit, Quirks};
 use crate::query::Attribute;
 use crate::rpmb::UfsRpmbServer;
-use crate::scsi::ScsiOpcode;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
-use fdf_component::{Driver, DriverContext, DriverError};
-use fidl::endpoints::RequestStream;
+use fdf_component::{Driver, DriverContext, DriverError, Node, ServiceOffer, driver_register};
+use fidl::endpoints::{ClientEnd, RequestStream, ServerEnd, create_endpoints};
 use fidl_fuchsia_device_fs as fdevfs;
-use fidl_fuchsia_driver_framework::{NodeAddArgs, NodeControllerMarker, NodeMarker};
+use fidl_fuchsia_driver_framework::{DevfsAddArgs, NodeAddArgs, NodeControllerMarker, NodeMarker};
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_interconnect as finterconnect;
 use fidl_fuchsia_hardware_pci as fpci;
 use fidl_fuchsia_hardware_platform_device as fpdev;
 use fidl_fuchsia_hardware_rpmb as frpmb;
+use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_hardware_ufs_phy::{self as fufs_phy, UfshciRequest};
 use fidl_fuchsia_scheduler as fscheduler;
+use fidl_fuchsia_storage_block::BlockRequestStream;
 use fuchsia_async as fasync;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
+use fuchsia_inspect::Inspector;
 use fuchsia_sync::Mutex;
-use futures::future::FusedFuture;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::future::{FusedFuture, join_all};
+use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{error, info, warn};
 use mmio::Mmio;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
 use std::collections::HashMap;
+use std::mem::take;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Builder, JoinHandle};
 
 /// Register access type of the production driver: the mapped MMIO VMO of the host controller.
-pub(crate) type DriverMmio = MmioRegion<VmoMemory>;
+pub type DriverMmio = MmioRegion<VmoMemory>;
 
 /// Block server of one LUN; sessions run on worker threads (`block_server::callback_interface`).
 type DriverBlockServer = LunBlockServer<DriverMmio>;
 
 /// Outgoing FIDL services exposed to child nodes and clients (`Volume` is indexed by LUN).
-pub(crate) enum OutgoingService {
+pub enum OutgoingService {
     /// Administrative `fuchsia.hardware.ufs.Service` protocol.
-    Ufs(fidl_fuchsia_hardware_ufs::ServiceRequest),
+    Ufs(fufs::ServiceRequest),
     /// Per-LUN `fuchsia.hardware.block.volume.Service` protocol indexed by LUN.
     Volume(u8, fvolume::ServiceRequest),
     /// Replay Protected Memory Block (`fuchsia.hardware.rpmb.Service`) protocol.
@@ -82,31 +91,31 @@ pub(crate) enum OutgoingService {
 /// DFv2 child nodes of a UFS Logical Unit, kept alive while the driver runs.
 struct LogicalUnit {
     /// Intermediate `scsi-block-device-0-<lun>` node offering the block volume service.
-    _scsi_node: fdf_component::Node,
-    _scsi_controller: fidl::endpoints::ClientEnd<NodeControllerMarker>,
+    _scsi_node: Node,
+    _scsi_controller: ClientEnd<NodeControllerMarker>,
     /// Leaf `block` node exported to devfs.
-    _block_node: fidl::endpoints::ClientEnd<NodeMarker>,
-    _block_controller: fidl::endpoints::ClientEnd<NodeControllerMarker>,
+    _block_node: ClientEnd<NodeMarker>,
+    _block_controller: ClientEnd<NodeControllerMarker>,
 }
 
 /// Client ends of the `ufs.rpmb` child node, kept alive while the driver runs.
 struct RpmbNode {
-    _node: fidl::endpoints::ClientEnd<NodeMarker>,
-    _controller: fidl::endpoints::ClientEnd<NodeControllerMarker>,
+    _node: ClientEnd<NodeMarker>,
+    _controller: ClientEnd<NodeControllerMarker>,
 }
 
-/// Child nodes, block servers, and devfs connector server ends created by
-/// [`UfsDriver::register_logical_units`].
-struct RegisteredLuns {
-    logical_units: Vec<LogicalUnit>,
-    block_servers: HashMap<u8, Arc<DriverBlockServer>>,
-    connector_servers: Vec<(u8, fidl::endpoints::ServerEnd<fdevfs::ConnectorMarker>)>,
+/// Per-LUN state created during bring-up before FIDL service registration.
+struct RegisteredLun {
+    lun: u8,
+    logical_unit: LogicalUnit,
+    block_server: Arc<DriverBlockServer>,
+    connector_server: ServerEnd<fdevfs::ConnectorMarker>,
 }
 
 /// Everything [`UfsDriver::bring_up_device`] creates once the device is initialized.
 struct BoundDevice {
-    inspector: fuchsia_inspect::Inspector,
-    parent_node: fdf_component::Node,
+    inspector: Inspector,
+    parent_node: Node,
     logical_units: Vec<LogicalUnit>,
     rpmb_node: Option<RpmbNode>,
     block_servers: Arc<HashMap<u8, Arc<DriverBlockServer>>>,
@@ -135,8 +144,8 @@ pub struct UfsDriver {
     /// Hosts the I/O stall watchdog, devfs connector, PHY `Ufshci`, and FIDL server tasks. Declared
     /// after `interrupt_workers` so the IRQ thread is joined before it drops.
     scope: fasync::Scope,
-    _inspector: fuchsia_inspect::Inspector,
-    _parent_node: fdf_component::Node,
+    _inspector: Inspector,
+    _parent_node: Node,
     _logical_units: Vec<LogicalUnit>,
     _rpmb_node: Option<RpmbNode>,
     bus: Bus,
@@ -272,41 +281,17 @@ async fn apply_worker_scheduler_role(context: &DriverContext) {
     }
 }
 
-/// Sends TEST UNIT READY to `lun`, retrying up to [`TEST_UNIT_READY_ATTEMPTS`] times to clear
-/// any initial Unit Attention condition after reset.
-pub(crate) async fn test_unit_ready<M: mmio::Mmio>(
-    processor: &TransferRequestProcessor<M>,
-    lun: u8,
-) -> Result<(), UfsError> {
-    let mut result = Ok(());
-    for attempt in 1..=TEST_UNIT_READY_ATTEMPTS {
-        let cdb = ScsiOpcode::build_test_unit_ready_cdb();
-        result = processor.send_scsi_command(lun, cdb, None).await;
-        match &result {
-            Ok(()) => break,
-            Err(e) => info!(
-                lun,
-                attempt,
-                max_attempts = TEST_UNIT_READY_ATTEMPTS,
-                err:% = e;
-                "TEST UNIT READY attempt failed"
-            ),
-        }
-    }
-    result
-}
-
 /// Serves the PHY driver's `Ufshci` callback stream: the `DME_SET`/`DME_GET` requests it issues
 /// against the host controller while `UfsPhy.Init` or `PrePowerModeChange` is in progress.
-async fn handle_ufshci_stream<M: mmio::Mmio + Send + Sync + 'static>(
+async fn handle_ufshci_stream<M: Mmio + Send + Sync + 'static>(
     mut stream: fufs_phy::UfshciRequestStream,
     controller: Arc<UfsController<M>>,
 ) -> Result<(), fidl::Error> {
     while let Some(request) = stream.try_next().await? {
         match request {
             UfshciRequest::DmeSet { mib_attribute, gen_selector_index, value, responder } => {
-                let res = controller.dme_set(mib_attribute, gen_selector_index, value);
-                responder.send(res.await.map_err(ufs_error_to_raw_status))?;
+                let res = controller.dme_set(mib_attribute, gen_selector_index, value).await;
+                responder.send(res.map_err(ufs_error_to_raw_status))?;
             }
             UfshciRequest::DmeGet { mib_attribute, gen_selector_index, responder } => {
                 let res = controller.dme_get(mib_attribute, gen_selector_index).await;
@@ -499,23 +484,25 @@ impl UfsDriver {
         let controller = Arc::new(UfsController::new(mmio));
         check_step("Host controller enable", controller.reset_and_enable().await)?;
         if let Err(err) = Self::init_phy_and_link(&controller, phy_proxy, scope).await {
-            Self::disable_host_controller_or_log(&controller).await;
+            Self::disable_controller_or_log(&controller).await;
             return Err(err);
         }
         Ok(controller)
     }
 
-    /// Runs `UfsPhy.Init` (serving its `Ufshci` callbacks on `scope`) if a PHY is present, then
-    /// `DME_LINKSTARTUP`.
-    async fn init_phy_and_link(
-        controller: &Arc<UfsController<DriverMmio>>,
+    /// Runs `UfsPhy.Init` (serving its `Ufshci` callbacks on `scope`) if a PHY is present.
+    ///
+    /// The `Ufshci` server outlives `Init`: the PHY keeps the channel for `PrePowerModeChange` and
+    /// only closes it on the next `Init` or on `PowerDown`, which ends the task. All remaining
+    /// tasks are cancelled by [`Driver::stop`].
+    pub async fn init_phy<M: Mmio + Send + Sync + 'static>(
+        controller: &Arc<UfsController<M>>,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        scope: &fasync::Scope,
+        scope: &fasync::ScopeHandle,
     ) -> Result<(), DriverError> {
         if let Some(phy) = phy_proxy {
             info!("UFS PHY detected, performing PHY initialization...");
-            let (client_end, server_end) =
-                fidl::endpoints::create_endpoints::<fufs_phy::UfshciMarker>();
+            let (client_end, server_end) = create_endpoints::<fufs_phy::UfshciMarker>();
             let controller_for_phy = Arc::clone(controller);
             let stream = server_end.into_stream();
             scope.spawn(async move {
@@ -526,12 +513,23 @@ impl UfsDriver {
             check_fidl("UfsPhy.Init", phy.init(client_end).await)?;
             info!("UFS PHY initialization successful");
         }
+        Ok(())
+    }
+
+    /// Runs `UfsPhy.Init` (serving its `Ufshci` callbacks on `scope`) if a PHY is present, then
+    /// `DME_LINKSTARTUP`.
+    async fn init_phy_and_link(
+        controller: &Arc<UfsController<DriverMmio>>,
+        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
+        scope: &fasync::Scope,
+    ) -> Result<(), DriverError> {
+        Self::init_phy(controller, phy_proxy, scope.as_handle()).await?;
         check_step("UFS link startup", controller.link_startup().await)
     }
 
     /// [`UfsController::disable_host_controller`] for failure paths, where the error can only be
     /// logged.
-    async fn disable_host_controller_or_log(controller: &UfsController<DriverMmio>) {
+    async fn disable_controller_or_log(controller: &UfsController<DriverMmio>) {
         if let Err(e) = controller.disable_host_controller().await {
             error!(err:% = e; "Failed to disable host controller");
         }
@@ -543,12 +541,10 @@ impl UfsDriver {
         device_manager: &DeviceManager,
         units: &[DiscoveredUnit],
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
-        parent_node: &fdf_component::Node,
+        parent_node: &Node,
         service_fs: &mut ServiceFs<ServiceObj<'a, OutgoingService>>,
-    ) -> Result<RegisteredLuns, DriverError> {
-        let mut logical_units = Vec::new();
-        let mut block_servers = HashMap::new();
-        let mut connector_servers = Vec::new();
+    ) -> Result<Vec<RegisteredLun>, DriverError> {
+        let mut registered = Vec::new();
 
         for &DiscoveredUnit { lun, descriptor: ref unit } in units {
             if unit.lu_enable != LU_ENABLED {
@@ -569,7 +565,7 @@ impl UfsDriver {
                 "Discovered LUN"
             );
 
-            if let Err(e) = test_unit_ready(processor, lun).await {
+            if let Err(e) = processor.send_test_unit_ready(lun).await {
                 warn!(lun, err:% = e; "TEST UNIT READY failed");
             }
 
@@ -577,10 +573,9 @@ impl UfsDriver {
             let block_server =
                 UfsBlockDevice::new(lun, block_size, unit, device_flags, Arc::clone(processor))
                     .into_server();
-            block_servers.insert(lun, Arc::clone(&block_server));
 
             let device_name = format!("scsi-block-device-0-{lun}");
-            let offer = fdf_component::ServiceOffer::<fvolume::ServiceMarker>::new()
+            let offer = ServiceOffer::<fvolume::ServiceMarker>::new()
                 .add_default_named(service_fs, device_name.clone(), move |req| {
                     OutgoingService::Volume(lun, req)
                 })
@@ -597,11 +592,9 @@ impl UfsDriver {
                     DriverError::from(status)
                 })?;
 
-            let (connector, connector_server) =
-                fidl::endpoints::create_endpoints::<fdevfs::ConnectorMarker>();
-            connector_servers.push((lun, connector_server));
+            let (connector, connector_server) = create_endpoints::<fdevfs::ConnectorMarker>();
 
-            let devfs_args = fidl_fuchsia_driver_framework::DevfsAddArgs {
+            let devfs_args = DevfsAddArgs {
                 connector: Some(connector),
                 class_name: Some("block".to_string()),
                 ..Default::default()
@@ -612,31 +605,32 @@ impl UfsDriver {
                 ..Default::default()
             };
 
-            let scsi_node = fdf_component::Node::from(scsi_node.into_proxy());
+            let scsi_node = Node::from(scsi_node.into_proxy());
             let (block_node, block_controller) =
                 scsi_node.add_owned_child(block_args).await.map_err(|status| {
                     error!(lun, status:%; "Failed to add block node");
                     DriverError::from(status)
                 })?;
 
-            logical_units.push(LogicalUnit {
+            let logical_unit = LogicalUnit {
                 _scsi_node: scsi_node,
                 _scsi_controller: scsi_controller,
                 _block_node: block_node,
                 _block_controller: block_controller,
-            });
+            };
+            registered.push(RegisteredLun { lun, logical_unit, block_server, connector_server });
         }
 
-        if logical_units.is_empty() {
+        if registered.is_empty() {
             error!("No usable logical units found");
             return Err(zx::Status::BAD_STATE.into());
         }
         // Completions of block requests are routed to their LUN's server from the interrupt path.
         processor.set_io_completer(Arc::new(BlockServerCompleter::new(
-            block_servers.iter().map(|(&lun, server)| (lun, server)),
+            registered.iter().map(|item| (item.lun, &item.block_server)),
         )));
 
-        Ok(RegisteredLuns { logical_units, block_servers, connector_servers })
+        Ok(registered)
     }
 
     /// Probes the RPMB Well-Known LUN ([`crate::constants::RPMB_LUN`]) and, if it is ready,
@@ -645,7 +639,7 @@ impl UfsDriver {
     /// If `add_owned_child` fails, a warning is logged and `(Some(rpmb_server), None)` is still
     /// returned so `OutgoingService::Rpmb` remains served on the driver's outgoing directory.
     async fn init_rpmb(
-        parent_node: &fdf_component::Node,
+        parent_node: &Node,
         service_fs: &mut ServiceFs<ServiceObj<'static, OutgoingService>>,
         device_manager: &DeviceManager,
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
@@ -661,7 +655,7 @@ impl UfsDriver {
             }
         };
 
-        let rpmb_offer = fdf_component::ServiceOffer::<frpmb::ServiceMarker>::new()
+        let rpmb_offer = ServiceOffer::<frpmb::ServiceMarker>::new()
             .add_default_named(service_fs, "default", OutgoingService::Rpmb)
             .build_zircon_offer();
         let rpmb_args = NodeAddArgs {
@@ -691,7 +685,7 @@ impl UfsDriver {
         ufs_server: Arc<UfsServer>,
         rpmb_server: Option<Arc<UfsRpmbServer>>,
         block_servers: Arc<HashMap<u8, Arc<DriverBlockServer>>>,
-        connector_servers: Vec<(u8, fidl::endpoints::ServerEnd<fdevfs::ConnectorMarker>)>,
+        connector_servers: Vec<(u8, ServerEnd<fdevfs::ConnectorMarker>)>,
     ) -> Result<(), DriverError> {
         service_fs.dir("svc").add_fidl_service_instance("default", OutgoingService::Ufs);
         context.serve_outgoing(&mut service_fs).map_err(|err| {
@@ -704,9 +698,8 @@ impl UfsDriver {
                 let scope_handle = scope.to_handle();
                 let stream = connector_server.into_stream();
                 scope.spawn(run_connector(stream, move |channel| {
-                    let stream = fidl_fuchsia_storage_block::BlockRequestStream::from_channel(
-                        fasync::Channel::from_channel(channel),
-                    );
+                    let stream =
+                        BlockRequestStream::from_channel(fasync::Channel::from_channel(channel));
                     let server = Arc::clone(&server);
                     scope_handle.spawn(async move {
                         let _ = server.handle_requests(stream).await;
@@ -723,9 +716,7 @@ impl UfsDriver {
                     let rpmb_server = rpmb_server.clone();
                     async move {
                         match request {
-                            OutgoingService::Ufs(
-                                fidl_fuchsia_hardware_ufs::ServiceRequest::Device(stream),
-                            ) => {
+                            OutgoingService::Ufs(fufs::ServiceRequest::Device(stream)) => {
                                 let _ = ufs_server.serve(stream).await;
                             }
                             OutgoingService::Volume(lun, volume_request) => {
@@ -801,7 +792,7 @@ impl UfsDriver {
             Err(status) => {
                 error!(status:%; "Failed to create transfer request processor");
                 scope.cancel().await;
-                Self::disable_host_controller_or_log(&controller).await;
+                Self::disable_controller_or_log(&controller).await;
                 return Err(status.into());
             }
         };
@@ -809,26 +800,32 @@ impl UfsDriver {
         // From here on the controller may DMA, so every failure must go through the single
         // cleanup block below.
         let mut interrupt_workers = InterruptWorkers::default();
-        let result = Self::start_processor_and_bring_up(
-            context,
-            &scope,
-            &mut interrupt_workers,
-            interrupt,
-            quirks,
-            config,
-            phy_proxy.as_ref(),
-            &controller,
-            &processor,
-        )
+        let result = async {
+            check_step("Transfer request processor init", processor.init())?;
+            controller.enable_interrupts();
+            interrupt_workers = spawn_interrupt_thread(interrupt, Arc::clone(&processor))?;
+            let processor_for_timeout = Arc::clone(&processor);
+            scope.spawn(async move { processor_for_timeout.run_io_timeout_task().await });
+            Self::bring_up_device(
+                context,
+                quirks,
+                config,
+                phy_proxy.as_ref(),
+                &controller,
+                &processor,
+                &scope,
+            )
+            .await
+        }
         .await;
         let bound = match result {
             Ok(bound) => bound,
             Err(err) => {
                 interrupt_workers.stop().await;
-                // Cancel background tasks before quiescing the controller and releasing the
-                // processor's buffers.
-                scope.cancel().await;
+                // Stop DMA before cancelling background tasks and releasing the processor's
+                // buffers.
                 let _ = processor.quiesce().await;
+                scope.cancel().await;
                 return Err(err);
             }
         };
@@ -847,28 +844,6 @@ impl UfsDriver {
         })
     }
 
-    /// Programs the request list, enables interrupts, starts the IRQ thread (stored in
-    /// `interrupt_workers` even on failure so the caller can stop it) and the I/O timeout task,
-    /// then runs [`Self::bring_up_device`]. The caller cleans up on error.
-    async fn start_processor_and_bring_up(
-        context: &mut DriverContext,
-        scope: &fasync::Scope,
-        interrupt_workers: &mut InterruptWorkers,
-        interrupt: zx::Interrupt,
-        quirks: Quirks,
-        config: &ufs_rust_config::Config,
-        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        controller: &UfsController<DriverMmio>,
-        processor: &Arc<TransferRequestProcessor<DriverMmio>>,
-    ) -> Result<BoundDevice, DriverError> {
-        check_step("Transfer request processor init", processor.init())?;
-        controller.enable_interrupts();
-        *interrupt_workers = spawn_interrupt_thread(interrupt, Arc::clone(processor))?;
-        spawn_io_timeout_task(scope, Arc::clone(processor));
-        Self::bring_up_device(context, quirks, config, phy_proxy, controller, processor, scope)
-            .await
-    }
-
     /// UTP bring-up, device configuration, and child node registration. QEMU skips the UniPro,
     /// power mode, and auto-hibernate steps.
     async fn bring_up_device(
@@ -880,22 +855,24 @@ impl UfsDriver {
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
         scope: &fasync::Scope,
     ) -> Result<BoundDevice, DriverError> {
-        let inspector = fuchsia_inspect::Inspector::default();
+        let inspector = Inspector::default();
         let ufs_node = inspector.root().create_child("ufs");
-        if let Err(status) = context.publish_inspect(&inspector, scope.to_handle()) {
+        if let Err(status) =
+            inspect::publish_ufs_inspect(&context.incoming, &inspector, scope.to_handle())
+        {
             warn!(status:%; "Failed to publish UFS Inspect tree");
         }
         ufs_node.record_child("config", |node| config.record_inspect(node));
-        controller.record_inspect(&ufs_node);
+        processor.controller().record_inspect(&ufs_node);
         processor.record_inspect(&ufs_node);
 
         info!("Sending NOP OUT UPIU...");
-        check_step("NOP OUT", processor.send_nop_out_upiu().await)?;
+        check_step("NOP OUT", processor.send_nop_out().await)?;
 
         let mut device_manager = DeviceManager::new(quirks);
         device_manager.init_inspect(&ufs_node);
         check_step("fDeviceInit", device_manager.device_init(processor).await)?;
-        check_step("bRefClkFreq", device_manager.init_reference_clock(processor).await)?;
+        device_manager.init_reference_clock(processor).await;
         if !quirks.qemu {
             check_step(
                 "UniPro attributes",
@@ -911,10 +888,7 @@ impl UfsDriver {
             Ok(boot_lun) => info!(boot_lun; "bBootLunEn read"),
             Err(e) => warn!(err:% = e; "Failed to read bBootLunEn"),
         }
-        check_step(
-            "Descriptor read",
-            device_manager.read_device_and_geometry_descriptors(processor).await,
-        )?;
+        check_step("Descriptor read", device_manager.read_descriptors(processor).await)?;
 
         let units = device_manager.discover_unit_descriptors(processor).await;
         device_manager.configure_features(processor, &units).await;
@@ -930,22 +904,30 @@ impl UfsDriver {
             error!(err:?; "Failed to take DFv2 parent node");
             err
         })?;
-        let RegisteredLuns { logical_units, block_servers, connector_servers } =
-            Self::register_logical_units(
-                &device_manager,
-                &units,
-                processor,
-                &parent_node,
-                &mut service_fs,
-            )
-            .await?;
+        let registered = Self::register_logical_units(
+            &device_manager,
+            &units,
+            processor,
+            &parent_node,
+            &mut service_fs,
+        )
+        .await?;
+        let mut logical_units = Vec::with_capacity(registered.len());
+        let mut block_servers = HashMap::with_capacity(registered.len());
+        let mut connector_servers = Vec::with_capacity(registered.len());
+        for item in registered {
+            logical_units.push(item.logical_unit);
+            block_servers.insert(item.lun, item.block_server);
+            connector_servers.push((item.lun, item.connector_server));
+        }
         device_manager.record_logical_unit_count(logical_units.len());
         inspector.root().record(ufs_node);
         let block_servers = Arc::new(block_servers);
 
         let (rpmb_server, rpmb_node) =
             Self::init_rpmb(&parent_node, &mut service_fs, &device_manager, processor).await;
-        let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor)));
+        let ufs_server =
+            Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(device_manager.flags())));
         Self::serve_outgoing_services(
             context,
             scope,
@@ -985,15 +967,15 @@ impl Driver for UfsDriver {
         // unblock) before tearing down the IRQ thread, async scope, and parent bus.
         self.processor.close_submissions();
         let drain_deadline = zx::MonotonicInstant::after(COMMAND_TIMEOUT);
-        let mut terminate_sessions = std::pin::pin!(
-            futures::future::join_all(self.block_servers.values().map(|server| {
+        let mut terminate_sessions = pin!(
+            join_all(self.block_servers.values().map(|server| {
                 let server = Arc::clone(server);
                 fasync::unblock(move || server.session_manager().terminate())
             }))
             .fuse()
         );
-        let mut drain_timer = std::pin::pin!(fasync::Timer::new(drain_deadline).fuse());
-        futures::select! {
+        let mut drain_timer = pin!(fasync::Timer::new(drain_deadline).fuse());
+        select! {
             _ = terminate_sessions => {}
             () = drain_timer => {
                 warn!("Timed out waiting for block sessions to terminate before quiesce");
@@ -1016,16 +998,7 @@ impl Driver for UfsDriver {
     }
 }
 
-fdf_component::driver_register!(UfsDriver);
-
-/// Spawns [`TransferRequestProcessor::run_io_timeout_task`] on `scope`: the stall-logging
-/// watchdog that warns on long-running UTP slots while DMA remains live.
-fn spawn_io_timeout_task<M>(scope: &fasync::Scope, processor: Arc<TransferRequestProcessor<M>>)
-where
-    M: Mmio + Send + Sync + 'static,
-{
-    scope.spawn(async move { processor.run_io_timeout_task().await });
-}
+driver_register!(UfsDriver);
 
 /// Dedicated interrupt worker threads that wait on hardware interrupts via `zx::Interrupt::wait`
 /// without hopping through the driver's async executor.
@@ -1041,13 +1014,13 @@ struct InterruptWorkersInner {
     /// Duplicate interrupt handles destroyed by [`InterruptWorkers::take_and_destroy`] to unblock
     /// each worker thread's `zx::Interrupt::wait` with `zx::Status::CANCELED`.
     interrupts: Vec<zx::Interrupt>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl InterruptWorkers {
     /// Destroys the interrupt objects so any blocked `wait()` returns `zx::Status::CANCELED` and
     /// returns the thread join handles.
-    fn take_and_destroy(&self) -> Vec<std::thread::JoinHandle<()>> {
+    fn take_and_destroy(&self) -> Vec<JoinHandle<()>> {
         self.stop_requested.store(true, Ordering::Release);
         let mut inner = self.inner.lock();
         for irq in inner.interrupts.drain(..) {
@@ -1055,7 +1028,7 @@ impl InterruptWorkers {
                 warn!(status:%; "Failed to destroy UFS interrupt on stop");
             }
         }
-        std::mem::take(&mut inner.threads)
+        take(&mut inner.threads)
     }
 
     /// Destroys all interrupts and joins the worker threads off the async executor.
@@ -1097,7 +1070,7 @@ where
     let irq_for_stop = zx::Interrupt::from(zx::NullableHandle::from(irq_for_stop));
     let stop_requested = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop_requested);
-    let handle = std::thread::Builder::new()
+    let handle = Builder::new()
         .name("ufs-irq-0".to_string())
         .spawn(move || {
             if let Err(e) = fuchsia_scheduler::set_role_for_this_thread(IRQ_SCHEDULER_ROLE) {
@@ -1185,12 +1158,15 @@ mod testing;
 mod tests {
     use super::*;
     use crate::registers::{HostControllerEnableReg, InterruptStatusReg};
+    use crate::scsi::ScsiOpcode;
     use crate::testing::{
         OCS_SUCCESS, PAGE_SIZE, create_test_processor, fake_utp, io_callback, scsi_response,
         slot_pinned, wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::DataTransfer;
-    use mmio::{ReadableRegister, Register};
+    use mmio::{ReadableRegister, Register, WritableRegister};
+    use std::thread;
+    use std::time::Duration;
     use zerocopy::IntoBytes;
 
     #[fuchsia::test]
@@ -1227,7 +1203,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             // First call: one target failure, then success.
             // Second call: target failure on every attempt.
             for succeed in [false, true, false, false, false] {
@@ -1239,8 +1215,8 @@ mod tests {
             utp
         });
 
-        assert_eq!(test_unit_ready(&processor, 0).await, Ok(()));
-        assert_eq!(test_unit_ready(&processor, 0).await, Err(UfsError::IoError));
+        assert_eq!(processor.send_test_unit_ready(0).await, Ok(()));
+        assert_eq!(processor.send_test_unit_ready(0).await, Err(UfsError::IoError));
         let utp = hardware.join().unwrap();
         assert_eq!(utp.doorbell(), 0);
     }
@@ -1264,10 +1240,10 @@ mod tests {
         utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         let mut is = InterruptStatusReg::from_raw(0);
         is.set_utp_transfer_request_completion_status(true);
-        mmio::WritableRegister::write(&is, &mut utp.regs);
+        WritableRegister::write(&is, &mut utp.regs);
         irq_trigger.trigger(zx::BootInstant::get()).unwrap();
 
-        assert_eq!(rx.await.unwrap().into_io_status(), Ok(()));
+        assert_eq!(rx.await.unwrap().io_status(), Ok(()));
         workers.stop().await;
     }
 
@@ -1295,22 +1271,22 @@ mod tests {
         processor.close_submissions();
         let (late_completion, late_rx) = io_callback();
         processor.submit_io(0, ScsiOpcode::build_test_unit_ready_cdb(), None, late_completion);
-        assert_eq!(late_rx.await.unwrap().into_io_status(), Err(zx::Status::IO));
+        assert_eq!(late_rx.await.unwrap().io_status(), Err(zx::Status::IO));
 
         // Complete the in-flight write on the dedicated IRQ worker while drain_inflight awaits.
-        let hardware = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let hardware = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
             utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
             let mut is = InterruptStatusReg::from_raw(0);
             is.set_utp_transfer_request_completion_status(true);
-            mmio::WritableRegister::write(&is, &mut utp.regs);
+            WritableRegister::write(&is, &mut utp.regs);
             irq_trigger.trigger(zx::BootInstant::get()).unwrap();
             utp
         });
 
         assert_eq!(processor.drain_inflight(COMMAND_TIMEOUT).await, Ok(()));
         let _utp = hardware.join().unwrap();
-        assert_eq!(rx.await.unwrap().into_io_status(), Ok(()));
+        assert_eq!(rx.await.unwrap().io_status(), Ok(()));
         assert_eq!(processor.busy_slot_count(), 0);
         assert!(!slot_pinned(&processor, 0));
 
@@ -1324,7 +1300,7 @@ mod tests {
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let mut hce = HostControllerEnableReg::from_raw(0);
         hce.set_host_controller_enable(true);
-        mmio::WritableRegister::write(&hce, &mut utp.regs);
+        WritableRegister::write(&hce, &mut utp.regs);
 
         let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
         let (completion, rx) = io_callback();
@@ -1347,6 +1323,6 @@ mod tests {
         assert_eq!(processor.quiesce().await, Ok(()));
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert!(!slot_pinned(&processor, 0));
-        assert_eq!(rx.await.unwrap().into_io_status(), Err(zx::Status::IO));
+        assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
     }
 }

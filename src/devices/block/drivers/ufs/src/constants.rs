@@ -45,6 +45,9 @@ pub const MCQ_QUEUE_CONFIG_PTR_UNIT: usize = 0x200;
 /// Time allowed for `HCE` to toggle on reset/enable and for a UIC command issued during link
 /// startup to complete (UFSHCI 3.0/4.0 sections 5.3.3, 5.3.4, and 7.1.1).
 pub const HOST_CONTROLLER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
+/// Minimum interval between ISR error log/register-dump bursts so a noisy or stuck UniPro link
+/// cannot saturate the interrupt worker thread while atomic Inspect counters continue counting.
+pub const ISR_ERROR_LOG_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 /// Number of `DME_LINKSTARTUP` attempts before bring-up or recovery gives up (UFSHCI 3.0/4.0
 /// section 7.1.1 allows the first attempt to fail while the device is still booting).
 pub const LINK_STARTUP_ATTEMPTS: u32 = 3;
@@ -57,6 +60,9 @@ pub const AUTO_HIBERNATE_MAX_TIMER_SCALE: u32 = 5;
 /// `UECPA.EC` error code for `PA_LINE_RESET`, which is reported but not fatal (UFSHCI 3.0/4.0
 /// section 5.3.5).
 pub const UIC_PHY_ADAPTER_LAYER_LINE_RESET: u32 = 0x10;
+/// `UECDL.EC` bit for `PA_INIT_ERROR`, the Data Link Layer error the link cannot recover by
+/// retransmission and so the only `UECDL` code classified as fatal (UFSHCI 3.0/4.0 section 5.3.6).
+pub const UIC_DATA_LINK_LAYER_PA_INIT_ERROR: u32 = 1 << 13;
 
 /// Largest transfer request list the driver tracks; bounds the per-slot state arrays (`UTRLBA`
 /// list, UFSHCI 3.0/4.0 section 5.4.3).
@@ -64,7 +70,7 @@ pub const MAX_REQUEST_LIST_SIZE: u8 = 64;
 /// Transfer slots in single-doorbell mode: one per `UTRLDBR` bit (UFSHCI 3.0/4.0 section 5.4.3).
 pub const SDB_SLOTS: usize = 32;
 /// Slot reserved for Admin/Query UPIUs so block I/O cannot starve control commands.
-pub const ADMIN_COMMAND_SLOT_NUMBER: u8 = (SDB_SLOTS - 1) as u8;
+pub const ADMIN_SLOT: u8 = (SDB_SLOTS - 1) as u8;
 /// `UTRD.CT` command type for UFS storage commands (UFSHCI 3.0/4.0 section 6.1.1).
 pub const COMMAND_TYPE_UFS_STORAGE: u8 = 0x1;
 /// Byte offset of dword 2 (`OCS`) inside a UTRD, polled directly after a posted completion

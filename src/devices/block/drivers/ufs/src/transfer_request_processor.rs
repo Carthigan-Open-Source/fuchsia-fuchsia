@@ -12,7 +12,7 @@
 //!   pins the buffer and builds the PRDT, writes the UCD/UTRD (DMA descriptors), rings the
 //!   doorbell and returns. The completion path is interrupt-driven: the interrupt handler decodes
 //!   the response, frees the slot and delivers the outcome through an [`IoCompletion`].
-//! - Async UPIUs (`send_scsi_command`, `send_query_request_upiu`, `send_nop_out_upiu`) for
+//! - Async UPIUs (`send_scsi_command`, `send_query_upiu`, `send_nop_out`) for
 //!   administrative and driver-internal commands, which await the completion interrupt through a
 //!   oneshot channel fed by the unified completion path.
 //!
@@ -24,13 +24,15 @@
 //! Lock order: `request_list` -> `controller`.
 
 use crate::constants::{
-    ADMIN_COMMAND_SLOT_NUMBER, COMMAND_TIMEOUT, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
-    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, OCS_RETRIES, REGISTER_POLL_INTERVAL,
-    SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT,
-    SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
+    ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
+    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, OCS_OFFSET, OCS_RETRIES,
+    REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
+    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_RESPONSE_CODE_MASK,
+    SMALL_TRANSFER_PAGES, TEST_UNIT_READY_ATTEMPTS,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
+use crate::inspect::{BlockIoOp, BlockIoStats};
 use crate::query::QueryUpiu;
 use crate::registers::{
     InterruptStatusReg, UtrListBaseAddressReg, UtrListBaseAddressUpperReg, UtrListDoorBellReg,
@@ -47,76 +49,27 @@ use crate::upiu::{
 };
 use crate::{UfsError, uic};
 use block_server::RequestId;
+use fuchsia_async as fasync;
 use fuchsia_sync::{Condvar, Mutex, MutexGuard};
-use futures::FutureExt;
 use futures::channel::oneshot;
+use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use futures::task::AtomicWaker;
+use futures::{FutureExt, select_biased};
 use log::{error, info, warn};
 use mmio::{Mmio, ReadableRegister, Register, WritableRegister};
+use std::fmt;
+use std::future::poll_fn;
+use std::hint::spin_loop;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-/// Block operation kind and logical byte count recorded in [`BlockIoStats`] on `Ok(())` completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockIoOp {
-    Read(u64),
-    Write(u64),
-    Flush,
-    Trim(u64),
-}
-
-/// Lock-free block I/O operation and byte counters exported on `root/ufs` via lazy Inspect.
-#[derive(Debug, Default)]
-pub(crate) struct BlockIoStats {
-    read_ops: AtomicU64,
-    write_ops: AtomicU64,
-    flush_ops: AtomicU64,
-    trim_ops: AtomicU64,
-    read_bytes: AtomicU64,
-    write_bytes: AtomicU64,
-    trim_bytes: AtomicU64,
-}
-
-impl BlockIoStats {
-    pub(crate) fn record(&self, op: Option<BlockIoOp>) {
-        match op {
-            Some(BlockIoOp::Read(bytes)) => {
-                self.read_ops.fetch_add(1, Ordering::Relaxed);
-                self.read_bytes.fetch_add(bytes, Ordering::Relaxed);
-            }
-            Some(BlockIoOp::Write(bytes)) => {
-                self.write_ops.fetch_add(1, Ordering::Relaxed);
-                self.write_bytes.fetch_add(bytes, Ordering::Relaxed);
-            }
-            Some(BlockIoOp::Flush) => {
-                self.flush_ops.fetch_add(1, Ordering::Relaxed);
-            }
-            Some(BlockIoOp::Trim(bytes)) => {
-                self.trim_ops.fetch_add(1, Ordering::Relaxed);
-                self.trim_bytes.fetch_add(bytes, Ordering::Relaxed);
-            }
-            None => {}
-        }
-    }
-
-    pub(crate) fn record_inspect(&self, node: &fuchsia_inspect::Node) {
-        node.record_uint("block.read.count", self.read_ops.load(Ordering::Relaxed));
-        node.record_uint("block.write.count", self.write_ops.load(Ordering::Relaxed));
-        node.record_uint("block.flush.count", self.flush_ops.load(Ordering::Relaxed));
-        node.record_uint("block.trim.count", self.trim_ops.load(Ordering::Relaxed));
-        node.record_uint("block.read.kib", self.read_bytes.load(Ordering::Relaxed) / 1024);
-        node.record_uint("block.write.kib", self.write_bytes.load(Ordering::Relaxed) / 1024);
-        node.record_uint("block.flush.kib", 0);
-        node.record_uint("block.trim.kib", self.trim_bytes.load(Ordering::Relaxed) / 1024);
-    }
-}
-
 /// Bitmask of all slots in the request list (`0..SDB_SLOTS`).
 const ALL_SLOTS_MASK: u64 = request_list::slot_mask(SDB_SLOTS as u8);
-/// Bitmask of usable I/O slots (`0..ADMIN_COMMAND_SLOT_NUMBER`).
-const IO_SLOT_MASK: u64 = request_list::slot_mask(ADMIN_COMMAND_SLOT_NUMBER);
+/// Bitmask of usable I/O slots (`0..ADMIN_SLOT`).
+const IO_SLOT_MASK: u64 = request_list::slot_mask(ADMIN_SLOT);
 
 /// Direction of a non-empty [`DataTransfer`] (`NoData` is unrepresentable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +79,7 @@ pub enum TransferDirection {
 }
 
 impl TransferDirection {
-    pub(crate) const fn to_data_direction(self) -> DataDirection {
+    pub const fn to_data_direction(self) -> DataDirection {
         match self {
             Self::Read => DataDirection::DeviceToHost,
             Self::Write => DataDirection::HostToDevice,
@@ -195,10 +148,6 @@ impl<'a> DataTransfer<'a> {
         Self { logical_bytes: unmapped_bytes, ..Self::inline_write(bytes) }
     }
 
-    pub fn direction(&self) -> TransferDirection {
-        self.direction
-    }
-
     fn pin_range(&self, page_size: u64) -> Result<(u64, u64), UfsError> {
         let start = self.offset & !(page_size - 1);
         let end = self
@@ -219,7 +168,7 @@ pub struct ReadBack {
 }
 
 impl ReadBack {
-    fn invalidate_read_cache(&self) -> Result<(), zx::Status> {
+    fn invalidate_cache(&self) -> Result<(), zx::Status> {
         if self.length == 0 {
             return Ok(());
         }
@@ -236,8 +185,8 @@ pub enum IoCompletion {
     Oneshot(oneshot::Sender<ScsiOutcome>),
 }
 
-impl std::fmt::Debug for IoCompletion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for IoCompletion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(id) => f.debug_tuple("Request").field(id).finish(),
             Self::Oneshot(_) => f.write_str("Oneshot"),
@@ -295,7 +244,7 @@ impl<'a, M: Mmio> Deferred<'a, M> {
         let processor = self.processor;
         for DeferredSlot { read_back, pmt, completion, mut outcome } in self.drain() {
             if let Some(rb) = read_back
-                && let Err(err) = rb.invalidate_read_cache()
+                && let Err(err) = rb.invalidate_cache()
             {
                 warn!(err:%; "Failed to invalidate transfer buffer cache after read");
                 if matches!(outcome, ScsiOutcome::Good) {
@@ -310,14 +259,11 @@ impl<'a, M: Mmio> Deferred<'a, M> {
 
     /// Quarantines any pinned `zx::Pmt` handles (dropping without `unpin()`) and delivers `IO`
     /// errors without touching potentially live DMA read buffers.
-    fn quarantine_and_deliver(mut self) {
-        self.quarantine_remaining();
-    }
-
-    fn quarantine_remaining(&mut self) {
+    fn quarantine(&mut self) {
         let processor = self.processor;
         for DeferredSlot { read_back: _, pmt, completion, outcome: _ } in self.drain() {
             if let Some(pmt) = pmt {
+                // ORDERING: Standalone monotonic counter read by tests.
                 processor.quarantined_pmt_count.fetch_add(1, Ordering::Relaxed);
                 drop(pmt);
             }
@@ -332,7 +278,7 @@ impl<M: Mmio> Drop for Deferred<'_, M> {
             return;
         }
         warn!("Deferred completions dropped without DMA stop confirmation; quarantining PMTs");
-        self.quarantine_remaining();
+        self.quarantine();
     }
 }
 
@@ -364,14 +310,14 @@ fn dwords(bytes: usize) -> u16 {
 
 /// Owns a [`SlotState::Reserved`] slot until `schedule_slot_locked` transitions it to `Scheduled`.
 #[must_use = "dropping the guard immediately releases the reserved slot"]
-pub(crate) struct ReservedSlot<'a, M: Mmio> {
+pub struct ReservedSlot<'a, M: Mmio> {
     processor: &'a TransferRequestProcessor<M>,
     slot: u8,
     armed: bool,
 }
 
 impl<M: Mmio> ReservedSlot<'_, M> {
-    pub(crate) fn slot(&self) -> u8 {
+    pub fn slot(&self) -> u8 {
         self.slot
     }
 
@@ -388,10 +334,17 @@ impl<M: Mmio> Drop for ReservedSlot<'_, M> {
         let slot = self.slot;
         let mut list = self.processor.request_list.lock();
         if let Ok(request_slot) = list.slot(slot) {
+            debug_assert_eq!(
+                request_slot.state,
+                SlotState::Reserved,
+                "Armed ReservedSlot must be Reserved",
+            );
+            debug_assert!(request_slot.pmt.is_none() && request_slot.read_back.is_none());
             if request_slot.state == SlotState::Reserved {
-                debug_assert!(request_slot.pmt.is_none() && request_slot.read_back.is_none());
                 self.processor.release_reserved_slot_locked(&mut list, slot);
             }
+        } else {
+            debug_assert!(false, "ReservedSlot holds an out-of-range slot index {slot}");
         }
     }
 }
@@ -399,7 +352,7 @@ impl<M: Mmio> Drop for ReservedSlot<'_, M> {
 #[must_use = "dropping the guard immediately releases the admin slot and lock"]
 struct AdminSlotGuard<'a, M: Mmio> {
     slot: ReservedSlot<'a, M>,
-    _lock: futures::lock::MutexGuard<'a, ()>,
+    _lock: AsyncMutexGuard<'a, ()>,
 }
 
 struct PreparedTransfer<'p, 'a> {
@@ -413,33 +366,30 @@ struct PreparedTransfer<'p, 'a> {
 /// Submits UTP transfer requests and processes their completions.
 pub struct TransferRequestProcessor<M: Mmio> {
     /// BTI used to pin client data buffers.
-    pub(crate) bti: zx::Bti,
+    bti: zx::Bti,
     controller: Arc<UfsController<M>>,
-    pub(crate) request_list: Mutex<RequestList>,
+    request_list: Mutex<RequestList>,
     /// System page size cached at creation time.
     page_size: u64,
     /// Serializes Query/NOP requests on the admin slot.
-    admin_lock: futures::lock::Mutex<()>,
+    admin_lock: AsyncMutex<()>,
     /// Signalled (with `request_list` held) when an I/O slot is released or the processor is
     /// stopped, waking threads blocked in [`Self::reserve_io_slot_locked`].
     slot_available: Condvar,
     /// Sink for [`IoCompletion::Request`] outcomes.
     io_completer: OnceLock<Arc<dyn IoCompleter>>,
-    pub(crate) io_stats: BlockIoStats,
+    io_stats: BlockIoStats,
     /// Cumulative `zx::Pmt` handles quarantined without `unpin()` after an `HCE = 0` timeout.
     quarantined_pmt_count: AtomicU64,
     /// Wakes [`Self::run_io_timeout_task`] when a request is scheduled while the watchdog is
     /// disarmed or when the processor is stopped.
     timeout_waker: AtomicWaker,
-    /// Wakes [`Self::wait_for_link_recovery`] when link recovery is requested or the processor is
-    /// stopped.
-    recovery_waker: AtomicWaker,
 }
 
-impl<M: Mmio> std::fmt::Debug for TransferRequestProcessor<M> {
+impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
     /// Reports only the lock-free fields; `request_list` and the controller are not locked so
     /// `fmt` never blocks or deadlocks.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransferRequestProcessor")
             .field("page_size", &self.page_size)
             .finish_non_exhaustive()
@@ -447,8 +397,8 @@ impl<M: Mmio> std::fmt::Debug for TransferRequestProcessor<M> {
 }
 
 impl<M: Mmio> TransferRequestProcessor<M> {
-    /// Creates a processor with [`SDB_SLOTS`] UCD slots; [`ADMIN_COMMAND_SLOT_NUMBER`] is reserved
-    /// as the admin slot.
+    /// Creates a processor with [`SDB_SLOTS`] UCD slots; [`ADMIN_SLOT`] is reserved as the admin
+    /// slot.
     ///
     /// # Errors
     ///
@@ -461,13 +411,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             controller,
             request_list: Mutex::new(request_list),
             page_size: zx::system_get_page_size() as u64,
-            admin_lock: futures::lock::Mutex::new(()),
+            admin_lock: AsyncMutex::new(()),
             slot_available: Condvar::new(),
             io_completer: OnceLock::new(),
             io_stats: BlockIoStats::default(),
             quarantined_pmt_count: AtomicU64::new(0),
             timeout_waker: AtomicWaker::new(),
-            recovery_waker: AtomicWaker::new(),
         })
     }
 
@@ -476,64 +425,26 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         &self.controller
     }
 
-    /// Records lazy block I/O and Auto-Hibernate error counters directly on `ufs_node`.
-    pub fn record_inspect(self: &Arc<Self>, ufs_node: &fuchsia_inspect::Node)
-    where
-        M: Send + Sync + 'static,
-    {
-        let this = Arc::downgrade(self);
-        ufs_node.record_lazy_values("io_and_error_counters", move || {
-            let this = this.clone();
-            Box::pin(async move {
-                let inspector = fuchsia_inspect::Inspector::default();
-                if let Some(processor) = this.upgrade() {
-                    let root = inspector.root();
-                    processor.io_stats.record_inspect(root);
-                    root.record_uint(
-                        "auto_hibern8_error_count",
-                        processor.controller.auto_hibern8_error_count(),
-                    );
-                }
-                Ok(inspector)
-            })
-        });
+    /// Returns the block I/O statistics recorded by this processor.
+    pub fn io_stats(&self) -> &BlockIoStats {
+        &self.io_stats
     }
 
-    /// Marks the controller as needing link recovery and wakes any task awaiting
-    /// [`Self::wait_for_link_recovery`].
-    pub fn request_link_recovery(&self) {
-        self.controller.request_link_recovery();
-        self.recovery_waker.wake();
-    }
-
-    /// Waits until link recovery is requested (returning `true`) or the processor is stopped by
-    /// [`Self::quiesce`] (returning `false`).
-    ///
-    /// Only peeks at the request: the caller consumes it with
-    /// [`UfsController::take_recovery_needed`] once it holds the device manager, so a request
-    /// raised in between is not lost. The waker is registered before the flag is loaded
-    /// (`Acquire`) so a [`Self::request_link_recovery`] racing with the check is not missed.
-    pub async fn wait_for_link_recovery(&self) -> bool {
-        std::future::poll_fn(|cx| {
-            self.recovery_waker.register(cx.waker());
-            if self.is_stopped() {
-                return Poll::Ready(false);
-            }
-            if self.controller.is_recovery_needed() {
-                return Poll::Ready(true);
-            }
-            Poll::Pending
-        })
-        .await
+    /// Returns the request list mutex for test inspection and fake hardware mapping.
+    #[cfg(test)]
+    pub fn request_list(&self) -> &Mutex<RequestList> {
+        &self.request_list
     }
 
     /// Returns whether the processor has been stopped by [`Self::quiesce`].
     pub fn is_stopped(&self) -> bool {
-        self.request_list.lock().stopped
+        self.request_list.lock().is_stopped()
     }
 
     /// Cumulative `zx::Pmt` handles quarantined without `unpin()` after an `HCE = 0` timeout.
+    #[cfg(test)]
     pub fn quarantined_pmt_count(&self) -> u64 {
+        // ORDERING: Standalone monotonic counter read by tests.
         self.quarantined_pmt_count.load(Ordering::Relaxed)
     }
 
@@ -541,14 +452,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// clear so in-flight `Scheduled` slots can drain cleanly via completion interrupts.
     pub fn close_submissions(&self) {
         let mut list = self.request_list.lock();
-        list.closing = true;
+        list.begin_closing();
         self.wake_all_slot_waiters(&mut list);
     }
 
-    /// Returns the number of transfer slots (including [`ADMIN_COMMAND_SLOT_NUMBER`]) not `Free`.
-    pub(crate) fn busy_slot_count(&self) -> usize {
+    /// Returns the number of transfer slots (including [`ADMIN_SLOT`]) not `Free`.
+    pub fn busy_slot_count(&self) -> usize {
         let list = self.request_list.lock();
-        ((!list.free_mask) & ALL_SLOTS_MASK).count_ones() as usize
+        ((!list.free_mask()) & ALL_SLOTS_MASK).count_ones() as usize
     }
 
     /// Waits up to `timeout` until every transfer slot is [`SlotState::Free`].
@@ -579,10 +490,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Returns `IoError` after [`Self::quiesce`].
     pub fn init(&self) -> Result<(), UfsError> {
         let list = self.request_list.lock();
-        if list.stopped {
+        if list.is_stopped() {
             return Err(UfsError::IoError);
         }
-        let paddr = list.io_buffer.phys_address();
+        let paddr = list.io_buffer().phys_address();
         self.controller.with_mmio(|mmio| {
             let mut addr_low = UtrListBaseAddressReg::from_raw(0);
             addr_low.set_address(paddr as u32);
@@ -606,13 +517,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     fn wake_slot_waiters_for_mask(&self, list: &mut RequestList, released_mask: u64) {
-        if (released_mask & IO_SLOT_MASK) != 0 && list.blocked_reservers > 0 {
+        if (released_mask & IO_SLOT_MASK) != 0 && list.blocked_reservers() > 0 {
             self.slot_available.notify_all();
         }
         if (released_mask & ALL_SLOTS_MASK) != 0 {
-            for waker in list.slot_wakers.drain(..) {
-                waker.wake();
-            }
+            list.wake_all_slot_wakers();
         }
     }
 
@@ -624,9 +533,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         list: &mut RequestList,
         slot: u8,
     ) -> (Option<ReadBack>, Option<zx::Pmt>) {
-        let Some(request_slot) = list.slot_mut(slot).ok() else {
-            return (None, None);
-        };
+        let request_slot = list.slot_mut(slot).expect("slot index out of range");
+        debug_assert_ne!(request_slot.state, SlotState::Free);
         let released = request_slot.release();
         list.set_slot_state(slot, SlotState::Free);
         released
@@ -643,7 +551,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Marks the lowest `Free` I/O slot `Reserved` and returns it, if any.
     fn take_free_io_slot_locked(&self, list: &mut RequestList) -> Option<u8> {
-        let free_io = list.free_mask & IO_SLOT_MASK;
+        let free_io = list.free_mask() & IO_SLOT_MASK;
         if free_io == 0 {
             return None;
         }
@@ -660,54 +568,48 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         list: &mut MutexGuard<'_, RequestList>,
     ) -> Result<ReservedSlot<'_, M>, UfsError> {
         loop {
-            if list.stopped || list.closing {
-                return Err(UfsError::IoError);
-            }
+            list.check_open()?;
             if let Some(slot) = self.take_free_io_slot_locked(list) {
                 return Ok(self.reserved_slot(slot));
             }
-            list.blocked_reservers += 1;
+            list.inc_blocked_reservers();
             self.slot_available.wait(list);
-            list.blocked_reservers -= 1;
+            list.dec_blocked_reservers();
         }
     }
 
     /// Reserves an I/O slot for an async request, waiting until one is released by the completion
     /// path.
     async fn reserve_io_slot(&self) -> Result<ReservedSlot<'_, M>, UfsError> {
-        std::future::poll_fn(|cx| {
+        poll_fn(|cx| {
             let mut list = self.request_list.lock();
-            if list.stopped || list.closing {
-                return Poll::Ready(Err(UfsError::IoError));
+            if let Err(err) = list.check_open() {
+                return Poll::Ready(Err(err));
             }
             if let Some(slot) = self.take_free_io_slot_locked(&mut list) {
                 return Poll::Ready(Ok(self.reserved_slot(slot)));
             }
-            if !list.slot_wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-                list.slot_wakers.push(cx.waker().clone());
-            }
+            list.register_slot_waker(cx.waker());
             Poll::Pending
         })
         .await
     }
 
-    /// Serializes on `admin_lock` and awaits `ADMIN_COMMAND_SLOT_NUMBER == Free` via `slot_wakers`
-    /// in case an earlier cancelled admin future is still finishing on hardware.
+    /// Serializes on `admin_lock` and awaits `ADMIN_SLOT == Free` via `slot_wakers` in case an
+    /// earlier cancelled admin future is still finishing on hardware.
     async fn reserve_admin_slot(&self) -> Result<AdminSlotGuard<'_, M>, UfsError> {
         let lock = self.admin_lock.lock().await;
-        let slot = ADMIN_COMMAND_SLOT_NUMBER;
-        let guard = std::future::poll_fn(|cx| {
+        let slot = ADMIN_SLOT;
+        let guard = poll_fn(|cx| {
             let mut list = self.request_list.lock();
-            if list.stopped || list.closing {
-                return Poll::Ready(Err(UfsError::IoError));
+            if let Err(err) = list.check_open() {
+                return Poll::Ready(Err(err));
             }
             if list.slot(slot)?.state == SlotState::Free {
                 list.reserve_slot(slot);
                 return Poll::Ready(Ok(self.reserved_slot(slot)));
             }
-            if !list.slot_wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-                list.slot_wakers.push(cx.waker().clone());
-            }
+            list.register_slot_waker(cx.waker());
             Poll::Pending
         })
         .await?;
@@ -859,10 +761,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         if request.len() != layout.request_length() {
             return Err(UfsError::InvalidParameter);
         }
-        let RequestList { io_buffer, request_slots, closing, stopped, .. } = &mut *list;
+        list.check_open()?;
+        let (io_buffer, request_slots) = list.io_buffer_and_slots_mut();
         let request_slot = match request_slots.get_mut(slot as usize) {
-            Some(s) if !*stopped && !*closing && s.state == SlotState::Reserved => s,
-            Some(_) if *stopped || *closing => return Err(UfsError::IoError),
+            Some(s) if s.state == SlotState::Reserved => s,
             Some(_) | None => return Err(UfsError::InvalidSlot(slot as u32)),
         };
 
@@ -894,7 +796,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         };
 
         let mut descriptor = TransferRequestDescriptor::default();
-        descriptor.set_command_type(TransferRequestDescriptor::COMMAND_TYPE_UFS_STORAGE);
+        descriptor.set_command_type(COMMAND_TYPE_UFS_STORAGE);
         descriptor.set_data_direction(prepared.direction);
         descriptor.set_interrupt(true);
         descriptor.set_overall_command_status(OverallCommandStatus::Invalid);
@@ -910,10 +812,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         );
 
         io_buffer
-            .write_struct(
-                slot as usize * std::mem::size_of::<TransferRequestDescriptor>(),
-                &descriptor,
-            )
+            .write_struct(slot as usize * size_of::<TransferRequestDescriptor>(), &descriptor)
             .map_err(io_error)?;
         self.controller.with_mmio(|mmio| {
             // Order the descriptor stores before the doorbell store.
@@ -929,7 +828,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request_slot.deadline = Some(zx::MonotonicInstant::after(COMMAND_TIMEOUT));
         request_slot.stall_logged = false;
         list.set_slot_state(slot, SlotState::Scheduled);
-        if !std::mem::replace(&mut list.watchdog_armed, true) {
+        if !list.replace_watchdog_armed(true) {
             self.timeout_waker.wake();
         }
         Ok(())
@@ -989,6 +888,23 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         rx.await.unwrap_or(ScsiOutcome::Fail(UfsError::IoError))
     }
 
+    /// Builds a `CommandUpiu` for `lun` on `slot` with `cdb` and `data`'s transfer length and
+    /// direction.
+    fn build_command_upiu(
+        &self,
+        lun: u8,
+        slot: u8,
+        cdb: [u8; 16],
+        data: Option<&DataTransfer<'_>>,
+    ) -> CommandUpiu {
+        let expected_transfer_len = data.map_or(0, |d| d.length);
+        let direction = data.map_or(DataDirection::NoData, |d| d.direction.to_data_direction());
+        let mut command = CommandUpiu::new(cdb, expected_transfer_len, direction);
+        command.header.lun = lun;
+        command.header.task_tag = slot;
+        command
+    }
+
     /// Submits a SCSI command to `lun` synchronously and returns as soon as its doorbell has been
     /// rung. Blocks the calling thread while all I/O slots are busy (pushback). The outcome is
     /// always delivered through `completion` (either inline on validation/reservation/pin failure,
@@ -1003,8 +919,6 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) {
         let data = data.filter(|d| !matches!(d.buffer, TransferBuffer::Vmo(_)) || d.length != 0);
         let expected_transfer_len = data.as_ref().map_or(0, |data| data.length);
-        let direction =
-            data.as_ref().map_or(DataDirection::NoData, |data| data.direction.to_data_direction());
         let io_op = match cdb[0] {
             x if x == ScsiOpcode::Read10 as u8 || x == ScsiOpcode::Read16 as u8 => {
                 Some(BlockIoOp::Read(u64::from(expected_transfer_len)))
@@ -1041,9 +955,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 }
             }
         };
-        let mut command = CommandUpiu::new(cdb, expected_transfer_len, direction);
-        command.header.lun = lun;
-        command.header.task_tag = reserved.slot();
+        let command = self.build_command_upiu(lun, reserved.slot(), cdb, data.as_ref());
 
         self.schedule_slot(
             reserved,
@@ -1071,7 +983,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
         match completion {
             IoCompletion::Request(request_id) => match self.io_completer.get() {
-                Some(completer) => completer.complete(lun, request_id, outcome.into_io_status()),
+                Some(completer) => completer.complete(lun, request_id, outcome.io_status()),
                 None => error!(lun, request_id:?; "No I/O completer installed; dropping request"),
             },
             IoCompletion::Oneshot(sender) => {
@@ -1086,10 +998,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         let _ = self.process_slots(ALL_SLOTS_MASK);
         let now = zx::MonotonicInstant::get();
         let mut list = self.request_list.lock();
-        if list.stopped {
+        if list.is_stopped() {
             return;
         }
-        let mut remaining = list.scheduled_mask;
+        let mut remaining = list.scheduled_mask();
         while remaining != 0 {
             let slot = remaining.trailing_zeros() as u8;
             remaining &= remaining - 1;
@@ -1112,20 +1024,20 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Diagnostic stall watchdog for in-flight `Scheduled` slots; exits promptly on `quiesce()`.
     pub async fn run_io_timeout_task(&self) {
         loop {
-            let Some(wake_at) = std::future::poll_fn(|cx| {
+            let Some(wake_at) = poll_fn(|cx| {
                 self.timeout_waker.register(cx.waker());
                 let mut list = self.request_list.lock();
-                if list.stopped {
-                    list.watchdog_armed = false;
+                if list.is_stopped() {
+                    let _ = list.replace_watchdog_armed(false);
                     return Poll::Ready(None);
                 }
                 match list.next_timeout_task_deadline() {
                     Some(wake_at) => {
-                        list.watchdog_armed = true;
+                        let _ = list.replace_watchdog_armed(true);
                         Poll::Ready(Some(wake_at))
                     }
                     None => {
-                        list.watchdog_armed = false;
+                        let _ = list.replace_watchdog_armed(false);
                         Poll::Pending
                     }
                 }
@@ -1134,12 +1046,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             else {
                 return;
             };
-            let mut timer = std::pin::pin!(fuchsia_async::Timer::new(wake_at).fuse());
-            let mut interrupted = std::pin::pin!(
-                std::future::poll_fn(|cx| {
+            let mut timer = pin!(fasync::Timer::new(wake_at).fuse());
+            let mut interrupted = pin!(
+                poll_fn(|cx| {
                     self.timeout_waker.register(cx.waker());
                     let list = self.request_list.lock();
-                    if list.stopped {
+                    if list.is_stopped() {
                         return Poll::Ready(true);
                     }
                     match list.next_timeout_task_deadline() {
@@ -1149,7 +1061,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 })
                 .fuse()
             );
-            let stopped = futures::select_biased! {
+            let stopped = select_biased! {
                 stopped = interrupted => stopped,
                 () = timer => false,
             };
@@ -1169,7 +1081,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request: &[u8],
         expected_response: UpiuTransactionCode,
     ) -> Result<R, UfsError> {
-        debug_assert_eq!(std::mem::size_of::<R>(), layout.response_length());
+        debug_assert_eq!(size_of::<R>(), layout.response_length());
         let AdminSlotGuard { slot: reserved, _lock: admin_lock } = admin;
         let slot = reserved.slot();
         match self.submit(reserved, 0, layout, request, None).await {
@@ -1179,7 +1091,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
         let response: R = {
             let list = self.request_list.lock();
-            if list.stopped {
+            if list.is_stopped() {
                 return Err(UfsError::IoError);
             }
             list.slot(slot)?
@@ -1200,9 +1112,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Reads a slot's `OCS`, re-reading while it is still `Invalid` in case the controller's
     /// descriptor write is not yet visible.
     fn read_ocs(&self, list: &RequestList, slot: u8) -> u8 {
-        let offset = slot as usize * std::mem::size_of::<TransferRequestDescriptor>()
-            + TransferRequestDescriptor::OCS_OFFSET;
-        let read = || match list.io_buffer.read_struct::<u32>(offset) {
+        let offset = slot as usize * size_of::<TransferRequestDescriptor>() + OCS_OFFSET;
+        let read = || match list.io_buffer().read_struct::<u32>(offset) {
             Ok(dword2) => dword2 as u8,
             Err(_) => OverallCommandStatus::Invalid as u8,
         };
@@ -1211,7 +1122,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             if ocs != OverallCommandStatus::Invalid as u8 {
                 break;
             }
-            std::hint::spin_loop();
+            spin_loop();
             ocs = read();
         }
         ocs
@@ -1252,7 +1163,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         let completion =
             request_slot.completion.take().expect("Scheduled slot must have a completion");
         let outcome = match result {
-            Ok(()) if slot == ADMIN_COMMAND_SLOT_NUMBER => ScsiOutcome::Good,
+            Ok(()) if slot == ADMIN_SLOT => ScsiOutcome::Good,
             Ok(()) => Self::decode_io_response(list, slot, completion.lun),
             Err(err) => ScsiOutcome::Fail(err),
         };
@@ -1268,12 +1179,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         doorbell: u32,
         deferred: &mut Deferred<'_, M>,
     ) -> bool {
-        if slot as usize >= SDB_SLOTS {
-            return false;
-        }
-        let Ok(request_slot) = list.slot(slot) else {
-            return false;
-        };
+        debug_assert!((slot as usize) < SDB_SLOTS);
+        let request_slot = list.slot(slot).expect("slot index out of range");
         let outstanding = doorbell & (1 << slot) != 0;
         match (request_slot.state, outstanding) {
             (SlotState::Scheduled, false) => {
@@ -1316,14 +1223,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         slot_mask: u64,
         deferred: &mut Deferred<'_, M>,
     ) -> u32 {
-        if list.stopped {
+        if list.is_stopped() {
             return 0;
         }
-        let active = (list.scheduled_mask & slot_mask) as u32;
+        let active = (list.scheduled_mask() & slot_mask) as u32;
         if active == 0 {
             return 0;
         }
-        let free_before = list.free_mask;
+        let free_before = list.free_mask();
         let doorbell = self.read_doorbell();
         let mut completed = 0;
         let mut remaining = active;
@@ -1334,7 +1241,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 completed += 1;
             }
         }
-        let released_mask = (list.free_mask & !free_before) & ALL_SLOTS_MASK;
+        let released_mask = (list.free_mask() & !free_before) & ALL_SLOTS_MASK;
         if released_mask != 0 {
             self.wake_slot_waiters_for_mask(list, released_mask);
         }
@@ -1342,13 +1249,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Processes a possible completion of `slot`. Returns whether it completed.
+    #[cfg(test)]
     pub fn process_slot_completion(&self, slot: u8) -> bool {
         (slot as usize) < SDB_SLOTS && self.process_slots(1u64 << slot) > 0
-    }
-
-    /// Processes all I/O slots. Returns the number of slots that completed.
-    pub fn process_completion_of_io_requests(&self) -> u32 {
-        self.process_slots(IO_SLOT_MASK)
     }
 
     /// Services an interrupt: clears and logs the handled `IS` bits, and processes SDB
@@ -1362,9 +1265,6 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             return InterruptStatusReg::default();
         }
         let status = self.controller.fetch_and_clear_interrupts();
-        if self.controller.is_recovery_needed() {
-            self.recovery_waker.wake();
-        }
         if status.utp_transfer_request_completion_status() {
             self.process_slots(ALL_SLOTS_MASK);
         }
@@ -1374,10 +1274,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Sends a QUERY REQUEST UPIU on the admin slot and returns the QUERY RESPONSE UPIU.
     ///
     /// The response's `Query Response` code is not checked; callers interpret it.
-    pub async fn send_query_request_upiu(
-        &self,
-        query_request: &QueryUpiu,
-    ) -> Result<QueryUpiu, UfsError> {
+    pub async fn send_query_upiu(&self, query_request: &QueryUpiu) -> Result<QueryUpiu, UfsError> {
         let admin = self.reserve_admin_slot().await?;
         let mut request = *query_request;
         request.header.task_tag = admin.slot.slot();
@@ -1391,7 +1288,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Sends a NOP OUT UPIU on the admin slot and checks the NOP IN response.
-    pub async fn send_nop_out_upiu(&self) -> Result<(), UfsError> {
+    pub async fn send_nop_out(&self) -> Result<(), UfsError> {
         let admin = self.reserve_admin_slot().await?;
         let mut nop = NopOutUpiu::new();
         nop.header.task_tag = admin.slot.slot();
@@ -1423,15 +1320,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         if let Some(ref transfer) = data {
             self.validate_transfer(transfer)?;
         }
-        let expected_transfer_len = data.as_ref().map_or(0, |data| data.length);
-        let direction =
-            data.as_ref().map_or(DataDirection::NoData, |data| data.direction.to_data_direction());
         let mut retries = 0;
         loop {
             let reserved = self.reserve_io_slot().await?;
-            let mut command = CommandUpiu::new(cdb, expected_transfer_len, direction);
-            command.header.lun = lun;
-            command.header.task_tag = reserved.slot();
+            let command = self.build_command_upiu(lun, reserved.slot(), cdb, data.as_ref());
             match self
                 .submit(
                     reserved,
@@ -1446,14 +1338,34 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 ScsiOutcome::Retry { error: _, delay } if retries < SCSI_RETRIES => {
                     retries += 1;
                     if delay {
-                        fuchsia_async::Timer::new(zx::MonotonicInstant::after(SCSI_RETRY_DELAY))
-                            .await;
+                        fasync::Timer::new(zx::MonotonicInstant::after(SCSI_RETRY_DELAY)).await;
                     }
                 }
                 ScsiOutcome::Retry { error, .. } | ScsiOutcome::Fail(error) => return Err(error),
                 ScsiOutcome::Rejected(_) => return Err(UfsError::IoError),
             }
         }
+    }
+
+    /// Sends TEST UNIT READY to `lun`, retrying up to [`TEST_UNIT_READY_ATTEMPTS`] times to clear
+    /// any initial Unit Attention condition after reset.
+    pub async fn send_test_unit_ready(&self, lun: u8) -> Result<(), UfsError> {
+        let mut result = Ok(());
+        for attempt in 1..=TEST_UNIT_READY_ATTEMPTS {
+            let cdb = ScsiOpcode::build_test_unit_ready_cdb();
+            result = self.send_scsi_command(lun, cdb, None).await;
+            match &result {
+                Ok(()) => break,
+                Err(e) => info!(
+                    lun,
+                    attempt,
+                    max_attempts = TEST_UNIT_READY_ATTEMPTS,
+                    err:% = e;
+                    "TEST UNIT READY attempt failed"
+                ),
+            }
+        }
+        result
     }
 
     /// Stops the controller so it can no longer access any buffer, fails outstanding requests
@@ -1463,14 +1375,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     pub async fn quiesce(&self) -> Result<(), UfsError> {
         {
             let mut list = self.request_list.lock();
-            list.closing = true;
-            list.stopped = true;
+            list.mark_stopped();
             self.controller.with_mmio(|mmio| {
                 UtrListRunStopReg::from_raw(0).write(mmio);
             });
             self.wake_all_slot_waiters(&mut list);
             self.timeout_waker.wake();
-            self.recovery_waker.wake();
         }
         let disable_res = self.controller.disable_host_controller().await.inspect_err(|e| {
             error!(err:? = e; "Failed to disable host controller; quarantining DMA memory");
@@ -1486,14 +1396,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 self.finish_slot_locked(&mut list, slot, Err(UfsError::IoError), &mut deferred);
             }
             if disable_res.is_ok() {
-                let RequestList { io_buffer, request_slots, .. } = &mut *list;
-                for buffer in std::iter::once(io_buffer)
-                    .chain(request_slots.iter_mut().map(|s| &mut s.command_descriptor_io))
-                {
-                    // SAFETY: `HCE` reads 0, so the controller performs no DMA.
-                    if let Err(status) = unsafe { buffer.unpin() } {
+                // SAFETY: `HCE` reads 0, so the controller performs no DMA.
+                unsafe {
+                    list.unpin_all_descriptors(|status| {
                         error!(status:%; "Failed to unpin descriptor buffer");
-                    }
+                    });
                 }
             }
         }
@@ -1501,7 +1408,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             // SAFETY: `HCE` reads 0, so the controller performs no DMA.
             unsafe { deferred.complete_after_dma() };
         } else {
-            deferred.quarantine_and_deliver();
+            deferred.quarantine();
         }
         disable_res
     }
@@ -1581,11 +1488,11 @@ pub enum ScsiOutcome {
 
 impl ScsiOutcome {
     /// Maps the outcome to the `zx::Status` reported to block clients.
-    pub fn into_io_status(self) -> Result<(), zx::Status> {
+    pub fn io_status(&self) -> Result<(), zx::Status> {
         match self {
             Self::Good => Ok(()),
-            Self::Retry { error, .. } | Self::Fail(error) => Err(zx::Status::from(error)),
-            Self::Rejected(status) => Err(status),
+            Self::Retry { error, .. } | Self::Fail(error) => Err(zx::Status::from(*error)),
+            Self::Rejected(status) => Err(*status),
         }
     }
 }
@@ -1639,8 +1546,11 @@ mod tests {
         create_test_processor, delivered, expire_deadline, fake_utp, io_callback, nop_in,
         scsi_response, slot_pinned, slot_state, wait_async, wait_for_any_doorbell,
     };
+    use futures::future::join_all;
     use futures::poll;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::Duration;
     use zerocopy::byteorder::big_endian::U32;
 
     /// UCD byte offset of a NOP IN response.
@@ -1651,7 +1561,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));
             let utrd = utp.utrd(ADMIN_SLOT);
             let request: NopOutUpiu = utp.request(ADMIN_SLOT);
@@ -1659,9 +1569,9 @@ mod tests {
             (utrd, request)
         });
 
-        assert_eq!(processor.send_nop_out_upiu().await, Ok(()));
+        assert_eq!(processor.send_nop_out().await, Ok(()));
         let (utrd, request) = hardware.join().unwrap();
-        assert_eq!(utrd.command_type(), TransferRequestDescriptor::COMMAND_TYPE_UFS_STORAGE);
+        assert_eq!(utrd.command_type(), COMMAND_TYPE_UFS_STORAGE);
         assert_eq!(utrd.data_direction(), DataDirection::NoData as u32);
         assert!(utrd.interrupt());
         assert_eq!((utrd.response_upiu_offset(), utrd.response_upiu_length()), (8, 8));
@@ -1676,7 +1586,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             // 1: success, leaving a valid NOP IN in the UCD.
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));
             utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
@@ -1695,10 +1605,10 @@ mod tests {
             utp.complete(ADMIN_SLOT, nop_in(3).as_bytes(), OCS_SUCCESS);
         });
 
-        assert_eq!(processor.send_nop_out_upiu().await, Ok(()));
-        assert_eq!(processor.send_nop_out_upiu().await, Err(UfsError::IoError));
-        assert_eq!(processor.send_nop_out_upiu().await, Err(UfsError::IoError));
-        assert_eq!(processor.send_nop_out_upiu().await, Err(UfsError::IoError));
+        assert_eq!(processor.send_nop_out().await, Ok(()));
+        assert_eq!(processor.send_nop_out().await, Err(UfsError::IoError));
+        assert_eq!(processor.send_nop_out().await, Err(UfsError::IoError));
+        assert_eq!(processor.send_nop_out().await, Err(UfsError::IoError));
         hardware.join().unwrap();
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
     }
@@ -1708,7 +1618,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             // 1: GOOD response but invalid PRDT attributes.
             let slot = wait_for_any_doorbell(&utp);
             let response = scsi_response(slot, 0);
@@ -1751,7 +1661,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             for _ in 0..4 {
                 assert!(utp.wait_for_doorbell(ADMIN_SLOT));
                 let request: QueryUpiu = utp.request(ADMIN_SLOT);
@@ -1764,10 +1674,7 @@ mod tests {
 
         let requests: Vec<_> =
             (1..=4).map(|idn| QueryUpiu::new(QueryOpcode::ReadAttribute, idn, 0, 0)).collect();
-        let results = futures::future::join_all(
-            requests.iter().map(|r| processor.send_query_request_upiu(r)),
-        )
-        .await;
+        let results = join_all(requests.iter().map(|r| processor.send_query_upiu(r))).await;
         for (idn, result) in (1..=4).zip(results) {
             assert_eq!(result.unwrap().value(), idn * 10);
         }
@@ -1781,7 +1688,7 @@ mod tests {
 
         // Dropped after the completion interrupt was delivered: `finish_slot_locked` already
         // released the slot immediately upon completion.
-        let mut request = Box::pin(processor.send_nop_out_upiu());
+        let mut request = Box::pin(processor.send_nop_out());
         assert!(poll!(request.as_mut()).is_pending());
         utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
@@ -1806,11 +1713,11 @@ mod tests {
         assert!(!slot_pinned(&processor, 0));
 
         // The admin slot is still usable.
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             assert!(utp.wait_for_doorbell(ADMIN_SLOT));
             utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
         });
-        assert_eq!(processor.send_nop_out_upiu().await, Ok(()));
+        assert_eq!(processor.send_nop_out().await, Ok(()));
         hardware.join().unwrap();
     }
 
@@ -1821,7 +1728,7 @@ mod tests {
 
         // Async UPIU: doorbell bit cleared while `OCS` stays `0x0F` fails immediately with
         // `Err(UfsError::IoError)` and releases the slot.
-        let mut request = Box::pin(processor.send_nop_out_upiu());
+        let mut request = Box::pin(processor.send_nop_out());
         assert!(poll!(request.as_mut()).is_pending());
         utp.write_ucd(ADMIN_SLOT, NOP_RESPONSE_OFFSET, nop_in(ADMIN_SLOT).as_bytes());
         utp.clear_doorbell(ADMIN_SLOT);
@@ -1844,10 +1751,10 @@ mod tests {
         let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
         let data_vmo_clone = Arc::clone(&data_vmo);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let slot = wait_for_any_doorbell(&utp);
             let utrd = utp.utrd(slot);
-            let command: crate::upiu::CommandUpiu = utp.request(slot);
+            let command: CommandUpiu = utp.request(slot);
             let prdt_offset = CommandDescriptorLayout::SCSI_COMMAND.prdt_offset();
             let prdt_bytes = utp.read_ucd(slot, prdt_offset, size_of::<PrdtEntry>());
             let prdt = PrdtEntry::read_from_bytes(&prdt_bytes).unwrap();
@@ -1872,7 +1779,7 @@ mod tests {
         assert_eq!((utrd.prdt_offset(), utrd.prdt_length()), (22, 1));
         assert_eq!(prdt.byte_count(), 36);
         assert_eq!(command.header.task_tag, slot);
-        assert_eq!(command.header.flags, crate::upiu::CommandUpiu::FLAG_READ);
+        assert_eq!(command.header.flags, CommandUpiu::FLAG_READ);
         assert_eq!(command.expected_data_transfer_length.get(), 36);
         assert_eq!(command.cdb[0], ScsiOpcode::Inquiry as u8);
         assert!(!slot_pinned(&processor, slot));
@@ -1890,10 +1797,10 @@ mod tests {
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let data_vmo = Arc::new(zx::Vmo::create(3 * PAGE_SIZE).unwrap());
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let slot = wait_for_any_doorbell(&utp);
             let utrd = utp.utrd(slot);
-            let command: crate::upiu::CommandUpiu = utp.request(slot);
+            let command: CommandUpiu = utp.request(slot);
             utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
             (utrd, command)
         });
@@ -1906,7 +1813,7 @@ mod tests {
         let (utrd, command) = hardware.join().unwrap();
         assert_eq!(utrd.data_direction(), DataDirection::HostToDevice as u32);
         assert_eq!(utrd.prdt_length(), 2);
-        assert_eq!(command.header.flags, crate::upiu::CommandUpiu::FLAG_WRITE);
+        assert_eq!(command.header.flags, CommandUpiu::FLAG_WRITE);
     }
 
     #[fuchsia::test]
@@ -1949,7 +1856,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let slot = wait_for_any_doorbell(&utp);
             utp.complete(
                 slot,
@@ -1973,7 +1880,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             for _ in 0..2 {
                 let slot = wait_for_any_doorbell(&utp);
                 let response = check_condition(slot, SenseKey::NotReady.as_u8());
@@ -2006,7 +1913,7 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
-        let hardware = std::thread::spawn(move || {
+        let hardware = thread::spawn(move || {
             let slot = wait_for_any_doorbell(&utp);
             let response = check_condition(slot, SenseKey::IllegalRequest.as_u8());
             utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
@@ -2084,7 +1991,7 @@ mod tests {
         assert!(poll!(waiter.as_mut()).is_pending());
         let released = guards.remove(5).slot();
         match poll!(waiter.as_mut()) {
-            std::task::Poll::Ready(Ok(guard)) => assert_eq!(guard.slot(), released),
+            Poll::Ready(Ok(guard)) => assert_eq!(guard.slot(), released),
             other => panic!("Waiter not woken: {:?}", other.map(|r| r.map(|g| g.slot()))),
         }
     }
@@ -2110,9 +2017,9 @@ mod tests {
         assert_eq!(request.await.err(), Some(UfsError::IoError));
         assert_eq!(slot_state(&processor, 0), SlotState::Free);
         assert!(!slot_pinned(&processor, 0));
-        assert!(!processor.request_list.lock().io_buffer.is_pinned());
+        assert!(!processor.request_list.lock().io_buffer().is_pinned());
 
-        assert_eq!(processor.send_nop_out_upiu().await, Err(UfsError::IoError));
+        assert_eq!(processor.send_nop_out().await, Err(UfsError::IoError));
         assert_eq!(processor.init(), Err(UfsError::IoError));
     }
 
@@ -2138,7 +2045,7 @@ mod tests {
         assert_eq!(utp.doorbell(), 1);
         assert_eq!(slot_state(&processor, 0), SlotState::Scheduled);
         assert!(slot_pinned(&processor, 0));
-        assert_eq!(processor.request_list.lock().scheduled_mask.count_ones(), 1);
+        assert_eq!(processor.request_list.lock().scheduled_mask().count_ones(), 1);
         assert!(rx.try_recv().unwrap().is_none());
 
         let utrd = utp.utrd(0);
@@ -2155,7 +2062,7 @@ mod tests {
         assert_eq!(delivered(&mut rx), Ok(()));
         assert_eq!(slot_state(&processor, 0), SlotState::Free);
         assert!(!slot_pinned(&processor, 0));
-        assert_eq!(processor.request_list.lock().scheduled_mask.count_ones(), 0);
+        assert_eq!(processor.request_list.lock().scheduled_mask().count_ones(), 0);
     }
 
     #[fuchsia::test]
@@ -2215,7 +2122,7 @@ mod tests {
         let unaligned = DataTransfer::read(Arc::clone(&data_vmo), 2, 4096);
         processor.submit_io(0, cdb, Some(unaligned), completion);
         assert_eq!(delivered(&mut rx), Err(zx::Status::INVALID_ARGS));
-        assert_eq!(processor.request_list.lock().blocked_reservers, 0);
+        assert_eq!(processor.request_list.lock().blocked_reservers(), 0);
 
         assert_eq!(processor.quiesce().await, Ok(()));
         for rx in &mut inflight {
@@ -2237,14 +2144,14 @@ mod tests {
         let blocked = {
             let processor = Arc::clone(&processor);
             let submitted = Arc::clone(&submitted);
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let rx = submit_tur(&processor, 0);
                 submitted.store(true, Ordering::SeqCst);
                 rx
             })
         };
-        assert!(wait_until(|| processor.request_list.lock().blocked_reservers == 1));
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(wait_until(|| processor.request_list.lock().blocked_reservers() == 1));
+        thread::sleep(Duration::from_millis(20));
         assert!(!submitted.load(Ordering::SeqCst));
 
         // Completing slot 5 hands it to the blocked submitter, which rings it again.
@@ -2252,7 +2159,7 @@ mod tests {
         assert_eq!(delivered(&mut inflight[5]), Ok(()));
         let mut rx = blocked.join().unwrap();
         assert!(submitted.load(Ordering::SeqCst));
-        assert_eq!(processor.request_list.lock().blocked_reservers, 0);
+        assert_eq!(processor.request_list.lock().blocked_reservers(), 0);
         assert_eq!(slot_state(&processor, 5), SlotState::Scheduled);
         assert_eq!(utp.doorbell(), (1u32 << ADMIN_SLOT) - 1);
 
@@ -2268,14 +2175,14 @@ mod tests {
         let mut inflight: Vec<_> = (0..ADMIN_SLOT).map(|_| submit_tur(&processor, 0)).collect();
         let blocked = {
             let processor = Arc::clone(&processor);
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let (completion, rx) = io_callback();
                 let cdb = ScsiOpcode::build_test_unit_ready_cdb();
                 processor.submit_io(0, cdb, None, completion);
                 rx
             })
         };
-        assert!(wait_until(|| processor.request_list.lock().blocked_reservers == 1));
+        assert!(wait_until(|| processor.request_list.lock().blocked_reservers() == 1));
 
         assert_eq!(processor.quiesce().await, Ok(()));
         let mut rx = blocked.join().unwrap();
@@ -2286,7 +2193,7 @@ mod tests {
         for slot in 0..ADMIN_SLOT {
             assert_eq!(slot_state(&processor, slot), SlotState::Free);
         }
-        assert_eq!(processor.request_list.lock().scheduled_mask.count_ones(), 0);
+        assert_eq!(processor.request_list.lock().scheduled_mask().count_ones(), 0);
 
         // Later synchronous submissions fail immediately.
         let (completion, mut rx) = io_callback();
@@ -2347,7 +2254,7 @@ mod tests {
         let timeout_task = {
             let processor = Arc::clone(&processor);
             let finished = Arc::clone(&finished);
-            fuchsia_async::Task::local(async move {
+            fasync::Task::local(async move {
                 processor.run_io_timeout_task().await;
                 finished.store(true, Ordering::SeqCst);
             })
@@ -2355,10 +2262,8 @@ mod tests {
 
         // An in-flight request parks the task on a timer at its `COMMAND_TIMEOUT` deadline.
         let mut rx = submit_tur(&processor, 0);
-        fuchsia_async::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(
-            10,
-        )))
-        .await;
+        fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(10)))
+            .await;
         assert!(!finished.load(Ordering::SeqCst));
 
         // Quiescing cuts that timer short instead of letting it run out.
@@ -2416,7 +2321,7 @@ mod tests {
 
         let timeout_task = {
             let processor = Arc::clone(&processor);
-            fuchsia_async::Task::local(async move { processor.run_io_timeout_task().await })
+            fasync::Task::local(async move { processor.run_io_timeout_task().await })
         };
 
         let (completion, mut rx) = io_callback();
@@ -2446,54 +2351,48 @@ mod tests {
 
     #[fuchsia::test]
     fn test_stall_watchdog_monitors_new_slot_while_prior_slot_stalled() {
-        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
 
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
-        let mut watchdog = std::pin::pin!(processor.run_io_timeout_task());
+        let mut watchdog = pin!(processor.run_io_timeout_task());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert_eq!(fuchsia_async::TestExecutor::next_timer(), None);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
 
         // 1. Schedule slot 0 and let its `COMMAND_TIMEOUT` deadline expire: the watchdog logs slot
         //    0 once (`stall_logged == true`), leaves it `Scheduled`, and parks with no timer armed.
         let mut rx0 = submit_tur(&processor, 0);
         let d0 = processor.request_list.lock().slot(0).unwrap().deadline.unwrap();
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert_eq!(
-            fuchsia_async::TestExecutor::next_timer(),
-            Some(fuchsia_async::MonotonicInstant::from_zx(d0))
-        );
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d0)));
 
         expire_deadline(&processor, 0);
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(d0));
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(d0));
         assert!(exec.wake_expired_timers());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
         {
             let list = processor.request_list.lock();
             assert!(list.slot(0).unwrap().stall_logged);
-            assert_eq!(list.scheduled_mask, 0b01);
+            assert_eq!(list.scheduled_mask(), 0b01);
             assert_eq!(list.next_timeout_task_deadline(), None);
         }
-        assert_eq!(fuchsia_async::TestExecutor::next_timer(), None);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
 
         // 2. While slot 0 remains `Scheduled` with `stall_logged == true`, scheduling slot 1 must
-        //    wake `timeout_waker` (`!list.watchdog_armed`) to monitor slot 1.
+        //    wake `timeout_waker` (`!list.watchdog_armed()`) to monitor slot 1.
         let mut rx1 = submit_tur(&processor, 0);
         let d1 = processor.request_list.lock().slot(1).unwrap().deadline.unwrap();
         {
             let list = processor.request_list.lock();
-            assert_eq!(list.scheduled_mask, 0b11);
+            assert_eq!(list.scheduled_mask(), 0b11);
             assert!(!list.slot(1).unwrap().stall_logged);
         }
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert_eq!(
-            fuchsia_async::TestExecutor::next_timer(),
-            Some(fuchsia_async::MonotonicInstant::from_zx(d1))
-        );
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d1)));
 
         expire_deadline(&processor, 1);
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(d1));
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(d1));
         assert!(exec.wake_expired_timers());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
         assert!(processor.request_list.lock().slot(1).unwrap().stall_logged);
@@ -2503,7 +2402,7 @@ mod tests {
         assert_eq!(delivered(&mut rx0), Ok(()));
         assert_eq!(delivered(&mut rx1), Ok(()));
 
-        let mut quiesce = std::pin::pin!(processor.quiesce());
+        let mut quiesce = pin!(processor.quiesce());
         assert_eq!(exec.run_until_stalled(&mut quiesce), Poll::Ready(Ok(())));
         assert_eq!(exec.run_until_stalled(&mut watchdog), Poll::Ready(()));
     }
@@ -2523,41 +2422,38 @@ mod tests {
         processor.reject_io(2, completion2, zx::Status::NOT_SUPPORTED);
         assert_eq!(delivered(&mut rx2), Err(zx::Status::NOT_SUPPORTED));
 
-        assert_eq!(processor.io_stats.read_ops.load(Ordering::Relaxed), 0);
-        assert_eq!(processor.io_stats.write_ops.load(Ordering::Relaxed), 0);
-        assert_eq!(processor.io_stats.flush_ops.load(Ordering::Relaxed), 0);
-        assert_eq!(processor.io_stats.trim_ops.load(Ordering::Relaxed), 0);
+        assert_eq!(processor.io_stats.read_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(processor.io_stats.write_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(processor.io_stats.flush_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(processor.io_stats.trim_ops.load(Ordering::SeqCst), 0);
     }
 
     #[fuchsia::test]
     fn test_stall_watchdog_stays_armed_across_idle_gap_and_catches_later_stall() {
-        let mut exec = fuchsia_async::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
 
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);
-        let mut watchdog = std::pin::pin!(processor.run_io_timeout_task());
+        let mut watchdog = pin!(processor.run_io_timeout_task());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert!(!processor.request_list.lock().watchdog_armed);
-        assert_eq!(fuchsia_async::TestExecutor::next_timer(), None);
+        assert!(!processor.request_list.lock().watchdog_armed());
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
 
         // 1. Scheduling slot 0 transitions `watchdog_armed` to `true` and arms `Timer::new(d0)`.
         let mut rx0 = submit_tur(&processor, 0);
-        assert!(processor.request_list.lock().watchdog_armed);
+        assert!(processor.request_list.lock().watchdog_armed());
         let d0 = processor.request_list.lock().slot(0).unwrap().deadline.unwrap();
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert_eq!(
-            fuchsia_async::TestExecutor::next_timer(),
-            Some(fuchsia_async::MonotonicInstant::from_zx(d0))
-        );
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d0)));
 
         // 2. Completing slot 0 drains `scheduled_mask` to 0 while `watchdog_armed` stays `true`.
         utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         assert_eq!(delivered(&mut rx0), Ok(()));
         {
             let list = processor.request_list.lock();
-            assert_eq!(list.scheduled_mask, 0);
-            assert!(list.watchdog_armed);
+            assert_eq!(list.scheduled_mask(), 0);
+            assert!(list.watchdog_armed());
         }
 
         // 3. Submitting a new request while `watchdog_armed` is still `true` does not re-wake or
@@ -2567,42 +2463,36 @@ mod tests {
             .max(d0 + zx::MonotonicDuration::from_seconds(1));
         processor.request_list.lock().slot_mut(0).unwrap().deadline = Some(d1);
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
-        assert_eq!(
-            fuchsia_async::TestExecutor::next_timer(),
-            Some(fuchsia_async::MonotonicInstant::from_zx(d0))
-        );
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d0)));
 
         // 4. Advancing fake time to `d0` wakes the watchdog; slot 0 is not yet past `d1`, so the
         //    watchdog leaves it unlogged, keeps `watchdog_armed == true`, and re-arms at `d1`.
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(d0));
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(d0));
         assert!(exec.wake_expired_timers());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
         {
             let list = processor.request_list.lock();
             assert!(!list.slot(0).unwrap().stall_logged);
-            assert!(list.watchdog_armed);
+            assert!(list.watchdog_armed());
         }
-        assert_eq!(
-            fuchsia_async::TestExecutor::next_timer(),
-            Some(fuchsia_async::MonotonicInstant::from_zx(d1))
-        );
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(fasync::MonotonicInstant::from_zx(d1)));
 
         // 5. Expiring `d1` logs the stall once, clears `watchdog_armed`, and parks with no timer.
         expire_deadline(&processor, 0);
-        exec.set_fake_time(fuchsia_async::MonotonicInstant::from_zx(d1));
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(d1));
         assert!(exec.wake_expired_timers());
         assert!(exec.run_until_stalled(&mut watchdog).is_pending());
         {
             let list = processor.request_list.lock();
             assert!(list.slot(0).unwrap().stall_logged);
-            assert!(!list.watchdog_armed);
+            assert!(!list.watchdog_armed());
         }
-        assert_eq!(fuchsia_async::TestExecutor::next_timer(), None);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
 
         utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         assert_eq!(delivered(&mut rx1), Ok(()));
 
-        let mut quiesce = std::pin::pin!(processor.quiesce());
+        let mut quiesce = pin!(processor.quiesce());
         assert_eq!(exec.run_until_stalled(&mut quiesce), Poll::Ready(Ok(())));
         assert_eq!(exec.run_until_stalled(&mut watchdog), Poll::Ready(()));
     }
@@ -2622,10 +2512,10 @@ mod tests {
         let cdb = ScsiOpcode::build_test_unit_ready_cdb();
         processor.submit_io(0, cdb, None, completion);
         assert_eq!(delivered(&mut rejected_rx), Err(zx::Status::IO));
-        assert_eq!(processor.send_nop_out_upiu().await, Err(UfsError::IoError));
+        assert_eq!(processor.send_nop_out().await, Err(UfsError::IoError));
 
-        let hardware = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let hardware = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
             utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         });
         assert_eq!(processor.drain_inflight(zx::MonotonicDuration::from_seconds(1)).await, Ok(()));
@@ -2646,9 +2536,7 @@ mod tests {
             HostControllerEnableReg::from_raw(1).write(mmio);
             mmio.set_hce_stuck(true);
         });
-        processor
-            .controller()
-            .set_host_controller_timeout_for_test(zx::MonotonicDuration::from_millis(5));
+        processor.controller().set_hce_timeout(zx::MonotonicDuration::from_millis(5));
 
         let mut async_req = Box::pin(processor.send_scsi_command(
             0,
@@ -2670,7 +2558,7 @@ mod tests {
         assert_eq!(async_req.await, Err(UfsError::IoError));
         assert_eq!(delivered(&mut sync_rx), Err(zx::Status::IO));
         assert_eq!(processor.quarantined_pmt_count(), 2);
-        assert!(processor.request_list.lock().io_buffer.is_pinned());
+        assert!(processor.request_list.lock().io_buffer().is_pinned());
         assert!(processor.request_list.lock().slot(0).unwrap().command_descriptor_io.is_pinned());
     }
 }
