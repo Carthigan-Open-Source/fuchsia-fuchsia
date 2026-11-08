@@ -199,6 +199,11 @@ pub enum KernelArg {
 
     /// Maximum size of the virtual kernel heap (if enabled).
     HeapMaxSizeMib(u64),
+
+    /// Sets the timeout (in seconds) after which a blocked user pager page fault is aborted with
+    /// `ZX_ERR_TIMED_OUT` (checked at each `kernel.userpager.overtime_wait_seconds` wakeup, which
+    /// defaults to 20s).
+    UserpagerOvertimeTimeoutSeconds(u64),
 }
 
 /// Options for zero page scanner configuration.
@@ -334,6 +339,9 @@ impl KernelArg {
             }
             Self::EnableVirtualHeap(b) => ("kernel.heap.enable-virtual", b.to_string()),
             Self::HeapMaxSizeMib(i) => ("kernel.heap.max-size-mb", i.to_string()),
+            Self::UserpagerOvertimeTimeoutSeconds(s) => {
+                ("kernel.userpager.overtime_timeout_seconds", s.to_string())
+            }
         };
         (key.to_string(), value)
     }
@@ -382,7 +390,8 @@ impl KernelArg {
             | Self::JitterentropyLl(_)
             | Self::JitterentropyEntropyPer1000Bytes(_)
             | Self::HeapMaxSizeMib(_)
-            | Self::PageScannerZeroPageScanCount(_) => {
+            | Self::PageScannerZeroPageScanCount(_)
+            | Self::UserpagerOvertimeTimeoutSeconds(_) => {
                 vec![format!("{}=*", key)]
             }
 
@@ -433,7 +442,8 @@ impl AddToImage for KernelArg {
             | Self::EnableVirtualHeap(_)
             | Self::HeapMaxSizeMib(_)
             | Self::JitterentropyEntropyPer1000Bytes(_) => true,
-            Self::OomExperimentalExpandMemoryStall(_) => false,
+            Self::OomExperimentalExpandMemoryStall(_)
+            | Self::UserpagerOvertimeTimeoutSeconds(_) => false,
         }
     }
     fn add_to_userdebug_images(&self) -> bool {

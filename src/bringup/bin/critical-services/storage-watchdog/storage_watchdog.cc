@@ -19,15 +19,16 @@
 #include <string>
 #include <thread>
 
+#include "src/bringup/bin/critical-services/storage-watchdog/pager_fault.h"
 #include "src/bringup/bin/critical-services/storage-watchdog/wedge_dump.h"
 #include "src/lib/debug/backtrace-request.h"
+#include "src/lib/fsl/handles/object_info.h"
 
-// Zircon C headers define ZX_INFO_* with signed (1 << N).
-// NOLINTBEGIN(bugprone-signed-bitwise)
 namespace storage_watchdog {
 namespace {
 
-// Set once by Arm(), before |armed| is.
+// Set once by Arm(), before |armed| is. Only read on the crashsvc thread, which is also the only
+// thread that calls Trigger(), so it is never read after Trigger() hands it to the dump thread.
 zx::job root_job;
 std::atomic<bool> armed = false;
 std::atomic<bool> triggered = false;
@@ -60,25 +61,12 @@ std::optional<zx::duration> SimulateStallDelay() {
   return zx::sec(static_cast<int64_t>(secs));
 }
 
-// Does what fxfs's I/O watchdog does when an I/O request has been blocked for 5 minutes.
+// Does what fxfs's I/O watchdog does when an I/O request exceeds WATCHDOG_BACKTRACE_TIMEOUT.
 void SimulateStall(zx::duration delay) {
   zx::nanosleep(zx::deadline_after(delay));
-  constexpr char kName[] = "fxfs-watchdog:simulated-stall";
-  zx::thread::self()->set_property(ZX_PROP_NAME, kName, sizeof(kName) - 1);
+  fsl::SetCurrentThreadName("fxfs-watchdog:simulated-stall");
   std::println("storage-watchdog: simulating a storage stall");
   backtrace_request_all_threads();
-}
-
-zx_koid_t GetKoid(zx_handle_t handle) {
-  zx_info_handle_basic_t info = {};
-  zx_object_get_info(handle, ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
-  return info.koid;
-}
-
-std::string GetName(zx_handle_t handle) {
-  char name[ZX_MAX_NAME_LEN] = {};
-  zx_object_get_property(handle, ZX_PROP_NAME, name, sizeof(name));
-  return name;
 }
 
 // ZX_PROP_NAME is writable by any process with ZX_RIGHT_SET_PROPERTY on its own thread or process
@@ -86,20 +74,14 @@ std::string GetName(zx_handle_t handle) {
 // itself (for SimulateStall) or a bootfs fxfs.cm holding a kernel pager object. fxfs maps some of
 // the pager-backed VMOs it serves, so only its code has to come from bootfs.
 bool IsTrustedCaller(const zx::process& process) {
-  const zx_koid_t koid = GetKoid(process.get());
-  if (koid != ZX_KOID_INVALID && koid == GetKoid(zx::process::self()->get())) {
+  const zx_koid_t koid = fsl::GetKoid(process.get());
+  if (koid != ZX_KOID_INVALID && koid == fsl::GetCurrentProcessKoid()) {
     return true;
   }
-  if (GetName(process.get()) != "fxfs.cm") {
+  if (fsl::GetObjectName(process.get()) != "fxfs.cm") {
     return false;
   }
-  zx_info_process_handle_stats_t stats = {};
-  if (process.get_info(ZX_INFO_PROCESS_HANDLE_STATS, &stats, sizeof(stats), nullptr, nullptr) !=
-          ZX_OK ||
-      stats.handle_count[ZX_OBJ_TYPE_PAGER] == 0) {
-    return false;
-  }
-  return !HasPagerBackedCode(process);
+  return IsBootfsPagerProcess(process);
 }
 
 }  // namespace
@@ -120,10 +102,11 @@ void Arm() {
 namespace {
 
 // Starts the dump and reboot on another thread, once.
-void Trigger(std::string reason) {
+void Trigger(std::string reason, WedgeDumpFocus focus = {}) {
   if (!triggered.exchange(true)) {
-    std::thread([reason = std::move(reason)] {
-      DumpWedgeDiagnosticsAndReboot(reason, std::move(root_job));
+    std::thread([reason = std::move(reason), job = std::move(root_job),
+                 focus = std::move(focus)] mutable {
+      DumpWedgeDiagnosticsAndReboot(reason, std::move(job), focus);
     }).detach();
   }
 }
@@ -138,13 +121,35 @@ bool OnBacktraceRequest(const zx::process& process, std::string_view thread_name
   return true;
 }
 
-bool OnPagerTimeout(const zx::process& process) {
-  if (!armed || !IsTrustedCaller(process)) {
+bool OnPagerTimeout(const zx::process& process, const zx_exception_report_t& report) {
+  if (!armed) {
     return false;
   }
-  Trigger("an fxfs page fault timed out waiting for the pager");
-  return true;
+  // Once triggered, |root_job| belongs to the dump thread. Keep holding later timed-out faults too:
+  // handing them to crashsvc would kill the faulting process (e.g. archivist, whose death
+  // terminates the root job) while the dump is still running.
+  if (triggered) {
+    return true;
+  }
+  // Only reads kernel object info, so this cannot block on the stuck pager. Resolve the backing
+  // pager first so a fault inside fxfs.cm on a VMO served by driver_host records both processes.
+  if (const std::optional<PagerOwner> pager =
+          FindTrustedPagerFaultOwner(process, ExtractFaultingAddress(report), root_job)) {
+    Trigger("a page fault in " + fsl::GetObjectName(process.get()) +
+                " timed out waiting for the pager in " + pager->name,
+            {
+                .pager_process_name = pager->name,
+                .pager_process_koid = pager->process_koid,
+                .faulting_process_koid = fsl::GetKoid(process.get()),
+            });
+    return true;
+  }
+  if (IsTrustedCaller(process)) {
+    Trigger("an fxfs page fault timed out waiting for the pager",
+            {.faulting_process_koid = fsl::GetKoid(process.get())});
+    return true;
+  }
+  return false;
 }
 
 }  // namespace storage_watchdog
-// NOLINTEND(bugprone-signed-bitwise)

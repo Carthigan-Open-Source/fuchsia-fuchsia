@@ -22,6 +22,7 @@ TEST(LogTailTest, KeepsWarningsAndStorageComponents) {
   tail.Add(4 * kSec, "bootstrap/fshost/fxfs", "INFO", "flushed");
   tail.Add(5 * kSec, "bootstrap/boot-drivers:ufs-3c400000", "INFO", "link up");
   tail.Add(6 * kSec, "core/starnix_runner", "INFO", "suspending container");
+  tail.Add(8 * kSec, "bootstrap/pkg-cache", "INFO", "opened blob");
   // The Starnix kernel isn't a storage component, even though it lives under starnix_runner.
   tail.Add(7 * kSec, "core/starnix_runner/kernels:abc", "INFO", "android noise");
   EXPECT_EQ(tail.Lines(), (std::vector<std::string>{
@@ -30,6 +31,7 @@ TEST(LogTailTest, KeepsWarningsAndStorageComponents) {
                               "[00004.000][fxfs][I] flushed",
                               "[00005.000][boot-drivers:ufs-3c400000][I] link up",
                               "[00006.000][starnix_runner][I] suspending container",
+                              "[00008.000][pkg-cache][I] opened blob",
                           }));
 }
 

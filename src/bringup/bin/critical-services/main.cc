@@ -346,8 +346,9 @@ void RunCrashSvcThread(bool exception_handler_available, bool storage_stall_watc
           static_cast<zx_status_t>(report.context.synth_code) != ZX_ERR_TIMED_OUT) {
         return ExceptionDisposition::kPrintAndHandoff;
       }
-      return storage_watchdog::OnPagerTimeout(process) ? ExceptionDisposition::kHoldUntilReboot
-                                                       : ExceptionDisposition::kHandoffNoPrint;
+      return storage_watchdog::OnPagerTimeout(process, report)
+                 ? ExceptionDisposition::kHoldUntilReboot
+                 : ExceptionDisposition::kHandoffNoPrint;
     };
   }
 

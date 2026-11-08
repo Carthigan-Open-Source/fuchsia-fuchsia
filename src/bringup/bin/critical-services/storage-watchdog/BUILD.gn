@@ -13,6 +13,24 @@ source_set("diagnostics-text") {
   deps = [ "//third_party/rapidjson" ]
 }
 
+source_set("pager-fault") {
+  sources = [
+    "pager_fault.cc",
+    "pager_fault.h",
+  ]
+  if (is_fuchsia) {
+    public_deps = [ "//zircon/system/ulib/zx" ]
+    deps = [
+      "//sdk/lib/tbi",
+      "//src/lib/fsl",
+      "//zircon/system/ulib/task-utils",
+    ]
+  } else {
+    # For zx_koid_t.
+    public_deps = [ "//zircon/system/public" ]
+  }
+}
+
 source_set("storage-watchdog") {
   sources = [
     "archivist_snapshot.cc",
@@ -22,6 +40,10 @@ source_set("storage-watchdog") {
     "wedge_dump.cc",
     "wedge_dump.h",
   ]
+  public_deps = [
+    ":pager-fault",
+    "//zircon/system/ulib/zx",
+  ]
   deps = [
     ":diagnostics-text",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
@@ -30,18 +52,29 @@ source_set("storage-watchdog") {
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/debug:backtrace-request",
     "//src/lib/elf-search",
+    "//src/lib/fsl",
     "//zircon/system/ulib/task-utils",
-    "//zircon/system/ulib/zx",
   ]
 }
 
 test("storage-watchdog-unittests-bin") {
   output_name = "storage-watchdog-unittests"
-  sources = [ "diagnostics_text_unittest.cc" ]
+  sources = [
+    "diagnostics_text_unittest.cc",
+    "pager_fault_unittest.cc",
+  ]
   deps = [
     ":diagnostics-text",
+    ":pager-fault",
     "//src/lib/fxl/test:gtest_main",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/lib/fit",
+      "//src/lib/fsl",
+      "//zircon/system/ulib/zx",
+    ]
+  }
 }
 
 fuchsia_unittest_package("storage-watchdog-unittests") {

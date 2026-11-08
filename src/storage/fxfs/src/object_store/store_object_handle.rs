@@ -316,10 +316,16 @@ impl<S: HandleOwner> ObjectHandle for StoreObjectHandle<S> {
 
 static WATCHDOG_BACKTRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Enables triggering a `fxfs-watchdog:<op>-300s` backtrace request when an I/O request in
-/// `StoreObjectHandle` has been blocked for 5 minutes.
+const WATCHDOG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const WATCHDOG_BACKTRACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const_assert!(
+    WATCHDOG_BACKTRACE_TIMEOUT.as_secs().is_multiple_of(WATCHDOG_POLL_INTERVAL.as_secs())
+);
+
+/// Enables triggering a `fxfs-watchdog:<op>-<secs>s` backtrace request when an I/O request in
+/// `StoreObjectHandle` has been blocked for `WATCHDOG_BACKTRACE_TIMEOUT`.
 pub fn enable_watchdog_backtrace(enabled: bool) {
-    WATCHDOG_BACKTRACE_ENABLED.store(enabled, Ordering::Relaxed);
+    WATCHDOG_BACKTRACE_ENABLED.store(enabled, Ordering::Release);
 }
 
 struct Watchdog {
@@ -327,15 +333,15 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn new(increment_seconds: u64, cb: impl Fn(u64) + Send + 'static) -> Self {
+    fn new(interval: std::time::Duration, cb: impl Fn(u64) + Send + 'static) -> Self {
         Self {
             _task: fasync::Task::spawn(
                 async move {
-                    let increment = increment_seconds.try_into().unwrap();
+                    let interval: fasync::MonotonicDuration = interval.into();
                     let mut fired_counter = 0;
                     let mut next_wake = fasync::MonotonicInstant::now();
                     loop {
-                        next_wake += std::time::Duration::from_secs(increment).into();
+                        next_wake += interval;
                         // If this isn't being scheduled this will purposely result in fast looping
                         // when it does. This will be insightful about the state of the thread and
                         // task scheduling.
@@ -351,17 +357,21 @@ impl Watchdog {
         }
     }
 
-    /// Warns every 10 seconds while an I/O request of kind `op` is blocked. If
-    /// `WATCHDOG_BACKTRACE_ENABLED` is set, also requests a backtrace after 5 minutes from a
-    /// short-lived thread named after the request (e.g. "fxfs-watchdog:Write-300s"), so that none
-    /// of the executor's threads stop.
+    /// Warns every `WATCHDOG_POLL_INTERVAL` while an I/O request of kind `op` is blocked. If
+    /// `WATCHDOG_BACKTRACE_ENABLED` is set, also requests a backtrace after
+    /// `WATCHDOG_BACKTRACE_TIMEOUT` from a short-lived thread named after the request
+    /// (`fxfs-watchdog:<op>-<secs>s`), so that none of the executor's threads stop.
     fn io(op: &'static str) -> Self {
-        Self::new(10, move |count| {
-            warn!("{op} I/O request blocked for {} seconds", count * 10);
-            #[cfg(all(target_os = "fuchsia", not(doc)))]
-            if count == 30 && WATCHDOG_BACKTRACE_ENABLED.load(Ordering::Relaxed) {
+        #[cfg(target_os = "fuchsia")]
+        const BACKTRACE_POLL_COUNT: u64 =
+            WATCHDOG_BACKTRACE_TIMEOUT.as_secs() / WATCHDOG_POLL_INTERVAL.as_secs();
+        Self::new(WATCHDOG_POLL_INTERVAL, move |count| {
+            let elapsed_secs = count * WATCHDOG_POLL_INTERVAL.as_secs();
+            warn!("{op} I/O request blocked for {elapsed_secs} seconds");
+            #[cfg(target_os = "fuchsia")]
+            if count == BACKTRACE_POLL_COUNT && WATCHDOG_BACKTRACE_ENABLED.load(Ordering::Acquire) {
                 let _ = std::thread::Builder::new()
-                    .name(format!("fxfs-watchdog:{op}-{}s", count * 10))
+                    .name(format!("fxfs-watchdog:{op}-{elapsed_secs}s"))
                     .spawn(::debug::backtrace_request_all_threads);
             }
         })
@@ -3218,7 +3228,7 @@ mod tests {
         }
 
         {
-            let _watchdog = Watchdog::new(10, move |count| {
+            let _watchdog = Watchdog::new(std::time::Duration::from_secs(10), move |count| {
                 sender.send(count).expect("Sending value");
             });
 

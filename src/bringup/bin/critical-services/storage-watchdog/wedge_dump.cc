@@ -36,8 +36,12 @@
 
 #include "src/bringup/bin/critical-services/storage-watchdog/archivist_snapshot.h"
 #include "src/bringup/bin/critical-services/storage-watchdog/diagnostics_text.h"
+#include "src/bringup/bin/critical-services/storage-watchdog/pager_fault.h"
+#include "src/lib/fsl/handles/object_info.h"
 
-// Zircon C headers define ZX_RIGHT_*, ZX_INFO_*, ZX_VM_*, and ZX_THREAD_* with signed (1 << N).
+// //src/lib/debug:backtrace-request adds -I//zircon/system/public ahead of the sysroot, exposing
+// signed int shift-count literals in ZX_RIGHT_*, ZX_INFO_*, ZX_VM_*, ZX_THREAD_*, and ZX_JOB_* to
+// clang-tidy.
 // NOLINTBEGIN(bugprone-signed-bitwise)
 namespace storage_watchdog {
 namespace {
@@ -62,29 +66,6 @@ size_t debuglog_used = 0;
 void Print(std::string_view text) {
   fwrite(text.data(), 1, text.size(), stdout);
   debuglog_used += text.size() + (kDebuglogRecordHeader * std::ranges::count(text, '\n'));
-}
-
-template <typename T>
-std::vector<T> GetInfo(const zx::process& process, uint32_t topic) {
-  std::vector<T> items;
-  size_t actual = 0, avail = 0;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (process.get_info(topic, items.data(), items.size() * sizeof(T), &actual, &avail) != ZX_OK) {
-      return {};
-    }
-    if (actual == avail) {
-      break;
-    }
-    items.resize(avail + 8);
-  }
-  items.resize(actual);
-  return items;
-}
-
-std::string GetName(zx_handle_t handle) {
-  char name[ZX_MAX_NAME_LEN] = {};
-  zx_object_get_property(handle, ZX_PROP_NAME, name, sizeof(name));
-  return name;
 }
 
 const char* StateName(zx_thread_state_t state) {
@@ -131,10 +112,13 @@ struct Process {
   bool pager_backed_code = false;
 };
 
-// Picks the threads worth a backtrace: all of fxfs, any thread blocked on a pager, and the non-idle
-// threads of driver hosts (incl. the storage drivers) and Starnix.
+// Picks the threads worth a backtrace: all of the focus pager process and fxfs, the threads of the
+// focus faulting process that are stopped in an exception, any thread blocked on a pager, and the
+// non-idle threads of driver hosts (incl. the storage drivers) and Starnix.
 class ThreadPicker final : public TaskEnumerator {
  public:
+  explicit ThreadPicker(const WedgeDumpFocus& focus) : focus_(focus) {}
+
   std::vector<Process> TakeProcesses() { return std::move(processes_); }
 
   zx_status_t OnProcess(int, zx_handle_t process, zx_koid_t koid, zx_koid_t) override {
@@ -142,7 +126,8 @@ class ThreadPicker final : public TaskEnumerator {
     if (koid == self_koid_) {
       return ZX_OK;
     }
-    Process& entry = processes_.emplace_back(Process{.koid = koid, .name = GetName(process)});
+    Process& entry =
+        processes_.emplace_back(Process{.koid = koid, .name = fsl::GetObjectName(process)});
     zx_handle_duplicate(process, ZX_RIGHT_SAME_RIGHTS, entry.handle.reset_and_get_address());
     return ZX_OK;
   }
@@ -154,11 +139,14 @@ class ThreadPicker final : public TaskEnumerator {
     Process& process = processes_.back();
     zx_info_thread_t info = {};
     zx_object_get_info(thread, ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr);
-    std::string name = GetName(thread);
+    std::string name = fsl::GetObjectName(thread);
     auto has = [](std::string_view s, std::string_view part) { return s.contains(part); };
     const zx_thread_state_t state = info.state;
     const bool busy = state != ZX_THREAD_STATE_BLOCKED_PORT;
     const bool picked =
+        process.koid == focus_.pager_process_koid ||
+        (process.koid == focus_.faulting_process_koid &&
+         state == ZX_THREAD_STATE_BLOCKED_EXCEPTION) ||
         state == ZX_THREAD_STATE_BLOCKED_PAGER || has(process.name, "fxfs") ||
         (busy && (has(process.name, "driver_host") || has(process.name, "starnix_runner"))) ||
         (has(process.name, "starnix_kernel") &&
@@ -177,21 +165,17 @@ class ThreadPicker final : public TaskEnumerator {
   bool has_on_thread() const override { return true; }
 
  private:
+  const WedgeDumpFocus& focus_;
   std::vector<Process> processes_;
-  const zx_koid_t self_koid_ = [] {
-    zx_info_handle_basic_t info = {};
-    zx::process::self()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
-    return info.koid;
-  }();
+  const zx_koid_t self_koid_ = fsl::GetCurrentProcessKoid();
 };
 
 // A process's mappings, and which of them are pager-backed (package blobs and file mappings,
 // whose pages may have to come from the stuck storage stack).
 class Mappings {
  public:
-  explicit Mappings(const zx::process& process)
-      : maps_(GetInfo<zx_info_maps_t>(process, ZX_INFO_PROCESS_MAPS)) {
-    for (const zx_info_vmo_t& vmo : GetInfo<zx_info_vmo_t>(process, ZX_INFO_PROCESS_VMOS)) {
+  explicit Mappings(const zx::process& process) : maps_(GetProcessMaps(process)) {
+    for (const zx_info_vmo_t& vmo : GetProcessVmos(process)) {
       if (vmo.flags & ZX_INFO_VMO_PAGER_BACKED) {
         paged_vmos_.insert(vmo.koid);
       }
@@ -528,8 +512,7 @@ bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::st
     std::println("{}: {}; terminating the root job", kTag, why);
     fflush(stdout);
     // The crashlog names the critical process, and feedback turns that into the crash signature.
-    constexpr char kName[] = "storage-watchdog";
-    zx::process::self()->set_property(ZX_PROP_NAME, kName, sizeof(kName) - 1);
+    fsl::SetObjectName(zx_process_self(), "storage-watchdog");
     zx_status_t status = zx_job_set_critical(
         root_job.get(), ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO, zx_process_self());
     if (status == ZX_OK) {
@@ -547,11 +530,8 @@ bool DumpProcess(const Process& process, bool skip_pager_backed_modules, std::st
 
 }  // namespace
 
-bool HasPagerBackedCode(const zx::process& process) {
-  return Mappings(process).any_pager_backed_code();
-}
-
-void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job) {
+void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job,
+                                   const WedgeDumpFocus& focus) {
   const zx::time start = zx::clock::get_monotonic();
   auto job = std::make_shared<zx::job>(std::move(root_job));
   std::thread([job, deadline = start + kDeadline] {
@@ -560,15 +540,27 @@ void DumpWedgeDiagnosticsAndReboot(std::string_view reason, zx::job root_job) {
   }).detach();
 
   std::println("{}: ==== WEDGE DUMP ==== storage stall: {}", kTag, reason);
-  ThreadPicker picker;
+  if (std::optional<std::string> focus_line = focus.FormatLine(kTag)) {
+    std::println("{}", *focus_line);
+  }
+  ThreadPicker picker(focus);
   picker.WalkJobTree(job->get());
   std::vector<Process> processes = picker.TakeProcesses();
   std::erase_if(processes, [](const Process& p) { return p.threads.empty(); });
-  // Processes running bootfs code first: their module headers can always be read.
+  // The focus processes first, then the other processes running bootfs code, whose module headers
+  // can always be read.
   for (Process& process : processes) {
-    process.pager_backed_code = HasPagerBackedCode(process.handle);
+    process.pager_backed_code = Mappings(process.handle).any_pager_backed_code();
   }
-  std::ranges::stable_partition(processes, std::not_fn(&Process::pager_backed_code));
+  std::ranges::stable_sort(processes, {}, [&focus](const Process& p) {
+    if (p.koid == focus.pager_process_koid) {
+      return 0;
+    }
+    if (p.koid == focus.faulting_process_koid) {
+      return 1;
+    }
+    return p.pager_backed_code ? 3 : 2;
+  });
 
   bool pager_stuck = false;
   std::string summary;

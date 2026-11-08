@@ -68,6 +68,7 @@
 ?kernel.scheduler.prefer-little-cpus=false
 ?kernel.scheduler.prefer-little-cpus=true
 ?kernel.serial=*
+?kernel.userpager.overtime_timeout_seconds=*
 ?netsvc.all-features=true
 ?netsvc.disable=false
 ?netsvc.disable=true

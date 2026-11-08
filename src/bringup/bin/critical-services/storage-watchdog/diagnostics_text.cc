@@ -25,7 +25,7 @@ constexpr size_t kFoldWindow = 16;
 // "boot-drivers:ufs-3c400000". The Starnix kernels ("kernels:...") don't count.
 bool IsStorageComponent(std::string_view segment) {
   constexpr std::string_view kComponents[] = {
-      "fshost", "fxfs", "system-activity-governor", "power-broker", "starnix_runner",
+      "fshost", "fxfs", "pkg-cache", "system-activity-governor", "power-broker", "starnix_runner",
   };
   constexpr std::string_view kDrivers[] = {"ufs", "sdmmc", "nvme"};
   if (std::ranges::any_of(kComponents, [&](auto name) { return segment.starts_with(name); })) {
