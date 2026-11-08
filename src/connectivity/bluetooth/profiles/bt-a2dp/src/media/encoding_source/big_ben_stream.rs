@@ -56,8 +56,9 @@ impl futures::Stream for SawWaveStream {
         let last_time = self.last_frame_time.as_ref().unwrap().clone();
         let repeats = (now - last_time).into_seconds();
         if repeats == 0 {
-            self.next_frame_timer =
-                Box::pin(fasync::Timer::new(last_time + zx::Duration::from_seconds(1)));
+            self.next_frame_timer
+                .as_mut()
+                .reset((last_time + zx::Duration::from_seconds(1)).into());
             let poll = self.next_frame_timer.poll_unpin(cx);
             assert!(poll == Poll::Pending);
             return Poll::Pending;
@@ -89,20 +90,10 @@ impl FusedStream for SawWaveStream {
 
 impl SawWaveStream {
     pub fn new_big_ben(format: PcmFormat2) -> Result<Self, MediaTaskError> {
-        let PcmFormat2 {
-            frames_per_second: Some(frames_per_second),
-            channel_map: Some(ref channel_map),
-            ..
-        } = format
-        else {
-            return Err(MediaTaskError::Other(
-                "PcmFormat2 missing frames_per_second or channel_map".to_string(),
-            ));
-        };
-        if frames_per_second == 0 || channel_map.is_empty() {
-            return Err(MediaTaskError::Other(
-                "PcmFormat2 frames_per_second and channel_map must be non-empty".to_string(),
-            ));
+        let (_frame_bytes, frames_per_second) = fuchsia_audio_device::validate_pcm_format2(&format)
+            .map_err(|e| MediaTaskError::Other(e.to_string()))?;
+        if format.bits_per_sample != Some(16) || format.bytes_per_sample.unwrap_or(2) != 2 {
+            return Err(MediaTaskError::NotSupported);
         }
         Ok(Self {
             format,
@@ -167,6 +158,9 @@ mod tests {
         );
 
         let invalid_formats = [
+            PcmFormat2 { pcm_mode: None, ..valid_format.clone() },
+            PcmFormat2 { bits_per_sample: Some(24), ..valid_format.clone() },
+            PcmFormat2 { bytes_per_sample: Some(4), ..valid_format.clone() },
             PcmFormat2 { frames_per_second: None, ..valid_format.clone() },
             PcmFormat2 { frames_per_second: Some(0), ..valid_format.clone() },
             PcmFormat2 { channel_map: None, ..valid_format.clone() },

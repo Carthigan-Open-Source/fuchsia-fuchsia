@@ -10,13 +10,13 @@ const PCM_SAMPLE_SIZE: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct PcmAudio {
-    // TODO(https://fxbug.dev/332390332): Remove or explain #[allow(dead_code)].
+    // Retained for `Debug` output.
     #[allow(dead_code)]
     pub pcm_format: PcmFormat2,
-    // TODO(https://fxbug.dev/332390332): Remove or explain #[allow(dead_code)].
+    // Retained for `Debug` output.
     #[allow(dead_code)]
     pub frequency: f32,
-    // TODO(https://fxbug.dev/332390332): Remove or explain #[allow(dead_code)].
+    // Retained for `Debug` output.
     #[allow(dead_code)]
     pub amplitude: f32,
     pub buffer: Vec<u8>,
@@ -43,11 +43,10 @@ impl PcmAudio {
             ));
         }
         let samples_per_frame = channel_map.len();
-        let pcm_frame_size = PCM_SAMPLE_SIZE * samples_per_frame;
         let sample_count = frame_count * samples_per_frame;
         let frames_per_second = frames_per_second as f32;
 
-        let mut buffer = vec![0; frame_count * pcm_frame_size];
+        let mut buffer = Vec::with_capacity(sample_count * PCM_SAMPLE_SIZE);
 
         let amplitude = amplitude.min(1.0).max(0.0);
 
@@ -58,10 +57,7 @@ impl PcmAudio {
 
             let mut sample_bytes = [0; std::mem::size_of::<i16>()];
             NativeEndian::write_i16(&mut sample_bytes, sample);
-
-            let offset = i * PCM_SAMPLE_SIZE;
-            buffer[offset] = sample_bytes[0];
-            buffer[offset + 1] = sample_bytes[1];
+            buffer.extend_from_slice(&sample_bytes);
         }
 
         Ok(Self { pcm_format, frequency, amplitude, buffer })
