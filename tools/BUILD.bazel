@@ -101,6 +101,7 @@ test_suite(
         "//tools/orchestrate:tests",
         "//tools/pbtool:pbtool_test",
         "//tools/pkgstats:host_tests",
+        "//tools/pretty_serial:host_tests",
         "//tools/qemu:qemu_tests",
         "//tools/readme_fuchsia:tests",
         "//tools/rfc:host_tests",
