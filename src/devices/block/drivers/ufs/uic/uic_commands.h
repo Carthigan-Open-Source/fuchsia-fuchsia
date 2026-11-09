@@ -22,6 +22,7 @@ constexpr uint16_t PA_ConnectedTxDataLanes = 0x1561;
 constexpr uint16_t PA_ConnectedRxDataLanes = 0x1581;
 constexpr uint16_t PA_MaxRxHSGear = 0x1587;
 constexpr uint16_t PA_Granularity = 0x15AA;
+constexpr uint16_t PA_Hibern8Time = 0x15A7;
 constexpr uint16_t PA_TActivate = 0x15A8;
 
 constexpr uint16_t PA_RemoteVerInfo = 0x15A0;

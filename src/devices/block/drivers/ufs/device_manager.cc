@@ -8,8 +8,11 @@
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
 #include <lib/zx/clock.h>
+#include <zircon/assert.h>
 
 #include <utility>
+
+#include <safemath/safe_math.h>
 
 #include "src/devices/block/drivers/ufs/registers.h"
 #include "src/devices/block/drivers/ufs/transfer_request_processor.h"
@@ -216,6 +219,15 @@ zx::result<uint32_t> DeviceManager::DmePeerGet(uint16_t mib_attribute) {
 zx::result<> DeviceManager::DmeSet(uint16_t mib_attribute, uint32_t value) {
   DmeSetUicCommand dme_set_command(controller_, mib_attribute, 0, AttrSetType::kVolatile, value);
   if (auto result = dme_set_command.SendCommand(); result.is_error()) {
+    return result.take_error();
+  }
+  return zx::ok();
+}
+
+zx::result<> DeviceManager::DmePeerSet(uint16_t mib_attribute, uint32_t value) {
+  DmePeerSetUicCommand dme_peer_set_command(controller_, mib_attribute, 0, AttrSetType::kVolatile,
+                                            value);
+  if (auto result = dme_peer_set_command.SendCommand(); result.is_error()) {
     return result.take_error();
   }
   return zx::ok();
@@ -684,6 +696,36 @@ zx::result<> DeviceManager::ConfigureReferenceClock() {
   return zx::ok();
 }
 
+namespace {
+
+// Converts a raw UniPro PA_Granularity (1..6, MIPI UniPro v2.0 section 5.8.3) to microseconds, or
+// std::nullopt if out of range.
+constexpr std::optional<uint32_t> PaGranularityToUs(uint32_t granularity) {
+  switch (granularity) {
+    case 1:
+      return 1;
+    case 2:
+      return 4;
+    case 3:
+      return 8;
+    case 4:
+      return 16;
+    case 5:
+      return 32;
+    case 6:
+      return 100;
+    default:
+      return std::nullopt;
+  }
+}
+
+}  // namespace
+
+bool DeviceManager::NeedsUniproTimingQuirks() const {
+  return controller_.intel_quirk() || controller_.increment_host_pa_tactivate_quirk() ||
+         GetDeviceQuirks().any();
+}
+
 zx::result<> DeviceManager::InitUniproAttributes(inspect::Node &unipro_node) {
   properties_.remote_version = unipro_node.CreateUint("remote_version", 0);
   properties_.local_version = unipro_node.CreateUint("local_version", 0);
@@ -691,12 +733,18 @@ zx::result<> DeviceManager::InitUniproAttributes(inspect::Node &unipro_node) {
   properties_.device_t_activate = unipro_node.CreateUint("device_t_activate", 0);
   properties_.host_granularity = unipro_node.CreateUint("host_granularity", 0);
   properties_.device_granularity = unipro_node.CreateUint("device_granularity", 0);
-  return ConfigureUniproAttributes();
-}
+  properties_.host_hibern8_time = unipro_node.CreateUint("host_hibern8_time", 0);
+  const DeviceQuirks device_quirks = GetDeviceQuirks();
+  properties_.host_pa_tactivate_quirk = unipro_node.CreateBool(
+      "host_pa_tactivate_quirk", controller_.increment_host_pa_tactivate_quirk());
+  properties_.peer_pa_tactivate_quirk = unipro_node.CreateBool(
+      "peer_pa_tactivate_quirk", device_quirks.ensure_peer_pa_tactivate_gt_host);
+  properties_.host_pa_hibern8time_quirk = unipro_node.CreateBool(
+      "host_pa_hibern8time_quirk", device_quirks.increment_host_pa_hibern8time);
 
-zx::result<> DeviceManager::ConfigureUniproAttributes() {
-  // UniPro Version
-  // 7~15 = Above 2.0, 6 = 2.0, 5 = 1.8, 4 = 1.61, 3 = 1.6, 2 = 1.41, 1 = 1.40, 0 = Reserved
+  // Query static UniPro version and granularity attributes once during initial boot; PowerDown
+  // resume reuses the cached granularities in ConfigureUniproAttributes().
+  // UniPro Version: 7~15 = Above 2.0, 6 = 2.0, 5 = 1.8, 4 = 1.61, 3 = 1.6, 2 = 1.41, 1 = 1.40.
   zx::result<uint32_t> remote_version = DmeGet(PA_RemoteVerInfo);
   if (remote_version.is_error()) {
     return remote_version.take_error();
@@ -705,28 +753,6 @@ zx::result<> DeviceManager::ConfigureUniproAttributes() {
   if (local_version.is_error()) {
     return local_version.take_error();
   }
-
-  // UniPro automatically sets timing information such as PA_TActivate through the
-  // PACP_CAP_EXT1_ind command during Link Startup operation.
-  zx::result<uint32_t> host_t_activate = DmeGet(PA_TActivate);
-  if (host_t_activate.is_error()) {
-    return host_t_activate.take_error();
-  }
-
-  if (controller_.intel_quirk()) {
-    // Intel Lake-field UFSHCI has a quirk. We need to add 200us to the PEER's PA_TActivate.
-    DmePeerSetUicCommand dme_peer_set_t_activate(
-        controller_, PA_TActivate, 0, AttrSetType::kVolatile, host_t_activate.value() + 2);
-    if (auto result = dme_peer_set_t_activate.SendCommand(); result.is_error()) {
-      return result.take_error();
-    }
-  }
-
-  zx::result<uint32_t> device_t_activate = DmePeerGet(PA_TActivate);
-  if (device_t_activate.is_error()) {
-    return device_t_activate.take_error();
-  }
-  // PA_Granularity = 100us (1=1us, 2=4us, 3=8us, 4=16us, 5=32us, 6=100us)
   zx::result<uint32_t> host_granularity = DmeGet(PA_Granularity);
   if (host_granularity.is_error()) {
     return host_granularity.take_error();
@@ -735,13 +761,136 @@ zx::result<> DeviceManager::ConfigureUniproAttributes() {
   if (device_granularity.is_error()) {
     return device_granularity.take_error();
   }
-
+  cached_host_granularity_ = host_granularity.value();
+  cached_device_granularity_ = device_granularity.value();
   properties_.remote_version.Set(remote_version.value());
   properties_.local_version.Set(local_version.value());
-  properties_.host_t_activate.Set(host_t_activate.value());
-  properties_.device_t_activate.Set(device_t_activate.value());
   properties_.host_granularity.Set(host_granularity.value());
   properties_.device_granularity.Set(device_granularity.value());
+
+  return ConfigureUniproAttributes();
+}
+
+zx::result<> DeviceManager::ConfigureUniproAttributes() {
+  Ufs::ScopedAutoHibernateDisable ah8_guard(controller_);
+
+  // Initial boot logs applied timing quirks at info level; each PowerDown resume re-applies the
+  // same values, so log those at debug level to keep resume quiet.
+  const bool initial_config = !unipro_timing_configured_;
+
+  // UniPro automatically sets timing information such as PA_TActivate through the
+  // PACP_CAP_EXT1_ind command during Link Startup operation.
+  zx::result<uint32_t> host_t_activate_res = DmeGet(PA_TActivate);
+  if (host_t_activate_res.is_error()) {
+    return host_t_activate_res.take_error();
+  }
+  uint32_t host_t_activate = host_t_activate_res.value();
+
+  if (controller_.increment_host_pa_tactivate_quirk()) {
+    if (!cached_initial_host_t_activate_.has_value()) {
+      cached_initial_host_t_activate_ = host_t_activate;
+    }
+    // Certain UFSHCI host controllers need +1 PA_Granularity unit on local PA_TActivate so the
+    // M-PHY RX has enough wake margin on Hibern8 exit. Apply this before peer PA_TActivate
+    // comparisons so peer margins are computed against the updated local value. An out-of-range
+    // value is rejected by the DME_SET ConfigResultCode, which is propagated below.
+    const uint32_t target_host_t_activate =
+        safemath::ClampAdd(*cached_initial_host_t_activate_, 1u);
+    if (zx::result<> result = DmeSet(PA_TActivate, target_host_t_activate); result.is_error()) {
+      fdf::error("Failed to set PA_TActivate = {} for timing quirk: {}", target_host_t_activate,
+                 result);
+      return result.take_error();
+    }
+    host_t_activate = target_host_t_activate;
+    if (initial_config) {
+      fdf::info("Applied host UniPro timing quirk (host_t_activate={})", host_t_activate);
+    } else {
+      fdf::debug("Applied host UniPro timing quirk (host_t_activate={})", host_t_activate);
+    }
+  }
+
+  if (controller_.intel_quirk()) {
+    // Intel Lake-field UFSHCI has a quirk. We need to add 200us to the PEER's PA_TActivate.
+    if (zx::result<> result = DmePeerSet(PA_TActivate, safemath::ClampAdd(host_t_activate, 2u));
+        result.is_error()) {
+      return result.take_error();
+    }
+  }
+
+  zx::result<uint32_t> device_t_activate_res = DmePeerGet(PA_TActivate);
+  if (device_t_activate_res.is_error()) {
+    return device_t_activate_res.take_error();
+  }
+  uint32_t device_t_activate = device_t_activate_res.value();
+
+  // InitUniproAttributes() caches both granularities before its first call here, and
+  // RestoreDeviceAndLinkConfig() only runs after a successful init.
+  ZX_ASSERT(cached_host_granularity_.has_value() && cached_device_granularity_.has_value());
+  const uint32_t host_granularity = *cached_host_granularity_;
+  const uint32_t device_granularity = *cached_device_granularity_;
+
+  const DeviceQuirks device_quirks = GetDeviceQuirks();
+  if (device_quirks.ensure_peer_pa_tactivate_gt_host) {
+    // Compare in microseconds because host and peer may report different PA_Granularity scales.
+    const std::optional<uint32_t> host_gran_us = PaGranularityToUs(host_granularity);
+    const std::optional<uint32_t> peer_gran_us = PaGranularityToUs(device_granularity);
+    if (host_gran_us.has_value() && peer_gran_us.has_value()) {
+      const uint64_t host_t_activate_us =
+          static_cast<uint64_t>(host_t_activate) * static_cast<uint64_t>(*host_gran_us);
+      const uint64_t peer_t_activate_us =
+          static_cast<uint64_t>(device_t_activate) * static_cast<uint64_t>(*peer_gran_us);
+      if (host_t_activate_us >= peer_t_activate_us) {
+        const uint64_t new_peer = (host_t_activate_us / static_cast<uint64_t>(*peer_gran_us)) + 1;
+        const uint32_t new_peer_t_activate = safemath::saturated_cast<uint32_t>(new_peer);
+        if (zx::result<> result = DmePeerSet(PA_TActivate, new_peer_t_activate);
+            result.is_error()) {
+          fdf::error("Failed to set peer PA_TActivate = {} for timing quirk: {}",
+                     new_peer_t_activate, result);
+          return result.take_error();
+        }
+        device_t_activate = new_peer_t_activate;
+      }
+    } else {
+      // A granularity outside the UniPro 1..6 encoding cannot be converted to microseconds, so
+      // the peer margin cannot be computed; leave the link-startup value in place.
+      fdf::warn("Invalid PA_Granularity (host={}, peer={}); skipping peer PA_TActivate tuning",
+                host_granularity, device_granularity);
+    }
+  }
+
+  std::optional<uint32_t> applied_hibern8_time;
+  if (device_quirks.increment_host_pa_hibern8time) {
+    if (!cached_initial_host_hibern8_time_.has_value()) {
+      zx::result<uint32_t> host_hibern8_time = DmeGet(PA_Hibern8Time);
+      if (host_hibern8_time.is_error()) {
+        fdf::error("Failed to read PA_Hibern8Time for timing quirk: {}", host_hibern8_time);
+        return host_hibern8_time.take_error();
+      }
+      cached_initial_host_hibern8_time_ = host_hibern8_time.value();
+    }
+    const uint32_t new_hibern8_time = safemath::ClampAdd(*cached_initial_host_hibern8_time_, 1u);
+    if (zx::result<> result = DmeSet(PA_Hibern8Time, new_hibern8_time); result.is_error()) {
+      fdf::error("Failed to set PA_Hibern8Time = {} for timing quirk: {}", new_hibern8_time,
+                 result);
+      return result.take_error();
+    }
+    properties_.host_hibern8_time.Set(new_hibern8_time);
+    applied_hibern8_time = new_hibern8_time;
+  }
+
+  if (device_quirks.any()) {
+    if (initial_config) {
+      fdf::info("Applied device UniPro timing quirks (device_t_activate={}, host_hibern8_time={})",
+                device_t_activate, applied_hibern8_time.value_or(0));
+    } else {
+      fdf::debug("Applied device UniPro timing quirks (device_t_activate={}, host_hibern8_time={})",
+                 device_t_activate, applied_hibern8_time.value_or(0));
+    }
+  }
+
+  properties_.host_t_activate.Set(host_t_activate);
+  properties_.device_t_activate.Set(device_t_activate);
+  unipro_timing_configured_ = true;
 
   return zx::ok();
 }
@@ -965,9 +1114,10 @@ zx::result<> DeviceManager::RestoreDeviceAndLinkConfig() {
   }
 
   if (!controller_.qemu_quirk()) {
-    // ConfigureUniproAttributes() only programs PA_TActivate on Intel hosts; skip it elsewhere
-    // to avoid three informational DME_GET round-trips on every PowerDown resume.
-    if (controller_.intel_quirk()) {
+    // Without timing quirks the UniPro attribute reads are diagnostic only; when a host or device
+    // timing quirk applies, re-apply the volatile PA_TActivate / PA_Hibern8Time overrides lost
+    // across PowerDown reset and link startup.
+    if (NeedsUniproTimingQuirks()) {
       if (zx::result<> result = ConfigureUniproAttributes(); result.is_error()) {
         return result.take_error();
       }

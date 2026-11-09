@@ -908,11 +908,6 @@ zx_status_t Ufs::Init() {
     return result.error_value();
   }
 
-  if (zx::result<> result = device_manager_->GetControllerDescriptor(); result.is_error()) {
-    fdf::error("Failed to get controller descriptor: {}", result);
-    return result.error_value();
-  }
-
   if (zx::result<> result = device_manager_->ConfigureWriteProtect(wp_node); result.is_error()) {
     fdf::error("Failed to configure Write Protect {}", result);
     return result.error_value();
@@ -1017,6 +1012,9 @@ zx::result<> Ufs::InitController() {
 
   const auto caps = CapabilityReg::Get().ReadFrom(&mmio);
   auto_hibernation_supported_ = caps.auto_hibernation_support();
+  const uint16_t host_manufacturer_id =
+      static_cast<uint16_t>(HostControllerProdManufIdReg::Get().ReadFrom(&mmio).manufacturer_id());
+  increment_host_pa_tactivate_quirk_ = (host_manufacturer_id == kGoogleManufacturerId);
   if (caps.crypto_support()) {
     auto inline_crypto_client =
         incoming_->Connect<fuchsia_hardware_ufs_phy::Service::InlineCrypto>("phy");
@@ -1209,6 +1207,13 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
   if (zx::result<> result = device_manager_->InitReferenceClock(controller_node);
       result.is_error()) {
     fdf::error("Failed to initialize reference clock {}", result);
+    return result.take_error();
+  }
+
+  // Read device and geometry descriptors before UniPro attribute initialization so wManufacturerID
+  // is available for per-device UniPro timing quirks.
+  if (zx::result<> result = device_manager_->GetControllerDescriptor(); result.is_error()) {
+    fdf::error("Failed to get controller descriptor: {}", result);
     return result.take_error();
   }
 

@@ -83,6 +83,9 @@ void UicCmdProcessor::DefaultDmeGetHandler(UfsMockDevice &mock_device, uint32_t 
     case PA_LocalVerInfo:
       mib_value = kUniproVersion;
       break;
+    case PA_Hibern8Time:
+      mib_value = kHibern8Time;
+      break;
     case PA_TActivate:
       mib_value = kTActivate;
       break;
@@ -122,6 +125,7 @@ void UicCmdProcessor::DefaultDmeSetHandler(UfsMockDevice &mock_device, uint32_t 
     case DME_LocalTC0ReplayTimeOutVal:
     case DME_LocalAFC0ReqTimeOutVal:
     case PA_TxHsAdaptType:
+    case PA_Hibern8Time:
     case PA_TActivate:
     case PA_Granularity:
       break;

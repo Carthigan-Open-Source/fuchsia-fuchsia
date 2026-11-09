@@ -55,6 +55,9 @@ constexpr uint32_t kAutoHibernateExitTimeoutUs = 10000;
 // How many times the runtime link-idle timer re-arms itself when it fires while HCS still shows
 // the link active (not yet parked in Auto-Hibern8) before waiting for the next activity.
 constexpr uint32_t kMaxLinkIdleRearms = 2;
+// JEDEC JEP106 manufacturer ID reported in the host controller's HCPMID register (UFSHCI section
+// 5.2.4) by Google UFSHCI host controllers, which select increment_host_pa_tactivate_quirk().
+constexpr uint16_t kGoogleManufacturerId = 0x0926;
 constexpr int kMaxRetries = 3;
 constexpr uint32_t kMaxTransferSize1MiB = 1024 * 1024;
 constexpr uint8_t kPlaceholderTarget = 0;
@@ -153,21 +156,27 @@ struct InspectProperties {
   inspect::UintProperty b_current_power_mode;  // Updated whenever power state changes.
   inspect::UintProperty b_active_icc_level;    // Updated whenever power state changes.
   // Unipro
-  inspect::UintProperty remote_version;           // Set once by the init thread.
-  inspect::UintProperty local_version;            // Set once by the init thread.
-  inspect::UintProperty host_t_activate;          // Set once by the init thread.
-  inspect::UintProperty device_t_activate;        // Set once by the init thread.
-  inspect::UintProperty host_granularity;         // Set once by the init thread.
-  inspect::UintProperty device_granularity;       // Set once by the init thread.
-  inspect::UintProperty pa_active_tx_data_lanes;  // Set once by the init thread.
-  inspect::UintProperty pa_active_rx_data_lanes;  // Set once by the init thread.
-  inspect::UintProperty pa_max_rx_hs_gear;        // Set once by the init thread.
-  inspect::UintProperty pa_tx_gear;               // Updated whenever gear changes.
-  inspect::UintProperty pa_rx_gear;               // Updated whenever gear changes.
-  inspect::BoolProperty tx_termination;           // Set once by the init thread.
-  inspect::BoolProperty rx_termination;           // Set once by the init thread.
-  inspect::UintProperty pa_hs_series;             // Set once by the init thread.
-  inspect::UintProperty power_mode;               // Updated whenever power state changes.
+  inspect::UintProperty remote_version;      // Set once by the init thread.
+  inspect::UintProperty local_version;       // Set once by the init thread.
+  inspect::UintProperty host_t_activate;     // Set once by the init thread.
+  inspect::UintProperty device_t_activate;   // Set once by the init thread.
+  inspect::UintProperty host_granularity;    // Set once by the init thread.
+  inspect::UintProperty device_granularity;  // Set once by the init thread.
+  // Local PA_Hibern8Time (100 us units) and which UniPro timing quirks are active, so field
+  // devices can confirm the workarounds through Inspect.
+  inspect::UintProperty host_hibern8_time;          // Updated on init and PowerDown resume.
+  inspect::BoolProperty host_pa_tactivate_quirk;    // Set once by the init thread.
+  inspect::BoolProperty peer_pa_tactivate_quirk;    // Set once by the init thread.
+  inspect::BoolProperty host_pa_hibern8time_quirk;  // Set once by the init thread.
+  inspect::UintProperty pa_active_tx_data_lanes;    // Set once by the init thread.
+  inspect::UintProperty pa_active_rx_data_lanes;    // Set once by the init thread.
+  inspect::UintProperty pa_max_rx_hs_gear;          // Set once by the init thread.
+  inspect::UintProperty pa_tx_gear;                 // Updated whenever gear changes.
+  inspect::UintProperty pa_rx_gear;                 // Updated whenever gear changes.
+  inspect::BoolProperty tx_termination;             // Set once by the init thread.
+  inspect::BoolProperty rx_termination;             // Set once by the init thread.
+  inspect::UintProperty pa_hs_series;               // Set once by the init thread.
+  inspect::UintProperty power_mode;                 // Updated whenever power state changes.
   // Write Protect
   inspect::BoolProperty is_power_on_write_protect_enabled;   // Set once by the init thread.
   inspect::BoolProperty logical_lun_power_on_write_protect;  // Set once by the init thread.
@@ -372,6 +381,10 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   // QEMU's UFS host controller model does not implement UniPro attributes, UIC power mode
   // changes or Auto-Hibernate, so those steps are skipped and the link is assumed Active.
   bool qemu_quirk() const { return qemu_quirk_; }
+  // Google UFSHCI host controllers (HCPMID.MID == kGoogleManufacturerId): the default reset
+  // PA_TActivate leaves insufficient M-PHY burst-save/wake margin on Hibern8 exit, so add one
+  // PA_Granularity unit to local PA_TActivate (0x15A8) after link startup.
+  bool increment_host_pa_tactivate_quirk() const { return increment_host_pa_tactivate_quirk_; }
 
   virtual bool SupportsPowerDownSuspend() const { return false; }
   virtual bool SupportsRuntimePowerManagement() const { return SupportsPowerDownSuspend(); }
@@ -548,6 +561,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
 
   bool qemu_quirk_ = false;
   bool intel_quirk_ = false;
+  bool increment_host_pa_tactivate_quirk_ = false;
 
   ufs_config::Config config_;
 

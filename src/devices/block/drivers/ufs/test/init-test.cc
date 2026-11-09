@@ -452,4 +452,496 @@ TEST_F(InitTest, CommandTimeoutConfig) {
   EXPECT_EQ(dut_->GetTaskManagementRequestProcessor().GetTimeout(), zx::sec(15));
 }
 
+TEST_F(InitTest, UniproTimingQuirksSamsungDevice) {
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+
+  struct DmeSetRecord {
+    bool peer = false;
+    uint32_t attr = 0;
+    uint32_t value = 0;
+  };
+  std::vector<DmeSetRecord> set_records;
+  uint32_t persisted_hibern8_time = 1;
+  uint32_t hibern8_time_gets = 0;
+
+  // Both host and peer start at 200 us (2 * 100 us); the quirk must raise peer PA_TActivate above
+  // host PA_TActivate and add 1 unit of PA_Hibern8Time margin.
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get().FromValue(2).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get().FromValue(6).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Hibern8Time) {
+          ++hibern8_time_gets;
+          UicCommandArgument3Reg::Get()
+              .FromValue(persisted_hibern8_time)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmeGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerGet,
+      [](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get().FromValue(2).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get().FromValue(6).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmePeerGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate || attr == PA_Hibern8Time) {
+          if (attr == PA_Hibern8Time) {
+            persisted_hibern8_time = ucmdarg3;
+          }
+          set_records.push_back({.peer = false, .attr = attr, .value = ucmdarg3});
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        set_records.push_back({.peer = true, .attr = attr, .value = ucmdarg3});
+        UicCmdProcessor::DefaultDmePeerSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  ASSERT_EQ(set_records.size(), 2u);
+  EXPECT_TRUE(set_records[0].peer);
+  EXPECT_EQ(set_records[0].attr, PA_TActivate);
+  EXPECT_EQ(set_records[0].value, 3u);
+  EXPECT_FALSE(set_records[1].peer);
+  EXPECT_EQ(set_records[1].attr, PA_Hibern8Time);
+  EXPECT_EQ(set_records[1].value, 2u);
+  EXPECT_EQ(hibern8_time_gets, 1u);
+
+  // Repeated RestoreDeviceAndLinkConfig() calls must set PA_Hibern8Time idempotently to 2 (from
+  // the cached initial baseline) without re-reading or incrementing it further.
+  ASSERT_OK(dut_->GetDeviceManager().RestoreDeviceAndLinkConfig());
+  ASSERT_EQ(set_records.size(), 4u);
+  EXPECT_EQ(set_records[3].attr, PA_Hibern8Time);
+  EXPECT_EQ(set_records[3].value, 2u);
+  EXPECT_EQ(hibern8_time_gets, 1u);
+
+  // A failing quirk DME_PEER_SET fails the restore (so resume retries) instead of continuing with
+  // a link that lacks the Hibern8 exit margin; PA_Hibern8Time is not touched afterwards.
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        UicCommandArgument2Reg::Get()
+            .FromValue(0)
+            .set_result_code(UicCommandArgument2Reg::GenericErrorCode::kFailure)
+            .WriteTo(mock_device.GetRegisters());
+      });
+  EXPECT_TRUE(dut_->GetDeviceManager().RestoreDeviceAndLinkConfig().is_error());
+  EXPECT_EQ(set_records.size(), 4u);
+
+  // Inspect still reports the values from the last successful configuration.
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("host_t_activate")->value(),
+            2u);
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("device_t_activate")->value(),
+            3u);
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("host_hibern8_time")->value(),
+            2u);
+  EXPECT_TRUE(
+      unipro->node().get_property<inspect::BoolPropertyValue>("peer_pa_tactivate_quirk")->value());
+  EXPECT_TRUE(unipro->node()
+                  .get_property<inspect::BoolPropertyValue>("host_pa_hibern8time_quirk")
+                  ->value());
+}
+
+TEST_F(InitTest, UniproTimingQuirksMixedGranularityAndUnitAwareComparison) {
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+
+  // Host PA_TActivate = 2 with gran 1 (1 us -> 2 us), Peer PA_TActivate = 1 with gran 6
+  // (100 us -> 100 us). Raw 2 > 1, but 2 us < 100 us, so peer PA_TActivate must NOT be modified
+  // during StartDriver().
+  uint32_t host_t_activate_val = 2;
+  const uint32_t host_gran_val = 1;  // 1 us
+  const uint32_t peer_t_activate_val = 1;
+  const uint32_t peer_gran_val = 6;  // 100 us
+  std::vector<uint32_t> peer_tactivate_sets;
+  std::vector<uint32_t> host_hibern8_sets;
+
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(host_t_activate_val)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(host_gran_val)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Hibern8Time) {
+          UicCommandArgument3Reg::Get().FromValue(4).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmeGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(peer_t_activate_val)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(peer_gran_val)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmePeerGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_Hibern8Time) {
+          host_hibern8_sets.push_back(ucmdarg3);
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_TActivate) {
+          peer_tactivate_sets.push_back(ucmdarg3);
+        }
+        UicCmdProcessor::DefaultDmePeerSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_TRUE(peer_tactivate_sets.empty());
+  ASSERT_EQ(host_hibern8_sets.size(), 1u);
+  EXPECT_EQ(host_hibern8_sets[0], 5u);
+
+  // Mixed granularity where host = 128 * 1 us (128 us) > peer = 1 * 100 us (100 us) ->
+  // new peer PA_TActivate = (128 / 100) + 1 = 2 (200 us > 128 us).
+  host_t_activate_val = 128;
+  ASSERT_OK(dut_->GetDeviceManager().RestoreDeviceAndLinkConfig());
+  ASSERT_EQ(peer_tactivate_sets.size(), 1u);
+  EXPECT_EQ(peer_tactivate_sets[0], 2u);
+  ASSERT_EQ(host_hibern8_sets.size(), 2u);
+  EXPECT_EQ(host_hibern8_sets[1], 5u);
+}
+
+TEST_F(InitTest, UniproTimingQuirksGoogleHostAndSamsungDevice) {
+  HostControllerProdManufIdReg::Get()
+      .FromValue(0)
+      .set_manufacturer_id(kGoogleManufacturerId)
+      .WriteTo(mock_device_.GetRegisters());
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+
+  struct DmeSetRecord {
+    bool peer = false;
+    uint32_t attr = 0;
+    uint32_t value = 0;
+  };
+  std::vector<DmeSetRecord> set_records;
+  uint32_t persisted_host_t_activate = 1;
+  uint32_t persisted_peer_t_activate = 2;
+  uint32_t persisted_hibern8_time = 1;
+
+  // Host starts at 100 us (1 * 100 us) and peer starts at 200 us (2 * 100 us). The Google host
+  // quirk must increment local PA_TActivate to 200 us first so the Samsung device quirk then
+  // observes host == peer and raises peer PA_TActivate to 300 us (3 * 100 us).
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(persisted_host_t_activate)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get().FromValue(6).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Hibern8Time) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(persisted_hibern8_time)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmeGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(persisted_peer_t_activate)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        if (attr == PA_Granularity) {
+          UicCommandArgument3Reg::Get().FromValue(6).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmePeerGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          persisted_host_t_activate = ucmdarg3;
+          set_records.push_back({.peer = false, .attr = attr, .value = ucmdarg3});
+        } else if (attr == PA_Hibern8Time) {
+          persisted_hibern8_time = ucmdarg3;
+          set_records.push_back({.peer = false, .attr = attr, .value = ucmdarg3});
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          persisted_peer_t_activate = ucmdarg3;
+        }
+        set_records.push_back({.peer = true, .attr = attr, .value = ucmdarg3});
+        UicCmdProcessor::DefaultDmePeerSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  ASSERT_EQ(set_records.size(), 3u);
+  EXPECT_FALSE(set_records[0].peer);
+  EXPECT_EQ(set_records[0].attr, PA_TActivate);
+  EXPECT_EQ(set_records[0].value, 2u);
+  EXPECT_TRUE(set_records[1].peer);
+  EXPECT_EQ(set_records[1].attr, PA_TActivate);
+  EXPECT_EQ(set_records[1].value, 3u);
+  EXPECT_FALSE(set_records[2].peer);
+  EXPECT_EQ(set_records[2].attr, PA_Hibern8Time);
+  EXPECT_EQ(set_records[2].value, 2u);
+
+  // RestoreDeviceAndLinkConfig() must restore local PA_TActivate idempotently to 2 even if the
+  // mock retains the previous value, and only adjust peer PA_TActivate when needed.
+  persisted_peer_t_activate = 2;
+  ASSERT_OK(dut_->GetDeviceManager().RestoreDeviceAndLinkConfig());
+  ASSERT_EQ(set_records.size(), 6u);
+  EXPECT_FALSE(set_records[3].peer);
+  EXPECT_EQ(set_records[3].attr, PA_TActivate);
+  EXPECT_EQ(set_records[3].value, 2u);
+  EXPECT_TRUE(set_records[4].peer);
+  EXPECT_EQ(set_records[4].attr, PA_TActivate);
+  EXPECT_EQ(set_records[4].value, 3u);
+  EXPECT_FALSE(set_records[5].peer);
+  EXPECT_EQ(set_records[5].attr, PA_Hibern8Time);
+  EXPECT_EQ(set_records[5].value, 2u);
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("host_t_activate")->value(),
+            2u);
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("device_t_activate")->value(),
+            3u);
+}
+
+namespace {
+
+// Starts the driver with suspend disabled and returns the start result so tests can check that a
+// timing-quirk DME failure aborts initialization.
+template <typename DriverTest>
+auto StartDriverExpectingResult(ufs_mock_device::UfsMockDevice& mock_device,
+                                DriverTest& driver_test) {
+  TestUfs::SetMockDevice(&mock_device);
+  return driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+    ufs_config::Config fake_config;
+    fake_config.enable_suspend() = false;
+    fake_config.storage_power_management_enabled() = false;
+    args.config(fake_config.ToVmo());
+  });
+}
+
+void FailDmeCommand(UfsMockDevice& mock_device) {
+  UicCommandArgument2Reg::Get()
+      .ReadFrom(mock_device.GetRegisters())
+      .set_result_code(UicCommandArgument2Reg::GenericErrorCode::kFailure)
+      .WriteTo(mock_device.GetRegisters());
+}
+
+}  // namespace
+
+TEST_F(InitTest, UniproTimingQuirksGoogleHostOnly) {
+  HostControllerProdManufIdReg::Get()
+      .FromValue(0)
+      .set_manufacturer_id(kGoogleManufacturerId)
+      .WriteTo(mock_device_.GetRegisters());
+
+  uint32_t persisted_host_t_activate = kTActivate;
+  std::vector<uint32_t> host_tactivate_sets;
+  uint32_t peer_sets = 0;
+  uint32_t hibern8_sets = 0;
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_TActivate) {
+          UicCommandArgument3Reg::Get()
+              .FromValue(persisted_host_t_activate)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmeGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        const uint32_t attr = UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute();
+        if (attr == PA_TActivate) {
+          persisted_host_t_activate = ucmdarg3;
+          host_tactivate_sets.push_back(ucmdarg3);
+        } else if (attr == PA_Hibern8Time) {
+          ++hibern8_sets;
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_TActivate) {
+          ++peer_sets;
+        }
+        UicCmdProcessor::DefaultDmePeerSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  ASSERT_EQ(host_tactivate_sets.size(), 1u);
+  EXPECT_EQ(host_tactivate_sets[0], kTActivate + 1);
+
+  // The mock keeps the incremented value, as hardware would without a PowerDown reset; the restore
+  // must still program baseline + 1 rather than compounding the increment.
+  ASSERT_OK(dut_->GetDeviceManager().RestoreDeviceAndLinkConfig());
+  ASSERT_EQ(host_tactivate_sets.size(), 2u);
+  EXPECT_EQ(host_tactivate_sets[1], kTActivate + 1);
+  EXPECT_EQ(peer_sets, 0u);
+  EXPECT_EQ(hibern8_sets, 0u);
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_TRUE(
+      unipro->node().get_property<inspect::BoolPropertyValue>("host_pa_tactivate_quirk")->value());
+  EXPECT_FALSE(
+      unipro->node().get_property<inspect::BoolPropertyValue>("peer_pa_tactivate_quirk")->value());
+  EXPECT_FALSE(unipro->node()
+                   .get_property<inspect::BoolPropertyValue>("host_pa_hibern8time_quirk")
+                   ->value());
+  EXPECT_EQ(unipro->node().get_property<inspect::UintPropertyValue>("host_t_activate")->value(),
+            kTActivate + 1);
+}
+
+TEST_F(InitTest, UniproTimingQuirksInvalidGranularitySkipsPeerTuning) {
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+
+  uint32_t peer_tactivate_sets = 0;
+  std::vector<uint32_t> hibern8_sets;
+  // PA_Granularity 7 is outside the UniPro 1..6 encoding, so the peer margin cannot be computed.
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerGet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_Granularity) {
+          UicCommandArgument3Reg::Get().FromValue(7).WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmePeerGetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_Hibern8Time) {
+          hibern8_sets.push_back(ucmdarg3);
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmePeerSet,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_TActivate) {
+          ++peer_tactivate_sets;
+        }
+        UicCmdProcessor::DefaultDmePeerSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(peer_tactivate_sets, 0u);
+  ASSERT_EQ(hibern8_sets.size(), 1u);
+  EXPECT_EQ(hibern8_sets[0], kHibern8Time + 1);
+}
+
+TEST_F(InitTest, UniproTimingQuirksHostTActivateSetFailureFailsInit) {
+  HostControllerProdManufIdReg::Get()
+      .FromValue(0)
+      .set_manufacturer_id(kGoogleManufacturerId)
+      .WriteTo(mock_device_.GetRegisters());
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_TActivate) {
+          FailDmeCommand(mock_device);
+          return;
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  EXPECT_TRUE(StartDriverExpectingResult(mock_device_, driver_test()).is_error());
+}
+
+TEST_F(InitTest, UniproTimingQuirksHibern8TimeSetFailureFailsInit) {
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeSet,
+      [](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (UicCommandArgument1Reg::Get().FromValue(ucmdarg1).mib_attribute() == PA_Hibern8Time) {
+          FailDmeCommand(mock_device);
+          return;
+        }
+        UicCmdProcessor::DefaultDmeSetHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+
+  EXPECT_TRUE(StartDriverExpectingResult(mock_device_, driver_test()).is_error());
+}
+
 }  // namespace ufs

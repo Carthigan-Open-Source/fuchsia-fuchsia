@@ -84,6 +84,19 @@ class VersionReg : public hwreg::RegisterBase<VersionReg, uint32_t, hwreg::Enabl
   static auto Get() { return hwreg::RegisterAddr<VersionReg>(RegisterMap::kVER); }
 };
 
+// UFSHCI Specification Version 3.0, section 5.2.4
+// "Offset 14h: HCPMID - Host Controller Product ID and Manufacturer ID".
+class HostControllerProdManufIdReg
+    : public hwreg::RegisterBase<HostControllerProdManufIdReg, uint32_t, hwreg::EnablePrinter> {
+ public:
+  DEF_FIELD(31, 16, product_id);
+  DEF_FIELD(15, 0, manufacturer_id);
+
+  static auto Get() {
+    return hwreg::RegisterAddr<HostControllerProdManufIdReg>(RegisterMap::kHCPMID);
+  }
+};
+
 // UFSHCI Specification Version 3.0, section 5.2.5
 // "Offset 18h: AHIT – Auto-Hibernate Idle Timer".
 class AutoHibernateIdleTimerReg
