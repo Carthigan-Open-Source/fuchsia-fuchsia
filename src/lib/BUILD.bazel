@@ -56,6 +56,7 @@ test_suite(
         "//src/lib/fable:fable-lib-unit-tests",
         "//src/lib/fake-clock/named-timer:tests",
         "//src/lib/fake-clock/svc:tests",
+        "//src/lib/fdomain/example:tests",
         "//src/lib/fidl/c:tests",
         "//src/lib/fidl/c/walker_tests:fidl-handle-closing-tests_test",
         "//src/lib/fidl/c/walker_tests:fidl-walker-tests",
