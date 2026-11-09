@@ -61,7 +61,10 @@ rustc_library(
         "@platforms//os:fuchsia": ["src/jit/fuchsia.rs"],
         "//conditions:default": [],
     }) + select({
-        "@platforms//cpu:x86_64": ["src/memio/x64.rs"],
+        "@platforms//cpu:x86_64": [
+            "src/jit/x86_64.rs",
+            "src/memio/x64.rs",
+        ],
         "@platforms//cpu:arm64": [
             "src/jit/arm64.rs",
             "src/memio/arm64.rs",
