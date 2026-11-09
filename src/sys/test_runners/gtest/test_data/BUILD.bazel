@@ -10,7 +10,10 @@ package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["sample_tests_golden_events.rsf"],
-    visibility = ["//src/sys/test_manager/tests:__pkg__"],
+    visibility = [
+        "//src/sys/test_manager/tests:__pkg__",
+        "//src/sys/test_runners/gtest/tests:__pkg__",
+    ],
 )
 
 # We don't have gunit in-tree, so this main function will replace all gunit
