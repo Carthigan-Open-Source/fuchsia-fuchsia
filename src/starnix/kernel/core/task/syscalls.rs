@@ -1915,6 +1915,19 @@ pub fn sys_unshare(current_task: &CurrentTask, flags: u32) -> Result<(), Errno> 
         return error!(EINVAL);
     }
 
+    // Implied flags (matching Linux's ksys_unshare in kernel/fork.c):
+    // CLONE_NEWNS implies CLONE_FS so that unsharing the mount namespace also unshares the
+    // filesystem context (cwd, root, umask).
+    let flags = if (flags & CLONE_NEWNS) != 0 { flags | CLONE_FS } else { flags };
+
+    // Validate capabilities before mutating any task state so that a permission error fails
+    // atomically without partially unsharing files or fs. This remains atomic only because none of
+    // the unshare steps below can fail; if a fallible step is added later, restructure this to
+    // stage new state before committing it.
+    if (flags & (CLONE_NEWNS | CLONE_NEWUTS)) != 0 {
+        security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
+    }
+
     if (flags & CLONE_FILES) != 0 {
         current_task.running_state().unshare_files(current_task);
     }
@@ -1924,12 +1937,10 @@ pub fn sys_unshare(current_task: &CurrentTask, flags: u32) -> Result<(), Errno> 
     }
 
     if (flags & CLONE_NEWNS) != 0 {
-        security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
         current_task.fs().unshare_namespace();
     }
 
     if (flags & CLONE_NEWUTS) != 0 {
-        security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
         // Fork the UTS namespace.
         let mut task_state = current_task.write();
         let new_uts_ns = task_state.uts_ns.read().clone();
@@ -3566,5 +3577,61 @@ mod tests {
         .await;
         let _ = stop_tx.send(());
         server_thread.join().unwrap();
+    }
+
+    #[::fuchsia::test]
+    async fn test_unshare_newns_implies_fs() {
+        use starnix_uapi::file_mode::FileMode;
+
+        spawn_kernel_and_run(async |current_task| {
+            let child_task = current_task.clone_task_for_test(CLONE_FS as u64, Some(SIGCHLD));
+            assert!(Arc::ptr_eq(&current_task.fs(), &child_task.fs()));
+            assert!(current_task.has_shared_fs());
+            assert!(child_task.has_shared_fs());
+
+            sys_unshare(&child_task, CLONE_NEWNS).expect("sys_unshare(CLONE_NEWNS)");
+            assert!(!Arc::ptr_eq(&current_task.fs(), &child_task.fs()));
+            assert!(!current_task.has_shared_fs());
+            assert!(!child_task.has_shared_fs());
+            assert_ne!(current_task.fs().namespace().id, child_task.fs().namespace().id);
+
+            current_task.fs().set_umask(FileMode::from_bits(0o022));
+            child_task.fs().set_umask(FileMode::from_bits(0o077));
+            assert_eq!(
+                current_task.fs().set_umask(FileMode::from_bits(0o022)),
+                FileMode::from_bits(0o022)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unshare_fails_atomically() {
+        spawn_kernel_and_run(async |current_task| {
+            let unpriv_child =
+                current_task.clone_task_for_test((CLONE_FS | CLONE_FILES) as u64, Some(SIGCHLD));
+            assert!(Arc::ptr_eq(&current_task.fs(), &unpriv_child.fs()));
+            assert_eq!(current_task.files().id(), unpriv_child.files().id());
+
+            assert_eq!(sys_unshare(&unpriv_child, u32::MAX), error!(EINVAL));
+            assert!(Arc::ptr_eq(&current_task.fs(), &unpriv_child.fs()));
+            assert_eq!(current_task.files().id(), unpriv_child.files().id());
+
+            unpriv_child.set_creds(Credentials::with_ids(1, 1));
+            assert_eq!(
+                sys_unshare(&unpriv_child, CLONE_NEWNS | CLONE_FS | CLONE_FILES),
+                error!(EPERM)
+            );
+            assert!(Arc::ptr_eq(&current_task.fs(), &unpriv_child.fs()));
+            assert_eq!(current_task.files().id(), unpriv_child.files().id());
+
+            assert_eq!(
+                sys_unshare(&unpriv_child, CLONE_NEWUTS | CLONE_FS | CLONE_FILES),
+                error!(EPERM)
+            );
+            assert!(Arc::ptr_eq(&current_task.fs(), &unpriv_child.fs()));
+            assert_eq!(current_task.files().id(), unpriv_child.files().id());
+        })
+        .await;
     }
 }

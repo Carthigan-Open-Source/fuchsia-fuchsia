@@ -266,12 +266,9 @@
                 "umount2_01",
                 "umount2_02",
 
-                // TODO(https://fxbug.dev/42080241): unshare(CLONE_FILES) needs to return EMFILE
+                // TODO(https://fxbug.dev/322893372): unshare(CLONE_FILES) needs to return EMFILE
                 // if number of file descriptors is higher than /proc/sys/fs/nr_open
                 "unshare03",
-
-                // TODO(https://fxbug.dev/42080241): CLONE_NEWNS needs to also do the CLONE_FS
-                "unshare04",
 
                 // TODO(https://fxbug.dev/322873462): Requires /proc/sys/kernel/hostname
                 "newuname01",
