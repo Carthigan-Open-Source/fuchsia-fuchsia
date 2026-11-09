@@ -76,6 +76,7 @@ group("tests") {
     "start:ffx_component_start_tests",
 
     # Bazel-migrated plugins
+    "create:tests",
     "graph:tests",
     "list:tests",
     "reload:tests",

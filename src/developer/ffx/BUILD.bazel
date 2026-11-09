@@ -99,6 +99,7 @@ test_suite(
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_args_test",
         "//src/developer/ffx/plugins/audio/gen:ffx_audio_gen_test",
         "//src/developer/ffx/plugins/component/common:ffx_component_test",
+        "//src/developer/ffx/plugins/component/create:host_tests",
         "//src/developer/ffx/plugins/component/destroy:host_tests",
         "//src/developer/ffx/plugins/component/graph:host_tests",
         "//src/developer/ffx/plugins/component/list:host_tests",
