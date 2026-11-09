@@ -39,7 +39,6 @@
                 "fuchsia.pkgcache.BlobNetworkBodyTimeoutSeconds",
                 "fuchsia.pkgcache.BlobNetworkHeaderTimeoutSeconds",
                 "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
-                "fuchsia.pkgcache.UseDriverBlobPaging",
             ],
             from: "void",
             to: "#pkg-cache",

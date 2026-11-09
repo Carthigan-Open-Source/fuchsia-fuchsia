@@ -105,7 +105,6 @@ rustc_test(
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:http",
-        "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:test-case",
     ],

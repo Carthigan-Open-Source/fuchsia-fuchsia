@@ -379,6 +379,7 @@ trait Blobfs {
     fn svc_dir(&self) -> fio::DirectoryProxy;
     fn blob_creator_proxy(&self) -> Option<ffxfs::BlobCreatorProxy>;
     fn blob_reader_proxy(&self) -> ffxfs::BlobReaderProxy;
+    fn use_driver_blob_paging(&self) -> bool;
 }
 
 impl Blobfs for BlobfsRamdisk {
@@ -393,6 +394,9 @@ impl Blobfs for BlobfsRamdisk {
     }
     fn blob_reader_proxy(&self) -> ffxfs::BlobReaderProxy {
         self.blob_reader_proxy().unwrap()
+    }
+    fn use_driver_blob_paging(&self) -> bool {
+        self.implementation() == blobfs_ramdisk::Implementation::Fxblob
     }
 }
 
@@ -409,8 +413,7 @@ struct TestEnvBuilder<BlobfsAndSystemImageFut> {
     blob_network_body_timeout_seconds: Option<u32>,
     blob_implementation: Option<blobfs_ramdisk::Implementation>,
     bootfs_blobs: HashMap<Hash, Vec<u8>>,
-    use_driver_blob_paging: bool,
-    mapper: Option<fstorage_block::MapperProxy>,
+    use_driver_blob_paging: Option<bool>,
 }
 
 impl TestEnvBuilder<BoxFuture<'static, (BlobfsRamdisk, Option<Hash>)>> {
@@ -437,8 +440,7 @@ impl TestEnvBuilder<BoxFuture<'static, (BlobfsRamdisk, Option<Hash>)>> {
             blob_network_body_timeout_seconds: None,
             blob_implementation: None,
             bootfs_blobs: HashMap::new(),
-            use_driver_blob_paging: false,
-            mapper: None,
+            use_driver_blob_paging: None,
         }
     }
 }
@@ -479,7 +481,6 @@ where
             blob_implementation: self.blob_implementation,
             bootfs_blobs: self.bootfs_blobs,
             use_driver_blob_paging: self.use_driver_blob_paging,
-            mapper: self.mapper,
         }
     }
 
@@ -522,7 +523,6 @@ where
             blob_implementation: Some(blobfs_ramdisk::Implementation::from_env()),
             bootfs_blobs: self.bootfs_blobs,
             use_driver_blob_paging: self.use_driver_blob_paging,
-            mapper: self.mapper,
         }
     }
 
@@ -531,12 +531,7 @@ where
     }
 
     fn use_driver_blob_paging(self, enabled: bool) -> Self {
-        Self { use_driver_blob_paging: enabled, ..self }
-    }
-
-    fn mapper(self, mapper: fstorage_block::MapperProxy) -> Self {
-        assert_matches!(self.mapper, None);
-        Self { mapper: Some(mapper), ..self }
+        Self { use_driver_blob_paging: Some(enabled), ..self }
     }
 
     fn enable_upgradable_packages(self) -> Self {
@@ -654,59 +649,6 @@ where
                 .unwrap();
         }
 
-        let has_custom_mapper = self.mapper.is_some();
-        if let Some(mapper_proxy) = self.mapper {
-            local_child_svc_dir
-                .add_entry(
-                    fstorage_block::MapperMarker::PROTOCOL_NAME,
-                    vfs::service::host(move |stream: fstorage_block::MapperRequestStream| {
-                        let mapper_proxy = mapper_proxy.clone();
-                        async move {
-                            let mut stream = stream;
-                            while let Ok(Some(request)) = stream.try_next().await {
-                                match request {
-                                    fstorage_block::MapperRequest::OpenSession {
-                                        session,
-                                        mapping_vmo,
-                                        port,
-                                        delivery_queue,
-                                        responder,
-                                    } => {
-                                        let res = mapper_proxy
-                                            .open_session(
-                                                session,
-                                                mapping_vmo,
-                                                port,
-                                                delivery_queue,
-                                            )
-                                            .await;
-                                        match res {
-                                            Ok(res) => {
-                                                let _ = responder.send(res);
-                                            }
-                                            Err(error) => {
-                                                log::error!(
-                                                    error:?;
-                                                    "Failed to forward OpenSession to real Mapper"
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    fstorage_block::MapperRequest::_UnknownMethod {
-                                        ordinal,
-                                        ..
-                                    } => {
-                                        log::warn!(ordinal; "Unknown Mapper request ordinal");
-                                    }
-                                }
-                            }
-                        }
-                    }),
-                )
-                .unwrap();
-        }
-
         let bootfs_blobs = {
             // The capability is optional, so if there are no bootfs blobs give pkg-cache a broken
             // proxy.
@@ -752,6 +694,8 @@ where
         } else {
             "".to_string()
         };
+        let use_driver_blob_paging =
+            self.use_driver_blob_paging.unwrap_or_else(|| blobfs.use_driver_blob_paging());
         for (name, value) in [
             ("fuchsia.zircon.system.pkgfs.cmd", system_image_value.into()),
             ("fuchsia.pkgcache.AllPackagesExecutable", false.into()),
@@ -774,7 +718,7 @@ where
                 self.blob_network_body_timeout_seconds.unwrap_or(30).into(),
             ),
             ("fuchsia.pkgcache.BlobDownloadResumptionAttemptsLimit", 50u32.into()),
-            ("fuchsia.pkgcache.UseDriverBlobPaging", self.use_driver_blob_paging.into()),
+            ("fuchsia.pkgcache.UseDriverBlobPaging", use_driver_blob_paging.into()),
             ("fuchsia.fshost.StartupProfilingSeconds", 0u32.into()),
         ] {
             builder
@@ -867,12 +811,6 @@ where
             )
             .await
             .unwrap();
-        let mapper_capability = if has_custom_mapper {
-            Capability::protocol::<fstorage_block::MapperMarker>()
-        } else {
-            Capability::protocol::<fstorage_block::MapperMarker>()
-                .path(format!("/blob-svc/{}", fstorage_block::MapperMarker::PROTOCOL_NAME))
-        };
         builder
             .add_route(
                 Route::new()
@@ -892,8 +830,13 @@ where
                             ),
                         ),
                     )
+                    .capability(
+                        Capability::protocol::<fstorage_block::MapperMarker>().path(format!(
+                            "/blob-svc/{}",
+                            fstorage_block::MapperMarker::PROTOCOL_NAME
+                        )),
+                    )
                     .capability(Capability::protocol::<fpkg::AuthorityMarker>())
-                    .capability(mapper_capability)
                     .from(&service_reflector)
                     .to(&pkg_cache),
             )

@@ -77,11 +77,17 @@ template("generated_fshost_config") {
       starnix_volume_name = ""
       inline_crypto = false
       provision_fxfs = false
-      use_driver_blob_paging = false
       startup_profiling_seconds = 0
 
       if (defined(invoker.options)) {
         forward_variables_from(invoker.options, "*")
+      }
+
+      # `fxfs_blob` defaults to `true` above, but `invoker.options` may override
+      # it. Default `use_driver_blob_paging` to the resultant value of
+      # `fxfs_blob` unless explicitly overridden in `invoker.options`.
+      if (!defined(use_driver_blob_paging)) {
+        use_driver_blob_paging = fxfs_blob
       }
     }
   }

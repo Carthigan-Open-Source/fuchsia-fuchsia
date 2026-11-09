@@ -159,6 +159,11 @@
             to: "#pkg-cache",
         },
         {
+            config: "fuchsia.pkgcache.UseDriverBlobPaging",
+            from: "#fshost_config",
+            to: "#pkg-cache",
+        },
+        {
             config: [
                 "fuchsia.fshost.StartupProfilingSeconds",
                 "fuchsia.pkgcache.BlobDownloadResumptionAttemptsLimit",
@@ -166,7 +171,6 @@
                 "fuchsia.pkgcache.BlobNetworkBodyTimeoutSeconds",
                 "fuchsia.pkgcache.BlobNetworkHeaderTimeoutSeconds",
                 "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
-                "fuchsia.pkgcache.UseDriverBlobPaging",
             ],
             from: "void",
             to: "#pkg-cache",
@@ -236,12 +240,19 @@
             to: "#pkg-cache",
         },
         {
+            protocol: "fuchsia.fxfs.BlobCreator",
+            from: "#fshost",
+            to: "#pkg-cache",
+        },
+        {
             protocol: [
-                "fuchsia.fxfs.BlobCreator",
                 "fuchsia.fxfs.BlobReader",
+                "fuchsia.storage.block.Mapper",
+                "fuchsia.storage.mapping.MappingProvider",
             ],
             from: "#fshost",
             to: "#pkg-cache",
+            availability: "optional",
         },
         {
             protocol: [

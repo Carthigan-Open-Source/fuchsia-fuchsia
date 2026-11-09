@@ -29,6 +29,8 @@ use fidl_fuchsia_pkg_internal as fpkg_internal;
 use fidl_fuchsia_pkg_internal::{PersistentEagerPackage, PersistentEagerPackages};
 use fidl_fuchsia_pkg_rewrite as fpkg_rewrite;
 use fidl_fuchsia_pkg_rewrite_ext::{Rule, RuleConfig};
+use fidl_fuchsia_storage_block as fstorage_block;
+use fidl_fuchsia_storage_mapping as fstorage_mapping;
 use fidl_fuchsia_sys2 as fsys2;
 use fidl_fuchsia_update as fupdate;
 use fuchsia_async as fasync;
@@ -703,9 +705,25 @@ where
                     .capability(Capability::configuration(
                         "fuchsia.pkgcache.PostCommitGcEarliestBootSeconds",
                     ))
-                    .capability(Capability::configuration("fuchsia.pkgcache.UseDriverBlobPaging"))
                     .capability(Capability::configuration("fuchsia.fshost.StartupProfilingSeconds"))
                     .from(Ref::void())
+                    .to(&pkg_cache),
+            )
+            .await
+            .unwrap();
+
+        builder
+            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                name: "fuchsia.pkgcache.UseDriverBlobPaging".parse().unwrap(),
+                value: (blob_implementation == blobfs_ramdisk::Implementation::Fxblob).into(),
+            }))
+            .await
+            .unwrap();
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration("fuchsia.pkgcache.UseDriverBlobPaging"))
+                    .from(Ref::self_())
                     .to(&pkg_cache),
             )
             .await
@@ -874,6 +892,20 @@ where
                     .capability(
                         Capability::protocol::<ffxfs::BlobReaderMarker>()
                             .path(format!("/blob-svc/{}", ffxfs::BlobReaderMarker::PROTOCOL_NAME)),
+                    )
+                    .capability(
+                        Capability::protocol::<fstorage_mapping::MappingProviderMarker>().path(
+                            format!(
+                                "/blob-svc/{}",
+                                fstorage_mapping::MappingProviderMarker::PROTOCOL_NAME
+                            ),
+                        ),
+                    )
+                    .capability(
+                        Capability::protocol::<fstorage_block::MapperMarker>().path(format!(
+                            "/blob-svc/{}",
+                            fstorage_block::MapperMarker::PROTOCOL_NAME
+                        )),
                     )
                     .from(&service_reflector)
                     .to(&pkg_cache),

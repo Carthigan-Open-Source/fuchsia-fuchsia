@@ -19,6 +19,7 @@ rustc_library(
     visibility = [
         "//src/storage:__subpackages__",
         "//src/sys/pkg/bin/pkg-cache:__pkg__",
+        "//src/sys/pkg/testing/blobfs-ramdisk:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

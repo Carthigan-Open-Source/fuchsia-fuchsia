@@ -54,6 +54,7 @@ rustc_library("blob_pager_and_verifier") {
     ":*",
     "//src/storage/*",
     "//src/sys/pkg/bin/pkg-cache:*",
+    "//src/sys/pkg/testing/blobfs-ramdisk:*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

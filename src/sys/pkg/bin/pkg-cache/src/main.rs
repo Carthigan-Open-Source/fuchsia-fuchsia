@@ -180,47 +180,33 @@ async fn main_inner() -> Result<(), Error> {
         post_commit_gc_earliest_boot_seconds,
     } = config;
     let mut blobfs_builder = blobfs::Client::builder().readable().writable().executable();
-    let mut blob_verifier = None;
-    if use_driver_blob_paging {
-        let verifier_result: Result<blob_pager_and_verifier::BlobPagerAndVerifier, Error> = async {
-            let mapping_provider = connect_to_protocol::<fstorage_mapping::MappingProviderMarker>()
-                .context("error connecting to fuchsia.storage.mapping.MappingProvider")?;
-            let mapper = connect_to_protocol::<fstorage_block::MapperMarker>()
-                .context("error connecting to fuchsia.storage.block.Mapper")?;
+    let blob_verifier = if use_driver_blob_paging {
+        let mapping_provider = connect_to_protocol::<fstorage_mapping::MappingProviderMarker>()
+            .context("error connecting to fuchsia.storage.mapping.MappingProvider")?;
+        let mapper = connect_to_protocol::<fstorage_block::MapperMarker>()
+            .context("error connecting to fuchsia.storage.block.Mapper")?;
+        let verifier =
             blob_pager_and_verifier::BlobPagerAndVerifier::new(&mapping_provider, &mapper)
                 .await
-                .context("error initializing BlobPagerAndVerifier")
-        }
-        .await;
+                .context("error initializing BlobPagerAndVerifier")?;
 
-        match verifier_result {
-            Ok(verifier) => {
-                info!("Using driver blob paging");
-                inspector.root().record_string("driver_blob_paging_status", "active");
-                if startup_profiling_seconds > 0 {
-                    verifier
-                        .record_and_replay_profile(
-                            blob_pager_and_verifier::BOOT_PROFILE_NAME,
-                            zx::MonotonicDuration::from_seconds(startup_profiling_seconds.into()),
-                        )
-                        .await;
-                }
-                let verifier = Arc::new(verifier);
-                blobfs_builder = blobfs_builder.reader(DriverBlobReader(verifier.clone()));
-                blob_verifier = Some(verifier);
-            }
-            Err(error) => {
-                error!(
-                    error:?;
-                    "Failed to initialize driver blob paging, falling back to Fxfs BlobReader"
-                );
-                inspector.root().record_string("driver_blob_paging_status", "fallback");
-            }
+        info!("Using driver blob paging");
+        inspector.root().record_string("driver_blob_paging_status", "active");
+        if startup_profiling_seconds > 0 {
+            verifier
+                .record_and_replay_profile(
+                    blob_pager_and_verifier::BOOT_PROFILE_NAME,
+                    zx::MonotonicDuration::from_seconds(startup_profiling_seconds.into()),
+                )
+                .await;
         }
+        let verifier = Arc::new(verifier);
+        blobfs_builder = blobfs_builder.reader(DriverBlobReader(verifier.clone()));
+        Some(verifier)
     } else {
         inspector.root().record_string("driver_blob_paging_status", "disabled");
-    }
-    let driver_blob_paging_active = blob_verifier.is_some();
+        None
+    };
     let blobfs = blobfs_builder.build().await.context("error opening blobfs")?;
 
     let authenticator = context_authenticator::ContextAuthenticator::new();
@@ -356,7 +342,7 @@ async fn main_inner() -> Result<(), Error> {
     let () = svc_dir
         .add_entry(
             ffxfs::BlobReaderMarker::PROTOCOL_NAME,
-            get_blob_reader_handler(driver_blob_paging_active, &blobfs),
+            get_blob_reader_handler(use_driver_blob_paging, &blobfs),
         )
         .context("adding fuchsia.fxfs/BlobReader to /svc")?;
     if let Some(blob_verifier) = blob_verifier {
