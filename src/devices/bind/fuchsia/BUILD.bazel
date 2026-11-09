@@ -13,6 +13,12 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+# Read by the bindc unit tests.
+exports_files(
+    ["fuchsia.bind"],
+    visibility = ["//tools/bindc:__pkg__"],
+)
+
 fuchsia_bind_library(
     name = "fuchsia",
     srcs = [
