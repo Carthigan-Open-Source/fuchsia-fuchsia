@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.display.singleton/cpp/fidl.h>
 #include <fidl/fuchsia.ui.focus/cpp/fidl.h>
+#include <fidl/fuchsia.ui.input.internal/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input3/cpp/fidl.h>
 #include <fidl/fuchsia.ui.pointerinjector/cpp/fidl.h>
@@ -99,6 +100,8 @@ int run_test_ui_stack(int argc, const char** argv) {
                                                                realm_exposed_services.get());
   AddPublicService<fuchsia_ui_display_singleton::Info>(context.get(), realm_exposed_services.get());
   AddPublicService<fuchsia_ui_display_singleton::VsyncSource>(context.get(),
+                                                              realm_exposed_services.get());
+  AddPublicService<fuchsia_ui_input_internal::InputOwnership>(context.get(),
                                                               realm_exposed_services.get());
 
   // Helper services.
