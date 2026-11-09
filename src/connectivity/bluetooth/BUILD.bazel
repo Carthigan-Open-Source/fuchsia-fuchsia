@@ -37,6 +37,7 @@ test_suite(
         "//src/connectivity/bluetooth/lib/packet-encoding:tests",
         "//src/connectivity/bluetooth/lib/profile-client:tests",
         "//src/connectivity/bluetooth/lib/vigil:tests",
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:tests",
         "//src/connectivity/bluetooth/profiles/bt-avrcp:tests",
         "//src/connectivity/bluetooth/profiles/bt-avrcp-target:tests",
         "//src/connectivity/bluetooth/profiles/bt-device-id:tests",
