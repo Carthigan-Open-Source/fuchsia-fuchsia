@@ -67,6 +67,7 @@ test_suite(
         "//src/connectivity/network/lib/netfilter:netfilter-tests",
         "//src/connectivity/network/lib/udp_serde:udp_serde-unittests",
         "//src/connectivity/network/lib/udp_serde:udp_serde_c_compilation-unittest",
+        "//src/connectivity/network/net-cli:tests",
         "//src/connectivity/network/netstack3/bench:netstack3-benchmarks-test",
         "//src/connectivity/network/netstack3/core:netstack3-core-test-package",
         "//src/connectivity/network/testing/netemul/sync-manager:tests",
@@ -82,6 +83,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/connectivity/network/dhcpv6/core:core_host_test",
+        "//src/connectivity/network/net-cli:host_tests",
         "//src/connectivity/network/netstack3/core:netstack3-core-host-test",
         "//src/connectivity/network/testing/conformance/expect:expect_test",
         "//src/connectivity/network/testing/conformance/expectation:expectation_test",
