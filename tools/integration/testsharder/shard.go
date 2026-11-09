@@ -569,6 +569,11 @@ func environmentName(env build.Environment) string {
 	if env.Emulator.Name != "" {
 		addToken(env.Emulator.Name)
 	}
+	// Environments with emulator internet access are sharded separately (see
+	// environmentKey), so their names must differ too.
+	if env.Emulator.AllowInternet && !slices.Contains(tokens, "internet") {
+		addToken("internet")
+	}
 
 	return strings.Join(tokens, "-")
 }

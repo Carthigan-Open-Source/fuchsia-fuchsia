@@ -152,6 +152,18 @@ func TestMakeShards(t *testing.T) {
 		},
 		Tags: []string{},
 	}
+	aemuEnv := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "AEMU"},
+		Tags:       []string{},
+	}
+	// aemuInternetEnv only differs from aemuEnv in emulator internet access.
+	aemuInternetEnv := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "AEMU"},
+		Emulator: build.EmulatorInfo{
+			AllowInternet: true,
+		},
+		Tags: []string{},
+	}
 
 	basicOpts := &ShardOptions{
 		Tags:       []string{},
@@ -238,6 +250,32 @@ func TestMakeShards(t *testing.T) {
 		// later in main.go.
 		expected := []*Shard{fuchsiaShard(env5, 1, 2), fuchsiaShard(env6, 3)}
 		assertEqual(t, expected, actual)
+	})
+
+	t.Run("tests requesting emulator internet access are sharded separately", func(t *testing.T) {
+		actual, err := MakeShards(
+			[]build.TestSpec{spec(1, aemuEnv), spec(2, aemuInternetEnv), spec(3, aemuEnv), spec(4, aemuInternetEnv, aemuEnv)},
+			nil,
+			basicOpts,
+			make(map[string]metadata.TestMetadata),
+		)
+		if err != nil {
+			t.Fatalf("MakeShards failed: %s", err)
+		}
+		// Tests that request internet access must never share a shard (and
+		// therefore a Swarming task and emulator) with tests that don't.
+		expected := []*Shard{fuchsiaShard(aemuEnv, 1, 3, 4), fuchsiaShard(aemuInternetEnv, 2, 4)}
+		assertEqual(t, expected, actual)
+		if environmentName(aemuEnv) == environmentName(aemuInternetEnv) {
+			t.Errorf("expected internet and non-internet environments to have different names, both are %q", environmentName(aemuEnv))
+		}
+		// `aemu_internet_env` in //build/testing/environments.gni also sets
+		// the emulator name to "internet", which shouldn't be repeated.
+		gnInternetEnv := aemuInternetEnv
+		gnInternetEnv.Emulator.Name = "internet"
+		if got, want := environmentName(gnInternetEnv), "AEMU-internet"; got != want {
+			t.Errorf("environmentName(%+v) = %q, want %q", gnInternetEnv.Emulator, got, want)
+		}
 	})
 
 	t.Run("metadata is added to tests", func(t *testing.T) {

@@ -189,6 +189,8 @@ host_go_test(
     srcs = [
         "targets/auxiliary_test.go",
         "targets/device_test.go",
+        "targets/emu_net_proxy_adversarial_test.go",
+        "targets/emu_net_proxy_fuzz_test.go",
         "targets/emu_net_proxy_test.go",
         "targets/emulator_test.go",
         "targets/gce_test.go",
