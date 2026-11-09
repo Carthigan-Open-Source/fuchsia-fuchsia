@@ -18,6 +18,7 @@ test_suite(
         "//examples/components/storage:unittest_package_test",
         "//examples/cpp/synchronization_checker:cpp-examples-synchronization-checker-test",
         "//examples/diagnostics/inspect/rust-ergonomic:ergonomic-inspect-tests",
+        "//examples/diagnostics/logs/rust:tests",
         "//examples/fidl/calculator/cpp/client:calculator-client-cpp-parser-unittests",
         "//examples/fidl/calculator/cpp/integration_test:calculator-integration-test-cpp",
         "//examples/rust:rust-examples_test",
