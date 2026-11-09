@@ -347,9 +347,10 @@ impl CoreVerifierLogger for VerifierLoggerAdapter<'_> {
 mod tests {
     use super::*;
     use crate::{
-        ARGUMENT_COUNT, BPF_ADD, BPF_ALU64, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JA, BPF_JEQ, BPF_JMP,
-        BPF_K, BPF_LDDW, BPF_LDX, BPF_MAP_TYPE_ARRAY, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_IDX_VALUE,
-        BPF_ST, BPF_STX, BPF_SUB, BPF_W, BPF_X, DataWidth, MapFlags, VerifierErrorKind,
+        ARGUMENT_COUNT, BPF_ABS, BPF_ADD, BPF_ALU64, BPF_AND, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT,
+        BPF_H, BPF_JA, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_K, BPF_LD, BPF_LDDW, BPF_LDX,
+        BPF_MAP_TYPE_ARRAY, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_IDX_VALUE, BPF_RSH, BPF_ST, BPF_STX,
+        BPF_SUB, BPF_W, BPF_X, DataWidth, MapFlags, VerifierErrorKind,
     };
     use core::cmp::Ordering;
     use ebpf_core::scalar_value::{ScalarValueData, U64Range};
@@ -2184,5 +2185,140 @@ mod tests {
         c_wider.registers[1] = Type::UNKNOWN_SCALAR;
         tc.insert(c_wider, DataDependencies::default());
         assert_eq!(tc.contexts.len(), 1);
+    }
+
+    #[test]
+    fn test_narrow_scalar_load_masks_bounds_and_allows_pointer_addition() {
+        let make_ctx = |buffer_size: u64| {
+            let array_id = new_memory_id();
+            let struct_type = Type::PtrToStruct {
+                id: new_memory_id(),
+                offset: 0.into(),
+                descriptor: Box::new(StructDescriptor {
+                    fields: vec![
+                        FieldDescriptor { offset: 0, field_type: FieldType::Scalar { size: 8 } },
+                        FieldDescriptor {
+                            offset: 8,
+                            field_type: FieldType::MutableScalar { size: 8 },
+                        },
+                    ],
+                }),
+            };
+            CallingContext {
+                args: vec![
+                    Type::PtrToMemory {
+                        id: new_memory_id(),
+                        offset: 0.into(),
+                        buffer_size,
+                        origin: PointerOrigin::KernelReadOnly,
+                    },
+                    struct_type.clone(),
+                    Type::PtrToArray { id: array_id.clone(), offset: 0.into() },
+                    Type::PtrToEndArray { id: array_id },
+                ],
+                packet_type: Some(struct_type),
+                ..Default::default()
+            }
+        };
+
+        // Regression test for tracepoint __data_loc offset addition (b/582666680):
+        // Narrow loads (U8, U16, U32) from PtrToMemory (`r1`), PtrToStruct (`r2` Scalar at +0 and
+        // MutableScalar at +8), and PtrToArray (`r3` bounded against PtrToEndArray `r4`) must
+        // bound `urange.max` to `0xff`, `0xffff`, and `0xffff_ffff` respectively so pointer
+        // addition (`r1 += r5`) and subsequent memory access succeed up to `expected_max + 1`
+        // bytes and fail at `expected_max` bytes.
+        for (src_reg, src_offset) in [(1u8, 0i16), (2, 0), (2, 8), (3, 0)] {
+            for (size_flag, rsh_bits, expected_max) in
+                [(BPF_B, 0, 0xffu64), (BPF_H, 0, 0xffffu64), (BPF_W, 16, 0xffffu64)]
+            {
+                let mut body = vec![EbpfInstruction::new(
+                    BPF_LDX | BPF_MEM | size_flag,
+                    5,
+                    src_reg,
+                    src_offset,
+                    0,
+                )];
+                if rsh_bits > 0 {
+                    body.push(EbpfInstruction::new(BPF_ALU64 | BPF_RSH | BPF_K, 5, 0, 0, rsh_bits));
+                }
+                body.extend([
+                    EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_X, 1, 5, 0, 0),
+                    EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_B, 0, 1, 0, 0),
+                    EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ]);
+
+                let mut program = Vec::new();
+                if src_reg == 3 {
+                    let jump_to_exit = (body.len() - 1) as i16;
+                    program.extend([
+                        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 5, 3, 0, 0),
+                        EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 5, 0, 0, 8),
+                        EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 5, 4, jump_to_exit, 0),
+                    ]);
+                }
+                program.extend(body);
+                let oob_pc = program.len() - 2;
+
+                assert!(
+                    verify_program(
+                        program.clone(),
+                        make_ctx(expected_max + 1),
+                        &mut NullVerifierLogger
+                    )
+                    .is_ok()
+                );
+                assert_eq!(
+                    verify_program(program, make_ctx(expected_max), &mut NullVerifierLogger).err(),
+                    Some(VerifierError {
+                        kind: VerifierErrorKind::OutOfBoundsMemoryAccess,
+                        pc: Some(oob_pc),
+                    })
+                );
+            }
+
+            // A full 64-bit load (`BPF_DW`) leaves `urange.max == u64::MAX`, so adding it to `r1`
+            // fails with `PointerOffsetOverflow`.
+            let mut u64_load_program = Vec::new();
+            if src_reg == 3 {
+                u64_load_program.extend([
+                    EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                    EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 5, 3, 0, 0),
+                    EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 5, 0, 0, 8),
+                    EbpfInstruction::new(BPF_JMP | BPF_JGT | BPF_X, 5, 4, 3, 0),
+                ]);
+            }
+            let overflow_pc = u64_load_program.len() + 1;
+            u64_load_program.extend([
+                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 5, src_reg, src_offset, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_X, 1, 5, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ]);
+            assert_eq!(
+                verify_program(u64_load_program, make_ctx(64), &mut NullVerifierLogger).err(),
+                Some(VerifierError {
+                    kind: VerifierErrorKind::PointerOffsetOverflow,
+                    pc: Some(overflow_pc),
+                })
+            );
+        }
+
+        // Legacy packet loads (`BPF_LD | BPF_ABS | BPF_B`) leave `r0` as `Type::UNKNOWN_SCALAR`,
+        // so masking `r0` with `0x1ffff` yields bounds `[0, 131071]` rather than `[0, 255]`, and
+        // indexing into a 64 KiB `PtrToMemory` fails with `OutOfBoundsMemoryAccess`.
+        let packet_load_program = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 2, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 7, 1, 0, 0),
+            EbpfInstruction::new(BPF_LD | BPF_ABS | BPF_B, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_ALU64 | BPF_AND | BPF_K, 0, 0, 0, 0x1ffff),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_X, 7, 0, 0, 0),
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_B, 0, 7, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_program(packet_load_program, make_ctx(65536), &mut NullVerifierLogger).err(),
+            Some(VerifierError { kind: VerifierErrorKind::OutOfBoundsMemoryAccess, pc: Some(5) })
+        );
     }
 }

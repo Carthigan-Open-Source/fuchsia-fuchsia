@@ -1402,6 +1402,12 @@ impl Type {
         if width == DataWidth::U64 { u64::MAX } else { 1u64.wrapping_shl(width.bits() as u32) - 1 }
     }
 
+    /// Return an unknown written scalar constrained to `width`.
+    fn unknown_written_scalar(width: DataWidth) -> Self {
+        let mask = Self::mask(width);
+        Self::ScalarValue(ScalarValueData::new(0, mask, 0, U64Range::new(0, mask)))
+    }
+
     /// Return the underlying `ScalarValueData` if `self` is a scalar with all bytes initialized.
     fn written_scalar(&self) -> Option<ScalarValueData> {
         match self {
@@ -3794,7 +3800,7 @@ impl ComputationContext {
                     field.offset,
                     field.width.bytes(),
                 ) {
-                    Ok(()) => (Type::UNKNOWN_SCALAR, None),
+                    Ok(()) => (Type::unknown_written_scalar(field.width), None),
                     Err(err) => return Err(err),
                 }
             }
@@ -3804,7 +3810,7 @@ impl ComputationContext {
                 };
                 let (return_type, is_32_bit_ptr_load) = match &field_desc.field_type {
                     FieldType::Scalar { .. } | FieldType::MutableScalar { .. } => {
-                        (Type::UNKNOWN_SCALAR, false)
+                        (Type::unknown_written_scalar(field.width), false)
                     }
                     FieldType::PtrToArray { id: array_id, is_32_bit } => (
                         Type::PtrToArray {
@@ -3854,7 +3860,7 @@ impl ComputationContext {
             Type::PtrToArray { ref id, offset } => {
                 let bound = self.array_bounds.get_or_zero(id);
                 match self.check_memory_access(offset, bound, field.offset, field.width.bytes()) {
-                    Ok(()) => (Type::UNKNOWN_SCALAR, None),
+                    Ok(()) => (Type::unknown_written_scalar(field.width), None),
                     Err(err) => return Err(err),
                 }
             }

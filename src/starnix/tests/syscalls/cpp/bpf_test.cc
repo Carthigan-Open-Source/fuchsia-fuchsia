@@ -1553,6 +1553,235 @@ TEST_F(BpfTestBase, PointerLeakByEnd) {
   EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
 }
 
+TEST_F(BpfTestBase, NarrowScalarLoadMasksBounds) {
+  constexpr uint32_t kMapValueSize = 65536;
+  fbl::unique_fd array_map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(uint32_t), kMapValueSize, 1);
+  ASSERT_TRUE(array_map.is_valid());
+
+  // Narrow loads (u8, u16, u32) from PtrToMemory (a 64 KiB map value) must constrain the
+  // destination register's upper bound to the load width so it can index into the map value
+  // without an explicit bounds-check branch (including unshifted 16-bit loads as emitted for
+  // tracepoint __data_loc offset addition, b/582666680).
+  bpf_insn mem_narrow_prog[] = {
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +14
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 14,
+          .imm = 0,
+      },
+      // r6 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(6, 0),
+      // u8 load: r2 in [0, 255]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      // Unshifted u16 load: r2 in [0, 65535]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_H,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      // u32 load shifted right by 16: r2 in [0, 65535]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_W,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_RSH | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 16,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd mem_prog_fd =
+      LoadProgram(mem_narrow_prog, std::size(mem_narrow_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_TRUE(mem_prog_fd.is_valid());
+
+  // Narrow loads from PtrToStruct (__sk_buff.len u32 load) must likewise constrain the loaded
+  // scalar's bounds.
+  bpf_insn struct_narrow_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +5
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 5,
+          .imm = 0,
+      },
+      // r7 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(7, 0),
+      // r2 = *(uint32_t*)(r6 + offsetof(__sk_buff, len))
+      BPF_LOAD_OFFSET(2, 6, static_cast<int16_t>(offsetof(__sk_buff, len))),
+      // r2 >>= 16 (bounds [0, 0xffffffff] -> [0, 65535])
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_RSH | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 16,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd struct_prog_fd = LoadProgram(struct_narrow_prog, std::size(struct_narrow_prog),
+                                              BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_TRUE(struct_prog_fd.is_valid());
+
+  // Legacy packet loads (BPF_LD | BPF_ABS | BPF_B) leave r0 as an unbounded scalar on both Linux
+  // and Starnix because runtime SKF_AD_* loads do not mask the return value to the instruction
+  // width. Masking r0 with 0x1ffff keeps the pointer offset within the 1 << 29 pointer-arithmetic
+  // limit (avoiding EINVAL on r7 += r0) while exceeding the 64 KiB map value size unless the u8
+  // packet load had constrained r0 to [0, 255], so dereferencing r7 must be rejected with EACCES.
+  bpf_insn packet_narrow_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +5
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 5,
+          .imm = 0,
+      },
+      // r7 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(7, 0),
+      // r0 = *(uint8_t*)skb[0] (unbounded scalar)
+      bpf_insn{
+          .code = BPF_LD | BPF_ABS | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      // r0 &= 0x1ffff (bounds [0, 131071] if r0 was unbounded, or [0, 255] if masked to u8)
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_AND | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0x1ffff,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd pkt_prog_fd = TryLoadProgram(packet_narrow_prog, std::size(packet_narrow_prog),
+                                              BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(pkt_prog_fd.get(), SyscallFailsWithErrno(EACCES));
+}
+
 class BpfMapCapabilityTest
     : public BpfTestBase,
       public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool>> {
