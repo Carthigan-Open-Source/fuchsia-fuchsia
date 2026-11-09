@@ -3071,8 +3071,8 @@ impl MemoryManagerState {
         context: &MappingContext,
     ) -> Result<&'a mut [u8], Errno> {
         let read_bytes = self.read_memory_partial(addr, bytes, context)?;
-        let max_len = memchr::memchr(b'\0', read_bytes)
-            .map_or_else(|| read_bytes.len(), |null_index| null_index + 1);
+        let max_len =
+            memchr::memchr(b'\0', read_bytes).map_or(read_bytes.len(), |null_index| null_index + 1);
         Ok(&mut read_bytes[..max_len])
     }
 
