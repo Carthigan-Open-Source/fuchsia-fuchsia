@@ -604,7 +604,7 @@ zx_status_t IntelDsp::Boot() {
   if (!IsCoreEnabled(ADSP_REG_ADSPCS_CORE0_MASK)) {
     LOG(ERROR, "Failed to start core 0");
     ResetCore(ADSP_REG_ADSPCS_CORE0_MASK);
-    return st;
+    return ZX_ERR_INTERNAL;
   }
 
   LOG(DEBUG, "DSP core 0 booted!");
@@ -722,7 +722,7 @@ zx_status_t IntelDsp::LoadFirmware() {
   // Now check whether we received the FW Ready IPC. Receiving this IPC indicates the
   // IPC system is ready. Both FW_STATUS = ADSP_FW_STATUS_STATE_ENTER_BASE_FW and
   // receiving the IPC are required for the DSP to be operational.
-  sync_completion_wait(&firmware_ready_, INTEL_ADSP_BASE_FW_INIT_TIMEOUT_NSEC);
+  st = sync_completion_wait(&firmware_ready_, INTEL_ADSP_BASE_FW_INIT_TIMEOUT_NSEC);
   if (st != ZX_OK) {
     LOG(ERROR, "Error waiting for FW Ready IPC (err %d, fw_status = 0x%08x)", st,
         REG_RD(&fw_regs()->fw_status));
