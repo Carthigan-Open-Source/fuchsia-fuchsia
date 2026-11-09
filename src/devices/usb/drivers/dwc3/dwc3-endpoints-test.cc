@@ -20,18 +20,14 @@ namespace fdci = fuchsia_hardware_usb_dci;
 namespace frequest = fuchsia_hardware_usb_request;
 
 namespace {
-void AssertZlpUnchainedControlBits(const std::vector<dwc3_trb_t>& trbs, bool enqueue_many) {
+void AssertZlpChainedControlBits(const std::vector<dwc3_trb_t>& trbs, bool enqueue_many) {
   ASSERT_GE(trbs.size(), 2u);
-  // First TRB must exactly match normal and hardware-owned (unchained). Due to deadlock prevention,
-  // it must now also have IOC.
-  uint32_t expected = TRB_TRBCTL_NORMAL | TRB_IOC | TRB_HWO;
+  // First TRB is chained into the trailing ZLP TRB without IOC or LST.
+  uint32_t expected = TRB_TRBCTL_NORMAL | TRB_CHN | TRB_HWO;
   EXPECT_EQ(trbs[0].control, expected);
 
-  // Ongoing transfers do not use TRB_LST
-  uint32_t expected_control = TRB_TRBCTL_NORMAL | TRB_IOC | TRB_HWO;
-  if (!enqueue_many) {
-    expected_control |= TRB_LST;
-  }
+  // Trailing ZLP TRB terminates the chain with IOC (and LST in single-transfer mode).
+  uint32_t expected_control = TRB_TRBCTL_NORMAL | TRB_IOC | TRB_HWO | (enqueue_many ? 0u : TRB_LST);
   EXPECT_EQ(trbs[1].control, expected_control);
   EXPECT_EQ(TRB_BUFSIZ(trbs[1].status), 0u);
 }
@@ -794,7 +790,7 @@ TEST_P(Dwc3EndpointsTest, InputEndpointZlpComplete) {
     EXPECT_EQ(uep.fifo.GetActiveCount(), 2u);
     const auto& trbs = uep.fifo.Read(2);
 
-    AssertZlpUnchainedControlBits(trbs, enqueue_many);
+    AssertZlpChainedControlBits(trbs, enqueue_many);
   });
 
   // Trigger started event to initialize rsrc_id.
@@ -803,22 +799,7 @@ TEST_P(Dwc3EndpointsTest, InputEndpointZlpComplete) {
       enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle;
   WaitForState(ep_num, expected_state);
 
-  // Complete first TRB (data TRB).
-  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
-  dut_.runtime().RunUntilIdle();
-
-  // The request should NOT be completed yet, because the ZLP TRB is still
-  // pending.
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto& uep = GetUserEndpoint(drv, ep_num);
-    EXPECT_EQ(uep.fifo.GetActiveCount(), 1u);
-    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
-  });
-
-  // Verify that no completions are received.
-  EXPECT_EQ(event_handler_.completion_count(), 0u);
-
-  // Complete the second TRB (ZLP TRB).
+  // Complete the chained 2-TRB transfer (data TRB + ZLP TRB) in a single event.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     if (enqueue_many) {
       TriggerEpTransferInProgress(drv, ep_num);
@@ -833,6 +814,11 @@ TEST_P(Dwc3EndpointsTest, InputEndpointZlpComplete) {
   } else {
     WaitForState(ep_num, TransferState::kIdle);
   }
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+  });
 
   // Verify that the completion is received.
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
@@ -897,19 +883,17 @@ TEST_F(Dwc3EndpointsTestBase, RingBufferWraparoundZlp) {
     const auto& trbs = uep.fifo.Read(2);
 
     // Note: RingBufferWraparoundZlp is only ever executed with enqueue_many == true
-    AssertZlpUnchainedControlBits(trbs, true);
+    AssertZlpChainedControlBits(trbs, true);
     initial_read = uep.fifo.current_read();
 
-    // Complete first (data) TRB to advance read_ across the Link TRB boundary to slot 0.
+    // A single event retires both chained TRBs (data at slot 254 and ZLP at slot 0) across the
+    // Link TRB at slot 255.
     TriggerEpTransferInProgress(drv, ep_num);
     const auto* wrapped_read = uep.fifo.current_read();
 
-    // Distance should not be linear, proving it wrapped.
+    // Distance should not be linear, proving it wrapped past slot 0 to slot 1.
     EXPECT_LT(wrapped_read, initial_read);
-    EXPECT_EQ(uep.fifo.GetActiveCount(), 1u);
-
-    // Complete second (ZLP) TRB so all queued TRBs are retired cleanly.
-    TriggerEpTransferInProgress(drv, ep_num);
+    EXPECT_EQ(uep.fifo.ReadOffset(), 1u);
     EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
   });
   WaitForActiveCount(ep_num, 0u);
@@ -949,7 +933,7 @@ TEST_P(Dwc3EndpointsTest, InputEndpointMultiPacketZlpComplete) {
 
     EXPECT_EQ(TRB_BUFSIZ(trbs[0].status), 4096UL);
     EXPECT_EQ(TRB_BUFSIZ(trbs[1].status), 0UL);
-    AssertZlpUnchainedControlBits(trbs, enqueue_many);
+    AssertZlpChainedControlBits(trbs, enqueue_many);
   });
 
   // Trigger started event to initialize rsrc_id.
@@ -958,17 +942,7 @@ TEST_P(Dwc3EndpointsTest, InputEndpointMultiPacketZlpComplete) {
       enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle;
   WaitForState(ep_num, expected_state);
 
-  // Complete data TRB.
-  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
-  dut_.runtime().RunUntilIdle();
-
-  // Request pending completion of ZLP TRB.
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto& uep = GetUserEndpoint(drv, ep_num);
-    EXPECT_EQ(uep.fifo.GetActiveCount(), 1u);
-  });
-
-  // Complete ZLP TRB.
+  // Complete both chained TRBs (data + ZLP) in a single event.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     if (enqueue_many) {
       TriggerEpTransferInProgress(drv, ep_num);
@@ -982,6 +956,11 @@ TEST_P(Dwc3EndpointsTest, InputEndpointMultiPacketZlpComplete) {
   } else {
     WaitForState(ep_num, TransferState::kIdle);
   }
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+  });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
@@ -1947,8 +1926,8 @@ TEST_P(Dwc3EndpointsTest, SingleTransfer_ActiveQueueDrainThenRequeue) {
 }
 
 // Tests that a 64-byte transfer on a 64-byte max-packet Interrupt IN endpoint with short_bit set
-// correctly enqueues and completes 2 TRBs (data TRB via TransferInProgress + ZLP TRB via
-// TransferComplete).
+// enqueues a chained 2-TRB transfer (data TRB with TRB_CHN + ZLP TRB with TRB_IOC | TRB_LST) and
+// completes both TRBs on a single TransferComplete event.
 TEST_P(Dwc3EndpointsTest, InterruptIn_ZlpTwoTrbCompletion) {
   TriggerConnection();
 
@@ -1966,10 +1945,11 @@ TEST_P(Dwc3EndpointsTest, InterruptIn_ZlpTwoTrbCompletion) {
   QueueRequest(1, 0, 64, fdescriptor::EndpointType::kInterrupt, /*short_bit=*/true);
   WaitForState(ep_num, TransferState::kStartingSingle);
 
-  // Verify that 2 TRBs (data TRB + ZLP TRB) were queued in the FIFO.
+  // Verify that 2 chained TRBs (data TRB + ZLP TRB) were queued in the FIFO.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.fifo.GetActiveCount(), 2u);
+    AssertZlpChainedControlBits(uep.fifo.Read(2), /*enqueue_many=*/false);
     ASSERT_EQ(uep.server->active_reqs.size(), 1u);
     EXPECT_EQ(uep.server->active_reqs.front().total_trbs, 2u);
   });
@@ -1977,22 +1957,16 @@ TEST_P(Dwc3EndpointsTest, InterruptIn_ZlpTwoTrbCompletion) {
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
   WaitForState(ep_num, TransferState::kActiveSingle);
 
-  // Complete intermediate data TRB via TransferInProgress.
-  // Request should not complete yet and state remains kActiveSingle because ZLP TRB is pending.
-  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
-  dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(event_handler_.completion_count(), 0u);
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto& uep = GetUserEndpoint(drv, ep_num);
-    EXPECT_EQ(uep.ep.transfer_state, TransferState::kActiveSingle);
-    ASSERT_EQ(uep.server->active_reqs.size(), 1u);
-    EXPECT_EQ(uep.server->active_reqs.front().completed_trbs, 1u);
-    EXPECT_EQ(uep.server->active_reqs.front().completed_bytes, 64u);
-  });
-
-  // Complete terminal ZLP TRB via TransferComplete.
+  // Interrupt endpoints use single-transfer mode without DEPCFG_XFER_IN_PROGRESS_EN; a single
+  // TransferComplete event retires both chained TRBs.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferComplete(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+  });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1u);
@@ -3093,23 +3067,27 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherWithZlp) {
     ASSERT_EQ(trbs.size(), 3u);
 
     // TRB 0: first data chunk (chained).
-    EXPECT_TRUE(trbs[0].control & TRB_HWO);
-    EXPECT_TRUE(trbs[0].control & TRB_CHN);
-    EXPECT_FALSE(trbs[0].control & TRB_IOC);
+    EXPECT_NE(trbs[0].control & TRB_HWO, 0u);
+    EXPECT_NE(trbs[0].control & TRB_CHN, 0u);
+    EXPECT_EQ(trbs[0].control & TRB_IOC, 0u);
+    EXPECT_EQ(trbs[0].control & TRB_LST, 0u);
     EXPECT_EQ(TRB_BUFSIZ(trbs[0].status), 256u);
 
-    // TRB 1: terminal data chunk (unchained before ZLP, with IOC).
-    EXPECT_TRUE(trbs[1].control & TRB_HWO);
-    EXPECT_FALSE(trbs[1].control & TRB_CHN);
-    EXPECT_TRUE(trbs[1].control & TRB_IOC);
+    // TRB 1: second data chunk (chained into trailing ZLP TRB).
+    EXPECT_NE(trbs[1].control & TRB_HWO, 0u);
+    EXPECT_NE(trbs[1].control & TRB_CHN, 0u);
+    EXPECT_EQ(trbs[1].control & TRB_IOC, 0u);
+    EXPECT_EQ(trbs[1].control & TRB_LST, 0u);
     EXPECT_EQ(TRB_BUFSIZ(trbs[1].status), 256u);
 
-    // TRB 2: ZLP (zero length, with IOC).
-    EXPECT_TRUE(trbs[2].control & TRB_HWO);
-    EXPECT_FALSE(trbs[2].control & TRB_CHN);
-    EXPECT_TRUE(trbs[2].control & TRB_IOC);
-    if (!enqueue_many) {
-      EXPECT_TRUE(trbs[2].control & TRB_LST);
+    // TRB 2: ZLP (zero length, unchained, with IOC and LST iff !enqueue_many).
+    EXPECT_NE(trbs[2].control & TRB_HWO, 0u);
+    EXPECT_EQ(trbs[2].control & TRB_CHN, 0u);
+    EXPECT_NE(trbs[2].control & TRB_IOC, 0u);
+    if (enqueue_many) {
+      EXPECT_EQ(trbs[2].control & TRB_LST, 0u);
+    } else {
+      EXPECT_NE(trbs[2].control & TRB_LST, 0u);
     }
     EXPECT_EQ(TRB_BUFSIZ(trbs[2].status), 0u);
   });
@@ -3119,17 +3097,7 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherWithZlp) {
       enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle;
   WaitForState(ep_num, expected_active_state);
 
-  // Complete the chained data TD (TRB 0 + TRB 1).
-  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
-  dut_.runtime().RunUntilIdle();
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
-    EXPECT_EQ(uep.fifo.GetActiveCount(), 1u);
-    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
-  });
-  EXPECT_EQ(event_handler_.completion_count(), 0u);
-
-  // Complete TRB 2 (ZLP).
+  // Complete all 3 chained TRBs (TRB 0 + TRB 1 + ZLP TRB 2) in a single event.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     if (enqueue_many) {
       TriggerEpTransferInProgress(drv, ep_num);
@@ -3143,6 +3111,11 @@ TEST_P(Dwc3EndpointsTest, ScatterGatherWithZlp) {
   } else {
     WaitForState(ep_num, TransferState::kIdle);
   }
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+  });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
@@ -6109,9 +6082,9 @@ TEST_F(Dwc3EndpointsTestBase, SingleTransferInZlpReclaimsBothTrbsOnSingleTransfe
   dut_.runtime().RunUntilIdle();
 
   // Queue a 512-byte IN request with short_bit=true in single-transfer mode:
-  // trbs[0] is the data TRB (TRB_IOC | TRB_HWO, no TRB_LST) and trbs[1] is the ZLP TRB
-  // (TRB_IOC | TRB_LST | TRB_HWO). Because single-transfer mode does not enable
-  // DEPCFG_XFER_IN_PROGRESS_EN, hardware only emits a single DEPEVT_XFER_COMPLETE at TRB_LST.
+  // trbs[0] is the data TRB (TRB_CHN | TRB_HWO, no TRB_IOC or TRB_LST) and trbs[1] is the ZLP TRB
+  // (TRB_IOC | TRB_LST | TRB_HWO). Hardware executes the chained pair and emits a single
+  // DEPEVT_XFER_COMPLETE at TRB_LST.
   QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk, /*short_bit=*/true);
   WaitForState(ep_num, TransferState::kStartingSingle);
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
@@ -6121,8 +6094,11 @@ TEST_F(Dwc3EndpointsTestBase, SingleTransferInZlpReclaimsBothTrbsOnSingleTransfe
     auto& uep = GetUserEndpoint(drv, ep_num);
     ASSERT_EQ(uep.fifo.GetActiveCount(), 2u);
     dwc3_trb_t* trbs = uep.fifo.current_read();
-    EXPECT_NE(trbs[0].control & TRB_IOC, 0u);
+    EXPECT_NE(trbs[0].control & TRB_CHN, 0u);
+    EXPECT_EQ(trbs[0].control & TRB_IOC, 0u);
     EXPECT_EQ(trbs[0].control & TRB_LST, 0u);
+    EXPECT_EQ(trbs[1].control & TRB_CHN, 0u);
+    EXPECT_NE(trbs[1].control & TRB_IOC, 0u);
     EXPECT_NE(trbs[1].control & TRB_LST, 0u);
 
     // Hardware completes both the data TRB and the ZLP TRB and emits a single DEPEVT_XFER_COMPLETE.
@@ -6162,8 +6138,9 @@ TEST_F(Dwc3EndpointsTestBase, OngoingInZlpRequestCompletesOneRequestPerEvent) {
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
   dut_.runtime().RunUntilIdle();
 
-  // Queue two 512-byte IN requests that each need a ZLP. In ongoing mode each request is a data
-  // TRB (TRB_IOC) followed by a ZLP TRB (TRB_IOC), so each request raises two events.
+  // (a) Normal chained hardware progress: queue two 512-byte IN requests that each need a ZLP. In
+  // ongoing mode each request is a chained data TRB (TRB_CHN, no TRB_IOC) followed by an unchained
+  // ZLP TRB (TRB_IOC), so each request raises a single DEPEVT_XFER_IN_PROGRESS event.
   QueueRequests(2, 1, 0, 512, fdescriptor::EndpointType::kBulk, /*short_bit=*/true);
   WaitForState(ep_num, TransferState::kStartingOngoing);
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
@@ -6174,13 +6151,52 @@ TEST_F(Dwc3EndpointsTestBase, OngoingInZlpRequestCompletesOneRequestPerEvent) {
     auto& uep = GetUserEndpoint(drv, ep_num);
     ASSERT_EQ(uep.fifo.GetActiveCount(), 4u);
     dwc3_trb_t* trbs = uep.fifo.current_read();
-    for (size_t i = 0; i < 4; i++) {
-      EXPECT_NE(trbs[i].control & TRB_IOC, 0u);
-      EXPECT_EQ(trbs[i].control & TRB_LST, 0u);
+    for (size_t idx : {0u, 2u}) {
+      EXPECT_NE(trbs[idx].control & TRB_CHN, 0u);
+      EXPECT_EQ(trbs[idx].control & TRB_IOC, 0u);
+      EXPECT_EQ(trbs[idx].control & TRB_LST, 0u);
+    }
+    for (size_t idx : {1u, 3u}) {
+      EXPECT_EQ(trbs[idx].control & TRB_CHN, 0u);
+      EXPECT_NE(trbs[idx].control & TRB_IOC, 0u);
+      EXPECT_EQ(trbs[idx].control & TRB_LST, 0u);
     }
 
-    // Only Request 1's data TRB is done; its ZLP TRB is still owned by hardware. The data TD's
-    // event must not complete Request 1.
+    // Event 1 clears TRB_HWO on Request 1's chained trbs[0..1] only.
+    TriggerEpTransferInProgress(drv, ep_num);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 2u);
+  });
+
+  std::vector<CompletionResult> req1_completion = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(req1_completion.size(), 1UL);
+  EXPECT_OK(req1_completion[0].status);
+  EXPECT_EQ(req1_completion[0].transfer_size, 512UL);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    // Event 2 clears TRB_HWO on Request 2's chained trbs[2..3].
+    TriggerEpTransferInProgress(drv, ep_num);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+  });
+
+  std::vector<CompletionResult> req2_completion = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(req2_completion.size(), 1UL);
+  EXPECT_OK(req2_completion[0].status);
+  EXPECT_EQ(req2_completion[0].transfer_size, 512UL);
+
+  // (b) Coalesced DMA progress: queue two more 512-byte IN+ZLP requests.
+  QueueRequests(2, 1, 0, 512, fdescriptor::EndpointType::kBulk, /*short_bit=*/true);
+  WaitForActiveCount(ep_num, 2u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    ASSERT_EQ(uep.fifo.GetActiveCount(), 4u);
+    dwc3_trb_t* trbs = uep.fifo.current_read();
+
+    // If only trbs[0] has TRB_HWO cleared while trbs[1] (ZLP) is still owned by hardware, a
+    // spurious transfer-in-progress event must not complete Request 1 prematurely.
     trbs[0].status = TRB_BUFSIZ(0);
     trbs[0].control &= ~TRB_HWO;
     dwc3_trb_t* trb0 = &trbs[0];
@@ -6188,10 +6204,18 @@ TEST_F(Dwc3EndpointsTestBase, OngoingInZlpRequestCompletesOneRequestPerEvent) {
     Dwc3TestHelper::HandleEpTransferInProgressEvent(drv, ep_num);
     EXPECT_EQ(uep.server->active_reqs.size(), 2u);
     EXPECT_EQ(uep.fifo.GetActiveCount(), 3u);
+  });
+  dut_.runtime().RunUntilIdle();
+  EXPECT_EQ(event_handler_.completion_count(), 0u);
 
-    // Hardware now finishes the rest of both requests before the next event is handled. The
-    // next event must complete only Request 1.
-    for (size_t i = 1; i < 4; i++) {
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    dwc3_trb_t* trbs = uep.fifo.current_read();
+    ASSERT_EQ(uep.fifo.GetActiveCount(), 3u);
+
+    // Hardware finishes the remaining ZLP TRB of Request 1 and both TRBs of Request 2 before the
+    // IRQ is serviced. Event #1 must complete only Request 1.
+    for (size_t i = 0; i < 3; i++) {
       trbs[i].status = TRB_BUFSIZ(0);
       trbs[i].control &= ~TRB_HWO;
       dwc3_trb_t* trb = &trbs[i];
@@ -6201,22 +6225,18 @@ TEST_F(Dwc3EndpointsTestBase, OngoingInZlpRequestCompletesOneRequestPerEvent) {
     EXPECT_EQ(uep.server->active_reqs.size(), 1u);
     EXPECT_EQ(uep.fifo.GetActiveCount(), 2u);
 
-    // The following event completes Request 2.
+    // Event #2 completes Request 2.
     Dwc3TestHelper::HandleEpTransferInProgressEvent(drv, ep_num);
     EXPECT_TRUE(uep.server->active_reqs.empty());
     EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
-
-    // Request 2's remaining events find nothing left to complete.
-    Dwc3TestHelper::HandleEpTransferInProgressEvent(drv, ep_num);
-    EXPECT_TRUE(uep.server->active_reqs.empty());
   });
 
-  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
-  ASSERT_EQ(completions.size(), 2UL);
-  EXPECT_OK(completions[0].status);
-  EXPECT_EQ(completions[0].transfer_size, 512UL);
-  EXPECT_OK(completions[1].status);
-  EXPECT_EQ(completions[1].transfer_size, 512UL);
+  std::vector<CompletionResult> coalesced_completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(coalesced_completions.size(), 2UL);
+  EXPECT_OK(coalesced_completions[0].status);
+  EXPECT_EQ(coalesced_completions[0].transfer_size, 512UL);
+  EXPECT_OK(coalesced_completions[1].status);
+  EXPECT_EQ(coalesced_completions[1].transfer_size, 512UL);
 }
 
 TEST_F(Dwc3EndpointsTestBase, DisableEndpointCoalescesActiveAndQueuedCompletions) {

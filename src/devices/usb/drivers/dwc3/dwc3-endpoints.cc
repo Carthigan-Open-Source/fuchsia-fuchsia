@@ -369,11 +369,14 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
       if (uep.ep.IsOutput() && !is_single) {
         control |= TRB_CSP;
       }
-      if (trb_idx + 1 < data_trbs) {
+      if (trb_idx + 1 < total_trbs) {
         control |= TRB_CHN;
       } else {
+        // When needs_zlp is true, total_trbs == data_trbs + 1, so all data TRBs
+        // take the TRB_CHN branch above and TRB_IOC/TRB_LST are set on zlp_trb.
+        ZX_DEBUG_ASSERT(!needs_zlp);
         control |= TRB_IOC;
-        if (is_single && !needs_zlp) {
+        if (is_single) {
           control |= TRB_LST;
         }
       }
@@ -386,9 +389,11 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
   // seem to work, so we just enqueue an actual zero length transfer as a second
   // TRB.
   //
-  // Because the data TRB and ZLP TRB are submitted as separate, unchained
-  // Transfer Descriptors (TDs), both must have TRB_IOC set so the driver
-  // receives completion events to finish the request.
+  // When `needs_zlp` is true, the preceding data TRB(s) set `TRB_CHN` without
+  // `TRB_IOC`, chaining into this trailing zero-length TRB so the controller
+  // transmits the data packet(s) plus terminating ZLP and raises a single
+  // completion event on the trailing TRB (`TRB_IOC`, plus `TRB_LST` in
+  // single-transfer mode).
   if (data_trbs == 0 || needs_zlp) {
     dwc3_trb_t* zlp_trb = uep.fifo.AdvanceWrite(0);
     zlp_trb->ptr_low = 0;
@@ -591,16 +596,13 @@ void Dwc3::UserEpCompleteTransfers(UserEndpoint& uep) {
                                 /*send_now=*/false);
     uep.server->active_reqs.pop();
 
-    // Complete at most one request per transfer event. Every request ends in a
-    // TRB_IOC TRB, and an IN request that needs a ZLP has a second TRB_IOC on the
-    // trailing ZLP TRB, so each request raises at least one event. Stopping after
-    // one request prevents racing ahead into a subsequent multi-TRB Bulk OUT
-    // request whose first TRB has TRB_HWO=0 due to a short packet while the
-    // controller is still skipping the rest of its chained TRBs without clearing
-    // their TRB_HWO bit. An extra event from an IN ZLP may complete the next IN
-    // request early, which is harmless because IN requests never skip TRBs.
-    // TODO(https://fxbug.dev/579572059): Make IN+ZLP raise a single event and
-    // drop this caveat.
+    // Complete at most one request per transfer event. Every request sets TRB_IOC
+    // only on its final TRB (including the chained trailing ZLP TRB for IN
+    // requests that need a ZLP), so each request raises a single transfer event.
+    // Stopping after one request prevents racing ahead into a subsequent
+    // multi-TRB Bulk OUT request whose first TRB has TRB_HWO=0 due to a short
+    // packet while the controller is still skipping the rest of its chained TRBs
+    // without clearing their TRB_HWO bit.
     break;
   }
 }
