@@ -263,6 +263,12 @@ generated_file("gn_build_variables_for_bazel") {
       type = "path"
       location = declaration
     },
+    {
+      name = "rust_bindgen_prefix"
+      value = rust_bindgen_prefix
+      type = "path"
+      location = declaration
+    },
   ]
 
   # LINT.ThenChange(//build/rust/config.gni)

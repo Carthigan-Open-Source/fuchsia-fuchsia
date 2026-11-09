@@ -410,6 +410,21 @@ build_config = struct(
 
     exported_files_list = ["host_prebuilts/{}".format(tool) for tool in prebuilt_host_tools + prebuilt_bin_host_tools]
 
+    # In case users set a custom rust_bindgen prefix in GN, respect that config.
+    if "rust_bindgen_prefix" in gn_args:
+        rust_bindgen_prefix = gn_args["rust_bindgen_prefix"]
+
+        # GN rust_bindgen_prefix can be GN labels, which are relative to workspace root.
+        if rust_bindgen_prefix.startswith("//"):
+            rust_bindgen_prefix = "{}/{}".format(repo_ctx.workspace_root, rust_bindgen_prefix[2:])
+
+        # GN rust_bindgen_prefix points to the directory containing the bindgen binary.
+        repo_ctx.symlink(
+            repo_ctx.path("{}/bindgen".format(rust_bindgen_prefix)),
+            "host_prebuilts/bindgen",
+        )
+        exported_files_list.append("host_prebuilts/bindgen")
+
     # Create a symlink to the Fuchsia prebuilt python3 binary (unlike host_prebuilts/python3
     # which points to a directory). This avoids the heavy machinery associated with py_binary()
     # such as toolchain resolution and middle-man scripts, but is only usable from
