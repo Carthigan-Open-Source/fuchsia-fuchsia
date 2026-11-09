@@ -17,14 +17,15 @@ namespace memory_sampler {
 //
 // Most deallocations in a sampled process were never sampled on allocation.
 // To avoid acquiring a global mutex on every unsampled `free()`, this table
-// stores sampled addresses in a fixed-size lock-free 8-way set-associative
-// table (64 buckets * 8 ways * 8B = 4 KiB), where each 8-way bucket fits in a
-// single 64-byte cache line.
+// stores sampled addresses in a fixed-size lock-free set-associative table
+// (`sizeof(uintptr_t) * kWaysPerBucket * kNumBuckets`), where each
+// `kWaysPerBucket`-way bucket fits in a single 64-byte cache line.
 //
-// If a bucket fills beyond 8 concurrent live sampled allocations, additional
-// addresses spill into a mutex-guarded overflow set. An atomic counter tracks
-// the number of overflow entries so unsampled deallocations that miss their
-// bucket can skip acquiring the mutex whenever the overflow set is empty.
+// If a bucket fills beyond `kWaysPerBucket` concurrent live sampled
+// allocations, additional addresses spill into a mutex-guarded overflow set.
+// Per-bucket atomic counters track the number of overflow entries per bucket
+// so unsampled deallocations that miss their bucket can skip acquiring the
+// mutex whenever that specific bucket has no overflow entries.
 class AllocationTable {
  public:
   AllocationTable() = default;
@@ -49,7 +50,7 @@ class AllocationTable {
  private:
   friend struct AllocationTableTestPeer;
 
-  static constexpr size_t kNumBuckets = 64;
+  static constexpr size_t kNumBuckets = 128;
   static constexpr size_t kWaysPerBucket = 8;
   static_assert((kNumBuckets & (kNumBuckets - 1)) == 0, "kNumBuckets must be a power of two");
 
@@ -69,11 +70,12 @@ class AllocationTable {
   Bucket buckets_[kNumBuckets]{};
 
   // Fallback storage for addresses whose target bucket was full at insertion
-  // time. `overflow_allocations_` is guarded by `lock_`, and `overflow_count_`
-  // mirrors `overflow_allocations_.size()` (updated under `lock_` with release
-  // ordering and read with acquire ordering) so `TryRemove` can skip acquiring
-  // `lock_` whenever `overflow_allocations_` is empty.
-  std::atomic<size_t> overflow_count_{0};
+  // time. `overflow_allocations_` is guarded by `lock_`, and
+  // `overflow_counts_[i]` tracks the number of entries in
+  // `overflow_allocations_` that hash to bucket `i` (updated under `lock_` with
+  // release ordering and read with acquire ordering) so `TryRemove` can skip
+  // acquiring `lock_` whenever its target bucket has no overflow entries.
+  std::atomic<uint32_t> overflow_counts_[kNumBuckets]{};
   std::mutex lock_;
   std::unordered_set<void*> overflow_allocations_;
 };

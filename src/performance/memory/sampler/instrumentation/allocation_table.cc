@@ -15,7 +15,8 @@ namespace memory_sampler {
   }
 
   const auto addr = reinterpret_cast<uintptr_t>(address);
-  Bucket& bucket = buckets_[GetBucketIndex(addr)];
+  const size_t bucket_index = GetBucketIndex(addr);
+  Bucket& bucket = buckets_[bucket_index];
   for (auto& way : bucket.ways) {
     uintptr_t current = way.load(std::memory_order_relaxed);
     if (current == 0 && way.compare_exchange_strong(current, addr, std::memory_order_release,
@@ -26,7 +27,7 @@ namespace memory_sampler {
 
   std::scoped_lock lock(lock_);
   if (overflow_allocations_.emplace(address).second) {
-    overflow_count_.fetch_add(1, std::memory_order_release);
+    overflow_counts_[bucket_index].fetch_add(1, std::memory_order_release);
   }
 }
 
@@ -36,7 +37,8 @@ bool AllocationTable::TryRemove(void* address) {
   }
 
   const auto addr = reinterpret_cast<uintptr_t>(address);
-  Bucket& bucket = buckets_[GetBucketIndex(addr)];
+  const size_t bucket_index = GetBucketIndex(addr);
+  Bucket& bucket = buckets_[bucket_index];
   for (auto& way : bucket.ways) {
     if (way.load(std::memory_order_relaxed) == addr) [[unlikely]] {
       uintptr_t expected = addr;
@@ -47,7 +49,7 @@ bool AllocationTable::TryRemove(void* address) {
     }
   }
 
-  if (overflow_count_.load(std::memory_order_acquire) == 0) [[likely]] {
+  if (overflow_counts_[bucket_index].load(std::memory_order_acquire) == 0) [[likely]] {
     return false;
   }
 
@@ -57,7 +59,7 @@ bool AllocationTable::TryRemove(void* address) {
     return false;
   }
   overflow_allocations_.erase(allocation);
-  overflow_count_.fetch_sub(1, std::memory_order_release);
+  overflow_counts_[bucket_index].fetch_sub(1, std::memory_order_release);
   return true;
 }
 
@@ -76,7 +78,9 @@ void AllocationTable::Clear() {
   std::unordered_set<void*> stale_allocations;
   {
     std::scoped_lock lock(lock_);
-    overflow_count_.store(0, std::memory_order_release);
+    for (auto& count : overflow_counts_) {
+      count.store(0, std::memory_order_release);
+    }
     stale_allocations.swap(overflow_allocations_);
   }
 }

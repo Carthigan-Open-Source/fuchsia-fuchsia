@@ -14,6 +14,7 @@
 namespace memory_sampler {
 
 struct AllocationTableTestPeer {
+  static constexpr size_t kNumBuckets = AllocationTable::kNumBuckets;
   static constexpr size_t kWaysPerBucket = AllocationTable::kWaysPerBucket;
 
   static size_t GetBucketIndex(void* address) {
@@ -21,7 +22,15 @@ struct AllocationTableTestPeer {
   }
 
   static size_t GetOverflowCount(const AllocationTable& table) {
-    return table.overflow_count_.load(std::memory_order_relaxed);
+    size_t total = 0;
+    for (const auto& count : table.overflow_counts_) {
+      total += count.load(std::memory_order_relaxed);
+    }
+    return total;
+  }
+
+  static size_t GetBucketOverflowCount(const AllocationTable& table, size_t bucket_index) {
+    return table.overflow_counts_[bucket_index].load(std::memory_order_relaxed);
   }
 };
 
@@ -96,6 +105,11 @@ TEST(AllocationTableTest, BucketOverflowSpillsAndRecovers) {
     table.Insert(colliding_addresses[i]);
   }
   EXPECT_EQ(AllocationTableTestPeer::GetOverflowCount(table), kOverflowEntries);
+  EXPECT_EQ(AllocationTableTestPeer::GetBucketOverflowCount(table, target_bucket),
+            kOverflowEntries);
+  EXPECT_EQ(AllocationTableTestPeer::GetBucketOverflowCount(
+                table, (target_bucket + 1) % AllocationTableTestPeer::kNumBuckets),
+            0u);
 
   // Removing an unrecorded address in the same bucket returns false without altering state.
   EXPECT_FALSE(table.TryRemove(unrecorded_colliding_address));
