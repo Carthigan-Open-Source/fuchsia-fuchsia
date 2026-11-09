@@ -27,7 +27,7 @@
         {
             from: "#self",
             to: "#usb-phy-ffe09000",
-            driver_config: "fuchsia.hardware.usb.phy.Metadata",
+            driver_config: "fuchsia.hardware.usb.phy.AmlUsbPhyConfig",
             phy_type: "G12_B",
             usb_phy_modes: [
                 {
