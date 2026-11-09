@@ -246,9 +246,10 @@ void Ufs::ProcessIoSubmissions() {
                opcode, io_bytes](zx_status_t status) mutable {
       vmo.reset();
       if (status == ZX_ERR_CANCELED) {
-        // The slot gate closed between ReserveSlot() and the doorbell (see
-        // TransferRequestProcessor::SendRequestUsingSlot()): nothing reached the hardware, so the
-        // request is simply retried once the gate re-opens.
+        // Either the slot gate closed between ReserveSlot() and the doorbell (see
+        // TransferRequestProcessor::SendRequestUsingSlot()), or a forced controller power-down /
+        // reinitialization aborted an uncompleted slot once HCE was cleared: re-queue the request
+        // so it is replayed once the slot gate re-opens (unless the driver is shutting down).
         std::scoped_lock lock(lock_);
         if (shutdown_) {
           req.Complete(ZX_ERR_IO_NOT_PRESENT);
@@ -606,34 +607,48 @@ void Ufs::SetHardwarePoweredOff(bool powered_off) {
   }
 }
 
-zx_status_t Ufs::StopHostControllerForPowerDown() {
-  // RequestProcessor::BlockSlotAllocation() must have run: the I/O completion path only stays away
-  // from the registers because no I/O slot is allocated once the controller is powered off.
-  ZX_DEBUG_ASSERT(transfer_request_processor_->GetInflightIoCount() == 0);
+zx_status_t Ufs::StopHostControllerForPowerDown(zx_status_t abort_status) {
+  // Normal SuspendPower() drains in-flight I/O via RequestProcessor::BlockSlotAllocation() first;
+  // forced error-recovery or driver-teardown paths may still reach here with live slots, which are
+  // aborted with |abort_status| below once HCE = 0 has stopped DMA.
+  if (uint32_t inflight = transfer_request_processor_->GetInflightIoCount(); inflight > 0) {
+    fdf::warn("Stopping host controller for PowerDown with {} in-flight I/O slot(s)", inflight);
+  }
 
   // Serialise against UIC commands / key-slot writes that are already past their
   // IsHardwarePoweredOff() check (see uic_lock()).
   std::lock_guard<std::mutex> lock(uic_lock_);
 
-  zx_status_t status = ZX_OK;
+  // Mask interrupts under ah8_lock_ before setting hardware_powered_off_ so Auto-Hibern8 cannot
+  // re-enable UHES/UHXS in IE and no level-triggered interrupt can spin while Isr() early-returns
+  // on IsHardwarePoweredOff().
   {
-    // Also hold ah8_lock_ so that an Auto-Hibern8 enable/disable that passed its own
-    // IsHardwarePoweredOff() check cannot write IE/AHIT between the IE = 0 below and the flag.
     std::scoped_lock ah8_lock(ah8_lock_);
-    // Disable interrupt generation before powering down the PHY so link-loss events during
-    // power-down do not raise spurious error interrupts.
+    ah8_enabled_ = false;
     InterruptEnableReg::Get().FromValue(0).WriteTo(&GetMmio());
-    status = DisableHostController();
-    if (status != ZX_OK) {
-      fdf::error("Failed to disable host controller before PowerDown: {}",
-                 zx_status_get_string(status));
-    }
+  }
+
+  // Mark hardware powered off under slot_lock_ (outside ah8_lock_, preserving slot_lock_ ->
+  // ah8_lock_ order) before DisableHostController() writes HCE = 0 (which clears UTRLDBR in
+  // hardware), so a concurrent IoLoop wakeup in ProcessCompletionOfIoRequests() cannot observe
+  // UTRLDBR == 0 while IsHardwarePoweredOff() is still false and misinterpret an uncompleted slot
+  // as a hardware completion.
+  {
+    std::lock_guard<std::mutex> slot_lock(transfer_request_processor_->GetSlotLock());
     hardware_powered_off_.store(true, std::memory_order_release);
+  }
+
+  const zx_status_t status = DisableHostController();
+  if (status != ZX_OK) {
+    fdf::error("Failed to disable host controller before PowerDown: {}",
+               zx_status_get_string(status));
   }
   // From here on the ISR / I/O paths must not touch UFSHCI registers: the PHY driver is about to
   // gate the UFSHCI power domains and clocks. (Drains the IRQ and admin workers; done outside
   // ah8_lock_.)
   SetHardwarePoweredOff(true);
+  transfer_request_processor_->AbortInflightIoRequests(/*controller_stopped=*/status == ZX_OK,
+                                                       abort_status);
   return status;
 }
 
@@ -1070,6 +1085,11 @@ zx::result<> Ufs::InitController() {
     return transfer_request_processor.take_error();
   }
   transfer_request_processor_ = std::move(*transfer_request_processor);
+  if (config_.command_timeout_sec() > 0) {
+    const zx::duration command_timeout = zx::sec(config_.command_timeout_sec());
+    task_management_request_processor_->SetTimeout(command_timeout);
+    transfer_request_processor_->SetTimeout(command_timeout);
+  }
 
   auto device_manager = DeviceManager::Create(*this, *transfer_request_processor_, properties_);
   if (device_manager.is_error()) {
@@ -1154,9 +1174,7 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
       .set_uic_hibernate_enter_status_enable(false)  // The hibernate commands use polling mode.
       .set_uic_hibernate_exit_status_enable(false)   // The hibernate commands use polling mode.
       .set_uic_power_mode_status_enable(false)       // The power mode uses polling mode.
-      .set_uic_test_mode_status_enable(true)
       .set_uic_error_enable(true)
-      .set_uic_dme_endpointreset(true)
       .set_utp_transfer_request_completion_enable(true)
       .WriteTo(&mmio);
 
@@ -1347,6 +1365,8 @@ zx::result<> Ufs::ReinitAfterPowerDown() {
       return zx::error(status);
     }
   }
+  transfer_request_processor_->AbortInflightIoRequests(/*controller_stopped=*/true,
+                                                       ZX_ERR_CANCELED);
   if (zx_status_t status = EnableHostController(); status != ZX_OK) {
     fdf::error("Failed to re-enable host controller: {}", zx_status_get_string(status));
     return zx::error(status);
@@ -1377,16 +1397,9 @@ zx::result<> Ufs::ReinitAfterPowerDown() {
       .set_host_controller_fatal_error_enable(true)
       .set_utp_error_enable(true)
       .set_device_fatal_error_enable(true)
-      .set_uic_command_completion_enable(false)
       .set_utp_task_management_request_completion_enable(true)
-      .set_uic_link_startup_status_enable(false)
       .set_uic_link_lost_status_enable(true)
-      .set_uic_hibernate_enter_status_enable(false)
-      .set_uic_hibernate_exit_status_enable(false)
-      .set_uic_power_mode_status_enable(false)
-      .set_uic_test_mode_status_enable(true)
       .set_uic_error_enable(true)
-      .set_uic_dme_endpointreset(true)
       .set_utp_transfer_request_completion_enable(true)
       .WriteTo(&mmio);
 
@@ -2494,6 +2507,25 @@ void Ufs::Stop(fdf::StopCompleter completer) {
   }
   for (auto& cmd : pending) {
     cmd.request.Complete(ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  // Close the slot gate and abort any transfer slots still allocated on teardown (for example,
+  // stalled I/O requests, which are never aborted on elapsed time, or a timed-out admin slot 31).
+  // Closing the gate first ensures that a ProcessIoSubmissions() pass that popped a command before
+  // shutdown_ was set either sees the closed gate in ReserveSlot()/SendRequestUsingSlot() and
+  // completes with ZX_ERR_IO_NOT_PRESENT, or already holds a slot that is aborted below after
+  // HCE = 0 stops DMA, so BlockDevice::ShutdownAsync() never hangs on a stranded bio.
+  if (transfer_request_processor_ != nullptr) {
+    transfer_request_processor_->CloseSlotAllocationGate();
+    std::lock_guard<std::mutex> admin_lock(transfer_request_processor_->admin_slot_lock());
+    if (transfer_request_processor_->GetIoSlotState().has_allocated_slots) {
+      if (!IsHardwarePoweredOff() && mmio_.has_value()) {
+        StopHostControllerForPowerDown(ZX_ERR_IO_NOT_PRESENT);
+      } else {
+        transfer_request_processor_->AbortInflightIoRequests(IsHardwarePoweredOff(),
+                                                             ZX_ERR_IO_NOT_PRESENT);
+      }
+    }
   }
 
   if (devs.empty()) {

@@ -31,7 +31,8 @@ constexpr uint8_t kLowestActiveIcclevel = 0x00;
 constexpr uint8_t kHighestActiveIcclevel = 0x0f;
 
 // How long SuspendPower() waits for in-flight I/O to drain before giving up on the suspend.
-// Must exceed kCommandTimeout so an in-flight command is not outlived by the drain wait.
+// Exceeds kCommandTimeout so an active request has at least one full stall-log window before the
+// drain wait refuses suspend.
 constexpr zx::duration kSuspendIoDrainTimeout = kCommandTimeout + zx::sec(2);
 // Number of PHY/device power cycles attempted synchronously when resuming from PowerDown fails.
 // We cap synchronous retries at 3 because each attempt can take several seconds of UIC/UPIU
@@ -179,6 +180,9 @@ class DeviceManager {
 
   // for test
   DeviceDescriptor &GetDeviceDescriptor() { return device_descriptor_; }
+  void SetSuspendIoDrainTimeoutForTesting(zx::duration timeout) {
+    suspend_io_drain_timeout_ = timeout;
+  }
   UfsPowerMode GetCurrentPowerMode() TA_EXCL(power_lock_) {
     std::lock_guard<std::mutex> lock(power_lock_);
     return current_power_mode_;
@@ -245,8 +249,9 @@ class DeviceManager {
   TransferRequestProcessor &req_processor_;
   InspectProperties &properties_;
 
-  DeviceDescriptor device_descriptor_;
-  GeometryDescriptor geometry_descriptor_;
+  DeviceDescriptor device_descriptor_{};
+  GeometryDescriptor geometry_descriptor_{};
+  zx::duration suspend_io_drain_timeout_ = kSuspendIoDrainTimeout;
 
   uint8_t max_lun_count_;
 

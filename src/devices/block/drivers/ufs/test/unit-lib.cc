@@ -73,6 +73,7 @@ void UfsTest::StartDriver(bool supply_power_framework) {
     fake_config.enable_auto_hibernate() = true;
     fake_config.auto_hibernate_timer_us() = 1000;
     fake_config.link_idle_ahit_multiplier() = 2;
+    fake_config.command_timeout_sec() = static_cast<uint32_t>(kCommandTimeout.to_secs());
     args.config(fake_config.ToVmo());
     if (power_args.has_value()) {
       args.power_element_args(std::move(power_args.value()));

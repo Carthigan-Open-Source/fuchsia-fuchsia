@@ -404,12 +404,12 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   }
 
   // Masks interrupts, disables the host controller and marks the register space as powered off,
-  // ahead of the PHY driver gating the UFSHCI power domains/clocks. Requires that no I/O slot is
-  // allocated (RequestProcessor::BlockSlotAllocation() has run). Holds uic_lock() so that a UIC
-  // command or key-slot write that has already passed its IsHardwarePoweredOff() check finishes
-  // before the controller is stopped. Returns the status of the host controller disable; the
-  // register space is marked powered off regardless.
-  zx_status_t StopHostControllerForPowerDown();
+  // ahead of the PHY driver gating the UFSHCI power domains/clocks. Any still-allocated I/O slots
+  // are aborted with |abort_status| once HCE is cleared (or have their PMTs quarantined if HCE
+  // fails to clear). Holds uic_lock() so that a UIC command or key-slot write that has already
+  // passed its IsHardwarePoweredOff() check finishes before the controller is stopped. Returns the
+  // status of the host controller disable; the register space is marked powered off regardless.
+  zx_status_t StopHostControllerForPowerDown(zx_status_t abort_status = ZX_ERR_CANCELED);
 
   // Serialises register accesses that happen outside the I/O worker / ISR paths (UIC commands,
   // whether issued by this driver, by the PHY driver through fuchsia.hardware.ufs.phy/Ufshci, or

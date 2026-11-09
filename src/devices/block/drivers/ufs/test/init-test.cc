@@ -434,4 +434,22 @@ TEST_F(InitTest, AutoHibernateQemuQuirk) {
   EXPECT_EQ(ahit_reg.timer_value(), 0u);
 }
 
+TEST_F(InitTest, CommandTimeoutConfig) {
+  TestUfs::SetMockDevice(&mock_device_);
+
+  zx::result result = driver_test().StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+    ufs_config::Config fake_config;
+    fake_config.enable_suspend() = false;
+    fake_config.storage_power_management_enabled() = false;
+    fake_config.enable_auto_hibernate() = false;
+    fake_config.command_timeout_sec() = 15;
+    args.config(fake_config.ToVmo());
+  });
+  ASSERT_OK(result);
+  dut_ = driver_test().driver();
+
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetTimeout(), zx::sec(15));
+  EXPECT_EQ(dut_->GetTaskManagementRequestProcessor().GetTimeout(), zx::sec(15));
+}
+
 }  // namespace ufs

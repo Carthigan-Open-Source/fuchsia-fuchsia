@@ -173,8 +173,7 @@ TaskManagementRequestProcessor::GetTaskManagementServiceResponse(TaskManagementF
                response.status_string());
     return response.take_error();
   }
-  return zx::ok(static_cast<TaskManagementServiceResponse>(
-      response->GetData<TaskManagementResponseUpiuData>()->output_param1));
+  return zx::ok(response->GetServiceResponse());
 }
 
 zx::result<> TaskManagementRequestProcessor::FillDescriptorAndSendRequest(

@@ -192,6 +192,7 @@
         {
             config: [
                 "fuchsia.storage.ufs.AutoHibernateTimerUs",
+                "fuchsia.storage.ufs.CommandTimeoutSec",
                 "fuchsia.storage.ufs.EnableAutoHibernate",
                 "fuchsia.storage.ufs.LinkIdleAhitMultiplier",
             ],

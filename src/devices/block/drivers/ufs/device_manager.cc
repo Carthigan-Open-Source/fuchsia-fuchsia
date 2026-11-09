@@ -1135,7 +1135,7 @@ zx::result<> DeviceManager::SuspendPower() {
   // but admin UPIUs can be submitted until ResumePower() re-opens it. This must happen outside
   // power_lock_ because the I/O worker, which completes the in-flight commands, may be blocked in
   // IsResumed().
-  zx::result<> result = req_processor_.BlockSlotAllocation(kSuspendIoDrainTimeout);
+  zx::result<> result = req_processor_.BlockSlotAllocation(suspend_io_drain_timeout_);
 
   std::lock_guard<std::mutex> lock(power_lock_);
   if (power_down && controller_.HasProgrammedCryptoKeys()) {

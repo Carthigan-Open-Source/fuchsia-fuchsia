@@ -2955,6 +2955,7 @@ class UfsPdevPowerTest : public ::testing::Test {
       config.enable_auto_hibernate() = true;
       config.auto_hibernate_timer_us() = 1000;
       config.link_idle_ahit_multiplier() = 2;
+      config.command_timeout_sec() = static_cast<uint32_t>(kCommandTimeout.to_secs());
       args.config(config.ToVmo());
       args.power_element_args(std::move(power_args));
     }));
@@ -3385,6 +3386,35 @@ TEST_F(UfsPdevPowerTest, PhyNotSupportedAndSetBandwidthErrorRollbackAndConcurren
         phy_active ? kExpectedActiveBandwidthBps : kExpectedIdleBandwidthBps;
     EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), expected_bw);
   });
+}
+
+TEST_F(PowerTest, PowerDownResumeMasksUnhandledInterruptBits) {
+  TestUfs::SetSupportsPowerDownSuspend(true);
+  libsync::Completion sleep_complete;
+  auto reset_hooks = fit::defer([&] { mock_device_.GetUicCmdProcessor().Reset(); });
+
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeHibernateEnter,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        UicCmdProcessor::DefaultDmeHibernateEnterHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+        sleep_complete.Signal();
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+  auto ie_init = InterruptEnableReg::Get().ReadFrom(mock_device_.GetRegisters());
+  EXPECT_FALSE(ie_init.uic_test_mode_status_enable());
+  EXPECT_FALSE(ie_init.uic_dme_endpointreset());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() { sleep_complete.Wait(); }));
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kPowerDown);
+
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+
+  const auto ie_resume = InterruptEnableReg::Get().ReadFrom(mock_device_.GetRegisters());
+  EXPECT_FALSE(ie_resume.uic_test_mode_status_enable());
+  EXPECT_FALSE(ie_resume.uic_dme_endpointreset());
 }
 
 }  // namespace
