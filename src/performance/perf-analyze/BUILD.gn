@@ -83,8 +83,10 @@ if (is_host) {
     main_source = "app_launch_test.py"
     sources = [
       "app_launch.py",
+      "critical_path.py",
       "plugins.py",
     ]
+    libraries = [ "//src/performance/lib/trace_writing" ]
     deps = [ "//src/performance/lib/tp_shell" ]
   }
 

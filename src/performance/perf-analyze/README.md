@@ -140,7 +140,7 @@ Decomposes the critical path of Android/Starnix application launches into
 contiguous chronological phase segments, intra-segment sub-operations, per-segment
 kernel thread states, and Fuchsia subsystem bottlenecks.
 
-The plugin executes 5 diagnostic sections in order:
+The plugin executes several diagnostic sections in order:
 1. **Critical Path Phase Breakdown (Sequential Segments)**: Reports
    `total_launch_ms` (the `launchingActivity` slice) and `displayed_ms` (from
    ActivityTaskManager's START to the launch end, which matches logcat
@@ -180,12 +180,26 @@ The plugin executes 5 diagnostic sections in order:
    storage page-ins (`page_in_chunk`), time sysmem was busy (`sysmem_busy_ms`,
    not necessarily on the app's critical path), and Starnix SELinux hook
    overhead in the app process.
+6. **Critical Path Process & Thread Breakdown**: Expands every sleep along the
+   launch's piecewise thread spine via `sched.thread_executing_span`
+   (`critical_path.py`) to rank exact critical-path milliseconds
+   (`critical_path_ms`, `pct_of_total`, `running_ms`, `runnable_ms`,
+   `waking_ms`, `unattributed_sleep_ms`, `unknown_ms`) across the app,
+   `system_server`, `zygote`, `sysmem`, `fxfs`, and GPU drivers.
+7. **Critical Path Top Blocking Slices**: Ranks the innermost active slices
+   (self time, or `<uninstrumented>` when executing without trace slices) along
+   each launch's critical path.
+8. **Critical Path Chronological Span Timeline**: Lists coalesced chronological
+   spans along each launch's critical path, annotating `handoff_from` whenever
+   execution shifts between threads via wakeup or blocked wait.
 
 #### Plugin-Specific Arguments
 
 *   **`--package <str>`**: Optional substring filter for package or process name.
-*   **`--limit <int>`**: Maximum number of rows returned per section (default:
-    `20`).
+*   **`--limit <int>`**: Maximum rows returned in sections 1-5 (default: `20`);
+    in critical-path sections 6-8, caps analyzed launches to `limit` and returns
+    up to `limit` threads/slices and `max(limit * 3, 50)` timeline spans per
+    launch.
 *   **`--scaling <raw|proportional>`**: Report CUJ sub-stage durations as raw
     milliseconds (`raw`, default) or as each sub-stage's share of the attributed
     work, scaled to `total_launch_ms` (`proportional`).
