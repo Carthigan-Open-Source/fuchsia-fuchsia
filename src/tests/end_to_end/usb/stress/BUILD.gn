@@ -39,6 +39,7 @@ if (is_host) {
       # the DUT is still re-enumerating after the previous reconnect.
       bus_id_lookup_attempts = 10
       bus_id_lookup_timeout_sec = 15
+      test_case_prefix = "test_usb_virtual_disconnect"
     }
 
     environments = [ iris_env ]
