@@ -243,7 +243,6 @@ if (is_host) {
         "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/log:ffx_log_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/product:ffx_product_tool_test_data.bazel_input",
-        "//src/developer/ffx/plugins/product_bundle:ffx_product_bundle_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/repository:ffx_repository_tool_test_data.bazel_input",
       ]
     }
