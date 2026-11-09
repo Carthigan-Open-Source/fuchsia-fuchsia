@@ -159,6 +159,7 @@ int main(int argc, char** argv) {
   auto parse_res = parse_args(argc, argv);
   if (parse_res.is_error()) {
     fprintf(stderr, "%s\n", parse_res.error_value().c_str());
+    return 1;
   }
 
   // Set up gTest to perform test environment setup at-most-once.

@@ -217,7 +217,7 @@ TEST(MProtectTest, ExecStackInSignal) {
       ss.ss_sp = mapping->mapping();
       ss.ss_size = SIGSTKSZ;
       ss.ss_flags = 0;
-      SAFE_SYSCALL(sigaltstack(&ss, nullptr) == -1);
+      EXPECT_THAT(sigaltstack(&ss, nullptr), SyscallSucceeds());
 
       // Configure the signal handler
       auto signal_handler = [](int signum) -> void {
