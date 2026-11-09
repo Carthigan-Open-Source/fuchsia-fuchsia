@@ -6,6 +6,11 @@ load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["data/config.json"],
+    visibility = ["//src/developer/ffx:__pkg__"],
+)
+
 # Exposes the GN-built ffx-product subtool and metadata JSON to Bazel host
 # tests until //src/developer/ffx/plugins/product is migrated to Bazel.
 # @bazel2gn:skip

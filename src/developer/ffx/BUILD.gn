@@ -255,10 +255,7 @@ if (is_host) {
 
   group("suite_test_data") {
     testonly = true
-    public_deps = [ ":test_data" ]
-    if (ffx_build_dual_mode_plugins_as_subtools) {
-      public_deps += dual_mode_subtool_test_data
-    }
+    public_deps = [ ":test_data" ] + dual_mode_subtool_test_data
   }
 
   # LINT.IfChange
@@ -273,13 +270,11 @@ if (is_host) {
       "//src/developer/ffx/lib/pbms/data/config.json",
     ]
 
+    # Config defaults for the dual-mode plugins, which are separate subtools.
+    sources += dual_mode_defaults
+
     # Merge the values, not just the top level.
     deep_merge = true
-
-    # Add in the 'dual-mode' config default files if we're doing dual mode
-    if (ffx_build_dual_mode_plugins_as_subtools) {
-      sources += dual_mode_defaults
-    }
 
     # Add any dynamically generated config.json files (ie. from ffx plugin
     # roots) here.

@@ -10,15 +10,10 @@ package(default_applicable_licenses = ["//:license"])
 
 # Keep in sync with `json_merge("ffx-defaults.json")` in `BUILD.gn` and plugin
 # lists in `config.gni`.
-# `plugins/product/data/config.json` is intentionally omitted because GN only
-# includes it via `dual_mode_defaults` when
-# `ffx_build_dual_mode_plugins_as_subtools = true`, which is unsupported in
-# Bazel.
 # TODO(https://fxbug.dev/512659653): As remaining `ffx_plugin` targets migrate
-# to Bazel, drop `//src/developer/ffx/plugins/{emulator,repository}:data/config.json`
-# once those built-in plugins join `//src/developer/ffx/frontends/ffx:ffx_lib`,
-# and replace `//src/developer/ffx/plugins/log:data/config.json` with a
-# `:<plugin>_config` subtarget.
+# to Bazel, replace
+# `//src/developer/ffx/plugins/{emulator,log,repository}:data/config.json` with
+# `:<plugin>_config` subtargets.
 json_merge(
     name = "ffx-defaults.json",
     srcs = [
@@ -27,6 +22,7 @@ json_merge(
         "//src/developer/ffx/lib/pbms:data/config.json",
         "//src/developer/ffx/plugins/emulator:data/config.json",
         "//src/developer/ffx/plugins/log:data/config.json",
+        "//src/developer/ffx/plugins/product:data/config.json",
         "//src/developer/ffx/plugins/repository:data/config.json",
         "//src/developer/ffx/plugins/test:ffx_test_config",
         "//src/developer/ffx/plugins/trace:ffx_trace_config",

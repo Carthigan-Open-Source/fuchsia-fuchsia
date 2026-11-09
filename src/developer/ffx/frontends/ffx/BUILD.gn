@@ -26,19 +26,9 @@ ffx("ffx") {
   edition = "2024"
   with_unit_tests = true
 
+  # The plugins in `dual_mode_plugins` are not included here. They are built
+  # as independent subtools instead (see //src/developer/ffx/tools:tools).
   plugin_deps = required_ffx_plugins + included_ffx_plugins  # from config.gni
-
-  # If `ffx_build_dual_mode_plugins_as_subtools` config is set, we won't
-  # include any plugin that doesn't have to be included, and they will be
-  # built as independent subtools instead.
-  #
-  # If you're looking to reduce build times, set the above flag and it will
-  # make it so you won't have to re-link all of ffx to build a single plugin's
-  # code.
-  if (!ffx_build_dual_mode_plugins_as_subtools) {
-    large_ffx_binary_optimizations = true
-    plugin_deps += dual_mode_plugins  # from config.gni
-  }
 
   deps = [
     "//src/developer/ffx/lib/fho:lib",

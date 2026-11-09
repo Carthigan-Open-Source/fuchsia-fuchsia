@@ -50,13 +50,8 @@ _tools = [
 ]
 
 group("tools") {
-  public_deps = _tools
-
-  # Any plugins that can be built in dual mode should be listed here, and that
-  # will cause them to be built as host tools that ffx can invoke.
-  if (ffx_build_dual_mode_plugins_as_subtools) {
-    public_deps += dual_mode_subtools  # from config.gni
-  }
+  # Dual-mode plugins are built as host tools that ffx can invoke.
+  public_deps = _tools + dual_mode_subtools  # from config.gni
 }
 
 group("bins") {
@@ -64,10 +59,7 @@ group("bins") {
   foreach(tool, _tools) {
     public_deps += [ "$tool:bin" ]
   }
-
-  if (ffx_build_dual_mode_plugins_as_subtools) {
-    public_deps += dual_mode_subtool_bins  # from config.gni
-  }
+  public_deps += dual_mode_subtool_bins  # from config.gni
 }
 
 group("tests") {
@@ -97,9 +89,7 @@ group("tests") {
   # the tests.
   deps += [ "playground:tests" ]
 
-  if (ffx_build_dual_mode_plugins_as_subtools) {
-    deps += dual_mode_subtool_tests  # from config.gni
-  }
+  deps += dual_mode_subtool_tests  # from config.gni
 }
 
 group("host_tests") {
