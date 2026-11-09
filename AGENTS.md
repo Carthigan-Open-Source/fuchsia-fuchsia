@@ -136,6 +136,14 @@ instead of writing duplicate functionality.
     `fuchsia_async::Task::spawn(...).detach();`. Detaching tasks is considered
     bad style and can lead to bugs. Use `scope.spawn(...);` instead.
 
+### Python Development
+
+When authoring or reviewing Python (`.py`) code, follow the
+[`fuchsia-python-best-practices`](.agents/skills/fuchsia-python-best-practices/SKILL.md)
+skill as well as
+[`docs/development/languages/python/python_style.md`](docs/development/languages/python/python_style.md)
+and [`docs/development/languages/python/testing.md`](docs/development/languages/python/testing.md).
+
 ## Finding or moving a FIDL method
 
 When trying to find FIDL methods, they are typically defined somewhere

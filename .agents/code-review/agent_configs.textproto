@@ -59,6 +59,19 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-python-best-practices"
+  display_name: "Fuchsia Python Best Practices"
+  description: "Fuchsia Python coding conventions, immutability idioms, type annotation rules, exception handling, and unit test mocking."
+  tags: "code-review-agent"
+  skills: "fuchsia-python-best-practices"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.py"
+  }
+}
+
+configs: {
   id: "fuchsia-rust-driver-best-practices"
   display_name: "Fuchsia Rust Driver Best Practices"
   description: "Idiomatic patterns and standard libraries for Rust DFv2 drivers."
