@@ -11,6 +11,7 @@ BT_FILE_DEPS=(
   "scripts/fx-env.sh"
   "scripts/fx-help.awk"
   "scripts/hermetic-env"
+  "tools/devshell/helpdoc"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"
   "tools/devshell/fx_cli/locator.py"
@@ -1452,6 +1453,80 @@ EOF
   out_no_bdir_nobuild="$("${fx}" --no-build my-reg-tool after-rm-bdir 2>"${BT_TEMP_DIR}/_no_bdir_err")"
   BT_EXPECT_EQ $? 0
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out_no_bdir_nobuild}" "v1|"
+}
+
+TEST_helpdoc_generates_docs_for_registered_tools() {
+  mkdir -p "${BT_TEMP_DIR}/tools/devshell/host_tools/doc_sh" "${BT_TEMP_DIR}/vendor/acme/scripts/devshell"
+  cat > "${BT_TEMP_DIR}/tools/devshell/host_tools/doc_sh/doc_sh.sh" <<'EOF'
+#!/bin/bash
+## usage: fx doc-sh --detailed-flag-from-script
+##
+## Detailed documentation body for doc-sh.
+echo "ok"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/host_tools/doc_sh/doc_sh.sh"
+  cat > "${BT_TEMP_DIR}/tools/devshell/doc-smid" <<'EOF'
+#!/bin/bash
+### middle legacy build command
+#### CATEGORY=Build
+## usage: fx doc-smid
+echo "mid"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/doc-smid"
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "doc-sh": {
+    "category": "Build",
+    "script": "//tools/devshell/host_tools/doc_sh/doc_sh.sh",
+    "summary": "documented script tool"
+  },
+  "doc-target": {
+    "category": "Build",
+    "summary": "documented target tool",
+    "target": "//scripts/developer:my-reg-tool"
+  }
+}
+EOF
+  cat > "${BT_TEMP_DIR}/vendor/acme/scripts/devshell/vdoc.sh" <<'EOF'
+#!/bin/bash
+## usage: fx vendor acme vdoc --vendor-detailed-flag
+echo "vok"
+EOF
+  chmod +x "${BT_TEMP_DIR}/vendor/acme/scripts/devshell/vdoc.sh"
+  cat > "${BT_TEMP_DIR}/vendor/acme/scripts/devshell/fx_host_tools.json" <<'EOF'
+{
+  "vdoc": {
+    "category": "Build",
+    "script": "//vendor/acme/scripts/devshell/vdoc.sh",
+    "summary": "vendor documented script"
+  }
+}
+EOF
+
+  local helpdoc_out="${BT_TEMP_DIR}/_helpdoc_out"
+  "${fx}" helpdoc "${helpdoc_out}" >/dev/null 2>&1
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${helpdoc_out}/cmd/doc-sh.md" "usage: fx doc-sh --detailed-flag-from-script"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${helpdoc_out}/cmd/doc-target.md" "usage: fx doc-target"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${helpdoc_out}/cmd/doc-target.md" "scripts/developer/BUILD.bazel"
+
+  # Verify legacy and registered commands are merged in a single alphabetical order (doc-sh, doc-smid, doc-target).
+  local build_readme_order
+  build_readme_order="$(grep -E '^\[doc-(sh|smid|target)\]' "${helpdoc_out}/build/README.md" | cut -d']' -f1 | tr -d '[' | tr '\n' ',')"
+  BT_EXPECT_EQ "${build_readme_order}" "doc-sh,doc-smid,doc-target,"
+
+  local helpdoc_vendor_out="${BT_TEMP_DIR}/_helpdoc_vendor_out"
+  "${fx}" helpdoc --vendor "${helpdoc_vendor_out}" >/dev/null 2>&1
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${helpdoc_vendor_out}/cmd/vdoc.md" "usage: fx vendor acme vdoc --vendor-detailed-flag"
+  BT_ASSERT_FILE_DOES_NOT_EXIST "${helpdoc_vendor_out}/cmd/vdoc.sh.md"
+
+  local depfile="${BT_TEMP_DIR}/_helpdoc.d"
+  local archive="${BT_TEMP_DIR}/_helpdoc.tar.gz"
+  "${fx}" helpdoc --depfile "${depfile}" --archive "${archive}" >/dev/null 2>&1
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "fx_host_tools.json"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${depfile}" "doc_sh.sh"
 }
 
 BT_RUN_TESTS "$@"
