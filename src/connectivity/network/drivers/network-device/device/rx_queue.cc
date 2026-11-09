@@ -164,7 +164,6 @@ void RxQueue::PurgeSession() {
     auto b = available_queue_->Pop();
     in_flight_->Free(b);
   }
-  session_->MarkRxPurged();
 }
 
 std::tuple<RxQueue::InFlightBuffer*, uint32_t> RxQueue::GetBuffer() {
