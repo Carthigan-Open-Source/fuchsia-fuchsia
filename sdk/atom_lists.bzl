@@ -148,6 +148,7 @@ NON_BUILD_FFX_TOOLS_ATOMS = _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK + [
     "//src/developer/ffx/plugins/fuzz:ffx_fuzz_tool_idk",
     "//src/developer/ffx/plugins/session:ffx_session_tool_idk",
     "//src/developer/ffx/plugins/test:ffx_test_tool_idk",
+    "//src/developer/ffx/plugins/trace:ffx_trace_tool_idk",
     "//src/developer/ffx/plugins/wlan:ffx_wlan_tool_idk",
 ]
 

@@ -83,6 +83,7 @@ group("tests") {
     "//src/developer/ffx/plugins/fuzz",
     "//src/developer/ffx/plugins/session",
     "//src/developer/ffx/plugins/test",
+    "//src/developer/ffx/plugins/trace",
     "//src/developer/ffx/plugins/wlan",
     "efi",
     "monitor",
