@@ -7,7 +7,7 @@
 
 #include <cstdio>
 #include <limits>
-#include <memory>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -735,8 +735,8 @@ TEST(Enums, validate_v2_invalid_uint64_enum) {
 }
 
 TEST(Primitives, validate_v2_primitives_struct) {
-  // TODO(https://fxbug.dev/42129903): Use generated types - primitive struct fields actually have null type.
-  // The following coding table is equivalent to this FIDL struct definition:
+  // TODO(https://fxbug.dev/42129903): Use generated types - primitive struct fields actually have
+  // null type. The following coding table is equivalent to this FIDL struct definition:
   //
   // struct PrimitiveStruct {
   //   bool b;
@@ -796,12 +796,11 @@ TEST(Primitives, validate_v2_primitives_struct) {
       .name = "fidl.test.coding/PrimitiveStruct",
   };
 
-  uint8_t data[kPrimitiveStructCodingTable.coded_struct().size_v2];
-  memset(data, 0, sizeof(data));
+  std::vector<uint8_t> data(kPrimitiveStructCodingTable.coded_struct().size_v2, 0);
 
   const char* error = nullptr;
   auto status = internal__fidl_validate__v2__may_break(
-      &kPrimitiveStructCodingTable, data, static_cast<uint32_t>(sizeof(data)), 0, &error);
+      &kPrimitiveStructCodingTable, data.data(), static_cast<uint32_t>(data.size()), 0, &error);
   EXPECT_EQ(status, ZX_OK);
   EXPECT_NULL(error);
 }

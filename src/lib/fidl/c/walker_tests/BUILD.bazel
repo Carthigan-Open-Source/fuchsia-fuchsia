@@ -33,9 +33,6 @@ fx_cc_library(
         "formatting_tests.cc",
         "validating_tests.cc",
     ],
-    # zxtest propagates //build/config:Wno-vla-cxx-extension via public_configs in GN.
-    # @bazel2gn:skip
-    copts = ["-Wno-vla-cxx-extension"],
     # In GN, test_sources was not gated by if (is_fuchsia), as GN only
     # instantiates it when depended on by Fuchsia-only walker_tests_bin.
     # @bazel2gn:skip
@@ -182,9 +179,6 @@ fx_cc_library(
         "fidl_structs.h",
         "validating_tests.cc",
     ],
-    # zxtest propagates //build/config:Wno-vla-cxx-extension via public_configs in GN.
-    # @bazel2gn:skip
-    copts = ["-Wno-vla-cxx-extension"],
     deps = [
         ":fidl.test.coding_cpp",
         ":fidl.test.coding_hlcpp",
