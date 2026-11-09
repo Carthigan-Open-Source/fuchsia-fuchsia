@@ -1323,6 +1323,9 @@ function fx-run-build-command {
   if [[ "${FX_BUILD_DRY_RUN}" == "1" ]]; then
     args+=("--dry-run")
   fi
+  if [[ -n "${FX_BUILD_AUTH_MODE:-}" ]]; then
+    args+=("--auth-mode=${FX_BUILD_AUTH_MODE}")
+  fi
   FX_BUILD_STATUS="${FX_BUILD_STATUS:-1}"
   if [[ "${FX_BUILD_STATUS}" == "0" || ! -t 1 || "${TERM}" == "dumb" ]] || is_invoked_by_agent; then
     args+=("--no-status")

@@ -103,6 +103,13 @@
 ##   --skip-auth-check        Bypass pre-flight build service authentication
 ##                            checks.
 ##
+##   --auth-mode=MODE         Authentication mode for remote build services
+##                            (RBE, ResultStore): 'auto' (default), 'user',
+##                            'machine' or 'none'. 'machine' uses the GCE
+##                            metadata server credentials of the host, e.g. on
+##                            a cloud VM without gcert or gcloud credentials.
+##                            Can also be set with FX_BUILD_AUTH_MODE.
+##
 ##   --resultstore[=VAL]      Enable uploading build events to ResultStore.
 ##                            VAL can be 'all', 'ninja', 'bazel', or 'none'.
 ##                            If VAL is omitted, 'all' is assumed.
@@ -415,6 +422,19 @@ function main {
 
       --skip-auth-check)
         skip_auth_check=1
+        ;;
+
+      --auth-mode)
+        if [[ $# -lt 2 ]]; then
+          fx-error "Missing --auth-mode argument, see --help."
+          return 1
+        fi
+        extra_switches+=("$1" "$2")
+        shift
+        ;;
+
+      --auth-mode=*)
+        extra_switches+=("$1")
         ;;
 
       --resultstore)
@@ -753,6 +773,17 @@ function main {
     status=$?
     exit-with-message
   fi
+
+  case "${FX_BUILD_AUTH_MODE:-auto}" in
+    auto|user) ;;
+    # Machine credentials come from the host's metadata server, and 'none'
+    # uses no credentials: neither needs the user credential preflight.
+    machine|none) skip_auth_check=1 ;;
+    *)
+      fx-error "Invalid auth mode '${FX_BUILD_AUTH_MODE}', expected one of: auto, user, machine, none."
+      return 1
+      ;;
+  esac
 
   # When using any remote build services, do a quick authentication
   # check before starting the build.
