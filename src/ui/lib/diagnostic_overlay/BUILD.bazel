@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Aggregated into //src/ui:target_tests.
+test_suite(
+    name = "tests",
+    tests = [":diagnostic_overlay_tests"],
+    visibility = ["//src/ui:__pkg__"],
+)
+
+expect_includes(
+    name = "diagnostic_overlay_includes",
+    includes = ["meta/client.shard.cml"],
+)
+
+rustc_library(
+    name = "diagnostic_overlay",
+    srcs = [
+        "src/lib.rs",
+        "src/overlay.rs",
+    ],
+    aspect_hints = [":diagnostic_overlay_includes"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_rust",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "diagnostic_overlay_test",
+    aspect_hints = [":diagnostic_overlay_includes"],
+    crate = ":diagnostic_overlay",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "diagnostic_overlay_tests",
+    unit_tests = [":diagnostic_overlay_test"],
+)
