@@ -49,8 +49,8 @@ resource("fake-ssl-certs") {
   visibility = [ ":*" ]
 }
 
-# Kept in GN because `http-client-test` packages
-# `//src/connectivity/network/dns:component` and subpackages
+# Kept in GN because `http-client-test` subpackages
+# `//src/connectivity/network/dns:package` and
 # `//src/connectivity/network/netstack3:package-for-tests`, which have no
 # Bazel build yet.
 fuchsia_unittest_package("http-client-test") {
@@ -59,9 +59,11 @@ fuchsia_unittest_package("http-client-test") {
   deps = [
     ":fake-ssl-certs",
     ":http_client_bin_test",
-    "//src/connectivity/network/dns:component",
   ]
-  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
+  subpackages = [
+    "//src/connectivity/network/dns:package",
+    "//src/connectivity/network/netstack3:package-for-tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

@@ -5,17 +5,19 @@
 import("//build/components.gni")
 
 # `fuchsia-pkg-testing-tests` stays in GN because it uses
-# `//src/connectivity/network/dns:component`,
+# `//src/connectivity/network/dns:package`,
 # `//src/connectivity/network/netstack3:package-for-tests`, and
 # `//src/storage/tools/blobfs-compression`, which have no Bazel build yet.
 fuchsia_unittest_package("fuchsia-pkg-testing-tests") {
   manifest = "meta/fuchsia-pkg-testing-tests.cml"
   deps = [
     ":fuchsia-pkg-testing_test",
-    "//src/connectivity/network/dns:component",
     "//src/storage/tools/blobfs-compression",
   ]
-  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
+  subpackages = [
+    "//src/connectivity/network/dns:package",
+    "//src/connectivity/network/netstack3:package-for-tests",
+  ]
 }
 
 group("tests") {

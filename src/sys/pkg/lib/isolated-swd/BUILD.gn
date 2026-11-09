@@ -28,7 +28,7 @@ fuchsia_component("pkg-component") {
 }
 
 # Stays in GN because it uses GN-only targets (`isolated_swd_components`,
-# `//src/connectivity/network/dns:component`,
+# `//src/connectivity/network/dns:package`,
 # `//src/connectivity/network/netstack3:package-for-tests`,
 # `//src/connectivity/policy/http-client:component`,
 # `//src/storage/testing:storage_driver_test_realm`,
@@ -38,7 +38,6 @@ fuchsia_test_package("isolated-swd-tests") {
   test_components = [ ":isolated-swd-tests-component" ]
 
   deps = [
-    "//src/connectivity/network/dns:component",
     "//src/connectivity/policy/http-client:component",
     "//src/storage/testing:storage_driver_test_realm",
     "//src/storage/tools/blobfs-compression",
@@ -48,7 +47,10 @@ fuchsia_test_package("isolated-swd-tests") {
   ]
   deps += isolated_swd_components
   deps += [ ":pkg-component" ]
-  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
+  subpackages = [
+    "//src/connectivity/network/dns:package",
+    "//src/connectivity/network/netstack3:package-for-tests",
+  ]
 
   test_specs = {
     log_settings = {

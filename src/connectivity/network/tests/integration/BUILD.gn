@@ -46,7 +46,6 @@ tests = [
     label = "dns"
     err_logs = true
     package_deps = [
-      "//src/connectivity/network/dns:component_with_fake_time",
       "//src/connectivity/policy/netcfg:component",
       "//src/connectivity/policy/socket-proxy:component",
       "//src/connectivity/policy/tests/integration:netcfg-netemul-configs",
@@ -57,6 +56,7 @@ tests = [
       "//src/connectivity/network/dhcpv4/client/bindings:package",
       "//src/connectivity/network/dhcpv4/server:package",
       "//src/connectivity/network/dhcpv6/client:package",
+      "//src/connectivity/network/dns:package_with_fake_time",
     ]
   },
   {
@@ -89,13 +89,13 @@ tests = [
     label = "product-flow"
     err_logs = true
     package_deps = [
-      "//src/connectivity/network/dns:component_with_fake_time",
       "//src/lib/fake-clock/svc",
       "//src/sys/stash:stash_secure_v2",
     ]
     subpackages = [
       "//src/connectivity/network/dhcpv4/client/bindings:package",
       "//src/connectivity/network/dhcpv4/server:package",
+      "//src/connectivity/network/dns:package_with_fake_time",
     ]
   },
   {

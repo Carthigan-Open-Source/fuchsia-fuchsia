@@ -239,7 +239,8 @@ pub mod constants {
     }
     pub mod dns_resolver {
         pub const COMPONENT_NAME: &str = "dns_resolver";
-        pub const COMPONENT_URL: &str = "#meta/dns_resolver_with_fake_time.cm";
+        pub const COMPONENT_URL: &str =
+            "dns-resolver-with-fake-time#meta/dns_resolver_with_fake_time.cm";
     }
     pub mod reachability {
         pub const COMPONENT_NAME: &str = "reachability";

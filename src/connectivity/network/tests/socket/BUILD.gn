@@ -264,9 +264,6 @@ socket_tests = [
 test_component_names = []
 
 socket_test_package_deps = [
-  # dns_resolver is under test.
-  "//src/connectivity/network/dns:component",
-
   # cat is used to test FD passing in :fuchsia_test.
   "//third_party/sbase:cat_bin",
 

@@ -42,9 +42,6 @@ package_deps_for_tests = [
   # stash_secure is used by dhcpd and netstack.
   "//src/sys/stash:stash_secure_v2",
 
-  # dns_resolver integration with netstack is tested.
-  "//src/connectivity/network/dns:component_with_fake_time",
-
   # the DNS resolver under test uses the fake clock.
   "//src/lib/fake-clock/svc",
 
@@ -69,6 +66,9 @@ subpackages_for_tests = [
 
   # DHCPv6 client is under test.
   "//src/connectivity/network/dhcpv6/client:package",
+
+  # dns_resolver integration with netstack is tested.
+  "//src/connectivity/network/dns:package_with_fake_time",
 
   # Netstack3 is under test.
   "//src/connectivity/network/netstack3:package-debug",
