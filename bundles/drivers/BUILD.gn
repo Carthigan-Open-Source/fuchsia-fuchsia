@@ -28,7 +28,6 @@ group("drivers-not-templates") {
     "//src/power:drivers",
     "//src/sys/component_manager/tests/structured_config/client_integration/cpp_driver:receiver_component",
     "//src/ui/bundles:drivers",
-    "//zircon/third_party/dev/ethernet/e1000",
   ]
 }
 

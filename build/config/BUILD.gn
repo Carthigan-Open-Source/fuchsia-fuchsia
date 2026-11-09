@@ -1193,7 +1193,6 @@ config("Wno-conversion") {
     "//vendor/*",
     "//zircon/system/ulib/image-format:*",
     "//zircon/system/ulib/tftp:*",
-    "//zircon/third_party/dev/ethernet/e1000:*",
     "//zircon/third_party/lib/jitterentropy",
     "//zircon/third_party/uapp/fsck-msdosfs:*",
     "//zircon/third_party/uapp/mkfs-msdosfs:*",
@@ -1212,7 +1211,6 @@ config("Wno-implicit-fallthrough") {
     "//src/lib/fxl:third_party",
     "//third_party/lz4",
     "//third_party/rust_crates/compat/brotli",
-    "//zircon/third_party/dev/ethernet/e1000:e1000_third_party",
     "//zircon/third_party/ulib/boringssl",
   ]
 }

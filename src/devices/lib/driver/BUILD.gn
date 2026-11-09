@@ -241,7 +241,6 @@ shared_library("driver") {
     "//third_party/pigweed/backends/pw_log:*",
     "//tools/create/goldens/my-driver-cpp:*",
     "//vendor/*",
-    "//zircon/third_party/dev/ethernet/e1000:*",
   ]
 }
 

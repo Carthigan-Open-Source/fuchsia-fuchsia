@@ -10,7 +10,6 @@
                     "third_party/crashpad",
                     "third_party/mesa-migrating",
                     "tools/bazel-docgen/third_party/stardoc",
-                    "zircon/third_party/dev/ethernet/e1000",
                     "zircon/third_party/uapp/fsck-msdosfs",
                     "zircon/third_party/ulib/musl",
                     "zircon/third_party/ulib/safemath"

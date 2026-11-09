@@ -14,7 +14,6 @@
         "tools/debug/covargs/api/third_party/codecoverage/",
         "zircon/kernel/lib/libc/",
         "zircon/system/ulib/virtio/include/virtio/",
-        "zircon/third_party/dev/",
         "zircon/third_party/uapp/",
         "zircon/third_party/ulib/"
     ],

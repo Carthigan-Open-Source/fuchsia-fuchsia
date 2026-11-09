@@ -65,7 +65,6 @@
         "zircon/kernel/README.fuchsia",
         "zircon/scripts/README.fuchsia",
         "zircon/system/README.fuchsia",
-        "zircon/third_party/dev/ethernet/e1000/README.fuchsia",
         "zircon/third_party/lib/cortex-strings/README.fuchsia",
         "zircon/third_party/lib/jitterentropy/README.fuchsia",
         "zircon/third_party/uapp/dash/README.fuchsia",

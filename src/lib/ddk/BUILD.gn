@@ -111,7 +111,6 @@ library_headers("ddk-driver-headers") {
   visibility = [
     ":*",
     "//src/connectivity/ethernet/drivers/third_party/igc:*",
-    "//zircon/third_party/dev/ethernet/e1000:*",
   ]
   public_deps = [ "//sdk/lib/async" ]
 }
@@ -186,7 +185,6 @@ library_headers("ddk-deprecated-mmio-headers") {
   visibility = [
     ":*",
     "//src/devices/bus/lib/virtio:*",
-    "//zircon/third_party/dev/ethernet/e1000:*",
   ]
 }
 

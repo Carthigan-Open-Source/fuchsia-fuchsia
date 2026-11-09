@@ -109,10 +109,7 @@ fx_cc_library_headers(
         "include/lib/ddk/driver.h",
         "include/lib/ddk/protodefs.h",
     ],
-    visibility = [
-        "//src/connectivity/ethernet/drivers/third_party/igc:__pkg__",
-        "//zircon/third_party/dev/ethernet/e1000:__pkg__",
-    ],
+    visibility = ["//src/connectivity/ethernet/drivers/third_party/igc:__pkg__"],
     deps = ["//sdk/lib/async"],
 )
 
@@ -214,10 +211,7 @@ fx_cc_library_headers(
 fx_cc_library_headers(
     name = "ddk-deprecated-mmio-headers",
     hdrs = ["include/lib/ddk/hw/reg.h"],
-    visibility = [
-        "//src/devices/bus/lib/virtio:__pkg__",
-        "//zircon/third_party/dev/ethernet/e1000:__pkg__",
-    ],
+    visibility = ["//src/devices/bus/lib/virtio:__pkg__"],
 )
 
 fx_cc_library_headers(

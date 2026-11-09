@@ -405,4 +405,3 @@
 //src/ui/input/drivers/virtio:driver-cpp
 //src/ui/light/drivers/aml-light:aml-light-driver
 //tools/create/goldens/my-driver-cpp:driver
-//zircon/third_party/dev/ethernet/e1000:e1000-driver
