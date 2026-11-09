@@ -674,6 +674,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 "ADB is not enabled or supported on %s, so skipping ADB on_device_boot.",
                 self.device_name,
             )
+        except errors.TransportConnectionError:
+            self._collect_usb_health_over_serial()
+            raise
 
         await super().on_device_boot()
         self._screen_size_cache = None

@@ -4,6 +4,7 @@
 """Unit tests for honeydew.fuchsia_device.fuchsia_device.py."""
 
 import base64
+import dataclasses
 import ipaddress
 import json
 import os
@@ -1055,6 +1056,12 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
+        serial_using_unix_socket.SerialUsingUnixSocket,
+        "send_and_recv",
+        return_value="USB Policy: OK\n[usb-cli:DONE]",
+        autospec=True,
+    )
+    @mock.patch.object(
         fc_transport.FuchsiaController,
         "check_connection",
         autospec=True,
@@ -1069,6 +1076,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         self,
         mock_ffx_check_connection: mock.Mock,
         mock_fc_check_connection: mock.Mock,
+        mock_serial_send_and_recv: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.health_check() raising HealthCheckError"""
         with self.assertRaises(errors.HealthCheckError) as context:
@@ -1086,6 +1094,66 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         mock_ffx_check_connection.assert_called_once_with(self.fd_fc_obj.ffx)
         mock_fc_check_connection.assert_not_called()
+        mock_serial_send_and_recv.assert_called_once_with(
+            self.fd_fc_obj.serial,
+            cmd="usb-cli health",
+            stop_tokens=fuchsia_device._USB_CLI_STOP_TOKENS,
+            timeout_sec=fuchsia_device._USB_CLI_HEALTH_TIMEOUT_SECS,
+        )
+
+    @mock.patch.object(
+        serial_using_unix_socket.SerialUsingUnixSocket,
+        "send_and_recv",
+        return_value="USB Policy: OK\n[usb-cli:DONE]",
+        autospec=True,
+    )
+    @mock.patch.object(
+        common,
+        "time_limit",
+        side_effect=errors.HoneydewTimeoutError("health check timed out"),
+        autospec=True,
+    )
+    def test_health_check_timeout_exception(
+        self,
+        mock_time_limit: mock.Mock,
+        mock_serial_send_and_recv: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaDevice.health_check() collecting USB health on timeout"""
+        with self.assertRaises(errors.HealthCheckError):
+            self.fd_fc_obj.health_check()
+
+        mock_time_limit.assert_called_once()
+        mock_serial_send_and_recv.assert_called_once_with(
+            self.fd_fc_obj.serial,
+            cmd="usb-cli health",
+            stop_tokens=fuchsia_device._USB_CLI_STOP_TOKENS,
+            timeout_sec=fuchsia_device._USB_CLI_HEALTH_TIMEOUT_SECS,
+        )
+
+    def test_collect_usb_health_over_serial_no_socket(self) -> None:
+        """Testcase for _collect_usb_health_over_serial() when serial_socket is None."""
+        orig_device_info = self.fd_fc_obj._device_info
+        self.fd_fc_obj._device_info = dataclasses.replace(
+            orig_device_info, serial_socket=None
+        )
+        try:
+            self.assertIsNone(self.fd_fc_obj._collect_usb_health_over_serial())
+        finally:
+            self.fd_fc_obj._device_info = orig_device_info
+
+    @mock.patch.object(
+        serial_using_unix_socket.SerialUsingUnixSocket,
+        "send_and_recv",
+        side_effect=errors.HoneydewError("serial failed"),
+        autospec=True,
+    )
+    def test_collect_usb_health_over_serial_error(
+        self,
+        mock_serial_send_and_recv: mock.Mock,
+    ) -> None:
+        """Testcase for _collect_usb_health_over_serial() catching HoneydewError."""
+        self.assertIsNone(self.fd_fc_obj._collect_usb_health_over_serial())
+        mock_serial_send_and_recv.assert_called_once()
 
     @mock.patch.object(
         fc_transport.FuchsiaController,

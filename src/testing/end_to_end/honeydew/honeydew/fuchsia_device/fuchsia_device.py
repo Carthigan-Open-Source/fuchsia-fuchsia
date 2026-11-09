@@ -134,6 +134,13 @@ _LOG_SEVERITIES: dict[custom_types.LEVEL, f_diagnostics_types.Severity] = {
     custom_types.LEVEL.ERROR: f_diagnostics_types.Severity.ERROR,
 }
 
+_USB_CLI_STOP_TOKENS: tuple[str, ...] = (
+    "[usb-cli:DONE]",
+    "usb-cli error:",
+    "not found",
+)
+_USB_CLI_HEALTH_TIMEOUT_SECS: float = 5.0
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
@@ -806,9 +813,34 @@ class FuchsiaDevice(
             errors.HoneydewTimeoutError,
             errors.TransportConnectionError,
         ) as err:
+            self._collect_usb_health_over_serial()
             err_msg: str = self._format_health_check_error(err)
             _LOGGER.warning("%s", err_msg)
             raise errors.HealthCheckError(err_msg) from err
+
+    def _collect_usb_health_over_serial(self) -> str | None:
+        """Runs `usb-cli health` over serial out-of-band on failure."""
+        if self._device_info.serial_socket is None:
+            return None
+        try:
+            output: str = self.serial.send_and_recv(
+                cmd="usb-cli health",
+                stop_tokens=_USB_CLI_STOP_TOKENS,
+                timeout_sec=_USB_CLI_HEALTH_TIMEOUT_SECS,
+            )
+            _LOGGER.info(
+                "Out-of-band `usb-cli health` over serial for %s:\n%s",
+                self.device_name,
+                output,
+            )
+            return output
+        except errors.HoneydewError as err:
+            _LOGGER.warning(
+                "Failed to collect `usb-cli health` over serial for %s: %s",
+                self.device_name,
+                err,
+            )
+            return None
 
     def _format_health_check_error(self, err: Exception) -> str:
         """Formats the error message for a failed health check."""
