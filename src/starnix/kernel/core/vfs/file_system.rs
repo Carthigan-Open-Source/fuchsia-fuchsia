@@ -547,7 +547,7 @@ impl FileSystem {
         self.ops.sub_filesystems()
     }
 
-    pub fn purge_dcache(&self) {
+    pub(super) fn purge_dcache(&self) {
         if let DirEntryCache::Lru(l) = &self.dcache {
             let entries = std::mem::take(&mut *l.entries.lock());
             // Entries will get dropped here outside of the lock.
@@ -555,15 +555,10 @@ impl FileSystem {
         }
     }
 
-    pub fn drop_backend_caches(&self) {
+    pub(super) fn drop_backend_caches(&self) {
         if let Err(e) = self.ops.drop_caches(self) {
             log_warn!("drop_caches failed for filesystem {:?}: {:?}", self.name(), e);
         }
-    }
-
-    pub fn purge_all_entries(&self) {
-        self.purge_dcache();
-        self.drop_backend_caches();
     }
 }
 
