@@ -51,6 +51,7 @@ template("bazel_host_tool") {
   assert(!defined(invoker.copy_outputs),
          "This template creates copy_outputs, don't provide it.")
 
+  _companion_files = []
   if (defined(invoker.companion_files)) {
     foreach(_companion_file, invoker.companion_files) {
       assert(
@@ -58,6 +59,7 @@ template("bazel_host_tool") {
               get_path_info(_companion_file, "file") == _companion_file,
           "companion_files must be non-empty basenames, got ${_companion_file}.")
     }
+    _companion_files = invoker.companion_files
   }
 
   if (defined(invoker.output_name)) {
@@ -66,18 +68,67 @@ template("bazel_host_tool") {
     _output_name = target_name
   }
 
-  if (current_toolchain == toolchain_variant.base) {
-    _output_path = "${root_out_dir}/${_output_name}"
+  if (current_toolchain != toolchain_variant.base) {
+    # Variant toolchain (e.g. `host_x64-asan`): copy the outputs from the base
+    # toolchain's `root_out_dir` into this toolchain's `root_out_dir`.
+    #
+    # If in a variant toolchain, the expectation is to find the host binary
+    # in the _variant_'s toolchain outdir.  For non-Bazel targets, this is
+    # where they are compiled to, and then they're copied to the base
+    # toolchain location.  However, Bazel knows nothing about GN toolchain
+    # variants: the tool is built once, by the base toolchain instance of this
+    # target (see below), and lands in the base toolchain's `root_out_dir`. So
+    # we need to do the opposite and copy it from there to the variant
+    # toolchain outdir.
+    #
+    # Actions that use `host_out_dir` to locate the binary for compiled_action()
+    # expect to find the binary at the variant path, so we need this copy.
+    #
+    # For example, with `select_variant = [ "host_asan" ]`:
+    #
+    #   GN executable("foo"): built in the variant toolchain, copied to base.
+    #
+    #     :foo(host_x64-asan)  builds  host_x64-asan/foo
+    #     :foo(host_x64)       copies  host_x64-asan/foo -> host_x64/foo
+    #
+    #   bazel_host_tool("bar"): built by Bazel, copied to base, then variant.
+    #
+    #     :bar(host_x64)       runs Bazel, then copies
+    #                                  <bazel-out>/bar -> host_x64/bar
+    #     :bar(host_x64-asan)  copies  host_x64/bar -> host_x64-asan/bar
+    #
+    # (Bazel applies the host variant's sanitizer instrumentation only to C++
+    # binaries, so a C++ `bar` is an ASan binary in both locations. Rust
+    # binaries only get the coverage and profile variants, and Go binaries no
+    # variant instrumentation yet.)
+    _base_target = ":${target_name}(${toolchain_variant.base})"
+    _base_out_dir = get_label_info(_base_target, "root_out_dir")
 
+    copy(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "testonly",
+                               "visibility",
+                             ])
+      sources = []
+      foreach(_file, [ _output_name ] + _companion_files) {
+        sources += [ "${_base_out_dir}/${_file}" ]
+      }
+      outputs = [ "${root_out_dir}/{{source_file_part}}" ]
+      deps = [ _base_target ]
+    }
+    not_needed(invoker, "*")
+  } else {
+    # Base toolchain (e.g. `host_x64`): this is the only instance that
+    # produces the tool, either by building it with Bazel or, in sub-builds, by
+    # copying it from the parent build (see the two branches below). It also
+    # emits the `tool_paths` metadata, so each tool is listed once in
+    # `tool_paths.json` regardless of how many variant toolchains copy it.
     _install_host_tool =
         defined(invoker.install_host_tool) && invoker.install_host_tool &&
         # Only install in the "real" host toolchain.
         current_toolchain == host_toolchain
 
-    _companion_files = []
-    if (defined(invoker.companion_files)) {
-      _companion_files = invoker.companion_files
-    }
     _runtime_files = []
     foreach(_companion_file, _companion_files) {
       _runtime_files +=
@@ -91,174 +142,119 @@ template("bazel_host_tool") {
           label = get_label_info(":${target_name}", "label_with_toolchain")
           name = _output_name
           os = current_os
-          path = rebase_path(_output_path, root_build_dir)
+          path = rebase_path("${root_out_dir}/${_output_name}", root_build_dir)
           if (_runtime_files != []) {
             runtime_files = _runtime_files
           }
         },
       ]
     }
-  }
 
-  if (current_toolchain == toolchain_variant.base &&
-      _host_tools_base_path_override != "") {
-    # build/subbuild.py runs `gn gen` and Ninja directly, without
-    # build/regenerator.py, so sub-builds have no Bazel workspace or Ninja
-    # delayed-action worker and can't run bazel_action() targets. Like
-    # install_host_tools(), reuse the parent build's binary instead. This
-    # relies on the parent build having built the tool before starting the
-    # sub-build (see the `deps` of the subbuild() action).
-    _parent_build_files = []
-    foreach(_file, [ _output_name ] + _companion_files) {
-      _parent_build_file_rebased =
-          "${_host_tools_base_path_override}/" +
-          rebase_path("${root_out_dir}/${_file}", root_build_dir)
-      _parent_build_files += [ "//" + rebase_path(_parent_build_file_rebased,
-                                                  "//",
-                                                  root_build_dir) ]
-    }
-
-    _install_deps = []
-    if (_install_host_tool) {
-      _install_target = "${target_name}.install"
-      _install_deps += [ ":${_install_target}" ]
-
-      copy(_install_target) {
-        forward_variables_from(invoker, [ "testonly" ])
-        visibility = [ ":*" ]
-        sources = _parent_build_files
-        outputs = [ "${_host_tools_dir}/{{source_file_part}}" ]
-      }
-    }
-
-    copy(target_name) {
-      forward_variables_from(invoker,
-                             [
-                               "testonly",
-                               "visibility",
-                             ])
-      sources = _parent_build_files
-      outputs = [ "${root_out_dir}/{{source_file_part}}" ]
-      deps = _install_deps
-      metadata = _metadata
-    }
-    not_needed(invoker, "*")
-  } else if (current_toolchain == toolchain_variant.base) {
-    # If in the base toolchain, copy the Bazel outputs as normal. Variant
-    # toolchains need to be handled separately (see the else case below)
-
-    bazel_build_action(target_name) {
-      forward_variables_from(invoker,
-                             "*",
-                             [
-                               "output_name",
-                               "bazel_output_path",
-                               "install_host_tool",
-                               "companion_files",
-
-                               # standard "deep-forwarded" params
-                               "testonly",
-                               "visibility",
-                             ])
-      forward_variables_from(invoker,
-                             [
-                               "testonly",
-                               "visibility",
-                             ])
-
-      bazel_config = "host"
-
-      # We want to copy the binary to `//out/default/host_x64/my_tool` but
-      # the 'ninja_base_dir' defaults to `target_out_dir`, which is
-      # `//out/default/host_x64/some/path/`.
-      # Set `ninja_base_dir` to `root_build_dir` (ie, `//out/default`), so that
-      # here we can use an output path that's relative to the root of the build.
-      # This also allows us to install files in `host_tools_dir` if requested,
-      # which `root_out_dir` would not support.
-      ninja_base_dir = root_build_dir
-
-      copy_outputs = [
-        {
-          bazel = invoker.bazel_output_path
-
-          # We want to copy the binary to `//out/default/host_x64/my_tool` but
-          # the default 'ninja_base_dir' is `//out/default/host_x64/some/path/`
-          # and so above we forcibly set the `ninja_base_dir` to
-          # `//out/default`, so that here we can use an output path that's
-          # relative to the root of the build.
-          ninja = rebase_path(_output_path, root_build_dir)
-        },
-      ]
-
-      foreach(_companion_file, _companion_files) {
-        copy_outputs += [
-          {
-            bazel = "{{BAZEL_TARGET_OUT_DIR}}/${_companion_file}"
-            ninja = rebase_path("${root_out_dir}/${_companion_file}",
-                                root_build_dir)
-          },
-        ]
+    if (_host_tools_base_path_override != "") {
+      # Sub-build (`host_tools_base_path_override` is set, see
+      # //build/subbuild.gni): copy the tool from the parent build instead of
+      # building it.
+      #
+      # build/subbuild.py runs `gn gen` and Ninja directly, without
+      # build/regenerator.py, so sub-builds have no Bazel workspace or Ninja
+      # delayed-action worker and can't run bazel_action() targets. Like
+      # install_host_tools(), reuse the parent build's binary instead. This
+      # relies on the parent build having built the tool before starting the
+      # sub-build (see the `deps` of the subbuild() action).
+      _parent_build_files = []
+      foreach(_file, [ _output_name ] + _companion_files) {
+        _parent_build_file_rebased =
+            "${_host_tools_base_path_override}/" +
+            rebase_path("${root_out_dir}/${_file}", root_build_dir)
+        _parent_build_files +=
+            [ "//" +
+              rebase_path(_parent_build_file_rebased, "//", root_build_dir) ]
       }
 
-      # Add an additional copy in the host tools outdir if requested.
+      _install_deps = []
       if (_install_host_tool) {
-        copy_outputs += [
-          {
-            bazel = invoker.bazel_output_path
+        _install_target = "${target_name}.install"
+        _install_deps += [ ":${_install_target}" ]
 
-            # The use of 'root_build_dir' as 'ninja_base_dir' is why we can
-            # also copy to the `host_tools_dir` here, as it's also able to
-            # be expressed relative to the root_build_dir.
-            ninja = rebase_path("${_host_tools_dir}/${_output_name}",
-                                root_build_dir)
-          },
-        ]
+        copy(_install_target) {
+          forward_variables_from(invoker, [ "testonly" ])
+          visibility = [ ":*" ]
+          sources = _parent_build_files
+          outputs = [ "${_host_tools_dir}/{{source_file_part}}" ]
+        }
+      }
 
-        foreach(_companion_file, _companion_files) {
+      copy(target_name) {
+        forward_variables_from(invoker,
+                               [
+                                 "testonly",
+                                 "visibility",
+                               ])
+        sources = _parent_build_files
+        outputs = [ "${root_out_dir}/{{source_file_part}}" ]
+        deps = _install_deps
+        metadata = _metadata
+      }
+      not_needed(invoker, "*")
+    } else {
+      # Regular build: build the tool with Bazel, then copy the binary and its
+      # companion files from the Bazel output tree into each directory in
+      # `_output_dirs`, where GN dependents and `tool_paths.json` expect them:
+      # this toolchain's `root_out_dir`, plus `host_tools_dir` when
+      # `install_host_tool` is set.
+      _output_dirs = [ root_out_dir ]
+      if (_install_host_tool) {
+        _output_dirs += [ _host_tools_dir ]
+      }
+
+      bazel_build_action(target_name) {
+        forward_variables_from(invoker,
+                               "*",
+                               [
+                                 "output_name",
+                                 "bazel_output_path",
+                                 "install_host_tool",
+                                 "companion_files",
+
+                                 # standard "deep-forwarded" params
+                                 "testonly",
+                                 "visibility",
+                               ])
+        forward_variables_from(invoker,
+                               [
+                                 "testonly",
+                                 "visibility",
+                               ])
+
+        bazel_config = "host"
+
+        # Set `ninja_base_dir` to `root_build_dir` (e.g. `//out/default`) rather
+        # than the default `target_out_dir`
+        # (`//out/default/host_x64/some/path/`) so output paths can target
+        # `root_out_dir` and `host_tools_dir` directly.
+        ninja_base_dir = root_build_dir
+
+        copy_outputs = []
+        foreach(_dir, _output_dirs) {
           copy_outputs += [
             {
-              bazel = "{{BAZEL_TARGET_OUT_DIR}}/${_companion_file}"
-              ninja = rebase_path("${_host_tools_dir}/${_companion_file}",
-                                  root_build_dir)
+              bazel = invoker.bazel_output_path
+              ninja = rebase_path("${_dir}/${_output_name}", root_build_dir)
             },
           ]
+          foreach(_companion_file, _companion_files) {
+            copy_outputs += [
+              {
+                bazel = "{{BAZEL_TARGET_OUT_DIR}}/${_companion_file}"
+                ninja =
+                    rebase_path("${_dir}/${_companion_file}", root_build_dir)
+              },
+            ]
+          }
         }
+
+        metadata = _metadata
       }
-
-      metadata = _metadata
     }
-  } else {
-    # If in a variant toolchain, the expectation is to find the host binary
-    # in the _variant_'s toolchain outdir.  For non-Bazel targets, this is
-    # where they are compiled to, and then they're copied to the base
-    # toolchain location.  However, we need to do the opposite and copy it
-    # to the variant toolchain outdir.
-    #
-    # If `host_out_dir` would point at the non-variant path, then we could
-    # use that and avoid this copy.  Actions that are using `host_out_dir`
-    # to locate the binary for compiled_action() expect to find the
-    # binary at the variant path, so we need this copy.  If they used the
-    # copy in the non-variant location, then we could do a group with public
-    # deps here instead of the copy().
-
-    base_target = ":${target_name}(${toolchain_variant.base})"
-    base_target_outdir = get_label_info(base_target, "root_out_dir")
-
-    copy(target_name) {
-      forward_variables_from(invoker,
-                             [
-                               "testonly",
-                               "visibility",
-                             ])
-      sources = [ "${base_target_outdir}/${_output_name}" ]
-      if (defined(invoker.companion_files)) {
-        foreach(_companion_file, invoker.companion_files) {
-          sources += [ "${base_target_outdir}/${_companion_file}" ]
-        }
-      }
-      outputs = [ "${root_out_dir}/{{source_file_part}}" ]
-      deps = [ base_target ]
-    }
-    not_needed(invoker, "*")
   }
 }
