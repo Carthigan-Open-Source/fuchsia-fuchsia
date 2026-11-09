@@ -8,6 +8,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/virtualization/bin/guest:tests",
         "//src/virtualization/bin/vmm/device/virtio_balloon:virtio_balloon_unittests",
         "//src/virtualization/bin/vmm/device/virtio_console:virtio_console_unittests",
         "//src/virtualization/bin/vmm/device/virtio_gpu:virtio_gpu_unittests",
