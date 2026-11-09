@@ -5523,7 +5523,7 @@ for td in target_dirs:
                     "`CoderReport.disputed_findings` and `summary` asking the reviewer which aggregation "
                     "`test_suite()` (or where a new one, with a matching `bazel_test_suite` in "
                     "`BUILD.gn`, should be added if none exists) the package's `test_suite()`(s) should "
-                    "be added to, suggesting asking the Build team if they do not know"
+                    "be added to, suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do not know"
                 )
             )
             msg_text = (
@@ -5738,7 +5738,7 @@ for td in target_dirs:
                             f"reviewer which aggregation `test_suite()` (or where a new one, "
                             f"with a matching `bazel_test_suite` in `BUILD.gn`, should be added "
                             f"if none exists) the package's `test_suite()`(s) should be added to, "
-                            f"suggesting asking the Build team if they do not know"
+                            f"suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do not know"
                         )
                     )
                     msg_text = (
@@ -6471,7 +6471,7 @@ for td in target_dirs:
                     f"where a new one, with a matching `bazel_test_suite` in that "
                     f"directory's `BUILD.gn`, should be added if none exists) the "
                     f"package's `test_suite()`(s) should be added to, and suggesting "
-                    f"asking the Build team if they do not know.{wrap_hint}"
+                    f"asking a member of //build/bazel/BAZEL_OWNERS if they do not know.{wrap_hint}"
                 )
             findings.append({
                 "source": "cq_reachability",

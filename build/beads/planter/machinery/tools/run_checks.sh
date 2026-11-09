@@ -678,7 +678,7 @@ if blocking_findings:
                 "the reviewer which aggregation `test_suite()` -- or where a new one, "
                 "with a matching `bazel_test_suite` in `BUILD.gn`, should be added if "
                 "none exists -- the package's `test_suite()`(s) should be added to, "
-                "suggesting asking the Build team if they do not know). Drop stale "
+                "suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do not know). Drop stale "
                 "`disputed_findings` entries for checks that now pass (never drop "
                 "`test_suite_layout/expanded_empty_test_suite` while the `test_suite()` "
                 "expansion remains in the change). Each `reason` in "

@@ -40,10 +40,10 @@ Use when the package retains `BUILD.gn`.
   and report the unresolved finding(s) in `CoderReport.disputed_findings` and `summary` asking the
   reviewer which aggregation `test_suite()` (or where a new one, with a matching
   `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
-  `test_suite()`(s) should be added to, suggesting asking the Build team if they do not know), and list generated GN
-  test copies in `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`).
-  Never set `Build-Only: true` on any CL that adds, removes, or modifies test targets or `:tests`
-  edges.
+  `test_suite()`(s) should be added to, suggesting asking a member of
+  //build/bazel/BAZEL_OWNERS if they do not know), and list generated GN test copies in
+  `group("tests")` above the sentinel (host copies as `:<name>($host_toolchain)`). Never set
+  `Build-Only: true` on any CL that adds, removes, or modifies test targets or `:tests` edges.
 - **Starnix unit tests** (`test_type = "starnix"` or `.cml` including `starnix/unit_test.shard.cml`):
   Migrate to `fx_packaged_binary` + `fx_component_manifest` (`component_name` = old GN package name)
   + `fx_test_component(test_type = "starnix", deps = [...])` + `fx_package` + `fx_test` (adding

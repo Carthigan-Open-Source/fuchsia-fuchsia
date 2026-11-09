@@ -586,8 +586,8 @@ def check_per_package_bazel_test_suite(gn_rel):
                         f"reviewer which aggregation `test_suite()` (or where a new "
                         f"one, with a `bazel_test_suite()` in that directory's "
                         f"`BUILD.gn`, should be added if none exists) the package's "
-                        f"`test_suite()`(s) should be added to, suggesting asking the "
-                        f"Build team if they do not know."
+                        f"`test_suite()`(s) should be added to, suggesting asking a "
+                        f"member of //build/bazel/BAZEL_OWNERS if they do not know."
                     )
                 findings.append({
                     "source": "test_suite_layout",
@@ -707,7 +707,7 @@ def check_bazel_test_suite_only_build_gn(gn_rel):
             f"(or where a new one, with a `bazel_test_suite()` in that "
             f"directory's `BUILD.gn`, should be added if none exists) the "
             f"package's `test_suite()`(s) should be added to, suggesting "
-            f"asking the Build team if they do not know."
+            f"asking a member of //build/bazel/BAZEL_OWNERS if they do not know."
         )
     findings.append({
         "source": "test_suite_layout",

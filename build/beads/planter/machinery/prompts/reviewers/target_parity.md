@@ -106,9 +106,9 @@ emit findings to re-litigate rules owned by passing checks:
      test/library), `BUILD.gn` has nothing to generate below a sentinel and must NOT have
      `## BAZEL2GN SENTINEL`. (When a package defines both `"tests"` and `"host_tests"`, verify they
      are referenced in the same aggregation package / `BUILD.bazel` file; never require or suggest
-     a per-package `bazel_test_suite()` in an
-     individual package's `BUILD.gn`; if no aggregation `test_suite()` is found for the area, the
-     human reviewer or Build team determines which aggregation `test_suite()` -- or new one -- the
+     a per-package `bazel_test_suite()` in an individual package's `BUILD.gn`; if no aggregation
+     `test_suite()` is found for the area, the human reviewer or a member of
+     `//build/bazel/BAZEL_OWNERS` determines which aggregation `test_suite()` -- or new one -- the
      package's `test_suite()`(s) should be added to.)
 
 ## 2. Source, Attribute, Flag & Condition Equivalence

@@ -288,9 +288,10 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `CoderReport.disputed_findings` (`source`, `category`, `file`, and `reason`) and `summary`
   asking the human reviewer which aggregation `test_suite()` (or where a new one, with a
   matching `bazel_test_suite()` in `BUILD.gn`, should be added if none exists) the package's
-  `test_suite()`(s) should be added to (suggesting asking the Build team if they do not know). Never
-  wrap `test_suite`, `bazel_test_suite`, or `group("tests")` lists in `LINT.IfChange`: Bazel and
-  GN test lists diverge by design as more packages migrate.
+  `test_suite()`(s) should be added to (suggesting asking a member of
+  //build/bazel/BAZEL_OWNERS if they do not know). Never wrap `test_suite`, `bazel_test_suite`,
+  or `group("tests")` lists in `LINT.IfChange`: Bazel and GN test lists diverge by design as
+  more packages migrate.
 - **Dual-build test copies & `# @bazel2gn:skip`**: While a library has GN users, `bazel2gn`
   generates GN test copies below the sentinel (`<package_name>-gn` for test packages), listed in
   `group("tests")` (host copies as `":<name>($host_toolchain)"`). Skip a test rule or attribute
