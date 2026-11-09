@@ -50,6 +50,7 @@ namespace fdecl = fuchsia::component::decl;
 constexpr char kEchoServerUrl[] =
     "fuchsia-pkg://fuchsia.com/component_cpp_testing_realm_builder_tests#meta/echo_server.cm";
 constexpr char kEchoServerScUrl[] = "#meta/echo_server_sc.cm";
+constexpr char kEchoServerConfigCapUrl[] = "#meta/echo_server_config_cap.cm";
 constexpr char kEchoServerFragmentOnlyUrl[] = "#meta/echo_server.cm";
 constexpr char kEchoServiceServerUrl[] = "#meta/echo_service_server.cm";
 
@@ -207,6 +208,157 @@ TEST_F(RealmBuilderTest, SetConfigValueFails) {
                                      std::vector<std::string>{"abcdefghijklmnopqrstuvwxyz", "abc"});
       },
       "");
+}
+
+TEST_F(RealmBuilderTest, ConfigCapabilityDefaultValuesOnly) {
+  static constexpr char kEchoServerConfigCap[] = "echo_server_config_cap";
+
+  auto realm_builder = RealmBuilder::Create();
+  realm_builder.AddChild(kEchoServerConfigCap, kEchoServerConfigCapUrl);
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
+                               .source = ParentRef(),
+                               .targets = {ChildRef{kEchoServerConfigCap}}});
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{test::placeholders::Echo::Name_}},
+                               .source = ChildRef{kEchoServerConfigCap},
+                               .targets = {ParentRef()}});
+  auto realm = realm_builder.Build(dispatcher());
+  auto echo = realm.component().ConnectSync<test::placeholders::Echo>();
+  fidl::StringPtr response;
+  ASSERT_EQ(echo->EchoString("hello", &response), ZX_OK);
+  EXPECT_EQ(response,
+            fidl::StringPtr(
+                "hello "
+                "[1][255][65535][4000000000][8000000000][-127][-32766][-2000000000][-4000000000]["
+                "hello][1,0,][1,2,][2,3,][3,4,][4,5,][-1,-2,][-2,-3,][-3,-4,][-4,-5,][foo,bar,]"));
+}
+
+TEST_F(RealmBuilderTest, RoutesAllConfigCapabilities) {
+  static constexpr char kEchoServerConfigCap[] = "echo_server_config_cap";
+
+  auto realm_builder = RealmBuilder::Create();
+  realm_builder.AddChild(kEchoServerConfigCap, kEchoServerConfigCapUrl);
+  std::vector<ConfigCapability> configurations;
+  configurations.push_back({.name = "fuchsia.config.MyFlag", .value = ConfigValue::Bool(false)});
+  configurations.push_back({.name = "fuchsia.config.MyUint8", .value = ConfigValue::Uint8(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint16", .value = ConfigValue::Uint16(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint32", .value = ConfigValue::Uint32(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint64", .value = ConfigValue::Uint64(1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt8", .value = ConfigValue::Int8(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt16", .value = ConfigValue::Int16(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt32", .value = ConfigValue::Int32(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt64", .value = ConfigValue::Int64(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyString", .value = "foo"});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfFlag", .value = std::vector<bool>{false, true}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfUint8", .value = std::vector<uint8_t>{1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfUint16", .value = std::vector<uint16_t>{1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfUint32", .value = std::vector<uint32_t>{1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfUint64", .value = std::vector<uint64_t>{1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfInt8", .value = std::vector<int8_t>{-1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfInt16", .value = std::vector<int16_t>{-1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfInt32", .value = std::vector<int32_t>{-1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfInt64", .value = std::vector<int64_t>{-1, 1}});
+  configurations.push_back(
+      {.name = "fuchsia.config.MyVectorOfString", .value = std::vector<std::string>{"bar", "foo"}});
+  realm_builder.AddConfiguration(std::move(configurations));
+  realm_builder.AddRoute(Route{.capabilities =
+                                   {
+                                       Config{.name = "fuchsia.config.MyFlag"},
+                                       Config{.name = "fuchsia.config.MyUint8"},
+                                       Config{.name = "fuchsia.config.MyUint16"},
+                                       Config{.name = "fuchsia.config.MyUint32"},
+                                       Config{.name = "fuchsia.config.MyUint64"},
+                                       Config{.name = "fuchsia.config.MyInt8"},
+                                       Config{.name = "fuchsia.config.MyInt16"},
+                                       Config{.name = "fuchsia.config.MyInt32"},
+                                       Config{.name = "fuchsia.config.MyInt64"},
+                                       Config{.name = "fuchsia.config.MyString"},
+                                       Config{.name = "fuchsia.config.MyVectorOfFlag"},
+                                       Config{.name = "fuchsia.config.MyVectorOfUint8"},
+                                       Config{.name = "fuchsia.config.MyVectorOfUint16"},
+                                       Config{.name = "fuchsia.config.MyVectorOfUint32"},
+                                       Config{.name = "fuchsia.config.MyVectorOfUint64"},
+                                       Config{.name = "fuchsia.config.MyVectorOfInt8"},
+                                       Config{.name = "fuchsia.config.MyVectorOfInt16"},
+                                       Config{.name = "fuchsia.config.MyVectorOfInt32"},
+                                       Config{.name = "fuchsia.config.MyVectorOfInt64"},
+                                       Config{.name = "fuchsia.config.MyVectorOfString"},
+                                   },
+                               .source = SelfRef{},
+                               .targets = {ChildRef{kEchoServerConfigCap}}});
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{test::placeholders::Echo::Name_}},
+                               .source = ChildRef{kEchoServerConfigCap},
+                               .targets = {ParentRef()}});
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
+                               .source = ParentRef(),
+                               .targets = {ChildRef{kEchoServerConfigCap}}});
+  auto realm = realm_builder.Build(dispatcher());
+  auto echo = realm.component().ConnectSync<test::placeholders::Echo>();
+  fidl::StringPtr response;
+  ASSERT_EQ(echo->EchoString("hello", &response), ZX_OK);
+  EXPECT_EQ(response, fidl::StringPtr("hello "
+                                      "[0][1][1][1][1][-1][-1][-1][-1][foo][0,1,][1,1,][1,1,][1,1,]"
+                                      "[1,1,][-1,1,][-1,1,][-1,1,][-1,1,][bar,foo,]"));
+}
+
+TEST_F(RealmBuilderTest, MixDefaultAndRoutedConfigCapabilities) {
+  static constexpr char kEchoServerConfigCap[] = "echo_server_config_cap";
+
+  auto realm_builder = RealmBuilder::Create();
+  realm_builder.AddChild(kEchoServerConfigCap, kEchoServerConfigCapUrl);
+  std::vector<ConfigCapability> configurations;
+  configurations.push_back({.name = "fuchsia.config.MyFlag", .value = ConfigValue::Bool(false)});
+  configurations.push_back({.name = "fuchsia.config.MyUint8", .value = ConfigValue::Uint8(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint16", .value = ConfigValue::Uint16(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint32", .value = ConfigValue::Uint32(1)});
+  configurations.push_back({.name = "fuchsia.config.MyUint64", .value = ConfigValue::Uint64(1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt8", .value = ConfigValue::Int8(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt16", .value = ConfigValue::Int16(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt32", .value = ConfigValue::Int32(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyInt64", .value = ConfigValue::Int64(-1)});
+  configurations.push_back({.name = "fuchsia.config.MyString", .value = "foo"});
+  realm_builder.AddConfiguration(std::move(configurations));
+  realm_builder.AddRoute(Route{.capabilities =
+                                   {
+                                       Config{.name = "fuchsia.config.MyFlag"},
+                                       Config{.name = "fuchsia.config.MyUint8"},
+                                       Config{.name = "fuchsia.config.MyUint16"},
+                                       Config{.name = "fuchsia.config.MyUint32"},
+                                       Config{.name = "fuchsia.config.MyUint64"},
+                                       Config{.name = "fuchsia.config.MyInt8"},
+                                       Config{.name = "fuchsia.config.MyInt16"},
+                                       Config{.name = "fuchsia.config.MyInt32"},
+                                       Config{.name = "fuchsia.config.MyInt64"},
+                                       Config{.name = "fuchsia.config.MyString"},
+                                   },
+                               .source = SelfRef{},
+                               .targets = {ChildRef{kEchoServerConfigCap}}});
+  realm_builder.AddRoute(
+      Route{.capabilities = {Config{.name = "fuchsia.config.MyVectorOfFlag",
+                                    .availability = fdecl::Availability::OPTIONAL}},
+            .source = VoidRef{},
+            .targets = {ChildRef{kEchoServerConfigCap}}});
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{test::placeholders::Echo::Name_}},
+                               .source = ChildRef{kEchoServerConfigCap},
+                               .targets = {ParentRef()}});
+  realm_builder.AddRoute(Route{.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
+                               .source = ParentRef(),
+                               .targets = {ChildRef{kEchoServerConfigCap}}});
+  auto realm = realm_builder.Build(dispatcher());
+  auto echo = realm.component().ConnectSync<test::placeholders::Echo>();
+  fidl::StringPtr response;
+  ASSERT_EQ(echo->EchoString("hello", &response), ZX_OK);
+  EXPECT_EQ(response, fidl::StringPtr("hello "
+                                      "[0][1][1][1][1][-1][-1][-1][-1][foo][1,0,][1,2,][2,3,][3,4,]"
+                                      "[4,5,][-1,-2,][-2,-3,][-3,-4,][-4,-5,][foo,bar,]"));
 }
 
 TEST_F(RealmBuilderTest, RoutesProtocolFromRelativeChild) {

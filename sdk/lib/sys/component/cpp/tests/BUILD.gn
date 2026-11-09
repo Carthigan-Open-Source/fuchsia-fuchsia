@@ -120,6 +120,12 @@ fuchsia_component("echo_server_sc") {
   deps = [ ":echo_server_sc_bin" ]
 }
 
+fuchsia_component("echo_server_config_cap") {
+  testonly = true
+  manifest = "meta/echo_server_config_cap.cml"
+  deps = [ ":echo_server_sc_bin" ]
+}
+
 fuchsia_structured_config_cpp_elf_lib("echo_server_config_lib") {
   testonly = true
   cm_label = ":echo_server_sc_manifest"
@@ -204,6 +210,7 @@ fuchsia_test_package("component_cpp_testing_realm_builder_tests") {
   ]
   deps = [
     ":echo_server",
+    ":echo_server_config_cap",
     ":echo_server_default_config",
     ":echo_server_sc",
     ":pre_populated_realm",
