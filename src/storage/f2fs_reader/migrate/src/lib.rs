@@ -90,7 +90,6 @@ fn migrate_xattr(
                     "unexpected security xattr {:?}",
                     xattr.name
                 );
-                // TODO(https://fxbug.dev/450104899): Ensure that 'security.sehash' is also treated as 'security' xattr namespace.
                 let mut name: Vec<u8> = b"security.".into();
                 name.extend_from_slice(&xattr.name);
                 transaction.add(
