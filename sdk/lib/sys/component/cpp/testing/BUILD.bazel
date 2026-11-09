@@ -36,12 +36,7 @@ idk_cc_source_library(
     public_configs = ["//sdk/config"],
     stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = [
-        "//sdk/lib/driver/devicetree/testing:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//src/media/audio/drivers/tests:__pkg__",
-        "//src/ui/scenic/lib/flatland/testing:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
         "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",

@@ -164,6 +164,7 @@ idk_cc_source_library(
         "//src/graphics/display/lib/driver-framework-migration-utils/metadata:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",
         "//src/lib/fidl/llcpp:__subpackages__",
+        "//src/performance/memory/thrasher:__pkg__",
         "//src/storage/memfs:__pkg__",
         "//src/sys/loopback_resolver:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]

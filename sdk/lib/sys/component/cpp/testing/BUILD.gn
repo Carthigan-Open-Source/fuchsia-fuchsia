@@ -74,13 +74,7 @@ if (is_fuchsia) {
     include_base = "//sdk"
     public_configs = [ "//sdk/config" ]
     stable = true
-    visibility = [
-      ":*",
-      "//sdk/lib/driver/devicetree/testing:*",
-      "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-      "//src/media/audio/drivers/tests:*",
-      "//src/ui/scenic/lib/flatland/testing:*",
-    ]
+    visibility = [ "//*" ]
     public_deps = [
       "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
       "//sdk/fidl/fuchsia.component:fuchsia.component_hlcpp",
