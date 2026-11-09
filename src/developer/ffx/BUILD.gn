@@ -322,6 +322,7 @@ group("tests") {
     "core:tests($host_toolchain)",
     "lib:tests($host_toolchain)",
     "playground:tests($host_toolchain)",
+    "plugins/doctor:tests($host_toolchain)",
     "plugins/emulator/common:ffx_emulator_common_test($host_toolchain)",
     "plugins/package:tests($host_toolchain)",
     "plugins/platform/preflight:tests($host_toolchain)",
