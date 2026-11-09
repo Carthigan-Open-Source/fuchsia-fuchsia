@@ -11,6 +11,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/testing/system-validation:tests",
+        "//src/testing/trf_codegen/lib/runtime:tests",
     ],
 )
 
