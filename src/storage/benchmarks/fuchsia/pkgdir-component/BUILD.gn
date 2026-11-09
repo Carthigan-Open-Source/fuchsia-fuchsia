@@ -13,12 +13,15 @@ rustc_binary("bin") {
   sources = [ "src/main.rs" ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
     "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-component",
     "//src/lib/trace/rust:trace-provider",
     "//src/storage/benchmarks/fuchsia/pkgdir-component/fidl/test.pkgdir:test.pkgdir_rust",
+    "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
+    "//src/storage/lib/blob_pager_and_verifier",
     "//src/sys/pkg/lib/blobfs",
     "//src/sys/pkg/lib/fuchsia-hash",
     "//src/sys/pkg/lib/package-directory",

@@ -687,15 +687,11 @@ mod tests {
             COLD_FAULT_SAMPLES,
         )
         .await;
-        check_benchmark(
-            ColdPageFaultBenchmark::new_zstd_55(),
-            Fxblob::with_driver_paging(),
-            COLD_FAULT_SAMPLES,
-        )
-        .await;
+        check_benchmark(ColdPageFaultBenchmark::new_zstd_55(), Fxblob::new(), COLD_FAULT_SAMPLES)
+            .await;
         check_benchmark(
             ColdPageFaultBenchmark::new_uncompressed(1024),
-            Fxblob::with_driver_paging(),
+            Fxblob::new(),
             COLD_FAULT_SAMPLES,
         )
         .await;

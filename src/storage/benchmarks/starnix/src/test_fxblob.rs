@@ -257,6 +257,7 @@ impl Directory for ErofsBlobSubdir {
                     .await
                     .expect("ClearCaches transport error")
                     .expect("ClearCaches failed");
+                this.fs.clear_unreferenced_blobs();
                 let vmo = this.fs.get_vmo(&this.blob_hash).await;
                 *blob_guard = Some(VmoBlob::new(vmo, this.blob_hash.into()));
                 drop(blob_guard);
