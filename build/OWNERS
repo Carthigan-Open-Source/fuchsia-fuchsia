@@ -1,3 +1,7 @@
+# TODO(ddorwin): Replace the list of individuals with the line below once that
+# file no longer depends on this file.
+# file:/build/BUILD_OWNERS
+
 aaronwood@google.com
 ddorwin@google.com
 digit@google.com
@@ -8,4 +12,3 @@ waynechou@google.com
 wittrock@google.com
 
 per-file fuzz.gni = file://src/sys/fuzzing/OWNERS
-per-file security.gni = file://src/security/OWNERS
