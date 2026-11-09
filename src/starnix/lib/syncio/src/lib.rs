@@ -1415,8 +1415,8 @@ impl Zxio {
     }
 
     pub fn accept(&self) -> Result<Result<Zxio, ZxioErrorCode>, zx::Status> {
-        let mut addrlen = std::mem::size_of::<sockaddr_storage>() as socklen_t;
-        let mut addr = vec![0u8; addrlen as usize];
+        let mut addrlen = size_of::<sockaddr_storage>() as socklen_t;
+        let mut addr = [0u8; size_of::<sockaddr_storage>()];
         let zxio = Zxio::default();
         let mut out_code = 0;
         #[allow(
@@ -1440,8 +1440,8 @@ impl Zxio {
     }
 
     pub fn getsockname(&self) -> Result<Result<Vec<u8>, ZxioErrorCode>, zx::Status> {
-        let mut addrlen = std::mem::size_of::<sockaddr_storage>() as socklen_t;
-        let mut addr = vec![0u8; addrlen as usize];
+        let mut addrlen = size_of::<sockaddr_storage>() as socklen_t;
+        let mut addr = [0u8; size_of::<sockaddr_storage>()];
         let mut out_code = 0;
         #[allow(
             clippy::undocumented_unsafe_blocks,
@@ -1463,8 +1463,8 @@ impl Zxio {
     }
 
     pub fn getpeername(&self) -> Result<Result<Vec<u8>, ZxioErrorCode>, zx::Status> {
-        let mut addrlen = std::mem::size_of::<sockaddr_storage>() as socklen_t;
-        let mut addr = vec![0u8; addrlen as usize];
+        let mut addrlen = size_of::<sockaddr_storage>() as socklen_t;
+        let mut addr = [0u8; size_of::<sockaddr_storage>()];
         let mut out_code = 0;
         #[allow(
             clippy::undocumented_unsafe_blocks,
@@ -1621,7 +1621,7 @@ impl Zxio {
         flags: u32,
     ) -> Result<Result<RecvMessageInfo, ZxioErrorCode>, zx::Status> {
         let mut msg = msghdr::default();
-        let mut addr = vec![0u8; std::mem::size_of::<sockaddr_storage>()];
+        let mut addr = [0u8; size_of::<sockaddr_storage>()];
         msg.msg_name = addr.as_mut_ptr() as *mut c_void;
         msg.msg_namelen = addr.len() as u32;
 
@@ -1630,7 +1630,7 @@ impl Zxio {
             i32::try_from(buffer.len()).map_err(|_: TryFromIntError| zx::Status::INVALID_ARGS)?;
         msg.msg_iov = buffer.as_mut_ptr();
 
-        let mut cmsg_buffer = vec![0u8; MAX_CMSGS_BUFFER];
+        let mut cmsg_buffer = [0u8; MAX_CMSGS_BUFFER];
         msg.msg_control = cmsg_buffer.as_mut_ptr() as *mut c_void;
         msg.msg_controllen = cmsg_buffer.len() as u32;
 

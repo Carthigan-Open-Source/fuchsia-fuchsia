@@ -616,7 +616,7 @@ pub fn send_fake_nflog_message(uid: u32) {
     write_attr(&mut msg_body, NFULA_UID, &uid_bytes);
 
     // Write PAYLOAD attribute (placeholder IPv4 header)
-    let mut ip_hdr = vec![0u8; 20];
+    let mut ip_hdr = [0u8; 20];
     ip_hdr[0] = 0x45; // Version 4, IHL 5
     ip_hdr[12..16].copy_from_slice(&[127, 0, 0, 1]);
     ip_hdr[16..20].copy_from_slice(&[8, 8, 8, 8]);
