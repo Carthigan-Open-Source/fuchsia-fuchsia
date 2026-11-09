@@ -228,6 +228,7 @@ type GCE struct {
 	loggerCtx            context.Context
 	opts                 Options
 	serial               io.ReadWriteCloser
+	mediatorTimeout      time.Duration
 	serialConnectTimeout time.Duration
 	// serialConnectBackoff overrides the default backoff used when retrying
 	// serial connection and GCE instance creation.
@@ -279,10 +280,6 @@ func defaultExponentialBackoff() retry.Backoff {
 	return retry.NewExponentialBackoff(15*time.Second, 2*time.Minute, 2)
 }
 
-func defaultMediatorBackoff() retry.Backoff {
-	return retry.WithMaxDuration(defaultExponentialBackoff(), defaultMediatorTimeout)
-}
-
 func (g *GCE) initTarget(ctx context.Context) error {
 	createFn := g.createInstanceFn
 	if createFn == nil {
@@ -296,22 +293,28 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	if connectFn == nil {
 		connectFn = g.connectToSerial
 	}
+	mediatorTimeout := g.mediatorTimeout
+	if mediatorTimeout <= 0 {
+		mediatorTimeout = defaultMediatorTimeout
+	}
 	connectTimeout := g.serialConnectTimeout
 	if connectTimeout <= 0 {
 		connectTimeout = defaultSerialConnectTimeout
 	}
-
-	connectSerial := func() error {
-		logger.Infof(ctx, "setting up the serial connection to the GCE instance")
+	newBackoff := func(timeout time.Duration) retry.Backoff {
 		baseBackoff := g.serialConnectBackoff
 		if baseBackoff == nil {
 			baseBackoff = defaultExponentialBackoff()
 		}
-		backoff := retry.WithMaxDuration(baseBackoff, connectTimeout)
+		return retry.WithMaxDuration(baseBackoff, timeout)
+	}
+
+	connectSerial := func() error {
+		logger.Infof(ctx, "setting up the serial connection to the GCE instance")
 		connectSerialErrs := make(chan error)
 		defer close(connectSerialErrs)
 		go logErrors(ctx, "connectToSerial()", connectSerialErrs)
-		if err := retry.Retry(ctx, backoff, connectFn, connectSerialErrs); err != nil {
+		if err := retry.Retry(ctx, newBackoff(connectTimeout), connectFn, connectSerialErrs); err != nil {
 			return err
 		}
 		logger.Infof(ctx, "successfully connected to serial")
@@ -324,34 +327,21 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		// if serial connection fails. Instead, gce_mediator associates every
 		// created instance in Datastore with the Swarming task ID and automatically
 		// garbage-collects all instances belonging to the task once it completes.
-		createBackoff := g.serialConnectBackoff
-		if createBackoff == nil {
-			createBackoff = defaultExponentialBackoff()
-		}
-		createBackoff.Reset()
 		var lastErr error
 		for attempt := 1; attempt <= maxCreateInstanceAttempts; attempt++ {
 			g.config.InstanceName = ""
 			g.config.Zone = ""
 			logger.Infof(ctx, "creating the GCE instance (attempt %d/%d)", attempt, maxCreateInstanceAttempts)
-			if err := createFn(); err != nil {
-				lastErr = err
-				if ctx.Err() != nil {
-					return err
-				}
-				if attempt == maxCreateInstanceAttempts {
-					break
-				}
-				delay := createBackoff.Next()
-				logger.Warningf(ctx, "failed to create GCE instance on attempt %d/%d (%s); retrying in %s", attempt, maxCreateInstanceAttempts, err, delay)
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
-				}
-				continue
+			createErrs := make(chan error)
+			go logErrors(ctx, "createInstance()", createErrs)
+			err := retry.Retry(ctx, newBackoff(mediatorTimeout), createFn, createErrs)
+			close(createErrs)
+			if err != nil {
+				// Return immediately rather than repeating the 5-minute
+				// createInstance backoff loop maxCreateInstanceAttempts times;
+				// the outer loop is strictly for recreating a VM whose serial
+				// console failed to become reachable after creation succeeded.
+				return fmt.Errorf("failed to create GCE instance: %w", err)
 			}
 			logger.Infof(ctx, "successfully created GCE instance: Name: %s, Zone: %s", g.config.InstanceName, g.config.Zone)
 			if err := connectSerial(); err != nil {
@@ -372,7 +362,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 
 	// The instance has already been created, so add the SSH key to it.
 	logger.Infof(ctx, "adding the SSH public key to GCE instance %s", g.config.InstanceName)
-	if err := retry.Retry(ctx, defaultMediatorBackoff(), addKeyFn, nil); err != nil {
+	if err := retry.Retry(ctx, newBackoff(mediatorTimeout), addKeyFn, nil); err != nil {
 		return err
 	}
 	logger.Infof(ctx, "successfully added SSH key")

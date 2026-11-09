@@ -337,7 +337,7 @@ func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnSerialTimeout(t *testin
 	}
 }
 
-func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnCreateFailure(t *testing.T) {
+func TestGCEInitTargetBoundsCreateInstanceTimeoutWithoutOuterLoop(t *testing.T) {
 	ctx := context.Background()
 	var createCalls int
 	var connectCalls int
@@ -349,7 +349,8 @@ func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnCreateFailure(t *testin
 			MachineShape: "c4a-standard-4",
 		},
 		loggerCtx:            ctx,
-		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
+		mediatorTimeout:      25 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
 		createInstanceFn: func() error {
 			createCalls++
 			return errMediator
@@ -367,19 +368,18 @@ func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnCreateFailure(t *testin
 	if !errors.Is(err, errMediator) {
 		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errMediator)
 	}
-	wantSubstr := fmt.Sprintf("after %d attempts", maxCreateInstanceAttempts)
-	if !strings.Contains(err.Error(), wantSubstr) {
-		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), wantSubstr)
+	if !strings.Contains(err.Error(), "failed to create GCE instance") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to create GCE instance")
 	}
-	if createCalls != maxCreateInstanceAttempts {
-		t.Errorf("createCalls = %d, want %d", createCalls, maxCreateInstanceAttempts)
+	if createCalls < 2 {
+		t.Errorf("createCalls = %d, want >= 2 retries within mediatorTimeout", createCalls)
 	}
 	if connectCalls != 0 {
 		t.Errorf("connectCalls = %d, want 0", connectCalls)
 	}
 }
 
-func TestGCEInitTargetRetriesCreateInstanceFailureAndSucceeds(t *testing.T) {
+func TestGCEInitTargetRetriesCreateInstanceWhileImagePendingAndSucceeds(t *testing.T) {
 	ctx := context.Background()
 	var createCalls int
 	var connectCalls int
@@ -390,12 +390,16 @@ func TestGCEInitTargetRetriesCreateInstanceFailureAndSucceeds(t *testing.T) {
 			MachineShape: "c4a-standard-4",
 		},
 		loggerCtx:            ctx,
+		mediatorTimeout:      100 * time.Millisecond,
 		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
 	}
+	// Simulate createInstance failing more than maxCreateInstanceAttempts (3)
+	// times while the GCE image is still PENDING, then succeeding within a
+	// single mediatorTimeout window.
 	g.createInstanceFn = func() error {
 		createCalls++
-		if createCalls == 1 {
-			return errors.New("transient mediator 503")
+		if createCalls <= maxCreateInstanceAttempts+1 {
+			return errors.New("source image fuchsia-123 is not ready yet (status: PENDING)")
 		}
 		g.config.InstanceName = "fuchsia-gce-live-a"
 		g.config.Zone = "us-central1-a"
@@ -409,8 +413,8 @@ func TestGCEInitTargetRetriesCreateInstanceFailureAndSucceeds(t *testing.T) {
 	if err := g.initTarget(ctx); err != nil {
 		t.Fatalf("g.initTarget() failed: %s", err)
 	}
-	if createCalls != 2 {
-		t.Errorf("createCalls = %d, want 2", createCalls)
+	if createCalls != maxCreateInstanceAttempts+2 {
+		t.Errorf("createCalls = %d, want %d", createCalls, maxCreateInstanceAttempts+2)
 	}
 	if connectCalls != 1 {
 		t.Errorf("connectCalls = %d, want 1", connectCalls)
