@@ -2498,24 +2498,6 @@ def check_rust_test_output_name_collision():
 check_rust_test_output_name_collision()
 
 
-# Load review_diff findings from PLANTER_REVIEW_DIFF_JSON or the shared `planter diff`
-# fallback, pinning the resolved change base for direct (non-run_checks.sh) runs.
-def _load_review_diff_findings_with_fallback():
-    if pcl is None or os.environ.get("PLANTER_SKIP_DIFF_COVERAGE") == "1":
-        return []
-    os.environ["PLANTER_CHANGE_BASE"] = change_base
-    os.environ["PLANTER_RESOLVED_CHANGE_BASE"] = change_base
-    return pcl.read_review_diff_findings(workdir)
-
-
-# Emit INFO waiver entries for false-positive review_diff alignment warnings that no
-# other verifier covers: GN `ifs_shared_library` mapped to `cc_link_stub_from_ifs_file`
-# and default-named cutover `:<name>-lib` library deps. Pre-existing unchanged targets,
-# companion-manifest attrs, @bazel2gn:raw_attribute/raw_overwrite attrs and deps,
-# fx_packaged_binary wrapper deps, cross-language Rust metadata deps and obsolete
-# "Retained in GN" comments are verified (more strictly) by migration_sanity
-# waive_verified_review_diff_findings and tools/run_checks.sh, so they are not
-# re-waived here.
 # Check that GN `disable_rustdoc = true` on Rust targets is preserved below
 # `## BAZEL2GN SENTINEL` when `BUILD.gn` still defines the target in dual builds.
 # In Case 1 (`BUILD.gn` deleted), Bazel Rust rules do not generate rustdoc by
@@ -2527,11 +2509,6 @@ DISABLE_RUSTDOC_TEMPLATES = {
     "rustc_staticlib",
 }
 DISABLE_RUSTDOC_TRUE_RE = re.compile(r"(?<![\w.])disable_rustdoc\s*=\s*true\b")
-BAZEL_RUST_RULE_RE = re.compile(
-    r"(?m)^\s*(rustc_library|rustc_binary|rustc_binary_host_tool|"
-    r"idk_rustc_binary_host_tool|ffx_tool|idk_ffx_tool|ffx_plugin|"
-    r"rustc_proc_macro|rustc_staticlib|rustc_test|host_rustc_test)\s*\("
-)
 
 
 def _collect_changed_gn_files_for_rustdoc():
@@ -2602,110 +2579,7 @@ def check_retained_gn_disable_rustdoc():
             _emit(findings, "gn_only_attr_dropped", "error", gn_rel, gn_line, msg, rem)
 
 
-# Verify that `review_diff` `attribute_alignment` on `disable_rustdoc` is safe to
-# waive because Bazel Rust rules do not build rustdoc by default and any retained
-# GN target in `BUILD.gn` still preserves `disable_rustdoc = true`.
-def _verify_disable_rustdoc_waiver(pkg_dir, tname, bz_txt):
-    if not (tname and bz_txt and BAZEL_RUST_RULE_RE.search(bz_txt)):
-        return None
-    if not re.search(r'(?m)^\s*name\s*=\s*"' + re.escape(tname) + r'"', bz_txt):
-        return None
-    gn_abs = (
-        os.path.join(workdir, pkg_dir, "BUILD.gn")
-        if pkg_dir
-        else os.path.join(workdir, "BUILD.gn")
-    )
-    if os.path.isfile(gn_abs):
-        try:
-            with open(gn_abs, encoding="utf-8") as gf:
-                gn_txt = gf.read()
-        except OSError:
-            return None
-        cur_gn_targets = targets(gn_txt)
-        if tname in cur_gn_targets and cur_gn_targets[tname][0] in DISABLE_RUSTDOC_TEMPLATES:
-            if not DISABLE_RUSTDOC_TRUE_RE.search(cur_gn_targets[tname][2]):
-                return None
-            return (
-                "Bazel Rust rules do not generate rustdoc by default, and "
-                "`disable_rustdoc = true` is preserved on the generated GN target "
-                "in `BUILD.gn`."
-            )
-    return (
-        "Bazel Rust rules do not generate rustdoc by default, so GN "
-        "`disable_rustdoc = true` needs no Bazel attribute."
-    )
-
-
-def waive_false_positive_review_diff_warnings():
-    rd_findings = _load_review_diff_findings_with_fallback()
-    for rf in rd_findings:
-        cat = rf.get("category", "")
-        rfile = rf.get("file", "")
-        rline = rf.get("line", 1)
-        rmsg = rf.get("message", "")
-        rrem = rf.get("remediation", "")
-        pkg_dir = os.path.dirname(rfile).strip("/") if rfile else ""
-        bz_abs = os.path.join(workdir, pkg_dir, "BUILD.bazel") if pkg_dir else ""
-        bz_txt = ""
-        if bz_abs and os.path.isfile(bz_abs):
-            try:
-                bz_txt = open(bz_abs, encoding="utf-8").read()
-            except OSError:
-                bz_txt = ""
-        waiver_reason = None
-        m_tgt = re.match(r'^Target "([^"]+)"', rmsg)
-        tname = m_tgt.group(1) if m_tgt else ""
-        if cat == "attribute_alignment" and tname:
-            if "abi in GN not carried over to Bazel" in rmsg and (
-                "cc_link_stub_from_ifs_file" in bz_txt and "ifs_file" in bz_txt
-            ):
-                waiver_reason = (
-                    "In Bazel, `cc_link_stub_from_ifs_file` declares the `.ifs` ABI file "
-                    "via `ifs_file` rather than GN `ifs_shared_library`'s `abi` attribute."
-                )
-            elif (
-                "Unusual rule mapping from ifs_shared_library to cc_link_stub_from_ifs_file"
-                in rmsg
-            ):
-                waiver_reason = (
-                    "`cc_link_stub_from_ifs_file` is the canonical Bazel equivalent of "
-                    "GN `ifs_shared_library`."
-                )
-            elif "disable_rustdoc in GN not carried over to Bazel" in rmsg:
-                waiver_reason = _verify_disable_rustdoc_waiver(pkg_dir, tname, bz_txt)
-        elif cat == "dep_alignment" and tname and "unmatched in GN:" in rmsg:
-            m_unm = re.search(r"unmatched in GN:\s*\[([^\]]+)\]", rmsg)
-            unm_items = (
-                [x.strip() for x in m_unm.group(1).split(",") if x.strip()]
-                if m_unm
-                else []
-            )
-            if unm_items and all(
-                u.startswith("//")
-                and ":" in u
-                and u.split(":", 1)[1].endswith(("-lib", "_lib"))
-                and f'"{u.split(":", 1)[0]}"' in bz_txt
-                for u in unm_items
-            ):
-                waiver_reason = (
-                    "The GN `:<name>-lib` target corresponds to the default package "
-                    "target `//<pkg>` in `BUILD.bazel` after `BUILD.gn` deletion."
-                )
-        if waiver_reason:
-            findings.append({
-                "source": "gn_attr_parity",
-                "category": cat,
-                "severity": "info",
-                "file": rfile,
-                "line": rline,
-                "message": rmsg,
-                "remediation": rrem,
-                "waiver": waiver_reason,
-            })
-
-
 check_retained_gn_disable_rustdoc()
-waive_false_positive_review_diff_warnings()
 
 deduped_findings = []
 seen_keys = set()

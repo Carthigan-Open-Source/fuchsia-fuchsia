@@ -1,6 +1,6 @@
 {
     "version": 1,
-    "min_planter_cl": 1010931925,
+    "min_planter_cl": 1016751681,
     "checks": [
         {
             "name": "planter_version",

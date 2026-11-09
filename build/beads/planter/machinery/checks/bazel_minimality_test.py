@@ -1070,171 +1070,6 @@ class MachineryRound1FixesTest(unittest.TestCase):
                 drop_findings[0]["remediation"],
             )
 
-    def test_decomposed_unit_test_args_waivers(self):
-        import ast
-        import re
-        import sys
-
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
-
-        def _load_heredoc_funcs(sh_path, wanted_names, extra_globals):
-            with open(sh_path, encoding="utf-8") as sf:
-                txt = sf.read()
-            m = re.search(
-                r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", txt, flags=re.S
-            )
-            assert m is not None
-            tree = ast.parse(m.group(1), filename=sh_path)
-            selected = [
-                n
-                for n in tree.body
-                if (isinstance(n, ast.FunctionDef) and n.name in wanted_names)
-                or (
-                    isinstance(n, ast.Assign)
-                    and any(
-                        isinstance(t, ast.Name) and t.id in wanted_names
-                        for t in n.targets
-                    )
-                )
-            ]
-            mod = ast.Module(body=selected, type_ignores=[])
-            ns = {
-                "ast": ast,
-                "json": json,
-                "os": os,
-                "pcl": pcl,
-                "re": re,
-                "subprocess": subprocess,
-                "sys": sys,
-            }
-            ns.update(extra_globals)
-            exec(compile(mod, sh_path, "exec"), ns)
-            return ns
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/my_tool/BUILD.gn": (
-                        '_test_args = [ "--nocapture" ]\n'
-                        'rustc_binary("my_tool") {\n'
-                        "  with_host_unit_tests = true\n"
-                        "  args = _test_args\n"
-                        "}\n"
-                    ),
-                    "src/my_wrap/BUILD.gn": (
-                        'rustc_library("my_wrap") {\n'
-                        "  with_unit_tests = true\n"
-                        '  args = [ "--test-threads=1" ]\n'
-                        "}\n"
-                    ),
-                },
-            )
-            rc_ns = _load_heredoc_funcs(
-                os.path.join(tools_dir, "run_checks.sh"),
-                {
-                    "_read_base_pkg_gn",
-                    "_extract_gn_target_list_strings",
-                    "_extract_base_gn_decomposed_attr_items",
-                    "_parse_bazel_var_table",
-                    "_is_decomposed_unit_test_attr_false_positive",
-                },
-                {},
-            )
-            bz_tool = (
-                'idk_rustc_binary_host_tool(name = "my_tool", srcs = ["main.rs"])\n'
-                'host_rustc_test(name = "my_tool_test", crate = ":my_tool", test_args = ["--nocapture"])\n'
-            )
-            self.assertTrue(
-                rc_ns["_is_decomposed_unit_test_attr_false_positive"](
-                    tmpdir,
-                    "src/my_tool/BUILD.bazel",
-                    "src/my_tool",
-                    base,
-                    "my_tool",
-                    "args",
-                    bz_tool,
-                    pcl.extract_bazel_targets(bz_tool),
-                )
-            )
-            bz_wrap = (
-                'rustc_library(name = "my_wrap", srcs = ["lib.rs"])\n'
-                'rustc_test(name = "my_wrap_unittest_bin", crate = ":my_wrap")\n'
-                'wrap_host_rust_test(name = "my_wrap_host_test", binary_name = ":my_wrap_unittest_bin", test_args = ["--test-threads=1"])\n'
-            )
-            self.assertTrue(
-                rc_ns["_is_decomposed_unit_test_attr_false_positive"](
-                    tmpdir,
-                    "src/my_wrap/BUILD.bazel",
-                    "src/my_wrap",
-                    base,
-                    "my_wrap",
-                    "args",
-                    bz_wrap,
-                    pcl.extract_bazel_targets(bz_wrap),
-                )
-            )
-
-            ms_ns = _load_heredoc_funcs(
-                os.path.join(checks_dir, "migration_sanity.sh"),
-                {
-                    "_git_show_base_file",
-                    "_extract_bazel_str_expr",
-                    "_parse_bazel_call_map",
-                    "_extract_base_gn_target_args",
-                    "_verify_decomposed_unit_test_attr_waiver",
-                },
-                {"workdir": tmpdir, "change_base": base},
-            )
-            bz_empty = (
-                'rustc_library(name = "my_wrap", srcs = ["lib.rs"])\n'
-                'host_rustc_test(name = "my_wrap_test", crate = ":my_wrap", test_args = [])\n'
-            )
-            cmap_empty = ms_ns["_parse_bazel_call_map"](bz_empty)
-            self.assertEqual(
-                ms_ns["_verify_decomposed_unit_test_attr_waiver"](
-                    "my_wrap",
-                    cmap_empty["my_wrap"],
-                    "args",
-                    cmap_empty,
-                    pkg_dir="src/my_wrap",
-                    gn_blob_cache={},
-                ),
-                "",
-            )
-            cmap_wrap = ms_ns["_parse_bazel_call_map"](bz_wrap)
-            self.assertIn(
-                "Verified `args` parity",
-                ms_ns["_verify_decomposed_unit_test_attr_waiver"](
-                    "my_wrap",
-                    cmap_wrap["my_wrap"],
-                    "args",
-                    cmap_wrap,
-                    pkg_dir="src/my_wrap",
-                    gn_blob_cache={},
-                ),
-            )
-            bz_wrong_arg = (
-                'rustc_library(name = "my_wrap", srcs = ["lib.rs"])\n'
-                'host_rustc_test(name = "my_wrap_test", crate = ":my_wrap", test_args = ["--other"])\n'
-            )
-            cmap_wrong = ms_ns["_parse_bazel_call_map"](bz_wrong_arg)
-            self.assertEqual(
-                ms_ns["_verify_decomposed_unit_test_attr_waiver"](
-                    "my_wrap",
-                    cmap_wrong["my_wrap"],
-                    "args",
-                    cmap_wrong,
-                    pkg_dir="src/my_wrap",
-                    gn_blob_cache={},
-                ),
-                "",
-            )
-
 
 class MachineryRound2FixesTest(unittest.TestCase):
     """Regression tests for Round 2 machinery review fixes."""
@@ -1510,124 +1345,6 @@ class MachineryRound2FixesTest(unittest.TestCase):
                 ),
                 1,
                 sent_findings,
-            )
-
-    def test_run_checks_indirect_host_test_data_crate_alias_and_pub_const(self):
-        import ast
-        import re
-        import sys
-
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
-
-        with open(
-            os.path.join(tools_dir, "run_checks.sh"), encoding="utf-8"
-        ) as sf:
-            rc_txt = sf.read()
-        m = re.search(
-            r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", rc_txt, flags=re.S
-        )
-        assert m is not None
-        tree = ast.parse(m.group(1), filename="run_checks.sh")
-        wanted = {
-            "BAZEL_CODE_DEP_ATTRS",
-            "BAZEL_DATA_DEP_ATTRS",
-            "TEST_DATA_PATH_RE",
-            "_GENERIC_TEST_DATA_SEGMENTS",
-            "_pkg_source_blob_cache",
-            "_tp_target_map_cache",
-            "_load_third_party_target_map",
-            "_canon_dep_label",
-            "_norm_vendor_crate_label",
-            "_read_dep_pkg_gn",
-            "_parse_bazel_var_table",
-            "_collect_unit_test_bazel_context",
-            "_htd_tokens_cache",
-            "_add_test_data_dir_tokens",
-            "_package_non_build_source_blob",
-            "_host_test_data_target_tokens",
-            "_is_unused_host_test_data_in_pkg",
-        }
-        selected = [
-            n
-            for n in tree.body
-            if (isinstance(n, ast.FunctionDef) and n.name in wanted)
-            or (
-                isinstance(n, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id in wanted
-                    for t in n.targets
-                )
-            )
-        ]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/data/BUILD.bazel": (
-                        'host_test_data_files(name = "used_htd", srcs = ["a.txt"], dest_dir = "test_data/my_bundle")\n'
-                        'host_test_data_files(name = "unused_htd", srcs = ["b.txt"], dest_dir = "test_data/other_bundle")\n'
-                    ),
-                    "src/alias_pkg/BUILD.bazel": (
-                        'alias(name = "helper", actual = "//src/real_helper:helper")\n'
-                    ),
-                    "src/real_helper/BUILD.bazel": (
-                        'rustc_library(name = "helper", srcs = ["src/lib.rs"])\n'
-                    ),
-                    "src/real_helper/src/lib.rs": (
-                        'const RAW_DIR: &str = "test_data/my_bundle";\n'
-                        "pub const EXPORTED_DIR: &str = RAW_DIR;\n"
-                    ),
-                    "src/foo/BUILD.bazel": (
-                        'ffx_plugin(name = "ffx_foo", srcs = ["src/lib.rs"], deps = ["//src/alias_pkg:helper"])\n'
-                        'host_rustc_test(name = "ffx_foo_test", crate = ":ffx_foo")\n'
-                    ),
-                    "src/foo/src/lib.rs": (
-                        "#[test]\nfn check() { let _ = helper::EXPORTED_DIR; }\n"
-                    ),
-                },
-            )
-            ns = {
-                "ast": ast,
-                "json": json,
-                "os": os,
-                "pcl": pcl,
-                "re": re,
-                "subprocess": subprocess,
-                "sys": sys,
-                "workdir": tmpdir,
-                "_htd_tokens_cache": {},
-            }
-            exec(
-                compile(
-                    ast.Module(body=selected, type_ignores=[]),
-                    "run_checks.sh",
-                    "exec",
-                ),
-                ns,
-            )
-            ctx = ns["_collect_unit_test_bazel_context"](
-                tmpdir,
-                "src/foo/BUILD.bazel",
-                "ffx_foo",
-                "ffx_foo_test",
-                "src/foo",
-            )
-            self.assertIsNotNone(ctx)
-            code_deps = ctx[0]
-            self.assertIn("//src/alias_pkg:helper", code_deps)
-            self.assertFalse(
-                ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir, base, "src/foo", "//src/data:used_htd", code_deps
-                )
-            )
-            self.assertTrue(
-                ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir, base, "src/foo", "//src/data:unused_htd", code_deps
-                )
             )
 
     def test_gn_dep_parity_outer_foreach_plus_equals_and_var_interp(self):
@@ -2075,110 +1792,6 @@ class MachineryRound3FixesTest(unittest.TestCase):
             self.assertIn("src/unbacked/BUILD.bazel", oos_files)
             self.assertIn("src/piggyback/BUILD.bazel", oos_files)
 
-    def test_run_checks_foreach_dep_expansion_no_cartesian_or_sibling_overwrite(
-        self,
-    ):
-        import ast
-        import re
-        import sys
-
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
-
-        with open(
-            os.path.join(tools_dir, "run_checks.sh"), encoding="utf-8"
-        ) as sf:
-            rc_txt = sf.read()
-        m = re.search(
-            r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", rc_txt, flags=re.S
-        )
-        assert m is not None
-        tree = ast.parse(m.group(1), filename="run_checks.sh")
-        wanted = {
-            "_base_pkg_gn_cache",
-            "_read_base_pkg_gn",
-            "_expand_gn_foreach_or_var_dep_items",
-        }
-        selected = [
-            n
-            for n in tree.body
-            if (isinstance(n, ast.FunctionDef) and n.name in wanted)
-            or (
-                isinstance(n, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id in wanted
-                    for t in n.targets
-                )
-            )
-        ]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/pkg/BUILD.gn": (
-                        'rustc_library("target_a") {\n'
-                        "  deps = []\n"
-                        '  foreach(proto, ["fuchsia.io", "fuchsia.net"]) {\n'
-                        '    deps += [ "//sdk/fidl/$proto:${proto}_rust" ]\n'
-                        "  }\n"
-                        "}\n"
-                        'rustc_library("target_b") {\n'
-                        "  deps = []\n"
-                        '  foreach(proto, ["fuchsia.test"]) {\n'
-                        '    deps += [ "//sdk/fidl/$proto:${proto}_rust" ]\n'
-                        "  }\n"
-                        "}\n"
-                        'foreach(suite, ["v4", "v6"]) {\n'
-                        '  rustc_test("net_${suite}_test") {\n'
-                        '    deps = [ "//src/net/${suite}:${suite}_lib" ]\n'
-                        "  }\n"
-                        "}\n"
-                    )
-                },
-            )
-            ns = {
-                "os": os,
-                "pcl": pcl,
-                "re": re,
-                "subprocess": subprocess,
-            }
-            exec(
-                compile(
-                    ast.Module(body=selected, type_ignores=[]),
-                    "run_checks.sh",
-                    "exec",
-                ),
-                ns,
-            )
-            fn = ns["_expand_gn_foreach_or_var_dep_items"]
-            exp_a, ok_a = fn(
-                ["//sdk/fidl/$proto:${proto}_rust"],
-                tmpdir,
-                "src/pkg",
-                base,
-                "target_a",
-            )
-            self.assertTrue(ok_a)
-            self.assertEqual(
-                exp_a,
-                [
-                    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-                    "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
-                ],
-            )
-            exp_v4, ok_v4 = fn(
-                ["//src/net/${suite}:${suite}_lib"],
-                tmpdir,
-                "src/pkg",
-                base,
-                "net_v4_test",
-            )
-            self.assertTrue(ok_v4)
-            self.assertEqual(exp_v4, ["//src/net/v4:v4_lib"])
-
 
 class MachineryExtraSquashedLessonsTest(unittest.TestCase):
     def _run_script(
@@ -2503,272 +2116,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 if "unstacked" in f["category"] or "depends_on" in f["category"]
             ]
             self.assertEqual(unstacked, [])
-
-    def test_round1_macro_attr_and_migration_sanity_waivers(self):
-        import ast
-        import re
-        import sys
-
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
-
-        def _load_mod(sh_path, extra_globals):
-            with open(sh_path, encoding="utf-8") as sf:
-                txt = sf.read()
-            m = re.search(
-                r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", txt, flags=re.S
-            )
-            assert m is not None
-            tree = ast.parse(m.group(1), filename=sh_path)
-            selected = [
-                n
-                for n in tree.body
-                if isinstance(n, ast.FunctionDef)
-                or (
-                    isinstance(n, ast.Assign)
-                    and all(
-                        isinstance(t, ast.Name)
-                        and (t.id.isupper() or t.id.startswith("_"))
-                        and t.id not in {"_pcl", "_pcl_ext"}
-                        for t in n.targets
-                    )
-                    and not any(
-                        isinstance(sub, ast.Attribute)
-                        and isinstance(sub.value, ast.Name)
-                        and sub.value.id == "sys"
-                        and sub.attr == "argv"
-                        for sub in ast.walk(n.value)
-                    )
-                )
-            ]
-            ns = {
-                "ast": ast,
-                "os": os,
-                "pcl": pcl,
-                "re": re,
-                "subprocess": subprocess,
-                "sys": sys,
-            }
-            ns.update(extra_globals)
-            exec(
-                compile(
-                    ast.Module(body=selected, type_ignores=[]), sh_path, "exec"
-                ),
-                ns,
-            )
-            return ns
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/common/defs.gni": 'shared_protos = [ "fuchsia.io" ]\n',
-                    "src/diag/BUILD.gn": (
-                        'import("//src/common/defs.gni")\n'
-                        'ffx_tool("diag_tool") {\n'
-                        '  sdk_area = "Diagnostics"\n'
-                        "}\n"
-                        'ffx_tool("dev_tool") {\n'
-                        '  sdk_area = "Developer"\n'
-                        "}\n"
-                        'rustc_binary("target_bin") {\n'
-                        '  exclude_toolchain_tags = [ "asan" ]\n'
-                        "  deps = []\n"
-                        "  foreach(p, shared_protos) {\n"
-                        '    deps += [ "//sdk/fidl/$p:${p}_rust" ]\n'
-                        "  }\n"
-                        "}\n"
-                        'rustc_binary("other_host") {\n'
-                        '  exclude_toolchain_tags = [ "asan" ]\n'
-                        "  deps = []\n"
-                        '  foreach(p, [ "fuchsia.net" ]) {\n'
-                        '    deps += [ "//sdk/fidl/$p:${p}_rust" ]\n'
-                        "  }\n"
-                        "}\n"
-                    ),
-                    "src/helper/BUILD.gn": (
-                        'rustc_library("helper") {\n'
-                        '  sources = [ "src/lib.rs" ]\n'
-                        "}\n"
-                        'host_test_data("test_keys") {\n'
-                        '  sources = [ "keys/priv.pem" ]\n'
-                        '  outputs = [ "$root_out_dir/test_data/ffx_keys_fixture/priv.pem" ]\n'
-                        "}\n"
-                    ),
-                    "src/helper/BUILD.bazel": (
-                        HEADER
-                        + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_library")\n\n'
-                        + 'rustc_library(name = "helper", srcs = ["src/lib.rs"], edition = "2024")\n'
-                    ),
-                    "src/helper/src/lib.rs": (
-                        'pub fn key_path() -> &\'static str { "test_data/ffx_keys_fixture/priv.pem" }\n'
-                    ),
-                    "src/plug/BUILD.gn": (
-                        'ffx_plugin("ffx_plug") {\n'
-                        "  with_unit_tests = true\n"
-                        '  sources = [ "src/lib.rs" ]\n'
-                        '  test_deps = [ "//src/helper:helper", "//src/helper:test_keys" ]\n'
-                        "}\n"
-                    ),
-                    "src/plug/src/lib.rs": "#[test] fn t() { let _ = helper::key_path(); }\n",
-                },
-            )
-            with open(
-                os.path.join(tmpdir, "src/diag/BUILD.gn"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    'bazel_host_tool("other_host") {\n'
-                    '  bazel_target = ":other_host"\n'
-                    "}\n\n"
-                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
-                    'rustc_binary("target_bin") {\n'
-                    '  sources = [ "main.rs" ]\n'
-                    "}\n"
-                )
-            bz_diag = (
-                HEADER
-                + 'load("//build/bazel/rules/idk:defs.bzl", "idk_ffx_tool")\n'
-                + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_binary")\n\n'
-                + 'idk_ffx_tool(name = "diag_tool", srcs = ["a.rs"])\n'
-                + 'idk_ffx_tool(name = "dev_tool", srcs = ["b.rs"])\n'
-                + 'rustc_binary(name = "target_bin", srcs = ["main.rs"], edition = "2024")\n'
-                + 'rustc_binary(name = "other_host", srcs = ["other.rs"], edition = "2024")\n'
-            )
-            with open(
-                os.path.join(tmpdir, "src/diag/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(bz_diag)
-
-            bz_plug = (
-                HEADER
-                + 'load("//build/bazel/rules/ffx:defs.bzl", "ffx_plugin")\n'
-                + 'load("//build/bazel/rules/host_tests:defs.bzl", "host_rustc_test")\n\n'
-                + 'ffx_plugin(name = "ffx_plug", srcs = ["src/lib.rs"])\n'
-                + 'host_rustc_test(name = "ffx_plug_test", crate = ":ffx_plug", deps = ["//src/helper:helper"])\n'
-            )
-            with open(
-                os.path.join(tmpdir, "src/plug/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(bz_plug)
-
-            rc_ns = _load_mod(os.path.join(tools_dir, "run_checks.sh"), {})
-            fn_attr = rc_ns["is_macro_synced_attr_false_positive"]
-            self.assertIsNone(
-                fn_attr(
-                    {
-                        "category": "attribute_alignment",
-                        "severity": "WARNING",
-                        "file": "src/diag/BUILD.bazel",
-                        "message": 'Target "diag_tool" (Target Attributes): sdk_area in GN not carried over to Bazel',
-                    },
-                    tmpdir,
-                    base,
-                )
-            )
-            self.assertEqual(
-                fn_attr(
-                    {
-                        "category": "attribute_alignment",
-                        "severity": "WARNING",
-                        "file": "src/diag/BUILD.bazel",
-                        "message": 'Target "dev_tool" (Target Attributes): sdk_area in GN not carried over to Bazel',
-                    },
-                    tmpdir,
-                    base,
-                ),
-                ("dev_tool", "sdk_area", "idk_macro"),
-            )
-            self.assertIsNone(
-                fn_attr(
-                    {
-                        "category": "attribute_alignment",
-                        "severity": "WARNING",
-                        "file": "src/diag/BUILD.bazel",
-                        "message": 'Target "target_bin" (Target Attributes): exclude_toolchain_tags in GN not carried over to Bazel',
-                    },
-                    tmpdir,
-                    base,
-                )
-            )
-            self.assertEqual(
-                fn_attr(
-                    {
-                        "category": "attribute_alignment",
-                        "severity": "WARNING",
-                        "file": "src/diag/BUILD.bazel",
-                        "message": 'Target "other_host" (Target Attributes): exclude_toolchain_tags in GN not carried over to Bazel',
-                    },
-                    tmpdir,
-                    base,
-                ),
-                (
-                    "other_host",
-                    "exclude_toolchain_tags",
-                    "host_tool_exclude_tags",
-                ),
-            )
-            self.assertIsNone(
-                fn_attr(
-                    {
-                        "category": "attribute_alignment",
-                        "severity": "WARNING",
-                        "file": "src/plug/BUILD.bazel",
-                        "message": 'Target "ffx_plug" (Target Attributes): test_deps in GN not carried over to Bazel',
-                    },
-                    tmpdir,
-                    base,
-                )
-            )
-
-            ms_ns = _load_mod(
-                os.path.join(checks_dir, "migration_sanity.sh"),
-                {"workdir": tmpdir, "change_base": base},
-            )
-            cmap = ms_ns["_parse_bazel_call_map"](bz_diag)
-            base_diag_gn = subprocess.check_output(
-                ["git", "-C", tmpdir, "show", f"{base}:src/diag/BUILD.gn"],
-                text=True,
-            )
-            self.assertEqual(
-                ms_ns["_verify_macro_and_idk_attr_waiver"](
-                    "diag_tool",
-                    "sdk_area",
-                    cmap["diag_tool"],
-                    cmap,
-                    "",
-                    base_diag_gn,
-                ),
-                "",
-            )
-            self.assertIn(
-                "Verified `sdk_area` parity",
-                ms_ns["_verify_macro_and_idk_attr_waiver"](
-                    "dev_tool",
-                    "sdk_area",
-                    cmap["dev_tool"],
-                    cmap,
-                    "",
-                    base_diag_gn,
-                ),
-            )
-            self.assertEqual(
-                ms_ns["_expand_gn_foreach_or_var_dep_items"](
-                    ["//sdk/fidl/$p:${p}_rust"],
-                    "src/diag",
-                    {},
-                    tname="target_bin",
-                ),
-                ["//sdk/fidl/fuchsia.io:fuchsia.io_rust"],
-            )
 
     def test_round1_gn_foreach_gni_and_unresolved_loop_preservation(self):
         import ast
@@ -3548,15 +2895,8 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             )
 
     def test_round5_overlay_inspect_lint_and_template_args(self):
-        import ast
-        import re
-        import sys
-
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
 
         # 1. inspect_gn_deps.sh maps build/secondary/<dir> to overlaid <dir>
         # and expands in_scope with overlaid directories.
@@ -3676,419 +3016,18 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             self.assertIn("LATE_MAP", lint_msgs)
             self.assertIn("LATE_VAL", lint_msgs)
 
-        # 3. Template-defined literal and list-variable args in migration_sanity.sh
-        # and tools/run_checks.sh, plus removal of dead PLANTER_RAW_CHANGE_BASE.
+        # 3. Removal of dead PLANTER_RAW_CHANGE_BASE in tools/run_checks.sh.
         with open(
             os.path.join(tools_dir, "run_checks.sh"), encoding="utf-8"
         ) as rcf:
             rc_src = rcf.read()
         self.assertNotIn("PLANTER_RAW_CHANGE_BASE", rc_src)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/pkg/BUILD.gn": (
-                        '_shared_args = [ "--test-threads=1" ]\n'
-                        'template("my_rust_lib") {\n'
-                        "  rustc_library(target_name) {\n"
-                        '    forward_variables_from(invoker, "*")\n'
-                        "    with_unit_tests = true\n"
-                        "    args = _shared_args\n"
-                        "  }\n"
-                        "}\n"
-                        'my_rust_lib("bar") {\n'
-                        '  sources = [ "src/lib.rs" ]\n'
-                        "}\n"
-                    ),
-                    "src/pkg/src/lib.rs": "#[test]\nfn t() {}\n",
-                },
-            )
-            with open(
-                os.path.join(checks_dir, "migration_sanity.sh"),
-                encoding="utf-8",
-            ) as msf:
-                ms_py = re.search(
-                    r"<<'PYEOF'\n(.*?)\nPYEOF", msf.read(), flags=re.S
-                ).group(1)
-            ms_ns = {
-                "re": re,
-                "pcl": pcl,
-                "_git_show_base_file": lambda rel: _git(
-                    tmpdir, "show", f"{base}:{rel}"
-                ),
-            }
-            exec(
-                compile(
-                    ast.Module(
-                        body=[
-                            n
-                            for n in ast.parse(ms_py).body
-                            if isinstance(n, ast.FunctionDef)
-                            and n.name
-                            in (
-                                "_extract_base_gn_target_args",
-                                "_verify_decomposed_unit_test_attr_waiver",
-                            )
-                        ],
-                        type_ignores=[],
-                    ),
-                    "migration_sanity.sh",
-                    "exec",
-                ),
-                ms_ns,
-            )
-            cur_map = {
-                "bar": {"rule": "rustc_library", "kw_names": {"name", "srcs"}},
-                "bar_test": {
-                    "rule": "host_rustc_test",
-                    "crate": ":bar",
-                    "test_args": ["--test-threads=1"],
-                    "kw_names": {"name", "crate", "test_args"},
-                },
-            }
-            self.assertEqual(
-                ms_ns["_extract_base_gn_target_args"]("bar", "src/pkg", {}),
-                ["--test-threads=1"],
-            )
-            self.assertTrue(
-                ms_ns["_verify_decomposed_unit_test_attr_waiver"](
-                    "bar", cur_map["bar"], "args", cur_map, "src/pkg", {}
-                )
-            )
-
-            rc_py = re.search(
-                r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", rc_src, flags=re.S
-            ).group(1)
-            rc_ns = {
-                "os": os,
-                "re": re,
-                "ast": ast,
-                "subprocess": subprocess,
-                "pcl": pcl,
-            }
-            exec(
-                compile(
-                    ast.Module(
-                        body=[
-                            n
-                            for n in ast.parse(rc_py).body
-                            if isinstance(n, ast.FunctionDef)
-                            and n.name
-                            in (
-                                "_extract_gn_target_list_strings",
-                                "_extract_base_gn_decomposed_attr_items",
-                                "_is_decomposed_unit_test_attr_false_positive",
-                                "_read_base_pkg_gn",
-                                "_parse_bazel_var_table",
-                            )
-                        ],
-                        type_ignores=[],
-                    ),
-                    "run_checks.sh",
-                    "exec",
-                ),
-                rc_ns,
-            )
-            bz_txt = (
-                'rustc_library(name = "bar", srcs = ["src/lib.rs"])\n'
-                'host_rustc_test(name = "bar_test", crate = ":bar", test_args = ["--test-threads=1"])\n'
-            )
-            self.assertTrue(
-                rc_ns["_is_decomposed_unit_test_attr_false_positive"](
-                    tmpdir,
-                    "src/pkg/BUILD.bazel",
-                    "src/pkg",
-                    base,
-                    "bar",
-                    "args",
-                    bz_txt,
-                    pcl.extract_bazel_targets(bz_txt),
-                )
-            )
-
-    def test_round6_run_checks_test_data_and_gn_list_vars(self):
-        import ast
-        import re
-        import sys
-
-        checks_dir = os.path.dirname(os.path.abspath(__file__))
-        tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
-
-        with open(
-            os.path.join(tools_dir, "run_checks.sh"), encoding="utf-8"
-        ) as rcf:
-            rc_py = re.search(
-                r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", rcf.read(), flags=re.S
-            ).group(1)
-
-        wanted_fns = {
-            "_canon_dep_label",
-            "_read_base_pkg_gn",
-            "_read_dep_pkg_gn",
-            "_norm_vendor_crate_label",
-            "_norm_repo_file_path",
-            "_parse_bazel_var_table",
-            "_extract_gn_target_list_strings",
-            "_extract_base_gn_decomposed_attr_items",
-            "_collect_unit_test_bazel_context",
-            "_is_decomposed_unit_test_attr_false_positive",
-            "_add_test_data_dir_tokens",
-            "_package_non_build_source_blob",
-            "_host_test_data_target_tokens",
-            "_is_unused_host_test_data_in_pkg",
-            "_collect_bazel_test_data_files",
-        }
-        wanted_vars = {
-            "BAZEL_CODE_DEP_ATTRS",
-            "BAZEL_DATA_DEP_ATTRS",
-            "_GENERIC_TEST_DATA_SEGMENTS",
-            "_pkg_source_blob_cache",
-            "_htd_tokens_cache",
-        }
-        rc_ns = {
-            "os": os,
-            "re": re,
-            "ast": ast,
-            "subprocess": subprocess,
-            "pcl": pcl,
-        }
-        exec(
-            compile(
-                ast.Module(
-                    body=[
-                        n
-                        for n in ast.parse(rc_py).body
-                        if (
-                            isinstance(n, ast.FunctionDef)
-                            and n.name in wanted_fns
-                        )
-                        or (
-                            isinstance(n, ast.Assign)
-                            and any(
-                                isinstance(t, ast.Name) and t.id in wanted_vars
-                                for t in n.targets
-                            )
-                        )
-                    ],
-                    type_ignores=[],
-                ),
-                "run_checks.sh",
-                "exec",
-            ),
-            rc_ns,
-        )
-
-        # 1. Sibling dest_dir relative path matching, Rust lifetime/comment/overload
-        # helper parsing, _args + pub use 1-hop re-exports, and host_test_data_map.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/helper/BUILD.bazel": (
-                        HEADER
-                        + 'load("//build/bazel/rules/host_tests:defs.bzl", "host_test_data_files", "host_test_data_map")\n\n'
-                        + "host_test_data_files(\n"
-                        + '    name = "used_data",\n'
-                        + '    srcs = ["a.json"],\n'
-                        + '    dest_dir = "test_data/repo_fixtures/empty-repo",\n'
-                        + ")\n\n"
-                        + "host_test_data_files(\n"
-                        + '    name = "unused_sibling",\n'
-                        + '    srcs = ["b.json"],\n'
-                        + '    dest_dir = "test_data/repo_fixtures/empty-repo-v2",\n'
-                        + ")\n\n"
-                        + "host_test_data_map(\n"
-                        + '    name = "unused_map",\n'
-                        + '    files_map = {"test_data/mapped_dir/unused_cfg.json": ":a.json"},\n'
-                        + ")\n\n"
-                        + "host_test_data_map(\n"
-                        + '    name = "used_map",\n'
-                        + '    files_map = {"test_data/mapped_used/active_cfg.json": ":a.json"},\n'
-                        + ")\n\n"
-                        + 'rustc_library(name = "helper", srcs = ["a.rs", "b.rs"])\n'
-                    ),
-                    "src/helper/a.rs": (
-                        "// don't confuse apostrophe in comment {\n"
-                        "pub struct First;\n"
-                        "impl First {\n"
-                        "    pub fn new<'a>(tag: &'a str, _hdr: &[u8; 4]) -> String {\n"
-                        "        if tag.is_empty() { return String::new(); }\n"
-                        '        std::fs::read_to_string("test_data/repo_fixtures/empty-repo/used.json").unwrap()\n'
-                        "    }\n"
-                        "}\n"
-                    ),
-                    "src/helper/b.rs": (
-                        "pub struct Second;\n"
-                        "impl Second {\n"
-                        "    pub fn new() -> Self { Second }\n"
-                        "}\n"
-                    ),
-                    "src/reexport_leaf/BUILD.bazel": (
-                        HEADER
-                        + 'rustc_library(name = "reexport_leaf", srcs = ["lib.rs"])\n'
-                    ),
-                    "src/reexport_leaf/lib.rs": (
-                        "pub fn read_mapped() -> &'static str {\n"
-                        '    "test_data/mapped_used/active_cfg.json"\n'
-                        "}\n"
-                    ),
-                    "src/facade/BUILD.bazel": (
-                        HEADER
-                        + "ffx_plugin(\n"
-                        + '    name = "facade_plugin",\n'
-                        + '    args_deps = ["//src/reexport_leaf:reexport_leaf"],\n'
-                        + ")\n"
-                    ),
-                    "src/facade/lib.rs": (
-                        "pub use reexport_leaf::read_mapped;\n"
-                    ),
-                    "src/caller/main.rs": (
-                        "#[test]\n"
-                        "fn t() {\n"
-                        '    let _ = helper::First::new("x", &[0; 4]);\n'
-                        "    let _ = facade::read_mapped();\n"
-                        "}\n"
-                    ),
-                },
-            )
-            code_deps = [
-                "//src/helper:helper",
-                "//src/facade:facade_plugin_args",
-            ]
-            self.assertFalse(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir,
-                    base,
-                    "src/caller",
-                    "//src/helper:used_data",
-                    code_deps,
-                )
-            )
-            self.assertTrue(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir,
-                    base,
-                    "src/caller",
-                    "//src/helper:unused_sibling",
-                    code_deps,
-                )
-            )
-            self.assertTrue(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir,
-                    base,
-                    "src/caller",
-                    "//src/helper:unused_map",
-                    code_deps,
-                )
-            )
-            self.assertFalse(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir,
-                    base,
-                    "src/caller",
-                    "//src/helper:used_map",
-                    code_deps,
-                )
-            )
-
-        # 2. GN list-variable and concatenation resolution on test_deps in
-        # _extract_base_gn_decomposed_attr_items / _is_decomposed_unit_test_attr_false_positive.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/pkg/BUILD.gn": (
-                        'common_test_deps = [ "//src/common:dep" ]\n'
-                        'rustc_library("mylib") {\n'
-                        "  with_unit_tests = true\n"
-                        '  sources = [ "src/lib.rs" ]\n'
-                        '  test_deps = common_test_deps + [ "//src/extra:dep" ]\n'
-                        "}\n"
-                        'rustc_library("gni_var_lib") {\n'
-                        "  with_unit_tests = true\n"
-                        '  sources = [ "src/lib.rs" ]\n'
-                        "  test_deps = imported_gni_test_deps\n"
-                        "}\n"
-                    ),
-                    "src/pkg/src/lib.rs": "#[test]\nfn t() {}\n",
-                },
-            )
-            base_gn = _git(tmpdir, "show", f"{base}:src/pkg/BUILD.gn")
-            self.assertEqual(
-                rc_ns["_extract_base_gn_decomposed_attr_items"](
-                    base_gn, "mylib", "test_deps"
-                ),
-                (True, ["//src/common:dep", "//src/extra:dep"]),
-            )
-            self.assertEqual(
-                rc_ns["_extract_base_gn_decomposed_attr_items"](
-                    base_gn, "gni_var_lib", "test_deps"
-                ),
-                (False, []),
-            )
-            bz_missing_test = (
-                'rustc_library(name = "mylib", srcs = ["src/lib.rs"])\n'
-                'rustc_library(name = "gni_var_lib", srcs = ["src/lib.rs"])\n'
-            )
-            with open(
-                os.path.join(tmpdir, "src/pkg/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(bz_missing_test)
-            for tnm in ("mylib", "gni_var_lib"):
-                self.assertFalse(
-                    rc_ns["_is_decomposed_unit_test_attr_false_positive"](
-                        tmpdir,
-                        "src/pkg/BUILD.bazel",
-                        "src/pkg",
-                        base,
-                        tnm,
-                        "test_deps",
-                        bz_missing_test,
-                        pcl.extract_bazel_targets(bz_missing_test),
-                    )
-                )
-            bz_complete = (
-                'rustc_library(name = "mylib", srcs = ["src/lib.rs"])\n'
-                'rustc_test(name = "mylib_test", crate = ":mylib", deps = ["//src/common:dep", "//src/extra:dep"])\n'
-            )
-            with open(
-                os.path.join(tmpdir, "src/pkg/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(bz_complete)
-            self.assertTrue(
-                rc_ns["_is_decomposed_unit_test_attr_false_positive"](
-                    tmpdir,
-                    "src/pkg/BUILD.bazel",
-                    "src/pkg",
-                    base,
-                    "mylib",
-                    "test_deps",
-                    bz_complete,
-                    pcl.extract_bazel_targets(bz_complete),
-                )
-            )
-
     def test_round7_overlay_inputs_commented_attrs_and_branched_gn_vars(
         self,
     ) -> None:
-        import ast
-        import re
-        import sys
-
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         tools_dir = os.path.join(os.path.dirname(checks_dir), "tools")
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
 
         # 1. R3-1: migration_sanity.sh maps build/secondary/<dir> to <dir>/BUILD.bazel.
         ms_script = os.path.join(checks_dir, "migration_sanity.sh")
@@ -4285,60 +3224,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 "Remove dead commented-out GN `sources` syntax", rems[1]
             )
 
-        # 4. R3-4: branched GN list variables in run_checks.sh.
-        rc_path = os.path.join(tools_dir, "run_checks.sh")
-        with open(rc_path, encoding="utf-8") as f:
-            rc_src = f.read()
-        m_py = re.search(r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", rc_src, re.S)
-        assert m_py is not None
-        rc_ns = {"os": os, "re": re, "pcl": pcl}
-        exec(
-            compile(
-                ast.Module(
-                    body=[
-                        n
-                        for n in ast.parse(m_py.group(1)).body
-                        if isinstance(n, ast.FunctionDef)
-                        and n.name == "_extract_base_gn_decomposed_attr_items"
-                    ],
-                    type_ignores=[],
-                ),
-                "run_checks.sh",
-                "exec",
-            ),
-            rc_ns,
-        )
-        fn_gn_items = rc_ns["_extract_base_gn_decomposed_attr_items"]
-        self.assertEqual(
-            fn_gn_items(
-                'td = ["//a"]\n'
-                "if (is_fuchsia) {\n"
-                "  td += gni_deps\n"
-                "}\n"
-                'rustc_library("x") {\n'
-                "  test_deps = td\n"
-                "}\n",
-                "x",
-                "test_deps",
-            ),
-            (False, []),
-        )
-        self.assertEqual(
-            fn_gn_items(
-                'rustc_library("y") {\n'
-                "  if (is_host) {\n"
-                '    td = ["//host"]\n'
-                "  } else {\n"
-                '    td = ["//target"]\n'
-                "  }\n"
-                "  test_deps = td\n"
-                "}\n",
-                "y",
-                "test_deps",
-            ),
-            (True, ["//host", "//target"]),
-        )
-
         # 5. R3-5: inspect_gn_deps.sh same-package inputs and build/secondary boundary.
         igd_script = os.path.join(tools_dir, "inspect_gn_deps.sh")
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4488,117 +3373,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         machinery_dir = os.path.dirname(checks_dir)
         tools_dir = os.path.join(machinery_dir, "tools")
         rc_script = os.path.join(tools_dir, "run_checks.sh")
-        ms_script = os.path.join(checks_dir, "migration_sanity.sh")
         gdp_script = os.path.join(checks_dir, "gn_dep_parity.sh")
-
-        # 1. R4-1: decomposed unit-test waiver rejects dropped test_deps / no-crate / secondary args,
-        # and waives when crate + deps/args are carried over.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "build/secondary/third_party/mycrate/BUILD.gn": (
-                        HEADER
-                        + 'rustc_library("mycrate") {\n'
-                        + "  with_unit_tests = true\n"
-                        + '  sources = [ "src/lib.rs" ]\n'
-                        + '  args = [ "--test-threads=1" ]\n'
-                        + '  test_deps = [ "//src/helper:test_keys" ]\n'
-                        + "}\n"
-                    ),
-                    "third_party/mycrate/src/lib.rs": "#[test]\nfn t() {}\n",
-                    "third_party/mycrate/tests/it.rs": "#[test]\nfn it() {}\n",
-                },
-            )
-            diff_file = os.path.join(tmpdir, "diff.json")
-            with open(diff_file, "w", encoding="utf-8") as df:
-                json.dump(
-                    [
-                        {
-                            "category": "attribute_alignment",
-                            "severity": "ERROR",
-                            "file": "third_party/mycrate/BUILD.bazel",
-                            "line": 5,
-                            "message": 'Target "mycrate" (Target Attributes): with_unit_tests in GN not carried over to Bazel',
-                        },
-                        {
-                            "category": "attribute_alignment",
-                            "severity": "ERROR",
-                            "file": "third_party/mycrate/BUILD.bazel",
-                            "line": 5,
-                            "message": 'Target "mycrate" (Target Attributes): args in GN not carried over to Bazel',
-                        },
-                        {
-                            "category": "attribute_alignment",
-                            "severity": "ERROR",
-                            "file": "third_party/mycrate/BUILD.bazel",
-                            "line": 5,
-                            "message": 'Target "mycrate" (Target Attributes): test_deps in GN not carried over to Bazel',
-                        },
-                    ],
-                    df,
-                )
-            with open(
-                os.path.join(tmpdir, "third_party/mycrate/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(
-                    HEADER
-                    + 'rustc_library(name = "mycrate", srcs = ["src/lib.rs"])\n'
-                    + 'rustc_test(name = "mycrate_test", srcs = ["tests/it.rs"], test_args = ["--wrong"])\n'
-                )
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith("PLANTER_")
-            }
-            env.update(
-                {
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PLANTER_WORKDIR": tmpdir,
-                    "PLANTER_TARGET_DIR": "build/secondary/third_party/mycrate",
-                    "PLANTER_TARGET_DIRS": "build/secondary/third_party/mycrate",
-                    "PLANTER_CHANGE_BASE": base,
-                    "PLANTER_REVIEW_DIFF_JSON": diff_file,
-                }
-            )
-            bad_out = json.loads(
-                subprocess.run(
-                    ["bash", ms_script],
-                    env=env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout
-            )
-            self.assertEqual([f for f in bad_out if f.get("waiver")], [])
-
-            with open(
-                os.path.join(tmpdir, "third_party/mycrate/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(
-                    HEADER
-                    + 'rustc_library(name = "mycrate", srcs = ["src/lib.rs"])\n'
-                    + "host_rustc_test(\n"
-                    + '    name = "mycrate_test",\n'
-                    + '    crate = ":mycrate",\n'
-                    + '    test_args = ["--test-threads=1"],\n'
-                    + '    test_data = ["//src/helper:test_keys"],\n'
-                    + ")\n"
-                )
-            good_out = json.loads(
-                subprocess.run(
-                    ["bash", ms_script],
-                    env=env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout
-            )
-            self.assertEqual(len([f for f in good_out if f.get("waiver")]), 3)
 
         # 2. R4-2: empty_migration_diff RESULT: PASS path strips build/secondary/.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4654,104 +3429,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             self.assertNotIn(
                 'empty_migration_diff, "build/secondary/third_party/mylib/BUILD.bazel"',
                 rc_out,
-            )
-
-        # 3. R4-3: GN inputs missing_sources waiver checks compile_data & non-test include_str!.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "build/secondary/src/foo/BUILD.gn": (
-                        HEADER
-                        + 'rustc_library("foo") {\n'
-                        + "  with_unit_tests = true\n"
-                        + '  sources = [ "src/lib.rs" ]\n'
-                        + '  inputs = [ "testdata/golden.json" ]\n'
-                        + "}\n"
-                    ),
-                    "src/foo/testdata/golden.json": '{"ok": true}\n',
-                    "src/foo/src/lib.rs": (
-                        'pub const PROD: &str = include_str!("../testdata/golden.json");\n'
-                    ),
-                },
-            )
-            os.remove(os.path.join(tmpdir, "build/secondary/src/foo/BUILD.gn"))
-            with open(
-                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(
-                    HEADER
-                    + 'rustc_library(name = "foo", srcs = ["src/lib.rs"])\n'
-                    + 'host_rustc_test(name = "foo_test", crate = ":foo", compile_data = ["testdata/golden.json"])\n'
-                )
-            diff_file = os.path.join(tmpdir, "diff.json")
-            with open(diff_file, "w", encoding="utf-8") as df:
-                json.dump(
-                    [
-                        {
-                            "category": "missing_sources",
-                            "severity": "ERROR",
-                            "file": "src/foo/BUILD.bazel",
-                            "line": 5,
-                            "message": 'Target "foo" is missing source file(s) from BUILD.gn: testdata/golden.json',
-                            "remediation": "Add missing sources to srcs/compile_data.",
-                        }
-                    ],
-                    df,
-                )
-            fake_bin = os.path.join(tmpdir, "fake_planter")
-            with open(fake_bin, "w", encoding="utf-8") as f:
-                f.write(f"#!/bin/sh\ncat {diff_file}\n")
-            os.chmod(fake_bin, 0o755)
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith("PLANTER_")
-            }
-            env.update(
-                {
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PLANTER_PROJECT_DIR": machinery_dir,
-                    "PLANTER_WORKDIR": tmpdir,
-                    "PLANTER_TARGET_DIR": "build/secondary/src/foo",
-                    "PLANTER_TARGET_DIRS": "build/secondary/src/foo",
-                    "PLANTER_CHANGE_BASE": base,
-                    "PLANTER_BIN": fake_bin,
-                    "PLANTER_SKIP_BUILD": "1",
-                }
-            )
-            bad_rc = subprocess.run(
-                ["bash", rc_script, "--only=migration_sanity,review_diff"],
-                env=env,
-                capture_output=True,
-                text=True,
-            ).stdout
-            self.assertNotIn("Waiver:", bad_rc)
-
-            with open(
-                os.path.join(tmpdir, "src/foo/src/lib.rs"),
-                "w",
-                encoding="utf-8",
-            ) as rf:
-                rf.write(
-                    "pub fn prod() -> usize { 1 }\n"
-                    "#[cfg(test)]\nmod tests {\n"
-                    '    const GOLDEN: &str = include_str!("../testdata/golden.json");\n'
-                    "    #[test] fn t() { assert!(!GOLDEN.is_empty()); }\n"
-                    "}\n"
-                )
-            good_rc = subprocess.run(
-                ["bash", rc_script, "--only=migration_sanity,review_diff"],
-                env=env,
-                capture_output=True,
-                text=True,
-            ).stdout
-            self.assertIn("Waiver:", good_rc)
-            self.assertIn(
-                "only verified macro/forwarding-group/label false positive(s)",
-                good_rc,
             )
 
         # 4. R4-4: gn_dep_parity #[cfg(test)] exclusion and #[path = "..."] mod expansion.
@@ -4823,83 +3500,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             self.assertIn("fake_clock", gdp_out[0]["message"])
             self.assertNotIn("helper", gdp_out[0]["message"])
 
-        # 5. R4-5: dropped_comment waiver for removed dead commented-out GN list attrs.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = _init_repo(
-                tmpdir,
-                {
-                    "src/pkg/a.cc": "int a() { return 1; }\n",
-                    "src/pkg/BUILD.gn": (
-                        HEADER
-                        + 'source_set("pkg") {\n'
-                        + '  sources = [ "a.cc" ]\n'
-                        + '  # sources += [ "b.cc" ]\n'
-                        + "}\n"
-                    ),
-                },
-            )
-            os.remove(os.path.join(tmpdir, "src/pkg/BUILD.gn"))
-            with open(
-                os.path.join(tmpdir, "src/pkg/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as bzf:
-                bzf.write(
-                    HEADER + 'cc_library(name = "pkg", srcs = ["a.cc"])\n'
-                )
-            diff_file = os.path.join(tmpdir, "diff.json")
-            with open(diff_file, "w", encoding="utf-8") as df:
-                json.dump(
-                    [
-                        {
-                            "category": "dropped_comment",
-                            "severity": "ERROR",
-                            "file": "src/pkg/BUILD.bazel",
-                            "line": 4,
-                            "message": 'Target "pkg" dropped comment from BUILD.gn: # sources += [ "b.cc" ]',
-                            "remediation": 'Restore `# sources += [ "b.cc" ]` on target "pkg".',
-                        }
-                    ],
-                    df,
-                )
-            fake_bin = os.path.join(tmpdir, "fake_planter")
-            with open(fake_bin, "w", encoding="utf-8") as f:
-                f.write(f"#!/bin/sh\ncat {diff_file}\n")
-            os.chmod(fake_bin, 0o755)
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith("PLANTER_")
-            }
-            env.update(
-                {
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PLANTER_PROJECT_DIR": machinery_dir,
-                    "PLANTER_WORKDIR": tmpdir,
-                    "PLANTER_TARGET_DIR": "src/pkg",
-                    "PLANTER_TARGET_DIRS": "src/pkg",
-                    "PLANTER_CHANGE_BASE": base,
-                    "PLANTER_BIN": fake_bin,
-                    "PLANTER_SKIP_BUILD": "1",
-                }
-            )
-            dc_rc = subprocess.run(
-                ["bash", rc_script, "--only=migration_sanity,review_diff"],
-                env=env,
-                capture_output=True,
-                text=True,
-            ).stdout
-            self.assertIn(
-                "Waiver: Verified removed dead commented-out GN", dc_rc
-            )
-            self.assertIn(
-                "only verified macro/forwarding-group/label false positive(s)",
-                dc_rc,
-            )
-
     def test_round9_ffx_plugin_impl_spans_and_secondary_minimality(self):
-        import ast
-        import re
         import sys
 
         checks_dir = os.path.dirname(os.path.abspath(__file__))
@@ -4909,7 +3510,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         )
         tda_script = os.path.join(checks_dir, "test_data_attribute.sh")
         minimality_script = os.path.join(checks_dir, "bazel_minimality.sh")
-        rc_script = os.path.join(machinery_dir, "tools", "run_checks.sh")
         if checks_dir not in sys.path:
             sys.path.insert(0, checks_dir)
         import planter_check_lib as pcl
@@ -5011,7 +3611,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             )
 
         # 3. R5-5 & R5-6: balanced Rust impl self-type parsing and unified 2-hop wrapper
-        # + qualified generic method matching across test_data_attribute.sh and run_checks.sh.
+        # + qualified generic method matching in test_data_attribute.sh.
         spans = pcl.extract_rust_impl_spans(
             "fn helper() -> impl Iterator<Item = u8> { std::iter::empty() }\n"
             "impl<P: AsRef<Path>> TestEnv<P> { pub fn new() {} }\n"
@@ -5019,60 +3619,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         )
         self.assertEqual([s[2] for s in spans], ["TestEnv", "FromEnv"])
 
-        with open(rc_script, encoding="utf-8") as rcf:
-            rc_raw = rcf.read()
-        rc_py = re.search(
-            r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF",
-            rc_raw,
-            flags=re.S,
-        ).group(1)
-        rc_ns = {
-            "os": os,
-            "re": re,
-            "ast": ast,
-            "subprocess": subprocess,
-            "pcl": pcl,
-            "_dep_gn_cache": {},
-        }
-        wanted_fns = {
-            "_canon_dep_label",
-            "_read_dep_pkg_gn",
-            "_parse_bazel_var_table",
-            "_add_test_data_dir_tokens",
-            "_package_non_build_source_blob",
-            "_host_test_data_target_tokens",
-            "_is_unused_host_test_data_in_pkg",
-        }
-        wanted_vars = {
-            "_GENERIC_TEST_DATA_SEGMENTS",
-            "_pkg_source_blob_cache",
-            "_htd_tokens_cache",
-        }
-        exec(
-            compile(
-                ast.Module(
-                    body=[
-                        n
-                        for n in ast.parse(rc_py).body
-                        if (
-                            isinstance(n, ast.FunctionDef)
-                            and n.name in wanted_fns
-                        )
-                        or (
-                            isinstance(n, ast.Assign)
-                            and any(
-                                isinstance(t, ast.Name) and t.id in wanted_vars
-                                for t in n.targets
-                            )
-                        )
-                    ],
-                    type_ignores=[],
-                ),
-                "run_checks.sh",
-                "exec",
-            ),
-            rc_ns,
-        )
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(
                 tmpdir,
@@ -5177,22 +3723,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             )
             self.assertEqual(len(tda_out), 1)
             self.assertIn("//src/dep:unused_fx", tda_out[0]["message"])
-            cdeps = ["//src/dep:dep", "//src/mid:mid"]
-            self.assertTrue(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir, base, "src/caller", "//src/dep:unused_fx", cdeps
-                )
-            )
-            self.assertFalse(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir, base, "src/caller", "//src/dep:generic_fx", cdeps
-                )
-            )
-            self.assertFalse(
-                rc_ns["_is_unused_host_test_data_in_pkg"](
-                    tmpdir, base, "src/caller", "//src/leaf:leaf_fx", cdeps
-                )
-            )
 
         # 4. R5-4, R5-7, R5-8: bazel_minimality.sh stacked [build] prereq HEAD, Pattern 2.A
         # secondary-tree BUILD.gn elimination, and secondary-tree non_test_deps lookup.
@@ -5407,9 +3937,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         with open(rc_sh, encoding="utf-8") as f:
             rc_txt = f.read()
         self.assertNotIn("First commit the migration locally", rc_txt)
-        self.assertGreaterEqual(
-            rc_txt.count("(otherwise keep Git edits uncommitted)"), 3
-        )
+        self.assertIn("(otherwise keep Git edits uncommitted)", rc_txt)
 
         with open(cq_sh, encoding="utf-8") as f:
             cq_txt = f.read()
@@ -5562,61 +4090,74 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 [f["category"] for f in lcp_sec], ["rust_edition_downgrade"]
             )
 
-        # 4. R6-5: gn_attr_parity.sh waives disable_rustdoc on host-tool/FFX macros
-        # and retained GN bridge targets.
-        with open(gap_sh, encoding="utf-8") as f:
-            gap_py = re.search(
-                r"python3[^\n]*<<'PYEOF'\n(.*?)\nPYEOF", f.read(), flags=re.S
-            ).group(1)
-        gap_tree = ast.parse(gap_py)
+        # 4. R6-5: gn_attr_parity.sh checks retained GN disable_rustdoc below sentinel.
         with tempfile.TemporaryDirectory() as tmpdir:
-            os.makedirs(os.path.join(tmpdir, "tools/demo"), exist_ok=True)
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/rlib/BUILD.gn": (
+                        HEADER
+                        + 'rustc_library("rlib") {\n'
+                        + '  sources = [ "src/lib.rs" ]\n'
+                        + "  disable_rustdoc = true\n"
+                        + "}\n"
+                    ),
+                    "src/rlib/src/lib.rs": "pub fn f() {}\n",
+                },
+            )
             with open(
-                os.path.join(tmpdir, "tools/demo/BUILD.gn"),
+                os.path.join(tmpdir, "src/rlib/BUILD.bazel"),
                 "w",
                 encoding="utf-8",
             ) as f:
                 f.write(
                     HEADER
-                    + 'bazel_host_tool("demo_bin") { bazel_target = ":demo_bin" }\n'
+                    + 'load("//build/bazel/rules/rust:defs.bzl", "rustc_library")\n\n'
+                    + 'rustc_library(name = "rlib", srcs = ["src/lib.rs"], edition = "2024")\n'
                 )
-            gap_ns = {"os": os, "re": re, "workdir": tmpdir}
-            wanted_gap = {
-                "_extract_local_gn_templates",
-                "targets",
-                "_verify_disable_rustdoc_waiver",
-            }
-            wanted_gap_vars = {
-                "GN_TARGET",
-                "NOT_TARGETS",
-                "DISABLE_RUSTDOC_TEMPLATES",
-                "DISABLE_RUSTDOC_TRUE_RE",
-                "BAZEL_RUST_RULE_RE",
-            }
-            gap_sub = [
-                n
-                for n in gap_tree.body
-                if (isinstance(n, ast.FunctionDef) and n.name in wanted_gap)
-                or (
-                    isinstance(n, ast.Assign)
-                    and any(
-                        isinstance(t, ast.Name) and t.id in wanted_gap_vars
-                        for t in n.targets
-                    )
+            with open(
+                os.path.join(tmpdir, "src/rlib/BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    + 'rustc_library("rlib") {\n'
+                    + '  sources = [ "src/lib.rs" ]\n'
+                    + "}\n"
                 )
-            ]
-            exec(
-                compile(
-                    ast.Module(body=gap_sub, type_ignores=[]), gap_sh, "exec"
-                ),
-                gap_ns,
+            gap_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            gap_env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "src/rlib",
+                    "PLANTER_CHANGE_BASE": base,
+                    "PLANTER_RESOLVED_CHANGE_BASE": base,
+                    "PLANTER_SKIP_DIFF_COVERAGE": "1",
+                }
             )
-            waiver = gap_ns["_verify_disable_rustdoc_waiver"](
-                "tools/demo",
-                "demo_bin",
-                'rustc_binary_host_tool(\n    name = "demo_bin",\n    srcs = ["src/main.rs"],\n)\n',
+            gap_drop = json.loads(
+                subprocess.run(
+                    ["bash", gap_sh],
+                    env=gap_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
             )
-            self.assertIsNotNone(waiver)
+            self.assertEqual(
+                [
+                    f["category"]
+                    for f in gap_drop
+                    if f["category"] == "gn_only_attr_dropped"
+                ],
+                ["gn_only_attr_dropped"],
+            )
 
         # 5. R6-7: find_truncated_head_build_blobs recovers under PLANTER_CHANGE_BASE=HEAD
         # and ignores intentional Case 1 build/secondary/<dir>/BUILD.gn deletion.
@@ -5769,13 +4310,9 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         """Regression tests for Round 7 findings across machinery checks and tools."""
         import ast
         import re
-        import sys
         import time
 
         checks_dir = os.path.dirname(SCRIPT)
-        if checks_dir not in sys.path:
-            sys.path.insert(0, checks_dir)
-        import planter_check_lib as pcl
 
         def _extract_heredoc_python(sh_path):
             with open(sh_path, encoding="utf-8") as sf:
@@ -5795,14 +4332,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
         )
         cq_py = _extract_heredoc_python(
             os.path.join(checks_dir, "cq_reachability.sh")
-        )
-        ms_py = _extract_heredoc_python(
-            os.path.join(checks_dir, "migration_sanity.sh")
-        )
-        rc_py = _extract_heredoc_python(
-            os.path.normpath(
-                os.path.join(checks_dir, "..", "tools", "run_checks.sh")
-            )
         )
 
         def _extract_fn_defs(src, fn_names):
@@ -6044,84 +4573,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 ],
                 [],
             )
-            ms_ns = {
-                "os": os,
-                "re": re,
-                "subprocess": subprocess,
-                "pcl": pcl,
-                "workdir": tmpdir,
-                "change_base": base_sha,
-                "RUST_BAZEL_RULES_FOR_DEP_WAIVER": {"rustc_library"},
-                "_git_show_base_file": lambda rel: (
-                    subprocess.run(
-                        ["git", "-C", tmpdir, "show", f"{base_sha}:{rel}"],
-                        capture_output=True,
-                        text=True,
-                    ).stdout
-                    or None
-                ),
-            }
-            exec(
-                _extract_fn_defs(
-                    ms_py,
-                    [
-                        "_find_gn_target_blocks",
-                        "_read_raw_pkg_gn_for_waiver",
-                        "_verify_rust_cpp_link_deps_public_configs_waiver",
-                    ],
-                ),
-                ms_ns,
-            )
-            waiver_msg = ms_ns[
-                "_verify_rust_cpp_link_deps_public_configs_waiver"
-            ](
-                "rust_sec",
-                {"rule": "rustc_library", "kw_names": ("name", "link_deps")},
-                "third_party/rust_sec",
-                {},
-            )
-            self.assertIn("Verified `public_configs` parity", waiver_msg)
-
-            # Retained build/secondary/<pkg>/BUILD.gn in Case 2 rejects Case 1 waiver in run_checks.sh.
-            os.makedirs(
-                os.path.join(tmpdir, "build/secondary/third_party/rust_sec"),
-                exist_ok=True,
-            )
-            with open(
-                os.path.join(
-                    tmpdir, "build/secondary/third_party/rust_sec/BUILD.gn"
-                ),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    HEADER
-                    + '## BAZEL2GN SENTINEL\nrustc_library("rust_sec") {}\n'
-                )
-            rc_ns = {"os": os, "re": re, "subprocess": subprocess, "pcl": pcl}
-            exec(
-                _extract_fn_defs(
-                    rc_py,
-                    [
-                        "_resolve_pkg_gn_path",
-                        "_read_base_pkg_gn",
-                        "_extract_gn_target_list_strings",
-                        "_is_rust_cpp_link_deps_public_configs_false_positive",
-                    ],
-                ),
-                rc_ns,
-            )
-            self.assertFalse(
-                rc_ns["_is_rust_cpp_link_deps_public_configs_false_positive"](
-                    tmpdir,
-                    "third_party/rust_sec",
-                    base_sha,
-                    os.path.join(tmpdir, "third_party/rust_sec/BUILD.gn"),
-                    "rust_sec",
-                    "public_configs",
-                    {"rule": "rustc_library", "attrs": {"name", "link_deps"}},
-                )
-            )
 
         # 4. R7-5: bazel_minimality.sh scopes workspace .bzl inspection to loaded symbol.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -6273,7 +4724,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             return "\n\n".join(picked)
 
         ms_py = _py_heredoc(os.path.join(checks_dir, "migration_sanity.sh"))
-        rc_py = _py_heredoc(os.path.join(tools_dir, "run_checks.sh"))
         tjp_py = _py_heredoc(os.path.join(checks_dir, "tests_json_parity.sh"))
 
         # 1. R8-1: _inspect_system_stub_shared_lib does not fall through to unrelated siblings.
@@ -6333,167 +4783,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             self.assertIsNone(
                 ns_ifs["_inspect_system_stub_shared_lib"](
                     "sdk/lib/foo", "foo_stub"
-                )
-            )
-
-        # 2. R8-2 & R8-3: Sentinel-free Rust bridges, non-bridge pre_targets guard, and secondary/base CC dep parity.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            _init_repo(
-                tmpdir,
-                {
-                    "tools/my_tool/BUILD.gn": (
-                        HEADER
-                        + 'ffx_tool("my_tool") {\n'
-                        + '  sources = [ "src/main.rs" ]\n'
-                        + '  deps = [ "//src/cpp:unused_hdr" ]\n'
-                        + "}\n"
-                    ),
-                    "tools/my_tool/src/main.rs": "fn main() {}\n",
-                    "build/secondary/src/cpp/BUILD.gn": (
-                        HEADER + 'source_set("unused_hdr") {}\n'
-                    ),
-                },
-            )
-            base_sha = _git(tmpdir, "rev-parse", "HEAD")
-            with open(
-                os.path.join(tmpdir, "tools/my_tool/BUILD.gn"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    HEADER
-                    + 'bazel_ffx_tool("my_tool") {\n'
-                    + '  bazel_target = "//tools/my_tool:my_tool"\n'
-                    + "}\n"
-                )
-            with open(
-                os.path.join(tmpdir, "tools/my_tool/BUILD.bazel"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    HEADER
-                    + 'load("//src/developer/ffx/build:ffx_tool.bzl", "ffx_tool")\n'
-                    + 'ffx_tool(name = "my_tool", srcs = ["src/main.rs"])\n'
-                )
-            rc_cc_ns = {
-                "os": os,
-                "re": re,
-                "subprocess": subprocess,
-                "pcl": pcl,
-            }
-            exec(
-                _extract_defs(
-                    rc_py,
-                    [
-                        "RUST_TARGET_RULES_OMITTING_UNUSED_CC",
-                        "CC_DEP_GN_TEMPLATES",
-                        "CC_DEP_BAZEL_RULES",
-                        "_canon_dep_label",
-                        "_resolve_pkg_gn_path",
-                        "_read_dep_pkg_gn",
-                        "_is_bazel_rust_crate_target",
-                        "_gn_target_blocks_for_name",
-                        "_pkg_rust_sources_declare_ffi",
-                        "_gn_label_resolves_to_non_rust_cc",
-                        "_is_unused_cc_dep_on_rust_target",
-                    ],
-                ),
-                rc_cc_ns,
-            )
-            self.assertTrue(
-                rc_cc_ns["_is_unused_cc_dep_on_rust_target"](
-                    tmpdir,
-                    "tools/my_tool/BUILD.bazel",
-                    "tools/my_tool",
-                    "my_tool",
-                    ["//src/cpp:unused_hdr"],
-                    base_sha,
-                )
-            )
-            ms_cc_ns = {
-                "ast": ast,
-                "os": os,
-                "re": re,
-                "pcl": pcl,
-                "workdir": tmpdir,
-                "_get_cached_bazel_call_map": lambda _p, _c: {},
-                "_norm_pkg_target": lambda raw, _pkg: (
-                    raw[2:].split(":")[0],
-                    raw.split(":")[1],
-                ),
-                "_git_show_base_file": lambda rel: (
-                    subprocess.run(
-                        ["git", "-C", tmpdir, "show", f"{base_sha}:{rel}"],
-                        capture_output=True,
-                        text=True,
-                    ).stdout
-                    or None
-                ),
-            }
-            exec(
-                _extract_defs(
-                    ms_py,
-                    [
-                        "RUST_BAZEL_RULES_FOR_DEP_WAIVER",
-                        "CC_GN_DEP_TEMPLATES",
-                        "CC_BAZEL_DEP_RULES",
-                        "_find_gn_target_blocks",
-                        "_pkg_rs_sources_have_ffi",
-                        "_gn_dep_is_non_rust_cc_target",
-                        "_is_unused_cc_dep_for_rust_target",
-                    ],
-                ),
-                ms_cc_ns,
-            )
-            self.assertTrue(
-                ms_cc_ns["_is_unused_cc_dep_for_rust_target"](
-                    {
-                        "name": "my_tool",
-                        "rule": "ffx_tool",
-                        "has_skip": False,
-                        "kw_names": {"name", "srcs"},
-                    },
-                    "tools/my_tool",
-                    ("src/cpp", "unused_hdr"),
-                    {},
-                )
-            )
-            os.makedirs(
-                os.path.join(tmpdir, "build/secondary/third_party/rsec"),
-                exist_ok=True,
-            )
-            os.makedirs(
-                os.path.join(tmpdir, "third_party/rsec/src"), exist_ok=True
-            )
-            with open(
-                os.path.join(tmpdir, "third_party/rsec/src/lib.rs"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write("pub fn f() {}\n")
-            with open(
-                os.path.join(
-                    tmpdir, "build/secondary/third_party/rsec/BUILD.gn"
-                ),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(
-                    HEADER
-                    + 'rustc_library("rsec") { deps = [ "//src/cpp:unused_hdr" ] }\n'
-                )
-            self.assertFalse(
-                ms_cc_ns["_is_unused_cc_dep_for_rust_target"](
-                    {
-                        "name": "rsec",
-                        "rule": "rustc_library",
-                        "has_skip": False,
-                        "kw_names": {"name", "srcs"},
-                    },
-                    "third_party/rsec",
-                    ("src/cpp", "unused_hdr"),
-                    {},
                 )
             )
 
@@ -6623,79 +4912,6 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(bm_sec, [])
-
-            finding_sd = {
-                "category": "sentinel_drift",
-                "severity": "WARNING",
-                "file": "build/secondary/third_party/foo/BUILD.gn",
-                "message": (
-                    'Bazel target(s) ["tests"] without # \x40bazel2gn:skip '
-                    "are missing below ## BAZEL2GN SENTINEL"
-                ),
-            }
-            rc_sd_ns = {
-                "os": os,
-                "re": re,
-                "ast": ast,
-                "subprocess": subprocess,
-                "pcl": pcl,
-            }
-            exec(
-                _extract_defs(
-                    rc_py,
-                    [
-                        "_NO_GN_EQUIV_CACHE",
-                        "_FALLBACK_NO_GN_EQUIV_BAZEL_RULES",
-                        "_PRE_RESOLVED_NO_GN_EQUIV_RULES",
-                        "GN_ONLY_SENTINEL_FREE_TEMPLATES",
-                        "GN_BAZEL_BRIDGE_TEMPLATES",
-                        "_load_bazel2gn_no_gn_equiv_rules",
-                        "_is_collateral_preexisting_bazel_pkg",
-                        "_read_git_file_at_base",
-                        "is_verified_sentinel_drift_false_positive",
-                    ],
-                ),
-                rc_sd_ns,
-            )
-            self.assertEqual(
-                rc_sd_ns["is_verified_sentinel_drift_false_positive"](
-                    finding_sd, tmpdir, base_sha
-                ),
-                "no_gn_equiv_targets",
-            )
-            ms_sd_ns = {
-                "os": os,
-                "re": re,
-                "ast": ast,
-                "workdir": tmpdir,
-                "NO_GN_EQUIV_BAZEL_RULES": {"test_suite", "fx_package"},
-                "_PRE_RESOLVED_NO_GN_EQUIV_RULES": set(),
-                "_NON_RULE_BAZEL_STMTS": {
-                    "load",
-                    "package",
-                    "licenses",
-                    "visibility",
-                    "exports_files",
-                },
-            }
-            exec(
-                _extract_defs(
-                    ms_py,
-                    [
-                        "_extract_bazel_str_expr",
-                        "_parse_bazel_call_map",
-                        "_resolve_gn_and_overlaid_bazel_rels",
-                        "_verify_no_gn_equiv_sentinel_drift_waiver",
-                    ],
-                ),
-                ms_sd_ns,
-            )
-            self.assertIn(
-                "build/secondary/third_party/foo/BUILD.gn",
-                ms_sd_ns["_verify_no_gn_equiv_sentinel_drift_waiver"](
-                    "build/secondary/third_party/foo", finding_sd["message"]
-                ),
-            )
 
         # 6. R8-8: inspect_gn_deps.sh normalizes package-relative GN inputs.
         with tempfile.TemporaryDirectory() as tmpdir:

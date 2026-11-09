@@ -342,14 +342,12 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    mixed `git reset HEAD~1` (never `--hard`/`git restore`/`git clean`/`git stash`).
 3. Run **one** final `run_checks.sh` (no flags) in `$PLANTER_WORKDIR`; do not edit or reset after.
    Set `disputed_findings: []` if fixable checks fail, `--skip-build`/`--only` ran, in a per-leaf
-   pass, budget expires, or it exits 0 without skew. Never dispute `INFO`/`Waiver:`,
-   `empty_migration_diff`, `premature_pre_upload_git_commit`, `outside_changes`, `task_prompt`, or
-   dropped tests. Else include **all** applicable items (one per `(source, category, file)`):
-   `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, verified
-   `review_diff` false positives, **and** post-turn skew absent from `run_checks.sh` (e.g.
-   uncommitted-Git `missing_bazel_migration_target_footer` on `"/COMMIT_MSG"`; never drop skew or
-   `expanded_empty_test_suite` as stale), with a short human-facing `reason` (no
-   `$PLANTER_PROJECT_DIR`).
+   pass, budget expires, or it exits 0. Never dispute `INFO`/`Waiver:`, `empty_migration_diff`,
+   `premature_pre_upload_git_commit`, `outside_changes`, `task_prompt`, or dropped tests. Else
+   include **all** applicable items (one per `(source, category, file)`): check contradictions,
+   `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, or verified
+   `review_diff` false positives that still block (dropping stale prior-round entries except
+   `expanded_empty_test_suite`), with a short human-facing `reason` (no `$PLANTER_PROJECT_DIR`).
 4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else Task Note `Test:`,
    `fx test //<dir>:<test>` (in `fx test --dry`), `fx bazel test --config=host @//<dir>:<test>`, or
    `fx bazel build --config=host|--config=fuchsia_platform @//<dir>:<target>` (exit 0).

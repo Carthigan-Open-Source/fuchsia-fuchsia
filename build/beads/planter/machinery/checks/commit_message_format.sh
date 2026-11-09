@@ -507,12 +507,7 @@ def check_premature_pre_upload_git_commit(commit_msg):
         "return uncommitted to the working tree, then re-run `run_checks.sh` (uncommitted "
         "Git working trees pass live `commit_message_format`, and Planter creates the "
         "commit and footers on upload). Do NOT run `git commit`, do NOT add a manual "
-        "`TAG: planter` line, and NEVER dispute `premature_pre_upload_git_commit`. If a "
-        "stale post-turn check snapshot still reports uncommitted-Git "
-        "`commit_message_format/missing_bazel_migration_target_footer` while live "
-        "`run_checks.sh` passes `commit_message_format`, keep the working tree uncommitted "
-        "and dispute `commit_message_format/missing_bazel_migration_target_footer` "
-        "(`file: \"/COMMIT_MSG\"`) as check-runner skew in `CoderReport.disputed_findings`."
+        "`TAG: planter` line, and NEVER dispute `premature_pre_upload_git_commit`."
     )
     add("premature_pre_upload_git_commit", 1, msg_text, rem_text, severity="error")
     return True
