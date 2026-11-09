@@ -39,6 +39,7 @@ cml_shard(
         "//src/sys/test_manager:__pkg__",
         "//src/sys/test_manager/tests:__pkg__",
         "//src/sys/testing:__pkg__",
+        "//src/testing/realm_proxy:__pkg__",
     ],
 )
 
