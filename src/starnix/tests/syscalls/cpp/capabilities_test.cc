@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -2680,4 +2681,50 @@ TEST_F(FileCapTest, MalformedAndRevision1FileCapabilitiesRejected) {
   EXPECT_THAT(
       setxattr(test_file.c_str(), "security.capability", &v3_in_v2_buf, sizeof(v3_in_v2_buf), 0),
       SyscallFailsWithErrno(EINVAL));
+}
+
+// Verifies filesystem-UID capability fixup behavior across setfsuid(2) and setreuid(2):
+// - Changing fsuid from 0 to nonzero clears filesystem capabilities (e.g. CAP_CHOWN) from the
+//   effective set while preserving them in permitted and keeping non-filesystem capabilities
+//   effective.
+// - Resetting fsuid from nonzero back to 0 via setreuid(-1, -1) when euid stayed 0 does not
+//   re-enable filesystem capabilities (which only happens when fsuid changes back to 0 via
+//   setfsuid(2) or euid transitions from nonzero to 0).
+// - With SECBIT_NO_SETUID_FIXUP set, changing fsuid to nonzero preserves filesystem capabilities.
+TEST(CapabilitiesSetuidTest, SetfsuidCapabilityFixup) {
+  if (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_CHOWN) ||
+      !test_helper::HasCapability(CAP_SETPCAP)) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_CHOWN, and CAP_SETPCAP";
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([]() {
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_CHOWN));
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_SETUID));
+
+    // Dropping fsuid to nonzero clears CAP_CHOWN from effective while keeping it in permitted
+    // and leaving non-filesystem capabilities (such as CAP_SETUID) effective.
+    ASSERT_EQ(setfsuid(kUser1Uid), static_cast<int>(kRootUid));
+    ASSERT_EQ(setfsuid(-1), static_cast<int>(kUser1Uid));
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_CHOWN));
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_CHOWN));
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_SETUID));
+
+    // setreuid(-1, -1) resets fsuid to euid (0), but because euid did not transition from
+    // nonzero to 0, CAP_CHOWN stays cleared in effective.
+    ASSERT_THAT(setreuid(static_cast<uid_t>(-1), static_cast<uid_t>(-1)), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), static_cast<int>(kRootUid));
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_CHOWN));
+
+    // Re-enable CAP_CHOWN via setfsuid(nonzero) -> setfsuid(0).
+    ASSERT_EQ(setfsuid(kUser1Uid), static_cast<int>(kRootUid));
+    ASSERT_EQ(setfsuid(kRootUid), static_cast<int>(kUser1Uid));
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_CHOWN));
+
+    // With SECBIT_NO_SETUID_FIXUP set, dropping fsuid to nonzero does not clear CAP_CHOWN.
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP));
+    ASSERT_EQ(setfsuid(kUser1Uid), static_cast<int>(kRootUid));
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_CHOWN));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }

@@ -420,7 +420,7 @@ pub fn sys_setuid(current_task: &CurrentTask, uid: uid_t) -> Result<(), Errno> {
         creds.saved_uid = uid;
     }
 
-    creds.update_capabilities_on_uid_change(&prev);
+    security::task_fix_setuid(current_task, &mut creds, &prev, security::SetuidFlags::Id)?;
     std::mem::drop(prev);
     current_task.set_creds(creds);
     Ok(())
@@ -459,9 +459,12 @@ pub fn sys_setfsuid(current_task: &CurrentTask, fsuid: uid_t) -> Result<uid_t, E
     if fsuid != u32::MAX && fsuid != prev_fsuid && new_uid_allowed(&current_task, fsuid) {
         let mut creds = Credentials::clone(&prev);
         creds.fsuid = fsuid;
-        creds.update_capabilities_on_fsuid_change(&prev);
-        std::mem::drop(prev);
-        current_task.set_creds(creds);
+        if security::task_fix_setuid(current_task, &mut creds, &prev, security::SetuidFlags::Fs)
+            .is_ok()
+        {
+            std::mem::drop(prev);
+            current_task.set_creds(creds);
+        }
     }
 
     Ok(prev_fsuid)
@@ -549,7 +552,7 @@ pub fn sys_setreuid(current_task: &CurrentTask, ruid: uid_t, euid: uid_t) -> Res
     }
     creds.fsuid = creds.euid;
 
-    creds.update_capabilities_on_uid_change(&prev);
+    security::task_fix_setuid(current_task, &mut creds, &prev, security::SetuidFlags::Re)?;
     std::mem::drop(prev);
     current_task.set_creds(creds);
     Ok(())
@@ -629,7 +632,7 @@ pub fn sys_setresuid(
         creds.saved_uid = suid;
     }
     creds.fsuid = creds.euid;
-    creds.update_capabilities_on_uid_change(&prev);
+    security::task_fix_setuid(current_task, &mut creds, &prev, security::SetuidFlags::Res)?;
     std::mem::drop(prev);
     current_task.set_creds(creds);
     Ok(())

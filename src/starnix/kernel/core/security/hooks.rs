@@ -1853,6 +1853,32 @@ pub fn capset(
     })
 }
 
+/// Identifies which user ID transition is being performed by a `set*uid(2)` syscall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetuidFlags {
+    /// `setuid(2)`.
+    Id,
+    /// `setreuid(2)`.
+    Re,
+    /// `setresuid(2)`.
+    Res,
+    /// `setfsuid(2)`.
+    Fs,
+}
+
+/// Updates `new_creds` capability sets after user ID changes from `old_creds`.
+///
+/// Corresponds to the `task_fix_setuid()` LSM hook.
+pub fn task_fix_setuid(
+    _current_task: &CurrentTask,
+    new_creds: &mut Credentials,
+    old_creds: &Credentials,
+    flags: SetuidFlags,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.task_fix_setuid");
+    common_cap::task_fix_setuid(new_creds, old_creds, flags)
+}
+
 /// Checks if sending a signal is allowed.
 /// Corresponds to the `task_kill()` LSM hook.
 pub fn check_signal_access(
