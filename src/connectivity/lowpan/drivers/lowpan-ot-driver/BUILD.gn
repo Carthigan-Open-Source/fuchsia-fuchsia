@@ -115,7 +115,7 @@ fuchsia_unittest_package("lowpan-ot-driver-test") {
   manifest = "meta/lowpan-ot-driver-test.cml"
   deps = [ ":bin_test" ]
   test_specs = {
-    environments = [ qemu_env ]
+    environments = [ emu_env ]
 
     log_settings = {
       max_severity = "ERROR"

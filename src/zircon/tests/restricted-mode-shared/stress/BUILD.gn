@@ -62,7 +62,7 @@ foreach(test_type, test_types) {
         if (test_type == "long") {
           environments = [
             {
-              dimensions = qemu_env.dimensions
+              dimensions = emu_env.dimensions
               tags = [ "stress-tests" ]
             },
             {
