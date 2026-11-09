@@ -28,30 +28,22 @@ import (
 
 // testAllowedDomains is the domain allowlist used by the tests.
 var testAllowedDomains = []string{
-	"google.com",
-	"googleapis.com",
-	"gstatic.com",
-	"googleusercontent.com",
-	"gvt1.com",
-	"gvt2.com",
-	"android.com",
+	"accounts.google.com",
+	"oauth2.googleapis.com",
+	"connectivitycheck.gstatic.com",
+	"unreachable.google.com",
+	"*.gvt1.com",
 }
 
 func TestDomainAllowlist(t *testing.T) {
 	allowed := []string{
-		"google.com",
 		"accounts.google.com",
-		"mail.google.com",
-		"calendar.google.com",
-		"signaler-pa.clients6.google.com.",
-		"oauth2.googleapis.com",
-		"gmail.googleapis.com",
-		"connectivitycheck.gstatic.com",
-		"lh3.googleusercontent.com",
-		"edgedl.me.gvt1.com",
-		"redirector.gvt2.com",
-		"connectivitycheck.android.com",
+		"accounts.google.com.",
 		"ACCOUNTS.GOOGLE.COM:443",
+		"oauth2.googleapis.com",
+		"connectivitycheck.gstatic.com",
+		"edgedl.me.gvt1.com",
+		"r1---sn-a5mekn7s.gvt1.com",
 	}
 	for _, host := range allowed {
 		if !isDomainAllowedInList(host, testAllowedDomains) {
@@ -61,9 +53,15 @@ func TestDomainAllowlist(t *testing.T) {
 
 	blocked := []string{
 		"",
+		"google.com",
+		"mail.google.com",
+		"evil.accounts.google.com",
+		"accounts.google.com.evil.com",
+		"evilaccounts.google.com",
+		"gvt1.com",
+		"evilgvt1.com",
+		"gvt1.com.evil.com",
 		"example.com",
-		"evilgoogle.com",
-		"google.com.evil.com",
 		"localhost",
 		"127.0.0.1",
 		"10.0.2.2",
@@ -74,6 +72,55 @@ func TestDomainAllowlist(t *testing.T) {
 		if isDomainAllowedInList(host, testAllowedDomains) {
 			t.Errorf("expected domain %q to be blocked, but it was allowed", host)
 		}
+	}
+}
+
+func TestParseEmuNetAllowlist(t *testing.T) {
+	got, err := parseEmuNetAllowlist(`
+# Comment lines and blank lines are ignored.
+
+accounts.google.com
+  Mail.Google.com
+*.gvt1.com
+`)
+	if err != nil {
+		t.Fatalf("parseEmuNetAllowlist failed: %v", err)
+	}
+	want := []string{"accounts.google.com", "mail.google.com", "*.gvt1.com"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("parseEmuNetAllowlist() = %q, want %q", got, want)
+	}
+
+	for _, bad := range []string{
+		"com",
+		"*.com",
+		"*",
+		"*.",
+		"foo.*.com",
+		"google.com.",
+		"google..com",
+		"-google.com",
+		"google-.com",
+		"goo gle.com",
+		"google.com # trailing comment",
+		"127.0.0.1",
+		"accounts.google.com\naccounts.google.com",
+		"https://accounts.google.com",
+		"accounts.google.com:443",
+	} {
+		if _, err := parseEmuNetAllowlist(bad); err == nil {
+			t.Errorf("expected parseEmuNetAllowlist(%q) to fail", bad)
+		}
+	}
+}
+
+func TestEmbeddedEmuNetAllowlist(t *testing.T) {
+	allowlist, err := emuNetAllowlist()
+	if err != nil {
+		t.Fatalf("embedded emulator internet allowlist is invalid: %v", err)
+	}
+	if len(allowlist) == 0 {
+		t.Errorf("embedded emulator internet allowlist is empty")
 	}
 }
 

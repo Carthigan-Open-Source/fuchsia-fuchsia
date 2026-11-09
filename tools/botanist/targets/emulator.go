@@ -317,9 +317,11 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 			}
 			proxyLogPath = filepath.Join(outDir, emuNetProxyLogName)
 		}
-		// No domains are allowed yet, so the proxy blocks all guest
-		// network requests.
-		netProxy, err := newEmuNetProxy(proxyCtx, nil, "", proxyLogPath)
+		allowlist, err := emuNetAllowlist()
+		if err != nil {
+			return err
+		}
+		netProxy, err := newEmuNetProxy(proxyCtx, allowlist, "", proxyLogPath)
 		if err != nil {
 			return err
 		}

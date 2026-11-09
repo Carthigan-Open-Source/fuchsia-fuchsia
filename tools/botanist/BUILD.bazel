@@ -55,6 +55,7 @@ go_library(
     srcs = [
         "targets/auxiliary.go",
         "targets/device.go",
+        "targets/emu_net_allowlist.go",
         "targets/emu_net_proxy.go",
         "targets/emu_net_proxy_log.go",
         "targets/emulator.go",
@@ -63,6 +64,7 @@ go_library(
         "targets/ip.go",
         "targets/target.go",
     ],
+    embedsrcs = ["targets/emu_net_allowlist/allowlist.txt"],
     importpath = "go.fuchsia.dev/fuchsia/tools/botanist/targets",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],

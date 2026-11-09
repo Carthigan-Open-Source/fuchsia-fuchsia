@@ -275,6 +275,10 @@ func (p *emuNetProxy) isDNSQueryAllowed(name string) bool {
 	return allowed
 }
 
+// isDomainAllowedInList reports whether host (optionally with a port) matches
+// an entry in allowedDomains. Entries are exact host names, or wildcards of the
+// form "*.example.com" that match any subdomain of example.com but not
+// example.com itself. IP addresses never match.
 func isDomainAllowedInList(host string, allowedDomains []string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -284,11 +288,15 @@ func isDomainAllowedInList(host string, allowedDomains []string) bool {
 		return false
 	}
 	for _, pattern := range allowedDomains {
-		d := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(pattern), "."), "*."))
-		if d == "" {
+		pattern = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pattern), "."))
+		if suffix, ok := strings.CutPrefix(pattern, "*."); ok {
+			// A wildcard matches any subdomain, but not the domain itself.
+			if suffix != "" && strings.HasSuffix(host, "."+suffix) {
+				return true
+			}
 			continue
 		}
-		if host == d || strings.HasSuffix(host, "."+d) {
+		if pattern != "" && host == pattern {
 			return true
 		}
 	}
