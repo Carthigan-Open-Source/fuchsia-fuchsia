@@ -120,6 +120,7 @@ package_group(
         "//src/sys/fuzzing/fuzzctl",
         "//src/sys/lib/cm_fidl_validator",
         "//src/sys/pkg/lib/fuchsia-pkg",
+        "//src/sys/test_runners/rust",
         "//tools/doc_checker",
         "//tools/fidl/fidldoc",
         "//tools/gn_desc/bin",

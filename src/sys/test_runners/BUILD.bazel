@@ -26,6 +26,11 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
+    ["lib.shard.cml"],
+    visibility = ["//src/sys/test_runners:__subpackages__"],
+)
+
+exports_files(
     ["tmp_storage.shard.cml"],
     visibility = [
         "//examples/components/storage:__pkg__",
@@ -230,6 +235,7 @@ fx_component_manifest(
 filegroup(
     name = "test-with-process-launcher",
     testonly = True,
+    visibility = ["//src/sys/test_runners:__subpackages__"],
 )
 
 fx_test_component(
