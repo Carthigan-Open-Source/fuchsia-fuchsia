@@ -62,6 +62,8 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/sys/service/cpp:cpp_idk",
     "//sdk/lib/syslog/cpp:cpp_idk",
     "//sdk/lib/syslog/structured_backend:structured_backend_idk",
+    "//sdk/lib/ui/scenic/cpp:cpp_idk",
+    "//sdk/lib/ui/scenic/cpp/testing:testing_idk",
     "//sdk/lib/utf-utils:utf-utils_idk",
     "//sdk/lib/vfs/cpp:cpp_idk",
     "//sdk/lib/virtgralloc:virtgralloc_headers_idk",
