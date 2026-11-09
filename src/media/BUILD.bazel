@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
 package(default_applicable_licenses = ["//:license"])
 
 # Media device tests defined in Bazel. These are exported to `fx test` and
@@ -23,4 +25,11 @@ test_suite(
         "//src/media/lib/extend_bits/unit_tests:extend-bits-tests",
         "//src/media/stream_processors/test:stream_processor_lib_test",
     ],
+)
+
+cml_shard(
+    name = "testing/drm_test_realm.shard",
+    includes = ["//sdk/lib/trace:client.shard"],
+    shard = "testing/drm_test_realm.shard.cml",
+    visibility = ["//:__subpackages__"],
 )

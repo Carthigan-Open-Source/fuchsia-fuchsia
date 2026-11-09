@@ -5,6 +5,7 @@
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -25,6 +26,13 @@ exports_files(
         "meta/isolated-network-offers.shard.cml",
     ],
     visibility = ["//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/test-collection.shard",
+    includes = ["//sdk/lib/syslog:offer.shard"],
+    shard = "meta/test-collection.shard.cml",
+    visibility = ["//:__subpackages__"],
 )
 
 # This is a single definition for the optimization configuration of crates used

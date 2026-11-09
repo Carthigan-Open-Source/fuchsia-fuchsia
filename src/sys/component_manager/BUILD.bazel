@@ -4,6 +4,7 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_compiled_manifest",
@@ -33,6 +34,16 @@ exports_files(
         "//bundles/assembly:__subpackages__",
         "//src/sys/component_manager/tests:__subpackages__",
     ],
+)
+
+cml_shard(
+    name = "meta/component-framework-tests.shard",
+    includes = [
+        "//sdk/lib/trace:offer.shard",
+        "//src/sys/testing:meta/test-memfs.shard",
+    ],
+    shard = "meta/component-framework-tests.shard.cml",
+    visibility = ["//:__subpackages__"],
 )
 
 # "opt-level=z" saves 400 KiB compared to "s" on component framework binary
