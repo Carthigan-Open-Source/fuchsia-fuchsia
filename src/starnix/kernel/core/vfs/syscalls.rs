@@ -682,6 +682,25 @@ impl LookupFlags {
         Self { directory_mode: DirectoryMode::MustBeDirectory, ..Default::default() }
     }
 
+    /// Returns the lookup flags for `fstatat(2)` (`newfstatat`, `fstatat64`, and the `stat` and
+    /// `lstat` wrappers).
+    ///
+    /// From <https://man7.org/linux/man-pages/man2/fstatat.2.html>:
+    ///
+    ///   AT_NO_AUTOMOUNT (since Linux 2.6.38)
+    ///          Don't automount the terminal ("basename") component of
+    ///          path.  Since Linux 3.1 this flag is ignored.  Since Linux
+    ///          4.11 this flag is implied.
+    ///
+    /// Implying it here also keeps the per-call `LookupFlags::automount` stub tracking off this
+    /// hot path.
+    fn for_fstatat(flags: u32) -> Result<Self, Errno> {
+        Self::from_bits(
+            flags | AT_NO_AUTOMOUNT,
+            AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+        )
+    }
+
     fn from_bits(flags: u32, allowed_flags: u32) -> Result<Self, Errno> {
         if flags & !allowed_flags != 0 {
             return error!(EINVAL);
@@ -962,8 +981,7 @@ pub fn sys_fstatat64(
     buffer: StatPtr,
     flags: u32,
 ) -> Result<(), Errno> {
-    let lookup_flags =
-        LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)?;
+    let lookup_flags = LookupFlags::for_fstatat(flags)?;
     let result = match lookup_at(current_task, dir_fd, user_path, lookup_flags) {
         Ok(name) => name.entry.node.stat(current_task)?,
         // TODO(https://fxbug.dev/485370648) remove when unnecessary
@@ -3956,6 +3974,36 @@ mod tests {
             features,
         )
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_fstatat_lookup_flags_imply_no_automount() {
+        for flags in [
+            0,
+            AT_SYMLINK_NOFOLLOW,
+            AT_EMPTY_PATH,
+            AT_NO_AUTOMOUNT,
+            AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+        ] {
+            let lookup_flags = LookupFlags::for_fstatat(flags).expect("valid fstatat flags");
+            assert!(!lookup_flags.automount, "flags {flags:#x}");
+            assert_eq!(
+                lookup_flags.allow_empty_path,
+                flags & AT_EMPTY_PATH != 0,
+                "flags {flags:#x}"
+            );
+            let symlink_mode = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                SymlinkMode::NoFollow
+            } else {
+                SymlinkMode::Follow
+            };
+            assert_eq!(lookup_flags.symlink_mode, symlink_mode, "flags {flags:#x}");
+        }
+        assert_eq!(LookupFlags::for_fstatat(AT_SYMLINK_FOLLOW).unwrap_err(), errno!(EINVAL));
+
+        // statx(2) still asks for an automount unless the caller passes AT_NO_AUTOMOUNT.
+        assert!(LookupFlags::from(StatxFlags::empty()).automount);
+        assert!(!LookupFlags::from(StatxFlags::AT_NO_AUTOMOUNT).automount);
     }
 
     #[::fuchsia::test]
