@@ -63,6 +63,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/network/dhcpv6/core:dhcpv6-test",
+        "//src/connectivity/network/lib/net_interfaces/cpp:tests",
         "//src/connectivity/network/lib/netfilter:netfilter-tests",
         "//src/connectivity/network/lib/udp_serde:udp_serde-unittests",
         "//src/connectivity/network/lib/udp_serde:udp_serde_c_compilation-unittest",
