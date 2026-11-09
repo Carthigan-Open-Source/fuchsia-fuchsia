@@ -1293,9 +1293,7 @@ impl AttributeId {
     /// and [`BlobMetadata::write_to`] to access this attribute.
     pub const BLOB_METADATA: Self = Self(3);
 
-    /// Contains a serialized `BlobMetadataUnversioned` struct. This attribute may still exist on
-    /// blobs but should no longer be written. Use `AttributeId::BLOB_METADATA` instead.
-    pub const BLOB_MERKLE: Self = Self(1);
+    // Attribute ID 1 was previously used for unversioned blob metadata (`BLOB_MERKLE`).
 
     /// For fsverity files in Fxfs, we store the merkle tree of the verified file at a well-known
     /// attribute.

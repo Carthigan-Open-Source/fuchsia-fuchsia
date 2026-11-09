@@ -10,14 +10,6 @@ use fuchsia_merkle::{Hash, MerkleVerifier};
 use fxfs_macros::{Migrate, migrate_nodefault};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TypeFingerprint)]
-pub struct BlobMetadataUnversioned {
-    pub hashes: Vec<[u8; 32]>,
-    pub chunk_size: u64,
-    pub compressed_offsets: Vec<u64>,
-    pub uncompressed_size: u64,
-}
-
 pub type BlobMetadata = BlobMetadataV64;
 pub type BlobFormat = BlobFormatV64;
 pub type MerkleLeaves = Vec<[u8; 32]>;
@@ -45,23 +37,6 @@ impl BlobMetadata {
             self.merkle_leaves.into_iter().map(Into::into).collect::<Box<[Hash]>>()
         };
         Ok(MerkleVerifier::new(root, hashes)?)
-    }
-}
-
-impl From<BlobMetadataUnversioned> for BlobMetadata {
-    fn from(old: BlobMetadataUnversioned) -> Self {
-        if old.compressed_offsets.is_empty() {
-            Self { merkle_leaves: old.hashes, format: BlobFormat::Uncompressed }
-        } else {
-            Self {
-                merkle_leaves: old.hashes,
-                format: BlobFormat::ChunkedZstd {
-                    uncompressed_size: old.uncompressed_size,
-                    chunk_size: old.chunk_size,
-                    compressed_offsets: old.compressed_offsets,
-                },
-            }
-        }
     }
 }
 
