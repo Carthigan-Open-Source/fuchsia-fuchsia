@@ -24,7 +24,6 @@ fuchsia_package("examples_fidl_canvas_clientrequesteddraw_rust") {
   deps = [
     ":client",
     ":server",
-    "//examples/fidl/new/canvas/client_requested_draw:client_config_values",
   ]
 }
 
@@ -45,7 +44,6 @@ fuchsia_test_package("examples_fidl_canvas_clientrequesteddraw_rust_tests") {
   deps = [
     ":client",
     ":server",
-    "//examples/fidl/new/canvas/client_requested_draw:client_config_values",
     "//examples/fidl/new/canvas/client_requested_draw/realm",
   ]
   test_components = [ ":test" ]

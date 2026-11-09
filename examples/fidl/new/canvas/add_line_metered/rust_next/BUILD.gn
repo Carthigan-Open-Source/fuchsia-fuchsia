@@ -30,7 +30,6 @@ fuchsia_test_package("examples_fidl_canvas_addlinemetered_rust_next_tests") {
   deps = [
     ":client",
     ":server",
-    "//examples/fidl/new/canvas/add_line_metered:client_config_values",
     "//examples/fidl/new/canvas/add_line_metered/realm",
   ]
 }

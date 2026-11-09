@@ -19,7 +19,6 @@ fuchsia_test_package(
   deps = [
     "client",
     "server",
-    "//examples/fidl/new/canvas/client_requested_draw:client_config_values",
     "//examples/fidl/new/canvas/client_requested_draw/realm",
   ]
   test_components = [ ":test" ]
