@@ -4615,7 +4615,7 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-wait-for-token",
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor/fake:package",
         "//bundles/assembly/bazel_inputs/src/power/testing/fake-shutdown-shim:package",
-        "//bundles/assembly/bazel_inputs/src/power/testing/fake-suspend:fake-suspend-pkg",
+        "//src/power/testing/fake-suspend:fake-suspend-pkg",
     ],
 )
 
