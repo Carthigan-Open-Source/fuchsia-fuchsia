@@ -15,10 +15,7 @@ tests_with_err_logs = [
   {
     label = "management"
     long = true
-
-    # The `controller` component (depended on by `management`) launches
-    # `hermetic_network`, which resolves `netstack-conformance` as a subpackage.
-    subpackages = [ "//src/connectivity/network/netstack3:package-conformance" ]
+    subpackages = [ "//src/connectivity/network/testing/network-test-realm/service:network-test-realm" ]
   },
 ]
 

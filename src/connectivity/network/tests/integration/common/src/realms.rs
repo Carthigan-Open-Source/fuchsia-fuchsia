@@ -248,7 +248,7 @@ pub mod constants {
     }
     pub mod network_test_realm {
         pub const COMPONENT_NAME: &str = "controller";
-        pub const COMPONENT_URL: &str = "#meta/controller.cm";
+        pub const COMPONENT_URL: &str = "network-test-realm#meta/controller.cm";
     }
     pub mod fake_clock {
         pub const COMPONENT_NAME: &str = "fake_clock";

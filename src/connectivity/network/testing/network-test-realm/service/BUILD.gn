@@ -68,6 +68,7 @@ rustc_library("network_test_realm") {
 fuchsia_component("hermetic_network") {
   manifest = "meta/hermetic_network.cml"
   testonly = true
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("controller") {
@@ -78,6 +79,7 @@ fuchsia_component("controller") {
     ":hermetic_network",
   ]
   testonly = true
+  visibility = [ ":*" ]
 }
 
 fuchsia_package("network-test-realm") {
@@ -89,6 +91,7 @@ fuchsia_package("network-test-realm") {
     "//src/connectivity/network/dhcpv6/client:package",
     "//src/connectivity/network/dns:package",
     "//src/connectivity/network/netstack3:package-conformance",
+    "//src/connectivity/network/testing/network-test-realm/tests/unreliable-echo:package",
   ]
   testonly = true
 }

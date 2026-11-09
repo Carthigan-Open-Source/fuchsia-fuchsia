@@ -33,7 +33,6 @@ rustc_test("management") {
     "//src/connectivity/network/dhcpv4/lib",
     "//src/connectivity/network/testing/netemul/network-context/fidl:network_rust",
     "//src/connectivity/network/testing/netemul/rust:lib",
-    "//src/connectivity/network/testing/network-test-realm/service:controller",
     "//src/connectivity/network/tests/integration/common:netstack_testing_common",
     "//src/connectivity/network/tests/integration/macros:netstack_testing_macros",
     "//src/connectivity/policy/lib/properties",
