@@ -2237,6 +2237,225 @@ rustc_library(
                 [],
             )
 
+    def test_stacked_parent_commit_format_and_active_prereq_rebase_guard(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        cm_sh = os.path.join(checks_dir, "commit_message_format.sh")
+        cq_sh = os.path.join(checks_dir, "cq_reachability.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "-C", tmpdir, "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+
+            def write(rel, content):
+                p = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(textwrap.dedent(content))
+
+            write(
+                "src/dep/BUILD.bazel",
+                """
+                cc_library(
+                    name = "dep",
+                    visibility = ["//src/foo:__pkg__"],
+                )
+                """,
+            )
+            write("src/foo/BUILD.gn", 'source_set("foo") {}\n')
+            write("src/foo/bar/BUILD.gn", 'source_set("bar") {}\n')
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "base"], check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "-C", tmpdir, "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Upstream origin/main advances with a conflicting edit in src/dep/BUILD.bazel.
+            write(
+                "src/dep/BUILD.bazel",
+                """
+                cc_library(
+                    name = "dep",
+                    visibility = [
+                        "//src/foo:__pkg__",
+                        "//src/upstream:__pkg__",
+                    ],
+                )
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "upstream"],
+                check=True,
+            )
+            origin_sha = subprocess.check_output(
+                ["git", "-C", tmpdir, "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    origin_sha,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "reset", "--hard", "-q", base_sha],
+                check=True,
+            )
+
+            # Stacked prerequisite commit 1 grants visibility in src/dep/BUILD.bazel.
+            write(
+                "src/dep/BUILD.bazel",
+                """
+                cc_library(
+                    name = "dep",
+                    visibility = [
+                        "//src/foo:__pkg__",
+                        "//src/foo/bar:__pkg__",
+                    ],
+                )
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel] Grant dep visibility\n\nChange-Id: I" + "1" * 40,
+                ],
+                check=True,
+            )
+
+            # Stacked parent migration commit migrates //src/foo (not child //src/foo/bar).
+            write("src/foo/BUILD.bazel", 'cc_library(name = "foo")\n')
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src/foo\n\n"
+                    "Migrate //src/foo.\n\n"
+                    "Test: fx lint\n"
+                    "Bazel-Migration-Target: //src/foo:foo\n"
+                    "Change-Id: I" + "2" * 40,
+                ],
+                check=True,
+            )
+
+            # Current task is //src/foo/bar with uncommitted working-tree edits.
+            write(
+                "src/foo/bar/BUILD.bazel",
+                """
+                cc_library(
+                    name = "bar",
+                    deps = ["//src/dep"],
+                )
+                """,
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "src/foo/bar",
+                    "PLANTER_TARGET_DIRS": "src/foo/bar",
+                    "PLANTER_CHANGE_BASE": base_sha,
+                    "PLANTER_ORIG_CHANGE_BASE": "HEAD",
+                    "PLANTER_SKIP_BUILD": "1",
+                }
+            )
+            # Prevent cq_reachability from fetching network origin/main over test ref.
+            git_dir = subprocess.check_output(
+                ["git", "-C", tmpdir, "rev-parse", "--absolute-git-dir"],
+                text=True,
+            ).strip()
+            with open(os.path.join(git_dir, "FETCH_HEAD"), "w") as fh:
+                fh.write(origin_sha + "\n")
+
+            cm_findings = json.loads(
+                subprocess.check_output([cm_sh], env=env, text=True)
+            )
+            self.assertEqual(cm_findings, [])
+
+            cq_findings = json.loads(
+                subprocess.check_output([cq_sh], env=env, text=True)
+            )
+            rebase_findings = [
+                f
+                for f in cq_findings
+                if f.get("category") == "upstream_rebase_conflict"
+            ]
+            self.assertEqual(len(rebase_findings), 1)
+            self.assertIn(
+                "Rebase the full prerequisite commit stack",
+                rebase_findings[0]["remediation"],
+            )
+            self.assertNotIn(
+                "Detach `HEAD` onto the latest `origin/main`",
+                rebase_findings[0]["remediation"],
+            )
+
+            # Also keep active prerequisite stack when HEAD is a task commit
+            # whose prerequisite commit HEAD~1 grants visibility in src/dep.
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src/foo/bar\n\n"
+                    "Migrate //src/foo/bar.\n\n"
+                    "Test: fx lint\n"
+                    "Bazel-Migration-Target: //src/foo/bar:bar\n"
+                    "TAG: planter\n"
+                    "Change-Id: I" + "3" * 40,
+                ],
+                check=True,
+            )
+            cq_committed = json.loads(
+                subprocess.check_output([cq_sh], env=env, text=True)
+            )
+            rebase_committed = [
+                f
+                for f in cq_committed
+                if f.get("category") == "upstream_rebase_conflict"
+            ]
+            self.assertEqual(len(rebase_committed), 1)
+            self.assertIn(
+                "Rebase the full prerequisite commit stack",
+                rebase_committed[0]["remediation"],
+            )
+            self.assertNotIn(
+                "Detach `HEAD` onto the latest `origin/main`",
+                rebase_committed[0]["remediation"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -129,7 +129,19 @@ def is_task_migration_head(head_sha, parent_sha, subj):
         return False
     if not check_dirs:
         return subj.startswith("[bazel_migration]") or has_mig_footer
-    head_files = [f for f in git("diff", "--name-only", parent_sha, head_sha).splitlines() if f]
+    head_files = [
+        f
+        for f in git(
+            "diff", "--ignore-submodules=none", "--name-only", parent_sha, head_sha
+        ).splitlines()
+        if f
+    ]
+    # Do not treat a stacked parent commit as this task's commit when none of its
+    # modified files fall under the assigned target directories.
+    if head_files and not any(
+        f == td or f.startswith(td + "/") for td in check_dirs for f in head_files
+    ):
+        return False
     head_pkgs = {
         os.path.dirname(f)
         for f in head_files

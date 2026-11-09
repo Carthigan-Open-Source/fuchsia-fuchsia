@@ -1871,10 +1871,13 @@ def build_rebase_command_hint(
     if has_stacked_parents:
         return (
             "Rebase the full prerequisite commit stack onto the latest `origin/main` "
-            "so Gerrit CQ and downstream stacked tasks apply cleanly: (1) if the "
+            "so Gerrit CQ and downstream stacked tasks apply cleanly: if `HEAD` is an "
+            "unuploaded local `[bazel_migration]` commit without `TAG: planter`, first "
+            "run `git reset HEAD~1` so task edits are in the working tree; (1) if the "
             "working tree has uncommitted or untracked task files (such as new "
             "`BUILD.bazel` files), stash them with `git stash push -u -m planter-wip` "
-            "(plain `git stash` skips untracked files); (2) run `git fetch origin "
+            "(never create a pre-upload `git commit` without `TAG: planter`, and note "
+            "plain `git stash` skips untracked files); (2) run `git fetch origin "
             "main && git rebase origin/main` (never rebase onto the old merge-base or "
             "drop stacked prerequisite commits with `git rebase --onto origin/main "
             "HEAD~1`); (3) for each conflicted ancestor commit in the stack (even in "
@@ -1883,7 +1886,8 @@ def build_rebase_command_hint(
             "and stack entries in sorted order without duplicates, stage with "
             "`git add <file>`, and run `git -c core.editor=true rebase --continue` "
             "(preserving `Change-Id`); (4) restore stashed task edits with "
-            "`git stash pop`."
+            "`git stash pop` (keeping them uncommitted unless `HEAD` already carries "
+            "`TAG: planter`)."
         )
     return (
         "Rebase the change onto the latest `origin/main` so Gerrit CQ can patch it "
@@ -2005,15 +2009,17 @@ def check_composite_stack_alignment(composite_ref, comp_sha, wt_tree):
     )
     rem_text = (
         f"Rebase onto `{composite_ref}` (`git rebase {composite_ref}` after "
-        "committing or stashing any uncommitted edits; never drop prerequisite "
+        "stashing any uncommitted or untracked edits with "
+        "`git stash push -u -m planter-wip`; never drop prerequisite "
         "commits with `git rebase --onto origin/main HEAD~1`). For any `add/add` "
         "conflict in a prerequisite package's `BUILD.bazel`, drop the duplicate "
         "target definitions now provided by the dependency commit and keep only "
         "minimal caller additions (such as `visibility` or `exports_files(...)`) "
         "required by this task. For shared `BUILD.bazel`/`BUILD.gn` conflicts, keep "
         "both upstream/dependency and task entries in sorted order without "
-        "duplicates, stage resolved files with `git add`, and complete "
-        "`git -c core.editor=true rebase --continue` preserving `Change-Id`."
+        "duplicates, stage resolved files with `git add`, complete "
+        "`git -c core.editor=true rebase --continue` preserving `Change-Id`, and "
+        "restore any stashed edits with `git stash pop`."
     )
     findings.append({
         "source": "cq_reachability",
@@ -2176,6 +2182,45 @@ def rebase_target():
     ):
         return f"`{composite_ref_name}`", f"git rebase {composite_ref_name}"
     return "the latest `origin/main`", "git fetch origin main && git rebase origin/main"
+
+
+# Check whether stacked ancestor commits carry Depends-on metadata or unlanded
+# modifications to any BUILD.bazel package directly depended upon by target_dirs.
+def _stack_has_active_prerequisite_deps(stack_top_ref):
+    if not origin_main or not merge_base_with_origin or not stack_top_ref:
+        return False
+    stack_msgs = git_out(
+        ["log", "--format=%B", f"{merge_base_with_origin}..{stack_top_ref}"]
+    )
+    if re.search(r"(?im)^Depends[- ]on:", stack_msgs):
+        return True
+    stack_touched = set(
+        git_lines(
+            ["diff", "--name-only", f"{merge_base_with_origin}..{stack_top_ref}"]
+        )
+    )
+    target_set = set(target_dirs)
+    for td in target_dirs:
+        bz_full = os.path.join(workdir, td, "BUILD.bazel")
+        if not os.path.isfile(bz_full):
+            continue
+        try:
+            with open(bz_full, "r", encoding="utf-8") as bf:
+                bz_src = bf.read()
+        except OSError:
+            continue
+        for dep_pkg, _ in _iter_bazel_dep_pairs_from_src(bz_src, td):
+            if not dep_pkg or dep_pkg in target_set:
+                continue
+            for bfile in ("BUILD.bazel", "BUILD"):
+                rel_b = f"{dep_pkg}/{bfile}"
+                if rel_b in stack_touched and not git_success(
+                    ["diff", "--quiet", origin_main, stack_top_ref, "--", rel_b]
+                ):
+                    return True
+    return False
+
+
 has_stacked_ancestors = bool(
     origin_main
     and parent_sha
@@ -2185,8 +2230,10 @@ has_stacked_ancestors = bool(
 )
 drop_obsolete_ancestors = bool(
     has_stacked_ancestors
+    and head_is_task_commit
     and not composite_ref_name
     and not re.search(r"(?im)^Depends[- ]on:", early_head_msg)
+    and not _stack_has_active_prerequisite_deps("HEAD~1")
     and all_target_bazel_deps_exist_on_origin_main()
 )
 shared_worktree_tree = ""
@@ -3760,9 +3807,11 @@ def _diagnose_missing_worktree_dep_pkg(cur_rel, raw_label, dep_pkg):
             "ancestor of `HEAD`."
         ), (
             f"Rebase onto `{composite_ref_name}` (`git rebase "
-            f"{composite_ref_name}` after committing or stashing any "
-            "uncommitted edits, preserving `Change-Id`) so the prerequisite "
-            f"commit providing '{dep_pkg}/BUILD.bazel' is in `HEAD`'s git "
+            f"{composite_ref_name}` after stashing any uncommitted or untracked "
+            "edits with `git stash push -u -m planter-wip`, preserving "
+            "`Change-Id`, then `git stash pop` after rebasing) so the "
+            "prerequisite commit providing "
+            f"'{dep_pkg}/BUILD.bazel' is in `HEAD`'s git "
             "ancestry; never duplicate or stub "
             f"'{dep_pkg}/BUILD.bazel' in this commit."
         )
