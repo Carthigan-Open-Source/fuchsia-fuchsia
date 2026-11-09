@@ -24,6 +24,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/ui/lib/focus_chain_provider:tests",
+        "//src/ui/lib/input_pipeline:tests",
         "//src/ui/tools/print-input-report:tests",
     ],
 )

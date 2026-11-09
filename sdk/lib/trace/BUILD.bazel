@@ -30,7 +30,10 @@ cml_shard(
 cml_shard(
     name = "use.shard",
     shard = "use.shard.cml",
-    visibility = ["//src/virtualization/bin/vmm/device:__subpackages__"],
+    visibility = [
+        "//src/ui/lib/input_pipeline:__pkg__",
+        "//src/virtualization/bin/vmm/device:__subpackages__",
+    ],
 )
 
 cml_shard(
