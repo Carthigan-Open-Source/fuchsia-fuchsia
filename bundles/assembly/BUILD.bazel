@@ -4092,7 +4092,7 @@ assembly_input_bundle(
     ],
     cache_packages = [
         "//bundles/assembly/bazel_inputs/src/media/audio/tools/audio-codec-ctl",
-        "//bundles/assembly/bazel_inputs/src/media/audio/tools/audio-driver-ctl",
+        "//src/media/audio/tools/audio-driver-ctl",
         "//bundles/assembly/bazel_inputs/src/media/audio/tools/dsputil",
     ],
 

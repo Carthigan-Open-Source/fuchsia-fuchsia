@@ -1382,7 +1382,6 @@ group("virtual_audio_legacy_util") {
 group("audio_legacy_driver_tools") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/media/audio/tools/audio-codec-ctl",
-    "//bundles/assembly/bazel_inputs/src/media/audio/tools/audio-driver-ctl",
     "//bundles/assembly/bazel_inputs/src/media/audio/tools/dsputil",
   ]
 }
