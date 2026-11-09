@@ -4,6 +4,28 @@
 
 use crate::{EbpfInstruction, HelperLinkage, JitError};
 
+#[cfg(target_arch = "aarch64")]
+pub mod arm64;
+#[cfg(target_arch = "aarch64")]
+use arm64 as arch;
+
+#[cfg(not(target_arch = "aarch64"))]
+mod stub {
+    use crate::{EbpfInstruction, HelperLinkage, JitError};
+
+    pub const IS_SUPPORTED: bool = false;
+
+    pub fn compile(
+        _code: &[EbpfInstruction],
+        _helpers: &[HelperLinkage],
+        _packet_load_fn_addr: Option<u64>,
+    ) -> Result<Vec<u8>, JitError> {
+        Err(JitError::UnsupportedArchitecture)
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+use stub as arch;
+
 #[cfg(target_os = "fuchsia")]
 mod fuchsia;
 
@@ -11,7 +33,7 @@ mod fuchsia;
 pub use fuchsia::*;
 
 /// Whether JIT compilation is supported on the current target architecture.
-pub const IS_SUPPORTED: bool = false;
+pub const IS_SUPPORTED: bool = arch::IS_SUPPORTED;
 
 /// Entry point signature for JIT-compiled eBPF programs.
 pub type JitFn =
@@ -23,6 +45,5 @@ pub fn compile(
     helpers: &[HelperLinkage],
     packet_load_fn_addr: Option<u64>,
 ) -> Result<Vec<u8>, JitError> {
-    let _ = (code, helpers, packet_load_fn_addr);
-    Err(JitError::UnsupportedArchitecture)
+    arch::compile(code, helpers, packet_load_fn_addr)
 }

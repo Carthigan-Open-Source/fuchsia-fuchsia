@@ -1601,6 +1601,8 @@ RAW = { "-- raw" ~ EOL ~
             return;
         };
 
+        let mut jit_memory = test_case.memory.clone();
+
         let test_memory = TestBuffer::new(&mut test_case.memory);
         let args = vec![test_memory.get_value_type(), Type::from(test_memory.size as u64)];
         let packet_type = test_case.memory.is_some().then_some(test_memory.get_value_type());
@@ -1640,27 +1642,54 @@ RAW = { "-- raw" ~ EOL ~
 
         if let Some(value) = test_case.result {
             let verified_program = verified_program.expect("program must be loadable");
-            let maps = verified_program
-                .maps()
-                .iter()
-                .map(|schema| TestMap { schema: *schema })
-                .collect::<Vec<_>>();
-            let program = link_program_dynamic::<TestEbpfProgramContext>(&verified_program, maps)
-                .expect("failed to link a test program");
+            let make_maps = || {
+                verified_program
+                    .maps()
+                    .iter()
+                    .map(|schema| TestMap { schema: *schema })
+                    .collect::<Vec<_>>()
+            };
+            let run_program = |program: &crate::EbpfProgram<
+                TestEbpfProgramContext,
+                crate::DynamicTypeChecker,
+            >,
+                               buffer: TestBuffer| {
+                let data = if buffer.ptr.is_null() {
+                    std::ptr::NonNull::<u8>::dangling().as_ptr() as u64
+                } else {
+                    buffer.ptr as u64
+                };
+                let data_end = data.wrapping_add(buffer.size as u64);
+                let mut context = TestEbpfRunContext {
+                    buffer_size: buffer.size,
+                    map_value: Default::default(),
+                    test_struct: TestStruct { data, data_end, mutable_field: 0, _padding: 0 },
+                };
+                let result = program.run_with_2_arguments(&mut context, buffer, buffer.size);
+                (result, context.map_value, context.test_struct.mutable_field)
+            };
 
-            let data = if test_memory.ptr.is_null() {
-                std::ptr::NonNull::<u8>::dangling().as_ptr() as u64
-            } else {
-                test_memory.ptr as u64
-            };
-            let data_end = data.wrapping_add(test_memory.size as u64);
-            let mut context = TestEbpfRunContext {
-                buffer_size: test_memory.size,
-                map_value: Default::default(),
-                test_struct: TestStruct { data, data_end, mutable_field: 0, _padding: 0 },
-            };
-            let result = program.run_with_2_arguments(&mut context, test_memory, test_memory.size);
+            let program =
+                link_program_dynamic::<TestEbpfProgramContext>(&verified_program, make_maps())
+                    .expect("failed to link a test program");
+            let (result, map_value, mutable_field) = run_program(&program, test_memory);
             assert_eq!(result, value);
+
+            if crate::jit::IS_SUPPORTED {
+                let jit_test_memory = TestBuffer::new(&mut jit_memory);
+                let jit_program = crate::program::test::link_program_jit_for_test::<
+                    TestEbpfProgramContext,
+                    crate::DynamicTypeChecker,
+                >(&verified_program, make_maps())
+                .expect("failed to JIT-link test program");
+
+                let (jit_result, jit_map_value, jit_mutable_field) =
+                    run_program(&jit_program, jit_test_memory);
+                assert_eq!(jit_result, value);
+                assert_eq!(jit_map_value, map_value);
+                assert_eq!(jit_mutable_field, mutable_field);
+                assert_eq!(jit_memory, test_case.memory);
+            }
         } else {
             assert!(verified_program.is_err());
         }
