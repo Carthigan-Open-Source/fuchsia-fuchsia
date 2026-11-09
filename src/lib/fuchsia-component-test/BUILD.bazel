@@ -67,6 +67,7 @@ expect_includes(
     visibility = [
         "//sdk/lib/sys/component/cpp/testing:__pkg__",
         "//src/lib/fidl/rust/fidl-contrib:__pkg__",
+        "//src/storage/ext4/server:__pkg__",
         "//src/sys/component_manager:__subpackages__",
     ],
 )
