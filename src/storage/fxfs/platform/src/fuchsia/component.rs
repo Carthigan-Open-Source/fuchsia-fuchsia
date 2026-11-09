@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fuchsia::debug::{create_debug_directory, handle_debug_request};
+use crate::fuchsia::debug::create_debug_directory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::layer_pager::LayerPagerImpl;
 use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
@@ -122,14 +122,14 @@ struct RunningState {
 }
 
 enum State {
-    ComponentStarted,
+    Stopped,
     Running(RunningState),
 }
 
 impl State {
     async fn stop(&mut self, outgoing_dir: &vfs::directory::immutable::Simple) {
         if let State::Running(RunningState { fs, volumes, .. }) =
-            std::mem::replace(self, State::ComponentStarted)
+            std::mem::replace(self, State::Stopped)
         {
             info!("Stopping Fxfs runtime; remaining connections will be forcibly closed");
             let _ = outgoing_dir.remove_entry("volumes", /* must_be_directory: */ false);
@@ -143,7 +143,7 @@ impl State {
 impl Component {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::ComponentStarted),
+            state: Mutex::new(State::Stopped),
             scope: ExecutionScope::new(),
             export_dir: vfs::directory::immutable::simple(),
         })
@@ -437,7 +437,7 @@ impl Component {
     ) -> Result<(), Error> {
         let state = self.state.lock().await;
         let (fs_container, fs) = match *state {
-            State::ComponentStarted => {
+            State::Stopped => {
                 let client = new_block_client(device).await?;
                 let fs_container = FxFilesystemBuilder::new()
                     .read_only(true)
@@ -485,20 +485,20 @@ impl Component {
     }
 
     /// Handles fuchsia.fxfs.Debug requests, providing live debugging internals of the running
-    /// filesystem.
+    /// filesystem.  Requests are only valid once the component is running and are forwarded to
+    /// `VolumesDirectory`, which applies them filesystem-wide.
     async fn handle_debug_requests(&self, mut stream: DebugRequestStream) -> Result<(), Error> {
         while let Some(request) = stream.try_next().await.context("Reading request")? {
-            let state = self.state.lock().await;
-            let (fs, volumes) = match &*state {
-                State::ComponentStarted => {
-                    info!("Debug commands are not valid unless component is started.");
-                    bail!("Component not started");
+            let volumes = match &*self.state.lock().await {
+                State::Stopped => {
+                    info!("Debug commands are not valid unless filesystem is running.");
+                    bail!("Filesystem not running");
                 }
-                State::Running(RunningState { fs, volumes, .. }) => {
-                    (fs.deref().deref().clone(), volumes.clone())
-                }
+                State::Running(RunningState { volumes, .. }) => volumes.clone(),
             };
-            handle_debug_request(fs, volumes, request).await?;
+            // The state lock is not held here so that long-running debug operations (e.g. a forced
+            // compaction) do not block shutdown or other state transitions.
+            volumes.handle_debug_request(request).await.context("Handling debug request")?;
         }
         Ok(())
     }
@@ -511,9 +511,9 @@ impl Component {
         while let Some(request) = stream.try_next().await.context("Reading request")? {
             let state = self.state.lock().await;
             let volumes = match &*state {
-                State::ComponentStarted => {
-                    info!("Profile commands are not valid unless component is started.");
-                    bail!("Component not started");
+                State::Stopped => {
+                    info!("Profile commands are not valid unless filesystem is running.");
+                    bail!("Filesystem not running");
                 }
                 State::Running(RunningState { volumes, .. }) => volumes.clone(),
             };

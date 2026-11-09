@@ -18,8 +18,8 @@ use fidl_fuchsia_fs_startup::{
     CheckOptions, CreateOptions, MountOptions, VolumeRequest, VolumeRequestStream,
 };
 use fidl_fuchsia_fxfs::{
-    self as ffxfs, DebugMarker, FileBackedVolumeProviderMarker, ProfileManagerRequest,
-    ProjectIdMarker,
+    self as ffxfs, DebugMarker, DebugRequest, DebugRequestStream, FileBackedVolumeProviderMarker,
+    ProfileManagerRequest, ProjectIdMarker,
 };
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectTree, FsInspectVolume};
@@ -767,6 +767,28 @@ impl VolumesDirectory {
         }
     }
 
+    /// Handles a single `fuchsia.fxfs.Debug` request. Debug operations are filesystem-wide: they
+    /// apply to every mounted volume and the root/metadata stores regardless of which outgoing
+    /// directory (the component's or a volume's) the request arrived on.
+    ///
+    /// Returns an error only if the response could not be sent.
+    pub async fn handle_debug_request(&self, request: DebugRequest) -> Result<(), fidl::Error> {
+        match request {
+            DebugRequest::Compact { responder } => responder.send(
+                self.root_volume
+                    .filesystem()
+                    .journal()
+                    .force_compact()
+                    .await
+                    .map_err(map_to_raw_status),
+            ),
+            DebugRequest::ClearCaches { responder } => {
+                self.clear_caches().await;
+                responder.send(Ok(()))
+            }
+        }
+    }
+
     /// Returns the directory node which can be used to provide connections for e.g. enumerating
     /// entries in the VolumesDirectory.
     /// Directly manipulating the entries in this node will result in strange behaviour.
@@ -941,20 +963,19 @@ impl VolumesDirectory {
                 }
             }),
         )?;
-        {
-            let vol_scope = volume.volume().scope().clone();
-            let weak_vol = Arc::downgrade(volume.volume());
-            svc_dir.add_entry(
-                DebugMarker::PROTOCOL_NAME,
-                vfs::service::host(move |requests| {
-                    let weak_vol = weak_vol.clone();
-                    let scope = vol_scope.clone();
-                    async move {
-                        let _ = FxVolume::handle_debug_requests(weak_vol, scope, requests).await;
-                    }
-                }),
-            )?;
-        }
+        // The Debug protocol is filesystem-wide, so it is served by VolumesDirectory rather than
+        // the volume. Like the Admin entry above, this holds a strong reference to
+        // VolumesDirectory, which is permitted (see the note at the top of this function).
+        let me = self.clone();
+        svc_dir.add_entry(
+            DebugMarker::PROTOCOL_NAME,
+            vfs::service::host(move |requests| {
+                let me = me.clone();
+                async move {
+                    let _ = me.handle_debug_requests(requests).await;
+                }
+            }),
+        )?;
         volume.root().clone().register_additional_volume_services(&svc_dir)?;
 
         let scope = volume.admin_scope().clone();
@@ -1301,6 +1322,15 @@ impl VolumesDirectory {
                     return Ok(());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Serves `fuchsia.fxfs.Debug` requests on `stream` until the client closes the connection or
+    /// an error occurs.
+    async fn handle_debug_requests(&self, mut stream: DebugRequestStream) -> Result<(), Error> {
+        while let Some(request) = stream.try_next().await.context("Reading request")? {
+            self.handle_debug_request(request).await.context("Sending response")?;
         }
         Ok(())
     }
@@ -2292,6 +2322,11 @@ mod tests {
             .await
             .expect("create encrypted volume failed");
 
+        let other_vol = volumes_directory
+            .create_and_mount_volume("other_vol", None, false, CreateOptions::default())
+            .await
+            .expect("create second volume failed");
+
         let (dir_proxy, dir_server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
         volumes_directory.serve_volume(&vol, dir_server_end, false).expect("serve_volume failed");
 
@@ -2315,12 +2350,42 @@ mod tests {
             .map_err(Status::err_from_raw)
             .expect("sync failed");
 
+        let (other_root, other_root_server_end) = create_proxy::<fio::DirectoryMarker>();
+        other_vol
+            .root()
+            .clone()
+            .serve(fio::PERM_READABLE | fio::PERM_WRITABLE, other_root_server_end);
+        let other_file = open_file_checked(
+            &other_root,
+            "bar",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        other_file.write(b"Other volume").await.expect("write fidl failed").expect("write failed");
+        other_file
+            .sync()
+            .await
+            .expect("sync fidl failed")
+            .map_err(Status::err_from_raw)
+            .expect("sync failed");
+
         let (_, attrs) = file
             .get_attributes(fio::NodeAttributesQuery::ID)
             .await
             .expect("get_attributes fidl failed")
             .expect("get_attributes failed");
         let file_id = attrs.id.expect("missing file id");
+
+        let (_, other_attrs) = other_file
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("get_attributes fidl failed")
+            .expect("get_attributes failed");
+        let other_file_id = other_attrs.id.expect("missing other file id");
 
         let store = vol.volume().store();
         // Flush the store so that records are compacted into a PersistentLayer.
@@ -2335,12 +2400,23 @@ mod tests {
             .await
             .expect("tree find failed");
 
+        let other_store = other_vol.volume().store();
+        other_store.flush().await.expect("flush other store failed");
+        other_store.tree().clear_cache();
+        let _ = other_store
+            .tree()
+            .find(&fxfs::object_store::ObjectKey::object(other_file_id))
+            .await
+            .expect("other tree find failed");
+
         let layer_object_id =
             store.tree().immutable_layer_set().layers[0].handle().unwrap().object_id();
 
         // Verify all caches are populated prior to ClearCaches.
         assert!(vol.volume().dirent_cache().len() > 0);
         assert!(store.tree().cache_len() > 0);
+        assert!(other_vol.volume().dirent_cache().len() > 0);
+        assert!(other_store.tree().cache_len() > 0);
         assert!(store.key_manager().get(file_id).await.unwrap().is_some());
         assert!(
             filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_some()
@@ -2349,21 +2425,24 @@ mod tests {
         let debug_proxy = connect_to_protocol_at_dir_svc::<DebugMarker>(&dir_proxy)
             .expect("Unable to connect to debug service");
 
+        debug_proxy.compact().await.expect("compact fidl failed").expect("compact failed");
+
         debug_proxy
             .clear_caches()
             .await
             .expect("clear_caches fidl failed")
             .expect("clear_caches failed");
 
-        // Verify dirent cache and TreeCache are cleared.
+        // Verify dirent cache and TreeCache are cleared across all mounted volumes.
         assert_eq!(vol.volume().dirent_cache().len(), 0);
         assert_eq!(store.tree().cache_len(), 0);
+        assert_eq!(other_vol.volume().dirent_cache().len(), 0);
+        assert_eq!(other_store.tree().cache_len(), 0);
         // Verify non-permanent file key is evicted from the volume store.
         assert!(store.key_manager().get(file_id).await.unwrap().is_none());
 
-        // Also clear caches on the top-level VolumesDirectory and verify permanent layer keys in
-        // root_store are preserved so reading from the encrypted volume continues to work.
-        volumes_directory.clear_caches().await;
+        // Verify permanent layer keys in root_store are preserved so reading from the encrypted
+        // volume continues to work.
         assert!(
             filesystem.root_store().key_manager().get(layer_object_id).await.unwrap().is_some()
         );
@@ -2374,9 +2453,12 @@ mod tests {
             .expect("tree find after clear_caches failed");
 
         close_file_checked(file).await;
+        close_file_checked(other_file).await;
         std::mem::drop(root);
+        std::mem::drop(other_root);
         std::mem::drop(dir_proxy);
         std::mem::drop(vol);
+        std::mem::drop(other_vol);
         volumes_directory.terminate().await;
         std::mem::drop(volumes_directory);
         filesystem.close().await.expect("close filesystem failed");
