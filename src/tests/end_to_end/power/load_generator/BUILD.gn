@@ -4,6 +4,10 @@
 
 import("//build/components.gni")
 
+# Kept in GN because there are no in-tree
+# `fuchsia_structured_config_cpp_elf_lib` or `fuchsia_structured_config_values`
+# Bazel rules for `:params` and `:config` (`:bin` and `:load_generator` depend
+# on `:params` and `:config`).
 executable("bin") {
   output_name = "load_generator"
 
@@ -15,10 +19,13 @@ executable("bin") {
   ]
 }
 
+# LINT.IfChange
 fuchsia_component_manifest("manifest") {
   component_name = "load_generator"
   manifest = "meta/load_generator.cml"
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 fuchsia_structured_config_cpp_elf_lib("params") {
   cm_label = ":manifest"
