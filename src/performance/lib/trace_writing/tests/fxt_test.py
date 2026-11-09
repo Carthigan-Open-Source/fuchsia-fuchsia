@@ -178,6 +178,28 @@ class FxtTest(unittest.TestCase):
         self.assertIsInstance(records[0], trace_model.Waking)
         self.assertIsInstance(records[1], trace_model.ContextSwitch)
 
+    def test_thread_wakeup_waker_argument(self) -> None:
+        builder = fxt.Builder()
+        start = len(builder.to_bytes())
+        builder.add_thread_wakeup(
+            timestamp_ns=1000, cpu_number=3, tid=200, waker_tid=201
+        )
+        record = builder.to_bytes()[start:]
+        words = struct.unpack(f"<{len(record) // 8}Q", record)
+        header = words[0]
+        # Header, timestamp, tid, then a koid argument: header, "waker"
+        # (padded to one word) and the koid.
+        self.assertEqual(len(words), 6)
+        self.assertEqual(header & 0xF, 8)
+        self.assertEqual((header >> 4) & 0xFFF, 6)
+        self.assertEqual((header >> 16) & 0xF, 1)
+        self.assertEqual((header >> 20) & 0xFFFF, 3)
+        self.assertEqual(header >> 60, 2)
+        self.assertEqual(words[1:3], (1000, 200))
+        self.assertEqual(words[3] & 0xF, 8)
+        self.assertEqual(record[32:37], b"waker")
+        self.assertEqual(words[5], 201)
+
     def test_string_too_long_raises(self) -> None:
         builder = fxt.Builder()
         too_long = "x" * 0x8000
