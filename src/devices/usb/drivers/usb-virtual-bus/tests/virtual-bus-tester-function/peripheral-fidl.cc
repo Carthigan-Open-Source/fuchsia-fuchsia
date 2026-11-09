@@ -144,7 +144,6 @@ void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
       completer.Reply(zx::ok());
       return;
     }
-    configured_ = true;
     fuchsia_hardware_usb_function::EndpointConfiguration config;
     fuchsia_hardware_usb_function::EndpointDescriptor desc;
     desc.bm_attributes(descriptor_.bulk_out.bm_attributes);
@@ -173,21 +172,38 @@ void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
         function_->ConfigureEndpoint({descriptor_.bulk_in.b_endpoint_address, std::move(config)});
     if (result.is_error()) {
       fdf::error("ConfigureEndpoint failed {}", result.error_value().FormatDescription().c_str());
+      std::ignore = function_->DisableEndpoint({descriptor_.bulk_out.b_endpoint_address});
       completer.Reply(zx::error(result.error_value().is_framework_error()
                                     ? result.error_value().framework_error().status()
                                     : ZX_ERR_INTERNAL));
       return;
     }
+    configured_ = true;
 
   } else {
     configured_ = false;
+    fidl::Result result = function_->DisableEndpoint({descriptor_.bulk_out.b_endpoint_address});
+    if (result.is_error()) {
+      fdf::error("DisableEndpoint bulk_out failed {}",
+                 result.error_value().FormatDescription().c_str());
+    }
+    result = function_->DisableEndpoint({descriptor_.bulk_in.b_endpoint_address});
+    if (result.is_error()) {
+      fdf::error("DisableEndpoint bulk_in failed {}",
+                 result.error_value().FormatDescription().c_str());
+    }
   }
   completer.Reply(zx::ok());
 }
 
 void FidlTestFunction::SetInterface(SetInterfaceRequest& request,
                                     SetInterfaceCompleter::Sync& completer) {
-  completer.Reply(zx::ok());
+  if (request.interface() == descriptor_.interface.b_interface_number &&
+      request.alt_setting() == descriptor_.interface.b_alternate_setting) {
+    completer.Reply(zx::ok());
+  } else {
+    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+  }
 }
 
 void FidlTestFunction::handle_unknown_method(

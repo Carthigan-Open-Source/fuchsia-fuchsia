@@ -78,8 +78,8 @@
 //src/connectivity/wlan/testing/wlantap-driver:wlantap_driver-driver
 //src/connectivity/wlan/tests/helpers/testcontroller-driver:testcontroller_driver-driver
 //src/developer/adb/drivers/usb-adb-function:usb-adb-function-driver
-//src/developer/remote-control/usb/vsock-usb:vsock-usb-driver
 //src/developer/remote-control/usb/usb-vsock-service:usb-vsock-service-driver
+//src/developer/remote-control/usb/vsock-usb:vsock-usb-driver
 //src/devices/acpi/drivers/acpi-battery:driver
 //src/devices/acpi/drivers/intel-thermal:driver
 //src/devices/adc/drivers/adc:adc-driver
@@ -233,10 +233,10 @@
 //src/devices/tests/eval/serve-fidl/rust:driver
 //src/devices/tests/fidl-service:child-driver
 //src/devices/tests/fidl-service:parent-driver
-//src/devices/tests/hang-on-stop:hang_on_stop_driver
 //src/devices/tests/generic-board/fake-clock:fake-clock-driver
 //src/devices/tests/generic-board/fake-device:fake-device-driver
 //src/devices/tests/generic-board:generic-board-driver
+//src/devices/tests/hang-on-stop:hang_on_stop_driver
 //src/devices/tests/isolateddevmgr:isolateddevmgr-test-driver-driver
 //src/devices/tests/multibind-composite-test/drivers:root-driver
 //src/devices/tests/multibind-composite-test/drivers:spec-composite-1-driver
@@ -272,6 +272,8 @@
 //src/devices/tests/v2/interop:v1_driver
 //src/devices/tests/v2/node_group:leaf_driver
 //src/devices/tests/v2/node_group:root_driver
+//src/devices/tests/v2/node_manager:leaf_driver
+//src/devices/tests/v2/node_manager:root_driver
 //src/devices/tests/v2/rebind:child_driver
 //src/devices/tests/v2/rebind:parent_driver
 //src/devices/tests/v2/reload-driver-cross-colocated/drivers/leaf:driver
@@ -279,10 +281,6 @@
 //src/devices/tests/v2/reload-driver-cross-colocated/drivers/right-parent:driver
 //src/devices/tests/v2/reload-driver-cross-colocated/drivers/root:driver
 //src/devices/tests/v2/reload-driver-cross-colocated/drivers/target:driver
-//src/devices/tests/v2/node_manager:leaf_driver
-//src/devices/tests/v2/node_manager:root_driver
-//src/devices/tests/v2/resource_bound_composite:leaf_driver
-//src/devices/tests/v2/resource_bound_composite:root_driver
 //src/devices/tests/v2/reload-driver-nested-composite/drivers:driver_composite_a
 //src/devices/tests/v2/reload-driver-nested-composite/drivers:driver_composite_b
 //src/devices/tests/v2/reload-driver-nested-composite/drivers:driver_top_b
@@ -299,6 +297,8 @@
 //src/devices/tests/v2/replace-driver/target-2-replacement:driver
 //src/devices/tests/v2/replace-failed-driver:driver
 //src/devices/tests/v2/replace-failed-driver:replacement-driver
+//src/devices/tests/v2/resource_bound_composite:leaf_driver
+//src/devices/tests/v2/resource_bound_composite:root_driver
 //src/devices/tests/v2/restart-on-crash/driver:driver
 //src/devices/tests/v2/runtime-dispatcher:leaf-driver
 //src/devices/tests/v2/runtime-dispatcher:root-driver
@@ -323,6 +323,7 @@
 //src/devices/usb/drivers/usb-virtual-bus:usb-virtual-bus-driver
 //src/devices/usb/drivers/usb-zero-function:usb-zero-function-driver
 //src/devices/usb/drivers/xhci:xhci-driver
+//src/devices/usb/testing/usb-function-fidl-test/fake-usb-peripheral:fake-usb-peripheral-driver
 //src/devices/usb/tests/usb-hci-test:fuchsia_driver
 //src/diagnostics/validator/logs/ddk/log-test-driver:log-test-driver-driver
 //src/firmware/drivers/usb-fastboot-function:driver

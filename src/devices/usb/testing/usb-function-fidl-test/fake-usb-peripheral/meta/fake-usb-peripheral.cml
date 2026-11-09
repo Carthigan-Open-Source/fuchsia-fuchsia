@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "driver",
+        binary: "driver/fake-usb-peripheral.so",
+        bind: "meta/bind/fake-usb-peripheral.bindbc",
+        colocate: "true",
+    },
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+    config: {
+        usb_class: { type: "uint8" },
+        usb_subclass: { type: "int16" },
+        usb_protocol: { type: "int16" },
+        usb_vid: { type: "uint16" },
+        usb_pid: { type: "uint16" },
+    },
+}

@@ -16,6 +16,7 @@ group("drivers") {
     "drivers/usb-virtual-bus/tests/virtual-bus-tester-function",
     "drivers/usb-zero-function",
     "drivers/xhci",
+    "testing/usb-function-fidl-test/fake-usb-peripheral",
     "tests/usb-hci-test:driver",
   ]
   if (target_cpu == "arm64") {
@@ -34,5 +35,6 @@ group("tests") {
     "bin:tests",
     "drivers:tests",
     "lib:tests",
+    "testing:tests",
   ]
 }
