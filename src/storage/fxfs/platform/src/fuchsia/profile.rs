@@ -809,7 +809,9 @@ mod tests {
     };
     use crate::fuchsia::file::FxFile;
     use crate::fuchsia::fxblob::blob::FxBlob;
-    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture, open_blob_fixture};
+    use crate::fuchsia::fxblob::testing::{
+        BlobFixture, new_blob_fixture, open_legacy_blob_fixture,
+    };
     use crate::fuchsia::node::{FxNode, OpenedNode};
     use crate::fuchsia::pager::PagerBacked;
     use crate::fuchsia::testing::{TestFixture, TestFixtureOptions, open_file_checked};
@@ -1347,7 +1349,7 @@ mod tests {
         state.wait_for_recording_to_finish().await;
 
         device.reopen(false);
-        let fixture = open_blob_fixture(device).await;
+        let fixture = open_legacy_blob_fixture(device).await;
         {
             // Need to get the root vmo to check committed bytes.
             // Ensure that nothing is paged in right now.
@@ -1490,7 +1492,7 @@ mod tests {
         device.ensure_unique();
 
         device.reopen(false);
-        let fixture = open_blob_fixture(device).await;
+        let fixture = open_legacy_blob_fixture(device).await;
 
         {
             // Need to get the root vmo to check committed bytes.
@@ -1616,7 +1618,7 @@ mod tests {
         device.ensure_unique();
 
         device.reopen(false);
-        let fixture = open_blob_fixture(device).await;
+        let fixture = open_legacy_blob_fixture(device).await;
         {
             let mut state = new_profile_state(true);
             let volume = fixture.volume().volume();

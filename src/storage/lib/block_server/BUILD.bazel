@@ -28,6 +28,7 @@ rustc_library(
         "//src/devices/block/drivers:__subpackages__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/fxfs/platform:__pkg__",
+        "//src/storage/fxfs/tools:__pkg__",
         "//src/storage/gpt/component:__pkg__",
         "//src/storage/gpt/rust:__pkg__",
         "//src/storage/lib/block_client/rust:__pkg__",

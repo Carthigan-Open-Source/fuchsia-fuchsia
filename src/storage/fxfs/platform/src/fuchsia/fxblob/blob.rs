@@ -232,6 +232,7 @@ impl FxBlob {
         self.uncompressed_size
     }
 
+    #[cfg(test)]
     pub fn has_fxfs_pager(&self) -> bool {
         self.pager_state.is_some()
     }
@@ -674,7 +675,7 @@ async fn record_decompression_error_crash_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture};
+    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture, new_legacy_blob_fixture};
     use crate::fuchsia::pager::PageInRange;
     use crate::fuchsia::testing::{TestFixture, TestFixtureOptions};
     use crate::fxblob::testing::open_blob_fixture;
@@ -1292,7 +1293,7 @@ mod tests {
 
     #[fuchsia::test(threads = 10)]
     async fn test_refault_metric() {
-        let fixture = new_blob_fixture().await;
+        let fixture = new_legacy_blob_fixture().await;
         {
             let volume = fixture.volume().volume().clone();
             const FILE_SIZE: u64 = READ_AHEAD_SIZE * 4 - 4096;
@@ -1432,21 +1433,22 @@ mod tests {
             );
             drop(overwritten_blob);
 
-            // Calling BlobReader.GetVmo falls back to Fxfs's internal blob pager.
+            // Calling BlobReader.GetVmo fails with NOT_SUPPORTED when driver blob paging is
+            // enabled.
             let blob_reader =
                 connect_to_protocol_at_dir_svc::<fidl_fuchsia_fxfs::BlobReaderMarker>(
                     fixture.volume_out_dir(),
                 )
                 .expect("connect_to_protocol_at_dir_svc failed");
-            let vmo = blob_reader
-                .get_vmo(&hash.into())
-                .await
-                .expect("get_vmo FIDL failed")
-                .map_err(Status::err_from_raw)
-                .expect("get_vmo failed");
-            let mut read_buf = vec![0u8; data.len()];
-            vmo.read(&mut read_buf, 0).expect("vmo read failed");
-            assert_eq!(read_buf, data);
+            assert_eq!(
+                blob_reader
+                    .get_vmo(&hash.into())
+                    .await
+                    .expect("get_vmo FIDL failed")
+                    .map_err(Status::err_from_raw)
+                    .expect_err("get_vmo succeeded"),
+                Status::NOT_SUPPORTED
+            );
         }
 
         fixture.close().await;

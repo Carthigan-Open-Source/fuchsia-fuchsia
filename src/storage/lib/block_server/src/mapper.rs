@@ -20,8 +20,89 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use storage_device::Device;
+use storage_device::buffer::OwnedBuffer;
+use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_ptr_slice::MutPtrByteSlice;
 use vmo_fifo::{Receiver, SIG_SHUTDOWN};
+
+/// Adapter that implements [`BlockService`] over a [`Device`].
+pub struct DeviceBlockService {
+    device: Arc<dyn Device>,
+    scope: fasync::Scope,
+}
+
+impl DeviceBlockService {
+    pub fn new(device: Arc<dyn Device>) -> Self {
+        Self { device, scope: fasync::Scope::new_with_name("device_block_service") }
+    }
+}
+
+impl BlockService for DeviceBlockService {
+    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+        let block_size = self.device.block_size() as usize;
+        let nblocks = (std::cmp::max(max_len, block_size) + block_size - 1) / block_size;
+        let aligned_len = nblocks * block_size;
+        let pool_size = nblocks.next_power_of_two() * block_size;
+        let buffer_source = BufferSource::new(pool_size);
+        let allocator = BufferAllocator::new(block_size, buffer_source);
+        Arc::new(allocator).allocate_buffer_sync_owned(aligned_len)
+    }
+
+    fn read_blocks(
+        &self,
+        device_offset: u64,
+        mut dest_buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+    ) -> Result<(), Error> {
+        let device = self.device.clone();
+        self.scope.spawn(async move {
+            let res = device.read(device_offset, dest_buffer.as_mut()).await;
+            on_complete(res.map(|_| dest_buffer));
+        });
+        Ok(())
+    }
+}
+
+/// Serves a [`fblock::MapperRequestStream`] backed by `device`.
+pub async fn serve_device_mapper(device: Arc<dyn Device>, mut stream: fblock::MapperRequestStream) {
+    let service: Arc<dyn BlockService> = Arc::new(DeviceBlockService::new(device));
+    let handler =
+        Arc::new(|_mapping_vmo: &zx::Vmo, delivery_queue: zx::Vmo| Verifier::new(delivery_queue));
+    let scope = fasync::Scope::new();
+    while let Ok(Some(request)) = stream.try_next().await {
+        match request {
+            fblock::MapperRequest::OpenSession {
+                session,
+                mapping_vmo,
+                port,
+                delivery_queue,
+                responder,
+            } => {
+                match serve_mapper_session(
+                    handler.clone(),
+                    service.clone(),
+                    session,
+                    mapping_vmo,
+                    port,
+                    delivery_queue,
+                ) {
+                    Ok(fut) => {
+                        scope.spawn(async move {
+                            let _ = fut.await;
+                        });
+                        let _ = responder.send(Ok(()));
+                    }
+                    Err(status) => {
+                        let _ = responder.send(Err(status.into_raw()));
+                    }
+                }
+            }
+            fblock::MapperRequest::_UnknownMethod { .. } => {}
+        }
+    }
+    scope.join().await;
+}
 
 pub trait MapperHandler: Send + Sync + 'static {
     fn on_open_mapper_session(
@@ -526,6 +607,7 @@ mod tests {
     use mapping::{Extent, Extents, MappingCommand};
     use storage_device::buffer::OwnedBuffer;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+    use storage_device::fake_device::FakeDevice;
     use storage_profile::{FileMessage, Message as _};
     use vmo_fifo::SyncSender;
 
@@ -868,5 +950,73 @@ mod tests {
 
         proxy.close().await.expect("close fidl failed").expect("close session failed");
         task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_device_mapper() {
+        let device: Arc<dyn Device> = Arc::new(FakeDevice::new(64, 512));
+        let block_data = vec![0x5Au8; 8192];
+        let mut write_buf = device.allocate_buffer(block_data.len()).await;
+        write_buf.as_mut_ptr_slice().copy_from_slice(&block_data);
+        device.write(4096, write_buf.as_ref()).await.expect("device write failed");
+        drop(write_buf);
+
+        let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+        let mapper_task =
+            fasync::Task::spawn(serve_device_mapper(device, mapper_server.into_stream()));
+
+        let (session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(65536).expect("create mapping_vmo failed");
+        mapper_proxy
+            .open_session(
+                session_server,
+                mapping_vmo
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .expect("duplicate_handle failed"),
+                None,
+                None,
+            )
+            .await
+            .expect("open_session fidl failed")
+            .expect("open_session failed");
+
+        let (key, paged_vmo) = session_proxy
+            .create_vmo(8192, fblock::CreateVmoOptions::empty())
+            .await
+            .expect("create_vmo fidl failed")
+            .expect("create_vmo failed");
+
+        let extents = vec![Extent::try_new(0..8192, Some(4096)).expect("Extent::try_new failed")];
+        let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
+        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, 8, 256)
+            .expect("SyncSender::new failed");
+        let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
+        for (mut chunk, val) in
+            payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
+        {
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        let cmd = MappingCommand::Mappings {
+            key,
+            offset: payload.offset() as u32,
+            stored_size: 8192,
+            device_offset: 0,
+            metadata_count: 0,
+            extent_count: 1,
+            encrypted: false,
+        };
+        payload.commit(cmd.into()).expect("payload commit failed");
+
+        let mut read_buf = vec![0u8; 8192];
+        let read_buf = fasync::unblock(move || {
+            paged_vmo.read(&mut read_buf, 0).expect("read paged_vmo failed");
+            read_buf
+        })
+        .await;
+        assert_eq!(read_buf, block_data);
+
+        session_proxy.close().await.expect("close fidl failed").expect("close session failed");
+        drop(mapper_proxy);
+        mapper_task.await;
     }
 }

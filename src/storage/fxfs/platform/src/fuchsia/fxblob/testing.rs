@@ -37,6 +37,33 @@ pub async fn open_blob_fixture(device_holder: DeviceHolder) -> TestFixture {
     .await
 }
 
+pub async fn new_legacy_blob_fixture() -> TestFixture {
+    TestFixture::open(
+        DeviceHolder::new(FakeDevice::new(16384, 512)),
+        TestFixtureOptions {
+            encrypted: false,
+            as_blob: true,
+            use_driver_blob_paging: false,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn open_legacy_blob_fixture(device_holder: DeviceHolder) -> TestFixture {
+    TestFixture::open(
+        device_holder,
+        TestFixtureOptions {
+            encrypted: false,
+            as_blob: true,
+            format: false,
+            use_driver_blob_paging: false,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 #[async_trait]
 pub trait BlobFixture {
     async fn write_blob(&self, data: &[u8], mode: CompressionMode) -> Hash;
@@ -105,13 +132,18 @@ impl BlobFixture for TestFixture {
     }
 
     async fn get_blob_vmo(&self, hash: Hash) -> zx::Vmo {
-        let blob_reader = connect_to_protocol_at_dir_svc::<BlobReaderMarker>(self.volume_out_dir())
-            .expect("failed to connect to the BlobReader service");
-        blob_reader
-            .get_vmo(&hash.into())
-            .await
-            .expect("transport error on BlobReader.GetVmo")
-            .expect("get_vmo failed")
+        if let Some(blob_pager) = self.blob_pager() {
+            blob_pager.create_vmo(&hash.into()).await.expect("get_blob_vmo failed")
+        } else {
+            let blob_reader =
+                connect_to_protocol_at_dir_svc::<BlobReaderMarker>(self.volume_out_dir())
+                    .expect("failed to connect to the BlobReader service");
+            blob_reader
+                .get_vmo(&hash.into())
+                .await
+                .expect("transport error on BlobReader.GetVmo")
+                .expect("get_vmo failed")
+        }
     }
 
     async fn get_blob(&self, hash: Hash) -> Result<Arc<FxBlob>, Error> {

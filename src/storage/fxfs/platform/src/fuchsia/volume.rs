@@ -2794,7 +2794,7 @@ mod tests {
 
         device.reopen(false);
         let mut device = {
-            let fixture = blob_testing::open_blob_fixture(device).await;
+            let fixture = blob_testing::open_legacy_blob_fixture(device).await;
             fixture
                 .volume()
                 .volume()
@@ -2816,7 +2816,7 @@ mod tests {
         for i in 0..3 {
             device.ensure_unique();
             device.reopen(false);
-            let fixture = blob_testing::open_blob_fixture(device).await;
+            let fixture = blob_testing::open_legacy_blob_fixture(device).await;
             {
                 // Ensure that nothing is paged in right now.
                 for hash in &hashes {
@@ -3133,7 +3133,7 @@ mod tests {
 
         device.reopen(false);
         let device = {
-            let fixture = blob_testing::open_blob_fixture(device).await;
+            let fixture = blob_testing::open_legacy_blob_fixture(device).await;
 
             {
                 let volume = fixture.volume().volume();
@@ -3165,7 +3165,7 @@ mod tests {
 
         device.ensure_unique();
         device.reopen(false);
-        let fixture = blob_testing::open_blob_fixture(device).await;
+        let fixture = blob_testing::open_legacy_blob_fixture(device).await;
         {
             // Need to get the root vmo to check committed bytes.
             // Ensure that nothing is paged in right now.
@@ -3217,7 +3217,7 @@ mod tests {
 
         device.ensure_unique();
         device.reopen(false);
-        let fixture = blob_testing::open_blob_fixture(device).await;
+        let fixture = blob_testing::open_legacy_blob_fixture(device).await;
         {
             // Need to get the root vmo to check committed bytes.
             // Ensure that nothing is paged in right now.

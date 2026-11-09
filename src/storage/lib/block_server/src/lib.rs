@@ -22,6 +22,7 @@ pub mod async_interface;
 pub mod c_interface;
 pub mod callback_interface;
 mod mapper;
+pub use mapper::{DeviceBlockService, serve_device_mapper, serve_mapper_session};
 pub mod verifier;
 
 #[cfg(test)]

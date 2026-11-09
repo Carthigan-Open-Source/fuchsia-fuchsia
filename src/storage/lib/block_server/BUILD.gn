@@ -154,6 +154,7 @@ rustc_library("block_server") {
     "//src/devices/block/drivers/*",
     "//src/storage/fvm:*",
     "//src/storage/fxfs/platform:*",
+    "//src/storage/fxfs/tools:*",
     "//src/storage/gpt/component:*",
     "//src/storage/gpt/rust:*",
     "//src/storage/lib/block_client/rust:*",

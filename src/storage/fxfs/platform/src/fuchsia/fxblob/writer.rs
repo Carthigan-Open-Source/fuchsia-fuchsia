@@ -1610,6 +1610,8 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
+    #[ignore]
     async fn allow_existing_cleans_up_old_while_vmo_held() {
         let fixture = new_blob_fixture().await;
 
@@ -1741,6 +1743,8 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
+    #[ignore]
     async fn allow_existing_page_in_smoke_test() {
         let fixture = new_blob_fixture().await;
 
@@ -1818,6 +1822,8 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
+    #[ignore]
     async fn test_overwrite_with_different_chunk_size() {
         // The merkle verifier and chunks supplied bits can't be cloned from the original blob to
         // the new blob because the chunk size might be different in the new blob.
@@ -1891,6 +1897,8 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
+    #[ignore]
     async fn test_overwrite_lz4_to_zstd() {
         // There's currently no LZ4 delivery blobs so only LZ4 -> ZSTD can be tested. That's also
         // why make-blob-image is used to generate the LZ4 blob.

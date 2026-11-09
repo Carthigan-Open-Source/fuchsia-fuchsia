@@ -1417,13 +1417,18 @@ impl PagerDirtyByteCount {
 mod tests {
     use super::{Mode, serve_startup_volume_proxy};
     use crate::fuchsia::RemoteCrypt;
+    use crate::fuchsia::fxblob::testing::{
+        BlobFixture, new_legacy_blob_fixture, open_legacy_blob_fixture,
+    };
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
+    use crate::fuchsia::pager::PagerBacked;
     use crate::fuchsia::testing::{
         self, TestFixture, close_file_checked, open_dir_checked, open_file_checked,
     };
     use crate::fuchsia::volume::MemoryPressureConfig;
     use crate::fuchsia::volumes_directory::VolumesDirectory;
     use crate::testing::TestFixtureOptions;
+    use delivery_blob::CompressionMode;
     use fidl::endpoints::{DiscoverableProtocolMarker, create_proxy, create_request_stream};
     use fidl_fuchsia_fs::AdminMarker;
     use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions, VolumeProxy};
@@ -3073,11 +3078,7 @@ mod tests {
 
     #[fuchsia::test(threads = 10)]
     async fn test_record_xor_replay_profile_blob() {
-        use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture, open_blob_fixture};
-        use crate::fuchsia::pager::PagerBacked;
-        use delivery_blob::CompressionMode;
-
-        let fixture = new_blob_fixture().await;
+        let fixture = new_legacy_blob_fixture().await;
         let hash = {
             let data = vec![88u8; 1024];
             fixture.write_blob(&data, CompressionMode::Never).await
@@ -3088,7 +3089,7 @@ mod tests {
         device.ensure_unique();
 
         device.reopen(false);
-        let fixture = open_blob_fixture(device).await;
+        let fixture = open_legacy_blob_fixture(device).await;
         let hash = {
             let volumes_directory = fixture.volumes_directory().clone();
             let identifier = ProfileIdentifier::BlobHash(*hash);
@@ -3113,7 +3114,7 @@ mod tests {
         device.ensure_unique();
 
         device.reopen(false);
-        let fixture = open_blob_fixture(device).await;
+        let fixture = open_legacy_blob_fixture(device).await;
         {
             let volumes_directory = fixture.volumes_directory().clone();
             let identifier = ProfileIdentifier::BlobHash(*hash);

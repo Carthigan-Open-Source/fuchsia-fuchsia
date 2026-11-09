@@ -144,6 +144,8 @@ rustc_library(
     deps = _PLATFORM_DEPS + [
         "//src/storage/crypt/fxfs/common:lib",
         "//src/storage/fxfs/crypto/insecure",
+        "//src/storage/lib/blob_pager_and_verifier",
+        "//src/storage/lib/block_server",
     ],
 )
 

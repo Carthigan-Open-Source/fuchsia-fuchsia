@@ -28,7 +28,7 @@ impl BlobDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::fxblob::testing::{BlobFixture, new_blob_fixture};
+    use crate::fuchsia::fxblob::testing::{BlobFixture, new_legacy_blob_fixture};
     use delivery_blob::CompressionMode;
     use fidl_fuchsia_io::{self as fio};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
@@ -56,7 +56,7 @@ mod tests {
     #[fuchsia::test(threads = 10)]
     async fn test_blob_reader_uncompressed() {
         const NEVER_COMPRESS: CompressionMode = CompressionMode::Never;
-        let fixture = new_blob_fixture().await;
+        let fixture = new_legacy_blob_fixture().await;
         let empty_blob_hash = fixture.write_blob(&[], NEVER_COMPRESS).await;
         let short_data = b"This is some data";
         let short_blob_hash = fixture.write_blob(short_data, NEVER_COMPRESS).await;
@@ -84,7 +84,7 @@ mod tests {
     #[fuchsia::test(threads = 10)]
     async fn test_blob_reader_compressed() {
         const ALWAYS_COMPRESS: CompressionMode = CompressionMode::Always;
-        let fixture = new_blob_fixture().await;
+        let fixture = new_legacy_blob_fixture().await;
         let empty_blob_hash = fixture.write_blob(&[], ALWAYS_COMPRESS).await;
         let short_data = b"This is some data";
         let short_blob_hash = fixture.write_blob(short_data, ALWAYS_COMPRESS).await;

@@ -231,6 +231,7 @@ mod tests {
     use crate::fuchsia::node::FxNode;
     use crate::fuchsia::testing::TestFixture;
     use blob_writer::BlobWriter;
+    use block_server::DeviceBlockService;
     use delivery_blob::{CompressionMode, Type1Blob};
     use fidl_fuchsia_io::UnlinkOptions;
     use fuchsia_async as fasync;
@@ -240,9 +241,6 @@ mod tests {
     use fxfs::object_store::{
         AttributeId, ExtentValue, HandleOptions, ObjectKey, ObjectStore, ObjectValue,
     };
-    use storage_device::Device;
-    use storage_device::buffer::OwnedBuffer;
-    use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use vmo_fifo::Receiver;
 
     #[fuchsia::test]
@@ -576,36 +574,6 @@ mod tests {
         fixture.close().await;
     }
 
-    struct DeviceBlockService {
-        device: Arc<dyn Device>,
-    }
-
-    impl mapping::reader::BlockService for DeviceBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
-            let block_size = self.device.block_size() as usize;
-            let nblocks = (std::cmp::max(max_len, block_size) + block_size - 1) / block_size;
-            let aligned_len = nblocks * block_size;
-            let pool_size = nblocks.next_power_of_two() * block_size;
-            let buffer_source = BufferSource::new(pool_size);
-            let allocator = BufferAllocator::new(block_size, buffer_source);
-            Arc::new(allocator).allocate_buffer_sync_owned(aligned_len)
-        }
-
-        fn read_blocks(
-            &self,
-            device_offset: u64,
-            mut dest_buffer: OwnedBuffer,
-            on_complete: Box<dyn FnOnce(Result<OwnedBuffer, anyhow::Error>) + Send>,
-        ) -> Result<(), anyhow::Error> {
-            let device = self.device.clone();
-            futures::executor::block_on(async move {
-                let res = device.read(device_offset, dest_buffer.as_mut()).await;
-                on_complete(res.map(|_| dest_buffer));
-            });
-            Ok(())
-        }
-    }
-
     async fn run_blob_mapping_test(
         fixture: &TestFixture,
         test_data: &[u8],
@@ -698,7 +666,7 @@ mod tests {
 
         let device = fixture.fs().device().clone();
         let service: Arc<dyn mapping::reader::BlockService> =
-            Arc::new(DeviceBlockService { device });
+            Arc::new(DeviceBlockService::new(device));
 
         let port = zx::Port::create();
         let delivery_queue = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE)
