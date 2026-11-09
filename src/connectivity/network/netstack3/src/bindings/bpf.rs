@@ -633,9 +633,8 @@ pub(crate) struct ValidVerifiedProgram {
     pub maps: Vec<febpf::Map>,
 }
 
-/// Translate FIDL representation of a verified eBPF program to
-/// `VerifiedEbpfProgram` and link it. Initializes all included eBPF maps and adds them
-/// to the `map_cache`.
+/// Initializes all included eBPF maps, adds them to `map_cache`, and links the
+/// verified eBPF program into an `EbpfProgram`.
 async fn parse_verified_program_fidl<
     C: EbpfProgramContext<Map = CachedMapRef> + ebpf::StaticHelperSet,
 >(
@@ -666,11 +665,13 @@ async fn parse_verified_program_fidl<
         })?;
 
     match linked_program {
-        febpf::LinkedProgram::CompiledProgram(_compiled_vmo) => {
-            // TODO(https://fxbug.dev/578040355): Map the compiled JIT VMO and create an
-            // `EbpfProgram` instance once JIT compilation is implemented.
-            error!("JIT eBPF programs are not supported yet");
-            Err(EbpfError::LinkFailed)
+        febpf::LinkedProgram::CompiledProgram(compiled_vmo) => {
+            // SAFETY: `compiled_vmo` was linked and compiled by `ProgramLinker` for context `C`
+            // and `maps`.
+            unsafe { EbpfProgram::<C>::from_compiled_vmo(compiled_vmo, maps) }.map_err(|e| {
+                error!("Failed to initialize JIT eBPF program: {:?}", e);
+                EbpfError::LinkFailed
+            })
         }
         febpf::LinkedProgram::Bytecode(febpf::Bytecode { instructions }) => {
             if instructions.is_empty() {
@@ -1449,9 +1450,105 @@ mod tests {
             });
         });
 
-        let result =
-            CgroupSkbProgram::new(fidl_program.try_into().unwrap(), manager.maps_cache()).await;
-        assert!(result.is_ok());
+        let _: CgroupSkbProgram =
+            CgroupSkbProgram::new(fidl_program.try_into().unwrap(), manager.maps_cache())
+                .await
+                .expect("create CgroupSkbProgram");
         server_thread.join().expect("server thread");
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn program_linker_compiled_program_rejects_invalid_vmo() {
+        let manager = EbpfManager::default();
+
+        let exec_path = std::fs::read_dir("/pkg/bin")
+            .expect("read /pkg/bin")
+            .map(|entry| entry.expect("read /pkg/bin entry").path())
+            .find(|path| path.is_file())
+            .expect("find executable in /pkg/bin");
+        let exec_file = fdio::open_fd(
+            exec_path.to_str().expect("utf8 path"),
+            fidl_fuchsia_io::PERM_READABLE | fidl_fuchsia_io::PERM_EXECUTABLE,
+        )
+        .expect("open executable in /pkg/bin");
+        let exec_vmo = fdio::get_vmo_exec_from_file(&exec_file).expect("get exec VMO");
+
+        // 1. Zero-sized executable VMO satisfies `COMPILED_PROGRAM_RIGHTS` over FIDL, then fails
+        //    `EbpfProgram::from_compiled_vmo` (`ExecutableMemory::from_vmo`) -> `LinkFailed`.
+        {
+            let zero_exec_vmo = exec_vmo
+                .create_child(zx::VmoChildOptions::SLICE, 0, 0)
+                .expect("create zero-sized exec slice VMO");
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<febpf::ProgramLinkerMarker>();
+            let program = ValidVerifiedProgram { linker: client_end, maps: Vec::new() };
+
+            let server_thread = std::thread::spawn(move || {
+                let mut executor = fuchsia_async::LocalExecutor::default();
+                executor.run_singlethreaded(async move {
+                    let mut stream = server_end.into_stream();
+                    let febpf::ProgramLinkerRequest::Link { responder, .. } =
+                        stream.next().await.expect("stream item").expect("fidl request");
+                    responder
+                        .send(Ok(febpf::LinkedProgram::CompiledProgram(zero_exec_vmo)))
+                        .expect("send response");
+                });
+            });
+
+            let res = CgroupSkbProgram::new(program, manager.maps_cache()).await;
+            assert_eq!(res.err(), Some(EbpfError::LinkFailed));
+            server_thread.join().expect("server thread");
+        }
+
+        // 2. Non-executable VMO sent over the raw Zircon channel (bypassing sender-side
+        //    `zx_channel_write_etc` rights reduction) is rejected by client-side FIDL handle
+        //    rights validation (`COMPILED_PROGRAM_RIGHTS` requires `EXECUTE`) -> `LinkFailed`.
+        {
+            let non_exec_vmo = zx::Vmo::create(4096).expect("create non-executable VMO");
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<febpf::ProgramLinkerMarker>();
+            let program = ValidVerifiedProgram { linker: client_end, maps: Vec::new() };
+
+            let server_thread = std::thread::spawn(move || {
+                let mut executor = fuchsia_async::LocalExecutor::default();
+                executor.run_singlethreaded(async move {
+                    let server_chan = server_end.into_channel();
+                    let _signals =
+                        fuchsia_async::OnSignals::new(&server_chan, zx::Signals::CHANNEL_READABLE)
+                            .await
+                            .expect("wait readable");
+
+                    let (relay_client, relay_server) =
+                        fidl::endpoints::create_endpoints::<febpf::ProgramLinkerMarker>();
+                    let relay_chan = relay_client.into_channel();
+
+                    let mut req_bytes = Vec::new();
+                    let mut req_handles = Vec::new();
+                    server_chan.read_split(&mut req_bytes, &mut req_handles).expect("read request");
+                    relay_chan.write(&req_bytes, &mut req_handles).expect("forward request");
+
+                    let mut stream = relay_server.into_stream();
+                    let febpf::ProgramLinkerRequest::Link { responder, .. } =
+                        stream.next().await.expect("stream item").expect("fidl request");
+                    responder
+                        .send(Ok(febpf::LinkedProgram::CompiledProgram(exec_vmo)))
+                        .expect("encode response");
+
+                    let mut resp_bytes = Vec::new();
+                    let mut resp_handles = Vec::new();
+                    relay_chan
+                        .read_split(&mut resp_bytes, &mut resp_handles)
+                        .expect("read encoded response");
+                    assert_eq!(resp_handles.len(), 1);
+                    server_chan
+                        .write(&resp_bytes, &mut [non_exec_vmo.into()])
+                        .expect("send non-executable VMO response");
+                });
+            });
+
+            let res = CgroupSkbProgram::new(program, manager.maps_cache()).await;
+            assert_eq!(res.err(), Some(EbpfError::LinkFailed));
+            server_thread.join().expect("server thread");
+        }
     }
 }

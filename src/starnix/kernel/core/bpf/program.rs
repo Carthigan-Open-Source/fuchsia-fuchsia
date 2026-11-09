@@ -12,13 +12,13 @@ use ebpf::{
     BPF_LDDW, BPF_PSEUDO_BTF_ID, BPF_PSEUDO_FUNC, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_IDX,
     BPF_PSEUDO_MAP_IDX_VALUE, BPF_PSEUDO_MAP_VALUE, CallingContext, EbpfError, EbpfInstruction,
     EbpfProgram, EbpfProgramContext, NullVerifierLogger, StaticHelperSet, VerifiedEbpfProgram,
-    VerifierError, VerifierLogger, link_program, verify_program,
+    VerifierError, VerifierLogger, verify_program,
 };
 use ebpf_api::{AttachType, EbpfApiError, MapsContext, PinnedMap, ProgramType};
 use fidl_fuchsia_ebpf as febpf;
 use futures::StreamExt as _;
 use starnix_lifecycle::{AtomicCounter, ObjectReleaser, ReleaserAction};
-use starnix_logging::track_stub;
+use starnix_logging::{log_warn, track_stub};
 use starnix_types::ownership::{Releasable, ReleaseGuard};
 use starnix_uapi::auth::{CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON};
 use starnix_uapi::errors::{Errno, ErrnoCode};
@@ -201,10 +201,28 @@ impl Program {
             return error!(EINVAL);
         }
 
-        let maps = self.maps.iter().map(|map| map.get_inner()).collect();
-        let program = link_program(&self.program, maps).map_err(map_ebpf_error)?;
+        let maps: Vec<PinnedMap> = self.maps.iter().map(|map| map.get_inner()).collect();
+        let _ = <ebpf::StaticTypeChecker as ebpf::ArgumentTypeChecker<C>>::link(&self.program)
+            .map_err(map_ebpf_error)?;
+        let linkage = ebpf::collect_program_linkage::<C>(&maps);
+        let linked = ebpf::link_instructions(&self.program, &linkage)
+            .map_err(|err| map_ebpf_error(EbpfError::from(err)))?;
+        if let Some(vmo) = try_compile_jit_vmo(&linked, &linkage) {
+            // SAFETY: `vmo` was compiled from verified `self.program` linked against context `C`
+            // and `maps`, whose argument types were validated above.
+            match unsafe { EbpfProgram::<C>::from_compiled_vmo(vmo, maps.clone()) } {
+                Ok(program) => return Ok(program),
+                Err(err) => {
+                    log_warn!(
+                        "Failed to initialize JIT eBPF program, falling back to interpreter: {err:?}"
+                    );
+                }
+            }
+        }
 
-        Ok(program)
+        // SAFETY: `linked` was verified and linked against context `C` and `maps`, whose argument
+        // types were validated via `StaticTypeChecker::link` above.
+        unsafe { EbpfProgram::<C>::from_linked_instructions(linked, maps) }.map_err(map_ebpf_error)
     }
 
     pub(super) fn check_load_access(
@@ -305,12 +323,35 @@ pub type ProgramReleaser = ObjectReleaser<Program, ProgramReleaserAction>;
 pub type ProgramHandle = Arc<ProgramReleaser>;
 pub type WeakProgramHandle = Weak<ProgramReleaser>;
 
-fn link_program_to_fidl_bytecode(
-    program: &VerifiedEbpfProgram,
+fn try_compile_jit_vmo(
+    linked: &[EbpfInstruction],
     linkage: &ebpf::ProgramLinkageInfo,
-) -> Result<febpf::Bytecode, febpf::LinkError> {
-    let linked = ebpf::link_instructions(program, linkage).map_err(ebpf_api::link_error_to_fidl)?;
-    Ok(febpf::Bytecode { instructions: linked.into_iter().map(u64::from).collect() })
+) -> Option<zx::Vmo> {
+    if !ebpf::jit::IS_SUPPORTED {
+        return None;
+    }
+    match ebpf::jit::compile_jit_vmo(linked, linkage, &*crate::mm::VMEX_RESOURCE) {
+        Ok(vmo) => Some(vmo),
+        Err(err) => {
+            log_warn!("Failed to JIT compile eBPF program, falling back to interpreter: {err:?}");
+            None
+        }
+    }
+}
+
+fn link_program_for_fidl(
+    program: &VerifiedEbpfProgram,
+    payload: febpf::ProgramLinkageInfo,
+) -> Result<febpf::LinkedProgram, febpf::LinkError> {
+    let linkage = ebpf_api::program_linkage_from_fidl(payload)?;
+    let linked =
+        ebpf::link_instructions(program, &linkage).map_err(ebpf_api::link_error_to_fidl)?;
+    if let Some(vmo) = try_compile_jit_vmo(&linked, &linkage) {
+        return Ok(febpf::LinkedProgram::CompiledProgram(vmo));
+    }
+    Ok(febpf::LinkedProgram::Bytecode(febpf::Bytecode {
+        instructions: linked.into_iter().map(u64::from).collect(),
+    }))
 }
 
 fn spawn_program_linker(
@@ -323,17 +364,10 @@ fn spawn_program_linker(
         .with_debug_name("ebpf-program-linker")
         .with_async_closure(async move |_current_task: &CurrentTask| {
             let mut stream = server_end.into_stream();
-            if let Some(Ok(request)) = stream.next().await {
-                match request {
-                    febpf::ProgramLinkerRequest::Link { payload, responder } => {
-                        let result =
-                            ebpf_api::program_linkage_from_fidl(payload).and_then(|linkage| {
-                                link_program_to_fidl_bytecode(&program, &linkage)
-                                    .map(febpf::LinkedProgram::Bytecode)
-                            });
-                        let _ = responder.send(result);
-                    }
-                }
+            if let Some(Ok(febpf::ProgramLinkerRequest::Link { payload, responder })) =
+                stream.next().await
+            {
+                let _ = responder.send(link_program_for_fidl(&program, payload));
             }
         })
         .build();
@@ -551,5 +585,143 @@ mod tests {
         assert!(out.data().ends_with(b"\0"));
         let log_str = std::str::from_utf8(&out.data()[..out.data().len() - 1]).unwrap();
         assert_eq!(log_str, "0: (b7) mov %r0, 0x0\n1: (95) exit\n");
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TestSkBuff(linux_uapi::__sk_buff);
+
+    impl ebpf::ProgramArgument for &'_ TestSkBuff {
+        fn get_type() -> &'static ebpf::Type {
+            &*ebpf_api::SOCKET_FILTER_SK_BUF_TYPE
+        }
+    }
+
+    impl ebpf_api::SocketRef for &'_ TestSkBuff {
+        fn get_socket_cookie(&self) -> Option<u64> {
+            None
+        }
+
+        fn get_socket_uid(&self) -> Option<ebpf_api::uid_t> {
+            None
+        }
+    }
+
+    impl ebpf_api::PacketWithLoadBytes for &'_ TestSkBuff {
+        fn load_bytes_relative(
+            &self,
+            _base: ebpf_api::LoadBytesBase,
+            _offset: usize,
+            _buf: ebpf::EbpfBufferPtr<'_>,
+        ) -> i64 {
+            -1
+        }
+    }
+
+    struct TestSocketFilterContext;
+
+    impl EbpfProgramContext for TestSocketFilterContext {
+        type RunContext<'a> = crate::bpf::context::EbpfRunContextImpl<'a>;
+        type Packet<'a> = ();
+        type Arg1<'a> = &'a TestSkBuff;
+        type Arg2<'a> = ();
+        type Arg3<'a> = ();
+        type Arg4<'a> = ();
+        type Arg5<'a> = ();
+        type Map = PinnedMap;
+    }
+
+    ebpf_api::ebpf_program_context_type!(
+        TestSocketFilterContext,
+        ebpf_api::SocketFilterProgramContext
+    );
+
+    #[::fuchsia::test]
+    async fn test_program_link_and_linker_jit_and_fallback() {
+        crate::testing::spawn_kernel_and_run(async |current_task| {
+            let info = ProgramInfo {
+                program_type: ProgramType::SocketFilter,
+                expected_attach_type: AttachType::Unspecified,
+                log_level: VerifierLogLevel::empty(),
+            };
+            let skb = TestSkBuff::default();
+            let fidl_linkage = ebpf_api::program_linkage_to_fidl(
+                ebpf::collect_program_linkage::<TestSocketFilterContext>(&[]),
+            );
+
+            // 1. Happy path: valid program compiles via JIT when `IS_SUPPORTED` is true (and via
+            //    interpreter otherwise) in both `Program::link` and `spawn_program_linker`.
+            let valid_code = vec![
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42),
+                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            let mut logger = VecOutputBuffer::new(0);
+            let program = Program::new(current_task, info.clone(), &mut logger, valid_code)
+                .expect("load valid socket filter program");
+
+            let linked: EbpfProgram<TestSocketFilterContext> =
+                program.link(ProgramType::SocketFilter).expect("link valid program");
+            let mut run_ctx = crate::bpf::context::EbpfRunContextImpl::new(current_task);
+            assert_eq!(linked.run_with_1_argument(&mut run_ctx, &skb), 42);
+
+            let fidl_prog = febpf::VerifiedProgram::try_from(&**program).expect("VerifiedProgram");
+            let linked_fidl = fidl_prog
+                .linker
+                .expect("linker client_end")
+                .into_proxy()
+                .link(&fidl_linkage)
+                .await
+                .expect("ProgramLinker FIDL")
+                .expect("ProgramLinker.Link");
+            if ebpf::jit::IS_SUPPORTED {
+                let vmo = match linked_fidl {
+                    febpf::LinkedProgram::CompiledProgram(vmo) => vmo,
+                    other => panic!("expected CompiledProgram, got {other:?}"),
+                };
+                assert!(vmo.get_size().unwrap() > 0);
+                // SAFETY: `vmo` was linked and JIT-compiled by `spawn_program_linker` for
+                // `TestSocketFilterContext` with no maps.
+                let compiled_prog = unsafe {
+                    EbpfProgram::<TestSocketFilterContext>::from_compiled_vmo(vmo, Vec::new())
+                }
+                .expect("initialize EbpfProgram from compiled VMO");
+                assert_eq!(compiled_prog.run_with_1_argument(&mut run_ctx, &skb), 42);
+            } else {
+                assert!(matches!(linked_fidl, febpf::LinkedProgram::Bytecode(_)));
+            }
+
+            // 2. Fallback path: a statically untaken out-of-bounds conditional jump passes
+            //    verification, fails JIT compilation (`JumpOutOfBounds`), and falls back cleanly to
+            //    the interpreter in both `Program::link` and `spawn_program_linker`.
+            let fallback_code = vec![
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7),
+                EbpfInstruction::new(BPF_JMP | ebpf::BPF_JEQ | BPF_K, 0, 0, 10, 0),
+                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            let mut logger = VecOutputBuffer::new(0);
+            let fallback_program = Program::new(current_task, info, &mut logger, fallback_code)
+                .expect("load fallback socket filter program");
+
+            let linked_fallback: EbpfProgram<TestSocketFilterContext> = fallback_program
+                .link(ProgramType::SocketFilter)
+                .expect("link fallback program via interpreter");
+            let mut run_ctx = crate::bpf::context::EbpfRunContextImpl::new(current_task);
+            assert_eq!(linked_fallback.run_with_1_argument(&mut run_ctx, &skb), 7);
+
+            let fidl_fallback =
+                febpf::VerifiedProgram::try_from(&**fallback_program).expect("VerifiedProgram");
+            let linked_fallback_fidl = fidl_fallback
+                .linker
+                .expect("linker client_end")
+                .into_proxy()
+                .link(&fidl_linkage)
+                .await
+                .expect("ProgramLinker FIDL")
+                .expect("ProgramLinker.Link");
+            assert!(
+                matches!(linked_fallback_fidl, febpf::LinkedProgram::Bytecode(febpf::Bytecode { instructions }) if instructions.len() == 3)
+            );
+        })
+        .await;
     }
 }
