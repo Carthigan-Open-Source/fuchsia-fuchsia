@@ -13,6 +13,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/media/audio/drivers/lib/audio-proto-utils:audio-proto-utils-tests",
+        "//src/media/audio/lib/analysis:tests",
         "//src/media/audio/lib/format:tests",
         "//src/media/audio/lib/format2:tests",
         "//src/media/audio/lib/processing:tests",
