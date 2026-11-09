@@ -9,7 +9,7 @@ use block_client::BlockClient as _;
 use delivery_blob::{CompressionMode, Type1Blob, Type3Blob};
 use fidl::endpoints::{DiscoverableProtocolMarker as _, create_proxy};
 use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions, VolumesMarker};
-use fidl_fuchsia_fxfs::{BlobCreatorMarker, BlobReaderMarker};
+use fidl_fuchsia_fxfs::BlobCreatorMarker;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping::MappingProviderMarker;
@@ -28,7 +28,6 @@ use std::hint::black_box;
 use std::slice::from_raw_parts;
 use std::sync::Arc;
 use storage_profile::{BlobMessage, Message as _};
-use test_case::test_case;
 use test_vmo_backed_block_server::{
     InitialContents, VmoBackedServer, VmoBackedServerConnector, VmoBackedServerOptions,
 };
@@ -64,7 +63,6 @@ struct TestPartitionEnv {
     serving: fs_management::filesystem::ServingMultiVolumeFilesystem,
     volume: fs_management::filesystem::ServingVolume,
     blob_creator: fidl_fuchsia_fxfs::BlobCreatorProxy,
-    blob_reader: fidl_fuchsia_fxfs::BlobReaderProxy,
     mapping_provider: fidl_fuchsia_storage_mapping::MappingProviderProxy,
     mapper_proxy: fblock::MapperProxy,
     _gpt: Option<fs_management::filesystem::ServingMultiVolumeFilesystem>,
@@ -72,10 +70,6 @@ struct TestPartitionEnv {
 
 impl TestPartitionEnv {
     async fn new() -> Result<Self, Error> {
-        Self::new_with_options(true).await
-    }
-
-    async fn new_with_options(use_driver_blob_paging: bool) -> Result<Self, Error> {
         log::info!("Connecting to partition service...");
         let (partition_service, partitions_manager, _gpt) = match (
             Service::open(fpartitions::PartitionServiceMarker),
@@ -170,7 +164,7 @@ impl TestPartitionEnv {
                 CreateOptions::default(),
                 MountOptions {
                     as_blob: Some(true),
-                    use_driver_blob_paging: Some(use_driver_blob_paging),
+                    use_driver_blob_paging: Some(true),
                     ..Default::default()
                 },
             )
@@ -180,24 +174,13 @@ impl TestPartitionEnv {
         let blob_creator =
             connect_to_protocol_at_dir_svc::<BlobCreatorMarker>(volume.exposed_dir())
                 .context("Failed to connect to BlobCreator")?;
-        let blob_reader = connect_to_protocol_at_dir_svc::<BlobReaderMarker>(volume.exposed_dir())
-            .context("Failed to connect to BlobReader")?;
         let mapping_provider =
             connect_to_protocol_at_dir_svc::<MappingProviderMarker>(volume.exposed_dir())
                 .context("Failed to connect to MappingProvider")?;
 
         let mapper_proxy = partition.connect_to_mapper()?;
 
-        Ok(Self {
-            partition,
-            serving,
-            volume,
-            blob_creator,
-            blob_reader,
-            mapping_provider,
-            mapper_proxy,
-            _gpt,
-        })
+        Ok(Self { partition, serving, volume, blob_creator, mapping_provider, mapper_proxy, _gpt })
     }
 
     async fn write_blob(&self, blob: &TestBlob) -> Result<(), Error> {
@@ -482,52 +465,25 @@ async fn test_mapper_with_verification_corrupted_block_on_gpt_partition() -> Res
     Ok(())
 }
 
-#[derive(Copy, Clone, Debug)]
-enum PagingBackend {
-    FxBlob,
-    DriverBlobPager,
-}
-
 // Verifies that unlinking an open blob does not deallocate its extents while held open in a mapping
-// session or BlobReader.
-#[test_case(PagingBackend::FxBlob; "fxblob")]
-#[test_case(PagingBackend::DriverBlobPager; "driver_blob_pager")]
+// session.
 #[fuchsia::test(threads = 4)]
-async fn test_unlink_open_blob(backend: PagingBackend) -> Result<(), Error> {
-    let env = TestPartitionEnv::new_with_options(matches!(backend, PagingBackend::DriverBlobPager))
-        .await?;
+async fn test_unlink_open_blob() -> Result<(), Error> {
+    let env = TestPartitionEnv::new().await?;
 
-    let blob_pager = match backend {
-        PagingBackend::DriverBlobPager => {
-            log::info!("Initialising BlobPagerAndVerifier...");
-            Some(
-                BlobPagerAndVerifier::new(&env.mapping_provider, &env.mapper_proxy)
-                    .await
-                    .context("Failed to create BlobPagerAndVerifier")?,
-            )
-        }
-        PagingBackend::FxBlob => None,
-    };
+    log::info!("Initialising BlobPagerAndVerifier...");
+    let blob_pager = BlobPagerAndVerifier::new(&env.mapping_provider, &env.mapper_proxy)
+        .await
+        .context("Failed to create BlobPagerAndVerifier")?;
 
     let blob_a = TestBlob::new_uncompressed(vec![0xAAu8; 65536]);
     env.write_blob(&blob_a).await?;
 
-    log::info!(backend:?; "Opening Blob A...");
-    let paged_vmo = match backend {
-        PagingBackend::FxBlob => env
-            .blob_reader
-            .get_vmo(&blob_a.hash.into())
-            .await
-            .context("FIDL error on BlobReader.GetVmo")?
-            .map_err(zx::Status::err_from_raw)
-            .context("Failed to get VMO from BlobReader")?,
-        PagingBackend::DriverBlobPager => blob_pager
-            .as_ref()
-            .unwrap()
-            .create_vmo(&blob_a.hash.into())
-            .await
-            .context("Failed to create paged VMO in BlobPagerAndVerifier")?,
-    };
+    log::info!("Opening Blob A...");
+    let paged_vmo = blob_pager
+        .create_vmo(&blob_a.hash.into())
+        .await
+        .context("Failed to create paged VMO in BlobPagerAndVerifier")?;
 
     log::info!("Unlinking Blob A while its VMO is held open...");
     let unlink_res = env
@@ -567,7 +523,6 @@ async fn test_unlink_open_blob(backend: PagingBackend) -> Result<(), Error> {
     drop(blob_pager);
     env.shutdown().await?;
     log::info!(
-        backend:?;
         "Successfully verified unlinked blob remained valid and readable if blob remains opened"
     );
     Ok(())

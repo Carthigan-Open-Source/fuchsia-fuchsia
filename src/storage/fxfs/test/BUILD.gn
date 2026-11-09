@@ -37,7 +37,6 @@ rustc_test("fxfs_mapper_integration_test_bin") {
     "//src/sys/pkg/lib/fuchsia-merkle",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:log",
-    "//third_party/rust_crates:test-case",
   ]
 }
 
