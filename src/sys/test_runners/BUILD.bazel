@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
@@ -24,6 +25,12 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "lib.shard",
+    shard = "lib.shard.cml",
+    visibility = ["//src/sys/test_runners:__subpackages__"],
+)
 
 exports_files(
     ["lib.shard.cml"],
