@@ -15,6 +15,8 @@ description: >
 Use these guidelines when authoring, reviewing, or debugging code in the Starnix
 kernel (`//src/starnix`), including syscall implementations, the virtual
 filesystem (VFS), memory management (`mm`), task lifecycle, and kernel modules.
+For general Fuchsia Rust style and API conventions, also follow the
+`rust_best_practices` skill (`.agents/skills/rust_best_practices/SKILL.md`).
 
 ## 1. Linux UAPI & ABI Fidelity
 
@@ -68,12 +70,14 @@ by other user threads at any time.
   - Always read and write user memory through `MemoryAccessor` and
     `MemoryAccessorExt` methods on `CurrentTask` or `Task`
     (`//src/starnix/kernel/core/mm/memory_accessor.rs`):
+
     ```rust
     let value = current_task.read_object(user_ref)?;
     current_task.write_object(user_ref, &value)?;
     let bytes = current_task.read_memory_to_vec(user_address, length)?;
     let path = current_task.read_path(user_cstring)?;
     ```
+
   - In VFS `FileOps::read` and `FileOps::write` implementations, transfer data
     through `InputBuffer` and `OutputBuffer`
     (`//src/starnix/kernel/core/vfs/buffers/`) rather than raw `UserAddress`
@@ -112,6 +116,7 @@ inversions and holding locks across blocking operations cause kernel lockups.
     memory. User memory accesses can trigger page faults (acquiring
     `MemoryManager` locks or waiting on `userfaultfd`), creating lock-order
     inversions and deadlocks:
+
     ```rust
     // BAD: Holding an internal lock while writing to user memory
     let state = self.state.lock();
@@ -121,6 +126,7 @@ inversions and holding locks across blocking operations cause kernel lockups.
     let data = self.state.lock().data.clone();
     current_task.write_object(user_ptr, &data)?;
     ```
+
 - **Uninterruptible Locks & Blocking Operations**:
   - `CurrentTask::run_in_state` asserts
     `assert_lock_level::<UninterruptibleLock>()` before blocking a task.
@@ -191,11 +197,26 @@ Every Starnix change should be verified with appropriate automated tests:
 
 1.  **In-Process Unit Tests**: Add `#[::fuchsia::test]` unit tests in
     `//src/starnix/kernel/core` or the relevant module crate and run `fx test
-    starnix-tests`.
-2.  **Syscall & Linux Conformance Tests**: Add or update C++ syscall tests in
-    `//src/starnix/tests/syscalls/cpp` (`fx test starnix_syscalls_cpp_tests`)
-    and verify relevant gVisor (`//src/starnix/tests/gvisor`) or LTP
-    (`//src/starnix/tests/ltp`) test suites.
+    starnix_core_tests`.
+2.  **Syscall & Linux Conformance Tests**: When changing production code in
+    `//src/starnix` that adds or modifies userspace-observable Linux syscall or
+    kernel behavior (as opposed to internal refactorings, `//src/starnix/lib/*`
+    data structures, `//src/starnix/runner`, `//src/starnix/tools`, or features
+    covered by other integration suites under `//src/starnix/tests/*`), include
+    syscall-level test coverage in `//src/starnix/tests/syscalls` (such as C++
+    syscall tests in `//src/starnix/tests/syscalls/cpp` run via `fx test
+    starnix_syscalls_cpp_tests`, or Rust syscall tests in
+    `//src/starnix/tests/syscalls/rust` run via `fx test
+    starnix_syscalls_rust_tests`), and verify relevant gVisor
+    (`//src/starnix/tests/gvisor`) or LTP (`//src/starnix/tests/ltp`) test
+    suites.
+    - **Documenting Unreachable Syscall Coverage (Commit Authoring)**: When
+      authoring a commit for a production code change in `//src/starnix` that
+      modifies userspace-observable syscall or kernel behavior but cannot be
+      covered by syscall-level tests in `//src/starnix/tests/syscalls`, the
+      commit message must explicitly explain why syscall-level test coverage is
+      not possible (or not appropriate, such as would be the case if it were
+      redundant with what gVisor and/or LTP are already testing).
 3.  **SELinux / Android Compatibility**: When modifying security hooks, Binder,
     or Android-specific subsystems, verify `//src/starnix/tests/selinux` or
     relevant compatibility tests.
