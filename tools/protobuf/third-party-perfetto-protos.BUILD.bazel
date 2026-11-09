@@ -85,6 +85,7 @@ _PROTOS = [
     "protos/perfetto/protovm/vm_program.proto",
     "protos/perfetto/trace/perfetto_trace.proto",
     "protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
+    "protos/third_party/pprof/profile.proto",
 ]
 
 # @fuchsia_perfetto_protos is a workspace-level repository for
