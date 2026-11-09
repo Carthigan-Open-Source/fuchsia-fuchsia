@@ -11,7 +11,7 @@ use crate::registers::{
     HostControllerEnableReg, HostControllerStatusReg, HostUicErrorCodeDataLinkLayerReg,
     HostUicErrorCodeDmeReg, HostUicErrorCodeNetworkLayerReg, HostUicErrorCodePhyAdapterLayerReg,
     HostUicErrorCodeTransportLayerReg, InterruptStatusReg, PowerModeStatus, UicCommandArgument2Reg,
-    UicCommandArgument3Reg, UicCommandReg, UtrListDoorBellReg,
+    UicCommandArgument3Reg, UicCommandReg, UtrListClearReg, UtrListDoorBellReg,
 };
 use crate::request_list::{DataDirection, TransferRequestDescriptor};
 use crate::scsi::{InquiryData, ReadCapacity10Data, ScsiOpcode};
@@ -30,8 +30,15 @@ use zerocopy::{FromBytes, IntoBytes};
 
 /// `HCS.DP`: a device is attached to the link.
 pub const HCS_DEVICE_PRESENT: u32 = 1 << 0;
+/// `HCS.UTRLRDY`: the controller accepts UTP Transfer Request List commands.
+pub const HCS_UTRL_READY: u32 = 1 << 1;
+/// `HCS.UTMRLRDY`: the controller accepts UTP Task Management Request List commands.
+pub const HCS_UTMRL_READY: u32 = 1 << 2;
 /// `HCS.UCRDY`: the controller accepts a UIC command.
 pub const HCS_UIC_COMMAND_READY: u32 = 1 << 3;
+/// `HCS` bits set while the link and transfer lists are active (`DP | UTRLRDY | UTMRLRDY | UCRDY`).
+pub const HCS_ACTIVE_LINK: u32 =
+    HCS_DEVICE_PRESENT | HCS_UTRL_READY | HCS_UTMRL_READY | HCS_UIC_COMMAND_READY;
 /// `CAP.AUTOH8`: the controller supports auto-hibernate.
 pub const CAP_AUTO_HIBERNATE_SUPPORT: u32 = 1 << 23;
 
@@ -126,13 +133,14 @@ impl FakeUfs {
 }
 
 /// Driver-side MMIO backed by a plain VMO that emulates the register semantics the driver relies
-/// on: `IS` is write-1-to-clear, `UTRLDBR` is write-1-to-set, and `UECPA..UECDME` clear on read.
-/// Other registers are plain memory; the fake hardware updates them through [`FakeUtp::regs`] or
-/// its own VMO mapping.
+/// on: `IS` is write-1-to-clear, `UTRLDBR` is write-1-to-set, `UTRLCLR` clears `0` bits in
+/// `UTRLDBR`, and `UECPA..UECDME` clear on read. Other registers are plain memory; the fake
+/// hardware updates them through [`FakeUtp::regs`] or its own VMO mapping.
 pub struct FakeMmio {
     inner: MmioRegion<VmoMemory>,
     clear_inner: Mutex<MmioRegion<VmoMemory>>,
     hce_stuck: bool,
+    utrlclr_writes: AtomicU32,
     uic_error_reads: AtomicU32,
 }
 
@@ -145,6 +153,7 @@ impl FakeMmio {
             inner: VmoMapping::map(0, size, mapped_vmo).unwrap(),
             clear_inner: Mutex::new(VmoMapping::map(0, size, clear_vmo).unwrap()),
             hce_stuck: false,
+            utrlclr_writes: AtomicU32::new(0),
             uic_error_reads: AtomicU32::new(0),
         }
     }
@@ -152,6 +161,12 @@ impl FakeMmio {
     /// When `stuck` is `true`, ignores writes that clear `HCE` (`bit 0 == 0`).
     pub fn set_hce_stuck(&mut self, stuck: bool) {
         self.hce_stuck = stuck;
+    }
+
+    /// Number of driver writes to `UTRLCLR`.
+    pub fn utrlclr_writes(&self) -> u32 {
+        // ORDERING: Standalone test counter tracking `UTRLCLR` writes.
+        self.utrlclr_writes.load(Ordering::Relaxed)
     }
 
     /// Number of driver reads across `UECPA..UECDME`.
@@ -216,6 +231,12 @@ impl Mmio for FakeMmio {
             }
             InterruptStatusReg::OFFSET => self.inner.try_load32(offset)? & !value,
             UtrListDoorBellReg::OFFSET => self.inner.try_load32(offset)? | value,
+            UtrListClearReg::OFFSET => {
+                // ORDERING: Standalone test counter tracking `UTRLCLR` writes.
+                self.utrlclr_writes.fetch_add(1, Ordering::Relaxed);
+                let doorbell = self.inner.try_load32(UtrListDoorBellReg::OFFSET)?;
+                return self.inner.try_store32(UtrListDoorBellReg::OFFSET, doorbell & value);
+            }
             _ => value,
         };
         self.inner.try_store32(offset, value)
@@ -253,7 +274,9 @@ pub fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 pub struct FakeUtp {
     /// Raw register mapping (no W1C/W1S emulation).
     pub regs: MmioRegion<VmoMemory>,
+    /// Mapped UTP Transfer Request List (`UTRL`) DMA buffer.
     utrl: MmioRegion<VmoMemory>,
+    /// Mapped per-slot UTP Command Descriptor (`UCD`) DMA buffers.
     ucds: Vec<MmioRegion<VmoMemory>>,
     /// Delivers a transfer completion interrupt to the processor, as the IRQ thread would.
     on_interrupt: Box<dyn Fn() + Send + Sync>,

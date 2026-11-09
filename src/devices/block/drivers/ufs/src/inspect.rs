@@ -117,8 +117,50 @@ impl BlockIoStats {
     }
 }
 
+/// Controller status and read-to-clear UIC error registers captured when a slot crosses its
+/// deadline. One snapshot is shared across every slot that expires in the same pass.
+#[derive(Debug, Clone, Copy)]
+pub struct TimeoutRegisterSnapshot {
+    /// Host Controller Status (`HCS`).
+    pub hcs: u32,
+    /// Interrupt Status (`IS`).
+    pub is: u32,
+    /// UTP Transfer Request List Door Bell (`UTRLDBR`).
+    pub utrldbr: u32,
+    /// Host UIC Error Code PHY Adapter Layer (`UECPA`).
+    pub uecpa: u32,
+    /// Host UIC Error Code Data Link Layer (`UECDL`).
+    pub uecdl: u32,
+    /// Host UIC Error Code Network Layer (`UECN`).
+    pub uecn: u32,
+    /// Host UIC Error Code Transport Layer (`UECT`).
+    pub uect: u32,
+    /// Host UIC Error Code DME (`UECDME`).
+    pub uecdme: u32,
+}
+
+impl TimeoutRegisterSnapshot {
+    /// Logs `msg` at `ERROR` with the expired slot and the register snapshot as structured fields.
+    pub fn log_error(&self, slot: u8, scsi_opcode: u8, timeout_ms: i64, msg: &str) {
+        error!(
+            slot,
+            scsi_opcode,
+            timeout_ms,
+            hcs = self.hcs,
+            is = self.is,
+            utrldbr = self.utrldbr,
+            uecpa = self.uecpa,
+            uecdl = self.uecdl,
+            uecn = self.uecn,
+            uect = self.uect,
+            uecdme = self.uecdme;
+            "{msg}"
+        );
+    }
+}
+
 impl<M: Mmio> TransferRequestProcessor<M> {
-    /// Records lazy block I/O counters directly on `ufs_node`.
+    /// Records lazy block I/O counters and timeout state directly on `ufs_node`.
     pub fn record_inspect(self: &Arc<Self>, ufs_node: &inspect::Node)
     where
         M: Send + Sync + 'static,
@@ -129,7 +171,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             Box::pin(async move {
                 let inspector = Inspector::default();
                 if let Some(processor) = this.upgrade() {
-                    processor.io_stats().record_inspect(inspector.root());
+                    let root = inspector.root();
+                    processor.io_stats().record_inspect(root);
+                    root.record_uint("timeout_mask", processor.timeout_mask());
                 }
                 Ok(inspector)
             })
@@ -523,6 +567,7 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                timeout_mask: 0u64,
                 controller: {
                     max_transfer_bytes: MAX_TRANSFER_BYTES,
                     logical_unit_count: 3u64,

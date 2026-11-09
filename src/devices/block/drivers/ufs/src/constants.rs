@@ -111,7 +111,8 @@ pub const PRDT_DBC_MASK: u32 = MAX_PRDT_ENTRY_BYTES - 1;
 /// (UFSHCI 3.0/4.0 section 6.1.2).
 pub const DWORD_ALIGN_MASK: u64 = 0x3;
 
-/// Time a UTP transfer request may stay outstanding before the stall watchdog logs an error.
+/// Default timeout for admin and query commands, and the periodic diagnostic error-logging interval
+/// for overdue data-path I/O slots (which are never aborted on elapsed time).
 pub const COMMAND_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 /// Spin re-reads of `UTRD.OCS` after a completion is signalled, covering the window in which the
 /// controller's posted write of the UTRD has not yet landed in memory.

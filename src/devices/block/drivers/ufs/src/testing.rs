@@ -13,7 +13,7 @@ use crate::constants::{PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR,
 use crate::controller::UfsController;
 use crate::device_manager::{DeviceManager, Quirks};
 use crate::query::QueryUpiu;
-use crate::registers::{UicCommandArgument1Reg, UicCommandArgument3Reg};
+use crate::registers::{HostControllerStatusReg, UicCommandArgument1Reg, UicCommandArgument3Reg};
 use crate::request_list::{OverallCommandStatus, SlotState};
 use crate::scsi::ScsiStatus;
 use crate::transfer_request_processor::{IoCompletion, ScsiOutcome, TransferRequestProcessor};
@@ -21,11 +21,12 @@ use crate::uic::UicCommandOpcode;
 use crate::upiu::{NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode};
 use fake_bti::FakeBti;
 use fake_ufs::{
-    FakeMmio, FakeUfs, FakeUtp, complete_uic_command, uic_hardware, uic_opcode, wait_until,
+    FakeMmio, FakeUfs, FakeUtp, HCS_ACTIVE_LINK, complete_uic_command, uic_hardware, uic_opcode,
+    wait_until,
 };
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
-use mmio::ReadableRegister;
+use mmio::{ReadableRegister, Register};
 use std::sync::Arc;
 use std::thread;
 use zerocopy::IntoBytes;
@@ -45,6 +46,7 @@ pub const OCS_SUCCESS: u8 = OverallCommandStatus::Success as u8;
 pub fn create_test_processor() -> (zx::Vmo, Arc<TestProcessor>) {
     let bti = FakeBti::create().expect("Failed to create fake bti");
     let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
+    vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
     let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, MMIO_SIZE)));
     let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
     processor.init().unwrap();
@@ -67,10 +69,12 @@ pub fn slot_pinned(processor: &TestProcessor, slot: u8) -> bool {
     processor.request_list().lock().slot(slot).unwrap().pmt.is_some()
 }
 
-/// Moves `slot`'s deadline into the past so the stall watchdog logs it on its next pass.
+/// Moves `slot`'s deadline into the past so the timeout watchdog inspects it on its next pass.
 pub fn expire_deadline(processor: &TestProcessor, slot: u8) {
+    let now = std::panic::catch_unwind(|| fasync::MonotonicInstant::now().into_zx())
+        .unwrap_or_else(|_| zx::MonotonicInstant::get());
     processor.request_list().lock().slot_mut(slot).unwrap().deadline =
-        Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
+        Some(now - zx::MonotonicDuration::from_seconds(1));
 }
 
 /// Receives the outcome delivered to an [`io_callback`].

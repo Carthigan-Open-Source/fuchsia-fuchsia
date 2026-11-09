@@ -41,6 +41,16 @@
             availability: "optional",
             default: 2000,
         },
+        {
+            // Timeout in seconds for admin and query commands, and the diagnostic error-logging
+            // interval for overdue data-path I/O slots (which remain pinned rather than aborted
+            // while controller DMA remains active).
+            config: "fuchsia.storage.ufs.CommandTimeoutSec",
+            key: "command_timeout_sec",
+            type: "uint32",
+            availability: "optional",
+            default: 10,
+        },
     ],
     expose: [
         {

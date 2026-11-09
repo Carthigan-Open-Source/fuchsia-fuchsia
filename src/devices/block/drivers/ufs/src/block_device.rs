@@ -592,6 +592,7 @@ mod tests {
                 "block.write.kib": 4u64,
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
+                "timeout_mask": 0u64,
             }
         });
 

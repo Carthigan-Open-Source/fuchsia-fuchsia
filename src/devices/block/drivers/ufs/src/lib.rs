@@ -764,8 +764,20 @@ impl UfsDriver {
                 ufs_rust_config::Config {
                     enable_auto_hibernate: true,
                     auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
+                    command_timeout_sec: COMMAND_TIMEOUT.into_seconds() as u32,
                 }
             }
+        }
+    }
+
+    fn apply_timeout_config<M: Mmio>(
+        processor: &TransferRequestProcessor<M>,
+        config: &ufs_rust_config::Config,
+    ) {
+        if config.command_timeout_sec > 0 {
+            processor.set_timeout(zx::MonotonicDuration::from_seconds(i64::from(
+                config.command_timeout_sec,
+            )));
         }
     }
 
@@ -796,6 +808,7 @@ impl UfsDriver {
                 return Err(status.into());
             }
         };
+        Self::apply_timeout_config(&processor, config);
 
         // From here on the controller may DMA, so every failure must go through the single
         // cleanup block below.
@@ -1324,5 +1337,25 @@ mod tests {
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert!(!slot_pinned(&processor, 0));
         assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    fn test_apply_timeout_config_updates_processor_and_preserves_default_on_zero() {
+        let (_mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
+
+        let custom = ufs_rust_config::Config {
+            enable_auto_hibernate: true,
+            auto_hibernate_timer_us: AUTO_HIBERNATE_TIMER_US,
+            command_timeout_sec: 15,
+        };
+        UfsDriver::apply_timeout_config(&processor, &custom);
+        assert_eq!(processor.command_timeout(), zx::MonotonicDuration::from_seconds(15));
+
+        // A zero `command_timeout_sec` preserves the existing timeout rather than arming a 0s
+        // deadline.
+        let zero_sec = ufs_rust_config::Config { command_timeout_sec: 0, ..custom };
+        UfsDriver::apply_timeout_config(&processor, &zero_sec);
+        assert_eq!(processor.command_timeout(), zx::MonotonicDuration::from_seconds(15));
     }
 }

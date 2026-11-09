@@ -189,15 +189,20 @@ impl TransferRequestDescriptor {
     }
 }
 
-/// Lifecycle state of a UTRL slot: `Free -> Reserved -> Scheduled -> Free`.
+/// Lifecycle state of a UTRL slot:
+/// `Free -> Reserved -> Scheduled -> (Timeout ->) Free`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
     /// Idle and available for reservation.
     Free,
     /// Owned by a submitter (`ReservedSlot`) that has not rung the doorbell yet.
     Reserved,
-    /// Doorbell rung; the controller owns the slot until completion or `HCE == 0`.
+    /// Doorbell rung; the controller owns the slot until completion, timeout, or `HCE == 0`.
     Scheduled,
+    /// Timed out while `UTRLDBR[slot]` remained set. The caller already received
+    /// `ZX_ERR_TIMED_OUT`, while the slot and its `zx::Pmt` stay quarantined until the doorbell
+    /// clears or `HCE == 0` stops DMA.
+    Timeout,
 }
 
 /// Completion target and stats metadata for an in-flight (`Scheduled`) UTP command.
@@ -215,19 +220,21 @@ pub struct SlotCompletion {
 /// Per-slot state and UCD buffer.
 #[derive(Debug)]
 pub struct RequestSlot {
+    /// Current slot lifecycle state.
     pub state: SlotState,
-    /// UCD holding the request UPIU, response UPIU and PRDT.
+    /// UTP Command Descriptor (`UCD`) DMA buffer holding the request UPIU, response UPIU, and
+    /// PRDT.
     pub command_descriptor_io: ContiguousDmaBuffer,
     /// Completion state populated while the slot is in [`SlotState::Scheduled`], and `None` while
-    /// `Free` or `Reserved`.
+    /// `Free`, `Reserved`, or `Timeout`.
     pub completion: Option<SlotCompletion>,
     /// Read transfer whose CPU cache is invalidated after DMA completes (`DeviceToHost` only).
     pub read_back: Option<ReadBack>,
-    /// Instant after which the stall watchdog logs a diagnostic error for this slot.
+    /// SCSI opcode (`cdb[0]`) for SCSI commands, or `0` for administrative Query/NOP requests.
+    pub scsi_opcode: u8,
+    /// Instant after which the timeout task logs an overdue data slot or times out the admin slot.
     pub deadline: Option<zx::MonotonicInstant>,
-    /// Set once the stall watchdog has logged this scheduled request so it logs at most once.
-    pub stall_logged: bool,
-    /// Pin of the client data VMO for the current request.
+    /// Physical Memory Token (`zx::Pmt`) pinning the client data VMO for the current request.
     pub pmt: Option<zx::Pmt>,
 }
 
@@ -236,8 +243,8 @@ impl RequestSlot {
     pub fn release(&mut self) -> (Option<ReadBack>, Option<zx::Pmt>) {
         self.state = SlotState::Free;
         self.completion = None;
+        self.scsi_opcode = 0;
         self.deadline = None;
-        self.stall_logged = false;
         (self.read_back.take(), self.pmt.take())
     }
 }
@@ -248,27 +255,28 @@ impl RequestSlot {
 /// the kernel. See [`crate::transfer_request_processor::TransferRequestProcessor::quiesce`].
 #[derive(Debug)]
 pub struct RequestList {
-    /// Array of [`TransferRequestDescriptor`]s.
+    /// UTP Transfer Request List (`UTRL`) DMA buffer of [`TransferRequestDescriptor`]s.
     io_buffer: ContiguousDmaBuffer,
+    /// Per-slot state and UTP Command Descriptor (`UCD`) DMA buffers.
     request_slots: Vec<RequestSlot>,
     /// Bitmask of slots currently in [`SlotState::Free`].
     free_mask: u64,
     /// Bitmask of slots currently in [`SlotState::Scheduled`].
     scheduled_mask: u64,
+    /// Bitmask of slots currently in [`SlotState::Timeout`].
+    timeout_mask: u64,
     /// Set by [`crate::transfer_request_processor::TransferRequestProcessor::close_submissions`];
     /// rejects new reservations while in-flight `Scheduled` slots finish via interrupts.
     closing: bool,
     /// Set once the controller is quiesced; no further submissions or completions run.
     stopped: bool,
-    /// Set while [`TransferRequestProcessor::run_io_timeout_task`] has an armed timer (or has been
-    /// woken to arm one), avoiding redundant wakeups on subsequent submissions.
-    ///
-    /// [`TransferRequestProcessor::run_io_timeout_task`]:
-    ///     crate::transfer_request_processor::TransferRequestProcessor::run_io_timeout_task
-    watchdog_armed: bool,
+    /// Earliest deadline currently armed in the timeout task so newly scheduled slots wake the
+    /// timer only when no deadline is armed or the new deadline expires earlier.
+    armed_deadline: Option<zx::MonotonicInstant>,
     /// Tasks to wake when any slot is released (async I/O and admin reservations).
     slot_wakers: Vec<Waker>,
-    /// Threads blocked in a synchronous I/O slot reservation.
+    /// Threads blocked in a synchronous I/O slot reservation due to slot exhaustion; the
+    /// condition variable is signalled on slot release while this is non-zero.
     blocked_reservers: usize,
 }
 
@@ -294,8 +302,8 @@ impl RequestList {
                 command_descriptor_io: ContiguousDmaBuffer::new(bti, UTP_COMMAND_DESCRIPTOR_SIZE)?,
                 completion: None,
                 read_back: None,
+                scsi_opcode: 0,
                 deadline: None,
-                stall_logged: false,
                 pmt: None,
             });
         }
@@ -304,9 +312,10 @@ impl RequestList {
             request_slots,
             free_mask: slot_mask(slot_count),
             scheduled_mask: 0,
+            timeout_mask: 0,
             closing: false,
             stopped: false,
-            watchdog_armed: false,
+            armed_deadline: None,
             slot_wakers: Vec::new(),
             blocked_reservers: 0,
         })
@@ -338,6 +347,17 @@ impl RequestList {
         self.scheduled_mask
     }
 
+    /// Bitmask of slots currently in [`SlotState::Timeout`].
+    pub fn timeout_mask(&self) -> u64 {
+        self.timeout_mask
+    }
+
+    /// Bitmask of slots whose DMA buffers may still be accessed by the host controller
+    /// (`Scheduled | Timeout`).
+    pub fn controller_owned_mask(&self) -> u64 {
+        self.scheduled_mask | self.timeout_mask
+    }
+
     /// Marks new reservations closed.
     pub fn begin_closing(&mut self) {
         self.closing = true;
@@ -348,10 +368,11 @@ impl RequestList {
         self.stopped
     }
 
-    /// Marks the processor stopped and closes new reservations.
+    /// Marks the processor stopped, closes new reservations, and clears any armed deadline.
     pub fn mark_stopped(&mut self) {
         self.closing = true;
         self.stopped = true;
+        self.armed_deadline = None;
     }
 
     /// Fails with `IoError` once submissions are closed or the processor is stopped.
@@ -359,15 +380,14 @@ impl RequestList {
         if self.stopped || self.closing { Err(UfsError::IoError) } else { Ok(()) }
     }
 
-    /// Returns whether the timeout watchdog task currently has an armed timer.
-    #[cfg(test)]
-    pub fn watchdog_armed(&self) -> bool {
-        self.watchdog_armed
+    /// Returns the earliest deadline currently armed in the timeout task.
+    pub fn armed_deadline(&self) -> Option<zx::MonotonicInstant> {
+        self.armed_deadline
     }
 
-    /// Sets whether the timeout watchdog task has an armed timer, returning the prior value.
-    pub fn replace_watchdog_armed(&mut self, armed: bool) -> bool {
-        std::mem::replace(&mut self.watchdog_armed, armed)
+    /// Updates the armed deadline tracked for the timeout task.
+    pub fn set_armed_deadline(&mut self, deadline: Option<zx::MonotonicInstant>) {
+        self.armed_deadline = deadline;
     }
 
     /// Returns the number of synchronous submitters currently blocked waiting for a free I/O slot.
@@ -417,20 +437,24 @@ impl RequestList {
     }
 
     pub fn set_slot_state(&mut self, slot: u8, state: SlotState) {
+        debug_assert!((slot as usize) < self.request_slots.len());
         let bit = 1u64 << slot;
         self.request_slots[slot as usize].state = state;
         self.free_mask &= !bit;
         self.scheduled_mask &= !bit;
+        self.timeout_mask &= !bit;
         match state {
             SlotState::Free => self.free_mask |= bit,
             SlotState::Reserved => {}
             SlotState::Scheduled => self.scheduled_mask |= bit,
+            SlotState::Timeout => self.timeout_mask |= bit,
         }
         #[cfg(any(debug_assertions, test))]
         self.assert_masks_consistent();
     }
 
     pub fn reserve_slot(&mut self, slot: u8) {
+        debug_assert_eq!(self.request_slots[slot as usize].state, SlotState::Free);
         self.set_slot_state(slot, SlotState::Reserved);
     }
 
@@ -438,16 +462,19 @@ impl RequestList {
     pub fn assert_masks_consistent(&self) {
         let mut expected_free = 0u64;
         let mut expected_scheduled = 0u64;
+        let mut expected_timeout = 0u64;
         for (i, slot) in self.request_slots.iter().enumerate() {
             let bit = 1u64 << i;
             match slot.state {
                 SlotState::Free => expected_free |= bit,
-                SlotState::Scheduled => expected_scheduled |= bit,
                 SlotState::Reserved => {}
+                SlotState::Scheduled => expected_scheduled |= bit,
+                SlotState::Timeout => expected_timeout |= bit,
             }
         }
         debug_assert_eq!(self.free_mask, expected_free, "free_mask out of sync");
         debug_assert_eq!(self.scheduled_mask, expected_scheduled, "scheduled_mask out of sync");
+        debug_assert_eq!(self.timeout_mask, expected_timeout, "timeout_mask out of sync");
     }
 
     pub fn slot(&self, slot: u8) -> Result<&RequestSlot, UfsError> {
@@ -463,17 +490,16 @@ impl RequestList {
         self.request_slots.len() as u8
     }
 
-    /// Returns the earliest deadline of a `Scheduled` slot not yet logged by the stall watchdog.
-    pub fn next_timeout_task_deadline(&self) -> Option<zx::MonotonicInstant> {
+    /// Returns the earliest deadline among currently [`SlotState::Scheduled`] slots.
+    pub fn next_deadline(&self) -> Option<zx::MonotonicInstant> {
         let mut earliest: Option<zx::MonotonicInstant> = None;
         let mut remaining = self.scheduled_mask;
         while remaining != 0 {
             let slot = &self.request_slots[remaining.trailing_zeros() as usize];
             remaining &= remaining - 1;
-            if slot.state == SlotState::Scheduled && !slot.stall_logged {
-                if let Some(candidate) = slot.deadline {
-                    earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
-                }
+            debug_assert_eq!(slot.state, SlotState::Scheduled);
+            if let Some(candidate) = slot.deadline {
+                earliest = Some(earliest.map_or(candidate, |e| e.min(candidate)));
             }
         }
         earliest
