@@ -56,6 +56,7 @@ rustc_library(
             "//src/lib/fidl/rust/fidl",
             "//src/lib/fuchsia-runtime",
             "//src/storage/lib/block_client/rust:block-client",  # @bazel2gn:path_overwrite://src/storage/lib/block_client/rust
+            "//src/storage/lib/units",
         ],
         "//conditions:default": [],
     }),

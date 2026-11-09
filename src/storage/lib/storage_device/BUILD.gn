@@ -39,6 +39,7 @@ if (is_fuchsia) {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-runtime",
     "//src/storage/lib/block_client/rust",
+    "//src/storage/lib/units",
   ]
 }
 
@@ -155,6 +156,7 @@ rustc_library("storage_device") {
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia-runtime",
       "//src/storage/lib/block_client/rust",
+      "//src/storage/lib/units",
     ]
   }
 }

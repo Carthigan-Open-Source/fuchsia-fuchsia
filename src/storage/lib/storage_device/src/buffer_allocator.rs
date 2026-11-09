@@ -122,9 +122,21 @@ mod buffer_source {
             }
         }
 
-        /// Commits the range in memory to avoid future page faults.
+        /// Commits the range in memory and installs writable page table entries to avoid future
+        /// page faults.
         pub fn commit_range(&self, range: Range<usize>) -> Result<(), zx::Status> {
-            self.vmo.op_range(zx::VmoOp::COMMIT, range.start as u64, range.len() as u64)
+            if range.start > self.size || range.end > self.size || range.start > range.end {
+                return Err(zx::Status::OUT_OF_RANGE);
+            }
+            if range.is_empty() {
+                return Ok(());
+            }
+            let aligned_start = storage_units::page_size().align_down(range.start as u64) as usize;
+            vmar_root_self().op_range(
+                zx::VmarOp::COMMIT,
+                (self.base as usize) + aligned_start,
+                range.end - aligned_start,
+            )
         }
 
         /// Zeroes out the range so the kerne can reclaim the pages.
@@ -990,6 +1002,22 @@ mod tests {
         let vmo = source.vmo();
         let info = vmo.basic_info().expect("failed to get basic info");
         assert!(!info.rights.contains(zx::Rights::TRANSFER));
+    }
+
+    #[fuchsia::test]
+    #[cfg(target_os = "fuchsia")]
+    async fn test_commit_range() {
+        let page_size = zx::system_get_page_size() as usize;
+        let source = BufferSource::new(page_size * 4);
+        assert_eq!(source.vmo().info().unwrap().committed_bytes, 0);
+
+        source.commit_range(0..0).expect("commit empty range failed");
+        assert_eq!(source.vmo().info().unwrap().committed_bytes, 0);
+
+        source.commit_range(100..page_size + 100).expect("commit_range failed");
+        assert_eq!(source.vmo().info().unwrap().committed_bytes, (page_size * 2) as u64);
+
+        assert_eq!(source.commit_range(0..page_size * 4 + 1), Err(zx::Status::OUT_OF_RANGE));
     }
 
     #[fuchsia::test]

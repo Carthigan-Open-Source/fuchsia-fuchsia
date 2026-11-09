@@ -38,6 +38,7 @@ rustc_library("units") {
   visibility = [
     ":*",
     "//src/storage/fxfs/*",
+    "//src/storage/lib/storage_device:*",
   ]
   if (is_fuchsia) {
     deps = [ "//sdk/rust/zx" ]
