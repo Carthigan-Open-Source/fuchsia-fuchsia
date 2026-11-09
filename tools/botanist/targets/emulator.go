@@ -25,6 +25,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
+	testrunnerconstants "go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
 
 	"github.com/creack/pty"
 )
@@ -306,9 +307,19 @@ func (t *Emulator) Start(ctx context.Context, args []string, pbPath string, isBo
 		if t.genericFuchsiaTarget != nil && t.targetCtx != nil {
 			proxyCtx = t.targetCtx
 		}
+		// The audit log isn't written to SerialLogDir, because infra
+		// symbolizes every file there and scans it for serial log failure
+		// modes, and the log contains guest-controlled host names.
+		var proxyLogPath string
+		if outDir := os.Getenv(testrunnerconstants.TestOutDirEnvKey); !dryRun && outDir != "" {
+			if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+				return fmt.Errorf("failed to create %q: %w", outDir, err)
+			}
+			proxyLogPath = filepath.Join(outDir, emuNetProxyLogName)
+		}
 		// No domains are allowed yet, so the proxy blocks all guest
 		// network requests.
-		netProxy, err := newEmuNetProxy(proxyCtx, nil, "")
+		netProxy, err := newEmuNetProxy(proxyCtx, nil, "", proxyLogPath)
 		if err != nil {
 			return err
 		}

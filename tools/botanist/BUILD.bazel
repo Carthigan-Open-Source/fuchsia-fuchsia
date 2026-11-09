@@ -56,6 +56,7 @@ go_library(
         "targets/auxiliary.go",
         "targets/device.go",
         "targets/emu_net_proxy.go",
+        "targets/emu_net_proxy_log.go",
         "targets/emulator.go",
         "targets/errors.go",
         "targets/gce.go",
