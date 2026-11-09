@@ -137,7 +137,10 @@ fx_packaged_binary(
     name = "sh",
     binary = ":bin",
     binary_name = "sh",
-    visibility = ["//src/lib/process:__pkg__"],
+    visibility = [
+        "//src/lib/process:__pkg__",
+        "//src/sys/tools/debug-dash-launcher/integration_test:__pkg__",
+    ],
 )
 
 rustc_test(
