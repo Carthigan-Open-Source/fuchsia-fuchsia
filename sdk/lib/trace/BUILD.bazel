@@ -44,6 +44,7 @@ cml_shard(
         "//src/devices/testing:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",
+        "//src/storage/fxfs:__pkg__",
         "//src/sys/testing:__pkg__",
         "//src/sys/time/timekeeper:__pkg__",
     ],
