@@ -82,3 +82,13 @@ pub const LOG_CMD_COLOR: &str = "log_cmd.color";
 
 /// Whether or not to allow build-level configuration overrides for SDK host tools (sdk.overrides.*).
 pub const SDK_ALLOW_BUILD_HOST_TOOLS: &str = "sdk.overrides.allow-build-host-tools";
+
+// LINT.IfChange
+/// Whether or not to enforce agent session target ownership.
+pub const AGENT_TARGET_OWNERSHIP: &str = "agent.target_ownership";
+
+/// Optional override path for the directory storing per-target agent ownership lockfiles.
+/// When unset, defaults to `/run/user/<euid>/ffx/agent-locks` if `/run/user/<euid>` exists,
+/// or `/tmp/ffx-agent-locks-<euid>`.
+pub const AGENT_LOCK_DIR: &str = "agent.lock_dir";
+// LINT.ThenChange(../../docs/configuration.md, ../../data/config.json)

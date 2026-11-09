@@ -29,6 +29,14 @@ ffx config env get
 
     | Configuration Value                     | Documentation                      |
     | --------------------------------------- | ---------------------------------- |
+    | `agent.lock_dir`                        | Optional override directory for    |
+    |                                         | per-target agent ownership         |
+    |                                         | lockfiles. Defaults to             |
+    |                                         | `/run/user/<euid>/ffx/agent-locks` |
+    |                                         | (or `/tmp/ffx-agent-locks-<euid>`).|
+    | `agent.target_ownership`                | Enforce session-bound target       |
+    |                                         | ownership when invoked by an AI    |
+    |                                         | agent. Defaults to `false`.        |
     | `connectivity.direct`                   | Support direct target connections. |
     |                                         | Defaults to `true`.                |
     | `connectivity.enable_network`           | Enable using MDNS to discover      |

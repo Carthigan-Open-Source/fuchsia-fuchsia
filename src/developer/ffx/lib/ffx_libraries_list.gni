@@ -5,6 +5,7 @@
 all_ffx_libraries = [
   # keep-sorted start
   "addr",
+  "agent",
   "arg_parsing",
   "auth",
   "buildid",

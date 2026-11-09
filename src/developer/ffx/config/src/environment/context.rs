@@ -761,6 +761,16 @@ impl From<EnvironmentContext> for serde_json::Value {
     }
 }
 
+impl agents::EnvironmentSource for EnvironmentContext {
+    fn has_var(&self, key: &str) -> bool {
+        self.env_var(key).is_ok_and(|v| !v.trim().is_empty())
+    }
+
+    fn var(&self, key: &str) -> Option<String> {
+        self.env_var(key).ok()
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

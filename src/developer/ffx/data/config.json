@@ -1,4 +1,7 @@
 {
+    "agent": {
+        "target_ownership": false
+    },
     "connectivity": {
         "usb_socket_path": "$XDG_RUNTIME_DIR/ffx_usb.sock",
         "uart": {
