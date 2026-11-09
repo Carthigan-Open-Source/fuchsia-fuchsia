@@ -5,15 +5,12 @@
 #include "main.h"
 
 #include <lib/abr/abr.h>
-#include <lib/boot-options/boot-options.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
 #include <optional>
 #include <string_view>
-
-#include <phys/runtime/main.h>
 
 #include "backends.h"
 #include "fastboot_tcp.h"
@@ -267,7 +264,7 @@ efi_status EfiMain(efi_handle image_handle, efi_system_table* systab) {
   if (auto image = EfiOpenProtocol<efi_loaded_image_protocol>(image_handle); image.is_ok()) {
     gEfiLoadedImage = image.value().release();
   } else {
-    printf("%s: Cannot open EFI_LOADED_IMAGE_PROTOCOL: %#zx\n", ProgramName(), image.error_value());
+    printf("Cannot open EFI_LOADED_IMAGE_PROTOCOL: %#zx\n", image.error_value());
   }
 
   // Call static constructors in linked order.
@@ -301,7 +298,3 @@ void __zx_panic(const char* format, ...) {
   va_start(args, format);
   vpanic(format, args);
 }
-
-const BootOptions* BootOptions::Get() { return nullptr; }
-
-const char* ProgramName() { return "gigaboot"; }
