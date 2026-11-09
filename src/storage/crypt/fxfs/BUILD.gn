@@ -4,10 +4,6 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 
-group("fxfs") {
-  public_deps = [ ":fxfs-crypt" ]
-}
-
 bazel_test_suite("bazel_tests") {
   target_tests = [ "//src/storage/crypt/fxfs:fxfs-crypt-tests" ]
 }
@@ -119,5 +115,17 @@ fuchsia_component_manifest("fxfs-crypt-manifest") {
 
 fuchsia_component("fxfs-crypt") {
   cm_label = ":fxfs-crypt-manifest"
+  visibility = [
+    ":*",
+    "//src/storage/*",
+  ]
   deps = [ ":fxfs_crypt" ]
+}
+
+group("fxfs") {
+  public_deps = [ ":fxfs-crypt" ]
+  visibility = [
+    ":*",
+    "//src/storage/*",
+  ]
 }
