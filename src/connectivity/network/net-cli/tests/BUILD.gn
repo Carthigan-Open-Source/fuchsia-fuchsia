@@ -69,6 +69,7 @@ fuchsia_test_package("net-cli-integration-tests") {
     # NTR controller.
     "//src/connectivity/network/dhcpv4/client/bindings:package",
     "//src/connectivity/network/dhcpv4/server:package",
+    "//src/connectivity/network/dhcpv6/client:package",
     "//src/connectivity/network/netstack3:package-conformance",
 
     # `package-debug` corresponds to a Netstack3 instance configured by netemul.

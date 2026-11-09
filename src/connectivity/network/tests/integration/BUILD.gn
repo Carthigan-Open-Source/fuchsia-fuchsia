@@ -40,13 +40,12 @@ tests = [
   {
     label = "dhcpv6-client"
     err_logs = true
-    package_deps = [ "//src/connectivity/network/dhcpv6/client:component" ]
+    subpackages = [ "//src/connectivity/network/dhcpv6/client:package" ]
   },
   {
     label = "dns"
     err_logs = true
     package_deps = [
-      "//src/connectivity/network/dhcpv6/client:component",
       "//src/connectivity/network/dns:component_with_fake_time",
       "//src/connectivity/policy/netcfg:component",
       "//src/connectivity/policy/socket-proxy:component",
@@ -57,6 +56,7 @@ tests = [
     subpackages = [
       "//src/connectivity/network/dhcpv4/client/bindings:package",
       "//src/connectivity/network/dhcpv4/server:package",
+      "//src/connectivity/network/dhcpv6/client:package",
     ]
   },
   {

@@ -235,7 +235,7 @@ pub mod constants {
     }
     pub mod dhcpv6_client {
         pub const COMPONENT_NAME: &str = "dhcpv6-client";
-        pub const COMPONENT_URL: &str = "#meta/dhcpv6-client.cm";
+        pub const COMPONENT_URL: &str = "dhcpv6-client#meta/dhcpv6-client.cm";
     }
     pub mod dns_resolver {
         pub const COMPONENT_NAME: &str = "dns_resolver";

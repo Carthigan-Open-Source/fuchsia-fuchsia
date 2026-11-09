@@ -67,10 +67,7 @@ rustc_library("network_test_realm") {
 
 fuchsia_component("hermetic_network") {
   manifest = "meta/hermetic_network.cml"
-  deps = [
-    "//src/connectivity/network/dhcpv6/client:component",
-    "//src/connectivity/network/dns:component",
-  ]
+  deps = [ "//src/connectivity/network/dns:component" ]
   testonly = true
 }
 
@@ -90,6 +87,7 @@ fuchsia_package("network-test-realm") {
   subpackages = [
     "//src/connectivity/network/dhcpv4/client/bindings:package",
     "//src/connectivity/network/dhcpv4/server:package",
+    "//src/connectivity/network/dhcpv6/client:package",
     "//src/connectivity/network/netstack3:package-conformance",
   ]
   testonly = true
