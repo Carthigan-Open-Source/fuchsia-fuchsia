@@ -323,7 +323,7 @@ pub fn sys_nanosleep(
     user_request: TimeSpecPtr,
     user_remaining: TimeSpecPtr,
 ) -> Result<(), Errno> {
-    sys_clock_nanosleep(current_task, CLOCK_REALTIME as ClockId, 0, user_request, user_remaining)
+    sys_clock_nanosleep(current_task, CLOCK_MONOTONIC as ClockId, 0, user_request, user_remaining)
 }
 
 /// Returns the cpu time for `task`.
