@@ -291,6 +291,7 @@ template("gigaboot_esp") {
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys:stdout",
       "//zircon/kernel/phys/boot-zbi",
       "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/uart",
