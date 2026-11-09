@@ -1107,10 +1107,8 @@ export_fuchsia_package_to_bazel(
 }
 
 group("camera") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device",
-    "//bundles/assembly/bazel_inputs/src/camera/bin/device_watcher:camera_device_watcher",
-  ]
+  deps =
+      [ "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device" ]
 }
 
 group("factory_data") {

@@ -45,6 +45,7 @@ cml_shard(
     shard = "client.shard.cml",
     visibility = [
         "//examples:__subpackages__",
+        "//src/camera/bin/device_watcher:__pkg__",
         "//src/devices/testing:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",

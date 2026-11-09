@@ -3157,7 +3157,7 @@ assembly_input_bundle(
     name = "camera",
     flexible_packages = [
         "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device",
-        "//bundles/assembly/bazel_inputs/src/camera/bin/device_watcher:camera_device_watcher",
+        "//src/camera/bin/device_watcher:camera_device_watcher",
     ],
     core_shards = [
         "//src/camera:meta/camera.core_shard.cml",
