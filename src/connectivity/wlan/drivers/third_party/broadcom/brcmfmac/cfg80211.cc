@@ -6756,6 +6756,14 @@ static zx_status_t brcmf_notify_ap_started(struct brcmf_if* ifp, const struct br
 
 static zx_status_t brcmf_notify_start_auth(struct brcmf_if* ifp, const struct brcmf_event_msg* e,
                                            void* data) {
+  // Only the bssid is read from the event data, so require at least enough data to cover it.
+  constexpr size_t kMinExtAuthLen = offsetof(brcmf_ext_auth, bssid) + sizeof(brcmf_ext_auth::bssid);
+  if (data == nullptr || e->datalen < kMinExtAuthLen) {
+    BRCMF_ERR("JOIN_START event datalen %u too small, expected at least %zu", e->datalen,
+              kMinExtAuthLen);
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   struct net_device* ndev = ifp->ndev;
   std::shared_lock<std::shared_mutex> guard(ndev->if_proto_lock);
   if (!ndev->if_proto.is_valid()) {
@@ -6816,6 +6824,12 @@ static zx_status_t brcmf_notify_start_auth(struct brcmf_if* ifp, const struct br
 }
 
 static zx_status_t brcmf_rx_auth_frame(struct brcmf_if* ifp, const uint32_t datalen, void* data) {
+  if (data == nullptr || datalen < sizeof(wlan::Authentication)) {
+    BRCMF_ERR("SAE auth frame datalen %u too small, expected at least %zu", datalen,
+              sizeof(wlan::Authentication));
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   struct net_device* ndev = ifp->ndev;
   std::shared_lock<std::shared_mutex> guard(ndev->if_proto_lock);
   if (!ndev->if_proto.is_valid()) {
@@ -7899,6 +7913,11 @@ static zx_status_t brcmf_notify_vif_event(struct brcmf_if* ifp, const struct brc
   struct brcmf_if_event* ifevent = (struct brcmf_if_event*)data;
   struct brcmf_cfg80211_vif_event* event = &cfg->vif_event;
   struct brcmf_cfg80211_vif* vif;
+
+  if (data == nullptr || e->datalen < sizeof(*ifevent)) {
+    BRCMF_ERR("IF event datalen %u too small, expected %zu", e->datalen, sizeof(*ifevent));
+    return ZX_ERR_INVALID_ARGS;
+  }
 
   BRCMF_DBG_EVENT(ifp, e, "%d", [](uint32_t reason) { return reason; });
   BRCMF_DBG(EVENT, "IF event: action %u flags %u ifidx %u bsscfgidx %u", ifevent->action,
