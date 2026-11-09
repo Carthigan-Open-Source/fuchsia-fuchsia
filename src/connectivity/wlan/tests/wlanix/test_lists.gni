@@ -51,6 +51,7 @@ wlanix_tests_for_fyi =
 # upload performance data to fuchsiaperf via Catapult.
 wlanix_tests_for_fyi_performance = [
   "//src/connectivity/wlan/tests/wlanix:create_client_iface_benchmark_test",
+  "//src/connectivity/wlan/tests/wlanix/power:odpm_power_test",
 ]
 
 # Tests longer than ~20 minutes consume significant resources and significantly

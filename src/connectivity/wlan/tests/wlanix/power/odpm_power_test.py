@@ -106,6 +106,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         self._set_display_power(power_on=True)
         await self.chip.destroy_all_sta_ifaces()
         self.iface = await self.chip.create_sta_iface()
+        self.iface_name = self.iface.name
         self.wlanix_proxy = self.wlanix.proxy
         self.wifi_chip_proxy = self.chip.proxy
         self.nl80211_proxy = self.iface.nl80211.proxy
@@ -152,12 +153,12 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         client, server = self.dut.fuchsia_controller.channel_create()
         async with SupplicantStaIfaceCallbackServer(client, server) as ctx:
             state_change_queue = ctx.state_change_queue
-            self.iface.supplicant_proxy.register_callback(  # type: ignore
+            self.iface.supplicant_sta_iface.register_callback(
                 callback=ctx.callback_channel.take()
             )
 
             (proxy, server) = self.dut.fuchsia_controller.channel_create()
-            self.iface.supplicant_proxy.add_network(network=server.take())  # type: ignore
+            self.iface.supplicant_sta_iface.add_network(network=server.take())
             supplicant_sta_network_proxy = (
                 fidl_wlanix.SupplicantStaNetworkClient(proxy)
             )
@@ -196,13 +197,12 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
     def _setup_ap_and_get_credentials(self) -> tuple[str, str]:
         """Configure the AP and return (ssid, password)."""
-        ap = self.access_point
         ssid = AccessPointConfig.random_string(12)
         password = AccessPointConfig.random_string(15)
         security = SecurityWpa2()
 
-        if isinstance(ap, OpenWrtAP):
-            ap.configure_wifi(
+        if isinstance(self.openwrt_ap, OpenWrtAP):
+            self.openwrt_ap.configure_wifi(
                 AccessPointConfig(
                     radios=[
                         RadioConfig(
@@ -218,9 +218,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     ]
                 )
             )
-        elif isinstance(ap, AccessPoint):
+        elif isinstance(self.access_point, AccessPoint):
             setup_ap(
-                access_point=ap,
+                access_point=self.access_point,
                 profile_name="whirlwind",
                 channel=36,
                 ssid=ssid,
@@ -282,8 +282,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_connected_no_traffic_power(self) -> None:
         """Measure power impact when Wi-Fi is connected but idle (no traffic moving across the
         connection)."""
-        ap = self.access_point
-        if not ap:
+        if not self.openwrt_ap and not self.access_point:
             raise signals.TestSkip(
                 "No Access Point available in environment. Skipping Connected idle test."
             )
@@ -313,8 +312,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_active_wlan_tx_traffic_power(self) -> None:
         """Measure power impact of heavy WLAN Tx traffic via wlanix."""
 
-        ap = self.access_point
-        if not ap:
+        if not self.openwrt_ap and not self.access_point:
             raise signals.TestSkip(
                 "No Access Point available in environment. Skipping Tx test."
             )
@@ -324,10 +322,9 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         await self._connect_via_wlanix(ssid, password)
 
         # Start an iperf3 server on the Host/AP, and an iperf3 client on the DUT
-        ap = self.access_point
+        iperf_server = await self.setup_iperf_server()
         try:
-            ap.iperf_server.start()
-            iperf_server_addr = ap.iperf_server.get_addr()
+            iperf_server_addr = iperf_server.get_addr()
 
             # Start capturing ODPM power metrics
             await odpm_utils.start_trace(self.dut.tracing)
@@ -351,13 +348,12 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             self._assert_power_budget(results, BUDGET_WLAN_TX_W)
         finally:
-            ap.iperf_server.stop()
+            iperf_server.stop()
 
     async def test_connected_suspend_no_traffic_power(self) -> None:
         """Measure power impact of connected (associated) suspend with no traffic."""
 
-        ap = self.access_point
-        if not ap:
+        if not self.openwrt_ap and not self.access_point:
             raise signals.TestSkip(
                 "No Access Point available in environment. Skipping connected suspend test."
             )
@@ -389,7 +385,6 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             _LOGGER.error(f"Failed to suspend/resume: {e}")
             raise
         finally:
-            ap.iperf_server.stop()  # type: ignore
             # Explicitly kill iperf3 on the device to avoid hanging tests
             try:
                 self.dut.ffx.run_ssh_cmd("pkill iperf3")
@@ -409,8 +404,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def test_connected_suspend_traffic_power(self) -> None:
         """Measure power impact of connected (associated) suspend with active background traffic."""
 
-        ap = self.access_point
-        if not ap:
+        if not self.openwrt_ap and not self.access_point:
             raise signals.TestSkip(
                 "No Access Point available in environment. Skipping connected suspend test."
             )
@@ -421,10 +415,11 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
         self._set_display_power(power_on=False)
 
+        # Start an iperf3 server on the Host/AP
+        iperf_server = await self.setup_iperf_server()
+        traffic_task: asyncio.Task[Any] | None = None
         try:
-            # Start an iperf3 server on the Host/AP
-            ap.iperf_server.start()  # type: ignore
-            iperf_server_addr = ap.iperf_server.get_addr()  # type: ignore
+            iperf_server_addr = iperf_server.get_addr()
 
             # Start traffic in the background
             _LOGGER.info("Starting background iperf3 traffic...")
@@ -459,13 +454,13 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             raise
         finally:
             _LOGGER.info("Cleaning up background traffic...")
-            if "traffic_task" in locals() and not traffic_task.done():
+            if traffic_task is not None and not traffic_task.done():
                 traffic_task.cancel()
             try:
                 self.dut.ffx.run_ssh_cmd("pkill iperf3")
             except Exception:
                 pass
-            ap.iperf_server.stop()  # type: ignore
+            iperf_server.stop()
 
         # Stop ODPM trace and process metrics
         results = await odpm_utils.stop_trace_and_save_metrics(
