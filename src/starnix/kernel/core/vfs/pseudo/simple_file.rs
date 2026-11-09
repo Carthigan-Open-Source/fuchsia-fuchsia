@@ -122,10 +122,7 @@ impl<Ops: BytesFileOps> FileOps for BytesFile<Ops> {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         let content = self.0.read(current_task)?;
-        if offset >= content.len() {
-            return Ok(0);
-        }
-        data.write(&content[offset..])
+        data.write_tail(&content, offset)
     }
 
     fn write(

@@ -3678,11 +3678,7 @@ impl FileOps for UsbDeviceFile {
         if self.device.disconnected.load(Ordering::Acquire) {
             return error!(ENODEV);
         }
-        let descriptors = &self.device.raw_descriptors;
-        if offset >= descriptors.len() {
-            return Ok(0);
-        }
-        data.write(&descriptors[offset..])
+        data.write_tail(&self.device.raw_descriptors, offset)
     }
 
     fn write(
