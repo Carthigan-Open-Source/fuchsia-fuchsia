@@ -92,6 +92,12 @@ Callers and implementations must preserve these invariants:
 - When resolving a DWARF type signature whose target `DwarfDieRef` is invalid
   (`!sig_ref.is_valid()`), return an empty `fxl::RefPtr<Symbol>()` instead of
   crashing with `FX_CHECK`.
+- In `FindDebugNamesEntries()`, compile unit and DIE unit offsets are validated
+  with `has_value()` because section and unit offset 0 is a valid DWARF offset.
+  Never use 0 as an invalid sentinel.
+- Local type units in `.debug_names` use `.debug_info` offsets. Foreign type
+  unit entries return `std::nullopt` until `zxdb` supports split DWARF
+  (https://fxbug.dev/583730372).
 
 ## Side Effects
 
