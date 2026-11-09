@@ -375,7 +375,6 @@
             "bug": "https://fxbug.dev/570203009",
             "targets": [
                 "common",
-                "perf_test",
                 "test_support",
                 "tests"
             ]

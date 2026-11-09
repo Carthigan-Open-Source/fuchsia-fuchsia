@@ -65,16 +65,6 @@ source_set("tests") {
   ]
 }
 
-source_set("perf_test") {
-  testonly = true
-  sources = [
-    "perf_test.cc",
-    "perf_test.h",
-  ]
-  deps = [ "//src/lib/fxl" ]
-  public_deps = [ "//third_party/googletest:gtest" ]
-}
-
 source_set("common") {
   sources = [
     "address_ranges.cc",

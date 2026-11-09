@@ -363,14 +363,3 @@ source_set("tests") {
     ]
   }
 }
-
-source_set("perf_tests") {
-  testonly = true
-
-  sources = [ "index_perftest.cc" ]
-
-  deps = [
-    ":symbols",
-    "//src/developer/debug/zxdb/common:perf_test",
-  ]
-}
