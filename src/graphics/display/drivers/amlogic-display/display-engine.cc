@@ -419,18 +419,25 @@ zx::result<display::DriverImageId> DisplayEngine::ImportImage(
                           static_cast<uint64_t>(format_modifier));
       return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  // TODO(https://fxbug.dev/42079128): Using pointers as handles impedes portability of
-  // the driver. Do not use pointers as handles.
-  display::DriverImageId driver_image_id(reinterpret_cast<uint64_t>(import_info.get()));
   fbl::AutoLock lock(&image_mutex_);
-  imported_images_.push_back(std::move(import_info));
+  const display::DriverImageId driver_image_id = next_imported_image_id_++;
+  ZX_ASSERT(driver_image_id != display::kInvalidDriverImageId);
+  import_info->id = driver_image_id;
+  imported_images_.insert(std::move(import_info));
   return zx::ok(driver_image_id);
 }
 
 void DisplayEngine::ReleaseImage(display::DriverImageId image_id) {
   fbl::AutoLock lock(&image_mutex_);
-  auto info = reinterpret_cast<ImageInfo*>(image_id.value());
-  imported_images_.erase(*info);
+  if (imported_images_.erase(image_id) == nullptr) {
+    fdf::warn("Rejected request to release image with unknown ID: {}", image_id.value());
+  }
+}
+
+const ImageInfo* DisplayEngine::FindImportedImageForTesting(display::DriverImageId image_id) {
+  fbl::AutoLock lock(&image_mutex_);
+  auto it = imported_images_.find(image_id);
+  return it.IsValid() ? &(*it) : nullptr;
 }
 
 display::ConfigCheckResult DisplayEngine::CheckConfiguration(
@@ -523,6 +530,26 @@ display::ConfigCheckResult DisplayEngine::CheckConfiguration(
                 layer.image_source().x(), layer.image_source().y());
       return display::ConfigCheckResult::kUnsupportedConfig;
     }
+    // Validate that the image ID was previously imported and that its actual
+    // buffer dimensions match the layer's declared metadata.
+    if (layer.image_id() != display::kInvalidDriverImageId) {
+      fbl::AutoLock image_lock(&image_mutex_);
+      auto image_it = imported_images_.find(layer.image_id());
+      if (image_it == imported_images_.end()) {
+        fdf::warn("CheckConfig failure: unknown image ID {}", layer.image_id().value());
+        return display::ConfigCheckResult::kInvalidConfig;
+      }
+      if (image_it->image_width !=
+              static_cast<uint32_t>(layer.image_metadata().dimensions().width()) ||
+          image_it->image_height !=
+              static_cast<uint32_t>(layer.image_metadata().dimensions().height())) {
+        fdf::warn("CheckConfig failure: image ID {} dimensions {}x{} do not match layer {}x{}",
+                  layer.image_id().value(), image_it->image_width, image_it->image_height,
+                  layer.image_metadata().dimensions().width(),
+                  layer.image_metadata().dimensions().height());
+        return display::ConfigCheckResult::kUnsupportedConfig;
+      }
+    }
   }
 
   return display::ConfigCheckResult::kOk;
@@ -538,6 +565,13 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
                       layers.size());
 
   if (!layers.empty()) {
+    fbl::AutoLock image_lock(&image_mutex_);
+    auto image_it = imported_images_.find(layers[0].image_id());
+    if (image_it == imported_images_.end()) {
+      fdf::error("SubmitConfiguration() used unknown image ID: {}", layers[0].image_id().value());
+      return;
+    }
+
     // Perform Vout modeset first.
     //
     // Setting up OSD may require Vout framebuffer information, which may be
@@ -562,7 +596,8 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
     }
     // Since Amlogic does not support plug'n play (fixed display), there is no way
     // a checked configuration could be invalid at this point.
-    video_input_unit_->FlipOnVsync(layers[0], display_mode, color_conversion, config_stamp);
+    video_input_unit_->FlipOnVsync(layers[0], *image_it, display_mode, color_conversion,
+                                   config_stamp);
   } else {
     if (fully_initialized()) {
       {
@@ -900,7 +935,7 @@ zx::result<display::DriverCaptureImageId> DisplayEngine::ImportImageForCapture(
   // the driver. Do not use pointers as handles.
   display::DriverCaptureImageId driver_capture_image_id(
       reinterpret_cast<uint64_t>(import_capture.get()));
-  imported_captures_.push_back(std::move(import_capture));
+  imported_captures_.push_front(std::move(import_capture));
 
   return zx::ok(driver_capture_image_id);
 }

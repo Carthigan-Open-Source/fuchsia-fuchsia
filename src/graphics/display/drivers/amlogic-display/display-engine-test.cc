@@ -19,17 +19,34 @@
 #include <lib/inspect/cpp/inspect.h>
 
 #include <atomic>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <utility>
 
 #include <fake-mmio-reg/fake-mmio-reg.h>
 #include <gtest/gtest.h>
 
+#include "src/graphics/display/drivers/amlogic-display/board-resources.h"
+#include "src/graphics/display/drivers/amlogic-display/common.h"
+#include "src/graphics/display/drivers/amlogic-display/image-info.h"
 #include "src/graphics/display/drivers/amlogic-display/pixel-grid-size2d.h"
 #include "src/graphics/display/drivers/amlogic-display/structured_config.h"
 #include "src/graphics/display/drivers/amlogic-display/vout-dsi.h"
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-fidl.h"
+#include "src/graphics/display/lib/api-types/cpp/color-conversion.h"
+#include "src/graphics/display/lib/api-types/cpp/color.h"
+#include "src/graphics/display/lib/api-types/cpp/config-check-result.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-layer.h"
+#include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
+#include "src/graphics/display/lib/api-types/cpp/image-tiling-type.h"
+#include "src/graphics/display/lib/api-types/cpp/mode-id.h"
+#include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
+#include "src/graphics/display/lib/api-types/cpp/rectangle.h"
 #include "src/graphics/display/lib/driver-utils/poll-until.h"
 #include "src/lib/fsl/handles/object_info.h"
 #include "src/lib/testing/predicates/status.h"
@@ -810,6 +827,59 @@ TEST_F(FakeSysmemTest, NoLeakCaptureCanvas) {
   display::DriverCaptureImageId capture_image_id = std::move(successful_import_result).value();
   EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id));
 
+  driver_test_.RunInEnvironmentTypeContext(
+      [](AmlogicDisplayTestEnvironment& env) { env.canvas().CheckThatNoEntriesInUse(); });
+}
+
+TEST_F(FakeSysmemTest, RejectsUnknownDisplayImageHandles) {
+  constexpr int32_t kPanelWidth = 600;
+  constexpr int32_t kPanelHeight = 1024;
+  constexpr display::ModeId kPanelModeId(1);
+  constexpr display::ImageMetadata kPanelMetadata({
+      .width = kPanelWidth,
+      .height = kPanelHeight,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  auto make_layer = [&](display::DriverImageId image_id) {
+    return display::DriverLayer({
+        .display_destination =
+            display::Rectangle({.x = 0, .y = 0, .width = kPanelWidth, .height = kPanelHeight}),
+        .image_source =
+            display::Rectangle({.x = 0, .y = 0, .width = kPanelWidth, .height = kPanelHeight}),
+        .image_id = image_id,
+        .image_metadata = kPanelMetadata,
+        .fallback_color = display::Color({
+            .format = display::PixelFormat::kB8G8R8A8,
+            .bytes = std::initializer_list<uint8_t>{0, 0, 0, 0, 0, 0, 0, 0},
+        }),
+    });
+  };
+
+  display_engine_->SetDisplayAttachedForTesting(true);
+
+  constexpr display::DriverBufferCollectionId kDisplayCollectionId(1);
+  auto display_token = ImportBufferCollection(kDisplayCollectionId);
+  zx::result<display::DriverImageId> display_import =
+      display_engine_->ImportImage(kPanelMetadata, kDisplayCollectionId, /*buffer_index=*/0);
+  ASSERT_OK(display_import);
+  EXPECT_EQ(display_import.value(), display::DriverImageId(1));
+
+  const display::DriverLayer valid_layer = make_layer(display_import.value());
+  const display::DriverLayer unknown_layer = make_layer(display::DriverImageId(0xdeadbeef));
+  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kPanelModeId,
+                                                display::ColorConversion::kIdentity,
+                                                std::span(&valid_layer, 1)),
+            display::ConfigCheckResult::kOk);
+  EXPECT_EQ(display_engine_->CheckConfiguration(kPanelDisplayId, kPanelModeId,
+                                                display::ColorConversion::kIdentity,
+                                                std::span(&unknown_layer, 1)),
+            display::ConfigCheckResult::kInvalidConfig);
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kPanelModeId,
+                                       display::ColorConversion::kIdentity,
+                                       std::span(&unknown_layer, 1), display::DriverConfigStamp(1));
+  display_engine_->ReleaseImage(display::DriverImageId(0xdeadbeef));
+  display_engine_->ReleaseImage(display_import.value());
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kDisplayCollectionId));
   driver_test_.RunInEnvironmentTypeContext(
       [](AmlogicDisplayTestEnvironment& env) { env.canvas().CheckThatNoEntriesInUse(); });
 }

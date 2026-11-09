@@ -20,7 +20,8 @@
 #include <memory>
 #include <span>
 
-#include <fbl/intrusive_double_list.h>
+#include <fbl/auto_lock.h>
+#include <fbl/intrusive_single_list.h>
 #include <fbl/mutex.h>
 
 #include "src/graphics/display/drivers/amlogic-display/capture.h"
@@ -148,6 +149,14 @@ class DisplayEngine final : public display::DisplayEngineInterface {
     video_input_unit_ = std::move(video_input_unit);
   }
 
+  void SetDisplayAttachedForTesting(bool display_attached) {
+    fbl::AutoLock lock(&display_mutex_);
+    display_attached_ = display_attached;
+  }
+
+  // Returns nullptr if not found.
+  const ImageInfo* FindImportedImageForTesting(display::DriverImageId image_id);
+
  private:
   void PopulatePanelType() __TA_REQUIRES(display_mutex_);
 
@@ -242,8 +251,10 @@ class DisplayEngine final : public display::DisplayEngineInterface {
       buffer_collections_;
 
   // Imported Images
-  fbl::DoublyLinkedList<std::unique_ptr<ImageInfo>> imported_images_ __TA_GUARDED(image_mutex_);
-  fbl::DoublyLinkedList<std::unique_ptr<ImageInfo>> imported_captures_ __TA_GUARDED(capture_mutex_);
+  ImageInfo::HashTable imported_images_ __TA_GUARDED(image_mutex_);
+  display::DriverImageId next_imported_image_id_ __TA_GUARDED(image_mutex_) =
+      display::DriverImageId(1);
+  fbl::SinglyLinkedList<std::unique_ptr<ImageInfo>> imported_captures_ __TA_GUARDED(capture_mutex_);
 
   // Monitoring. We create a named "amlogic-display" node to allow for easier filtering
   // of inspect tree when defining selectors and metrics.
