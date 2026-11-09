@@ -222,7 +222,7 @@ impl Program {
 
         // SAFETY: `linked` was verified and linked against context `C` and `maps`, whose argument
         // types were validated via `StaticTypeChecker::link` above.
-        unsafe { EbpfProgram::<C>::from_linked_instructions(linked, maps) }.map_err(map_ebpf_error)
+        Ok(unsafe { EbpfProgram::<C>::from_linked_instructions(linked, maps) })
     }
 
     pub(super) fn check_load_access(

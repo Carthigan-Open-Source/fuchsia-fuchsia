@@ -7,8 +7,7 @@ pub use ebpf_core::program::*;
 use crate::executor::execute;
 use crate::verifier::VerifiedEbpfProgram;
 use crate::{
-    BPF_CALL, BPF_JMP, BPF_MAP_TYPE_ARRAY, CbpfConfig, DataWidth, EbpfError, EbpfInstruction,
-    EbpfPtr, MapSchema, Type,
+    BPF_MAP_TYPE_ARRAY, CbpfConfig, DataWidth, EbpfError, EbpfInstruction, EbpfPtr, MapSchema, Type,
 };
 use derivative::Derivative;
 use std::collections::HashMap;
@@ -438,15 +437,11 @@ impl<C: EbpfProgramContext> EbpfHelperImpl<C> {
     }
 }
 
-/// Stores set of helpers for an eBPF program. The helpers are stored packed
-/// in a vector for fast access in the interpreter.
+/// Stores set of helpers for an eBPF program.
 #[derive(Derivative)]
 #[derivative(Clone(bound = ""), Debug(bound = ""), Default(bound = ""))]
 pub struct HelperSet<C: EbpfProgramContext> {
-    helpers: Vec<EbpfHelperImpl<C>>,
-
-    // Maps helper IDs used in eBPF to location of the helper in `helpers`.
-    indices: HashMap<u32, u32>,
+    helpers: HashMap<u32, EbpfHelperImpl<C>>,
 }
 
 impl<C: EbpfProgramContext> FromIterator<(u32, EbpfHelperImpl<C>)> for HelperSet<C> {
@@ -454,14 +449,7 @@ impl<C: EbpfProgramContext> FromIterator<(u32, EbpfHelperImpl<C>)> for HelperSet
     where
         T: IntoIterator<Item = (u32, EbpfHelperImpl<C>)>,
     {
-        let mut helpers = Vec::new();
-        let mut indices = HashMap::new();
-        for (helper_id, helper) in iter {
-            let helper_index = helpers.len();
-            helpers.push(helper);
-            indices.insert(helper_id, helper_index as u32);
-        }
-        Self { helpers, indices }
+        Self { helpers: HashMap::from_iter(iter) }
     }
 }
 
@@ -470,19 +458,14 @@ impl<C: EbpfProgramContext> HelperSet<C> {
         Self::from_iter(iter)
     }
 
-    /// Looks up a helper by ID, returns helper `index`.
-    pub fn get_index_by_id(&self, id: u32) -> Option<u32> {
-        self.indices.get(&id).cloned()
-    }
-
-    /// Returns the helper with the specified index.
-    pub fn get_by_index(&self, index: u32) -> Option<&EbpfHelperImpl<C>> {
-        self.helpers.get(index as usize)
+    /// Returns the helper with the specified `id`.
+    pub fn get(&self, id: u32) -> Option<&EbpfHelperImpl<C>> {
+        self.helpers.get(&id)
     }
 
     /// Returns an iterator over all registered helpers and their IDs.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &EbpfHelperImpl<C>)> {
-        self.indices.iter().map(|(&id, &idx)| (id, &self.helpers[idx as usize]))
+        self.helpers.iter().map(|(&id, helper)| (id, helper))
     }
 }
 
@@ -811,47 +794,17 @@ impl<C: EbpfProgramContext, T: ArgumentTypeChecker<C>> EbpfProgram<C, T> {
 }
 
 impl<C: EbpfProgramContext> EbpfProgram<C> {
-    /// Prepares linked eBPF instructions for execution in the interpreter by updating function
-    /// call instructions (`BPF_JMP | BPF_CALL`) to reference helpers by their indices in the
-    /// context's helper table instead of their IDs.
+    /// Creates an interpreted `EbpfProgram<C>` from instructions that have already been verified
+    /// and linked.
     ///
     /// # Safety
     /// `code` must have been verified and linked for context `C` and `maps`.
-    pub unsafe fn from_linked_instructions(
-        mut code: Vec<EbpfInstruction>,
-        maps: Vec<C::Map>,
-    ) -> Result<Self, EbpfError>
-    where
-        C: StaticHelperSet,
-    {
-        let helpers = C::helpers();
-
-        for (pc, instruction) in code.iter_mut().enumerate() {
-            // Replace helper IDs with helper indices in call instructions.
-            if instruction.code() == (BPF_JMP | BPF_CALL) {
-                if instruction.src_reg() != 0 {
-                    return Err(EbpfError::ProgramLinkError(format!(
-                        "Unsupported src_reg={} in call instruction at pc {}",
-                        instruction.src_reg(),
-                        pc,
-                    )));
-                }
-                let helper_id = instruction.imm() as u32;
-                let Some(index) = helpers.get_index_by_id(helper_id) else {
-                    return Err(EbpfError::ProgramLinkError(format!(
-                        "Missing implementation for helper with id={}",
-                        helper_id,
-                    )));
-                };
-                instruction.set_imm(index as i32);
-            }
-        }
-
-        Ok(Self {
+    pub unsafe fn from_linked_instructions(code: Vec<EbpfInstruction>, maps: Vec<C::Map>) -> Self {
+        Self {
             backend: ProgramBackend::Interpreted(code),
             _maps: maps,
             type_checker: StaticTypeChecker(),
-        })
+        }
     }
 }
 
@@ -886,10 +839,7 @@ where
     let linkage = collect_program_linkage::<C>(&maps);
     let code = link_instructions(program, &linkage)?;
 
-    // SAFETY: `code` was verified and linked for context `C` and `maps`.
-    let EbpfProgram { backend, _maps, type_checker: _ } =
-        unsafe { EbpfProgram::<C>::from_linked_instructions(code, maps)? };
-    Ok(EbpfProgram { backend, _maps, type_checker })
+    Ok(EbpfProgram { backend: ProgramBackend::Interpreted(code), _maps: maps, type_checker })
 }
 
 /// Rewrites the code to ensure mapped fields are correctly handled. Returns

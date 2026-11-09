@@ -681,11 +681,7 @@ async fn parse_verified_program_fidl<
 
             // SAFETY: `instructions` were verified and linked by `ProgramLinker` for context `C`
             // and `maps`.
-            unsafe { EbpfProgram::from_linked_instructions(code_from_vec(instructions), maps) }
-                .map_err(|e| {
-                    error!("Failed to prepare eBPF program: {:?}", e);
-                    EbpfError::LinkFailed
-                })
+            Ok(unsafe { EbpfProgram::from_linked_instructions(code_from_vec(instructions), maps) })
         }
         febpf::LinkedProgramUnknown!() => {
             error!("Unknown LinkedProgram variant");
