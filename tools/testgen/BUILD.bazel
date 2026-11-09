@@ -59,7 +59,7 @@ rustc_binary_host_tool(
 genrule(
     name = "generate_integration_test",
     testonly = True,
-    srcs = ["testdata/meta/example-component.cml"],
+    srcs = ["//tools/testgen/testdata:meta/example-component.cml"],
     outs = ["%s/%s" % (_GENERATED_TEST_ROOT, f) for f in _INTEGRATION_TEST_FILES],
     # testgen refuses to write into an existing directory, but Bazel creates
     # the test root ahead of time as the parent of the declared outputs.
@@ -69,7 +69,7 @@ genrule(
         "--year-override 2024",
         "integration_test",
         "--test-root $(RULEDIR)/" + _GENERATED_TEST_ROOT,
-        "--component-manifest $(location testdata/meta/example-component.cml)",
+        "--component-manifest $(location //tools/testgen/testdata:meta/example-component.cml)",
         "--component-gn-label //tools/testgen/testdata:example-component",
     ]),
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -83,7 +83,7 @@ verify_golden_files(
     # bazel_action's depfile includes testgen's sources.
     candidate_files = [":generate_integration_test"],
     golden_files = [
-        "testdata/goldens/integration_test/" + f
+        "//tools/testgen/testdata:goldens/integration_test/" + f
         for f in _INTEGRATION_TEST_FILES
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,

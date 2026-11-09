@@ -51,6 +51,7 @@ cml_shard(
     visibility = [
         "//examples:__subpackages__",
         "//src:__subpackages__",
+        "//tools/testgen/testdata:__pkg__",
     ],
 )
 
