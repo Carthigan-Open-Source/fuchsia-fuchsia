@@ -25,6 +25,8 @@ class FileKind(enum.Enum):
     MODULE = "module"
     # WORKSPACE, WORKSPACE.bazel, WORKSPACE.bzlmod, *.WORKSPACE.bazel
     WORKSPACE = "workspace"
+    # REPO.bazel, *.REPO.bazel
+    REPO = "repo"
     # *.py (Starlark load() statements do not exist in Python; check_load is disallowed)
     PYTHON = "python"
 
@@ -38,6 +40,7 @@ ALL_BAZEL_FILE_KINDS: frozenset[FileKind] = frozenset(
         FileKind.BZL,
         FileKind.MODULE,
         FileKind.WORKSPACE,
+        FileKind.REPO,
     }
 )
 
@@ -64,6 +67,8 @@ def classify_file(rel_path: str) -> FileKind:
         "WORKSPACE.bzlmod",
     ) or name.endswith(".WORKSPACE.bazel"):
         return FileKind.WORKSPACE
+    if name == "REPO.bazel" or name.endswith(".REPO.bazel"):
+        return FileKind.REPO
     if name.endswith(".py"):
         return FileKind.PYTHON
     raise ValueError(f"Unsupported file kind for path: {rel_path}")

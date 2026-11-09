@@ -77,7 +77,7 @@ _PYTHON_FILES = [
 _BUILD_AND_BZL_FILES = _BUILD_FILES + _BZL_FILES
 
 # Matches all Bazel files (handled by FileKind.BUILD, FileKind.BZL,
-# FileKind.WORKSPACE, and FileKind.MODULE).
+# FileKind.WORKSPACE, FileKind.MODULE, and FileKind.REPO).
 _ALL_BAZEL_FILES = [
     "*.bazel",
     "*.bzl",

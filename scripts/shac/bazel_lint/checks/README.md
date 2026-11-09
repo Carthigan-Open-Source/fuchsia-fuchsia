@@ -139,7 +139,7 @@ Each check is implemented as a small module in this directory that subclasses
   (`allowlists/<name>.json`).
 * `file_kinds: frozenset[FileKind]` - The file kinds this check applies to
   (`FileKind.BUILD`, `FileKind.BZL`, `FileKind.MODULE`, `FileKind.WORKSPACE`,
-  `FileKind.PYTHON`). **Important**: Files matching each declared `FileKind`
+  `FileKind.REPO`, `FileKind.PYTHON`). **Important**: Files matching each declared `FileKind`
   must be included in the globs passed to
   `_make_bazel_lint_check(..., applies_to_globs=...)` when registering the check
   in `bazel.star`. If a glob is omitted in `bazel.star`, `shac` will never pass
@@ -380,7 +380,7 @@ traversal helpers:
 
 * `fc.path: str` - Repository-relative path of the file being linted.
 * `fc.kind: FileKind` - Classified `FileKind` (`BUILD`, `BZL`, `MODULE`,
-  `WORKSPACE`, or `PYTHON`).
+  `WORKSPACE`, `REPO`, or `PYTHON`).
 * `fc.tree: ast.Module` - Parsed Python/Starlark root AST node.
 * `fc.lines: list[str]` - File contents split into lines without trailing
   newlines (1-indexed line numbers correspond to `fc.lines[lineno - 1]`).
