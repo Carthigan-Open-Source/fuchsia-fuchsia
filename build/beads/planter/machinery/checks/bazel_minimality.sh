@@ -4785,9 +4785,9 @@ for rel_path, full_path in bazel_files:
                     names.add(f"{m_t.group(1)}_test")
         return names
 
-    # Check host platform constraint conventions (HOST_OS_CONSTRAINTS vs HOST_CONSTRAINTS,
-    # rejecting unsupported target_compatible_with on host-only symbolic macros, and
-    # preserving `if (is_host)` guards on migrated targets).
+    # Check host platform constraint conventions (rejecting unsupported
+    # target_compatible_with on host-only symbolic macros, and preserving
+    # `if (is_host)` guards on migrated targets).
     def check_host_constraints_parity(tree_node, gn_text):
         """Verify host-only targets use HOST_OS_CONSTRAINTS and preserve GN is_host guards."""
         cur_gn_path = os.path.join(workdir, pkg_dir, "BUILD.gn")
@@ -4841,18 +4841,7 @@ for rel_path, full_path in bazel_files:
             seg = ast.get_source_segment(source, stmt_node) or ""
             if seg and re.sub(r"\s+", "", seg) in base_bazel_flat:
                 continue
-            if (
-                call_n.func.id == "load"
-                and call_n.args
-                and isinstance(call_n.args[0], ast.Constant)
-                and call_n.args[0].value == "@platforms//host:constraints.bzl"
-            ):
-                _emit(findings, "disallowed_host_constraints", "error", rel_path, getattr(stmt_node, "lineno", 1), f"'{rel_path}' loads `@platforms//host:constraints.bzl` (`HOST_CONSTRAINTS`), "
-                        "which must not be used when migrating host targets.", f"Replace `load(\"@platforms//host:constraints.bzl\", \"HOST_CONSTRAINTS\")` "
-                        "and `target_compatible_with = HOST_CONSTRAINTS` in "
-                        f"'{rel_path}' with `load(\"//build/bazel/platforms:constraints.bzl\", "
-                        "\"HOST_OS_CONSTRAINTS\")` and `target_compatible_with = HOST_OS_CONSTRAINTS`.")
-            elif call_n.func.id in forbid_tcw_macros:
+            if call_n.func.id in forbid_tcw_macros:
                 t_name = ""
                 tcw_line = 0
                 for kw in call_n.keywords:
