@@ -5,6 +5,10 @@
 """All Fuchsia Providers."""
 
 load(
+    "@fuchsia_rules_common//bind:providers.bzl",
+    _FuchsiaBindLibraryInfo = "FuchsiaBindLibraryInfo",
+)
+load(
     "@fuchsia_rules_common//components:providers.bzl",
     _FuchsiaComponentInfo = "FuchsiaComponentInfo",
     _FuchsiaComponentManifestInfo = "FuchsiaComponentManifestInfo",
@@ -25,6 +29,7 @@ load(
     _FuchsiaStructuredConfigInfo = "FuchsiaStructuredConfigInfo",
 )
 
+FuchsiaBindLibraryInfo = _FuchsiaBindLibraryInfo
 FuchsiaCollectedPackageResourcesInfo = _FuchsiaCollectedPackageResourcesInfo
 FuchsiaComponentInfo = _FuchsiaComponentInfo
 FuchsiaDriverToolInfo = _FuchsiaDriverToolInfo
@@ -83,14 +88,6 @@ FuchsiaFidlLibraryInfo = provider(
         "info": "List of structs(name, files) representing the library's dependencies",
         "name": "Name of the FIDL library",
         "ir": "Path to the JSON file with the library's intermediate representation",
-    },
-)
-
-FuchsiaBindLibraryInfo = provider(
-    "Contains information about a Bind Library.",
-    fields = {
-        "name": "Name of the Bind Library.",
-        "transitive_sources": "A depset containing transitive sources of the Bind Library.",
     },
 )
 

@@ -10,6 +10,7 @@ filegroup(
         "transition_utils.bzl",
         "utils.bzl",
         "@fuchsia_rules_common//assembly:bzl_srcs",
+        "@fuchsia_rules_common//bind:bzl_srcs",
         "@fuchsia_rules_common//build_flags:bzl_srcs",
         "@fuchsia_rules_common//components:bzl_srcs",
         "@fuchsia_rules_common//debug_symbols:bzl_srcs",

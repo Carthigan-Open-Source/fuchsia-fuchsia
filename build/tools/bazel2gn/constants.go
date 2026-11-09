@@ -116,6 +116,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"measure_tape":        "measure_tape",
 	"zither_fidl_library": "fidl",
 
+	// Drivers
+	"bind_library": "bind_library",
+
 	// Components
 	"cmc_merge":                                 "cmc_merge",
 	"expect_includes":                           "expect_includes",

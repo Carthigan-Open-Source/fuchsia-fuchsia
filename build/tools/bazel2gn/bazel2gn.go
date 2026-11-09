@@ -930,6 +930,11 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 		if bazelRule == "rustc_bindgen_golden" {
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
+	case "source":
+		// `bind_library()` takes a file label in Bazel and a file path in GN.
+		if bazelRule == "bind_library" {
+			transformers = append(transformers, bazelFilePathsToGN)
+		}
 	case "ldflags":
 		transformers = append(transformers, bazelLdflagsToGN)
 	}

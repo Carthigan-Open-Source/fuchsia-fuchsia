@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests of the `bind_library()` macro."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(":bind_library_test.bzl", "bind_library_info_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "test.bindlib.parent",
+    testonly = True,
+    source = "test.bindlib.parent.bind",
+)
+
+# Depends on another library to test that `public_deps` propagate to the
+# bindings and to `FuchsiaBindLibraryInfo`.
+bind_library(
+    name = "test.bindlib.child",
+    testonly = True,
+    public_deps = [":test.bindlib.parent"],
+    source = "test.bindlib.child.bind",
+)
+
+# Check the include path, crate name and values of the bindings.
+fx_cc_test_binary(
+    name = "bind_cpp_test",
+    srcs = ["bind_test.cc"],
+    deps = [
+        ":test.bindlib.child_cpp",
+        ":test.bindlib.parent_cpp",
+    ],
+)
+
+host_test(
+    name = "bind_cpp_host_test",
+    binary = ":bind_cpp_test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rustc_test(
+    name = "bind_rust_test",
+    srcs = ["bind_test.rs"],
+    edition = "2024",
+    deps = [
+        ":test.bindlib.child_rust",
+        ":test.bindlib.parent_rust",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "bind_rust_host_test",
+    binary_name = "bind_rust_test",
+)
+
+# Check the `FuchsiaBindLibraryInfo` that bind rules use to find the sources
+# of the libraries that their bind rules include.
+bind_library_info_test(
+    name = "parent_info_test",
+    expected_name = "test.bindlib.parent",
+    expected_transitive_sources = ["test.bindlib.parent.bind"],
+    target_under_test = ":test.bindlib.parent",
+)
+
+bind_library_info_test(
+    name = "child_info_test",
+    expected_name = "test.bindlib.child",
+    expected_transitive_sources = [
+        "test.bindlib.child.bind",
+        "test.bindlib.parent.bind",
+    ],
+    target_under_test = ":test.bindlib.child",
+)
+
+# The analysis tests fail analysis on failure, so building them runs them. They
+# are built in the host configuration by
+# //build/bazel/rules/tests:quick_tests, like other analysis tests, because
+# `host_tests` may only contain host_test() targets.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":child_info_test",
+        ":parent_info_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Run in the host configuration by //build/bazel/rules/tests:host_tests.
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        ":bind_cpp_host_test",
+        ":bind_rust_host_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Builds the test binaries for Fuchsia.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":bind_cpp_test",
+        ":bind_rust_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

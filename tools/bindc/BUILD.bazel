@@ -24,6 +24,10 @@ rustc_binary_host_tool(
     crate_name = "bindc",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    # The default of the private `_bindc` attribute in
+    # //build/bazel/rules/bind:bind_library.bzl, so Bazel checks visibility
+    # against that package.
+    visibility = ["//build/bazel/rules/bind:__pkg__"],
     deps = [
         "//src/devices/lib/bind:lib",
         "//third_party/rust_crates/vendor:anyhow",

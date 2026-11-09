@@ -11,6 +11,7 @@
 # noticeable regressions in `gn gen` time or ninja build time, we can improve
 # bazel2gn to be able to generate the correct import statements instead.
 
+import("//build/bind/bind.gni")
 import("//build/compiled_action.gni")
 import("//build/components/fuchsia_component.gni")
 import("//build/components/fuchsia_structured_config.gni")

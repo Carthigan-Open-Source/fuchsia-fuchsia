@@ -2345,6 +2345,84 @@ rustc_library(
 	}
 }
 
+func TestBindLibraryConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "bind_library in the IDK",
+			bazel: `load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+bind_library(
+    name = "fuchsia.example",
+    sdk_area = "Driver SDK",
+    sdk_category = "partner",
+    source = "fuchsia.example.bind",
+    visibility = ["//src/devices:__subpackages__"],
+)
+`,
+			wantGN: `bind_library("fuchsia.example") {
+	sdk_area = "Driver SDK"
+	sdk_category = "partner"
+	source = "fuchsia.example.bind"
+	visibility = [
+		":*",
+		"//src/devices/*",
+	]
+}`,
+		},
+		{
+			name: "bind_library with source label and public_deps",
+			bazel: `load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+bind_library(
+    name = "fuchsia.example.child",
+    testonly = True,
+    source = ":fuchsia.example.child.bind",
+    public_deps = [
+        ":fuchsia.example",
+        "//src/devices/bind/fuchsia.platform",
+    ],
+)
+`,
+			wantGN: `bind_library("fuchsia.example.child") {
+	testonly = true
+	source = "fuchsia.example.child.bind"
+	public_deps = [
+		":fuchsia.example",
+		"//src/devices/bind/fuchsia.platform",
+	]
+}`,
+		},
+		{
+			name: "bind_library with source in another package",
+			bazel: `load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+bind_library(
+    name = "fuchsia.example",
+    source = "//src/devices/bind/sources:fuchsia.example.bind",
+)
+`,
+			wantGN: `bind_library("fuchsia.example") {
+	source = "//src/devices/bind/sources/fuchsia.example.bind"
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			gotGN, err := bazelToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
 func TestUnsupportedTestAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
