@@ -43,8 +43,9 @@ namespace debug_agent {
 
 namespace {
 
-// Maximum time we wait for reading "elf/job_id" in the runtime directory.
-constexpr uint64_t kMaxWaitMsForJobId = 1000;
+// Cold test runners load the test binary before serving the runtime directory, which can exceed
+// one second under disk contention.
+constexpr uint64_t kMaxWaitMsForJobId = 5000;
 
 // Helper to simplify request pipelining.
 template <typename Protocol>
