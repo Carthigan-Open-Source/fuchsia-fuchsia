@@ -488,6 +488,54 @@ Found one blocking issue.
                     1,
                 )
 
+    def test_simplify_mode_downgrades_blocking_and_renders_header(self):
+        payload = {
+            "decision": "changes_requested",
+            "scope": "fuchsia.git @ 60ba9289d63",
+            "effort": "SIMPLIFY",
+            "agent_skills": ["code-simplification"],
+            "findings": [
+                {
+                    "severity": "blocking",
+                    "confidence": 91,
+                    "comment": (
+                        "Single-implementation `PacketBuilder` trait can be"
+                        " replaced by the concrete struct."
+                    ),
+                    "rule_reference": "code-simplification/scope",
+                    "rule_link": (
+                        "file:///repo/.agents/skills/code-simplification/"
+                        "SKILL.md#L40-L50"
+                    ),
+                    "file_path": "src/foo/lib.rs",
+                    "line_start": 14,
+                    "code_snippet": "trait PacketBuilder {",
+                },
+                {
+                    "severity": "suggestion",
+                    "confidence": 72,
+                    "comment": "Low-confidence stylistic nit.",
+                    "rule_reference": "code-simplification/clarity",
+                    "file_path": "src/foo/lib.rs",
+                    "line_start": 30,
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "/repo", min_confidence=80)
+        self.assertIn("- **Effort**: Simplify", rendered)
+        self.assertIn("- **Skills Evaluated**: `code-simplification`", rendered)
+        self.assertIn("**Approved with minor suggestions**", rendered)
+        self.assertNotIn("**Changes requested**", rendered)
+        self.assertNotIn("Low-confidence stylistic nit.", rendered)
+        self.assertEqual(len(payload["findings"]), 1)
+        self.assertEqual(payload["findings"][0]["severity"], "suggestion")
+        self.assertIn(
+            "**💡 Suggestion** (Confidence: 91%)"
+            " ([**code-simplification/scope**]"
+            "(file:///repo/.agents/skills/code-simplification/SKILL.md#L40-L50)):",
+            rendered,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

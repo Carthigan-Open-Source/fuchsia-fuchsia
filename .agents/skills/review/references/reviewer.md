@@ -12,7 +12,7 @@ Your prompt gives you:
   `git`).
 - The target scope and its immutable commit hash(es), or `working copy` for
   uncommitted changes.
-- The effort level: `quick`, `standard` (default), or `deep`.
+- The effort level: `quick`, `standard` (default), `deep`, or `simplify`.
 - An intent summary of the change.
 - Your task: a `skill_path` and its `files`, `general` with all retained
   changed files, or (in `quick` mode) all retained changed files plus any
@@ -36,6 +36,10 @@ Match your context-reading depth to the effort level:
 - `deep`: Beyond the diff, actively trace callers, callees, trait/interface
   implementations, FIDL/IPC/syscall wire contracts, lock-ordering and async
   cancellation invariants, and edge-case test coverage across neighboring files.
+- `simplify`: Read the diff and full touched functions, types, and tests, and
+  search callers and sibling/shared libraries (`git grep` or `rg`, excluding
+  `//out`) to verify unused machinery, existing in-tree helpers, and
+  data-structure or layer boundaries.
 
 If a file you need is missing on disk (sparse checkout), read it with
 `git show HEAD:<path>` (or `jj file show -r @ <path>`).
@@ -50,9 +54,9 @@ If a file you need is missing on disk (sparse checkout), read it with
   combine their critical correctness/safety rules with `general` review in one
   pass. Because `general` is included, never set `decision: not_applicable` in
   `quick` mode, and list every skill you read plus `general` in `agent_skills`.
-- For a single-skill task (`standard` or `deep`), if the skill's rules don't
-  apply to the assigned changes, write a result with `decision: not_applicable`
-  and no findings; don't stretch the rules to fit.
+- For a single-skill task (`standard`, `deep`, or `simplify`), if the skill's
+  rules don't apply to the assigned changes, write a result with
+  `decision: not_applicable` and no findings; don't stretch the rules to fit.
 - For `general`, review for correctness, error handling, edge cases,
   concurrency and resource lifetimes, missing or inadequate tests, and
   consistency with the style of the surrounding code and the guidance in
@@ -65,9 +69,13 @@ If a file you need is missing on disk (sparse checkout), read it with
   diff. Assign an integer `confidence` (`0`-`100`) to each finding and emit only
   `blocking` findings with `confidence >= 90`; skip style, docs, minor
   suggestions, and pre-existing issues.
-- In `standard` and `deep` modes: Check every changed hunk of every file in
-  your task against every applicable rule. Do not stop after the first few
-  findings; report minor suggestions too.
+- In `standard`, `deep`, and `simplify` modes: Check every changed hunk of
+  every file in your task against every applicable rule. Do not stop after the
+  first few findings; report minor suggestions too. When running the
+  `code-simplification` skill (in `deep` or `simplify` mode), emit all findings
+  with `"severity": "suggestion"` (never `"blocking"`) and evaluate only newly
+  added or modified code (never report `pre_existing` simplifications on
+  untouched or verbatim-moved code).
 - **Pre-existing issues (`pre_existing`)**: Focus on changes introduced by the
   diff; do not audit untouched code outside changed hunks. However, in
   `standard` or `deep` mode, if the change moves code verbatim or newly

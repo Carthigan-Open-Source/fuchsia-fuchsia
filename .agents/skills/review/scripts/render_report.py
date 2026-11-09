@@ -10,7 +10,7 @@ numbered in display order.
 
 Usage:
   render_report.py --review_result_file=FILE [--workspace=DIR]
-      [--min_confidence=N] [--effort=quick|standard|deep]
+      [--min_confidence=N] [--effort=quick|standard|deep|simplify]
 """
 
 import argparse
@@ -44,6 +44,7 @@ EFFORTS = {
     "quick": "Quick",
     "standard": "Standard",
     "deep": "Deep",
+    "simplify": "Simplify",
 }
 
 _PRE_EXISTING_PREFIX_RE = re.compile(
@@ -278,6 +279,9 @@ def render(payload, workspace_root="", min_confidence=None, effort=None):
         report["findings"] = [
             f for f in report["findings"] if f["severity"] == "blocking"
         ]
+    elif report.get("effort") == "simplify":
+        for finding in report["findings"]:
+            finding["severity"] = "suggestion"
     if min_confidence is not None:
         if not 0 <= min_confidence <= 100:
             raise ReportError("min_confidence must be between 0 and 100")
