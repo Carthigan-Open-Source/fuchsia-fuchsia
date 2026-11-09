@@ -25,12 +25,11 @@
     ],
     offer: [
         {
-            name: "pwm-ffd1b000",
+            name: "pwm",
             service: "fuchsia.hardware.pwm.Service",
             from: "#pwm-ffd1b000",
             to: "#pwm-init",
             constraints: {
-                controller: "pwm-ffd1b000",
                 channel: 4,
                 period_ns: 0,
             },
