@@ -11,6 +11,7 @@ if (is_host) {
     testonly = true
     deps = [
       ":apt_test($host_toolchain)",
+      ":auth_env_test($host_toolchain)",
       ":bazel_tests",
       ":gcloud_creds_test($host_toolchain)",
       ":gcloud_test($host_toolchain)",
@@ -21,6 +22,7 @@ if (is_host) {
   bazel_test_suite("bazel_tests") {
     host_tests = [
       "//build/auth:apt_test",
+      "//build/auth:auth_env_test",
       "//build/auth:gcloud_creds_test",
       "//build/auth:gcloud_test",
       "//build/auth:select_auth_method_test",
@@ -29,6 +31,12 @@ if (is_host) {
 
   # GN copies of the host_py_test() targets in BUILD.bazel, which bazel2gn
   # can't translate yet. These run the same tests at build time.
+  python_build_time_tests("auth_env_test") {
+    tests = [ "auth_env_test.py" ]
+    inputs = [ "auth_env.py" ]
+    deps = [ ":auth_env" ]
+  }
+
   python_build_time_tests("apt_test") {
     tests = [ "apt_test.py" ]
     inputs = [ "apt.py" ]
@@ -93,6 +101,19 @@ if (is_host) {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_host) {
+  python_library("auth_env") {
+    sources = [ "auth_env.py" ]
+    visibility = [
+      ":*",
+      "//build/bazel/scripts:*",
+      "//build/rbe:*",
+      "//build/resultstore:*",
+      "//build/scripts:*",
+    ]
+    deps = [ ":select_auth_method" ]
+  }
+}
 if (is_host) {
   python_library("apt") {
     sources = [ "apt.py" ]

@@ -14,6 +14,7 @@ from pathlib import Path
 
 _DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
+from build.auth import auth_env
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import casfs
 from build.resultstore import related_invocations as rel_inv
@@ -80,8 +81,8 @@ def _jiri_prebuilt_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
 
 def _auth_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
     """Generates bazelrc lines for authentication (e.g. gcertauth)."""
-    rbe_auth = env.get("FX_BUILD_RBE_AUTH_TYPE", "")
-    rs_auth = env.get("FX_BUILD_RS_AUTH_TYPE", "")
+    rbe_auth = auth_env.rbe_auth_type(env)
+    rs_auth = auth_env.rs_auth_type(env)
     yield from bazel_inv.generate_auth_bazelrc(rbe_auth, rs_auth)
 
 

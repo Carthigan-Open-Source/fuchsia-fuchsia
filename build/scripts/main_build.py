@@ -38,7 +38,7 @@ from typing import Any, Self, TextIO
 
 # Expects FUCHSIA_DIR to be present in sys.path (via PYTHONPATH).
 # LINT.IfChange(main_build_python_imports)
-from build.auth import gcloud
+from build.auth import auth_env, gcloud
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.profile import procfs
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
@@ -854,31 +854,36 @@ class FuchsiaBuildContext(object):
     @functools.cached_property
     def auth_env(self) -> dict[str, str]:
         """Returns a dictionary of authentication-related environment variables."""
-        env: dict[str, str] = {}
-        env["USER"] = self.authenticated_user
-        env["FX_BUILD_RBE_AUTH_TYPE"] = self.rbe_auth_type
-        env["FX_BUILD_RS_AUTH_TYPE"] = self.resultstore_auth_type
+        creds_path: pathlib.Path | str | None = None
+        if self.needs_auth:
+            # Isolate Google Application Credentials to avoid global quota_project_id contamination.
+            local_adc_path = self._isolate_gcloud_credentials()
+            if local_adc_path:
+                creds_path = local_adc_path
+            elif "GOOGLE_APPLICATION_CREDENTIALS" in self.env:
+                creds_path = self.env["GOOGLE_APPLICATION_CREDENTIALS"]
+            elif self.rbe_auth_type not in (
+                auth_env.MACHINE,
+                auth_env.NONE,
+            ) or self.resultstore_auth_type not in (
+                auth_env.MACHINE,
+                auth_env.NONE,
+            ):
+                try:
+                    default_adc = pathlib.Path.home() / gcloud.ADC_SUBPATH
+                    creds_path = default_adc
+                except (RuntimeError, KeyError):
+                    pass
+
+        env = auth_env.make_auth_env(
+            rbe_auth=self.rbe_auth_type,
+            rs_auth=self.resultstore_auth_type,
+            user=self.authenticated_user,
+            credentials_file=creds_path,
+        )
 
         if not self.needs_auth:
             return env
-
-        # Isolate Google Application Credentials to avoid global quota_project_id contamination.
-        local_adc_path = self._isolate_gcloud_credentials()
-        if local_adc_path:
-            env["GOOGLE_APPLICATION_CREDENTIALS"] = str(local_adc_path)
-        elif "GOOGLE_APPLICATION_CREDENTIALS" in self.env:
-            env["GOOGLE_APPLICATION_CREDENTIALS"] = self.env[
-                "GOOGLE_APPLICATION_CREDENTIALS"
-            ]
-        elif self.rbe_auth_type not in (
-            "machine",
-            "none",
-        ) or self.resultstore_auth_type not in ("machine", "none"):
-            try:
-                default_adc = pathlib.Path.home() / gcloud.ADC_SUBPATH
-                env["GOOGLE_APPLICATION_CREDENTIALS"] = str(default_adc)
-            except (RuntimeError, KeyError):
-                pass
 
         # Forward GCE metadata host overrides to support Java/Bazel inside sandboxes.
         # This automatically translates standard GCE_METADATA_HOST to the Java-specific

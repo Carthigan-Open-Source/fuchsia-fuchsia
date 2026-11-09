@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from build.auth import auth_env
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.bazel.scripts import generate_invocation_bazelrc as gen
 from build.rbe import casfs
@@ -190,15 +191,15 @@ class JiriPrebuiltBazelrcTest(unittest.TestCase):
 
 class AuthBazelrcTest(unittest.TestCase):
     def test_loas_auth(self) -> None:
+        env = auth_env.make_auth_env(rbe_auth=auth_env.LOAS)
         self.assertEqual(
-            list(gen._auth_bazelrc({"FX_BUILD_RBE_AUTH_TYPE": "loas"})),
+            list(gen._auth_bazelrc(env)),
             [f"build:_remote_common --config={bazel_inv.CONFIG_GCERTAUTH}"],
         )
 
     def test_non_loas_auth(self) -> None:
-        self.assertEqual(
-            list(gen._auth_bazelrc({"FX_BUILD_RBE_AUTH_TYPE": "oauth"})), []
-        )
+        env = auth_env.make_auth_env(rbe_auth=auth_env.OAUTH)
+        self.assertEqual(list(gen._auth_bazelrc(env)), [])
         self.assertEqual(list(gen._auth_bazelrc({})), [])
 
 

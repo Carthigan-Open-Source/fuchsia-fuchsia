@@ -86,6 +86,7 @@ if (is_host) {
     sources = [ "generate_invocation_bazelrc.py" ]
     library_deps = [
       ":bazel_invocation",
+      "//build/auth:auth_env",
       "//build/rbe:casfs",
       "//build/resultstore:related_invocations",
       "//build/resultstore:rs_profile",

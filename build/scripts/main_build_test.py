@@ -34,7 +34,7 @@ _FUCHSIA_ROOT = pathlib.Path(__file__).parent.parent.parent
 if str(_FUCHSIA_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_ROOT))
 
-from build.auth import gcloud
+from build.auth import auth_env, gcloud
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
 from build.resultstore import rs_profile
@@ -345,8 +345,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 self.assertTrue(ctx.needs_auth)
                 self.assertEqual(ctx.rbe_auth_type, "none")
                 self.assertEqual(ctx.resultstore_auth_type, "oauth")
-                self.assertEqual(ctx.auth_env["FX_BUILD_RBE_AUTH_TYPE"], "none")
-                self.assertEqual(ctx.auth_env["FX_BUILD_RS_AUTH_TYPE"], "oauth")
+                self.assertEqual(
+                    ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "none"
+                )
+                self.assertEqual(
+                    ctx.auth_env[auth_env.ENV_RS_AUTH_TYPE], "oauth"
+                )
 
             # Scenario 2: RBE auth is 'google', but ResultStore is disabled ('none')
             with mock.patch.object(
@@ -363,9 +367,11 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 self.assertEqual(ctx.rbe_auth_type, "oauth")
                 self.assertEqual(ctx.resultstore_auth_type, "none")
                 self.assertEqual(
-                    ctx.auth_env["FX_BUILD_RBE_AUTH_TYPE"], "oauth"
+                    ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "oauth"
                 )
-                self.assertEqual(ctx.auth_env["FX_BUILD_RS_AUTH_TYPE"], "none")
+                self.assertEqual(
+                    ctx.auth_env[auth_env.ENV_RS_AUTH_TYPE], "none"
+                )
 
             # Scenario 3: Both RBE and ResultStore auth are 'none'
             with mock.patch.object(
@@ -381,8 +387,12 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 self.assertFalse(ctx.needs_auth)
                 self.assertEqual(ctx.rbe_auth_type, "none")
                 self.assertEqual(ctx.resultstore_auth_type, "none")
-                self.assertEqual(ctx.auth_env["FX_BUILD_RBE_AUTH_TYPE"], "none")
-                self.assertEqual(ctx.auth_env["FX_BUILD_RS_AUTH_TYPE"], "none")
+                self.assertEqual(
+                    ctx.auth_env[auth_env.ENV_RBE_AUTH_TYPE], "none"
+                )
+                self.assertEqual(
+                    ctx.auth_env[auth_env.ENV_RS_AUTH_TYPE], "none"
+                )
 
     def test_run_select_auth_script_success(self) -> None:
         self.run_select_patcher.stop()
