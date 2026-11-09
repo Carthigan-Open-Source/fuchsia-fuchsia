@@ -1188,6 +1188,42 @@ if (toolchain_variant.base == host_x64_toolchain ||
   host_toolchain += toolchain_variant.suffix
 }
 
+# Only defined in `is_host` toolchains: label of the default host variant
+# toolchain for `toolchain_variant.base` based on global `select_variant`.
+# Unlike `host_default_variant_toolchain`, which is always based on the build
+# machine's `host_toolchain`, this applies the default host variant to the
+# current base toolchain, including cross-compiled host toolchains such as
+# `host_arm64` on x64 hosts. Falls back to `toolchain_variant.base` when no
+# host variant is selected. Does not evaluate per-target selectors or
+# `exclude_toolchain_tags`.
+#
+# For example, on an x64 build machine (labels relative to //build/toolchain):
+#
+#   select_variant   host_default_      default_host_variant_toolchain
+#                    variant_toolchain  in host_x64        in host_arm64
+#   ---------------  -----------------  -----------------  -----------------
+#   []               :host_x64          :host_x64          :host_arm64
+#   [ "host_asan" ]  :host_x64-asan     :host_x64-asan     :host_arm64-asan
+#   [ "lto" ] (1)    :host_x64          :host_x64          :host_arm64
+#
+# (1) BUILDCONFIG.gn appends a catch-all `novariant` selector to any non-empty
+#     `select_variant` other than `[ "clang" ]`. Target-only variants such as
+#     `lto` (`host = false`) never match host executables, so the catch-all
+#     does, and GN builds host executables in `:host_x64-novariant` (or
+#     `:host_arm64-novariant`). This variable, like
+#     `host_default_variant_toolchain`, still points at the base toolchain in
+#     that case; see //build/bazel/bazel_host_tool.gni for a consumer that
+#     handles it.
+if (is_host) {
+  if (_host_toolchain_variant_name != false &&
+      _host_toolchain_variant_name != "novariant") {
+    toolchain_variant.default_host_variant_toolchain =
+        "${toolchain_variant.base}-${_host_toolchain_variant_name}"
+  } else {
+    toolchain_variant.default_host_variant_toolchain = toolchain_variant.base
+  }
+}
+
 # Set `host_out_dir` once we're done modifying `host_toolchain`.
 host_out_dir = get_label_info("//anything($host_toolchain)", "root_out_dir")
 

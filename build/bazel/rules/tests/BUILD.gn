@@ -105,8 +105,8 @@ if (is_host) {
   action("bazel_tool_paths_test") {
     testonly = true
     script = "verify_bazel_tool_paths.py"
-    _go_bin = "${root_out_dir}/bazel_tool_paths_test_go_bin"
-    _cc_bin = "${root_out_dir}/bazel_tool_paths_test_cc_bin"
+    _go_bin = "${bazel_host_tool_root_out_dir}/bazel_tool_paths_test_go_bin"
+    _cc_bin = "${bazel_host_tool_root_out_dir}/bazel_tool_paths_test_cc_bin"
     _stamp = "${target_out_dir}/bazel_tool_paths_test.stamp"
     inputs = [
       _tool_paths_manifest,

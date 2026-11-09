@@ -334,6 +334,17 @@ This is a scope with the following schema:
     //build/toolchain/fuchsia:x64-asan-shared  //build/toolchain/fuchsia:x64
     ```
 
+- **`default_host_variant_toolchain`**: Only defined in host toolchains
+  (`is_host`). A fully-qualified GN label to the default host variant toolchain
+  for `toolchain_variant.base` selected by global `select_variant` rules.
+  Unlike the global `host_default_variant_toolchain`, which is based on the
+  build machine's host toolchain, this applies the default host variant to the
+  current base toolchain (e.g. `host_arm64` on x64 hosts). Falls back to
+  `toolchain_variant.base` when no host variant is selected. Like
+  `host_default_variant_toolchain`, this normalizes `"novariant"` to
+  `toolchain_variant.base` and does not account for per-target
+  `select_variant` selectors or `exclude_toolchain_tags`.
+
 - **`tags`**: A list of free-form strings, each one describing a property of the
   current toolchain instance and its variant. This is simply the union of
   [toolchain and variant tags](#toolchain-and-variant-tags).
