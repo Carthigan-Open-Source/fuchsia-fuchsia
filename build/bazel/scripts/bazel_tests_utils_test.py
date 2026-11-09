@@ -13,7 +13,7 @@ from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).parent
 
-from build.bazel.scripts import bazel_tests_utils
+from build.bazel.scripts import bazel_tests_utils, build_utils
 from build.bazel.scripts.bazel_test_packages import export_path_for_manifest
 from build.bazel.scripts.build_utils import BazelPaths, MockCommandRunner
 
@@ -558,7 +558,9 @@ class BazelTestsUtilsTest(unittest.TestCase):
             "//src/barriered:barriered_test\n"
         )
         group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
-        group1_file.write_text("//src/top:top_test\n//src/group:suite\n")
+        # List the suite first to check that the group's tests follow the
+        # cquery's order rather than the order of the group's labels.
+        group1_file.write_text("//src/group:suite\n//src/top:top_test\n")
 
         barriered_build_dir = self.bazel_paths.fuchsia_dir / "src/barriered"
         barriered_build_dir.mkdir(parents=True)
@@ -583,20 +585,37 @@ class BazelTestsUtilsTest(unittest.TestCase):
 
         mock_runner = MockCommandRunner()
         # Single cquery over the union of all suites.
-        mock_runner.push_result(
-            stdout="\n".join(
-                [
-                    make_cquery_entry("top_test", "@@//src/top:top_test"),
-                    make_cquery_entry("suite_test", "@@//src/group:suite_test"),
-                    make_cquery_entry(
-                        "barriered_test", "@@//src/barriered:barriered_test"
-                    ),
-                ]
-            )
+        cquery_stdout = "\n".join(
+            [
+                make_cquery_entry("top_test", "@@//src/top:top_test"),
+                make_cquery_entry("suite_test", "@@//src/group:suite_test"),
+                make_cquery_entry(
+                    "barriered_test", "@@//src/barriered:barriered_test"
+                ),
+            ]
         )
-        # Loading-phase `bazel query` to expand `//src/group:suite` (not needed
-        # for `//src/top:top_test`, which is already a direct fx_test label).
-        mock_runner.push_result(stdout="@@//src/group:suite_test\n")
+        # Then one loading-phase `bazel query` to expand group1, which
+        # contains a test_suite() label.
+        query_expressions: list[str] = []
+
+        def command_filter(args: list[str]) -> build_utils.CommandResult:
+            if "cquery" in args:
+                return build_utils.CommandResult(
+                    returncode=0, stdout=cquery_stdout, stderr=""
+                )
+            query_file = next(
+                a.removeprefix("--query_file=")
+                for a in args
+                if a.startswith("--query_file=")
+            )
+            query_expressions.append(Path(query_file).read_text())
+            return build_utils.CommandResult(
+                returncode=0,
+                stdout="//src/group:suite_test\n//src/top:top_test\n",
+                stderr="",
+            )
+
+        mock_runner.set_command_filter(command_filter)
 
         result = bazel_tests_utils.generate_tests_json(
             self.bazel_paths,
@@ -607,11 +626,14 @@ class BazelTestsUtilsTest(unittest.TestCase):
         grouped_tests = result.grouped_tests
         inputs = result.inputs
 
-        # Exactly 1 cquery + 1 loading-phase query for the test_suite().
+        # Exactly 1 cquery + 1 loading-phase query for the group.
         self.assertEqual(len(mock_runner.commands), 2)
         self.assertIn("cquery", mock_runner.commands[0])
-        self.assertIn("query", mock_runner.commands[1])
-        self.assertIn("tests(//src/group:suite)", mock_runner.commands[1])
+        self.assertIn(" query ", mock_runner.commands[1])
+        self.assertEqual(
+            query_expressions,
+            ["tests(set(//src/group:suite //src/top:top_test))"],
+        )
 
         self.assertEqual(
             [t["test"]["source_label"] for t in tests_json],
@@ -648,6 +670,32 @@ class BazelTestsUtilsTest(unittest.TestCase):
             },
         )
         self.assertIn(barriered_build_file, inputs)
+
+    def test_generate_device_tests_json_group_query_failure(self) -> None:
+        self._setUpDeviceTests(["//src/top:top_test"])
+        group1_file = self.bazel_paths.ninja_build_dir / "group1_suites.txt"
+        group1_file.write_text("//src/group:suite\n")
+
+        def command_filter(args: list[str]) -> build_utils.CommandResult:
+            if "cquery" in args:
+                return build_utils.CommandResult(
+                    returncode=0, stdout="", stderr=""
+                )
+            return build_utils.CommandResult(
+                returncode=1, stdout="", stderr="Bazel error"
+            )
+
+        mock_runner = MockCommandRunner()
+        mock_runner.set_command_filter(command_filter)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "Failed to run bazel query: Bazel error"
+        ):
+            bazel_tests_utils.generate_tests_json(
+                self.bazel_paths,
+                command_runner=mock_runner,
+                extra_device_suite_files=[group1_file],
+            )
 
     def test_generate_device_tests_json_log_settings(self) -> None:
         self._setUpDeviceTests(["//fake/device_tests"])

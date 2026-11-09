@@ -133,6 +133,27 @@ def _check_starlark_cquery_result(ret: build_utils.CommandResult) -> None:
         raise RuntimeError(f"Failed to run bazel query: {ret.stderr}")
 
 
+def _query_tests(
+    bazel_launcher: BazelLauncher, labels: T.Sequence[str]
+) -> set[str]:
+    """Return the normalized labels of the tests in `tests(set(<labels>))`."""
+    with tempfile.NamedTemporaryFile(mode="w") as query_file:
+        # Groups can list hundreds of labels, so pass the expression in a
+        # file to avoid hitting the command-line length limit.
+        query_file.write("tests(set(" + " ".join(labels) + "))")
+        query_file.flush()
+        ret = bazel_launcher.run_query(
+            "query", [f"--query_file={query_file.name}"], False
+        )
+    if ret.returncode != 0:
+        raise RuntimeError(f"Failed to run bazel query: {ret.stderr}")
+    return {
+        _normalize_label(stripped)
+        for line in ret.stdout.splitlines()
+        if (stripped := line.strip())
+    }
+
+
 def _generate_host_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner | None = None,
@@ -563,44 +584,31 @@ def _generate_device_tests_json(
     )
 
     all_suites_set = {_normalize_label(s) for s in all_suites}
-    expanded_suites: dict[str, list[str]] = {
-        label: [label] for label in tests_by_label
-    }
     tests_by_suites: dict[tuple[str, ...], list[TestSpec]] = {}
     for suites in unique_suite_tuples:
-        if {_normalize_label(s) for s in suites} == all_suites_set:
+        normalized_suites = {_normalize_label(s) for s in suites}
+        if normalized_suites == all_suites_set:
             tests_by_suites[suites] = all_tests_json
             continue
 
-        # When `bazel_test_suite()` lists `fx_test()` labels directly, each
-        # label is already a key in `expanded_suites`. Only run a loading-phase
-        # `bazel query` if a suite label is a `test_suite()` rule that needs
-        # expansion to determine which `fx_test()` targets belong to this group.
-        for suite in suites:
-            normalized_suite = _normalize_label(suite)
-            if normalized_suite not in expanded_suites:
-                ret = bazel_launcher.run_query(
-                    "query", [f"tests({suite})"], False
-                )
-                if ret.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed to run bazel query: {ret.stderr}"
-                    )
-                expanded_suites[normalized_suite] = [
-                    _normalize_label(line.strip())
-                    for line in ret.stdout.splitlines()
-                    if line.strip()
-                ]
+        if all(s in tests_by_label for s in normalized_suites):
+            # `bazel_test_suite()` lists `fx_test()` labels directly, so
+            # there's nothing to expand.
+            suite_test_labels = normalized_suites
+        else:
+            # Expand the whole group in one loading-phase `bazel query`
+            # rather than one per `test_suite()`, because each Bazel
+            # invocation has a fixed overhead and groups can contain dozens
+            # of suites.
+            suite_test_labels = _query_tests(bazel_launcher, suites)
 
-        suite_test_labels = dict.fromkeys(
-            label
-            for suite in suites
-            for label in expanded_suites[_normalize_label(suite)]
-        )
+        # Keep the cquery's order, which is also the order used when a group
+        # includes every suite.
         tests_by_suites[suites] = [
             test
-            for label in suite_test_labels
-            for test in tests_by_label.get(label, [])
+            for label, tests in tests_by_label.items()
+            if label in suite_test_labels
+            for test in tests
         ]
 
     # Return independent copies per suite file so in-place mutation of test
