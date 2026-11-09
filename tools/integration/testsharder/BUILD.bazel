@@ -61,7 +61,6 @@ go_library(
         "//tools/lib/hostplatform",
         "//tools/lib/jsonutil",
         "//tools/lib/logger",
-        "//tools/metadata:proto_lib",
         "//tools/testing/runtests",
     ],
 )
@@ -75,9 +74,9 @@ go_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [
-        "//third_party/golibs:google.golang.org/protobuf/encoding/prototext",
         "//tools/build",
-        "//tools/metadata:proto_lib",
+        "//tools/lib/owners",
+        "//tools/metadata",
     ],
 )
 

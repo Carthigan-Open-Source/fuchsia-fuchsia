@@ -21,6 +21,7 @@ group("tests") {
     "//tools/lib/jsonutil:tests",
     "//tools/lib/logger:tests",
     "//tools/lib/osmisc:tests",
+    "//tools/lib/owners:tests",
     "//tools/lib/reference_doc:tests",
     "//tools/lib/retry:tests",
     "//tools/lib/serial:tests",
