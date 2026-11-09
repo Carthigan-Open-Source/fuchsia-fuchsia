@@ -4676,6 +4676,9 @@ assembly_input_bundle(
         # Some host e2e tests use this AIB and are using utility::user.
         "utility::user",
     ],
+    root_shards = [
+        "//src/tests/assembly/assemble_image/compiled_package:meta/test.root_shard.cml",
+    ],
     core_shards = [
         "//src/tests/assembly/assemble_image/compiled_package:meta/test.core_shard.cml",
     ],

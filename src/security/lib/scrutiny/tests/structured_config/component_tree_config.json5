@@ -1,7 +1,11 @@
 {
     // Dynamic capability routing information needed by Scrutiny to construct
     // a valid routing graph for verify_routes and structured_config.
-    dynamic_components: {},
+    dynamic_components: {
+        "/core/bar/scrutiny_test_collection:packaged_config_component": {
+            url: "fuchsia-pkg://fuchsia.com/package_for_scrutiny_testing#meta/packaged_config_component.cm",
+        },
+    },
     dynamic_dictionaries: {
         // From src/bringup/bin/kernel-args-forwarder/src/main.rs.
         // This represents the set of boot args which are represented as config
