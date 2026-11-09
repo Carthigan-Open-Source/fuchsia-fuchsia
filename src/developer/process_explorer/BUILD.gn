@@ -23,7 +23,6 @@ source_set("lib") {
   ]
 
   deps = [
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_hlcpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fsl",
     "//third_party/rapidjson",
