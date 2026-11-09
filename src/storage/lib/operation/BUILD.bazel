@@ -25,9 +25,15 @@ cc_library(
     deps = [
         "//src/storage/lib/range",
         "//zircon/third_party/ulib/safemath",
-        "@fuchsia_sdk//pkg/fdio",
         "@fuchsia_sdk//pkg/fit",
         "@fuchsia_sdk//pkg/stdcompat",
         "@fuchsia_sdk//pkg/zx",
-    ],
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/fdio",
+        ],
+        "//conditions:default": [
+            "@fuchsia_sdk//pkg/fdio",
+        ],
+    }),
 )
