@@ -25,6 +25,7 @@ test_suite(
         "//src/connectivity/bluetooth/lib/bt-avrcp-vol-control:tests",
         "//src/connectivity/bluetooth/lib/bt-fidl-mocks:tests",
         "//src/connectivity/bluetooth/lib/bt-gatt-fuchsia:tests",
+        "//src/connectivity/bluetooth/lib/bt-hfp:tests",
         "//src/connectivity/bluetooth/lib/bt-map:tests",
         "//src/connectivity/bluetooth/lib/bt-obex:tests",
         "//src/connectivity/bluetooth/lib/bt-obex/objects:tests",
