@@ -95,7 +95,7 @@ instead of `zx_`.  For now, the implementation should simply return
 Note: The `sys_` function's signature isn't necessarily the same as the `zx_`
 function's signature.  If you're unsure of the right `sys_` signature you run a
 build and check the resulting
-`$root_build_dir/fidling/gen/zircon/vdso/zx/zither/kernel/lib/syscalls/kernel.inc`
+`$root_build_dir/fidling/gen/zircon/vdso/zx/zither/kernel/lib/syscalls/syscall_sigs.rs`
 file.  Or check the build output for a linker error that tells you the missing
 `sys_` function's expected signature.
 
