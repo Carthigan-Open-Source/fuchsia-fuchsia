@@ -2281,6 +2281,35 @@ class NewBuildCommandExecutionTest(MainBuildTestBase):
                 metrics_path = invocation.ninja_action_metrics_path
                 self.assertIn(str(metrics_path), exec_info.full_command)
 
+    def test_new_build_command_execution_merges_wrap_context_env(self) -> None:
+        initial_pythonpath = "/some/existing/path"
+        context = self.create_context(
+            rbe=False,
+            resultstore="none",
+            status=False,
+            env={"TERM": "xterm-256color", "PYTHONPATH": initial_pythonpath},
+        )
+        context.config.tui = True
+        with self.mock_invocation_context("uuid-123", "ts-456"):
+            invocation = main_build.BuildInvocation(context)
+            with mock.patch.object(main_build, "mkdir"):
+                exec_info = invocation.new_build_command_execution(
+                    "ninja", ["ninja", "target"]
+                )
+                self.assertEqual(
+                    exec_info.env.get("FX_INTERNAL_BAZEL_BESPROXY"),
+                    "1",
+                )
+                # Verify curated environment variable (TERM=dumb for status=False) is preserved.
+                self.assertEqual(exec_info.env.get("TERM"), "dumb")
+                # Verify PYTHONPATH was extended with FUCHSIA_DIR.
+                expected_pythonpath = (
+                    f"{context.source_dir}:{initial_pythonpath}"
+                )
+                self.assertEqual(
+                    exec_info.env.get("PYTHONPATH"), expected_pythonpath
+                )
+
     def test_new_build_command_execution_ninja_fint_passes_action_metrics(
         self,
     ) -> None:

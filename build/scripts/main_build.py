@@ -1669,7 +1669,7 @@ class BuildInvocation(object):
         config = self.top_build_wrap_config()
         return top_build_wrap.WrapContext(
             config,
-            environ=self.context.env,
+            environ=self.get_build_env(),
             source_dir=self.context.source_dir,
         )
 
@@ -1722,7 +1722,6 @@ class BuildInvocation(object):
           preflight_actions: optional build-tool-specific callables to run under
             the build lock, just before the build command is spawned.
         """
-        build_env = self.get_build_env()
         context = self.context
 
         # For non-build commands (e.g. 'bazel query' or 'bazel info'), we bypass
@@ -1731,13 +1730,14 @@ class BuildInvocation(object):
         if not is_build:
             return BuildCommandExecution(
                 full_command=list(build_command),
-                env=build_env,
+                env=self.get_build_env(),
                 invocation=self,
                 is_build=is_build,
                 preflight_actions=preflight_actions,
             )
 
         top_cmd = self.top_build_command_prefix()
+        build_env = self.wrap_context.execution_env()
 
         # Prepare Ninja-specific options
         if command_type == "ninja":
