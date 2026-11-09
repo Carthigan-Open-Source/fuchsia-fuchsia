@@ -85,6 +85,7 @@ group("tests") {
     "//src/developer/ffx/plugins/test",
     "//src/developer/ffx/plugins/wlan",
     "efi",
+    "monitor",
     "triage",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {

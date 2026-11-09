@@ -237,6 +237,7 @@ test_suite(
         "//src/developer/ffx/tools/bluetooth/src/pandora:ffx_bluetooth_pandora_test",
         "//src/developer/ffx/tools/bluetooth/src/peer:ffx_bluetooth_peer_test",
         "//src/developer/ffx/tools/efi:ffx-efi_test",
+        "//src/developer/ffx/tools/monitor:host_tests",
         "//src/developer/ffx/tools/speedtest/common:speedtest_fdomain_test",
         "//src/developer/ffx/tools/triage:ffx_triage_lib_test",
         "//src/developer/ffx/tools/usb:lib_test",
