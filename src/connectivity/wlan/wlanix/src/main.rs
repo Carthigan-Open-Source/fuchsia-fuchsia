@@ -3758,6 +3758,7 @@ mod tests {
     use wlan_common::security::wep::WepKey;
     use wlan_power_manager_testing::TestPowerManager;
     const CHIP_ID: u32 = 1;
+    const TEST_PHY_ID: u16 = 123;
     const FAKE_IFACE_NAME: &str = "fake-iface-name";
 
     type DaemonExit = (&'static str, Result<(), Error>);
@@ -4100,63 +4101,37 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_get_state_is_started() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
 
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(false));
     }
 
     #[fuchsia::test]
     fn test_wifi_start() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
 
-        // One lease for create_sta_iface in setup.
-        assert_eq!(test_helper.power_manager.calls.lock().len(), 1);
-
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
+        assert!(test.power_manager.calls.lock().is_empty());
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
 
         // The chip is assumed to be powered on by default
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(true));
 
-        {
-            let power_manager_calls = test_helper.power_manager.calls.lock();
-            let calls = test_helper.iface_manager.calls.lock();
-            assert_eq!(
-                *power_manager_calls,
-                vec!["wlanix-create-iface", "wlanix-power-up", "wlanix-phy-1-dependency"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                *calls,
-                vec![
-                    ifaces::test_utils::IfaceManagerCall::CreateClientIface(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                ]
-            );
-        }
-
+        assert_eq!(
+            *test.power_manager.calls.lock(),
+            vec!["wlanix-power-up".to_string(), "wlanix-phy-1-dependency".to_string()]
+        );
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ListPhys, IfaceManagerCall::GetPowerElementDependencyToken(1),]
+        );
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
@@ -4165,56 +4140,27 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_start_without_power_dep_token() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test_with_iface_manager(
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(
             TestIfaceManager::new().mock_get_power_element_dependency_token_failure(),
         );
+        let wifi = test.get_wifi();
 
-        // One lease for create_sta_iface in setup.
-        assert_eq!(test_helper.power_manager.calls.lock().len(), 1);
-
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
+        assert!(test.power_manager.calls.lock().is_empty());
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
 
         // The chip is assumed to be powered on by default
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let start_response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut start_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        assert_matches!(start_response, Ok(()));
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(true));
 
-        {
-            let power_manager_calls = test_helper.power_manager.calls.lock();
-            let calls = test_helper.iface_manager.calls.lock();
-            // Power element leases should be skipped when the dependency token is missing.
-            assert_eq!(
-                *power_manager_calls,
-                vec!["wlanix-create-iface", "wlanix-power-up"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                *calls,
-                vec![
-                    ifaces::test_utils::IfaceManagerCall::CreateClientIface(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                ]
-            );
-        }
-
+        // Power element leases should be skipped when the dependency token is missing.
+        assert_eq!(*test.power_manager.calls.lock(), vec!["wlanix-power-up".to_string()]);
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ListPhys, IfaceManagerCall::GetPowerElementDependencyToken(1),]
+        );
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
@@ -4223,42 +4169,26 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_already_started() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
 
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-
-        let start_fut2 = test_helper.wifi_proxy.start();
-        let mut start_fut2 = pin!(start_fut2);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut2), Poll::Pending);
-
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(true));
-        {
-            let calls = test_helper.iface_manager.calls.lock();
-            assert_eq!(
-                *calls,
-                vec![
-                    ifaces::test_utils::IfaceManagerCall::CreateClientIface(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                ]
-            );
-        }
 
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::GetPowerElementDependencyToken(1),
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::GetPowerElementDependencyToken(1),
+            ]
+        );
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
@@ -4267,75 +4197,48 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_start_stop_start() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
 
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
         // PowerDown
-        let stop_fut = test_helper.wifi_proxy.stop();
-        let mut stop_fut = pin!(stop_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Pending);
-
+        assert_eq!(test.run(&mut exec, wifi.stop()).expect("Stop failed"), Ok(()));
         // State should be false (stopped)
-        let get_state_fut1 = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut1 = pin!(get_state_fut1);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut1), Poll::Pending);
-
-        let start_fut2 = test_helper.wifi_proxy.start();
-        let mut start_fut2 = pin!(start_fut2);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut2), Poll::Pending);
-
-        // State should be true (started)
-        let get_state_fut2 = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut2 = pin!(get_state_fut2);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut2), Poll::Pending);
-
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response1 = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut1),
-            Poll::Ready(Ok(response1)) => response1
-        );
-        let response2 = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut2),
-            Poll::Ready(Ok(response2)) => response2
-        );
+        let response1 = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response1.is_started, Some(false));
-        assert_eq!(response2.is_started, Some(true));
-        {
-            let power_manager_calls = test_helper.power_manager.calls.lock();
-            let calls = test_helper.iface_manager.calls.lock();
-            assert_eq!(
-                *power_manager_calls,
-                vec![
-                    "wlanix-create-iface",
-                    "wlanix-power-up",
-                    "wlanix-phy-1-dependency",
-                    "wlanix-power-down",
-                    "wlanix-power-up",
-                    "wlanix-phy-1-dependency",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                *calls,
-                vec![
-                    ifaces::test_utils::IfaceManagerCall::CreateClientIface(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                    ifaces::test_utils::IfaceManagerCall::ListIfaces,
-                    ifaces::test_utils::IfaceManagerCall::DestroyIface(1),
-                    ifaces::test_utils::IfaceManagerCall::ListPhys,
-                    ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-                ]
-            );
-        }
 
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
+        // State should be true (started)
+        let response2 = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
+        assert_eq!(response2.is_started, Some(true));
+
+        assert_eq!(
+            *test.power_manager.calls.lock(),
+            vec![
+                "wlanix-power-up",
+                "wlanix-phy-1-dependency",
+                "wlanix-power-down",
+                "wlanix-power-up",
+                "wlanix-phy-1-dependency",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::GetPowerElementDependencyToken(1),
+                IfaceManagerCall::ListIfaces,
+                IfaceManagerCall::DestroyIface(1),
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::GetPowerElementDependencyToken(1),
+            ]
+        );
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
@@ -4344,291 +4247,180 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_start_fails() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-        test_helper.power_manager.mock_power_element_lease_failure();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        test.power_manager.mock_power_element_lease_failure();
+        let wifi = test.get_wifi();
 
         // Precondition: chip is off
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response1)) => response1
-        );
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(false));
 
-        // Clear any previous calls from test setup
-        *test_helper.iface_manager.calls.lock() = vec![];
-        *test_helper.power_manager.calls.lock() = vec![];
-
-        // Start
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
         // Expect a failure to start
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut start_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.start()).expect("Start failed");
         assert_matches!(response, Err(zx::sys::ZX_ERR_BAD_STATE));
 
         // State remains not started
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(false));
 
-        // Expect calls to list phys, get power state, and get power element dependency token
-        let calls = test_helper.iface_manager.calls.lock();
         assert_eq!(
-            *calls,
-            vec![
-                ifaces::test_utils::IfaceManagerCall::ListPhys,
-                ifaces::test_utils::IfaceManagerCall::GetPowerElementDependencyToken(1),
-            ]
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ListPhys, IfaceManagerCall::GetPowerElementDependencyToken(1),]
         );
-
         // Expect that a ChipPowerUpFailure telemetry event was sent
-        assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::ChipPowerUpFailure)
-        );
-        assert_matches!(test_helper.telemetry_receiver.try_recv(), Err(_));
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::ChipPowerUpFailure));
+        assert_matches!(test.telemetry_receiver.try_recv(), Err(_));
     }
 
     #[fuchsia::test]
     fn test_wifi_stop() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        // One lease for create_sta_iface in setup.
-        assert_eq!(test_helper.power_manager.calls.lock().len(), 1);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
         let (sta_cb_proxy, _sta_cb_stream) =
             create_proxy_and_stream::<fidl_wlanix::WifiStaIfaceEventCallbackMarker>();
         {
-            let mut state = test_helper.wifi_state.lock();
+            let mut state = test.wifi_state.lock();
             state.rssi_monitor_cmd_id = Some(42);
             state.sta_iface_callback = Some(sta_cb_proxy);
         }
 
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-
-        let stop_fut = test_helper.wifi_proxy.stop();
-        let mut stop_fut = pin!(stop_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Pending);
-
-        let get_state_fut = test_helper.wifi_proxy.get_state();
-        let mut get_state_fut = pin!(get_state_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_state_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_state_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
+        assert_eq!(test.run(&mut exec, wifi.stop()).expect("Stop failed"), Ok(()));
+        let response = test.run(&mut exec, wifi.get_state()).expect("GetState failed");
         assert_eq!(response.is_started, Some(false));
-        assert!(test_helper.wifi_state.lock().rssi_monitor_cmd_id.is_none());
-        assert!(test_helper.wifi_state.lock().sta_iface_callback.is_none());
-        assert!(test_helper.wifi_state.lock().sta_iface_abort_handles.is_empty());
-        assert!(test_helper.wifi_state.lock().power_dependency_leases.is_empty());
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-phy-1-dependency"));
 
-        let get_name_fut = test_helper.wifi_sta_iface_proxy.get_name();
-        let mut get_name_fut = pin!(get_name_fut);
+        let state = test.wifi_state.lock();
+        assert!(state.rssi_monitor_cmd_id.is_none());
+        assert!(state.sta_iface_callback.is_none());
+        assert!(state.sta_iface_abort_handles.is_empty());
+        assert!(state.power_dependency_leases.is_empty());
+        drop(state);
+        assert!(test.power_manager.is_lease_dropped("wlanix-phy-1-dependency"));
+
         assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_name_fut),
-            Poll::Ready(Err(fidl::Error::ClientChannelClosed { .. }))
+            test.run(&mut exec, sta_iface.get_name()),
+            Err(fidl::Error::ClientChannelClosed { .. })
         );
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-power-down".to_string()));
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-power-down".to_string()));
 
         // On stop, we shut down all remaining ifaces and power down.
-        let calls = test_helper.iface_manager.calls.lock();
-        assert!(!calls.is_empty());
-        assert_matches!(
-            &calls[calls.len() - 1],
-            ifaces::test_utils::IfaceManagerCall::DestroyIface(_)
-        );
+        let calls = test.iface_manager.calls.lock();
+        assert_matches!(calls.last(), Some(IfaceManagerCall::DestroyIface(_)));
+        drop(calls);
 
         // There was a start and a stop, so expect enabled and disabled mesages.
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
         );
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Disabled
             })
         );
-        assert!(test_helper.telemetry_receiver.try_recv().is_err());
+        assert!(test.telemetry_receiver.try_recv().is_err());
     }
 
     #[fuchsia::test]
     fn test_wifi_stop_fails_to_destroy_iface() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test_with_iface_manager(
-            TestIfaceManager::new().mock_destroy_client_iface_failure(),
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(
+            TestIfaceManager::new_with_client().mock_destroy_client_iface_failure(),
         );
+        let wifi = test.get_wifi();
 
-        let start_fut = test_helper.wifi_proxy.start();
-        let mut start_fut = pin!(start_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        assert_eq!(test.run(&mut exec, wifi.start()).expect("Start failed"), Ok(()));
         // Clear out the client connections toggle event so that we can test for the telemetry
         // event we are interested in later in this test.
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ClientConnectionsToggle {
                 event: wlan_telemetry::ClientConnectionsToggleEvent::Enabled
             })
         );
 
-        let stop_fut = test_helper.wifi_proxy.stop();
-        let mut stop_fut = pin!(stop_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
+        assert_eq!(test.run(&mut exec, wifi.stop()).expect("Stop failed"), Ok(()));
         // Verify that telemetry event for iface destruction failure is sent.
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::IfaceDestructionFailure)
         );
     }
 
     #[fuchsia::test]
     fn test_wifi_get_chip_ids() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
 
-        let get_chip_ids_fut = test_helper.wifi_proxy.get_chip_ids();
-        let mut get_chip_ids_fut = pin!(get_chip_ids_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_chip_ids_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_chip_ids_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, wifi.get_chip_ids()).expect("GetChipIds failed");
         assert_eq!(response.chip_ids, Some(vec![1]));
     }
 
     #[fuchsia::test]
     fn test_wifi_set_country_code() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
         const COUNTRY_CODE: [u8; 2] = *b"CA";
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        let set_country_fut = test_helper.wifi_chip_proxy.set_country_code(
-            fidl_wlanix::WifiChipSetCountryCodeRequest {
-                code: Some(COUNTRY_CODE),
-                ..Default::default()
-            },
-        );
-        let mut set_country_fut = pin!(set_country_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_country_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let calls = test_helper.iface_manager.calls.lock();
-        assert_eq!(calls.len(), 2);
-        // CreateClientIface is called in setup_wifi_test.
-        assert_matches!(&calls[0], ifaces::test_utils::IfaceManagerCall::CreateClientIface(_));
+        let req = fidl_wlanix::WifiChipSetCountryCodeRequest {
+            code: Some(COUNTRY_CODE),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, chip.set_country_code(req)).expect("SetCountry"), Ok(()));
+
+        let calls = test.iface_manager.calls.lock();
+        assert_eq!(calls.len(), 1);
         assert_matches!(
-            &calls[1],
-            ifaces::test_utils::IfaceManagerCall::SetCountry { country, .. } => { assert_eq!(*country, COUNTRY_CODE) }
+            &calls[0],
+            IfaceManagerCall::SetCountry { country, .. } => assert_eq!(*country, COUNTRY_CODE)
         );
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_create_sta_iface_fails() {
-        // Set up
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let mut exec = fasync::TestExecutor::new();
+        let mut test =
+            WlanixTestHelper::new(TestIfaceManager::new().mock_create_client_iface_failure());
+        let wifi = test.get_wifi();
+        let mut callback_stream = test.register_wifi_event_callback(&wifi);
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        let (wlanix_proxy, wlanix_stream) = create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
-        let (wifi_proxy, wifi_server_end) = create_proxy::<fidl_wlanix::WifiMarker>();
-        let result = wlanix_proxy.get_wifi(fidl_wlanix::WlanixGetWifiRequest {
-            wifi: Some(wifi_server_end),
+        let (_sta_proxy, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+        let req = fidl_wlanix::WifiChipCreateStaIfaceRequest {
+            iface: Some(sta_server),
             ..Default::default()
-        });
-        assert_matches!(result, Ok(()));
-
-        let (wifi_chip_proxy, wifi_chip_server_end) = create_proxy::<fidl_wlanix::WifiChipMarker>();
-        let get_chip_fut = wifi_proxy.get_chip(fidl_wlanix::WifiGetChipRequest {
-            chip_id: Some(CHIP_ID),
-            chip: Some(wifi_chip_server_end),
-            ..Default::default()
-        });
-        let mut get_chip_fut = pin!(get_chip_fut);
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Pending);
-
-        let (_wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let create_sta_iface_fut =
-            wifi_chip_proxy.create_sta_iface(fidl_wlanix::WifiChipCreateStaIfaceRequest {
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
-        let mut create_sta_iface_fut = pin!(create_sta_iface_fut);
-        assert_matches!(exec.run_until_stalled(&mut create_sta_iface_fut), Poll::Pending);
-
-        let wifi_state = Arc::new(Mutex::new(WifiState::default()));
-        let (callback_proxy, mut callback_stream) =
-            create_proxy_and_stream::<fidl_wlanix::WifiEventCallbackMarker>();
-        wifi_state.lock().callback.replace(callback_proxy);
-
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_create_client_iface_failure());
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (telemetry_sender_raw, mut telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender_raw);
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let test_fut = serve_wlanix(
-            wlanix_stream,
-            wifi_state,
-            Arc::clone(&iface_manager),
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            scheduled_scan_controller,
-        );
-        let mut test_fut = Box::pin(test_fut);
-        assert_eq!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Ready(Ok(Ok(()))));
-
-        // Execute test
-        assert_matches!(
-            exec.run_until_stalled(&mut create_sta_iface_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_INTERNAL)))
+        };
+        assert_eq!(
+            test.run(&mut exec, chip.create_sta_iface(req)).expect("CreateStaIface failed"),
+            Err(zx::sys::ZX_ERR_INTERNAL)
         );
 
         // Verify that the PHY reset was requested.
-        let calls = iface_manager.calls.lock();
         assert_matches!(
-            calls.last().expect("iface call history is empty"),
-            &ifaces::test_utils::IfaceManagerCall::ResetPhy { .. }
+            test.iface_manager.calls.lock().last(),
+            Some(IfaceManagerCall::ResetPhy(_))
         );
-
         // Verify telemetry event for iface creation failure is sent
-        assert_matches!(telemetry_receiver.try_recv(), Ok(TelemetryEvent::IfaceCreationFailure));
+        assert_matches!(
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::IfaceCreationFailure)
+        );
 
         // Verify that OnSubsystemRestart callback was called.
         let callback_event = assert_matches!(
-            exec.run_until_stalled(&mut callback_stream.next()),
-            Poll::Ready(Some(Ok(req))) => req
+            test.run(&mut exec, callback_stream.next()),
+            Some(Ok(req)) => req
         );
         assert_matches!(
             callback_event,
@@ -4639,129 +4431,57 @@ mod tests {
     }
 
     #[fuchsia::test]
-    #[should_panic]
+    #[should_panic(expected = "Unable to create interfaces or reset PHY.")]
     fn test_wifi_chip_create_sta_iface_fails_and_reset_fails() {
-        // Set up
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
-
-        let (wlanix_proxy, wlanix_stream) = create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
-        let (wifi_proxy, wifi_server_end) = create_proxy::<fidl_wlanix::WifiMarker>();
-        let result = wlanix_proxy.get_wifi(fidl_wlanix::WlanixGetWifiRequest {
-            wifi: Some(wifi_server_end),
-            ..Default::default()
-        });
-        assert_matches!(result, Ok(()));
-
-        let (wifi_chip_proxy, wifi_chip_server_end) = create_proxy::<fidl_wlanix::WifiChipMarker>();
-        let get_chip_fut = wifi_proxy.get_chip(fidl_wlanix::WifiGetChipRequest {
-            chip_id: Some(CHIP_ID),
-            chip: Some(wifi_chip_server_end),
-            ..Default::default()
-        });
-        let mut get_chip_fut = pin!(get_chip_fut);
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Pending);
-
-        let (_wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let create_sta_iface_fut =
-            wifi_chip_proxy.create_sta_iface(fidl_wlanix::WifiChipCreateStaIfaceRequest {
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
-        let mut create_sta_iface_fut = pin!(create_sta_iface_fut);
-        assert_matches!(exec.run_until_stalled(&mut create_sta_iface_fut), Poll::Pending);
-
-        let wifi_state = Arc::new(Mutex::new(WifiState::default()));
-        let (callback_proxy, mut callback_stream) =
-            create_proxy_and_stream::<fidl_wlanix::WifiEventCallbackMarker>();
-        wifi_state.lock().callback.replace(callback_proxy);
-
-        let iface_manager = Arc::new(
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(
             TestIfaceManager::new().mock_create_client_iface_failure().mock_reset_phy_failure(),
         );
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (telemetry_sender_raw, mut telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender_raw);
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let test_fut = serve_wlanix(
-            wlanix_stream,
-            wifi_state,
-            Arc::clone(&iface_manager),
-            power_manager,
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            scheduled_scan_controller,
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+
+        let (_sta_proxy, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+        let _ = test.run(
+            &mut exec,
+            chip.create_sta_iface(fidl_wlanix::WifiChipCreateStaIfaceRequest {
+                iface: Some(sta_server),
+                ..Default::default()
+            }),
         );
-        let mut test_fut = Box::pin(test_fut);
-        assert_eq!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Ready(Ok(Ok(()))));
-
-        // Execute test
-        assert_matches!(exec.run_until_stalled(&mut create_sta_iface_fut), Poll::Ready(Ok(Err(_))));
-
-        // Verify that the PHY reset was requested.
-        let calls = iface_manager.calls.lock();
-        assert_matches!(
-            calls.last().expect("iface call history is empty"),
-            &ifaces::test_utils::IfaceManagerCall::ResetPhy { .. }
-        );
-
-        // Verify telemetry event for iface creation failure is sent
-        assert_matches!(telemetry_receiver.try_recv(), Ok(TelemetryEvent::IfaceCreationFailure));
-
-        // Verify that OnSubsystemRestart callback was not called.
-        assert_matches!(exec.run_until_stalled(&mut callback_stream.next()), Poll::Pending);
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_remove_sta_iface_fails() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test_with_iface_manager(
-            TestIfaceManager::new().mock_destroy_client_iface_failure(),
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(
+            TestIfaceManager::new_with_client().mock_destroy_client_iface_failure(),
         );
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
         let request = fidl_wlanix::WifiChipRemoveStaIfaceRequest {
             iface_name: Some("mock-sta-iface".to_string()),
             ..Default::default()
         };
-        let remove_sta_iface_fut = test_helper.wifi_chip_proxy.remove_sta_iface(request);
-        let mut remove_sta_iface_fut = pin!(remove_sta_iface_fut);
-
-        assert_eq!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut remove_sta_iface_fut),
-            Poll::Ready(Ok(Err(_)))
-        );
+        let res = test.run(&mut exec, chip.remove_sta_iface(request)).expect("RemoveStaIface");
+        assert!(res.is_err());
 
         // Verify telemetry event for iface destruction failure is sent
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::IfaceDestructionFailure)
         );
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_available_modes() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        let get_available_modes_fut = test_helper.wifi_chip_proxy.get_available_modes();
-        let mut get_available_modes_fut = pin!(get_available_modes_fut);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_available_modes_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_available_modes_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response =
+            test.run(&mut exec, chip.get_available_modes()).expect("GetAvailableModes failed");
         let expected_response = fidl_wlanix::WifiChipGetAvailableModesResponse {
             chip_modes: Some(vec![fidl_wlanix::ChipMode {
                 id: Some(CHIP_ID),
@@ -4782,93 +4502,66 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_chip_get_id() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        let get_id_fut = test_helper.wifi_chip_proxy.get_id();
-        let mut get_id_fut = pin!(get_id_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_id_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(test_helper.exec.run_until_stalled(&mut get_id_fut), Poll::Ready(Ok(response)) => response);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let response = test.run(&mut exec, chip.get_id()).expect("GetId failed");
         assert_eq!(response.id, Some(CHIP_ID));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_mode() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        let get_mode_fut = test_helper.wifi_chip_proxy.get_mode();
-        let mut get_mode_fut = pin!(get_mode_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_mode_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(test_helper.exec.run_until_stalled(&mut get_mode_fut), Poll::Ready(Ok(response)) => response);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let response = test.run(&mut exec, chip.get_mode()).expect("GetMode failed");
         assert_eq!(response.mode, Some(0));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_capabilities() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        let get_capabilities_fut = test_helper.wifi_chip_proxy.get_capabilities();
-        let mut get_capabilities_fut = pin!(get_capabilities_fut);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_capabilities_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_capabilities_fut),
-            Poll::Ready(Ok(response)) => response);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let response =
+            test.run(&mut exec, chip.get_capabilities()).expect("GetCapabilities failed");
         assert_eq!(response.capabilities_mask, Some(0));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_trigger_subsystem_restart() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
         // Register a callback to be notified of the reset.
-        let (callback_client, mut callback_stream) =
-            create_request_stream::<fidl_wlanix::WifiEventCallbackMarker>();
-        assert_matches!(
-            test_helper.wifi_proxy.register_event_callback(
-                fidl_wlanix::WifiRegisterEventCallbackRequest {
-                    callback: Some(callback_client),
-                    ..Default::default()
-                }
-            ),
-            Ok(())
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        let mut callback_stream = test.register_wifi_event_callback(&wifi);
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        // Trigger a PHY reset.
-        let request_fut = test_helper.wifi_chip_proxy.trigger_subsystem_restart();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        // Verify the reset was successful.
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(response)) => response);
-        assert_matches!(response, Ok(()));
+        // Trigger a PHY reset and verify it was successful.
+        let response = test
+            .run(&mut exec, chip.trigger_subsystem_restart())
+            .expect("TriggerSubsystemRestart failed");
+        assert_eq!(response, Ok(()));
 
         // Verify that the telemetry events were sent.
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::RecoveryEvent));
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::RecoveryEvent)
-        );
-        assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::RecoveryResult { result: Ok(()) })
         );
-
         // Verify that the PHY reset was called.
-        let iface_calls = test_helper.iface_manager.calls.lock();
-        assert_matches!(iface_calls.last().unwrap(), IfaceManagerCall::ResetPhy(id) => assert_eq!(*id, CHIP_ID as u16));
+        assert_matches!(
+            test.iface_manager.calls.lock().last(),
+            Some(IfaceManagerCall::ResetPhy(id)) if *id == CHIP_ID as u16
+        );
 
         // Verify that OnSubsystemRestart callback was called.
         let callback_event = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut callback_stream.next()),
-            Poll::Ready(Some(Ok(req))) => req
+            test.run(&mut exec, callback_stream.next()),
+            Some(Ok(req)) => req
         );
         assert_matches!(
             callback_event,
@@ -4880,427 +4573,266 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_chip_trigger_subsystem_restart_failure() {
+        let mut exec = fasync::TestExecutor::new();
         // Setup the test to fail the PHY reset request.
-        let (mut test_helper, mut test_fut) =
-            setup_wifi_test_with_iface_manager(TestIfaceManager::new().mock_reset_phy_failure());
-
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new().mock_reset_phy_failure());
+        let wifi = test.get_wifi();
         // Register a callback to be notified of the reset.
-        let (callback_client, mut callback_stream) =
-            create_request_stream::<fidl_wlanix::WifiEventCallbackMarker>();
-        assert_matches!(
-            test_helper.wifi_proxy.register_event_callback(
-                fidl_wlanix::WifiRegisterEventCallbackRequest {
-                    callback: Some(callback_client),
-                    ..Default::default()
-                }
-            ),
-            Ok(())
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
+        let mut callback_stream = test.register_wifi_event_callback(&wifi);
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        // Trigger a PHY reset.
-        let request_fut = test_helper.wifi_chip_proxy.trigger_subsystem_restart();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        // Verify the caller is notified of the error.
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(response)) => response);
-        assert_matches!(response, Err(status) if status == zx::Status::INTERNAL.into_raw());
+        // Trigger a PHY reset and verify the caller is notified of the error.
+        let response = test
+            .run(&mut exec, chip.trigger_subsystem_restart())
+            .expect("TriggerSubsystemRestart failed");
+        assert_eq!(response, Err(zx::Status::INTERNAL.into_raw()));
 
         // Verify that the telemetry events were sent.
+        assert_matches!(test.telemetry_receiver.try_recv(), Ok(TelemetryEvent::RecoveryEvent));
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::RecoveryEvent)
-        );
-        assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::RecoveryResult { result: Err(()) })
         );
-
         // Verify that OnSubsystemRestart callback was not called.
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut callback_stream.next()),
-            Poll::Pending
-        );
+        assert_matches!(exec.run_until_stalled(&mut callback_stream.next()), Poll::Pending);
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_remove_sta_iface() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        // One lease for create_sta_iface in setup.
-        assert_eq!(test_helper.power_manager.calls.lock().len(), 1);
+        let (sta_iface, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+        let create_req = fidl_wlanix::WifiChipCreateStaIfaceRequest {
+            iface: Some(sta_server),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, chip.create_sta_iface(create_req)).unwrap(), Ok(()));
+        assert_eq!(*test.power_manager.calls.lock(), vec!["wlanix-create-iface".to_string()]);
+        assert!(test.power_manager.is_lease_dropped("wlanix-create-iface"));
+        assert_matches!(
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::ClientIfaceCreated { iface_id }) if iface_id == FAKE_IFACE_RESPONSE.id
+        );
+
         let (sta_cb_proxy, _sta_cb_stream) =
             create_proxy_and_stream::<fidl_wlanix::WifiStaIfaceEventCallbackMarker>();
         {
-            let mut state = test_helper.wifi_state.lock();
+            let mut state = test.wifi_state.lock();
             state.started = true;
             state.power_dependency_leases.push((1, zx::Event::create(), zx::EventPair::create().0));
             state.rssi_monitor_cmd_id = Some(42);
             state.sta_iface_callback = Some(sta_cb_proxy);
         }
 
-        let remove_sta_iface_fut = test_helper.wifi_chip_proxy.remove_sta_iface(
-            fidl_wlanix::WifiChipRemoveStaIfaceRequest {
-                iface_name: Some("some_iface_name".to_string()), // iface name doesn't matter
-                ..Default::default()
-            },
-        );
-        let mut remove_sta_iface_fut = pin!(remove_sta_iface_fut);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut remove_sta_iface_fut),
-            Poll::Pending
-        );
-        assert_eq!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut remove_sta_iface_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
+        let remove_req = fidl_wlanix::WifiChipRemoveStaIfaceRequest {
+            iface_name: Some("some_iface_name".to_string()), // iface name doesn't matter
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, chip.remove_sta_iface(remove_req)).unwrap(), Ok(()));
 
-        assert!(test_helper.wifi_state.lock().started);
-        assert_eq!(test_helper.wifi_state.lock().power_dependency_leases.len(), 1);
-        assert!(test_helper.wifi_state.lock().rssi_monitor_cmd_id.is_none());
-        assert!(test_helper.wifi_state.lock().sta_iface_callback.is_none());
-        assert!(test_helper.wifi_state.lock().sta_iface_abort_handles.is_empty());
-
-        let get_name_fut = test_helper.wifi_sta_iface_proxy.get_name();
-        let mut get_name_fut = pin!(get_name_fut);
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_name_fut),
-            Poll::Ready(Err(fidl::Error::ClientChannelClosed { .. }))
-        );
-
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert_eq!(power_manager_calls.len(), 2);
-        assert_eq!(power_manager_calls[1], "wlanix-remove-iface");
+        let state = test.wifi_state.lock();
+        assert!(state.started);
+        assert_eq!(state.power_dependency_leases.len(), 1);
+        assert!(state.rssi_monitor_cmd_id.is_none());
+        assert!(state.sta_iface_callback.is_none());
+        assert!(state.sta_iface_abort_handles.is_empty());
+        drop(state);
 
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
-            Ok(TelemetryEvent::ClientIfaceDestroyed { iface_id }) => {
-                assert_eq!(iface_id, FAKE_IFACE_RESPONSE.id);
-            }
+            test.run(&mut exec, sta_iface.get_name()),
+            Err(fidl::Error::ClientChannelClosed { .. })
+        );
+        assert_eq!(
+            *test.power_manager.calls.lock(),
+            vec!["wlanix-create-iface".to_string(), "wlanix-remove-iface".to_string()]
+        );
+        assert_matches!(
+            test.telemetry_receiver.try_recv(),
+            Ok(TelemetryEvent::ClientIfaceDestroyed { iface_id }) if iface_id == FAKE_IFACE_RESPONSE.id
         );
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_sta_iface_names() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        // We observe the iface created by setup_wifi_test.
-        let get_iface_names_fut = test_helper.wifi_chip_proxy.get_sta_iface_names();
-        let mut get_iface_names_fut = pin!(get_iface_names_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let result = assert_matches!(test_helper.exec.run_until_stalled(&mut get_iface_names_fut), Poll::Ready(Ok(result)) => result);
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let result = test.run(&mut exec, chip.get_sta_iface_names()).expect("GetStaIfaceNames");
         assert_eq!(result.iface_names, Some(vec![IFACE_NAME.to_string()]));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_sta_iface_names_no_ifaces() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        // Remove the iface from setup.
-        let _ = test_helper.iface_manager.client_iface.lock().take();
-
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
         // No ifaces show up.
-        let get_iface_names_fut = test_helper.wifi_chip_proxy.get_sta_iface_names();
-        let mut get_iface_names_fut = pin!(get_iface_names_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let result = assert_matches!(test_helper.exec.run_until_stalled(&mut get_iface_names_fut), Poll::Ready(Ok(result)) => result);
+        let result = test.run(&mut exec, chip.get_sta_iface_names()).expect("GetStaIfaceNames");
         assert_eq!(result.iface_names, Some(vec![]));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_sta_iface() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        let (wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let mut get_sta_iface_fut =
-            test_helper.wifi_chip_proxy.get_sta_iface(fidl_wlanix::WifiChipGetStaIfaceRequest {
-                iface_name: Some("FOO".to_string()),
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
+        let (sta_iface, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+        let req = fidl_wlanix::WifiChipGetStaIfaceRequest {
+            iface_name: Some("FOO".to_string()),
+            iface: Some(sta_server),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, chip.get_sta_iface(req)).expect("GetStaIface"), Ok(()));
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-get-iface".to_string()));
+        assert!(test.power_manager.is_lease_dropped("wlanix-get-iface"));
 
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let result = assert_matches!(test_helper.exec.run_until_stalled(&mut get_sta_iface_fut), Poll::Ready(Ok(result)) => result);
-        assert!(result.is_ok());
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-get-sta-iface"));
-
-        let get_name_fut = wifi_sta_iface_proxy.get_name();
-        let mut get_name_fut = pin!(get_name_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_name_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_name_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, sta_iface.get_name()).expect("GetName failed");
         assert_eq!(response.iface_name, Some(IFACE_NAME.to_string()));
     }
 
     #[fuchsia::test]
     fn test_wifi_chip_get_sta_iface_no_iface() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-        let _ = test_helper.iface_manager.client_iface.lock().take();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
 
-        let (_wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let mut get_sta_iface_fut =
-            test_helper.wifi_chip_proxy.get_sta_iface(fidl_wlanix::WifiChipGetStaIfaceRequest {
-                iface_name: Some("FOO".to_string()),
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
-
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let result = assert_matches!(test_helper.exec.run_until_stalled(&mut get_sta_iface_fut), Poll::Ready(Ok(result)) => result);
+        let (_sta_iface, sta_server) = create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
+        let req = fidl_wlanix::WifiChipGetStaIfaceRequest {
+            iface_name: Some("FOO".to_string()),
+            iface: Some(sta_server),
+            ..Default::default()
+        };
+        let result = test.run(&mut exec, chip.get_sta_iface(req)).expect("GetStaIface");
         assert!(result.is_err());
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_get_name() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let get_name_fut = test_helper.wifi_sta_iface_proxy.get_name();
-        let mut get_name_fut = pin!(get_name_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_name_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_name_fut),
-            Poll::Ready(Ok(response)) => response
-        );
+        let response = test.run(&mut exec, sta_iface.get_name()).expect("GetName failed");
         assert_eq!(response.iface_name, Some(IFACE_NAME.to_string()));
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_apf_packet_filter() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
         let test_program = vec![1, 2, 3, 4];
-        let mut install_fut = test_helper.wifi_sta_iface_proxy.install_apf_packet_filter(
-            &fidl_wlanix::WifiStaIfaceInstallApfPacketFilterRequest {
-                program: Some(test_program.clone()),
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiStaIfaceInstallApfPacketFilterRequest {
+            program: Some(test_program.clone()),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, sta_iface.install_apf_packet_filter(&req)).unwrap(), Ok(()));
+        assert!(
+            test.power_manager
+                .calls
+                .lock()
+                .contains(&"wlanix-install-apf-packet-filter".to_string())
         );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut install_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-install-apf-packet-filter".to_string()));
-        drop(power_manager_calls);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(iface_calls.lock().last().unwrap(), ClientIfaceCall::InstallApfPacketFilter(program) => assert_eq!(program, &test_program));
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(
-            test_helper.exec.run_until_stalled(&mut install_fut),
-            Poll::Ready(Ok(Ok(())))
+            iface_calls.lock().last(),
+            Some(ClientIfaceCall::InstallApfPacketFilter(program)) if program == &test_program
         );
 
-        let mut read_fut = test_helper.wifi_sta_iface_proxy.read_apf_packet_filter_data();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut read_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-read-apf-packet-filter-data".to_string()));
-        drop(power_manager_calls);
-        assert_matches!(
-            iface_calls.lock().last().unwrap(),
-            ClientIfaceCall::ReadApfPacketFilterData
+        let response = test.run(&mut exec, sta_iface.read_apf_packet_filter_data()).unwrap();
+        assert_eq!(response.expect("ReadApf failed").memory, Some(vec![2, 2, 2, 2]));
+        assert!(
+            test.power_manager
+                .calls
+                .lock()
+                .contains(&"wlanix-read-apf-packet-filter-data".to_string())
         );
-        let response = assert_matches!(test_helper.exec.run_until_stalled(&mut read_fut), Poll::Ready(Ok(Ok(response))) => response);
-        assert_eq!(response.memory, Some(vec![2, 2, 2, 2]));
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::ReadApfPacketFilterData));
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_apf_packet_filter_support() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-
-        let mut support_fut = test_helper.wifi_sta_iface_proxy.get_apf_packet_filter_support();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut support_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let response = assert_matches!(test_helper.exec.run_until_stalled(&mut support_fut), Poll::Ready(Ok(Ok(response))) => response);
-        assert_eq!(response.version, Some(1));
-        assert_eq!(response.max_filter_length, Some(1));
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
+        let resp = test.run(&mut exec, iface.get_apf_packet_filter_support()).unwrap().unwrap();
+        assert_eq!(resp.version, Some(1));
+        assert_eq!(resp.max_filter_length, Some(1));
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_get_feature_set() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let mut feature_set_fut = test_helper.wifi_sta_iface_proxy.get_feature_set();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut feature_set_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut feature_set_fut),
-            Poll::Ready(Ok(Ok(response))) => response
-        );
+        let response = test.run(&mut exec, sta_iface.get_feature_set()).unwrap().unwrap();
         assert_eq!(response.rssi_monitor_supported, Some(true));
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_rssi_monitoring() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let mut start_fut = test_helper.wifi_sta_iface_proxy.start_rssi_monitoring(
-            &fidl_wlanix::WifiStaIfaceStartRssiMonitoringRequest {
-                cmd_id: Some(7),
-                max_rssi_dbm: Some(-40),
-                min_rssi_dbm: Some(-80),
-                ..Default::default()
-            },
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut start_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-start-rssi-monitoring".to_string()));
-        drop(power_manager_calls);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(
-            iface_calls.lock().last().unwrap(),
-            ClientIfaceCall::StartRssiMonitor { min_rssi_dbm: -80, max_rssi_dbm: -40 }
-        );
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut start_fut),
-            Poll::Ready(Ok(Ok(())))
-        );
-
-        let mut wrong_stop_fut = test_helper.wifi_sta_iface_proxy.stop_rssi_monitoring(
-            &fidl_wlanix::WifiStaIfaceStopRssiMonitoringRequest {
-                cmd_id: Some(99),
-                ..Default::default()
-            },
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut wrong_stop_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(
-            iface_calls.lock().last().unwrap(),
-            ClientIfaceCall::StartRssiMonitor { .. }
-        );
-        assert_matches!(
-            test_helper.exec.run_until_stalled(&mut wrong_stop_fut),
-            Poll::Ready(Ok(Err(zx::sys::ZX_ERR_INVALID_ARGS)))
-        );
-
-        let mut stop_fut = test_helper.wifi_sta_iface_proxy.stop_rssi_monitoring(
-            &fidl_wlanix::WifiStaIfaceStopRssiMonitoringRequest {
-                cmd_id: Some(7),
-                ..Default::default()
-            },
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let power_manager_calls = test_helper.power_manager.calls.lock();
-        assert!(power_manager_calls.contains(&"wlanix-stop-rssi-monitoring".to_string()));
-        drop(power_manager_calls);
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(iface_calls.lock().last().unwrap(), ClientIfaceCall::StopRssiMonitor);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Ready(Ok(Ok(()))));
-    }
-
-    struct WifiTestHelper {
-        _wlanix_proxy: fidl_wlanix::WlanixProxy,
-        wifi_proxy: fidl_wlanix::WifiProxy,
-        wifi_chip_proxy: fidl_wlanix::WifiChipProxy,
-        wifi_sta_iface_proxy: fidl_wlanix::WifiStaIfaceProxy,
-        wifi_state: Arc<Mutex<WifiState>>,
-        telemetry_receiver: mpsc::Receiver<TelemetryEvent>,
-        iface_manager: Arc<TestIfaceManager>,
-        power_manager: Arc<TestPowerManager>,
-
-        // Note: keep the executor field last in the struct so it gets dropped last.
-        exec: fasync::TestExecutor,
-    }
-
-    fn setup_wifi_test() -> (WifiTestHelper, Pin<Box<impl Future<Output = ()>>>) {
-        setup_wifi_test_with_iface_manager(TestIfaceManager::new())
-    }
-
-    fn setup_wifi_test_with_iface_manager(
-        iface_manager: TestIfaceManager,
-    ) -> (WifiTestHelper, Pin<Box<impl Future<Output = ()>>>) {
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
-
-        let (wlanix_proxy, wlanix_stream) = create_proxy_and_stream::<fidl_wlanix::WlanixMarker>();
-        let (wifi_proxy, wifi_server_end) = create_proxy::<fidl_wlanix::WifiMarker>();
-        let result = wlanix_proxy.get_wifi(fidl_wlanix::WlanixGetWifiRequest {
-            wifi: Some(wifi_server_end),
+        let start_req = fidl_wlanix::WifiStaIfaceStartRssiMonitoringRequest {
+            cmd_id: Some(7),
+            max_rssi_dbm: Some(-40),
+            min_rssi_dbm: Some(-80),
             ..Default::default()
-        });
-        assert_matches!(result, Ok(()));
-
-        let (wifi_chip_proxy, wifi_chip_server_end) = create_proxy::<fidl_wlanix::WifiChipMarker>();
-        let get_chip_fut = wifi_proxy.get_chip(fidl_wlanix::WifiGetChipRequest {
-            chip_id: Some(CHIP_ID),
-            chip: Some(wifi_chip_server_end),
-            ..Default::default()
-        });
-        let mut get_chip_fut = pin!(get_chip_fut);
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Pending);
-
-        let (wifi_sta_iface_proxy, wifi_sta_iface_server_end) =
-            create_proxy::<fidl_wlanix::WifiStaIfaceMarker>();
-        let create_sta_iface_fut =
-            wifi_chip_proxy.create_sta_iface(fidl_wlanix::WifiChipCreateStaIfaceRequest {
-                iface: Some(wifi_sta_iface_server_end),
-                ..Default::default()
-            });
-        let mut create_sta_iface_fut = pin!(create_sta_iface_fut);
-        assert_matches!(exec.run_until_stalled(&mut create_sta_iface_fut), Poll::Pending);
-
-        let wifi_state = Arc::new(Mutex::new(WifiState::default()));
-        let iface_manager = Arc::new(iface_manager);
-        let (telemetry_sender_raw, mut telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender_raw);
-        let power_manager = Arc::new(TestPowerManager::new());
-        let log_throttler =
-            Arc::new(Mutex::new(ThrottledErrorLogger::new(MIN_MINUTES_BETWEEN_FREQUENT_ERRORS)));
-        let (scheduled_scan_event_sender, _) = mpsc::unbounded();
-        let scheduled_scan_controller = Arc::new(ScheduledScanController::new(
-            telemetry_sender.clone(),
-            scheduled_scan_event_sender,
-            power_manager.clone(),
-        ));
-        let test_fut = serve_wlanix(
-            wlanix_stream,
-            Arc::clone(&wifi_state),
-            Arc::clone(&iface_manager),
-            power_manager.clone(),
-            telemetry_sender,
-            Arc::clone(&log_throttler),
-            scheduled_scan_controller,
-        );
-        let mut test_fut = Box::pin(test_fut);
-        assert_eq!(exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        assert_matches!(exec.run_until_stalled(&mut get_chip_fut), Poll::Ready(Ok(Ok(()))));
-        assert_matches!(exec.run_until_stalled(&mut create_sta_iface_fut), Poll::Ready(Ok(Ok(()))));
-        assert!(power_manager.is_lease_dropped("wlanix-create-sta-iface"));
-
-        assert_matches!(telemetry_receiver.try_recv(), Ok(TelemetryEvent::ClientIfaceCreated { iface_id }) => {
-            assert_eq!(iface_id, FAKE_IFACE_RESPONSE.id);
-        });
-
-        // Quick check that telemetry event queue is now empty
-        assert_matches!(telemetry_receiver.try_recv(), Err(_));
-
-        let test_helper = WifiTestHelper {
-            _wlanix_proxy: wlanix_proxy,
-            wifi_proxy,
-            wifi_chip_proxy,
-            wifi_sta_iface_proxy,
-            wifi_state,
-            telemetry_receiver,
-            iface_manager,
-            power_manager,
-            exec,
         };
-        (test_helper, test_fut)
+        assert_eq!(
+            test.run(&mut exec, sta_iface.start_rssi_monitoring(&start_req)).unwrap(),
+            Ok(())
+        );
+        assert!(
+            test.power_manager.calls.lock().contains(&"wlanix-start-rssi-monitoring".to_string())
+        );
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(
+            iface_calls.lock().last(),
+            Some(ClientIfaceCall::StartRssiMonitor { min_rssi_dbm: -80, max_rssi_dbm: -40 })
+        );
+
+        let wrong_stop_req = fidl_wlanix::WifiStaIfaceStopRssiMonitoringRequest {
+            cmd_id: Some(99),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, sta_iface.stop_rssi_monitoring(&wrong_stop_req)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
+        );
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::StartRssiMonitor { .. }));
+
+        let stop_req = fidl_wlanix::WifiStaIfaceStopRssiMonitoringRequest {
+            cmd_id: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, sta_iface.stop_rssi_monitoring(&stop_req)).unwrap(), Ok(()));
+        assert!(
+            test.power_manager.calls.lock().contains(&"wlanix-stop-rssi-monitoring".to_string())
+        );
+        assert_matches!(iface_calls.lock().last(), Some(ClientIfaceCall::StopRssiMonitor));
     }
 
     #[fuchsia::test]
@@ -8030,180 +7562,81 @@ mod tests {
         assert!(message.payload.attrs.contains(&Nl80211Attr::RegulatoryRegionType(1)));
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_succeeds() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let power_manager = Arc::new(TestPowerManager::new());
-        let phy_id = 123;
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, TEST_PHY_ID.into());
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiChipMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the response was set on the
-        // TestIfaceManager.
-        let fut = handle_wifi_chip_request(
-            req,
-            phy_id,
-            iface_manager.clone(),
-            power_manager,
-            telemetry_sender,
-            Arc::new(Mutex::new(WifiState::default())),
-        );
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(())));
-
+        test.run(&mut exec, chip.reset_tx_power_scenario()).expect("ResetTxPowerScenario failed");
         // The TestIfaceManager should have a reset request logged
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(
-            calls[0],
-            ifaces::test_utils::IfaceManagerCall::ResetTxPowerScenario(id) => assert_eq!(id, phy_id)
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ResetTxPowerScenario(TEST_PHY_ID)]
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let power_manager = Arc::new(TestPowerManager::new());
-        let phy_id = 123;
-
         // Configure the reset Tx power scenario call to fail.
-        let iface_manager =
-            Arc::new(TestIfaceManager::new().mock_reset_tx_power_scenario_failure());
+        let mut test =
+            WlanixTestHelper::new(TestIfaceManager::new().mock_reset_tx_power_scenario_failure());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, TEST_PHY_ID.into());
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiChipMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the response was set on the
-        // TestIfaceManager.
-        let fut = handle_wifi_chip_request(
-            req,
-            phy_id,
-            iface_manager.clone(),
-            power_manager,
-            telemetry_sender,
-            Arc::new(Mutex::new(WifiState::default())),
-        );
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(())));
-
+        test.run(&mut exec, chip.reset_tx_power_scenario()).expect("ResetTxPowerScenario failed");
         // The TestIfaceManager should have a reset request logged
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(
-            calls[0],
-            ifaces::test_utils::IfaceManagerCall::ResetTxPowerScenario(id) => assert_eq!(id, phy_id)
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ResetTxPowerScenario(TEST_PHY_ID)]
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_set_tx_power_scenario_succeeds() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
-        let power_manager = Arc::new(TestPowerManager::new());
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let test_phy_id = 123;
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, TEST_PHY_ID.into());
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiChipMarker>();
-        let request_fut =
-            proxy.select_tx_power_scenario(fidl_wlanix::WifiChipTxPowerScenario::OnBodyCellOff);
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the response was set on the
-        // TestIfaceManager.
-        let fut = handle_wifi_chip_request(
-            req,
-            test_phy_id,
-            iface_manager.clone(),
-            power_manager,
-            telemetry_sender,
-            Arc::new(Mutex::new(WifiState::default())),
-        );
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(())));
-
+        test.run(
+            &mut exec,
+            chip.select_tx_power_scenario(fidl_wlanix::WifiChipTxPowerScenario::OnBodyCellOff),
+        )
+        .expect("SelectTxPowerScenario failed");
         // The TestIfaceManager should have a set request logged
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(
-            calls[0],
-            ifaces::test_utils::IfaceManagerCall::SetTxPowerScenario { phy_id, scenario} => {
-                assert_eq!(phy_id, test_phy_id);
-                assert_eq!(scenario, fidl_internal::TxPowerScenario::BodyCellOff);
-            }
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::SetTxPowerScenario {
+                phy_id: TEST_PHY_ID,
+                scenario: fidl_internal::TxPowerScenario::BodyCellOff,
+            }]
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_set_tx_power_scenario_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
-        let telemetry_sender = TelemetrySender::new(telemetry_sender);
-        let power_manager = Arc::new(TestPowerManager::new());
-        let test_phy_id = 123;
-
         // Configure the set Tx power scenario call to fail.
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_set_tx_power_scenario_failure());
+        let mut test =
+            WlanixTestHelper::new(TestIfaceManager::new().mock_set_tx_power_scenario_failure());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, TEST_PHY_ID.into());
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiChipMarker>();
-        let request_fut =
-            proxy.select_tx_power_scenario(fidl_wlanix::WifiChipTxPowerScenario::VoiceCall);
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the response was set on the
-        // TestIfaceManager.
-        let fut = handle_wifi_chip_request(
-            req,
-            test_phy_id,
-            iface_manager.clone(),
-            power_manager,
-            telemetry_sender,
-            Arc::new(Mutex::new(WifiState::default())),
-        );
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(())));
-
+        test.run(
+            &mut exec,
+            chip.select_tx_power_scenario(fidl_wlanix::WifiChipTxPowerScenario::VoiceCall),
+        )
+        .expect("SelectTxPowerScenario failed");
         // The TestIfaceManager should have a set request logged
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(
-            calls[0],
-            ifaces::test_utils::IfaceManagerCall::SetTxPowerScenario { phy_id, scenario} => {
-                assert_eq!(phy_id, test_phy_id);
-                assert_eq!(scenario, fidl_internal::TxPowerScenario::VoiceCall);
-            }
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::SetTxPowerScenario {
+                phy_id: TEST_PHY_ID,
+                scenario: fidl_internal::TxPowerScenario::VoiceCall,
+            }]
         );
     }
 
@@ -8312,336 +7745,187 @@ mod tests {
         )
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_no_phys() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_no_phys_available());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new().mock_no_phys_available());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since there are no PHYs available.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.reset_tx_power_scenario()).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-
         // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
+        assert_eq!(*test.iface_manager.calls.lock(), vec![IfaceManagerCall::ListPhys]);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_list_phys_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_list_phys_failure());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new().mock_list_phys_failure());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the error response was set on
-        // the TestIfaceManager.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.reset_tx_power_scenario()).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-
         // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
+        assert_eq!(*test.iface_manager.calls.lock(), vec![IfaceManagerCall::ListPhys]);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_reset_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager =
-            Arc::new(TestIfaceManager::new().mock_reset_tx_power_scenario_failure());
+        let mut test =
+            WlanixTestHelper::new(TestIfaceManager::new().mock_reset_tx_power_scenario_failure());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the error response was set on
-        // the TestIfaceManager.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.reset_tx_power_scenario()).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-
         // Verify the calls made to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 2);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
-        assert_matches!(calls[1], ifaces::test_utils::IfaceManagerCall::ResetTxPowerScenario(1));
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ListPhys, IfaceManagerCall::ResetTxPowerScenario(1)]
+        );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_reset_tx_power_scenario_reset_succeeds() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.reset_tx_power_scenario();
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Process the reset request and observe an immediate success.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(Ok(()))));
-
+        assert_eq!(test.run(&mut exec, legacy_hal.reset_tx_power_scenario()).unwrap(), Ok(()));
         // Verify the calls made to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 2);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
-        assert_matches!(calls[1], ifaces::test_utils::IfaceManagerCall::ResetTxPowerScenario(1));
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![IfaceManagerCall::ListPhys, IfaceManagerCall::ResetTxPowerScenario(1)]
+        );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_invalid_request() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: None,
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(),
+            Err(WifiLegacyHalStatus::InvalidArgument)
         );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the request is missing the scenario.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::InvalidArgument)))
-        );
-
         // There should not have been any interaction with the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert!(calls.is_empty());
+        assert!(test.iface_manager.calls.lock().is_empty());
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_unsupported_scenario() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::unknown()),
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::unknown()),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(),
+            Err(WifiLegacyHalStatus::InvalidArgument)
         );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the requested scenario is not handled.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::InvalidArgument)))
-        );
-
         // There should not have been any interaction with the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert!(calls.is_empty());
+        assert!(test.iface_manager.calls.lock().is_empty());
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_no_phys_available() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_no_phys_available());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new().mock_no_phys_available());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since there are no PHYs available.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
-        );
-
         // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
+        assert_eq!(*test.iface_manager.calls.lock(), vec![IfaceManagerCall::ListPhys]);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_list_phys_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_list_phys_failure());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new().mock_list_phys_failure());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the error response was set on
-        // the TestIfaceManager.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
-        );
-
         // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 1);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
+        assert_eq!(*test.iface_manager.calls.lock(), vec![IfaceManagerCall::ListPhys]);
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_request_fails() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new().mock_set_tx_power_scenario_failure());
+        let mut test =
+            WlanixTestHelper::new(TestIfaceManager::new().mock_set_tx_power_scenario_failure());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
-                ..Default::default()
-            },
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
+            ..Default::default()
+        };
+        assert_eq!(
+            test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(),
+            Err(WifiLegacyHalStatus::Internal)
         );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // Handle the request.  It should complete immediately since the error response was set on
-        // the TestIfaceManager.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Err(_)));
-
-        // Verify the response was sent to the client.
-        assert_matches!(
-            exec.run_until_stalled(&mut request_fut),
-            Poll::Ready(Ok(Err(WifiLegacyHalStatus::Internal)))
-        );
-
-        // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 2);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
-        assert_matches!(
-            calls[1],
-            ifaces::test_utils::IfaceManagerCall::SetTxPowerScenario {
-                phy_id: 1,
-                scenario: fidl_internal::TxPowerScenario::Default,
-            }
+        // Verify the calls made to the IfaceManager.
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::SetTxPowerScenario {
+                    phy_id: 1,
+                    scenario: fidl_internal::TxPowerScenario::Default,
+                },
+            ]
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_select_tx_power_scenario_request_succeeds() {
         let mut exec = fasync::TestExecutor::new();
-        let iface_manager = Arc::new(TestIfaceManager::new());
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new());
+        let legacy_hal = test.get_wifi_legacy_hal();
 
-        // Create a proxy and server to instantiate a FIDL request and responder.
-        let (proxy, mut server) = create_proxy_and_stream::<fidl_wlanix::WifiLegacyHalMarker>();
-        let request_fut = proxy.select_tx_power_scenario(
-            fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
-                scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
-                ..Default::default()
-            },
-        );
-        let mut request_fut = pin!(request_fut);
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Pending);
-        let req = assert_matches!(exec.run_until_stalled(&mut server.next()), Poll::Ready(Some(Ok(req))) => req);
-
-        // The request should succeed since all IfaceManager operations were configured to succeed.
-        let fut = handle_wifi_legacy_hal_request(req, iface_manager.clone());
-        let mut fut = pin!(fut);
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
-
-        // Verify the response was sent to the client.
-        assert_matches!(exec.run_until_stalled(&mut request_fut), Poll::Ready(Ok(Ok(()))));
-
-        // Verify that the list PHYs request was the only call to the IfaceManager.
-        let calls = iface_manager.calls.lock();
-        assert_eq!(calls.len(), 2);
-        assert_matches!(calls[0], ifaces::test_utils::IfaceManagerCall::ListPhys);
-        assert_matches!(
-            calls[1],
-            ifaces::test_utils::IfaceManagerCall::SetTxPowerScenario {
-                phy_id: 1,
-                scenario: fidl_internal::TxPowerScenario::Default,
-            }
+        let req = fidl_wlanix::WifiLegacyHalSelectTxPowerScenarioRequest {
+            scenario: Some(fidl_wlanix::WifiLegacyHalTxPowerScenario::Default),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, legacy_hal.select_tx_power_scenario(req)).unwrap(), Ok(()));
+        // Verify the calls made to the IfaceManager.
+        assert_eq!(
+            *test.iface_manager.calls.lock(),
+            vec![
+                IfaceManagerCall::ListPhys,
+                IfaceManagerCall::SetTxPowerScenario {
+                    phy_id: 1,
+                    scenario: fidl_internal::TxPowerScenario::Default,
+                },
+            ]
         );
     }
 
@@ -8792,159 +8076,117 @@ mod tests {
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_set_mac_address() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
+
         let mac: [u8; 6] = [1, 2, 3, 4, 5, 6];
+        assert_eq!(test.run(&mut exec, sta_iface.set_mac_address(&mac)).unwrap(), Ok(()));
 
-        let set_mac_fut = test_helper.wifi_sta_iface_proxy.set_mac_address(&mac);
-        let mut set_mac_fut = pin!(set_mac_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut set_mac_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut set_mac_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        assert_matches!(response, Ok(()));
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetMacAddress(addr) => {
-            assert_eq!(*addr, mac);
-        });
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::SetMacAddress(addr) if *addr == mac);
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_get_factory_mac_address() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let mut get_mac_fut = pin!(test_helper.wifi_sta_iface_proxy.get_factory_mac_address());
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_mac_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Query);
-
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_fut),
-            Poll::Ready(Ok(response)) => response
+        assert_eq!(
+            test.run(&mut exec, sta_iface.get_factory_mac_address()).unwrap(),
+            Ok(FAKE_FACTORY_ADDR)
         );
-        assert_eq!(response, Ok(FAKE_FACTORY_ADDR));
+
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::Query);
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_get_factory_mac_address_error() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        *test_helper.iface_manager.client_iface.lock().as_ref().unwrap().fail_query.lock() = true;
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
+        *test.iface_manager.client_iface.lock().as_ref().unwrap().fail_query.lock() = true;
 
-        let mut get_mac_fut = pin!(test_helper.wifi_sta_iface_proxy.get_factory_mac_address());
-        assert_matches!(test_helper.exec.run_until_stalled(&mut get_mac_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_mac_fut),
-            Poll::Ready(Ok(response)) => response
+        assert_eq!(
+            test.run(&mut exec, sta_iface.get_factory_mac_address()).unwrap(),
+            Err(zx::sys::ZX_ERR_INTERNAL)
         );
-        assert_eq!(response, Err(zx::sys::ZX_ERR_INTERNAL));
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_get_apf_packet_filter_support() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let get_apt_support_fut = test_helper.wifi_sta_iface_proxy.get_apf_packet_filter_support();
-        let mut get_apt_support_fut = pin!(get_apt_support_fut);
+        let response =
+            test.run(&mut exec, sta_iface.get_apf_packet_filter_support()).unwrap().unwrap();
+        assert_eq!(response.version, Some(1));
+        assert_eq!(response.max_filter_length, Some(1));
         assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_apt_support_fut),
-            Poll::Pending
-        );
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut get_apt_support_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        assert_matches!(response, Ok(fidl_wlanix::WifiStaIfaceGetApfPacketFilterSupportResponse {
-            version,
-            max_filter_length,
-            ..
-        }) => {
-            assert_eq!(version, Some(1));
-            assert_eq!(max_filter_length, Some(1));
-
-        });
-
-        let calls = test_helper.iface_manager.calls.lock();
-        assert_matches!(
-            &calls[calls.len() - 1],
-            ifaces::test_utils::IfaceManagerCall::QueryIfaceCapabilities(_)
+            test.iface_manager.calls.lock().last(),
+            Some(IfaceManagerCall::QueryIfaceCapabilities(_))
         );
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_install_apf_packet_filter() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
+
         let expected_filter = vec![1, 2, 3, 4];
+        let req = fidl_wlanix::WifiStaIfaceInstallApfPacketFilterRequest {
+            program: Some(expected_filter.clone()),
+            ..Default::default()
+        };
+        assert_eq!(test.run(&mut exec, sta_iface.install_apf_packet_filter(&req)).unwrap(), Ok(()));
 
-        let install_apf_fut = test_helper.wifi_sta_iface_proxy.install_apf_packet_filter(
-            &fidl_fuchsia_wlan_wlanix::WifiStaIfaceInstallApfPacketFilterRequest {
-                program: Some(expected_filter.clone()),
-                ..Default::default()
-            },
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(
+            &iface_calls.lock()[0],
+            ClientIfaceCall::InstallApfPacketFilter(filter) if *filter == expected_filter
         );
-        let mut install_apf_fut = pin!(install_apf_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut install_apf_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut install_apf_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        assert_matches!(response, Ok(()));
-
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
-        assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::InstallApfPacketFilter(filter) => {
-            assert_eq!(*filter, expected_filter);
-        });
     }
 
     #[fuchsia::test]
     fn test_wifi_sta_iface_read_apf_packet_filter_data() {
-        let (mut test_helper, mut test_fut) = setup_wifi_test();
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let wifi = test.get_wifi();
+        let chip = test.get_wifi_chip(&mut exec, &wifi, CHIP_ID);
+        let sta_iface = test.get_wifi_sta_iface(&mut exec, &chip, IFACE_NAME);
 
-        let read_apf_fut = test_helper.wifi_sta_iface_proxy.read_apf_packet_filter_data();
-        let mut read_apf_fut = pin!(read_apf_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut read_apf_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut read_apf_fut),
-            Poll::Ready(Ok(response)) => response
-        );
-        assert_matches!(response, Ok(fidl_wlanix::WifiStaIfaceReadApfPacketFilterDataResponse {
-            memory,
-            ..
-        }) => {
-            assert_eq!(memory, Some(vec![2, 2, 2, 2]));
-        });
+        let response = test.run(&mut exec, sta_iface.read_apf_packet_filter_data()).unwrap();
+        assert_eq!(response.unwrap().memory, Some(vec![2, 2, 2, 2]));
 
-        let iface_calls = test_helper.iface_manager.get_iface_call_history();
+        let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(&iface_calls.lock()[0], ClientIfaceCall::ReadApfPacketFilterData);
     }
 
     #[fuchsia::test]
     fn test_wifi_stop_failure_logs_telemetry() {
-        let iface_manager = TestIfaceManager::new().mock_destroy_client_iface_failure();
-        let (mut test_helper, mut test_fut) = setup_wifi_test_with_iface_manager(iface_manager);
-
-        let stop_fut = test_helper.wifi_proxy.stop();
-        let mut stop_fut = pin!(stop_fut);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut stop_fut), Poll::Pending);
-        assert_matches!(test_helper.exec.run_until_stalled(&mut test_fut), Poll::Pending);
-
-        let response = assert_matches!(
-            test_helper.exec.run_until_stalled(&mut stop_fut),
-            Poll::Ready(Ok(response)) => response
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(
+            TestIfaceManager::new_with_client().mock_destroy_client_iface_failure(),
         );
-        assert_matches!(response, Ok(()));
+        let wifi = test.get_wifi();
 
+        assert_eq!(test.run(&mut exec, wifi.stop()).unwrap(), Ok(()));
         assert_matches!(
-            test_helper.telemetry_receiver.try_recv(),
+            test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::IfaceDestructionFailure)
         );
     }
