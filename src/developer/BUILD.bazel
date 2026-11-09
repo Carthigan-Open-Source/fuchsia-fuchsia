@@ -27,6 +27,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/developer/forensics/crasher/cpp:tests",
         "//src/developer/forensics/crasher/rust:rust_crasher_tests",
     ],
 )
