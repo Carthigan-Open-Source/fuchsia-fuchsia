@@ -1213,19 +1213,21 @@ impl Kernel {
         let ns_path = PathBuf::from(path);
         match self.container_namespace.find_closest_channel(&ns_path) {
             Ok((root_channel, remaining_subdir)) => {
-                let (_, server_end) = create_endpoints::<fio::DirectoryMarker>();
-                fdio::open_at(
-                    &root_channel,
-                    &remaining_subdir,
-                    open_flags,
-                    server_end.into_channel(),
-                )
-                .map_err(|e| {
-                    log_error!("Failed to intialize the subdirs: {}", e);
-                    errno!(EIO)
-                })?;
+                let root_proxy = fio::DirectorySynchronousProxy::new(root_channel);
+                if !remaining_subdir.is_empty() {
+                    syncio::directory_open_directory_sync(
+                        &root_proxy,
+                        &remaining_subdir,
+                        open_flags,
+                        zx::MonotonicInstant::INFINITE,
+                    )
+                    .map_err(|status| {
+                        log_error!("Failed to initialize the subdirs: {}", status);
+                        from_status_like_fdio!(status)
+                    })?;
+                }
 
-                Ok((fio::DirectorySynchronousProxy::new(root_channel), remaining_subdir))
+                Ok((root_proxy, remaining_subdir))
             }
             Err(err) => {
                 log_error!(

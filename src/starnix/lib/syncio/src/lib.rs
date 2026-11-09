@@ -2062,6 +2062,26 @@ pub fn directory_open_directory_async(
     Ok(proxy)
 }
 
+/// Opens a directory at `path` relative to `directory`, blocking until the server responds.
+///
+/// Adds `PROTOCOL_DIRECTORY` and `FLAG_SEND_REPRESENTATION` to `flags` and waits for the server to
+/// confirm that `path` was opened as a directory.
+pub fn directory_open_directory_sync(
+    directory: &fio::DirectorySynchronousProxy,
+    path: &str,
+    flags: fio::Flags,
+    deadline: zx::MonotonicInstant,
+) -> Result<fio::DirectorySynchronousProxy, zx::Status> {
+    let description =
+        directory_open(directory, path, flags | fio::Flags::PROTOCOL_DIRECTORY, deadline)?;
+    match description.kind {
+        NodeKind::Directory => {
+            Ok(fio::DirectorySynchronousProxy::new(description.node.into_channel()))
+        }
+        _ => Err(zx::Status::NOT_DIR),
+    }
+}
+
 fn map_fidl_error(error: fidl::Error) -> zx::Status {
     match error {
         fidl::Error::ClientChannelClosed { epitaph, .. } => match epitaph.into() {
@@ -2152,6 +2172,46 @@ mod test {
         let info = vmo.basic_info()?;
         assert_eq!(zx::Rights::READ, info.rights & zx::Rights::READ);
         assert_eq!(zx::Rights::EXECUTE, info.rights & zx::Rights::EXECUTE);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_directory_open_directory_sync() -> Result<(), Error> {
+        let pkg = open_pkg();
+        let bin = directory_open_directory_sync(
+            &pkg,
+            "bin",
+            fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+            zx::MonotonicInstant::INFINITE,
+        )?;
+        let vmo = directory_open_vmo(
+            &bin,
+            "syncio_lib_test",
+            fio::VmoFlags::READ | fio::VmoFlags::EXECUTE,
+            zx::MonotonicInstant::INFINITE,
+        )?;
+        assert!(!vmo.is_invalid());
+
+        assert_eq!(
+            directory_open_directory_sync(
+                &pkg,
+                "nonexistent",
+                fio::PERM_READABLE,
+                zx::MonotonicInstant::INFINITE,
+            )
+            .expect_err("opening nonexistent directory should fail"),
+            zx::Status::NOT_FOUND
+        );
+        assert_eq!(
+            directory_open_directory_sync(
+                &pkg,
+                "bin/syncio_lib_test",
+                fio::PERM_READABLE,
+                zx::MonotonicInstant::INFINITE,
+            )
+            .expect_err("opening a regular file as a directory should fail"),
+            zx::Status::NOT_DIR
+        );
         Ok(())
     }
 

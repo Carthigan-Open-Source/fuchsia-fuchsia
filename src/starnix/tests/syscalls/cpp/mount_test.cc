@@ -869,13 +869,18 @@ TEST_F(MountTest, BasicRemotefsMount) {
 
 TEST_F(MountTest, RemotefsSubdirMount) {
   // Requested mounts of a nested path (e.g. /data/foo) with a valid namespace
-  // in the ancestor path (e.g. /data) will be mounted. The kernel should
-  // transparently create the subdir nodes in the remotefs mount call.
+  // in the ancestor path (e.g. /data) will be mounted. A read-write remotefs
+  // mount transparently creates missing subdir nodes, while a read-only mount
+  // requires the subdir to exist.
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "MountTest.RemotefsSubdirMount cannot be run on Linux, skipping.";
   }
   ASSERT_SUCCESS(MakeDir("a"));
   auto dir = TestPath("a");
+  ASSERT_THAT(mount("/data/nonexistent_ro_subdir", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("/data/foo", dir.c_str(), "remotefs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
   ASSERT_THAT(mount("/data/foo", dir.c_str(), "remotefs", MS_RDONLY, nullptr), SyscallSucceeds());
 }
 

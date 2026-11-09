@@ -92,18 +92,16 @@ pub fn new_remote_fs(
     let kernel = current_task.kernel();
     let requested_path = std::str::from_utf8(&options.source)
         .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
-    let mut create_flags =
-        fio::PERM_READABLE | fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_DIRECTORY;
-    if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
-        create_flags |= fio::PERM_WRITABLE;
+    let mut open_rights = fio::PERM_READABLE;
+    let mut create_flags = fio::PERM_READABLE | fio::Flags::PROTOCOL_DIRECTORY;
+    let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
+    if !read_only {
+        open_rights |= fio::PERM_WRITABLE;
+        create_flags |= fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE;
     }
     let (root_proxy, subdir) = kernel.open_ns_dir(requested_path, create_flags)?;
 
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };
-    let mut open_rights = fio::PERM_READABLE;
-    if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
-        open_rights |= fio::PERM_WRITABLE;
-    }
     let mut subdir_options = options;
     subdir_options.source = subdir.into();
     new_remotefs_in_root(kernel, &root_proxy, subdir_options, open_rights)
