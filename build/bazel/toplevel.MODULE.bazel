@@ -429,3 +429,9 @@ new_local_repository(
     build_file = "//tools/protobuf:third-party-perfetto-protos.BUILD.bazel",
     path = "third_party/perfetto",
 )
+
+new_local_repository(
+    name = "freetype2",
+    build_file = "//src/fonts/freetype_ffi:third-party-freetype2.BUILD.bazel",
+    path = "third_party/freetype2",
+)
