@@ -295,19 +295,9 @@ func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBoot
 	// Boot Fuchsia.
 	if t.config.FastbootSernum != "" || t.config.TCPFastboot {
 		maxAllowedAttempts := max(t.config.MaxFlashAttempts, 1)
-		var err error
-		tcpFlash := false
-		target := t.config.FastbootSernum
-		if target == "" {
-			ipv6, err := t.genericFuchsiaTarget.IPv6()
-			if err != nil {
-				return err
-			}
-
-			target = ipv6.String()
-			tcpFlash = true
-		} else {
-			target = "id:" + target
+		target, tcpFlash, err := t.resolveFastbootTransport()
+		if err != nil {
+			return err
 		}
 		t.ffx.SetTarget(target)
 		for attempt := 1; attempt <= maxAllowedAttempts; attempt++ {
@@ -369,6 +359,26 @@ func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBoot
 	}
 
 	return nil
+}
+
+// resolveFastbootTransport returns the fastboot target and whether it uses TCP.
+func (t *Device) resolveFastbootTransport() (string, bool, error) {
+	// TCPFastboot takes precedence over FastbootSernum because fastboot over TCP
+	// discovers targets over mDNS without exposing a serial number.
+	if t.config.TCPFastboot {
+		ipv6, err := t.genericFuchsiaTarget.IPv6()
+		if err != nil {
+			return "", false, err
+		}
+		if ipv6 == nil || len(ipv6.IP) == 0 {
+			return "", false, fmt.Errorf("no IPv6 address resolved for TCP fastboot target %s", t.Nodename())
+		}
+		return ipv6.String(), true, nil
+	}
+	if t.config.FastbootSernum == "" {
+		return "", false, fmt.Errorf("missing fastboot serial number for target %s", t.Nodename())
+	}
+	return "id:" + t.config.FastbootSernum, false, nil
 }
 
 func (t *Device) flash(ctx context.Context, productBundle, target string, tcpFlash bool) error {
