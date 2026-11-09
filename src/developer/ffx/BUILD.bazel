@@ -18,18 +18,18 @@ package(default_applicable_licenses = ["//:license"])
 # to Bazel, drop `//src/developer/ffx/plugins/{emulator,repository}:data/config.json`
 # once those built-in plugins join `//src/developer/ffx/frontends/ffx:ffx_lib`,
 # and replace `//src/developer/ffx/plugins/log:data/config.json` and
-# `plugins/{test,trace}/data/config.json` with `:<plugin>_config` subtargets.
+# `plugins/trace/data/config.json` with `:<plugin>_config` subtargets.
 json_merge(
     name = "ffx-defaults.json",
     srcs = [
         "data/config.json",
-        "plugins/test/data/config.json",
         "plugins/trace/data/config.json",
         "//src/developer/ffx/frontends/ffx:ffx_lib_config",
         "//src/developer/ffx/lib/pbms:data/config.json",
         "//src/developer/ffx/plugins/emulator:data/config.json",
         "//src/developer/ffx/plugins/log:data/config.json",
         "//src/developer/ffx/plugins/repository:data/config.json",
+        "//src/developer/ffx/plugins/test:ffx_test_config",
     ],
     deep_merge = True,
     visibility = ["//src/developer/ffx/config/macro/proc_macro:__pkg__"],
@@ -225,6 +225,8 @@ test_suite(
         "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_test",
         "//src/developer/ffx/plugins/target/update:host_tests",
         "//src/developer/ffx/plugins/target/wipe:ffx_wipe_test",
+        "//src/developer/ffx/plugins/test:ffx_test_args_test",
+        "//src/developer/ffx/plugins/test:ffx_test_test",
         "//src/developer/ffx/plugins/version:ffx_version_test",
         "//src/developer/ffx/plugins/wlan/client:ffx_wlan_client_test",
         "//src/developer/ffx/plugins/wlan/common:ffx-wlan-common_host_test",
