@@ -51,6 +51,7 @@ cml_shard(
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",
         "//src/memory/pressure_signaler:__pkg__",
+        "//src/power/testing/topology-test-daemon/power-element-runner:__pkg__",
         "//src/storage/fxfs:__pkg__",
         "//src/sys/test_runners/elf:__pkg__",
         "//src/sys/test_runners/gtest:__pkg__",
