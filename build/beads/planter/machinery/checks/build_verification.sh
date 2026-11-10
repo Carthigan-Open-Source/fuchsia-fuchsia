@@ -1645,33 +1645,6 @@ if has_local_commit and not worktree_dirty_vs_head:
                         "rejects `:all` and labels without `@` in `Test:` footers)."
                     ),
                 })
-        if "fx bazel build" in m_line:
-            missing_excls = []
-            for d_all in re.findall(r"//([^\s:;\"'`]+):all\b", m_line):
-                for excl in validate_json_exclusions(d_all.strip("/")):
-                    if excl not in m_line and excl not in missing_excls:
-                        missing_excls.append(excl)
-            if missing_excls:
-                findings.append({
-                    "source": "build_verification",
-                    "category": "unexcluded_validate_json_in_test_footer",
-                    "severity": "ERROR",
-                    "file": "",
-                    "line": 0,
-                    "message": (
-                        f"Commit `Test:` footer `{m_line.strip()}` runs `fx bazel build` with `:all` on a package "
-                        f"defining `fidl_library`/`validate_json` without excluding `{' '.join(missing_excls)}`. "
-                        "`assert_no_deps_aspect` crashes with `Error: type 'Target' is not iterable` when `:all` "
-                        "applies it at the top level to `_validate_json_action`."
-                    ),
-                    "remediation": (
-                        "Do not use `:all` in the commit `Test:` footer or `CoderReport.test_footers` "
-                        "(commit_message_format rejects `:all` footers): name each migrated target explicitly "
-                        "as `@//<dir>:<target>` (e.g. `fx bazel build --config=fuchsia_platform "
-                        "@//<dir>:<target>`), which never applies `assert_no_deps_aspect` to "
-                        f"`{' '.join(missing_excls)}` at the top level."
-                    ),
-                })
         # Check that `fx build` footers only pass GN labels configured in the active toolchain
         # (unqualified host-only targets fail `fx gn desc` in the default Fuchsia toolchain).
         if toolchains_map is not None and re.search(r"\bfx\s+build\b", test_cmd):
