@@ -55,6 +55,7 @@ group("host") {
   deps = [ ":fidlgen_rust_next($host_toolchain)" ]
 }
 
+# LINT.IfChange(goldens)
 group("goldens") {
   testonly = true
 
@@ -71,6 +72,8 @@ group("goldens") {
     }
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:goldens)
 
 group("tests") {
   testonly = true

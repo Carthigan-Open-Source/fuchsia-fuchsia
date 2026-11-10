@@ -44,6 +44,7 @@ if (is_host) {
   }
 }
 
+# LINT.IfChange(goldens)
 group("goldens") {
   testonly = true
 
@@ -60,6 +61,8 @@ group("goldens") {
     }
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:goldens)
 
 group("tests") {
   testonly = true

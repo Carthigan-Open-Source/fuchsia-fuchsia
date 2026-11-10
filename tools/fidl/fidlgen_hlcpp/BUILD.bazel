@@ -4,6 +4,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_go_binary_host_tool")
+load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -23,3 +24,23 @@ idk_go_binary_host_tool(
         "//tools/fidl/lib/fidlgen_cpp",
     ],
 )
+
+# LINT.IfChange(goldens)
+filegroup(
+    name = "goldens",
+    testonly = True,
+    srcs = select({
+        "@platforms//os:fuchsia": [
+            "%s_hlcpp" % info["target"]
+            for info in fidl_testdata_info
+            if "fidlgen_hlcpp" not in info["device_build_denylist"]
+        ],
+        "//conditions:default": [
+            "%s_hlcpp" % info["target"]
+            for info in fidl_testdata_info
+            if "fidlgen_hlcpp" not in info["host_build_denylist"]
+        ],
+    }),
+    visibility = ["//tools/fidl:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:goldens)

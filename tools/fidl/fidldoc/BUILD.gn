@@ -22,6 +22,7 @@ if (is_host) {
     outputs = [ "${host_tools_dir}/fidldoc.config.json" ]
   }
 
+  # LINT.IfChange(goldens)
   fidl_testdata_info_filtered = []
   foreach(info, fidl_testdata_info) {
     if (info.denylist + [ "fidldoc" ] - [ "fidldoc" ] == info.denylist) {
@@ -83,6 +84,8 @@ if (is_host) {
       ]
     }
   }
+
+  # LINT.ThenChange(BUILD.bazel:goldens)
 }
 
 group("tests") {

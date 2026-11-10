@@ -2,8 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
+load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_test")
+load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -60,7 +63,7 @@ rustc_binary(
     ],
     crate_name = "fidldoc",
     edition = "2024",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = common_deps,
 )
 
@@ -75,8 +78,67 @@ rustc_test(
     ],
     crate_root = "src/main.rs",
     edition = "2024",
-    target_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = common_deps + [
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )
+
+# LINT.IfChange(goldens)
+# @bazel2gn:skip
+_FIDL_TESTDATA_INFO_FILTERED = [
+    info
+    for info in fidl_testdata_info
+    if "fidldoc" not in info["denylist"]
+]
+
+# @bazel2gn:skip
+compiled_action(
+    name = "generate_goldens",
+    testonly = True,
+    srcs = [
+        "src/fidldoc.config.json",
+    ] + [
+        info["target"]
+        for info in _FIDL_TESTDATA_INFO_FILTERED
+    ],
+    # do not sort
+    outs = [
+        "goldens/_toc.yaml",
+        "goldens/README.md",
+        "goldens/style.css",
+    ] + [
+        "goldens/%s/README.md" % info["library"]
+        for info in _FIDL_TESTDATA_INFO_FILTERED
+    ],
+    args = [
+        "--silent",
+        "--config",
+        "$(location src/fidldoc.config.json)",
+        "--out",
+        "$(RULEDIR)/goldens",
+    ] + [
+        "$(location %s)" % info["target"]
+        for info in _FIDL_TESTDATA_INFO_FILTERED
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tool = ":fidldoc",
+)
+
+# @bazel2gn:skip
+verify_golden_files(
+    name = "fidldoc_golden_tests",
+    testonly = True,
+    candidate_files = [":generate_goldens"],
+    golden_files = [
+        "goldens/_toc.yaml.golden",
+        "goldens/README.md.golden",
+        "goldens/style.css.golden",
+    ] + [
+        "goldens/%s.md.golden" % info["name"]
+        for info in _FIDL_TESTDATA_INFO_FILTERED
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:goldens)
