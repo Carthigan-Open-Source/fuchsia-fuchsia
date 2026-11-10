@@ -771,6 +771,36 @@ echo "Simulated noisy build stdout"
             builder._staged_host_tool_is_intact("my-tool", tool_bin)
         )
 
+    def test_staged_host_tool_is_intact_alt_runtime_dir(self) -> None:
+        # A staged wrapper whose own `<cmd>.runtime_dir` is missing but which
+        # references another tool's runtime_dir must be checked against that
+        # alternate directory.
+        install_dir = self.fuchsia_dir / "out/_fx_host_tools"
+        install_dir.mkdir(parents=True, exist_ok=True)
+        tool_bin = install_dir / "my-tool"
+        tool_bin.write_bytes(
+            b"#!/bin/bash\nexec /x/_fx_host_tools/my_tool_host.runtime_dir/run\n"
+        )
+        tool_bin.chmod(0o755)
+
+        # Alt runtime_dir missing -> not intact.
+        self.assertFalse(
+            builder._staged_host_tool_is_intact("my-tool", tool_bin)
+        )
+
+        alt_dir = install_dir / "my_tool_host.runtime_dir"
+        alt_dir.mkdir()
+        (alt_dir / "ok.py").write_text("", encoding="utf-8")
+        self.assertTrue(
+            builder._staged_host_tool_is_intact("my-tool", tool_bin)
+        )
+
+        broken_link = alt_dir / "broken_mod.py"
+        broken_link.symlink_to(self.fuchsia_dir / "nonexistent_target.py")
+        self.assertFalse(
+            builder._staged_host_tool_is_intact("my-tool", tool_bin)
+        )
+
     def test_find_active_build_pid_checks_inside_build_dir(self) -> None:
         build_dir = self.fuchsia_dir / "out/default"
         build_dir.mkdir(parents=True, exist_ok=True)

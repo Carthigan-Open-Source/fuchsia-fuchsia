@@ -295,6 +295,7 @@ def _staged_host_tool_is_intact(cmd_name: str, tool_bin: Path) -> bool:
     host_tools_dir = tool_bin.parent
     rt_dir = host_tools_dir / f"{cmd_name}.runtime_dir"
     has_rt_ref = False
+    raw_bin = b""
     if not rt_dir.is_dir():
         try:
             raw_bin = tool_bin.read_bytes()

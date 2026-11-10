@@ -59,7 +59,6 @@ host_py_test(
     visibility = ["//tools:__subpackages__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "builder_test",
     srcs = [
@@ -70,7 +69,6 @@ host_py_test(
     ],
     imports = ["."],
     main = "builder_test.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )
