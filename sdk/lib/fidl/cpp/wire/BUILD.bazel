@@ -162,6 +162,7 @@ idk_cc_source_library(
         "//src/devices/bin/driver_runtime:__pkg__",
         "//src/graphics/display/lib/driver-framework-migration-utils/dispatcher:__pkg__",
         "//src/graphics/display/lib/driver-framework-migration-utils/metadata:__pkg__",
+        "//src/lib/ddktl:__pkg__",
         "//src/lib/fidl/contrib/connection:__pkg__",
         "//src/lib/fidl/llcpp:__subpackages__",
         "//src/performance/memory/thrasher:__pkg__",
