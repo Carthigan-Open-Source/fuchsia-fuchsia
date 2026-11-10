@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <fbl/unique_fd.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 #include <linux/fuse.h>
@@ -32,6 +33,7 @@
 
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 #ifndef FUSE_SUPER_MAGIC
@@ -562,8 +564,11 @@ class FuseServer {
         OK_OR_RETURN(HandleRelease(node, in_header, &release_in));
         break;
       }
-      case FUSE_GETXATTR: {
-        OK_OR_RETURN(WriteDataFreeResponse(in_header, -ENOSYS));
+      case FUSE_GETXATTR:
+      case FUSE_SETXATTR:
+      case FUSE_REMOVEXATTR:
+      case FUSE_LISTXATTR: {
+        OK_OR_RETURN(HandleXAttr(node, in_header));
         break;
       }
       case FUSE_BATCH_FORGET:
@@ -710,6 +715,11 @@ class FuseServer {
                                                  const struct fuse_in_header& in_header,
                                                  const struct fuse_release_in* release_in) {
     return WriteAckResponse(in_header);
+  }
+
+  virtual testing::AssertionResult HandleXAttr(const std::shared_ptr<Node>& node,
+                                               const struct fuse_in_header& in_header) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
   virtual testing::AssertionResult HandleRename(const std::shared_ptr<Node>& source_dir_node,
@@ -1569,6 +1579,7 @@ class CountingFuseServer : public FuseServer {
   uint64_t NonRootGetAttrCount() {
     return calls_to_non_root_getattr_.load(std::memory_order_relaxed);
   }
+  uint64_t XAttrCount() { return calls_to_xattr_.load(std::memory_order_relaxed); }
 
  protected:
   testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& node,
@@ -1594,11 +1605,18 @@ class CountingFuseServer : public FuseServer {
     return FuseServer::HandleGetAttr(node, in_header, getattr_in);
   }
 
+  testing::AssertionResult HandleXAttr(const std::shared_ptr<Node>& node,
+                                       const struct fuse_in_header& in_header) override {
+    calls_to_xattr_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleXAttr(node, in_header);
+  }
+
  private:
   int access_reply_;
   std::atomic_uint64_t calls_to_lookup_ = 0;
   std::atomic_uint64_t calls_to_access_ = 0;
   std::atomic_uint64_t calls_to_non_root_getattr_ = 0;
+  std::atomic_uint64_t calls_to_xattr_ = 0;
 };
 
 struct PermissionCheckTestCase {
@@ -1895,6 +1913,32 @@ INSTANTIATE_TEST_SUITE_P(
         // |FUSE_POSIX_ACL| init flag.
         BypassAccessTestCase{
             .want_init_flags = FUSE_POSIX_ACL, .access_reply = 0, .max_access_count = 0}));
+
+TEST_F(FuseServerTest, BypassUnsupportedXAttr) {
+  constexpr char kAttrName[] = "user.test";
+  constexpr char kAttrValue[] = "value";
+
+  auto server = std::make_shared<CountingFuseServer>(/* want_init_flags= */ 0,
+                                                     /* access_reply= */ 0);
+  ASSERT_TRUE(server->fs().AddFileAtRoot("somefile1"));
+  ASSERT_TRUE(server->fs().AddFileAtRoot("somefile2"));
+  ASSERT_TRUE(Mount(server));
+
+  server->WaitForInit();
+  EXPECT_EQ(server->XAttrCount(), 0u);
+
+  const std::string file1 = GetMountDir() + "/somefile1";
+  const std::string file2 = GetMountDir() + "/somefile2";
+
+  for (const std::string& file : {file1, file1, file2}) {
+    EXPECT_THAT(getxattr(file.c_str(), kAttrName, nullptr, 0), SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(setxattr(file.c_str(), kAttrName, kAttrValue, sizeof(kAttrValue), 0),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(removexattr(file.c_str(), kAttrName), SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(listxattr(file.c_str(), nullptr, 0), SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_EQ(server->XAttrCount(), 4u);
+  }
+}
 
 enum class ExpectedGetAttrBehaviour {
   kNone,

@@ -2620,6 +2620,13 @@ impl RunningOperationKind {
                 state.insert(self.opcode(), Ok(response.clone()));
                 Ok(response)
             }
+            Self::GetXAttr { .. } | Self::SetXAttr | Self::RemoveXAttr | Self::ListXAttr { .. }
+                if errno == ENOSYS =>
+            {
+                let response = error!(ENOTSUP);
+                state.insert(self.opcode(), response.clone());
+                response
+            }
             _ => Err(errno),
         }
     }
