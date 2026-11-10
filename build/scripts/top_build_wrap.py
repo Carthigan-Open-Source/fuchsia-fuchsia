@@ -22,6 +22,7 @@ import tempfile
 import time
 from typing import Mapping, Sequence, TextIO
 
+from build.resultstore import rsproxy_wrap
 from build.scripts import python_subprocess
 from build.tui import build_tui_wrap
 
@@ -36,7 +37,7 @@ _REPROXY_WRAPPER: pathlib.Path = pathlib.Path(
     "build/rbe/fuchsia-reproxy-wrap.sh"
 )
 _RSPROXY_WRAPPER: pathlib.Path = pathlib.Path(
-    "build/resultstore/fuchsia-rsproxy-wrap.sh"
+    "build/resultstore/rsproxy_wrap.py"
 )
 
 _BUILD_LOGS_DIR: str = "_build_logs"
@@ -64,7 +65,7 @@ _REPROXY_TMPDIRS_DIR: str = ".reproxy_tmpdirs"
 _RBE_METRICS_TXT: str = "rbe_metrics.txt"
 _REPROXY_RRPL: str = "reproxy.rrpl"
 
-_RSPROXY_LOGS_DIR: str = "rsproxy_logs"
+_RSPROXY_LOGS_DIR: str = rsproxy_wrap.LOGS_SUBDIR
 
 
 def msg(text: str, file: TextIO = sys.stderr) -> None:
@@ -361,7 +362,9 @@ class WrapContext:
             return None
 
         rsproxy_log_dir = self.log_dir / _RSPROXY_LOGS_DIR
-        cmd = [str(self.source_dir / _RSPROXY_WRAPPER)]
+        cmd = python_subprocess.cmd(
+            self.source_dir, self.source_dir / _RSPROXY_WRAPPER
+        )
         if self.config.enable_resultstore:
             if self.config.resultstore_auth_type:
                 cmd.extend(["--auth-type", self.config.resultstore_auth_type])
@@ -391,7 +394,7 @@ class WrapContext:
             name="resultstore",
             prefix=cmd,
             log_dir=rsproxy_log_dir,
-            artifacts={"log_dir": rsproxy_log_dir},
+            artifacts=rsproxy_wrap.rsproxy_artifacts(rsproxy_log_dir),
             post_build_uploads=all_post_build_uploads,
         )
 

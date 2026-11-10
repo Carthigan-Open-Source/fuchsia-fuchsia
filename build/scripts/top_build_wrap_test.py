@@ -39,6 +39,9 @@ class TopBuildWrapTest(unittest.TestCase):
         self.rsproxy_wrapper = str(
             self.tmp_path / top_build_wrap._RSPROXY_WRAPPER
         )
+        self.rsproxy_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._RSPROXY_WRAPPER
+        )
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -162,8 +165,8 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertEqual(
             context.command_prefix(),
             self.tui_prefix(context.tui.log_dir, ["--print_failed_actions"])
+            + self.rsproxy_cmd
             + [
-                self.rsproxy_wrapper,
                 "--auth-type",
                 "none",
                 "--log-dir",
@@ -223,8 +226,8 @@ class TopBuildWrapTest(unittest.TestCase):
                     str(expected_summary),
                 ],
             )
+            + self.rsproxy_cmd
             + [
-                self.rsproxy_wrapper,
                 "--auth-type",
                 "none",
                 "--log-dir",
@@ -408,8 +411,8 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertEqual(layer.artifacts, {"log_dir": layer.log_dir})
         self.assertEqual(
             layer.prefix,
-            [
-                self.rsproxy_wrapper,
+            self.rsproxy_cmd
+            + [
                 "--auth-type",
                 "auto",
                 "--log-dir",

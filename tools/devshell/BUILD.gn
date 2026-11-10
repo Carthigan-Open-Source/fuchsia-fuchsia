@@ -182,6 +182,7 @@ host_script_test_data("fx_bash_tests") {
         "//build/rbe/profiles/default.json",
         "//build/regenerator",
         "//build/resultstore/fuchsia-rsproxy-wrap.sh",
+        "//build/resultstore/rsproxy_wrap.py",
         "//build/resultstore/profiles/default.json",
         "//build/scripts/graceful_timeout.py",
         "//build/scripts/main_build.py",

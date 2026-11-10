@@ -73,6 +73,7 @@ if (is_host) {
     sources = [ "top_build_wrap.py" ]
     library_deps = [
       ":python_subprocess_lib",
+      "//build/resultstore:rsproxy_wrap",
       "//build/tui:build_tui_wrap",
     ]
   }

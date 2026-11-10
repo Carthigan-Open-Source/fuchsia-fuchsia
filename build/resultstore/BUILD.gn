@@ -11,6 +11,7 @@ group("tests") {
     ":related_invocations_test($host_toolchain)",
     ":rs_profile_test($host_toolchain)",
     ":rsninja_test($host_toolchain)",
+    ":rsproxy_wrap_test($host_toolchain)",
   ]
 }
 
@@ -48,5 +49,18 @@ if (is_host) {
   python_build_time_tests("rs_profile_test") {
     tests = [ "rs_profile_test.py" ]
     deps = [ ":rs_profile" ]
+  }
+
+  python_library("rsproxy_wrap") {
+    sources = [ "rsproxy_wrap.py" ]
+    library_deps = [
+      ":rs_profile",
+      "//build/auth:auth_env",
+    ]
+  }
+
+  python_build_time_tests("rsproxy_wrap_test") {
+    tests = [ "rsproxy_wrap_test.py" ]
+    deps = [ ":rsproxy_wrap" ]
   }
 }
