@@ -3501,10 +3501,11 @@ From //third_party/github.com/google/experimental-emboss-rust/build_defs.gni:38
 If true, forcefully enables Heapdump for the entire system (including
 component_manager and all other monikers) during assembly of eng standard
 builds.
+LINT.IfChange
 
 **Current value (from the default):** `false`
 
-From //src/lib/assembly/platform_configuration/BUILD.gn:13
+From //src/lib/assembly/platform_configuration/build/args.gni:10
 
 ### enable_bazel_remote_rbe
 
