@@ -215,7 +215,12 @@ key mappings and differences you need to know:
 - In Cog workspaces, use `fx gh pr create --title "[title]"` (optionally with
   `--reviewer-on-presubmit <email>` / `--autosubmit-on-presubmit`).
 - In standard Git checkouts, you can use `fx gh pr create` or normal `git push`
-  commands (`git push origin HEAD:refs/for/main`).
+  commands (`git push origin HEAD:refs/for/main`). `fx gh pr create` pushes to
+  `refs/for/<current branch>`, so run it from a detached `HEAD` (the default in
+  a Jiri checkout) or a branch named after the target branch (`main`). From a
+  local feature branch, use `git push origin HEAD:refs/for/main` instead.
+- With `--title`, `fx gh pr create` commits your uncommitted changes as a new
+  commit; without it, it uploads the current `HEAD` commit.
 - Do **not** set `Commit-Queue+1` automatically on upload unless requested.
 
 ## Usage Examples

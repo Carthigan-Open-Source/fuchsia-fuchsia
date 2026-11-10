@@ -39,6 +39,13 @@ Gerrit search conditions are met (evaluated periodically by Gerrit-on-Borg).
       (`<project>~<change_number>`) rather than a cross-project change number
       scan.
     - `fx gh` resolves the project and prepends this prefix automatically.
+5.  **At most 3 pending flows per change:** Creating a fourth flow fails with
+    `409 Conflict` (`Too many pending flows`). Put actions that share a
+    condition in one flow, and delete stale flows (`fx gh pr flow delete`)
+    before adding new ones.
+6.  **Pass `gob-curl` JSON bodies on stdin (`-d @-`):** `gob-curl` drops every
+    argument that contains the Gerrit host name, which includes any inline `-d`
+    body with a condition URL. Always use a heredoc as in the examples below.
 
 ---
 
@@ -162,7 +169,8 @@ fx gh pr flow delete 1936169 --all
 
 Use `gob-curl` when `fx gh` is unavailable, when targeting a change in a
 different repository/host than your current checkout, or when building a
-sequential multi-stage flow where stages have different conditions.
+sequential multi-stage flow where stages have different conditions. Pass the
+JSON body on stdin (`-d @-`), never inline (see Critical Rule 6).
 
 ### Resolve Project Name (if unknown)
 
@@ -182,25 +190,27 @@ CONDITION="${HOST}/c/${PROJECT}/+/${CHANGE_NUM} is label:Presubmit-Verified+1"
 
 gob-curl -s -X POST \
   -H "Content-Type: application/json" \
-  -d "{
-    \"stage_expressions\": [
-      {
-        \"condition\": \"${CONDITION}\",
-        \"action\": {
-          \"name\": \"add-reviewer\",
-          \"parameters\": [\"mohrr@google.com\"]
-        }
-      },
-      {
-        \"condition\": \"${CONDITION}\",
-        \"action\": {
-          \"name\": \"vote\",
-          \"parameters\": [\"Fuchsia-Auto-Submit+1\"]
-        }
+  -d @- \
+  "${HOST}/a/changes/${CHANGE_NUM}/flows" <<EOF | sed 1d
+{
+  "stage_expressions": [
+    {
+      "condition": "${CONDITION}",
+      "action": {
+        "name": "add-reviewer",
+        "parameters": ["mohrr@google.com"]
       }
-    ]
-  }" \
-  "${HOST}/a/changes/${CHANGE_NUM}/flows" | sed 1d
+    },
+    {
+      "condition": "${CONDITION}",
+      "action": {
+        "name": "vote",
+        "parameters": ["Fuchsia-Auto-Submit+1"]
+      }
+    }
+  ]
+}
+EOF
 ```
 
 ### Create a Sequential Multi-Stage Flow (`Stage 1 -> Stage 2`)
@@ -217,25 +227,27 @@ PREFIX="${HOST}/c/${PROJECT}/+/${CHANGE_NUM} is"
 
 gob-curl -s -X POST \
   -H "Content-Type: application/json" \
-  -d "{
-    \"stage_expressions\": [
-      {
-        \"condition\": \"${PREFIX} is:open, wait until today at 20:00 in America/Los_Angeles\",
-        \"action\": {
-          \"name\": \"vote\",
-          \"parameters\": [\"Commit-Queue+1\"]
-        }
-      },
-      {
-        \"condition\": \"${PREFIX} label:Presubmit-Verified+1\",
-        \"action\": {
-          \"name\": \"add-reviewer\",
-          \"parameters\": [\"mohrr@google.com\"]
-        }
+  -d @- \
+  "${HOST}/a/changes/${CHANGE_NUM}/flows" <<EOF | sed 1d
+{
+  "stage_expressions": [
+    {
+      "condition": "${PREFIX} is:open, wait until today at 20:00 in America/Los_Angeles",
+      "action": {
+        "name": "vote",
+        "parameters": ["Commit-Queue+1"]
       }
-    ]
-  }" \
-  "${HOST}/a/changes/${CHANGE_NUM}/flows" | sed 1d
+    },
+    {
+      "condition": "${PREFIX} label:Presubmit-Verified+1",
+      "action": {
+        "name": "add-reviewer",
+        "parameters": ["mohrr@google.com"]
+      }
+    }
+  ]
+}
+EOF
 ```
 
 ### List Flows
