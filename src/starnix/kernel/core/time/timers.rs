@@ -45,7 +45,7 @@ impl Default for TimerTableMutableState {
         let signal_event =
             SignalEvent::new(SignalEventValue(0), SIGALRM, SignalEventNotify::Signal);
         let itimer_real =
-            IntervalTimer::new(0, Timeline::RealTime, TimerWakeup::Regular, signal_event)
+            IntervalTimer::new(0, Timeline::Monotonic, TimerWakeup::Regular, signal_event)
                 .expect("Failed to create itimer_real");
         TimerTableMutableState {
             itimer_real,
