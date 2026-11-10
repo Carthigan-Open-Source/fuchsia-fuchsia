@@ -2,12 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-fuchsia_unittest_package("blob-metadata-tests") {
-  deps = [ ":blob_metadata_test" ]
-}
-
 group("tests") {
   testonly = true
   deps = [ ":blob-metadata-tests" ]
@@ -58,4 +52,10 @@ rustc_library("blob_metadata") {
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:zerocopy",
   ]
+}
+
+fuchsia_unittest_package("blob-metadata-tests") {
+  package_name = "blob-metadata-tests-gn"
+  component_name = "blob-metadata-tests"
+  deps = [ ":blob_metadata_test" ]
 }
