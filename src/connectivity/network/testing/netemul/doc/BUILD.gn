@@ -11,10 +11,7 @@ group("tests") {
 
 fuchsia_test_component("example-sandbox-test") {
   manifest = "sandbox-test/meta/sandbox-test.cml"
-  deps = [
-    "sandbox-test",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ "sandbox-test" ]
 }
 
 fuchsia_test_component("client-component") {
@@ -45,6 +42,7 @@ fuchsia_test_package("netemul-example-tests") {
   subpackages = [
     "//src/connectivity/network/netstack3:package-debug",
     "//src/connectivity/network/testing/netemul/configurable-netstack",
+    "//src/connectivity/network/testing/netemul/service:package",
     "//src/connectivity/network/testing/netemul/sync-manager",
   ]
 }

@@ -78,10 +78,7 @@ fuchsia_package("package") {
 
 fuchsia_test_component("dhcp-client-test") {
   manifest = "meta/dhcp-client-test.cml"
-  deps = [
-    ":dhcp_client_test",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ ":dhcp_client_test" ]
 }
 
 fuchsia_test_with_expectations_package("dhcp-client-tests") {
@@ -91,6 +88,7 @@ fuchsia_test_with_expectations_package("dhcp-client-tests") {
   subpackages = [
     ":package",
     "//src/connectivity/network/netstack3:package-debug",
+    "//src/connectivity/network/testing/netemul/service:package",
   ]
 }
 
@@ -101,6 +99,7 @@ fuchsia_test_with_expectations_package("dhcp-client-tests-with-error-logs") {
   subpackages = [
     ":package",
     "//src/connectivity/network/netstack3:package-debug",
+    "//src/connectivity/network/testing/netemul/service:package",
   ]
   test_specs = {
     log_settings = {

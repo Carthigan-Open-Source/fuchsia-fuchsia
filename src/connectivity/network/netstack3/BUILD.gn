@@ -397,17 +397,13 @@ fuchsia_package("package-conformance") {
 }
 
 fuchsia_unittest_package("netstack3-bin_test") {
-  deps = [
-    ":bin_test",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ ":bin_test" ]
+  subpackages = [ "//src/connectivity/network/testing/netemul/service:package" ]
 }
 
 fuchsia_unittest_package("netstack3-bin-instrumented_test") {
-  deps = [
-    ":bin-instrumented_test",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ ":bin-instrumented_test" ]
+  subpackages = [ "//src/connectivity/network/testing/netemul/service:package" ]
 }
 
 group("benchmarks") {

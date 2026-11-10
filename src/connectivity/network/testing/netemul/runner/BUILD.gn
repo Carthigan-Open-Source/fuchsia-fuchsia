@@ -53,10 +53,7 @@ fuchsia_component("component") {
   testonly = true
   component_name = "netemul-test-runner"
   manifest = "meta/netemul-test-runner.cml"
-  deps = [
-    ":bin",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ ":bin" ]
   visibility = [ ":*" ]
 }
 
@@ -70,13 +67,12 @@ fuchsia_package("package") {
   ]
   package_name = "netemul-test-runner"
   deps = [ ":component" ]
+  subpackages = [ "//src/connectivity/network/testing/netemul/service:package" ]
 }
 
 fuchsia_unittest_package("netemul-runner-unit-tests") {
-  deps = [
-    ":bin_test",
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
+  deps = [ ":bin_test" ]
+  subpackages = [ "//src/connectivity/network/testing/netemul/service:package" ]
 }
 
 group("tests") {

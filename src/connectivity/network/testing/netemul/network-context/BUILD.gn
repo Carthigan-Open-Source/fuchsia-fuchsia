@@ -24,10 +24,14 @@ fuchsia_component("network-context") {
   testonly = true
   manifest = "meta/network-context.cml"
   deps = [ ":bin" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/network/testing/netemul/service:*",
-  ]
+  visibility = [ ":*" ]
+}
+
+fuchsia_package("package") {
+  testonly = true
+  package_name = "network-context"
+  visibility = [ "//src/connectivity/network/testing/netemul/service:*" ]
+  deps = [ ":network-context" ]
 }
 
 fuchsia_component("network-test") {

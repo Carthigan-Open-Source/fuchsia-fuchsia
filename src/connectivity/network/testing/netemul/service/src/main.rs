@@ -48,6 +48,7 @@ const DEVFS_PATH: &str = "/dev";
 const DEVFS_CAPABILITY: &str = "dev-topological";
 const CUSTOM_ARTIFACTS_PATH: &str = "/custom_artifacts";
 const CUSTOM_ARTIFACTS_CAPABILITY: &str = "custom_artifacts";
+const PARENT_PKG_PATH: &str = "/parent_pkg";
 const HWNETWORK_SERVICE_MEMBER_NAME: &str = "device";
 const DEVICE_TOPOLOGY_MEMBER_NAME: &str = "device_topology";
 
@@ -185,6 +186,7 @@ async fn create_realm_instance(
     devfs_proxy: fio::DirectoryProxy,
     hwnetwork_service_proxy: fio::DirectoryProxy,
     custom_artifacts_proxy: fio::DirectoryProxy,
+    pkg_dir_path: &str,
 ) -> Result<(RealmInstance, ExposedProtocols), CreateRealmError> {
     // Keep track of dependencies between child components in the test realm in order to create the
     // relevant routes at the end. RealmBuilder doesn't allow creating routes between components if
@@ -197,10 +199,16 @@ async fn create_realm_instance(
 
     let realm_name =
         name.map(|name| format!("{}-{}", prefix, name)).unwrap_or_else(|| prefix.to_string());
+    let pkg_dir_proxy = fuchsia_fs::directory::open_in_namespace(
+        pkg_dir_path,
+        fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+    )
+    .map_err(fcomponent::error::Error::FailedToOpenPkgDir)?;
     let builder = RealmBuilder::with_params(
         RealmBuilderParams::new()
             .in_collection(REALM_COLLECTION_NAME.to_string())
-            .realm_name(realm_name.clone()),
+            .realm_name(realm_name.clone())
+            .with_pkg_dir_proxy(pkg_dir_proxy),
     )
     .await?;
     let custom_artifacts_clone = Clone::clone(&custom_artifacts_proxy);
@@ -1360,6 +1368,7 @@ async fn open_or_create_dir(
 async fn handle_sandbox(
     stream: SandboxRequestStream,
     sandbox_name: impl std::fmt::Display,
+    pkg_dir_path: &str,
 ) -> Result {
     let (tx, rx) = mpsc::channel(1);
     let realm_index = AtomicU64::new(0);
@@ -1406,6 +1415,7 @@ async fn handle_sandbox(
                             devfs_proxy,
                             hwnetwork_service_proxy,
                             custom_artifacts,
+                            pkg_dir_path,
                         )
                         .await
                         {
@@ -1465,7 +1475,7 @@ async fn main() -> Result {
     let sandbox_index = AtomicU64::new(0);
     fs.for_each_concurrent(None, |stream| async {
         let index = sandbox_index.fetch_add(1, Ordering::SeqCst);
-        handle_sandbox(stream, index)
+        handle_sandbox(stream, index, PARENT_PKG_PATH)
             .await
             .unwrap_or_else(|e| error!("error handling SandboxRequestStream: {:?}", e))
     })
@@ -1488,6 +1498,8 @@ mod tests {
     use std::convert::TryFrom as _;
     use test_case::test_case;
 
+    const TEST_PKG_PATH: &str = "/pkg";
+
     // We can't just use a counter for the sandbox identifier, as we do in `main`, because tests
     // each run in separate processes, but use the same backing collection of components created
     // through `RealmBuilder`. If we used a counter, it wouldn't be shared across processes, and
@@ -1498,7 +1510,7 @@ mod tests {
         let (sandbox_proxy, stream) =
             fidl::endpoints::create_proxy_and_stream::<fnetemul::SandboxMarker>();
         (sandbox_proxy, async move {
-            handle_sandbox(stream, sandbox_name).await.expect("handle_sandbox error")
+            handle_sandbox(stream, sandbox_name, TEST_PKG_PATH).await.expect("handle_sandbox error")
         })
     }
 

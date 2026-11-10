@@ -119,14 +119,14 @@ tests = [
 common_package_deps = [
   # Expectation comparer used by all tests.
   "//src/lib/testing/expectation:expectation_comparer",
-
-  # netemul-sandbox is used to create hermetic test realms.
-  "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
 ]
 
 common_subpackages = [
   # Netstack3 is commonly under test.
   "//src/connectivity/network/netstack3:package-for-tests",
+
+  # netemul-sandbox is used to create hermetic test realms.
+  "//src/connectivity/network/testing/netemul/service:package",
 ]
 
 non_log_less_subpackages =

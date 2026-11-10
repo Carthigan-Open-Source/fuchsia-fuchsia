@@ -47,7 +47,6 @@ rustc_binary("tun_socket_benchmarks") {
 
 common_deps = [
   ":tun_socket_benchmarks",
-  "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
   "//src/sys/stash:stash_secure_v2",
 ]
 
@@ -69,6 +68,7 @@ fuchsia_test_package("tun-socket-benchmarks-tests-netstack3") {
   ]
   subpackages = [
     "//src/connectivity/network/netstack3:package-for-tests",
+    "//src/connectivity/network/testing/netemul/service:package",
     "//src/connectivity/network/tun/network-tun",
   ]
 }

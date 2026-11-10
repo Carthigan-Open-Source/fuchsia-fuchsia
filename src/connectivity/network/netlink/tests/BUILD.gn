@@ -63,13 +63,12 @@ fuchsia_sharded_test_package("netlink-integration-tests") {
       shard_part_regex = "([^::]+)(?:::.*)?"
     },
   ]
-  deps = [
-    # netemul-sandbox is used to create hermetic test realms.
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
   subpackages = [
     # Netstack3 is under test.
     "//src/connectivity/network/netstack3:package-debug",
+
+    # netemul-sandbox is used to create hermetic test realms.
+    "//src/connectivity/network/testing/netemul/service:package",
   ]
 }
 

@@ -51,9 +51,6 @@ fuchsia_test_component("netsvc-integration-test") {
     ":bin",
     "//src/bringup/bin/device-name-provider:component",
     "//src/bringup/bin/netsvc:test-component",
-
-    # netemul-sandbox-v2 is used to create hermetic test realms.
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
   ]
 }
 
@@ -63,7 +60,10 @@ fuchsia_test_with_expectations_package("integration") {
   expectations = "expects/netsvc-integration-test.json5"
 
   # We inject a network stack to be able to communicate with netsvc.
-  subpackages = [ "//src/connectivity/network/netstack3:package-debug" ]
+  subpackages = [
+    "//src/connectivity/network/netstack3:package-debug",
+    "//src/connectivity/network/testing/netemul/service:package",
+  ]
 
   if (current_cpu == "riscv64") {
     expectations = "expects/netsvc-integration-test-riscv.json5"

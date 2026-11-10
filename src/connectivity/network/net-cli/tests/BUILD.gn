@@ -56,13 +56,12 @@ fuchsia_test_component("net-cli-integration-test") {
 
 fuchsia_test_package("net-cli-integration-tests") {
   test_components = [ ":net-cli-integration-test" ]
-  deps = [
-    # netemul-sandbox is used to create hermetic test realms.
-    "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-  ]
   subpackages = [
     # `package-debug` corresponds to a Netstack3 instance configured by netemul.
     "//src/connectivity/network/netstack3:package-debug",
+
+    # netemul-sandbox is used to create hermetic test realms.
+    "//src/connectivity/network/testing/netemul/service:package",
     "//src/connectivity/network/testing/network-test-realm/service:network-test-realm",
   ]
 }

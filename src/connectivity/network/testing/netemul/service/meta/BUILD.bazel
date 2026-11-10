@@ -7,8 +7,16 @@ load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 package(default_applicable_licenses = ["//:license"])
 
 cml_shard(
+    name = "collection.shard",
+    shard = "collection.shard.cml",
+)
+
+cml_shard(
     name = "client.shard",
-    includes = ["//sdk/lib/syslog:client.shard"],
+    includes = [
+        ":collection.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
     shard = "client.shard.cml",
     visibility = ["//src/connectivity/network/testing/netemul/rust:__pkg__"],
 )

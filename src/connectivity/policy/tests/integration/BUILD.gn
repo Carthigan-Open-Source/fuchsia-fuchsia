@@ -30,9 +30,6 @@ foreach(test, tests) {
 }
 
 package_deps_for_tests = [
-  # netemul-sandbox is used to create hermetic test realms.
-  "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
-
   # stash_secure is used by dhcpd and netstack.
   "//src/sys/stash:stash_secure_v2",
 
@@ -56,6 +53,9 @@ subpackages_for_tests = [
   # Netstack3 is under test.
   "//src/connectivity/network/netstack3:package-debug",
   "//src/connectivity/network/netstack3:package-for-tests",
+
+  # netemul-sandbox is used to create hermetic test realms.
+  "//src/connectivity/network/testing/netemul/service:package",
 
   # netcfg integration with netstack is tested.
   "//src/connectivity/policy/netcfg:package-for-tests",
