@@ -391,11 +391,14 @@ fn process_offer_driver_config(
     Ok(())
 }
 
+/// The key of `service_to_metadata_id` is the name of a service of an offer and the value is the
+/// ID of the metadata that the service's constraints are mapped into.
 fn process_service_offer(
     offer: &DmlOffer,
     to_name: &str,
     devices: &[fbdc::Device],
     iommu_map: &IommuMap,
+    service_to_metadata_id: &HashMap<String, String>,
     auto_incrementer: &mut crate::workarounds::AutoIncrementer,
     aggregates_list: &mut Vec<((String, String), Vec<LocalResourceEntry>)>,
 ) -> Result<(), anyhow::Error> {
@@ -417,11 +420,19 @@ fn process_service_offer(
     resolve_interrupt_controllers(&mut constraint_val, devices)?;
     resolve_bti_iommus(&mut constraint_val, iommu_map)?;
 
-    let global_id = compute_global_id(&provider, to_name, offer.name.as_deref().unwrap_or(""));
-    if let Some(obj) = constraint_val.as_object_mut()
-        && !obj.contains_key("id")
-    {
-        obj.insert("id".to_string(), Value::Number(global_id.into()));
+    if let Some(obj) = constraint_val.as_object_mut() {
+        let id_is_mappable = service_to_metadata_id.contains_key(service_name.as_str());
+
+        // Only add an "id" constraint if we are able to map the ID to the service's metadata.
+        //
+        // If the ID is not mappable, that means the driver providing the service never receives
+        // the ID (i.e. never reads the ID from its metadata) and can't create a `fuchsia.ID`
+        // property for its child nodes that the "id" constraint binds to.
+        if !obj.contains_key("id") && id_is_mappable {
+            let global_id =
+                compute_global_id(&provider, to_name, offer.name.as_deref().unwrap_or(""));
+            obj.insert("id".to_string(), Value::Number(global_id.into()));
+        }
     }
 
     let entry = LocalResourceEntry {
@@ -714,6 +725,15 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
 
     let (iommus, iommu_map) = process_iommus(&board_dml.iommus)?;
 
+    // Key is the service name. Value is the name of the field in the service's metadata that
+    // stores the `fuchsia.ID` value.
+    let mut service_to_metadata_id = HashMap::new();
+    for mapping in &board_dml.metadata_mappings {
+        for agg in &mapping.aggregations {
+            service_to_metadata_id.insert(agg.service.clone(), mapping.metadata_id.clone());
+        }
+    }
+
     // Process offers
     for offer in &board_dml.offer {
         if offer.service.as_deref() == Some("fuchsia.hardware.interrupt.ControllerRegistryService")
@@ -728,6 +748,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
             &to_name,
             &devices,
             &iommu_map,
+            &service_to_metadata_id,
             &mut auto_incrementer,
             &mut aggregates_list,
         )?;
@@ -766,13 +787,6 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     }
 
     // 4. Serialize aggregated metadata to FIDL and attach to provider devices
-    let mut service_to_metadata_id = std::collections::HashMap::new();
-    for mapping in &board_dml.metadata_mappings {
-        for agg in &mapping.aggregations {
-            service_to_metadata_id.insert(agg.service.clone(), mapping.metadata_id.clone());
-        }
-    }
-
     let mut metadata_map = BTreeMap::<(String, String), Vec<LocalResourceEntry>>::new();
     for ((provider, service), resources) in &aggregates_list {
         if service == "fuchsia.hardware.platform.device.Service" {
@@ -2262,10 +2276,7 @@ mod tests {
             resources[0].constraint.as_ref().unwrap().entries.as_ref().unwrap();
         let name_entry = constraint_entries.iter().find(|e| e.key == "name").unwrap();
         assert_eq!(name_entry.value, fdr::DictionaryValue::Str("regulator_1".to_string()));
-
-        let expected_id = compute_global_id("pmic_node", "dpu_node", "test-vreg") as i64;
-        let id_entry = constraint_entries.iter().find(|e| e.key == "id").unwrap();
-        assert_eq!(id_entry.value, fdr::DictionaryValue::Int64(expected_id));
+        assert!(constraint_entries.iter().find(|e| e.key == "id").is_none());
 
         // Clean up
         let _ = fs::remove_dir_all(&temp_dir);
@@ -2302,6 +2313,17 @@ mod tests {
                             "pin": 51,
                             "name": "test-pin"
                         }
+                    }
+                ],
+                "metadata_mappings": [
+                    {
+                        "metadata_id": "fuchsia.hardware.pinimpl.Metadata",
+                        "aggregations": [
+                            {
+                                "service": "fuchsia.hardware.gpio.Service",
+                                "field": "pins"
+                            }
+                        ]
                     }
                 ]
             }"##,
