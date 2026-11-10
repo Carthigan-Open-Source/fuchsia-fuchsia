@@ -1,11 +1,11 @@
-// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
     children: [
         {
             name: "process_resolver",
-            url: "fuchsia-pkg://fuchsia.com/process-resolver#meta/process_resolver.cm",
+            url: "fuchsia-boot:///process-resolver#meta/process_resolver.cm",
         },
     ],
     offer: [
@@ -16,12 +16,12 @@
         },
         {
             dictionary: "diagnostics",
-            from: "parent",
+            from: "self",
             to: "#process_resolver",
         },
         {
             protocol: "fuchsia.pkg.PackageResolver-base",
-            from: "parent",
+            from: "#pkg-cache",
             as: "fuchsia.pkg.PackageResolver-pkg",
             to: "#process_resolver",
         },

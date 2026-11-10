@@ -80,7 +80,6 @@ mdns
 pkg-resolver
 ?pkg-shell-commands
 ?pkgctl
-process-resolver
 ?radar-proxy-with-injector
 ?radar-proxy-without-injector
 ?reachability

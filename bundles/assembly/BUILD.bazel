@@ -1841,15 +1841,17 @@ assembly_input_bundle(
         }
         for bin in sbase_binaries
     ],
-    core_shards = [
-        # The process_resolver core shard (either the base-resolver or
+    bootstrap_shards = [
+        # The process_resolver bootstrap shard (either the base-resolver or
         # full-resolver variant) should only be present in
         # the `core_realm_development_access` AIB, but it's required
         # here to avoid a userdebug and eng variant of that AIB.
         #
         # eng uses the full-resolver, as opposed to the base-resolver,
         # to support ephemeral resolution of shell packages.
-        "//src/sys/process-resolver:meta/process_resolver.full-resolver.core_shard.cml",
+        "//src/sys/process-resolver:meta/process_resolver.full-resolver.bootstrap_shard.cml",
+    ],
+    core_shards = [
         "//src/sys/core:meta/core-env-full-resolver.core_shard.cml",
         "//src/sys/core:meta/unrestricted-storage.core_shard.cml",
         "//src/sys/tools/debug-dash-launcher:meta/debug_dash_launcher.core_shard.cml",
@@ -1894,19 +1896,20 @@ assembly_input_bundle(
         "utility::user",
         "utility::userdebug",
     ],
-    core_shards = [
-        # user and userdebug only have the base resolver, not the full
-        # resolver.
-        "//src/sys/core:meta/core-env-base-resolver.core_shard.cml",
-
-        # The process_resolver core shard (either the base-resolver or
+    bootstrap_shards = [
+        # The process_resolver bootstrap shard (either the base-resolver or
         # full-resolver variant) should only be present in
         # the `core_realm_development_access` AIB, but it's required
         # here to avoid a userdebug and eng variant of that AIB.
         #
         # user and userdebug only have the base-resolver, not the
         # full-resolver.
-        "//src/sys/process-resolver:meta/process_resolver.base-resolver.core_shard.cml",
+        "//src/sys/process-resolver:meta/process_resolver.base-resolver.bootstrap_shard.cml",
+    ],
+    core_shards = [
+        # user and userdebug only have the base resolver, not the full
+        # resolver.
+        "//src/sys/core:meta/core-env-base-resolver.core_shard.cml",
 
         # user and userdebug restrict access to the Storage capability
         # to registered component ids.
@@ -1946,12 +1949,14 @@ assembly_input_bundle(
         "standard::userdebug",
         "standard::eng",
     ],
+    bootfs_packages = [
+        # Process resolver enables cli commands to be resolved to components.
+        "//bundles/assembly/bazel_inputs/src/sys/process-resolver",
+    ],
     base_packages = [
         # SSH is necessary for remote access for development
         "//bundles/assembly/bazel_inputs/src/developer/sshd-host",
         "//bundles/assembly/bazel_inputs/third_party/openssh-portable:scp-shell-pkg",
-        # Process resolver enables cli commands to be resolved to components.
-        "//bundles/assembly/bazel_inputs/src/sys/process-resolver",
         # ffx's remote-control (remote access) components:
         "//bundles/assembly/bazel_inputs/src/developer/remote-control:remote-control-package",
         # The developer snapshot tool.
@@ -2058,7 +2063,6 @@ assembly_input_bundle(
         "//src/sys/tools/debug-dash-launcher:meta/debug_dash_launcher.bootstrap_shard.cml",
     ],
     root_shards = [
-        "//src/sys/process-resolver:meta/process_resolver.root_shard.cml",
         "//src/sys/tools/debug-dash-launcher:meta/debug_dash_launcher.root_shard.cml",
     ],
 )

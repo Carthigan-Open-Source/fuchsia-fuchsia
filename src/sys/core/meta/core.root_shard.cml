@@ -329,6 +329,7 @@
                 "fuchsia.power.profile.Watcher",
                 "fuchsia.power.systemmode.ClientConfigurator",
                 "fuchsia.power.systemmode.Requester",
+                "fuchsia.process.Resolver",
                 "fuchsia.scheduler.deprecated.ProfileProvider",
                 "fuchsia.scheduler.RoleManager",
                 "fuchsia.storage.mapping.FileMapper",
@@ -571,7 +572,6 @@
             protocol: [
                 "fuchsia.pkg.Authority",
                 "fuchsia.pkg.http.Client",
-                "fuchsia.process.Resolver",
             ],
             from: "#core",
             to: "#bootstrap",

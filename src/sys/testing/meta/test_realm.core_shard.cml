@@ -717,9 +717,8 @@
         // Required by ctf tests
         {
             protocol: "fuchsia.process.Resolver",
-            from: "#process_resolver",
+            from: "parent",
             to: "#testing",
-            source_availability: "unknown",
         },
         {
             protocol: [

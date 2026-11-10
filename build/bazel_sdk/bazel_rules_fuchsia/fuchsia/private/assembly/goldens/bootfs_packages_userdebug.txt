@@ -46,7 +46,7 @@ pkg-cache
 platform-bus
 ?power
 power-manager
-?process-resolver
+process-resolver
 ?ptysvc
 ?pwm
 ?realtek-8211f
