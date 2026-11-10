@@ -14,9 +14,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import unittest.mock
-from typing import Any, Callable, Dict, List, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import local_workflow
 import perfcompare
@@ -902,13 +903,18 @@ class LocalWorkflowTest(TempDirTestCase):
     def _make_bb_cas_fake(
         mapping: Dict[Tuple[str, ...], Behavior]
     ) -> Callable[[List[str]], subprocess.CompletedProcess]:
+        lock = threading.Lock()
+
         def side_effect(
             cmd: List[str], **kwargs: Any
         ) -> subprocess.CompletedProcess:
             for patterns, behavior in mapping.items():
                 if all(p in cmd for p in patterns):
                     if callable(behavior):
-                        return behavior(cmd)
+                        # The code under test runs `cas` commands from
+                        # multiple threads.
+                        with lock:
+                            return behavior(cmd)
                     elif isinstance(behavior, Exception):
                         raise behavior
                     elif isinstance(behavior, str):
@@ -923,6 +929,72 @@ class LocalWorkflowTest(TempDirTestCase):
 
         return side_effect
 
+    @staticmethod
+    def _build_info(
+        properties: Optional[Dict[str, Any]] = None,
+        steps: Optional[List[Any]] = None,
+    ) -> str:
+        """Returns `bb get -fields output.properties,steps -json` output."""
+        return json.dumps(
+            {"output": {"properties": properties or {}}, "steps": steps or []}
+        )
+
+    @staticmethod
+    def _task_step(instance: str, digest: str) -> Dict[str, str]:
+        """Returns a build step that links to a task's CAS outputs."""
+        return {
+            "summaryMarkdown": (
+                "* [task outputs](https://cas-viewer.appspot.com/"
+                f"{instance}/blobs/{digest}/tree)"
+            )
+        }
+
+    @staticmethod
+    def _make_cas_tree_fake(
+        trees: Dict[str, Dict[str, str]]
+    ) -> Callable[[List[str]], subprocess.CompletedProcess]:
+        """Fakes `cas tree`, given {root digest: {path: file digest}}."""
+
+        def handler(cmd: List[str]) -> subprocess.CompletedProcess:
+            digest = cmd[cmd.index("-digest") + 1]
+            files = {
+                path: {"digest": file_digest, "size": 1}
+                for path, file_digest in trees[digest].items()
+            }
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"digest": digest, "files": files})
+            )
+
+        return handler
+
+    @staticmethod
+    def _make_cas_file_download_fake() -> (
+        Callable[[List[str]], subprocess.CompletedProcess]
+    ):
+        """Fakes `cas download -file` by writing '<instance>:<digest>'."""
+
+        def handler(cmd: List[str]) -> subprocess.CompletedProcess:
+            instance = cmd[cmd.index("-cas-instance") + 1]
+            digest = cmd[cmd.index("-digest") + 1]
+            dest = cmd[cmd.index("-file") + 1]
+            with open(dest, "w") as f:
+                f.write(f"{instance}:{digest}")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        return handler
+
+    @staticmethod
+    def _read_dir_tree(root_dir: str) -> Dict[str, str]:
+        """Returns {relative_path: file_contents} for all files under root_dir."""
+        files = {}
+        for dirpath, _, filenames in os.walk(root_dir):
+            for filename in filenames:
+                full_path = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(full_path, root_dir)
+                with open(full_path) as f:
+                    files[rel_path] = f.read()
+        return files
+
     def test_download_metrics(self):
         # Use unittest.TestCase.subTest rather than third_party/parameterized
         # so perfcompare_test.py remains runnable directly via python3 (e.g.
@@ -936,17 +1008,13 @@ class LocalWorkflowTest(TempDirTestCase):
                 mock_run.side_effect = self._make_bb_cas_fake(
                     {
                         ("auth-info",): "auth ok",
-                        ("get", "-p"): json.dumps(
+                        ("get", "-fields"): self._build_info(
                             {
-                                "output": {
-                                    "properties": {
-                                        "cas_instance": "chromium_swarm",
-                                        "perf_dataset_digest": "123abc/82",
-                                    }
-                                }
+                                "cas_instance": "chromium_swarm",
+                                "perf_dataset_digest": "123abc/82",
                             }
                         ),
-                        ("download",): self._make_cas_download_fake(
+                        ("download", "-dir"): self._make_cas_download_fake(
                             '{"metric": 1.0}'
                         ),
                     }
@@ -958,11 +1026,10 @@ class LocalWorkflowTest(TempDirTestCase):
                     ["download_metrics", build_id, out_dir], stdout
                 )
 
-                expected_file = os.path.join(out_dir, "metrics.json")
-                self.assertTrue(os.path.exists(expected_file))
-                with open(expected_file) as f:
-                    self.assertEqual(f.read(), '{"metric": 1.0}')
-
+                self.assertEqual(
+                    self._read_dir_tree(out_dir),
+                    {"metrics.json": '{"metric": 1.0}'},
+                )
                 output = stdout.getvalue()
                 self.assertIn("Fetching build info for 1000 using bb", output)
                 self.assertIn("Downloading from cas to", output)
@@ -984,17 +1051,15 @@ class LocalWorkflowTest(TempDirTestCase):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
-                ("get", "-p"): json.dumps(
+                ("get", "-fields"): self._build_info(
                     {
-                        "output": {
-                            "properties": {
-                                "cas_instance": "chromium_swarm",
-                                "perfcompare_dataset_digest": "123abc/82",
-                            }
-                        }
+                        "cas_instance": "chromium_swarm",
+                        "perfcompare_dataset_digest": "123abc/82",
                     }
                 ),
-                ("download",): self._make_cas_download_fake('{"metric": 1.0}'),
+                ("download", "-dir"): self._make_cas_download_fake(
+                    '{"metric": 1.0}'
+                ),
             }
         )
 
@@ -1002,41 +1067,40 @@ class LocalWorkflowTest(TempDirTestCase):
         stdout = io.StringIO()
         perfcompare.Main(["download_metrics", "1000", out_dir], stdout)
 
-        expected_file = os.path.join(out_dir, "metrics.json")
-        self.assertTrue(os.path.exists(expected_file))
-        with open(expected_file) as f:
-            self.assertEqual(f.read(), '{"metric": 1.0}')
-
+        self.assertEqual(
+            self._read_dir_tree(out_dir), {"metrics.json": '{"metric": 1.0}'}
+        )
         output = stdout.getvalue()
         self.assertIn("Fetching build info for 1000 using bb", output)
         self.assertIn("Downloading from cas to", output)
 
     @unittest.mock.patch("subprocess.run")
     def test_download_metrics_missing_properties(self, mock_run):
+        # A dataset digest without a cas_instance should fail rather than
+        # guess an instance.
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
-                ("get", "-p"): json.dumps(
-                    {
-                        "output": {
-                            "properties": {"cas_instance": "chromium_swarm"}
-                        }
-                    }
+                ("get", "-fields"): self._build_info(
+                    {"perf_dataset_digest": "123abc/82"}
                 ),
             }
         )
 
-        with self.assertRaises(KeyError):
+        with self.assertRaises(RuntimeError) as cm:
             perfcompare.Main(
                 ["download_metrics", "1000", self.MakeTempDir()], io.StringIO()
             )
+        self.assertIn("Download failed for build 1000", str(cm.exception))
+        self.assertIsInstance(cm.exception.__cause__, KeyError)
+        self.assertIn("cas_instance", str(cm.exception.__cause__))
 
     @unittest.mock.patch("subprocess.run")
     def test_download_metrics_bb_get_fails(self, mock_run):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
-                ("get", "-p"): subprocess.CalledProcessError(
+                ("get", "-fields"): subprocess.CalledProcessError(
                     1, ["bb", "get"], stderr="bb error"
                 ),
             }
@@ -1053,14 +1117,10 @@ class LocalWorkflowTest(TempDirTestCase):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
-                ("get", "-p"): json.dumps(
+                ("get", "-fields"): self._build_info(
                     {
-                        "output": {
-                            "properties": {
-                                "cas_instance": "chromium_swarm",
-                                "perf_dataset_digest": "123abc/82",
-                            }
-                        }
+                        "cas_instance": "chromium_swarm",
+                        "perf_dataset_digest": "123abc/82",
                     }
                 ),
                 ("download",): subprocess.CalledProcessError(
@@ -1077,19 +1137,258 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("Download failed for build 1000", str(cm.exception))
 
     @unittest.mock.patch("subprocess.run")
+    def test_download_metrics_fallback_success(self, mock_run):
+        # Set up a build with no perf_dataset_digest, a failed test in
+        # output.properties, and three test task CAS trees in the build steps.
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get", "-fields"): self._build_info(
+                    {
+                        "failed_test_names": [
+                            "fuchsia-pkg://fuchsia.com/failing#meta/failing.cm"
+                        ]
+                    },
+                    [
+                        {"name": "no summary"},
+                        self._task_step("projects/p1/instances/i1", "aaaa/1"),
+                        self._task_step("projects/p1/instances/i1", "bbbb/2"),
+                        # A repeated link to the first task must not produce a
+                        # second boot directory.
+                        self._task_step("projects/p1/instances/i1", "aaaa/1"),
+                        self._task_step("projects/p2/instances/i2", "cccc/3"),
+                    ],
+                ),
+                ("tree",): self._make_cas_tree_fake(
+                    {
+                        "aaaa/1": {
+                            "out/test1/0/a2.fuchsiaperf.json": "a2/10",
+                            "out/test1/0/a1.fuchsiaperf.json": "a1/10",
+                            "out/test1/0/trace.fxt": "a3/1000000000",
+                            "out/summary.json": "a4/10",
+                            # Results from the failed test are excluded.
+                            # testrunner removes colons from the test name
+                            # and then URL-escapes it to name the directory.
+                            "out/fuchsia-pkg%2F%2Ffuchsia.com%2Ffailing%23meta%2Ffailing.cm/0/a5.fuchsiaperf.json": "a5/10",
+                        },
+                        # A task without perf results is skipped so that
+                        # boot directories are numbered contiguously.
+                        "bbbb/2": {"out/test2/0/log.txt": "b1/10"},
+                        "cccc/3": {"out/test3/0/c1.fuchsiaperf.json": "c1/10"},
+                    }
+                ),
+                ("download", "-file"): self._make_cas_file_download_fake(),
+            }
+        )
+
+        out_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(["download_metrics", "1000", out_dir], stdout)
+
+        # Check that only *.fuchsiaperf.json files from passing tests were
+        # downloaded, with the "out/" prefix stripped and grouped into
+        # bootNNNNNN directories.
+        self.assertEqual(
+            self._read_dir_tree(out_dir),
+            {
+                os.path.join(
+                    "by_boot", "boot000000", "test1", "0", "a1.fuchsiaperf.json"
+                ): "projects/p1/instances/i1:a1/10",
+                os.path.join(
+                    "by_boot", "boot000000", "test1", "0", "a2.fuchsiaperf.json"
+                ): "projects/p1/instances/i1:a2/10",
+                os.path.join(
+                    "by_boot", "boot000001", "test3", "0", "c1.fuchsiaperf.json"
+                ): "projects/p2/instances/i2:c1/10",
+            },
+        )
+        output = stdout.getvalue()
+        self.assertIn(
+            "Excluding results from failed tests:\n"
+            "  fuchsia-pkg://fuchsia.com/failing#meta/failing.cm\n",
+            output,
+        )
+
+    @unittest.mock.patch("subprocess.run")
+    def test_download_metrics_fallback_no_task_outputs(self, mock_run):
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get", "-fields"): self._build_info(
+                    steps=[{"summaryMarkdown": "No CAS viewer URLs here"}]
+                ),
+            }
+        )
+
+        with self.assertRaises(RuntimeError) as cm:
+            perfcompare.Main(
+                ["download_metrics", "1000", self.MakeTempDir()], io.StringIO()
+            )
+        self.assertIn("Download failed for build 1000", str(cm.exception))
+        self.assertIn(
+            "No task outputs found in build steps for 1000",
+            str(cm.exception.__cause__),
+        )
+
+    @unittest.mock.patch("subprocess.run")
+    def test_download_metrics_fallback_no_perf_results(self, mock_run):
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get", "-fields"): self._build_info(
+                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
+                ),
+                ("tree",): self._make_cas_tree_fake(
+                    {"aaaa/1": {"out/log.txt": "a1/10"}}
+                ),
+            }
+        )
+
+        out_dir = self.MakeTempDir()
+        with self.assertRaises(RuntimeError) as cm:
+            perfcompare.Main(
+                ["download_metrics", "1000", out_dir], io.StringIO()
+            )
+        self.assertIn(
+            "No .fuchsiaperf.json files found in task outputs for build 1000",
+            str(cm.exception.__cause__),
+        )
+        self.assertEqual(os.listdir(out_dir), [])
+
+    @unittest.mock.patch("subprocess.run")
+    def test_download_metrics_fallback_by_boot_already_exists(self, mock_run):
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get", "-fields"): self._build_info(
+                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
+                ),
+            }
+        )
+
+        out_dir = self.MakeTempDir()
+        old_file = os.path.join(out_dir, "by_boot", "boot000000", "old.txt")
+        os.makedirs(os.path.dirname(old_file))
+        with open(old_file, "w") as f:
+            f.write("old data")
+
+        with self.assertRaises(RuntimeError) as cm:
+            perfcompare.Main(
+                ["download_metrics", "1000", out_dir], io.StringIO()
+            )
+        self.assertIn("already exists", str(cm.exception.__cause__))
+        # Check that the existing directory was left untouched.
+        self.assertEqual(
+            self._read_dir_tree(out_dir),
+            {os.path.join("by_boot", "boot000000", "old.txt"): "old data"},
+        )
+
+    @unittest.mock.patch("subprocess.run")
+    def test_download_metrics_fallback_cas_download_fails(self, mock_run):
+        def failing_download(cmd: List[str]) -> subprocess.CompletedProcess:
+            dest = cmd[cmd.index("-file") + 1]
+            if cmd[cmd.index("-digest") + 1] == "a2/10":
+                raise subprocess.CalledProcessError(1, cmd)
+            with open(dest, "w") as f:
+                f.write("partial")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get", "-fields"): self._build_info(
+                    steps=[self._task_step("projects/p/instances/i", "aaaa/1")]
+                ),
+                ("tree",): self._make_cas_tree_fake(
+                    {
+                        "aaaa/1": {
+                            "out/a1.fuchsiaperf.json": "a1/10",
+                            "out/a2.fuchsiaperf.json": "a2/10",
+                        }
+                    }
+                ),
+                ("download", "-file"): failing_download,
+            }
+        )
+
+        out_dir = self.MakeTempDir()
+        with self.assertRaises(RuntimeError) as cm:
+            perfcompare.Main(
+                ["download_metrics", "1000", out_dir], io.StringIO()
+            )
+        self.assertIn("Download failed for build 1000", str(cm.exception))
+        # Check that neither a partial by_boot directory nor the staging
+        # directory is left behind.
+        self.assertEqual(os.listdir(out_dir), [])
+
+    def test_extract_task_outputs_from_steps(self):
+        steps = [
+            {"summaryMarkdown": "No url here"},
+            {"otherField": "No summaryMarkdown"},
+            {
+                "summaryMarkdown": (
+                    "* [task outputs](https://cas-viewer.appspot.com/projects/p2/instances/i2/blobs/5678/20/tree)\n"
+                    "* [task outputs](https://cas-viewer.api.luci.app/projects/p1/instances/i1/blobs/ABCD12/10/tree)"
+                )
+            },
+            {
+                # The same task, linked from a different host.
+                "summaryMarkdown": (
+                    "* [task outputs](https://cas-viewer.api.luci.app/projects/p1/instances/i1/blobs/ABCD12/10/tree)"
+                )
+            },
+            {
+                # The same digest in a different instance is kept.
+                "summaryMarkdown": (
+                    "* [task outputs](https://cas-viewer.appspot.com/projects/p2/instances/i2/blobs/ABCD12/10/tree)"
+                )
+            },
+            {
+                # Links to other CAS uploads, such as the aggregated perf
+                # dataset, are ignored.
+                "summaryMarkdown": (
+                    "* [CAS UI](https://cas-viewer.appspot.com/projects/p3/instances/i3/blobs/EEEE/82/tree)\n"
+                    "* [task cas outputs: shard](https://cas-viewer.appspot.com/projects/p3/instances/i3/blobs/FFFF/10/tree)"
+                )
+            },
+        ]
+        self.assertEqual(
+            local_workflow._extract_task_outputs_from_steps(steps),
+            [
+                ("projects/p1/instances/i1", "ABCD12/10"),
+                ("projects/p2/instances/i2", "5678/20"),
+                ("projects/p2/instances/i2", "ABCD12/10"),
+            ],
+        )
+        self.assertEqual(
+            local_workflow._extract_task_outputs_from_steps([]), []
+        )
+
+    def test_parallel_map(self):
+        self.assertEqual(
+            local_workflow._parallel_map(lambda x: x * x, range(20)),
+            [x * x for x in range(20)],
+        )
+
+        def fail_on_3(x: int) -> int:
+            if x == 3:
+                raise ValueError("boom")
+            return x
+
+        with self.assertRaisesRegex(ValueError, "boom"):
+            local_workflow._parallel_map(fail_on_3, range(10))
+
+    @unittest.mock.patch("subprocess.run")
     def test_download_baseline_success(self, mock_run):
         mock_run.side_effect = self._make_bb_cas_fake(
             {
                 ("auth-info",): "auth ok",
-                # Order matters: check for specific 'get' with '-p' before general 'get'
-                ("get", "-p"): json.dumps(
+                # Order matters: check for specific 'get' with '-fields'
+                # before general 'get'.
+                ("get", "-fields"): self._build_info(
                     {
-                        "output": {
-                            "properties": {
-                                "cas_instance": "chromium_swarm",
-                                "perf_dataset_digest": "123abc/82",
-                            }
-                        }
+                        "cas_instance": "chromium_swarm",
+                        "perf_dataset_digest": "123abc/82",
                     }
                 ),
                 ("get",): json.dumps({"status": "SUCCESS"}),
@@ -1125,15 +1424,12 @@ class LocalWorkflowTest(TempDirTestCase):
             {
                 ("auth-info",): "auth ok",
                 ("get", "1002"): json.dumps({"status": "FAILURE"}),
-                # Order matters: check for specific 'get' with '-p' before general 'get'
-                ("get", "1001", "-p"): json.dumps(
+                # Order matters: check for specific 'get' with '-fields'
+                # before general 'get'.
+                ("get", "1001", "-fields"): self._build_info(
                     {
-                        "output": {
-                            "properties": {
-                                "cas_instance": "chromium_swarm",
-                                "perf_dataset_digest": "123abc/82",
-                            }
-                        }
+                        "cas_instance": "chromium_swarm",
+                        "perf_dataset_digest": "123abc/82",
                     }
                 ),
                 ("get", "1001"): json.dumps({"status": "SUCCESS"}),
