@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,10 @@ const (
 	// maxStabilityRequestBytes guards against piping pathologically large
 	// requests into `rdb rpc`.
 	maxStabilityRequestBytes = 1 << 20 // 1 MiB
+
+	// maxStabilityBatchSize is the maximum number of test variants allowed per
+	// LUCI Analysis QueryStability RPC request.
+	maxStabilityBatchSize = 100
 
 	defaultRPCTimeout = 15 * time.Second
 
@@ -87,9 +92,7 @@ func ApplyStabilityExoneration(ctx context.Context, cfg *ExonerationConfig, outp
 		return nil
 	}
 
-	rpcCtx, cancelRPC := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancelRPC()
-	unstable, err := queryStability(rpcCtx, cfg, testIDs)
+	unstable, err := queryStability(ctx, cfg, testIDs)
 	if err != nil {
 		return err
 	}
@@ -178,8 +181,8 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 		}
 		// TODO(b/527958872): Drop legacy flat IDs (t.Name and LegacyTestCaseID)
 		// once structured test IDs are fully rolled out in ResultDB. Sending
-		// both IDs caps QueryStability's 100-variant per-RPC limit at 50
-		// failing test cases per shard; dropping legacy IDs raises it to 100.
+		// both IDs doubles the number of variants queried across 100-variant
+		// QueryStability batches.
 		if len(t.Cases) == 0 {
 			addValidID(t.Name, structuredDetailTestID(t))
 			addValidID(t.Name, t.Name)
@@ -240,44 +243,49 @@ func queryStability(ctx context.Context, cfg *ExonerationConfig, testIDs []strin
 		variant = &analysispb.Variant{Def: cfg.Variant}
 	}
 
-	positions := make([]*analysispb.QueryTestVariantStabilityRequest_TestVariantPosition, len(testIDs))
-	for i, id := range testIDs {
-		positions[i] = &analysispb.QueryTestVariantStabilityRequest_TestVariantPosition{
-			TestId:  id,
-			Variant: variant,
-			Sources: sources,
-		}
-	}
-
-	reqBytes, err := protojson.Marshal(&analysispb.QueryTestVariantStabilityRequest{
-		Project:      cfg.Project,
-		TestVariants: positions,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshaling QueryStability request: %w", err)
-	}
-	if len(reqBytes) > maxStabilityRequestBytes {
-		return nil, fmt.Errorf("QueryStability request size %d bytes exceeds %d byte limit", len(reqBytes), maxStabilityRequestBytes)
-	}
-
 	runRPC := cfg.RunRdbRPC
 	if runRPC == nil {
 		runRPC = defaultRunRdbRPC
 	}
-	respBytes, err := runRPC(ctx, cfg.LUCIAnalysisHost, reqBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	var parsed analysispb.QueryTestVariantStabilityResponse
-	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(respBytes, &parsed); err != nil {
-		return nil, fmt.Errorf("unmarshaling QueryStability response: %w", err)
-	}
 
 	unstable := make(map[string]*analysispb.TestVariantStabilityAnalysis)
-	for _, tv := range parsed.GetTestVariants() {
-		if tv.GetFailureRate().GetIsMet() || tv.GetFlakeRate().GetIsMet() {
-			unstable[tv.GetTestId()] = tv
+	for batchIDs := range slices.Chunk(testIDs, maxStabilityBatchSize) {
+		positions := make([]*analysispb.QueryTestVariantStabilityRequest_TestVariantPosition, len(batchIDs))
+		for i, id := range batchIDs {
+			positions[i] = &analysispb.QueryTestVariantStabilityRequest_TestVariantPosition{
+				TestId:  id,
+				Variant: variant,
+				Sources: sources,
+			}
+		}
+
+		reqBytes, err := protojson.Marshal(&analysispb.QueryTestVariantStabilityRequest{
+			Project:      cfg.Project,
+			TestVariants: positions,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("marshaling QueryStability request: %w", err)
+		}
+		if len(reqBytes) > maxStabilityRequestBytes {
+			return nil, fmt.Errorf("QueryStability request size %d bytes exceeds %d byte limit", len(reqBytes), maxStabilityRequestBytes)
+		}
+
+		rpcCtx, cancelRPC := context.WithTimeout(ctx, defaultRPCTimeout)
+		respBytes, err := runRPC(rpcCtx, cfg.LUCIAnalysisHost, reqBytes)
+		cancelRPC()
+		if err != nil {
+			return nil, err
+		}
+
+		var parsed analysispb.QueryTestVariantStabilityResponse
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(respBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("unmarshaling QueryStability response: %w", err)
+		}
+
+		for _, tv := range parsed.GetTestVariants() {
+			if tv.GetFailureRate().GetIsMet() || tv.GetFlakeRate().GetIsMet() {
+				unstable[tv.GetTestId()] = tv
+			}
 		}
 	}
 	return unstable, nil

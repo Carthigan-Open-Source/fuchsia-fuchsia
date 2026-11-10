@@ -788,6 +788,51 @@ func TestLoadExonerationConfigAndDefaultRdbRPC(t *testing.T) {
 		t.Errorf("still_failing Status = %v after RPC failure, want FAIL", got)
 	}
 
+	// Verify batching when more than maxStabilityBatchSize (100) test IDs are queried.
+	var batchCases []runtests.TestCaseResult
+	for i := range 60 {
+		batchCases = append(batchCases, runtests.TestCaseResult{
+			SuiteName:   "BatchSuite",
+			CaseName:    fmt.Sprintf("Case%02d", i),
+			DisplayName: fmt.Sprintf("BatchSuite.Case%02d", i),
+			Status:      runtests.TestFailure,
+		})
+	}
+	batchSummary := &runtests.TestSummary{
+		Tests: []runtests.TestDetails{
+			{
+				Name:       "fuchsia-pkg://fuchsia.com/batch#meta/batch.cm",
+				Status:     runtests.TestFailure,
+				TestResult: runtests.TestResult{Cases: batchCases},
+			},
+		},
+	}
+	var batchSizes []int
+	batchCfg := baseTestExonerationConfig(false, func(_ context.Context, _ string, reqBytes []byte) ([]byte, error) {
+		var req analysispb.QueryTestVariantStabilityRequest
+		if err := protojson.Unmarshal(reqBytes, &req); err != nil {
+			t.Fatalf("unmarshaling batch request: %v", err)
+		}
+		batchSizes = append(batchSizes, len(req.GetTestVariants()))
+		var resp analysispb.QueryTestVariantStabilityResponse
+		for _, tv := range req.GetTestVariants() {
+			resp.TestVariants = append(resp.TestVariants, &analysispb.TestVariantStabilityAnalysis{
+				TestId:    tv.GetTestId(),
+				FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true},
+			})
+		}
+		return protojson.Marshal(&resp)
+	})
+	if err := ApplyStabilityExoneration(context.Background(), batchCfg, &TestingOutputs{TestSummary: batchSummary}); err != nil {
+		t.Fatalf("ApplyStabilityExoneration batching failed: %v", err)
+	}
+	if diff := cmp.Diff([]int{100, 20}, batchSizes); diff != "" {
+		t.Errorf("batchSizes diff (-want +got):\n%s", diff)
+	}
+	if got := batchSummary.Tests[0].Status; got != runtests.TestExonerated {
+		t.Errorf("batched suite status = %q, want %q", got, runtests.TestExonerated)
+	}
+
 	// Verify fail-open error (no panic) if ApplyStabilityExoneration is called directly with an empty host.
 	emptyHostCfg := &ExonerationConfig{Project: "fuchsia"}
 	if err := ApplyStabilityExoneration(context.Background(), emptyHostCfg, &TestingOutputs{TestSummary: failSummary}); err == nil {

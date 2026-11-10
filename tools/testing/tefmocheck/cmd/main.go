@@ -154,8 +154,14 @@ func main() {
 		exonerationCfg, err := tefmocheck.LoadExonerationConfig(*exonerationConfigPath)
 		if err != nil {
 			log.Printf("Warning: failed to load exoneration config from %s (leaving failing tests un-exonerated): %v", *exonerationConfigPath, err)
+			if inputSummary != nil {
+				inputSummary.ExonerationError = err.Error()
+			}
 		} else if err := tefmocheck.ApplyStabilityExoneration(context.Background(), exonerationCfg, &testingOutputs); err != nil {
 			log.Printf("Warning: LUCI Analysis stability check failed (leaving failing tests un-exonerated): %v", err)
+			if inputSummary != nil {
+				inputSummary.ExonerationError = err.Error()
+			}
 		}
 	}
 

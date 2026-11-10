@@ -74,6 +74,11 @@ type TestSummary struct {
 	// Outputs gives the suite-wide outputs, mapping canonical name of the
 	// output to its path.
 	Outputs map[string]string `json:"outputs,omitempty"`
+
+	// ExonerationError records any error encountered while loading the
+	// stability exoneration config or querying LUCI Analysis when stability
+	// exoneration fails open.
+	ExonerationError string `json:"exoneration_error,omitempty"`
 }
 
 // DataSink is a data sink exported by the test.
