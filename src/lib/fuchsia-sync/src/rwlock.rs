@@ -207,22 +207,27 @@ const READER_MASK: i32 = !0b0111;
 /// * If a writer tries to acquire the lock => Unique reader (readers and writers blocked)
 /// * Otherwise => Shared access (writers blocked)
 
+#[inline]
 fn is_locked_exclusive(state: i32) -> bool {
     state & WRITER_BIT != 0
 }
 
+#[inline]
 fn has_blocked_writer(state: i32) -> bool {
     state & WRITER_BLOCKED_BIT != 0
 }
 
+#[inline]
 fn has_blocked_reader(state: i32) -> bool {
     state & READER_BLOCKED_BIT != 0
 }
 
+#[inline]
 fn can_lock_shared(state: i32) -> bool {
     !is_locked_exclusive(state) && !has_blocked_writer(state) && !has_blocked_reader(state)
 }
 
+#[inline]
 fn is_unlocked(state: i32) -> bool {
     state & (WRITER_BIT | READER_MASK) == 0
 }
