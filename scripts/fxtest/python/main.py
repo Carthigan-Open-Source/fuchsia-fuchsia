@@ -74,6 +74,11 @@ def main() -> None:
         assert_no_selection(real_flags, "-pr replay")
         replay_mode = True
     elif real_flags.previous is not None:
+        if real_flags.profiler:
+            print(
+                "Failed to validate flags: --profiler is incompatible with --previous."
+            )
+            sys.exit(1)
         sys.exit(do_process_previous(real_flags))
 
     # No special modes, proceed with async execution.
@@ -982,7 +987,11 @@ class AsyncMain:
 
         # Finally, run all selected tests.
         if not await self._run_all_tests(selections):
-            if not flags.debugger_will_attach() and not flags.host:
+            if (
+                not flags.debugger_will_attach()
+                and not flags.host
+                and not flags.profiler
+            ):
                 # Note: it is important that we put --break-on-failure before the rest of the command
                 # line arguments so that it is ensured that this fx test argument comes before any extra
                 # arguments are passed through to the test executable (e.g. after "--").
@@ -1306,6 +1315,29 @@ class AsyncMain:
                 raise self._SelectionValidationError(
                     f"The following tests are e2e tests, but the --e2e flag was not provided:\n  {tests_str}\n"
                     + "Please pass --e2e to run e2e tests."
+                )
+
+        if flags.profiler:
+            # The profiler supports a single session, attached to a single
+            # component URL, so exactly one test execution can be profiled.
+            if len(selections.selected) != 1:
+                tests_str = "\n  ".join(
+                    test.name() for test in selections.selected
+                )
+                raise self._SelectionValidationError(
+                    f"--profiler requires selecting exactly one test, but {len(selections.selected)} matched:\n  {tests_str}\n"
+                    + "Narrow the selection, for example with --exact or --package."
+                )
+            selected_test = selections.selected[0]
+            if not selected_test.needs_device():
+                raise self._SelectionValidationError(
+                    f"--profiler cannot profile the host test {selected_test.name()}.\n"
+                    + "Select a device test, or an end-to-end test with --e2e."
+                )
+            if selected_test.is_e2e_test() and not flags.e2e:
+                raise self._SelectionValidationError(
+                    f"{selected_test.name()} is an e2e test, but the --e2e flag was not provided.\n"
+                    + "Please pass --e2e to profile e2e tests."
                 )
 
     def _validate_package_merkle_hashes(

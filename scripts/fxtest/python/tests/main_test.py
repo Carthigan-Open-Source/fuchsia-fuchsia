@@ -23,6 +23,7 @@ import package_server
 from parameterized import parameterized
 
 import args
+import config
 import environment
 import event
 import execution
@@ -2428,6 +2429,99 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ret, 1)
 
+    @parameterized.expand(
+        [
+            (
+                "multiple tests",
+                ["--profiler"],
+                "--profiler requires selecting exactly one test",
+            ),
+            (
+                "multiple tests with --dry",
+                ["--profiler", "--dry"],
+                "--profiler requires selecting exactly one test",
+            ),
+            (
+                "host test",
+                # Selects host_x64/bar_test without the (mocked) fuzzy matcher.
+                ["--profiler", "--offset", "1", "--limit", "1"],
+                "--profiler cannot profile the host test host_x64/bar_test",
+            ),
+            (
+                "environmentless host test",
+                ["--profiler", "--offset", "4", "--limit", "1"],
+                "--profiler cannot profile the host test host_cc_tests.static_test",
+            ),
+            (
+                "e2e test without --e2e",
+                ["--profiler", "--offset", "3", "--limit", "1"],
+                "host_x64/example_e2e_test is an e2e test, but the --e2e flag was not provided",
+            ),
+        ]
+    )
+    async def test_profiler_selection_validation(
+        self, _unused_name: str, flag_list: list[str], expected_error: str
+    ) -> None:
+        """--profiler requires exactly one device or e2e test."""
+        self._mock_run_command(0)
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+        recorder = event.EventRecorder()
+        ret = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--no-build"] + flag_list),
+            recorder=recorder,
+        )
+        self.assertEqual(ret, 1)
+        errors = [e.error async for e in recorder.iter() if e.error is not None]
+        self.assertTrue(any(expected_error in e for e in errors), errors)
+
+    @parameterized.expand(
+        [
+            (
+                "single device test",
+                ["--profiler", "--offset", "0", "--limit", "1"],
+            ),
+            (
+                "single device test with --dry",
+                ["--profiler", "--dry", "--offset", "0", "--limit", "1"],
+            ),
+            (
+                "single e2e test with --e2e",
+                ["--profiler", "--e2e", "--offset", "3", "--limit", "1"],
+            ),
+        ]
+    )
+    async def test_profiler_selection_valid(
+        self, _unused_name: str, flag_list: list[str]
+    ) -> None:
+        """--profiler accepts a single device test or a single e2e test with --e2e."""
+        self._mock_run_command(0)
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+        ret = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--no-build"] + flag_list),
+        )
+        self.assertEqual(ret, 0)
+
+    def test_main_previous_rejects_profiler(self) -> None:
+        """main() rejects --profiler with --previous before processing the previous run."""
+        stdout = io.StringIO()
+        with (
+            mock.patch("sys.argv", ["fxtest", "-pr", "log", "--profiler"]),
+            mock.patch(
+                "config.load_config",
+                return_value=config.ConfigFile(path=None),
+            ),
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            main.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn(
+            "--profiler is incompatible with --previous",
+            stdout.getvalue(),
+        )
+
     async def test_count(self) -> None:
         """Test that we can re-run a test multiple times with --count"""
 
@@ -3763,6 +3857,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         app._flags.allow_empty_selection = True
         app._flags.selection = ["my_test", "missing_test"]
         app._flags.e2e = False
+        app._flags.profiler = False
         app._exec_env = mock.Mock()
 
         # Should not raise exception
@@ -3803,6 +3898,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         app._flags.allow_empty_selection = False
         app._flags.selection = ["my_test", "missing_test"]
         app._flags.e2e = False
+        app._flags.profiler = False
         app._exec_env = mock.Mock()
 
         with self.assertRaises(main.AsyncMain._SelectionValidationError) as ctx:
