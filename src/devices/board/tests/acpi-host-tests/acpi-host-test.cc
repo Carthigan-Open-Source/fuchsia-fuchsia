@@ -15,6 +15,7 @@
 #include "src/devices/board/lib/acpi/device-args.h"
 #include "src/devices/board/lib/acpi/device-for-host.h"
 #include "src/devices/board/lib/acpi/manager-host.h"
+#include "src/devices/board/lib/acpi/pci.h"
 #include "src/devices/board/tests/acpi-host-tests/table-manager.h"
 #include "third_party/acpica/src/source/include/actypes.h"
 

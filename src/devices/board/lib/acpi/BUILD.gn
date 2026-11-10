@@ -46,7 +46,6 @@ shared_fuchsia_public_deps = [
 ]
 
 shared_deps = [
-  "//src/devices/bind/fuchsia:fuchsia_cpp",
   "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
   "//zircon/system/ulib/fbl",
   "//zircon/system/ulib/zx",
@@ -132,9 +131,6 @@ source_set("acpi") {
   # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
   # rather than builders.
   configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
-}
-
-source_set("acpi-pci") {
 }
 
 test("acpi-test") {

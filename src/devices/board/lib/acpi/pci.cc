@@ -123,7 +123,8 @@ static acpi::status<> resource_report_callback(ACPI_RESOURCE* res, ResourceConte
     return acpi::ok();
   }
 
-  if (add_range && is_mmio && base < MB(1)) {
+  constexpr uint64_t k1MiB = 1024ULL * 1024ULL;
+  if (add_range && is_mmio && base < k1MiB) {
     // The PC platform defines many legacy regions below 1MB that we do not
     // want PCIe to try to map onto.
     zxlogf(DEBUG, "Skipping adding MMIO range due to being below 1MB");
@@ -327,7 +328,7 @@ zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* acpi, ACP
 
     // Until we find an ecam we assume this potential legacy pci bus spans
     // bus 0 to bus 255 in its segment group.
-    dev_ctx->info.end_bus_num = PCI_BUS_MAX;
+    dev_ctx->info.end_bus_num = pci::kMaxBuses - 1;
   }
   bool found_bbn = false;
   if (bbn.is_ok()) {
