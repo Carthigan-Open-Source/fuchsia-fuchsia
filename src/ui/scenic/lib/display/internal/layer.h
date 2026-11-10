@@ -21,16 +21,15 @@ namespace display::internal {
 // Workflow:
 // 1.  Calls to `Set*()` methods update the `draft_equiv_` and other draft fields
 //     (e.g., `draft_image_`).
-// 2.  If this layer is in the display list, `CoordinatorProxy` calls `SendDiffsToCoordinator()`.
-//     This method compares the current `draft_equiv_`, `draft_values_`, and `draft_image_` against
-//     the `applied_equiv_`, `applied_values_`, and `applied_image_`.  It sends the minimal set of
-//     FIDL commands to the `fuchsia.hardware.display.Coordinator` to make the coordinator's layer
-//     state match this `Layer`'s draft state.
-// 3a. *After* a successful `CheckConfig()` and `ApplyConfig()` sequence in `CoordinatorProxy`, the
-//     proxy calls the `AcceptDraftState()` method of each displayed `Layer` to promote the draft
-//     state to the applied state.  Or:
-// 3b. If `CheckConfig()` fails, `CoordinatorProxy` calls the `ResetDraftState()` method of each
-//     displayed `Layer` to revert the draft state back to the last known good applied state.
+// 2.  If this layer is in the display list, `CoordinatorProxy` calls
+//     `SendLayoutDiffsToCoordinator()` before `CheckConfig()`, sending only the layout commands
+//     that `CheckConfig()` evaluates.
+// 3a. After layout validation succeeds, `CoordinatorProxy` calls `SendImageDiffToCoordinator()`
+//     (allowing `SetLayerImage()` to run after layout validation), calls `CommitConfig()`, and
+//     calls `AcceptDraftState()` on each displayed `Layer`.  Or:
+// 3b. If validation fails or the validated layout is discarded, `CoordinatorProxy` calls
+//     `ResetDraftState()` on each displayed `Layer` to revert the draft state back to the last
+//     known good applied state.
 //
 // A layer that is not in the display list neither sends, accepts, nor resets its draft state: it
 // keeps the draft until it is displayed.  The Coordinator commits draft changes only for displayed
@@ -73,12 +72,19 @@ class Layer {
   // If either the draft or applied state includes `image_id`, replace with `kInvalidImageId`.
   void UnsetImage(const ImageId& image_id);
 
-  // Compute the diffs between the draft and applied states, and make only the necessary FIDL calls
-  // to make the Coordinator's draft state match this layer's draft state.  Returns the number of
-  // FIDL API calls that were sent.
-  size_t SendDiffsToCoordinator(
+  // Sends only the layout diffs (`SetLayerPrimaryConfig()`, `SetLayerPrimaryPosition()`,
+  // `SetLayerPrimaryAlpha()`, or `SetLayerColorConfig()`) needed for `CheckConfig()` to validate
+  // the draft layout before layer images are bound. Returns the number of FIDL calls sent.
+  size_t SendLayoutDiffsToCoordinator(
       const LayerId& layer_id,
-      fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator);
+      const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const;
+
+  // Sends `SetLayerImage2()` if this is an image layer. Must be called after layout validation
+  // succeeds and before `CommitConfig()`; image layers must have a valid `draft_image_` set via
+  // `SetLayerImage()`. Returns the number of FIDL calls sent.
+  size_t SendImageDiffToCoordinator(
+      const LayerId& layer_id,
+      const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const;
 
   // Reset all draft state to be identical to the currently-applied state.
   void ResetDraftState();
@@ -89,15 +95,15 @@ class Layer {
   const LayerEquivalence& draft_equiv() const { return draft_equiv_; }
 
  private:
-  // Helper for `SendDiffsToCoordinator()`.
-  size_t SendImageLayerDiffsToCoordinator(
+  // Helper for `SendLayoutDiffsToCoordinator()`.
+  size_t SendImageLayerLayoutDiffsToCoordinator(
       const LayerId& layer_id,
-      fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator);
+      const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const;
 
-  // Helper for `SendDiffsToCoordinator()`.
+  // Helper for `SendLayoutDiffsToCoordinator()`.
   size_t SendColorLayerDiffsToCoordinator(
       const LayerId& layer_id,
-      fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator);
+      const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const;
 
   LayerEquivalence applied_equiv_;
   ConfigValues applied_values_;

@@ -51,7 +51,7 @@ void Layer::SetPrimaryAlpha(const BlendMode& blend_mode, float alpha_value) {
 }
 
 void Layer::SetLayerImage(const ImageId& image_id, const EventId& wait_event_id) {
-  FX_DCHECK(image_id != kInvalidImageId);
+  FX_CHECK(image_id != kInvalidImageId);
   draft_image_ = image_id;
   draft_wait_event_ = wait_event_id;
 }
@@ -74,18 +74,62 @@ void Layer::UnsetImage(const ImageId& image_id) {
   }
 }
 
-size_t Layer::SendDiffsToCoordinator(
+size_t Layer::SendLayoutDiffsToCoordinator(
     const LayerId& layer_id,
-    fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& shared_coordinator) {
+    const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const {
   if (std::holds_alternative<ImageLayerEquivalence>(draft_equiv_.config)) {
-    return SendImageLayerDiffsToCoordinator(layer_id, shared_coordinator);
+    return SendImageLayerLayoutDiffsToCoordinator(layer_id, coordinator);
   }
   if (std::holds_alternative<ColorLayerEquivalence>(draft_equiv_.config)) {
-    return SendColorLayerDiffsToCoordinator(layer_id, shared_coordinator);
+    return SendColorLayerDiffsToCoordinator(layer_id, coordinator);
   }
   // Uninitialized layer, no diffs to send.
   FX_DCHECK(std::holds_alternative<UninitializedLayerEquivalence>(draft_equiv_.config));
   return 0;
+}
+
+size_t Layer::SendImageDiffToCoordinator(
+    const LayerId& layer_id,
+    const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const {
+  if (!std::holds_alternative<ImageLayerEquivalence>(draft_equiv_.config)) {
+    return 0;
+  }
+  // Committing a displayed image layer without an image is illegal in `coordinator.fidl` and closes
+  // Scenic's coordinator channel. Enforce this via `FX_CHECK` so committing without a bound image
+  // (including after `ReleaseImage()` without a replacement `SetLayerImage()`) aborts immediately
+  // with a synchronous callstack in both debug and release builds instead of sending
+  // `SetLayerImage2(0)` and having the coordinator close Scenic's channel asynchronously.
+  FX_CHECK(draft_image_ != kInvalidImageId);
+
+  const auto& draft_equiv = std::get<ImageLayerEquivalence>(draft_equiv_.config);
+  const bool is_applying_image_config =
+      std::holds_alternative<ImageLayerEquivalence>(applied_equiv_.config);
+
+  bool must_set_image = !is_applying_image_config;
+  if (is_applying_image_config) {
+    const auto& applied_equiv = std::get<ImageLayerEquivalence>(applied_equiv_.config);
+    const bool must_set_config = draft_equiv.image_dimensions != applied_equiv.image_dimensions ||
+                                 draft_equiv.image_tiling_type != applied_equiv.image_tiling_type;
+    // Setting the config clears the image in the Coordinator impl, so `must_set_config == true`
+    // means that we must set the image even if it matches the already-applied image.
+    must_set_image = must_set_config || draft_image_ != applied_image_ ||
+                     draft_wait_event_ != applied_wait_event_;
+  }
+
+  // TODO(https://fxbug.dev/449807074): we must always send `SetLayerImage2()` even if the image
+  // hasn't changed, since otherwise the received Vsync config stamps can be wrong.
+  // `must_set_image` is intentionally preserved so the exact diff condition stays compiler-checked
+  // until 449807074 is fixed.
+  constexpr bool kForceSendLayerImage = true;
+  if (!kForceSendLayerImage && !must_set_image) {
+    return 0;
+  }
+
+  CP_VERBOSE_LOG << "Layer::SendImageDiffToCoordinator()... setting image";
+  const fidl::OneWayStatus status = coordinator->SetLayerImage2(
+      layer_id.ToFidl(), draft_image_.ToFidl(), draft_wait_event_.ToFidl());
+  FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerImage2 method: " << status.status_string();
+  return 1;
 }
 
 void Layer::ResetDraftState() {
@@ -102,9 +146,9 @@ void Layer::AcceptDraftState() {
   applied_wait_event_ = draft_wait_event_;
 }
 
-size_t Layer::SendImageLayerDiffsToCoordinator(
+size_t Layer::SendImageLayerLayoutDiffsToCoordinator(
     const LayerId& layer_id,
-    fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& shared_coordinator) {
+    const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const {
   FX_DCHECK(std::holds_alternative<ImageLayerEquivalence>(draft_equiv_.config));
   const auto& draft_equiv = std::get<ImageLayerEquivalence>(draft_equiv_.config);
   const bool is_applying_image_config =
@@ -117,16 +161,14 @@ size_t Layer::SendImageLayerDiffsToCoordinator(
   bool must_set_config = false;
   bool must_set_position = false;
   bool must_set_alpha = false;
-  bool must_set_image = false;
 
-  // Determine which values must be set by calling Coordinator methods.
+  // Determine which layout values must be set by calling Coordinator methods.
   if (!is_applying_image_config) {
     // Transitioning to image config from some other type of config (either color or uninitialized),
-    // therefore must set all draft values.
+    // therefore must set all draft layout values.
     must_set_config = true;
     must_set_position = true;
     must_set_alpha = true;
-    must_set_image = true;
   } else {
     const auto& applied_equiv = std::get<ImageLayerEquivalence>(applied_equiv_.config);
 
@@ -142,17 +184,12 @@ size_t Layer::SendImageLayerDiffsToCoordinator(
         draft_equiv.display_destination != applied_equiv.display_destination;
     must_set_alpha = must_set_config || draft_equiv.blend_mode != applied_equiv.blend_mode ||
                      draft_values_.alpha_value != applied_values_.alpha_value;
-    // Setting the config clears the image in the Coordinator impl, so `must_set_config == true`
-    // means that we must set the image even if it matches the already-applied image.
-    must_set_image =
-        (draft_image_ != kInvalidImageId) && (must_set_config || draft_image_ != applied_image_ ||
-                                              draft_wait_event_ != applied_wait_event_);
   }
 
   if (must_set_config) {
-    CP_VERBOSE_LOG << "Layer::SendImageLayerDiffsToCoordinator()... setting config";
+    CP_VERBOSE_LOG << "Layer::SendImageLayerLayoutDiffsToCoordinator()... setting config";
     ++api_calls_sent;
-    const fidl::OneWayStatus status = shared_coordinator->SetLayerPrimaryConfig(
+    const fidl::OneWayStatus status = coordinator->SetLayerPrimaryConfig(
         wire_layer_id, WireImageMetadata{.dimensions = draft_equiv.image_dimensions.ToWire(),
                                          .tiling_type = draft_equiv.image_tiling_type});
     FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerPrimaryConfig method: "
@@ -160,9 +197,9 @@ size_t Layer::SendImageLayerDiffsToCoordinator(
   }
 
   if (must_set_position) {
-    CP_VERBOSE_LOG << "Layer::SendImageLayerDiffsToCoordinator()... setting position";
+    CP_VERBOSE_LOG << "Layer::SendImageLayerLayoutDiffsToCoordinator()... setting position";
     ++api_calls_sent;
-    const fidl::OneWayStatus status = shared_coordinator->SetLayerPrimaryPosition(
+    const fidl::OneWayStatus status = coordinator->SetLayerPrimaryPosition(
         wire_layer_id, draft_equiv.image_source_transformation.ToDisplayCoordinateTransformation(),
         draft_equiv.image_source.ToWireRectU(), draft_equiv.display_destination.ToWireRectU());
 
@@ -171,25 +208,12 @@ size_t Layer::SendImageLayerDiffsToCoordinator(
   }
 
   if (must_set_alpha) {
-    CP_VERBOSE_LOG << "Layer::SendImageLayerDiffsToCoordinator()... setting alpha";
+    CP_VERBOSE_LOG << "Layer::SendImageLayerLayoutDiffsToCoordinator()... setting alpha";
     ++api_calls_sent;
-    const fidl::OneWayStatus status = shared_coordinator->SetLayerPrimaryAlpha(
+    const fidl::OneWayStatus status = coordinator->SetLayerPrimaryAlpha(
         wire_layer_id, draft_equiv.blend_mode.ToDisplayAlphaMode(), draft_values_.alpha_value);
 
     FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerPrimaryAlpha method: "
-                           << status.status_string();
-  }
-
-  // TODO(https://fxbug.dev/449807074): we must always send `SetLayerImage2` even if the image
-  // hasn't changed, since otherwise the received Vsync config stamps can be wrong.
-  const bool force_send_layer_image = draft_image_ != display::kInvalidImageId;
-  if (force_send_layer_image || must_set_image) {
-    CP_VERBOSE_LOG << "Layer::SendImageLayerDiffsToCoordinator()... setting image";
-    ++api_calls_sent;
-    const fidl::OneWayStatus status = shared_coordinator->SetLayerImage2(
-        wire_layer_id, draft_image_.ToFidl(), draft_wait_event_.ToFidl());
-
-    FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerImage2 method: "
                            << status.status_string();
   }
 
@@ -198,7 +222,7 @@ size_t Layer::SendImageLayerDiffsToCoordinator(
 
 size_t Layer::SendColorLayerDiffsToCoordinator(
     const LayerId& layer_id,
-    fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& shared_coordinator) {
+    const fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& coordinator) const {
   FX_DCHECK(std::holds_alternative<ColorLayerEquivalence>(draft_equiv_.config));
 
   if (draft_equiv_ == applied_equiv_) {
@@ -207,9 +231,10 @@ size_t Layer::SendColorLayerDiffsToCoordinator(
   CP_VERBOSE_LOG << "Layer::SendColorLayerDiffsToCoordinator()... setting color config";
 
   const auto& draft_equiv = std::get<ColorLayerEquivalence>(draft_equiv_.config);
-  const fidl::OneWayStatus status = shared_coordinator->SetLayerColorConfig(
+  const fidl::OneWayStatus status = coordinator->SetLayerColorConfig(
       layer_id.ToFidl(), draft_equiv.color, draft_equiv.display_destination.ToWireRectU());
-  FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerImage2 method: " << status.status_string();
+  FX_DCHECK(status.ok()) << "Failed to call FIDL SetLayerColorConfig method: "
+                         << status.status_string();
   return 1;  // one FIDL call sent
 }
 

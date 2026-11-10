@@ -17,7 +17,14 @@ namespace display::test {
 MockDisplayCoordinator::MockDisplayCoordinator(WireDisplayInfo display_info)
     : display_info_(display_info) {}
 
-MockDisplayCoordinator::~MockDisplayCoordinator() = default;
+MockDisplayCoordinator::~MockDisplayCoordinator() {
+  // `fidl::BindServer()` returns a non-owning `ServerBindingRef`, so a binding left alive would
+  // dispatch already-queued requests to this destroyed object. Unbinding on the dispatcher thread
+  // guarantees no further dispatch.
+  if (binding_.has_value()) {
+    binding_->Unbind();
+  }
+}
 
 void MockDisplayCoordinator::Bind(
     fidl::ServerEnd<fuchsia_hardware_display::Coordinator> coordinator_server,
@@ -50,6 +57,17 @@ void MockDisplayCoordinator::ImportImage(
     import_image_fn_(request);
   }
 
+  if (request->image_id.value == fuchsia_hardware_display_types::wire::kInvalidDispId) {
+    ++illegal_action_count_;
+    completer.Reply(fit::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  if (import_image_result_ != ZX_OK) {
+    completer.Reply(fit::error(import_image_result_));
+    return;
+  }
+
   if (imported_image_ids_.contains(request->image_id.value)) {
     ++illegal_action_count_;
     completer.Reply(fit::error(ZX_ERR_INVALID_ARGS));
@@ -72,6 +90,14 @@ void MockDisplayCoordinator::ReleaseImage(
     return;
   }
   imported_image_ids_.erase(request->image_id.value);
+  for (auto& [_, state] : layer_states_) {
+    if (state.draft_image_id == request->image_id.value) {
+      state.draft_image_id = fuchsia_hardware_display_types::wire::kInvalidDispId;
+    }
+    if (state.applied_image_id == request->image_id.value) {
+      state.applied_image_id = fuchsia_hardware_display_types::wire::kInvalidDispId;
+    }
+  }
 }
 
 void MockDisplayCoordinator::ImportEvent(
@@ -121,6 +147,7 @@ void MockDisplayCoordinator::CreateLayer(CreateLayerRequestView request,
     return;
   }
   created_layer_ids_.insert(request->layer_id.value);
+  layer_states_.try_emplace(request->layer_id.value);
   completer.Reply(fit::ok());
 }
 
@@ -131,6 +158,20 @@ void MockDisplayCoordinator::DestroyLayer(
   if (destroy_layer_fn_) {
     destroy_layer_fn_(request);
   }
+  const uint64_t layer_id = request->layer_id.value;
+  const auto in_display_lists =
+      [layer_id](const std::unordered_map<uint64_t, std::vector<uint64_t>>& display_lists) {
+        return std::ranges::any_of(display_lists, [layer_id](const auto& kv) {
+          return std::ranges::find(kv.second, layer_id) != kv.second.end();
+        });
+      };
+  if (!created_layer_ids_.contains(layer_id) || in_display_lists(draft_display_layers_) ||
+      in_display_lists(applied_display_layers_)) {
+    ++illegal_action_count_;
+    return;
+  }
+  created_layer_ids_.erase(layer_id);
+  layer_states_.erase(layer_id);
 }
 
 void MockDisplayCoordinator::SetDisplayMode(
@@ -156,6 +197,12 @@ void MockDisplayCoordinator::SetDisplayLayers(
     fuchsia_hardware_display::wire::CoordinatorSetDisplayLayersRequest* request,
     SetDisplayLayersCompleter::Sync& completer) {
   ++set_display_layers_count_;
+  auto& layers = draft_display_layers_[request->display_id.value];
+  layers.clear();
+  layers.reserve(request->layer_ids.size());
+  for (const WireLayerId& layer_id : request->layer_ids) {
+    layers.push_back(layer_id.value);
+  }
   if (set_display_layers_fn_) {
     set_display_layers_fn_(request->display_id, request->layer_ids);
   }
@@ -165,6 +212,9 @@ void MockDisplayCoordinator::SetLayerPrimaryConfig(
     fuchsia_hardware_display::wire::CoordinatorSetLayerPrimaryConfigRequest* request,
     SetLayerPrimaryConfigCompleter::Sync& completer) {
   ++set_layer_primary_config_count_;
+  auto& state = layer_states_[request->layer_id.value];
+  state.draft_is_primary = true;
+  state.draft_image_id = fuchsia_hardware_display_types::wire::kInvalidDispId;
   if (set_layer_primary_config_fn_) {
     set_layer_primary_config_fn_(request->layer_id, request->image_metadata);
   }
@@ -195,6 +245,9 @@ void MockDisplayCoordinator::SetLayerColorConfig(
     fuchsia_hardware_display::wire::CoordinatorSetLayerColorConfigRequest* request,
     SetLayerColorConfigCompleter::Sync& completer) {
   ++set_layer_color_config_count_;
+  auto& state = layer_states_[request->layer_id.value];
+  state.draft_is_primary = false;
+  state.draft_image_id = fuchsia_hardware_display_types::wire::kInvalidDispId;
   if (set_layer_color_config_fn_) {
     set_layer_color_config_fn_(request->layer_id, request->color, request->display_destination);
   }
@@ -205,6 +258,10 @@ void MockDisplayCoordinator::SetLayerImage2(
     fuchsia_hardware_display::wire::CoordinatorSetLayerImage2Request* request,
     SetLayerImage2Completer::Sync& completer) {
   ++set_layer_image_count_;
+  if (!imported_image_ids_.contains(request->image_id.value)) {
+    ++illegal_action_count_;
+  }
+  layer_states_[request->layer_id.value].draft_image_id = request->image_id.value;
   if (set_layer_image_fn_) {
     set_layer_image_fn_(request->layer_id, request->image_id, request->wait_event_id);
   }
@@ -224,10 +281,47 @@ void MockDisplayCoordinator::CheckConfig(CheckConfigCompleter::Sync& completer) 
 
 void MockDisplayCoordinator::DiscardConfig(DiscardConfigCompleter::Sync& completer) {
   ++discard_config_count_;
+  draft_display_layers_ = applied_display_layers_;
+  for (auto& [_, state] : layer_states_) {
+    state.draft_is_primary = state.applied_is_primary;
+    state.draft_image_id = state.applied_image_id;
+  }
   if (discard_config_fn_) {
     discard_config_fn_();
   }
-  // completer.ReplySuccess();
+}
+
+void MockDisplayCoordinator::CommitConfig(CommitConfigRequestView request,
+                                          CommitConfigCompleter::Sync& completer) {
+  ++commit_config_count_;
+  if (!request->has_stamp()) {
+    ++illegal_action_count_;
+    return;
+  }
+  for (const auto& [_, layer_ids] : draft_display_layers_) {
+    for (uint64_t layer_id : layer_ids) {
+      const auto it = layer_states_.find(layer_id);
+      if (it == layer_states_.end() ||
+          (it->second.draft_is_primary &&
+           it->second.draft_image_id == fuchsia_hardware_display_types::wire::kInvalidDispId)) {
+        ++illegal_action_count_;
+        return;
+      }
+    }
+  }
+  applied_display_layers_ = draft_display_layers_;
+  for (const auto& [_, layer_ids] : applied_display_layers_) {
+    for (uint64_t layer_id : layer_ids) {
+      if (auto it = layer_states_.find(layer_id); it != layer_states_.end()) {
+        it->second.applied_is_primary = it->second.draft_is_primary;
+        it->second.applied_image_id = it->second.draft_image_id;
+      }
+    }
+  }
+  last_committed_config_stamp_ = request->stamp();
+  if (commit_config_fn_) {
+    commit_config_fn_(request->stamp());
+  }
 }
 
 void MockDisplayCoordinator::AcknowledgeVsync(
@@ -237,6 +331,59 @@ void MockDisplayCoordinator::AcknowledgeVsync(
   if (acknowledge_vsync_fn_) {
     acknowledge_vsync_fn_(request->cookie);
   }
+}
+
+void MockDisplayCoordinator::ImportBufferCollection(
+    ImportBufferCollectionRequestView request, ImportBufferCollectionCompleter::Sync& completer) {
+  ++import_buffer_collection_count_;
+  if (import_buffer_collection_fn_) {
+    import_buffer_collection_fn_(request->buffer_collection_id,
+                                 std::move(request->buffer_collection_token));
+  }
+
+  if (import_buffer_collection_result_ != ZX_OK) {
+    completer.Reply(fit::error(import_buffer_collection_result_));
+    return;
+  }
+  if (imported_buffer_collection_ids_.contains(request->buffer_collection_id.value)) {
+    ++illegal_action_count_;
+    completer.Reply(fit::error(ZX_ERR_ALREADY_EXISTS));
+    return;
+  }
+  imported_buffer_collection_ids_.insert(request->buffer_collection_id.value);
+  completer.Reply(fit::ok());
+}
+
+void MockDisplayCoordinator::ReleaseBufferCollection(
+    ReleaseBufferCollectionRequestView request, ReleaseBufferCollectionCompleter::Sync& completer) {
+  ++release_buffer_collection_count_;
+  if (release_buffer_collection_fn_) {
+    release_buffer_collection_fn_(request->buffer_collection_id);
+  }
+  if (!imported_buffer_collection_ids_.contains(request->buffer_collection_id.value)) {
+    ++illegal_action_count_;
+    return;
+  }
+  imported_buffer_collection_ids_.erase(request->buffer_collection_id.value);
+}
+
+void MockDisplayCoordinator::SetBufferCollectionConstraints(
+    SetBufferCollectionConstraintsRequestView request,
+    SetBufferCollectionConstraintsCompleter::Sync& completer) {
+  ++set_buffer_collection_constraints_count_;
+  if (set_buffer_collection_constraints_fn_) {
+    set_buffer_collection_constraints_fn_(request->buffer_collection_id, request->buffer_usage);
+  }
+  if (!imported_buffer_collection_ids_.contains(request->buffer_collection_id.value)) {
+    ++illegal_action_count_;
+    completer.Reply(fit::error(ZX_ERR_NOT_FOUND));
+    return;
+  }
+  if (set_buffer_collection_constraints_result_ != ZX_OK) {
+    completer.Reply(fit::error(set_buffer_collection_constraints_result_));
+    return;
+  }
+  completer.Reply(fit::ok());
 }
 
 void MockDisplayCoordinator::SetMinimumRgb(

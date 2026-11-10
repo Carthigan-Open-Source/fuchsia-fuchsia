@@ -7,17 +7,23 @@
 #include <fidl/fuchsia.hardware.display.types/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.display/cpp/fidl.h>
 #include <fidl/fuchsia.math/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
+#include <lib/fit/defer.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/inspect.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/event.h>
 #include <lib/zx/time.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
@@ -30,7 +36,7 @@ class CoordinatorProxyTest : public gtest::RealLoopFixture {
  public:
   static constexpr uint32_t kMaxDisplayLayersCount = 2;
 
-  constexpr static std::array<WireDisplayMode, 2> kSupportedDisplayModes = {
+  static constexpr std::array<WireDisplayMode, 2> kSupportedDisplayModes = {
       fuchsia_hardware_display_types::wire::Mode{.active_area = {.width = 1024, .height = 768},
                                                  .refresh_rate_millihertz = 60000,
                                                  .flags = {}},
@@ -40,10 +46,11 @@ class CoordinatorProxyTest : public gtest::RealLoopFixture {
 
   // Used to construct the default `mock_coordinator_` that is available in all tests.  It is also
   // available to tests that need to create their own mock coordinator (and `CoordinatorProxy`).
-  std::pair<std::unique_ptr<testing::StrictMock<MockDisplayCoordinator>>,
-            std::unique_ptr<CoordinatorProxy>>
+  std::pair<std::unique_ptr<MockDisplayCoordinator>, std::unique_ptr<CoordinatorProxy>>
   MakeMockDisplayCoordinatorAndCoordinatorProxy(
-      CoordinatorProxy::CheckConfigHeuristics check_conifg_heuristics = {}) {
+      CoordinatorProxy::CheckConfigHeuristics check_config_heuristics = {},
+      async_dispatcher_t* client_dispatcher = nullptr,
+      inspect::Node inspect_node = inspect::Node()) {
     zx::result endpoints_result = fidl::CreateEndpoints<fuchsia_hardware_display::Coordinator>();
     FX_CHECK(endpoints_result.is_ok())
         << "Failed to create FIDL endpoints for the display coordinator: "
@@ -57,8 +64,7 @@ class CoordinatorProxyTest : public gtest::RealLoopFixture {
         .max_layer_count = kMaxDisplayLayersCount,
     };
 
-    auto mock_coordinator =
-        std::make_unique<testing::StrictMock<MockDisplayCoordinator>>(display_info);
+    auto mock_coordinator = std::make_unique<MockDisplayCoordinator>(display_info);
     // The fidl::Server requires the binding and teardown to occur on the
     // same thread where the FIDL server runs.
     libsync::Completion completion;
@@ -72,10 +78,118 @@ class CoordinatorProxyTest : public gtest::RealLoopFixture {
     completion.Wait();
 
     auto coordinator_proxy = std::make_unique<CoordinatorProxy>(
-        std::move(coordinator_client), dispatcher(), check_conifg_heuristics);
+        std::move(coordinator_client), client_dispatcher ? client_dispatcher : dispatcher(),
+        check_config_heuristics, std::move(inspect_node));
 
     return std::pair{std::move(mock_coordinator), std::move(coordinator_proxy)};
   }
+
+  // RAII helper for async tests that bind `CoordinatorProxy` to a separate reply loop, ensuring
+  // `mock` is always destroyed on `display_coordinator_loop_` even when an `ASSERT_*` returns
+  // early, and tolerating `proxy` already having been reset by the test.
+  struct AsyncTestHarness {
+    explicit AsyncTestHarness(CoordinatorProxyTest& fixture,
+                              inspect::Node inspect_node = inspect::Node())
+        : fixture(fixture), reply_loop(&kAsyncLoopConfigNeverAttachToThread) {
+      auto [created_mock, created_proxy] = fixture.MakeMockDisplayCoordinatorAndCoordinatorProxy(
+          {}, reply_loop.dispatcher(), std::move(inspect_node));
+      mock = std::move(created_mock);
+      proxy = std::move(created_proxy);
+    }
+
+    ~AsyncTestHarness() {
+      proxy.reset();
+      reply_loop.RunUntilIdle();
+      libsync::Completion mock_destroyed;
+      async::PostTask(fixture.display_coordinator_loop_.dispatcher(),
+                      [mock = std::move(mock), &mock_destroyed]() mutable {
+                        mock.reset();
+                        mock_destroyed.Signal();
+                      });
+      mock_destroyed.Wait();
+    }
+
+    // Runs an in-flight request issuer while the server loop is blocked, then tears down the server
+    // binding to send an epitaph, waits until server-side teardown has finished, and drains the
+    // client reply loop. This guarantees that server binding teardown has finished and written the
+    // epitaph before the client reads the channel.
+    template <typename Fn>
+    void RunWithInFlightPeerClose(Fn&& issue_requests) {
+      libsync::Completion server_blocked;
+      libsync::Completion unblock_server;
+      libsync::Completion reset_called;
+      libsync::Completion* server_blocked_ptr = &server_blocked;
+      libsync::Completion* unblock_server_ptr = &unblock_server;
+      libsync::Completion* reset_called_ptr = &reset_called;
+      auto unblock_guard = fit::defer([&] {
+        unblock_server.Signal();
+        reset_called.Wait();
+      });
+      async::PostTask(
+          fixture.display_coordinator_loop_.dispatcher(),
+          [mock_ptr = mock.get(), server_blocked_ptr, unblock_server_ptr, reset_called_ptr] {
+            server_blocked_ptr->Signal();
+            unblock_server_ptr->Wait();
+            mock_ptr->ResetCoordinatorBinding();
+            reset_called_ptr->Signal();
+          });
+      server_blocked.Wait();
+
+      std::forward<Fn>(issue_requests)();
+
+      unblock_guard.call();
+
+      libsync::Completion after_teardown;
+      async::PostTask(fixture.display_coordinator_loop_.dispatcher(),
+                      [after_teardown_ptr = &after_teardown] { after_teardown_ptr->Signal(); });
+      after_teardown.Wait();
+
+      reply_loop.RunUntilIdle();
+    }
+
+    AsyncTestHarness(const AsyncTestHarness&) = delete;
+    AsyncTestHarness& operator=(const AsyncTestHarness&) = delete;
+
+    CoordinatorProxyTest& fixture;
+    async::Loop reply_loop;
+    std::unique_ptr<MockDisplayCoordinator> mock;
+    std::unique_ptr<CoordinatorProxy> proxy;
+  };
+
+  // Blocks `server_dispatcher` on a posted task until `Unblock()` (or destruction) and waits for
+  // the server thread to finish reading `unblock_` before returning, preventing
+  // `stack-use-after-scope` on `unblock_` when the caller's scope exits.
+  struct ScopedServerBlock {
+    explicit ScopedServerBlock(async_dispatcher_t* server_dispatcher) {
+      libsync::Completion* blocked = &blocked_;
+      libsync::Completion* unblock = &unblock_;
+      libsync::Completion* unblocked = &unblocked_;
+      async::PostTask(server_dispatcher, [blocked, unblock, unblocked] {
+        blocked->Signal();
+        unblock->Wait();
+        unblocked->Signal();
+      });
+      blocked_.Wait();
+    }
+    ~ScopedServerBlock() { Unblock(); }
+
+    void Unblock() {
+      if (!unblocked_called_) {
+        unblocked_called_ = true;
+        unblock_.Signal();
+        unblocked_.Wait();
+      }
+    }
+
+    ScopedServerBlock(const ScopedServerBlock&) = delete;
+    ScopedServerBlock& operator=(const ScopedServerBlock&) = delete;
+
+   private:
+    libsync::Completion blocked_;
+    libsync::Completion unblock_;
+    libsync::Completion unblocked_;
+    bool unblocked_called_ = false;
+  };
 
   void SetUp() override {
     gtest::RealLoopFixture::SetUp();
@@ -113,6 +227,17 @@ class CoordinatorProxyTest : public gtest::RealLoopFixture {
   void PingMockDisplayCoordinator(CoordinatorProxy* proxy = nullptr) {
     auto _ =
         (proxy ? proxy : coordinator_proxy_.get())->raw().sync()->GetLatestCommittedConfigStamp();
+  }
+
+  void ConfigureDisplayedPrimaryLayer(const LayerId& layer_id) {
+    const DisplayId kDisplayId(1);
+    const Extent2 kExtent({.width = 100, .height = 100});
+    const Rectangle kRect({.x = 0, .y = 0, .width = 100, .height = 100});
+
+    coordinator_proxy_->SetLayerPrimaryConfig(layer_id, kExtent, /*image_tiling_type=*/0);
+    coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kRect, kRect);
+    coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, BlendMode::kReplace(), 1.0f);
+    coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&layer_id, 1));
   }
 
  protected:
@@ -341,6 +466,7 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerImage) {
   coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, kBlendMode, kAlpha);
 
   const EventId kWaitEventId(1);
+  mock_coordinator_->MarkImageImported(kImageId);
   coordinator_proxy_->SetLayerImage(layer_id, kImageId, kWaitEventId);
 
   // The proxy sends layer diffs only for displayed layers.
@@ -381,7 +507,8 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerImage) {
   EXPECT_EQ(captured_wait_event_id.value, kWaitEventId.value());
 
   // Updating alpha within (0.0, 1.0) should send `SetLayerPrimaryAlpha()` on the next
-  // `ApplyConfig()`.
+  // `ApplyConfig()`. The alpha stays within the same `AlphaRange`, so the config hits
+  // `check_config_cache_` and `CheckConfig()` is skipped even though a layout diff was sent.
   const uint64_t initial_check_config_calls_skipped =
       coordinator_proxy_->check_config_calls_skipped();
   set_layer_primary_alpha_called = false;
@@ -394,11 +521,14 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerImage) {
   EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(),
             initial_check_config_calls_skipped + 1);
 
-  // Calling `ApplyConfig()` again without changing alpha skips the alpha update.
+  // Calling `ApplyConfig()` again without changing alpha skips the alpha update and skips
+  // `CheckConfig()`.
   set_layer_primary_alpha_called = false;
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 3}).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
   EXPECT_FALSE(set_layer_primary_alpha_called);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(),
+            initial_check_config_calls_skipped + 2);
 
   EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
 }
@@ -461,6 +591,7 @@ TEST_F(CoordinatorProxyTest, SetLayerPrimaryConfigResetsPositionAndAlpha) {
     coordinator_proxy_->SetLayerPrimaryConfig(layer_id, image_extent, kImageTilingType);
     coordinator_proxy_->SetLayerPrimaryPosition(layer_id, kTransform, kSrcFrame, kDestFrame);
     coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, kBlendMode, kAlpha);
+    mock_coordinator_->MarkImageImported(kImageId);
     coordinator_proxy_->SetLayerImage(layer_id, kImageId, kInvalidEventId);
   };
 
@@ -503,6 +634,7 @@ TEST_F(CoordinatorProxyTest, SetLayerPrimaryConfigResetsPositionAndAlpha) {
   // defaults, just like the coordinator does.
   const types::Extent2 kImageExtent({.width = 120, .height = 120});
   coordinator_proxy_->SetLayerPrimaryConfig(layer_id, kImageExtent, kImageTilingType);
+  mock_coordinator_->MarkImageImported(kImageId);
   coordinator_proxy_->SetLayerImage(layer_id, kImageId, kInvalidEventId);
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 4}).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
@@ -550,6 +682,7 @@ TEST_F(CoordinatorProxyTest, ResetDraftStateDiscardsAbandonedAlphaOnApplyConfigF
 
   const ImageId kImageId(1);
   const EventId kWaitEventId(1);
+  mock_coordinator_->MarkImageImported(kImageId);
   coordinator_proxy_->SetLayerImage(layer_id, kImageId, kWaitEventId);
 
   const DisplayId kDisplayId(1);
@@ -647,15 +780,30 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerColor) {
   EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
 
   // Transition to an image layer.
+  WireLayerId captured_primary_config_layer_id = {};
+  mock_coordinator_->set_set_layer_primary_config_fn(
+      [&](WireLayerId id, WireImageMetadata) { captured_primary_config_layer_id = id; });
+  WireLayerId captured_image_layer_id = {};
+  mock_coordinator_->set_set_layer_image_fn(
+      [&](WireLayerId id, WireImageId, WireEventId) { captured_image_layer_id = id; });
+
   set_layer_color_config_called = false;
   const ImageId kImageId(1);
   const EventId kWaitEventId(1);
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_id, Extent2({.width = 100, .height = 100}),
+                                            /*image_tiling_type=*/0);
+  mock_coordinator_->MarkImageImported(kImageId);
   coordinator_proxy_->SetLayerImage(layer_id, kImageId, kWaitEventId);
 
   const WireConfigStamp config_stamp2{.value = 2};
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(config_stamp2).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
   EXPECT_FALSE(set_layer_color_config_called);  // Should not be called
+  EXPECT_EQ(mock_coordinator_->set_layer_primary_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->set_layer_image_count(), 1u);
+  EXPECT_EQ(captured_primary_config_layer_id.value, layer_id.value());
+  EXPECT_EQ(captured_image_layer_id.value, layer_id.value());
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
 
   // Transition back to a color layer (RGBA this time, not BGRA).
   const std::array<float, 4> kColorRgba = {0.5f, 0.6f, 0.7f, 0.8f};
@@ -682,11 +830,12 @@ TEST_F(CoordinatorProxyTest, SetAndApplyLayerColor) {
   EXPECT_EQ(captured_color.format, fuchsia_images2::wire::PixelFormat::kR8G8B8A8);
   EXPECT_EQ(captured_color.bytes, kWireColor2.bytes);
   EXPECT_EQ(Rectangle::From(captured_dest_frame), kDestFrame2);
+  EXPECT_EQ(mock_coordinator_->set_layer_image_count(), 1u);
   EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
 }
 
-// Records the layer calls that a mock coordinator receives, in order, as "<method>:<layer id>",
-// along with the last values sent.
+// Records the layer and config calls that a mock coordinator receives, in order, as
+// "<method>:<layer id>" (plus "check" and "commit"), along with the last values sent.
 struct LayerCallRecorder {
   static std::string Call(std::string_view method, const LayerId& layer_id) {
     return std::string(method) + ":" + std::to_string(layer_id.value());
@@ -709,15 +858,21 @@ struct LayerCallRecorder {
           alpha_value = value;
         });
     mock.set_set_layer_image_fn(
-        [this](WireLayerId layer_id, WireImageId wire_image_id, WireEventId wait_event_id) {
+        [this](WireLayerId layer_id, WireImageId wire_image_id, WireEventId wire_wait_event_id) {
           calls.push_back(Call("image", LayerId(layer_id)));
           image_id = wire_image_id;
+          wait_event_id = wire_wait_event_id;
         });
     mock.set_set_layer_color_config_fn(
         [this](WireLayerId layer_id, WireColor wire_color, WireRectU dest_frame) {
           calls.push_back(Call("color", LayerId(layer_id)));
           color = wire_color;
         });
+    mock.set_check_config_fn([this](WireConfigResult* out) {
+      calls.push_back("check");
+      *out = check_config_result;
+    });
+    mock.set_commit_config_fn([this](WireConfigStamp stamp) { calls.push_back("commit"); });
   }
 
   std::vector<std::string> calls;
@@ -725,7 +880,9 @@ struct LayerCallRecorder {
   WireRectU position_dest_frame = {};
   float alpha_value = 0.f;
   WireImageId image_id = {};
+  WireEventId wait_event_id = {};
   WireColor color = {};
+  WireConfigResult check_config_result = WireConfigResult::kOk;
 };
 
 // The Coordinator's `CommitConfig()` applies draft changes only to layers on a display, and
@@ -743,12 +900,14 @@ TEST_F(CoordinatorProxyTest, UndisplayedLayerDiffsAreHeldUntilDisplayed) {
   const Rectangle kDestFrame({.x = 0, .y = 0, .width = 200, .height = 200});
   const float kAlpha = 0.5f;
   const ImageId kImageId(1);
+  const EventId kWaitEventId(2);
   coordinator_proxy_->SetLayerPrimaryConfig(image_layer_id, kImageExtent, /*image_tiling_type=*/0);
   coordinator_proxy_->SetLayerPrimaryPosition(
       image_layer_id, RotateFlip::kIdentity(),
       Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}), kDestFrame);
   coordinator_proxy_->SetLayerPrimaryAlpha(image_layer_id, BlendMode::kStraightAlpha(), kAlpha);
-  coordinator_proxy_->SetLayerImage(image_layer_id, kImageId, kInvalidEventId);
+  mock_coordinator_->MarkImageImported(kImageId);
+  coordinator_proxy_->SetLayerImage(image_layer_id, kImageId, kWaitEventId);
 
   const WireColor kWireColor = {
       .format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
@@ -760,10 +919,13 @@ TEST_F(CoordinatorProxyTest, UndisplayedLayerDiffsAreHeldUntilDisplayed) {
   // Neither layer is displayed, so none of their diffs are sent.
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
-  EXPECT_THAT(recorder.calls, testing::IsEmpty());
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{"check", "commit"}));
   EXPECT_EQ(mock_coordinator_->set_display_layers_count(), 0u);
+  recorder.calls.clear();
 
   // Once displayed, all of each layer's diffs are sent, without any further `Set*()` calls.
+  // Layout diffs for all displayed layers precede `CheckConfig()`, and image diffs follow it
+  // before `CommitConfig()`.
   const std::vector<LayerId> kBothLayers = {image_layer_id, color_layer_id};
   coordinator_proxy_->SetDisplayLayers(DisplayId(1), kBothLayers);
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
@@ -772,13 +934,16 @@ TEST_F(CoordinatorProxyTest, UndisplayedLayerDiffsAreHeldUntilDisplayed) {
                                 LayerCallRecorder::Call("config", image_layer_id),
                                 LayerCallRecorder::Call("position", image_layer_id),
                                 LayerCallRecorder::Call("alpha", image_layer_id),
-                                LayerCallRecorder::Call("image", image_layer_id),
                                 LayerCallRecorder::Call("color", color_layer_id),
+                                "check",
+                                LayerCallRecorder::Call("image", image_layer_id),
+                                "commit",
                             }));
   EXPECT_EQ(Extent2::From(recorder.image_metadata.dimensions), kImageExtent);
   EXPECT_EQ(Rectangle::From(recorder.position_dest_frame), kDestFrame);
   EXPECT_EQ(recorder.alpha_value, kAlpha);
   EXPECT_EQ(recorder.image_id.value, kImageId.value());
+  EXPECT_EQ(recorder.wait_event_id.value, kWaitEventId.ToFidl().value);
   EXPECT_EQ(recorder.color.bytes, kWireColor.bytes);
   EXPECT_EQ(mock_coordinator_->set_display_layers_count(), 1u);
   EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
@@ -808,6 +973,7 @@ TEST_F(CoordinatorProxyTest, RemovedLayerDiffsAreHeldUntilDisplayedAgain) {
                                             /*image_tiling_type=*/0);
   coordinator_proxy_->SetLayerPrimaryPosition(image_layer_id, kTransform, kSrcFrame, kDestFrame);
   coordinator_proxy_->SetLayerPrimaryAlpha(image_layer_id, kBlendMode, kAlpha);
+  mock_coordinator_->MarkImageImported(kImageId);
   coordinator_proxy_->SetLayerImage(image_layer_id, kImageId, kInvalidEventId);
 
   const Rectangle kColorDestFrame({.x = 0, .y = 0, .width = 50, .height = 50});
@@ -838,8 +1004,11 @@ TEST_F(CoordinatorProxyTest, RemovedLayerDiffsAreHeldUntilDisplayedAgain) {
   coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&color_layer_id, 1));
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
-  EXPECT_EQ(recorder.calls,
-            (std::vector<std::string>{LayerCallRecorder::Call("color", color_layer_id)}));
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("color", color_layer_id),
+                                "check",
+                                "commit",
+                            }));
   EXPECT_EQ(recorder.color.bytes, kNewWireColor.bytes);
   recorder.calls.clear();
 
@@ -853,8 +1022,10 @@ TEST_F(CoordinatorProxyTest, RemovedLayerDiffsAreHeldUntilDisplayedAgain) {
   EXPECT_EQ(recorder.calls,
             (std::vector<std::string>{
                 LayerCallRecorder::Call("alpha", image_layer_id),
+                "check",
                 // TODO(https://fxbug.dev/449807074): the unchanged image is always re-sent.
                 LayerCallRecorder::Call("image", image_layer_id),
+                "commit",
             }));
   EXPECT_EQ(recorder.alpha_value, kNewAlpha);
   EXPECT_EQ(mock_coordinator_->set_display_layers_count(), 3u);
@@ -880,8 +1051,7 @@ TEST_F(CoordinatorProxyTest, FailedApplyConfigKeepsUndisplayedLayerDraft) {
                                           Rectangle({.x = 0, .y = 0, .width = 50, .height = 50}));
 
   // A frame that displays only the other layer fails `CheckConfig()`.
-  mock_coordinator_->set_check_config_fn(
-      [](WireConfigResult* out) { *out = WireConfigResult::kInvalidConfig; });
+  recorder.check_config_result = WireConfigResult::kInvalidConfig;
   coordinator_proxy_->SetLayerColorConfig(
       displayed_layer_id,
       {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8, .bytes = {10, 20, 30, 40}},
@@ -891,28 +1061,34 @@ TEST_F(CoordinatorProxyTest, FailedApplyConfigKeepsUndisplayedLayerDraft) {
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(),
             ZX_ERR_BAD_STATE);
   PingMockDisplayCoordinator();
-  EXPECT_EQ(recorder.calls,
-            (std::vector<std::string>{LayerCallRecorder::Call("color", displayed_layer_id)}));
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("color", displayed_layer_id),
+                                "check",
+                            }));
   recorder.calls.clear();
 
   // Displaying the undisplayed layer, with no further `Set*()` call for it, sends its draft.
-  mock_coordinator_->set_check_config_fn(
-      [](WireConfigResult* out) { *out = WireConfigResult::kOk; });
+  recorder.check_config_result = WireConfigResult::kOk;
   coordinator_proxy_->SetDisplayLayers(kDisplayId,
                                        std::span<const LayerId>(&undisplayed_layer_id, 1));
   EXPECT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
   PingMockDisplayCoordinator();
-  EXPECT_EQ(recorder.calls,
-            (std::vector<std::string>{LayerCallRecorder::Call("color", undisplayed_layer_id)}));
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("color", undisplayed_layer_id),
+                                "check",
+                                "commit",
+                            }));
   EXPECT_EQ(recorder.color.bytes, kUndisplayedColor.bytes);
   EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
 }
 
-// Test the three states of the CheckConfig cache:
-// 1. Not cached, success: CheckConfig() is called, returns success, and ApplyConfig() is called.
-// 2. Cached, success: CheckConfig() is not called, but ApplyConfig() is.
-// 3. Not cached, failure: CheckConfig() is called, returns failure, ApplyConfig() is not called,
-//    and DiscardConfig() is.
+// Test the states of the `CheckConfig()` cache:
+// 1. Not cached, success: `CheckConfig()` is called, returns success, and `ApplyConfig()` is
+//    called.
+// 2. Cached, success: `CheckConfig()` is skipped, even when layout diffs are sent, and
+//    `ApplyConfig()` is called.
+// 3. Not cached, failure: `CheckConfig()` is called, returns failure, `ApplyConfig()` is not
+//    called, and `DiscardConfig()` is.
 // 4. Cached, failure: No FIDL calls are made, and an error is returned.
 TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
   // Create a couple of layers to use.
@@ -958,6 +1134,7 @@ TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
 
     const ImageId kImageId(1);
     const EventId kWaitEventId(1);
+    mock_coordinator_->MarkImageImported(kImageId);
     coordinator_proxy_->SetLayerImage(image_layer_id, kImageId, kWaitEventId);
   }
 
@@ -1035,12 +1212,13 @@ TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
             // 1 SetDisplayLayers
             10U);
   EXPECT_EQ(coordinator_proxy_->api_calls_sent(),
-            // TODO(https://fxbug.dev/449807074): +1 extra call to `SetLayerImage`.
-            10U + 1U);
+            // `ValidateDraftLayout()` rejects the config before `SetLayerImage2()` is sent.
+            10U);
 
-  // Go through the same 3 configs.  We should get the same results as before, but without needing
-  // to call `CheckConfig()`.
-  mock_coordinator_->set_check_config_fn([](WireConfigResult* out) { ASSERT_TRUE(false); });
+  // Pass 2: The single-layer configs hit the cache as success, so `CheckConfig()` is skipped even
+  // though their display layers diffs are sent to the coordinator.
+  mock_coordinator_->set_check_config_fn(
+      [](WireConfigResult* out) { *out = WireConfigResult::kOk; });
 
   coordinator_proxy_->SetDisplayLayers(kDisplayID, {&color_layer_id, 1});
   result = coordinator_proxy_->ApplyConfig(kConfigStamp);
@@ -1064,6 +1242,7 @@ TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
   EXPECT_EQ(mock_coordinator_->check_config_count(), 3U);
   EXPECT_EQ(mock_coordinator_->discard_config_count(), 1U);
 
+  // The two-layer config is a cached failure: it skips `CheckConfig()` without sending diffs.
   coordinator_proxy_->SetDisplayLayers(kDisplayID, layer_ids);
   result = coordinator_proxy_->ApplyConfig(kConfigStamp);
   EXPECT_TRUE(result.is_error());
@@ -1086,14 +1265,15 @@ TEST_F(CoordinatorProxyTest, ApplyConfig_CheckConfigCache) {
             // NOTE: the third SetDisplayLayers is not sent because the proxy was able to determine
             //       that CheckConfig would fail without calling SetDisplayLayers, and then needing
             //       to subsequently call DiscardConfig to clean up afterward.
-            // TODO(https://fxbug.dev/449807074): +1 previous +1 new extra call to `SetLayerImage`;
-            // the color-only config sends none.
-            12U + 2U);
+            // TODO(https://fxbug.dev/449807074): +1 extra call to `SetLayerImage2()` for the
+            // cached image-only config; rejected and color-only configs send none.
+            12U + 1U);
 }
 
 // Helper for CheckConfigHeuristics test.  Sets up the display, and a simple config with one
 // non-fullscreen layer, which triggers the "only fullscreen layers allowed" heuristic.
-static void CheckConfigHeuristicsTestSetup(CoordinatorProxy& proxy) {
+static void CheckConfigHeuristicsTestSetup(CoordinatorProxy& proxy,
+                                           MockDisplayCoordinator* mock = nullptr) {
   const DisplayId display_id(1);
   const DisplayMode display_mode({.active_area = types::Extent2({.width = 1920, .height = 1080}),
                                   .refresh_rate_millihertz = 60000,
@@ -1116,6 +1296,9 @@ static void CheckConfigHeuristicsTestSetup(CoordinatorProxy& proxy) {
   proxy.SetLayerPrimaryAlpha(layer_id, kBlendMode, kAlpha);
 
   const EventId kWaitEventId(1);
+  if (mock) {
+    mock->MarkImageImported(kImageId);
+  }
   proxy.SetLayerImage(layer_id, kImageId, kWaitEventId);
 
   proxy.SetDisplayLayers(display_id, std::vector{layer_id});
@@ -1130,7 +1313,7 @@ TEST_F(CoordinatorProxyTest, CheckConfigHeuristics) {
   {
     auto [mock, proxy] =
         MakeMockDisplayCoordinatorAndCoordinatorProxy({.enable_heuristics = false});
-    CheckConfigHeuristicsTestSetup(*proxy);
+    CheckConfigHeuristicsTestSetup(*proxy, mock.get());
     EXPECT_EQ(proxy->ApplyConfig(config_stamp).status_value(), ZX_OK);
 
     // Drain all calls before destroying mock/proxy.
@@ -1140,11 +1323,865 @@ TEST_F(CoordinatorProxyTest, CheckConfigHeuristics) {
   // Heuristics enabled, so `ApplyConfig()` fails.
   {
     auto [mock, proxy] = MakeMockDisplayCoordinatorAndCoordinatorProxy({.enable_heuristics = true});
-    CheckConfigHeuristicsTestSetup(*proxy);
+    CheckConfigHeuristicsTestSetup(*proxy, mock.get());
     EXPECT_EQ(proxy->ApplyConfig(config_stamp).status_value(), ZX_ERR_BAD_STATE);
 
     // Drain all calls before destroying mock/proxy.
     PingMockDisplayCoordinator(proxy.get());
+  }
+}
+
+// Guard against sending `SetLayerImage2(kInvalidImageId)` when `ValidateDraftLayout()` runs on a
+// newly-configured image layer before its image has been imported and bound via `SetLayerImage()`.
+TEST_F(CoordinatorProxyTest, ValidateDraftLayoutBeforeSetLayerImageCommitsCleanly) {
+  LayerCallRecorder recorder;
+  recorder.Attach(*mock_coordinator_);
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  const DisplayId kDisplayId(1);
+  const Extent2 kImageExtent({.width = 100, .height = 100});
+  const Rectangle kSrcFrame({.x = 0, .y = 0, .width = 100, .height = 100});
+  const Rectangle kDestFrame({.x = 0, .y = 0, .width = 200, .height = 200});
+
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_id, kImageExtent, /*image_tiling_type=*/0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrcFrame,
+                                              kDestFrame);
+  coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, BlendMode::kStraightAlpha(), 0.5f);
+  coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&layer_id, 1));
+
+  // Layout validation sends only the layout commands and `CheckConfig()`, with no image bound yet.
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  EXPECT_EQ(coordinator_proxy_->apply_config_calls_received(), 1u);
+  EXPECT_EQ(coordinator_proxy_->apply_config_calls_sent(), 0u);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("config", layer_id),
+                                LayerCallRecorder::Call("position", layer_id),
+                                LayerCallRecorder::Call("alpha", layer_id),
+                                "check",
+                            }));
+  EXPECT_EQ(mock_coordinator_->set_layer_image_count(), 0u);
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 0u);
+
+  // Binding the image afterward and committing sends only `SetLayerImage2()` and `CommitConfig()`,
+  // without re-running `CheckConfig()`.
+  const ImageId kImageId(7);
+  const EventId kWaitEventId(3);
+  const WireConfigStamp kStamp{.value = 42};
+  mock_coordinator_->MarkImageImported(kImageId);
+  coordinator_proxy_->SetLayerImage(layer_id, kImageId, kWaitEventId);
+  coordinator_proxy_->CommitValidatedConfig(kStamp);
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+  EXPECT_EQ(coordinator_proxy_->apply_config_calls_sent(), 1u);
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("config", layer_id),
+                                LayerCallRecorder::Call("position", layer_id),
+                                LayerCallRecorder::Call("alpha", layer_id),
+                                "check",
+                                LayerCallRecorder::Call("image", layer_id),
+                                "commit",
+                            }));
+  EXPECT_EQ(recorder.image_id.value, kImageId.value());
+  EXPECT_EQ(recorder.wait_event_id.value, kWaitEventId.ToFidl().value);
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->last_committed_config_stamp().value, kStamp.value);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, RawCommitConfigWithoutImageIsIllegal) {
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  ConfigureDisplayedPrimaryLayer(layer_id);
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+
+  // 1. Directly bypass `CoordinatorProxy`'s `FX_CHECK` by issuing `CommitConfig()` directly on the
+  // raw client. The mock coordinator flags an illegal action for committing a primary layer without
+  // an image.
+  fidl::Arena arena;
+  auto res = coordinator_proxy_->raw()->CommitConfig(
+      fuchsia_hardware_display::wire::CoordinatorCommitConfigRequest::Builder(arena)
+          .stamp(WireConfigStamp{.value = 1})
+          .Build());
+  EXPECT_TRUE(res.ok());
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 1u);
+
+  // 2. `SetLayerImage2()` with invalid image ID 0 (`kInvalidDispId`) is illegal.
+  auto set_img_res = coordinator_proxy_->raw()->SetLayerImage2(
+      layer_id.ToFidl(), WireImageId{.value = fuchsia_hardware_display_types::wire::kInvalidDispId},
+      kInvalidEventId.ToFidl());
+  EXPECT_TRUE(set_img_res.ok());
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 2u);
+
+  // 3. Commit a valid displayed primary layer with an imported image, then release that image and
+  // call `CommitConfig()` without rebinding: `ReleaseImage()` clears the layer's image on the mock,
+  // so the commit is illegal.
+  const ImageId kImageId(1);
+  ASSERT_TRUE(coordinator_proxy_
+                  ->ImportImage(Extent2({.width = 100, .height = 100}), 0,
+                                WireBufferCollectionId{.value = 1}, 0, kImageId)
+                  .is_ok());
+  coordinator_proxy_->SetLayerImage(layer_id, kImageId, kInvalidEventId);
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 2});
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 2u);
+
+  coordinator_proxy_->ReleaseImage(kImageId);
+  auto post_release_commit = coordinator_proxy_->raw()->CommitConfig(
+      fuchsia_hardware_display::wire::CoordinatorCommitConfigRequest::Builder(arena)
+          .stamp(WireConfigStamp{.value = 3})
+          .Build());
+  EXPECT_TRUE(post_release_commit.ok());
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 3u);
+
+  // 4. `DestroyLayer()` on a layer that is in the display layer list is illegal.
+  auto destroy_res = coordinator_proxy_->raw()->DestroyLayer(layer_id.ToFidl());
+  EXPECT_TRUE(destroy_res.ok());
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 4u);
+}
+
+TEST_F(CoordinatorProxyTest, ValidateDraftLayoutTwiceIsIdempotent) {
+  const ImageId kImageId(1);
+  const WireBufferCollectionId kCollectionId{.value = 1};
+  const Extent2 kExtent({.width = 100, .height = 100});
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 0, kImageId).is_ok());
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  ConfigureDisplayedPrimaryLayer(layer_id);
+  coordinator_proxy_->SetLayerImage(layer_id, kImageId, kInvalidEventId);
+
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  const uint64_t check_calls_sent = coordinator_proxy_->check_config_calls_sent();
+  const uint64_t check_calls_skipped = coordinator_proxy_->check_config_calls_skipped();
+
+  // Calling `ValidateDraftLayout()` a second time while already validated is an idempotent no-op.
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), check_calls_sent);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), check_calls_skipped);
+
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 1});
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, DiscardValidatedLayoutWhenNotValidatedIsNoop) {
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+  // Calling `DiscardValidatedLayout()` when no layout has been validated is a safe no-op.
+  coordinator_proxy_->DiscardValidatedLayout();
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->discard_config_count(), 0u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, DestroyUndisplayedLayerWhileValidatedCommitsCleanly) {
+  const ImageId kImageId(1);
+  const WireBufferCollectionId kCollectionId{.value = 1};
+  const Extent2 kExtent({.width = 100, .height = 100});
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 0, kImageId).is_ok());
+
+  const LayerId displayed_layer = coordinator_proxy_->CreateLayer();
+  const LayerId undisplayed_layer = coordinator_proxy_->CreateLayer();
+  ConfigureDisplayedPrimaryLayer(displayed_layer);
+  coordinator_proxy_->SetLayerImage(displayed_layer, kImageId, kInvalidEventId);
+
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+
+  // Destroying an undisplayed layer while validated is permitted.
+  coordinator_proxy_->DestroyLayer(undisplayed_layer);
+
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 1});
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->destroy_layer_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, CheckConfigCacheHitWithLayoutDiffSkipsCheckConfig) {
+  const ImageId kImage1(1);
+  const ImageId kImage2(2);
+  const WireBufferCollectionId kCollectionId{.value = 1};
+  const Extent2 kExtent({.width = 100, .height = 100});
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 0, kImage1).is_ok());
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 1, kImage2).is_ok());
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  const Rectangle kSrc({.x = 0, .y = 0, .width = 100, .height = 100});
+  const Rectangle kDest1({.x = 0, .y = 0, .width = 100, .height = 100});
+  const Rectangle kDest2({.x = 10, .y = 10, .width = 100, .height = 100});
+
+  // Frame 1: populate cache for layout 1.
+  ConfigureDisplayedPrimaryLayer(layer_id);
+  coordinator_proxy_->SetLayerImage(layer_id, kImage1, kInvalidEventId);
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 1u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 1u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 0u);
+
+  // Frame 2: populate cache for layout 2.
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrc, kDest2);
+  coordinator_proxy_->SetLayerImage(layer_id, kImage2, kInvalidEventId);
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 0u);
+
+  // Frame 3: switch back to layout 1 (position `kDest1`). This hits `check_config_cache_`, so
+  // `CheckConfig()` is skipped even though the position diff is sent.
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrc, kDest1);
+  coordinator_proxy_->SetLayerImage(layer_id, kImage1, kInvalidEventId);
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 3});
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 3u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+
+  // Frame 4: no layout change (same position `kDest1`, same layers), so `CheckConfig()` is skipped
+  // again.
+  coordinator_proxy_->SetLayerImage(layer_id, kImage1, kInvalidEventId);
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 4});
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_sent(), 2u);
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 2u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 4u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, ReleaseImageAfterValidateThenRebindCommitsReplacement) {
+  LayerCallRecorder recorder;
+  recorder.Attach(*mock_coordinator_);
+
+  const ImageId kImageA(1);
+  const ImageId kImageB(2);
+  const WireBufferCollectionId kCollectionId{.value = 1};
+  const Extent2 kExtent({.width = 100, .height = 100});
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 0, kImageA).is_ok());
+  ASSERT_TRUE(coordinator_proxy_->ImportImage(kExtent, 0, kCollectionId, 1, kImageB).is_ok());
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  const Rectangle kSrc({.x = 0, .y = 0, .width = 100, .height = 100});
+  const Rectangle kDest2({.x = 10, .y = 10, .width = 100, .height = 100});
+
+  ConfigureDisplayedPrimaryLayer(layer_id);
+  coordinator_proxy_->SetLayerImage(layer_id, kImageA, kInvalidEventId);
+
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  recorder.calls.clear();
+
+  // Next frame: change layer's position and validate the layout.
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrc, kDest2);
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+
+  // In the validated window: release Image A, bind Image B, and commit.
+  coordinator_proxy_->ReleaseImage(kImageA);
+  coordinator_proxy_->SetLayerImage(layer_id, kImageB, kInvalidEventId);
+  coordinator_proxy_->CommitValidatedConfig(WireConfigStamp{.value = 2});
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("position", layer_id),
+                                "check",
+                                LayerCallRecorder::Call("image", layer_id),
+                                "commit",
+                            }));
+  EXPECT_EQ(recorder.image_id.value, kImageB.value());
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 2u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 2u);
+  EXPECT_EQ(mock_coordinator_->release_image_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+// When a frame aborts after `ValidateDraftLayout()` succeeded (for example, because a display image
+// import failed), `DiscardValidatedLayout()` sends `DiscardConfig()` on both the uncached and
+// cached attempts and reverts draft state back to the last committed state.
+TEST_F(CoordinatorProxyTest, DiscardValidatedLayoutRevertsPrimaryConfigAndPreservesAppliedState) {
+  LayerCallRecorder recorder;
+  recorder.Attach(*mock_coordinator_);
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  const DisplayId kDisplayId(1);
+  const Extent2 kInitialExtent({.width = 100, .height = 100});
+  const Rectangle kSrcFrame({.x = 0, .y = 0, .width = 100, .height = 100});
+  const Rectangle kInitialDest({.x = 0, .y = 0, .width = 200, .height = 200});
+  const float kInitialAlpha = 0.5f;
+  const ImageId kInitialImageId(1);
+
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_id, kInitialExtent, /*image_tiling_type=*/0);
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrcFrame,
+                                              kInitialDest);
+  coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, BlendMode::kStraightAlpha(), kInitialAlpha);
+  mock_coordinator_->MarkImageImported(kInitialImageId);
+  coordinator_proxy_->SetLayerImage(layer_id, kInitialImageId, kInvalidEventId);
+  coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&layer_id, 1));
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 1}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  recorder.calls.clear();
+
+  // Validate a new layout with different image dimensions (`SetLayerPrimaryConfig()` sent) and a
+  // different alpha, then abort it: once on a cache miss, which sends `CheckConfig()`, and once on
+  // a cache hit, which skips it. Layout diffs are sent on both attempts, so both discard.
+  const Extent2 kAbortedExtent({.width = 120, .height = 120});
+  const Rectangle kAbortedSrc({.x = 0, .y = 0, .width = 120, .height = 120});
+  const float kAbortedAlpha = 0.8f;
+  for (uint32_t expected_discards : {1u, 2u}) {
+    SCOPED_TRACE(expected_discards);
+    coordinator_proxy_->SetLayerPrimaryConfig(layer_id, kAbortedExtent, /*image_tiling_type=*/0);
+    coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kAbortedSrc,
+                                                kInitialDest);
+    coordinator_proxy_->SetLayerPrimaryAlpha(layer_id, BlendMode::kStraightAlpha(), kAbortedAlpha);
+
+    ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+    EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+    coordinator_proxy_->DiscardValidatedLayout();
+    EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+
+    PingMockDisplayCoordinator();
+    EXPECT_EQ(mock_coordinator_->discard_config_count(), expected_discards);
+    EXPECT_EQ(mock_coordinator_->commit_config_count(), 1u);
+    EXPECT_EQ(mock_coordinator_->check_config_count(), 2u);
+  }
+  EXPECT_EQ(coordinator_proxy_->check_config_calls_skipped(), 1u);
+  recorder.calls.clear();
+
+  // Subsequent frame updates only position: neither the aborted `120x120` config nor `0.8` alpha
+  // is sent, and `kInitialImageId` remains the layer's image.
+  const Rectangle kNextDest({.x = 0, .y = 0, .width = 300, .height = 300});
+  coordinator_proxy_->SetLayerPrimaryPosition(layer_id, RotateFlip::kIdentity(), kSrcFrame,
+                                              kNextDest);
+  ASSERT_EQ(coordinator_proxy_->ApplyConfig(WireConfigStamp{.value = 2}).status_value(), ZX_OK);
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(recorder.calls, (std::vector<std::string>{
+                                LayerCallRecorder::Call("position", layer_id),
+                                "check",
+                                LayerCallRecorder::Call("image", layer_id),
+                                "commit",
+                            }));
+  EXPECT_EQ(recorder.image_id.value, kInitialImageId.value());
+  EXPECT_EQ(mock_coordinator_->check_config_count(), 3u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 2u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+// `ValidateDraftLayout()` must not send `SetLayerImage2()` when `CheckConfig()` rejects the layout,
+// even if `SetLayerImage()` was already called on the draft.
+TEST_F(CoordinatorProxyTest, ValidateDraftLayoutFailureSendsNoSetLayerImage2) {
+  mock_coordinator_->set_check_config_fn(
+      [](WireConfigResult* out) { *out = WireConfigResult::kInvalidConfig; });
+
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  coordinator_proxy_->SetLayerPrimaryConfig(layer_id, Extent2({.width = 100, .height = 100}),
+                                            /*image_tiling_type=*/0);
+  const ImageId kImageId(1);
+  mock_coordinator_->MarkImageImported(kImageId);
+  coordinator_proxy_->SetLayerImage(layer_id, kImageId, kInvalidEventId);
+  coordinator_proxy_->SetDisplayLayers(DisplayId(1), std::span<const LayerId>(&layer_id, 1));
+
+  EXPECT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(coordinator_proxy_->has_validated_layout());
+  PingMockDisplayCoordinator();
+  EXPECT_EQ(mock_coordinator_->set_layer_primary_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->set_layer_image_count(), 0u);
+  EXPECT_EQ(mock_coordinator_->discard_config_count(), 1u);
+  EXPECT_EQ(mock_coordinator_->commit_config_count(), 0u);
+  EXPECT_EQ(mock_coordinator_->illegal_action_count(), 0u);
+}
+
+TEST_F(CoordinatorProxyTest, ImportAndReleaseEventUpdatesStateAndInspect) {
+  inspect::Inspector inspector;
+  AsyncTestHarness harness(*this, inspector.GetRoot().CreateChild("coordinator_proxy"));
+  auto& mock = harness.mock;
+  auto& proxy = harness.proxy;
+
+  auto read_inspect_uint = [&](const char* prop_name) -> std::optional<uint64_t> {
+    auto result = inspect::ReadFromVmo(inspector.DuplicateVmo());
+    if (result.is_error()) {
+      ADD_FAILURE() << "Failed to read Inspect VMO";
+      return std::nullopt;
+    }
+    auto hierarchy = result.take_value();
+    const auto* child = hierarchy.GetByPath({"coordinator_proxy"});
+    if (child == nullptr) {
+      ADD_FAILURE() << "Missing coordinator_proxy Inspect child";
+      return std::nullopt;
+    }
+    const auto* prop = child->node().get_property<inspect::UintPropertyValue>(prop_name);
+    if (prop == nullptr) {
+      ADD_FAILURE() << "Missing Inspect property: " << prop_name;
+      return std::nullopt;
+    }
+    return prop->value();
+  };
+
+  zx::event explicit_event;
+  zx::event generated_event;
+  ASSERT_EQ(zx::event::create(0, &explicit_event), ZX_OK);
+  ASSERT_EQ(zx::event::create(0, &generated_event), ZX_OK);
+
+  const EventId kExplicitId(100);
+  proxy->ImportEvent(std::move(explicit_event), kExplicitId);
+  EXPECT_EQ(read_inspect_uint("Imported Events (total)"), 1u);
+  EXPECT_EQ(read_inspect_uint("Imported Events (current)"), 1u);
+
+  const EventId generated_id = proxy->ImportEvent(generated_event);
+  EXPECT_NE(generated_id, kInvalidEventId);
+  EXPECT_NE(generated_id, kExplicitId);
+  EXPECT_EQ(read_inspect_uint("Imported Events (total)"), 2u);
+  EXPECT_EQ(read_inspect_uint("Imported Events (current)"), 2u);
+
+  PingMockDisplayCoordinator(proxy.get());
+  EXPECT_EQ(mock->import_event_count(), 2u);
+  EXPECT_EQ(mock->release_event_count(), 0u);
+  EXPECT_EQ(mock->illegal_action_count(), 0u);
+
+  proxy->ReleaseEvent(kExplicitId);
+  EXPECT_EQ(read_inspect_uint("Imported Events (total)"), 2u);
+  EXPECT_EQ(read_inspect_uint("Imported Events (current)"), 1u);
+
+  proxy->ReleaseEvent(generated_id);
+  EXPECT_EQ(read_inspect_uint("Imported Events (total)"), 2u);
+  EXPECT_EQ(read_inspect_uint("Imported Events (current)"), 0u);
+
+  PingMockDisplayCoordinator(proxy.get());
+  EXPECT_EQ(mock->release_event_count(), 2u);
+  EXPECT_EQ(mock->illegal_action_count(), 0u);
+
+  // Re-importing the released explicit `EventId` succeeds because `ReleaseEvent()` erased it.
+  zx::event reimported_event;
+  ASSERT_EQ(zx::event::create(0, &reimported_event), ZX_OK);
+  proxy->ImportEvent(std::move(reimported_event), kExplicitId);
+  EXPECT_EQ(read_inspect_uint("Imported Events (total)"), 3u);
+  EXPECT_EQ(read_inspect_uint("Imported Events (current)"), 1u);
+  PingMockDisplayCoordinator(proxy.get());
+  EXPECT_EQ(mock->import_event_count(), 3u);
+  EXPECT_EQ(mock->illegal_action_count(), 0u);
+}
+
+// Exercises asynchronous `ImportImage()` with `CoordinatorProxy`'s client bound to a dedicated
+// reply loop (matching Scenic's off-main reply loop): success with `ReleaseImage()` after `ZX_OK`,
+// automatic unregistration on coordinator domain error and deterministic epitaph peer-closed
+// transport error, local proxy teardown while a request is in flight, and `reply_loop.Shutdown()`.
+TEST_F(CoordinatorProxyTest, AsyncImportImageSuccessFailurePeerCloseAndTeardown) {
+  const Extent2 kExtent({.width = 64, .height = 48});
+  const uint32_t kTilingType = fuchsia_hardware_display_types::kImageTilingTypeCapture;
+  const WireBufferCollectionId kCollectionId{.value = 10};
+  const uint32_t kBufferIndex = 4;
+
+  inspect::Inspector inspector;
+  auto read_inspect_image_count = [&](const char* child_name =
+                                          "coordinator_proxy") -> std::optional<uint64_t> {
+    auto result = inspect::ReadFromVmo(inspector.DuplicateVmo());
+    if (result.is_error()) {
+      ADD_FAILURE() << "Failed to read Inspect VMO";
+      return std::nullopt;
+    }
+    auto hierarchy = result.take_value();
+    const auto* child = hierarchy.GetByPath({child_name});
+    if (child == nullptr) {
+      ADD_FAILURE() << "Missing Inspect child: " << child_name;
+      return std::nullopt;
+    }
+    const auto* prop =
+        child->node().get_property<inspect::UintPropertyValue>("Imported Images (current)");
+    if (prop == nullptr) {
+      ADD_FAILURE() << "Missing 'Imported Images (current)' property on " << child_name;
+      return std::nullopt;
+    }
+    return prop->value();
+  };
+
+  {
+    AsyncTestHarness harness(*this, inspector.GetRoot().CreateChild("coordinator_proxy"));
+    auto& mock = harness.mock;
+    auto& proxy = harness.proxy;
+    auto& reply_loop = harness.reply_loop;
+
+    // Verify all non-zero request fields received by the coordinator, and release only after
+    // `on_complete` reports `ZX_OK`.
+    std::optional<WireImageMetadata> captured_metadata;
+    std::optional<WireBufferCollectionId> captured_collection_id;
+    std::optional<uint32_t> captured_buffer_index;
+    std::optional<WireImageId> captured_image_id;
+    mock->set_import_image_fn(
+        [&](fuchsia_hardware_display::wire::CoordinatorImportImageRequest* request) {
+          captured_metadata = request->image_metadata;
+          captured_collection_id = request->buffer_collection_id;
+          captured_buffer_index = request->buffer_index;
+          captured_image_id = request->image_id;
+        });
+
+    std::optional<zx::result<>> ok_result;
+    proxy->ImportImage(kExtent, kTilingType, kCollectionId, kBufferIndex, ImageId(1),
+                       [&](zx::result<> res) { ok_result = res; });
+    EXPECT_EQ(proxy->import_image_calls_sent(), 1u);
+    EXPECT_EQ(proxy->current_image_count(), 1u);
+    EXPECT_EQ(read_inspect_image_count(), 1u);
+    EXPECT_FALSE(ok_result.has_value());
+
+    PingMockDisplayCoordinator(proxy.get());
+    reply_loop.RunUntilIdle();
+    ASSERT_TRUE(ok_result.has_value());
+    EXPECT_EQ(ok_result->status_value(), ZX_OK);
+    ASSERT_TRUE(captured_metadata.has_value());
+    EXPECT_EQ(Extent2::From(captured_metadata->dimensions), kExtent);
+    EXPECT_EQ(captured_metadata->tiling_type, kTilingType);
+    ASSERT_TRUE(captured_collection_id.has_value());
+    EXPECT_EQ(captured_collection_id->value, kCollectionId.value);
+    EXPECT_EQ(captured_buffer_index, kBufferIndex);
+    ASSERT_TRUE(captured_image_id.has_value());
+    EXPECT_EQ(captured_image_id->value, 1u);
+    EXPECT_EQ(proxy->current_image_count(), 1u);
+    EXPECT_EQ(read_inspect_image_count(), 1u);
+
+    proxy->ReleaseImage(ImageId(1));
+    EXPECT_EQ(proxy->current_image_count(), 0u);
+    EXPECT_EQ(read_inspect_image_count(), 0u);
+    PingMockDisplayCoordinator(proxy.get());
+    EXPECT_EQ(mock->illegal_action_count(), 0u);
+
+    mock->set_import_image_fn(nullptr);
+
+    // Domain error from coordinator: `CoordinatorProxy` unregisters `ImageId(2)` before invoking
+    // `on_complete`, and the caller never calls `ReleaseImage()`, so no illegal release is sent.
+    mock->set_import_image_result(ZX_ERR_NOT_SUPPORTED);
+    std::optional<zx::result<>> fail_result;
+    std::optional<uint64_t> count_in_fail_callback;
+    std::optional<uint64_t> inspect_in_fail_callback;
+    proxy->ImportImage(kExtent, kTilingType, kCollectionId, /*buffer_index=*/2, ImageId(2),
+                       [&](zx::result<> res) {
+                         fail_result = res;
+                         count_in_fail_callback = proxy->current_image_count();
+                         inspect_in_fail_callback = read_inspect_image_count();
+                       });
+    EXPECT_EQ(proxy->current_image_count(), 1u);
+    EXPECT_EQ(read_inspect_image_count(), 1u);
+
+    PingMockDisplayCoordinator(proxy.get());
+    reply_loop.RunUntilIdle();
+    ASSERT_TRUE(fail_result.has_value());
+    EXPECT_EQ(fail_result->status_value(), ZX_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(count_in_fail_callback, 0u);
+    EXPECT_EQ(inspect_in_fail_callback, 0u);
+    EXPECT_EQ(proxy->current_image_count(), 0u);
+    EXPECT_EQ(read_inspect_image_count(), 0u);
+    PingMockDisplayCoordinator(proxy.get());
+    EXPECT_EQ(mock->illegal_action_count(), 0u);
+    mock->set_import_image_result(ZX_OK);
+
+    // Deterministic epitaph peer-close using `RunWithInFlightPeerClose()`.
+    std::optional<zx::result<>> peer_closed_result;
+    std::optional<uint64_t> count_in_peer_closed_callback;
+    std::optional<uint64_t> inspect_in_peer_closed_callback;
+
+    harness.RunWithInFlightPeerClose([&] {
+      proxy->ImportImage(kExtent, kTilingType, kCollectionId, /*buffer_index=*/3, ImageId(3),
+                         [&](zx::result<> res) {
+                           peer_closed_result = res;
+                           count_in_peer_closed_callback = proxy->current_image_count();
+                           inspect_in_peer_closed_callback = read_inspect_image_count();
+                         });
+      EXPECT_EQ(proxy->current_image_count(), 1u);
+      EXPECT_EQ(read_inspect_image_count(), 1u);
+    });
+
+    ASSERT_TRUE(peer_closed_result.has_value());
+    EXPECT_EQ(peer_closed_result->status_value(), ZX_ERR_PEER_CLOSED);
+    EXPECT_EQ(count_in_peer_closed_callback, 0u);
+    EXPECT_EQ(inspect_in_peer_closed_callback, 0u);
+    EXPECT_EQ(proxy->current_image_count(), 0u);
+    EXPECT_EQ(read_inspect_image_count(), 0u);
+  }
+
+  // Local teardown while an `ImportImage()` request is in flight: resetting `proxy` delivers
+  // `ZX_ERR_CANCELED` without crashing.
+  {
+    AsyncTestHarness harness(*this, inspector.GetRoot().CreateChild("coordinator_proxy_teardown"));
+    ScopedServerBlock server_block(display_coordinator_loop_.dispatcher());
+
+    std::optional<zx::result<>> canceled_result;
+    harness.proxy->ImportImage(kExtent, kTilingType, kCollectionId, kBufferIndex, ImageId(4),
+                               [&](zx::result<> res) { canceled_result = res; });
+    EXPECT_EQ(read_inspect_image_count("coordinator_proxy_teardown"), 1u);
+
+    harness.proxy.reset();
+    harness.reply_loop.RunUntilIdle();
+    ASSERT_TRUE(canceled_result.has_value());
+    EXPECT_EQ(canceled_result->status_value(), ZX_ERR_CANCELED);
+
+    server_block.Unblock();
+  }
+
+  // `reply_loop.Shutdown()` while an `ImportImage()` request is in flight cancels the callback
+  // with `ZX_ERR_CANCELED` and cleans up bookkeeping without logging an ERROR.
+  {
+    AsyncTestHarness harness(*this,
+                             inspector.GetRoot().CreateChild("coordinator_proxy_loop_shutdown"));
+    ScopedServerBlock server_block(display_coordinator_loop_.dispatcher());
+
+    std::optional<zx::result<>> canceled_result;
+    harness.proxy->ImportImage(kExtent, kTilingType, kCollectionId, kBufferIndex, ImageId(5),
+                               [&](zx::result<> res) { canceled_result = res; });
+    EXPECT_EQ(harness.proxy->current_image_count(), 1u);
+    EXPECT_EQ(read_inspect_image_count("coordinator_proxy_loop_shutdown"), 1u);
+
+    harness.reply_loop.Shutdown();
+    server_block.Unblock();
+
+    ASSERT_TRUE(canceled_result.has_value());
+    EXPECT_EQ(canceled_result->status_value(), ZX_ERR_CANCELED);
+    EXPECT_EQ(harness.proxy->current_image_count(), 0u);
+    EXPECT_EQ(read_inspect_image_count("coordinator_proxy_loop_shutdown"), 0u);
+  }
+
+  // Calling `ImportImage()` after `reply_loop.Shutdown()` runs `on_complete` synchronously on the
+  // calling thread with `ZX_ERR_CANCELED` before `ImportImage()` returns (testing re-entrant
+  // locking of `SharedState::mutex` without deadlocking or logging an ERROR).
+  {
+    AsyncTestHarness harness(*this,
+                             inspector.GetRoot().CreateChild("coordinator_proxy_after_shutdown"));
+    harness.reply_loop.Shutdown();
+
+    std::optional<zx::result<>> sync_canceled_result;
+    harness.proxy->ImportImage(kExtent, kTilingType, kCollectionId, kBufferIndex, ImageId(6),
+                               [&](zx::result<> res) { sync_canceled_result = res; });
+    ASSERT_TRUE(sync_canceled_result.has_value());
+    EXPECT_EQ(sync_canceled_result->status_value(), ZX_ERR_CANCELED);
+    EXPECT_EQ(harness.proxy->current_image_count(), 0u);
+    EXPECT_EQ(read_inspect_image_count("coordinator_proxy_after_shutdown"), 0u);
+  }
+}
+
+TEST_F(CoordinatorProxyTest, AsyncBufferCollectionMethods) {
+  AsyncTestHarness harness(*this);
+  auto& mock = harness.mock;
+  auto& proxy = harness.proxy;
+  auto& reply_loop = harness.reply_loop;
+
+  const WireBufferCollectionId kCollectionId{.value = 55};
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+
+  std::optional<WireBufferCollectionId> captured_import_id;
+  bool captured_token_valid = false;
+  mock->set_import_buffer_collection_fn(
+      [&](WireBufferCollectionId id,
+          fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) {
+        captured_import_id = id;
+        captured_token_valid = token.is_valid();
+      });
+
+  std::optional<zx::result<>> import_result;
+  proxy->ImportBufferCollection(kCollectionId, std::move(token_client),
+                                [&](zx::result<> res) { import_result = res; });
+  EXPECT_FALSE(import_result.has_value());
+
+  PingMockDisplayCoordinator(proxy.get());
+  reply_loop.RunUntilIdle();
+  ASSERT_TRUE(import_result.has_value());
+  EXPECT_EQ(import_result->status_value(), ZX_OK);
+  EXPECT_EQ(mock->import_buffer_collection_count(), 1u);
+  ASSERT_TRUE(captured_import_id.has_value());
+  EXPECT_EQ(captured_import_id->value, kCollectionId.value);
+  EXPECT_TRUE(captured_token_valid);
+
+  std::optional<WireBufferCollectionId> captured_constraints_id;
+  std::optional<uint32_t> captured_tiling_type;
+  mock->set_set_buffer_collection_constraints_fn(
+      [&](WireBufferCollectionId id, WireImageBufferUsage usage) {
+        captured_constraints_id = id;
+        captured_tiling_type = usage.tiling_type;
+      });
+
+  std::optional<zx::result<>> constraints_result;
+  proxy->SetBufferCollectionConstraints(
+      kCollectionId,
+      WireImageBufferUsage{.tiling_type = fuchsia_hardware_display_types::kImageTilingTypeCapture},
+      [&](zx::result<> res) { constraints_result = res; });
+  PingMockDisplayCoordinator(proxy.get());
+  reply_loop.RunUntilIdle();
+  ASSERT_TRUE(constraints_result.has_value());
+  EXPECT_EQ(constraints_result->status_value(), ZX_OK);
+  EXPECT_EQ(mock->set_buffer_collection_constraints_count(), 1u);
+  ASSERT_TRUE(captured_constraints_id.has_value());
+  EXPECT_EQ(captured_constraints_id->value, kCollectionId.value);
+  EXPECT_EQ(captured_tiling_type, fuchsia_hardware_display_types::kImageTilingTypeCapture);
+
+  // Domain error propagation on `ImportBufferCollection()`.
+  mock->set_import_buffer_collection_result(ZX_ERR_NO_MEMORY);
+  auto [failing_token_client, failing_token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  std::optional<zx::result<>> failing_import_result;
+  proxy->ImportBufferCollection(WireBufferCollectionId{.value = 56},
+                                std::move(failing_token_client),
+                                [&](zx::result<> res) { failing_import_result = res; });
+  PingMockDisplayCoordinator(proxy.get());
+  reply_loop.RunUntilIdle();
+  ASSERT_TRUE(failing_import_result.has_value());
+  EXPECT_EQ(failing_import_result->status_value(), ZX_ERR_NO_MEMORY);
+  mock->set_import_buffer_collection_result(ZX_OK);
+
+  // Domain error propagation on `SetBufferCollectionConstraints()`.
+  mock->set_set_buffer_collection_constraints_result(ZX_ERR_NOT_SUPPORTED);
+  std::optional<zx::result<>> failing_constraints_result;
+  proxy->SetBufferCollectionConstraints(
+      kCollectionId,
+      WireImageBufferUsage{.tiling_type = fuchsia_hardware_display_types::kImageTilingTypeCapture},
+      [&](zx::result<> res) { failing_constraints_result = res; });
+  PingMockDisplayCoordinator(proxy.get());
+  reply_loop.RunUntilIdle();
+  ASSERT_TRUE(failing_constraints_result.has_value());
+  EXPECT_EQ(failing_constraints_result->status_value(), ZX_ERR_NOT_SUPPORTED);
+  mock->set_set_buffer_collection_constraints_result(ZX_OK);
+
+  std::optional<WireBufferCollectionId> captured_release_id;
+  mock->set_release_buffer_collection_fn(
+      [&](WireBufferCollectionId id) { captured_release_id = id; });
+  proxy->ReleaseBufferCollection(kCollectionId);
+  PingMockDisplayCoordinator(proxy.get());
+  EXPECT_EQ(mock->release_buffer_collection_count(), 1u);
+  ASSERT_TRUE(captured_release_id.has_value());
+  EXPECT_EQ(captured_release_id->value, kCollectionId.value);
+  EXPECT_EQ(mock->illegal_action_count(), 0u);
+
+  // Deterministic epitaph peer-close while requests from both methods are in flight.
+  auto [peer_close_token_client, peer_close_token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  const WireBufferCollectionId kPeerCloseCollectionId{.value = 57};
+  std::optional<zx::result<>> peer_closed_import_result;
+  std::optional<zx::result<>> peer_closed_constraints_result;
+
+  harness.RunWithInFlightPeerClose([&] {
+    proxy->ImportBufferCollection(kPeerCloseCollectionId, std::move(peer_close_token_client),
+                                  [&](zx::result<> res) { peer_closed_import_result = res; });
+    proxy->SetBufferCollectionConstraints(
+        kPeerCloseCollectionId,
+        WireImageBufferUsage{.tiling_type =
+                                 fuchsia_hardware_display_types::kImageTilingTypeCapture},
+        [&](zx::result<> res) { peer_closed_constraints_result = res; });
+  });
+
+  ASSERT_TRUE(peer_closed_import_result.has_value());
+  EXPECT_EQ(peer_closed_import_result->status_value(), ZX_ERR_PEER_CLOSED);
+  ASSERT_TRUE(peer_closed_constraints_result.has_value());
+  EXPECT_EQ(peer_closed_constraints_result->status_value(), ZX_ERR_PEER_CLOSED);
+
+  // Local teardown while `ImportBufferCollection()` and `SetBufferCollectionConstraints()` are in
+  // flight: resetting `proxy` delivers `ZX_ERR_CANCELED` to both callbacks.
+  {
+    AsyncTestHarness teardown_harness(*this);
+    ScopedServerBlock server_block(display_coordinator_loop_.dispatcher());
+
+    auto [teardown_token_client, teardown_token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    const WireBufferCollectionId kTeardownCollectionId{.value = 58};
+    std::optional<zx::result<>> canceled_import_result;
+    std::optional<zx::result<>> canceled_constraints_result;
+    teardown_harness.proxy->ImportBufferCollection(
+        kTeardownCollectionId, std::move(teardown_token_client),
+        [&](zx::result<> res) { canceled_import_result = res; });
+    teardown_harness.proxy->SetBufferCollectionConstraints(
+        kTeardownCollectionId,
+        WireImageBufferUsage{.tiling_type =
+                                 fuchsia_hardware_display_types::kImageTilingTypeCapture},
+        [&](zx::result<> res) { canceled_constraints_result = res; });
+
+    teardown_harness.proxy.reset();
+    teardown_harness.reply_loop.RunUntilIdle();
+    ASSERT_TRUE(canceled_import_result.has_value());
+    EXPECT_EQ(canceled_import_result->status_value(), ZX_ERR_CANCELED);
+    ASSERT_TRUE(canceled_constraints_result.has_value());
+    EXPECT_EQ(canceled_constraints_result->status_value(), ZX_ERR_CANCELED);
+
+    server_block.Unblock();
+  }
+
+  // `reply_loop.Shutdown()` while `ImportBufferCollection()` and
+  // `SetBufferCollectionConstraints()` are in flight delivers `ZX_ERR_CANCELED` without logging an
+  // ERROR.
+  {
+    AsyncTestHarness shutdown_harness(*this);
+    ScopedServerBlock server_block(display_coordinator_loop_.dispatcher());
+
+    auto [shutdown_token_client, shutdown_token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    const WireBufferCollectionId kShutdownCollectionId{.value = 59};
+    std::optional<zx::result<>> canceled_import_result;
+    std::optional<zx::result<>> canceled_constraints_result;
+    shutdown_harness.proxy->ImportBufferCollection(
+        kShutdownCollectionId, std::move(shutdown_token_client),
+        [&](zx::result<> res) { canceled_import_result = res; });
+    shutdown_harness.proxy->SetBufferCollectionConstraints(
+        kShutdownCollectionId,
+        WireImageBufferUsage{.tiling_type =
+                                 fuchsia_hardware_display_types::kImageTilingTypeCapture},
+        [&](zx::result<> res) { canceled_constraints_result = res; });
+
+    shutdown_harness.reply_loop.Shutdown();
+    server_block.Unblock();
+
+    ASSERT_TRUE(canceled_import_result.has_value());
+    EXPECT_EQ(canceled_import_result->status_value(), ZX_ERR_CANCELED);
+    ASSERT_TRUE(canceled_constraints_result.has_value());
+    EXPECT_EQ(canceled_constraints_result->status_value(), ZX_ERR_CANCELED);
+  }
+
+  // Calling `ImportBufferCollection()` and `SetBufferCollectionConstraints()` after
+  // `reply_loop.Shutdown()` runs `on_complete` synchronously on the calling thread with
+  // `ZX_ERR_CANCELED` before each call returns.
+  {
+    AsyncTestHarness after_shutdown_harness(*this);
+    after_shutdown_harness.reply_loop.Shutdown();
+
+    auto [after_token_client, after_token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    const WireBufferCollectionId kAfterShutdownCollectionId{.value = 60};
+    std::optional<zx::result<>> sync_canceled_import;
+    after_shutdown_harness.proxy->ImportBufferCollection(
+        kAfterShutdownCollectionId, std::move(after_token_client),
+        [&](zx::result<> res) { sync_canceled_import = res; });
+    ASSERT_TRUE(sync_canceled_import.has_value());
+    EXPECT_EQ(sync_canceled_import->status_value(), ZX_ERR_CANCELED);
+
+    std::optional<zx::result<>> sync_canceled_constraints;
+    after_shutdown_harness.proxy->SetBufferCollectionConstraints(
+        kAfterShutdownCollectionId,
+        WireImageBufferUsage{.tiling_type =
+                                 fuchsia_hardware_display_types::kImageTilingTypeCapture},
+        [&](zx::result<> res) { sync_canceled_constraints = res; });
+    ASSERT_TRUE(sync_canceled_constraints.has_value());
+    EXPECT_EQ(sync_canceled_constraints->status_value(), ZX_ERR_CANCELED);
   }
 }
 

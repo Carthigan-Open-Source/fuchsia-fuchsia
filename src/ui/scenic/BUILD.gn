@@ -18,6 +18,7 @@ group("tests") {
 
   public_deps = [
     ":allocation_unittests",
+    ":display_death_unittests",
     ":display_unittests",
     ":flatland_buffers_unittests",
     ":flatland_display_compositor_pixeltests",
@@ -74,6 +75,16 @@ fuchsia_unittest_package("display_unittests") {
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
+    }
+  }
+}
+
+fuchsia_unittest_package("display_death_unittests") {
+  manifest = "meta/display_death_unittests.cml"
+  deps = [ "lib/display/tests:death_unittests" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "FATAL"
     }
   }
 }

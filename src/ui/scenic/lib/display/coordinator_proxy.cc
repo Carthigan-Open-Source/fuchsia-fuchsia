@@ -4,9 +4,11 @@
 
 #include "src/ui/scenic/lib/display/coordinator_proxy.h"
 
+#include <lib/fit/defer.h>
 #include <lib/trace/event.h>
 
 #include <algorithm>
+#include <string_view>
 
 #include "src/ui/scenic/lib/utils/fidl_array_cast.h"
 #include "src/ui/scenic/lib/utils/logging.h"
@@ -19,6 +21,40 @@
 static constexpr size_t kCheckConfigCacheSize = 20;
 
 namespace display {
+
+namespace {
+
+// FIDL client `status()` returns the server's epitaph on `kPeerClosedWhileReading`, so peer close
+// is mapped to `ZX_ERR_PEER_CLOSED` so that callers can tell a dead coordinator channel apart from
+// a method error.
+zx_status_t TransportErrorStatus(const fidl::Status& status) {
+  if (status.is_peer_closed()) {
+    return ZX_ERR_PEER_CLOSED;
+  }
+  return status.status();
+}
+
+bool IsLocalTeardown(const fidl::Status& status) {
+  return status.reason() == fidl::Reason::kUnbind || status.is_dispatcher_shutdown();
+}
+
+template <typename Result>
+zx::result<> UnwrapCoordinatorResult(const Result& result, std::string_view method) {
+  if (!result.ok()) {
+    if (!IsLocalTeardown(result)) {
+      FX_LOGS(ERROR) << method << " transport error: " << result.FormatDescription();
+    }
+    return zx::error(TransportErrorStatus(result));
+  }
+  if (result->is_error()) {
+    const zx_status_t error_value = result->error_value();
+    FX_LOGS(ERROR) << method << " method error: " << zx_status_get_string(error_value);
+    return zx::error(error_value);
+  }
+  return zx::ok();
+}
+
+}  // namespace
 
 CoordinatorProxy::CoordinatorProxy(
     fidl::ClientEnd<fuchsia_hardware_display::Coordinator> coordinator,
@@ -44,7 +80,11 @@ CoordinatorProxy::CoordinatorProxy(
   inspect_check_config_calls_sent_ = inspect_node_.CreateUint("CheckConfig Calls Sent", 0);
   inspect_check_config_cache_size_ = inspect_node_.CreateUint("CheckConfig Cache Size", 0);
   inspect_import_image_count_ = inspect_node_.CreateUint("Imported Images (total)", 0);
-  inspect_current_image_count_ = inspect_node_.CreateUint("Imported Images (current)", 0);
+  {
+    std::scoped_lock lock(shared_state_->mutex);
+    shared_state_->inspect_current_image_count =
+        inspect_node_.CreateUint("Imported Images (current)", 0);
+  }
   inspect_import_event_count_ = inspect_node_.CreateUint("Imported Events (total)", 0);
   inspect_current_event_count_ = inspect_node_.CreateUint("Imported Events (current)", 0);
 
@@ -68,20 +108,28 @@ CoordinatorProxy::CoordinatorProxy(
 #endif
 }
 
-zx::result<> CoordinatorProxy::ImportImage(types::Extent2 image_dimensions,
-                                           uint32_t image_tiling_type,
+CoordinatorProxy::~CoordinatorProxy() {
+  std::scoped_lock lock(shared_state_->mutex);
+  // Reset the property so late asynchronous replies on `coordinator_`'s dispatcher do not access
+  // an inspect property whose owning node in this `CoordinatorProxy` has been destroyed.
+  shared_state_->inspect_current_image_count = inspect::UintProperty();
+}
+
+zx::result<> CoordinatorProxy::ImportImage(Extent2 image_dimensions, uint32_t image_tiling_type,
                                            WireBufferCollectionId buffer_collection_id,
                                            uint32_t buffer_index, ImageId image_id) {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ImportImage", "image_id", image_id.value());
   CP_VERBOSE_LOG << "CoordinatorProxy::ImportImage(image_dimensions=" << image_dimensions << ")";
 
   IncrementImportImageCallsSent();
-  FX_DCHECK(!images_.contains(image_id)) << "Not expecting to find image_id=" << image_id.value();
 
-  fuchsia_hardware_display_types::wire::ImageMetadata image_metadata{
+  WireImageMetadata image_metadata{
       .dimensions = image_dimensions.ToWire(),
       .tiling_type = image_tiling_type,
   };
 
+  // TODO(https://fxbug.dev/580156981): Synchronous `ImportImage()` will be removed once all callers
+  // are migrated to the asynchronous overload.
   const auto import_image_result = coordinator_.sync()->ImportImage(
       image_metadata, buffer_collection_id, buffer_index, image_id.ToFidl());
   if (!import_image_result.ok()) {
@@ -94,21 +142,82 @@ zx::result<> CoordinatorProxy::ImportImage(types::Extent2 image_dimensions,
     return zx::error(error_value);
   }
 
-  images_.insert(image_id);
-  UpdateCurrentImageCount();
+  // A duplicate of an already-completed import returns the server's error from the FIDL call
+  // above rather than reaching `FX_CHECK(inserted)`, so this check catches only a collision with a
+  // pending async import.
+  {
+    std::scoped_lock lock(shared_state_->mutex);
+    const auto [_, inserted] = shared_state_->images.insert(image_id);
+    FX_CHECK(inserted) << "Not expecting to find image_id=" << image_id.value();
+    shared_state_->UpdateCurrentImageCountLocked();
+  }
   return zx::ok();
 }
 
-void CoordinatorProxy::ReleaseImage(const ImageId& image_id) {
-  CP_VERBOSE_LOG << "CoordinatorProxy::ReleaseImage";
-  FX_DCHECK(images_.erase(image_id)) << "Expected to find image_id=" << image_id.value();
-  UpdateCurrentImageCount();
+void CoordinatorProxy::ImportImage(Extent2 image_dimensions, uint32_t image_tiling_type,
+                                   WireBufferCollectionId buffer_collection_id,
+                                   uint32_t buffer_index, ImageId image_id,
+                                   ResultCallback on_complete) {
+  // Intentionally unguarded: this is a non-per-frame resource import, matching surrounding Scenic
+  // trace flows and avoiding conditional `TRACE_FLOW_END()` guards.
+  const trace_flow_id_t flow_id = TRACE_NONCE();
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ImportImage", "image_id", image_id.value());
+  TRACE_FLOW_BEGIN("gfx", "display::CoordinatorProxy::ImportImage", flow_id);
+  CP_VERBOSE_LOG << "CoordinatorProxy::ImportImage(async, image_dimensions=" << image_dimensions
+                 << ")";
 
-  // TODO(https://fxbug.dev/449807074): this shouldn't be necessary, but due to the workaround for
-  // this issue in `Layer::SendImageLayerDiffsToCoordinator()` we can sometimes resend
-  // `SetLayerImage2()` with an `image_id` that has already been release.  This causes the
-  // coordinator to kill Scenic's connection.  Consider removing this workaround after 449807074 is
-  // fixed; we might want to leave it because it's cheap compared to the FIDL call anyway.
+  IncrementImportImageCallsSent();
+  {
+    std::scoped_lock lock(shared_state_->mutex);
+    const auto [_, inserted] = shared_state_->images.insert(image_id);
+    FX_CHECK(inserted) << "Not expecting to find image_id=" << image_id.value();
+    shared_state_->UpdateCurrentImageCountLocked();
+  }
+
+  WireImageMetadata image_metadata{
+      .dimensions = image_dimensions.ToWire(),
+      .tiling_type = image_tiling_type,
+  };
+
+  // The reply may run on another thread (on `coordinator_`'s dispatcher) and after this
+  // `CoordinatorProxy` is destroyed, so the lambda captures only `shared_state_`.
+  coordinator_->ImportImage(image_metadata, buffer_collection_id, buffer_index, image_id.ToFidl())
+      .ThenExactlyOnce(
+          [state = shared_state_, image_id, flow_id, on_complete = std::move(on_complete)](
+              fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::ImportImage>&
+                  result) mutable {
+            TRACE_DURATION("gfx", "display::CoordinatorProxy::ImportImage[reply]", "image_id",
+                           image_id.value());
+            TRACE_FLOW_END("gfx", "display::CoordinatorProxy::ImportImage", flow_id);
+            zx::result<> status = UnwrapCoordinatorResult(result, "ImportImage");
+            if (status.is_error()) {
+              std::scoped_lock lock(state->mutex);
+              const size_t erased = state->images.erase(image_id);
+              FX_CHECK(erased == 1u)
+                  << "ImportImage() of image_id=" << image_id.value()
+                  << " failed after ReleaseImage() was called while the import was pending";
+              state->UpdateCurrentImageCountLocked();
+            }
+            on_complete(status);
+          });
+}
+
+void CoordinatorProxy::ReleaseImage(const ImageId& image_id) {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ReleaseImage", "image_id", image_id.value());
+  CP_VERBOSE_LOG << "CoordinatorProxy::ReleaseImage";
+  {
+    std::scoped_lock lock(shared_state_->mutex);
+    const size_t erased = shared_state_->images.erase(image_id);
+    FX_CHECK(erased == 1u) << "Expected to find image_id=" << image_id.value();
+    shared_state_->UpdateCurrentImageCountLocked();
+  }
+
+  // `ReleaseImage()` removes the image from draft state as specified by `coordinator.fidl`, and
+  // from applied (committed) state as done by the coordinator driver's `Layer::CleanUpImage()`.
+  // Clearing `applied_image_` keeps `Layer::ResetDraftState()` from copying the released `ImageId`
+  // back into `draft_image_`. A displayed layer left without a replacement `SetLayerImage()` then
+  // fails fast on `FX_CHECK(draft_image_ != kInvalidImageId)` in
+  // `Layer::SendImageDiffToCoordinator()`, instead of committing with a released `image_id`.
   for (auto& [_, layer] : layers_) {
     layer.UnsetImage(image_id);
   }
@@ -119,10 +228,72 @@ void CoordinatorProxy::ReleaseImage(const ImageId& image_id) {
   }
 }
 
+void CoordinatorProxy::ImportBufferCollection(
+    WireBufferCollectionId buffer_collection_id,
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, ResultCallback on_complete) {
+  const trace_flow_id_t flow_id = TRACE_NONCE();
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ImportBufferCollection", "collection_id",
+                 buffer_collection_id.value);
+  TRACE_FLOW_BEGIN("gfx", "display::CoordinatorProxy::ImportBufferCollection", flow_id);
+  CP_VERBOSE_LOG << "CoordinatorProxy::ImportBufferCollection(id=" << buffer_collection_id.value
+                 << ")";
+
+  coordinator_->ImportBufferCollection(buffer_collection_id, std::move(token))
+      .ThenExactlyOnce(
+          [collection_id = buffer_collection_id.value, flow_id,
+           on_complete = std::move(on_complete)](
+              fidl::WireUnownedResult<
+                  fuchsia_hardware_display::Coordinator::ImportBufferCollection>& result) mutable {
+            TRACE_DURATION("gfx", "display::CoordinatorProxy::ImportBufferCollection[reply]",
+                           "collection_id", collection_id);
+            TRACE_FLOW_END("gfx", "display::CoordinatorProxy::ImportBufferCollection", flow_id);
+            on_complete(UnwrapCoordinatorResult(result, "ImportBufferCollection"));
+          });
+}
+
+void CoordinatorProxy::SetBufferCollectionConstraints(WireBufferCollectionId buffer_collection_id,
+                                                      WireImageBufferUsage buffer_usage,
+                                                      ResultCallback on_complete) {
+  const trace_flow_id_t flow_id = TRACE_NONCE();
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::SetBufferCollectionConstraints",
+                 "collection_id", buffer_collection_id.value);
+  TRACE_FLOW_BEGIN("gfx", "display::CoordinatorProxy::SetBufferCollectionConstraints", flow_id);
+  CP_VERBOSE_LOG << "CoordinatorProxy::SetBufferCollectionConstraints(id="
+                 << buffer_collection_id.value << ")";
+
+  coordinator_->SetBufferCollectionConstraints(buffer_collection_id, buffer_usage)
+      .ThenExactlyOnce(
+          [collection_id = buffer_collection_id.value, flow_id,
+           on_complete = std::move(on_complete)](
+              fidl::WireUnownedResult<
+                  fuchsia_hardware_display::Coordinator::SetBufferCollectionConstraints>&
+                  result) mutable {
+            TRACE_DURATION("gfx",
+                           "display::CoordinatorProxy::SetBufferCollectionConstraints[reply]",
+                           "collection_id", collection_id);
+            TRACE_FLOW_END("gfx", "display::CoordinatorProxy::SetBufferCollectionConstraints",
+                           flow_id);
+            on_complete(UnwrapCoordinatorResult(result, "SetBufferCollectionConstraints"));
+          });
+}
+
+void CoordinatorProxy::ReleaseBufferCollection(WireBufferCollectionId buffer_collection_id) {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ReleaseBufferCollection", "collection_id",
+                 buffer_collection_id.value);
+  CP_VERBOSE_LOG << "CoordinatorProxy::ReleaseBufferCollection(id=" << buffer_collection_id.value
+                 << ")";
+
+  fidl::OneWayStatus result = coordinator_->ReleaseBufferCollection(buffer_collection_id);
+  if (!result.ok()) {
+    FX_LOGS(ERROR) << "Failed to call FIDL ReleaseBufferCollection method: "
+                   << result.status_string();
+  }
+}
+
 void CoordinatorProxy::ImportEvent(zx::event event, const EventId& event_id) {
   CP_VERBOSE_LOG << "CoordinatorProxy::ImportEvent";
   IncrementImportEventCallsSent();
-  FX_DCHECK(!events_.contains(event_id)) << "Not expecting to find event_id=" << event_id.value();
+  FX_CHECK(!events_.contains(event_id)) << "Not expecting to find event_id=" << event_id.value();
 
   fidl::OneWayStatus result = coordinator_->ImportEvent(std::move(event), event_id.ToFidl());
   if (!result.ok()) {
@@ -151,7 +322,8 @@ EventId CoordinatorProxy::ImportEvent(const zx::event& event) {
 
 void CoordinatorProxy::ReleaseEvent(const EventId& event_id) {
   CP_VERBOSE_LOG << "CoordinatorProxy::ReleaseEvent";
-  FX_DCHECK(events_.erase(event_id)) << "Expected to find event_id=" << event_id.value();
+  const size_t erased = events_.erase(event_id);
+  FX_CHECK(erased == 1u) << "Expected to find event_id=" << event_id.value();
   UpdateCurrentEventCount();
 
   fidl::OneWayStatus result = coordinator_->ReleaseEvent(event_id.ToFidl());
@@ -181,7 +353,7 @@ LayerId CoordinatorProxy::CreateLayer() {
     return kInvalidLayerId;
   }
 
-  FX_DCHECK(!layers_.contains(layer_id));
+  FX_CHECK(!layers_.contains(layer_id));
   layers_.try_emplace(layer_id);
   return layer_id;
 }
@@ -191,12 +363,12 @@ void CoordinatorProxy::DestroyLayer(const LayerId& layer_id) {
   IncrementApiCallsReceived();
   IncrementApiCallsSent();
 
-  FX_DCHECK(layers_.contains(layer_id));
+  FX_CHECK(layers_.contains(layer_id));
   layers_.erase(layer_id);
 
   // The FIDL API requires that the layer is not in use by an applied/draft state.
-  FX_DCHECK(std::ranges::find(applied_display_layers_, layer_id) == applied_display_layers_.end());
-  FX_DCHECK(std::ranges::find(draft_display_layers_, layer_id) == draft_display_layers_.end());
+  FX_CHECK(std::ranges::find(applied_display_layers_, layer_id) == applied_display_layers_.end());
+  FX_CHECK(std::ranges::find(draft_display_layers_, layer_id) == draft_display_layers_.end());
 
   const fidl::OneWayStatus status = coordinator_->DestroyLayer(layer_id.ToFidl());
 
@@ -205,6 +377,7 @@ void CoordinatorProxy::DestroyLayer(const LayerId& layer_id) {
 
 void CoordinatorProxy::SetDisplayMode(const DisplayId& display_id, const DisplayMode& mode) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayMode";
+  FX_CHECK(!has_validated_layout_);
   CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
@@ -216,6 +389,7 @@ void CoordinatorProxy::SetDisplayColorConversion(const DisplayId& display_id,
                                                  const std::array<float, 9>& coefficients,
                                                  const std::array<float, 3>& postoffsets) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayColorConversion";
+  FX_CHECK(!has_validated_layout_);
   CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
@@ -227,6 +401,7 @@ void CoordinatorProxy::SetDisplayColorConversion(const DisplayId& display_id,
 void CoordinatorProxy::SetDisplayLayers(const DisplayId& display_id,
                                         const std::span<const LayerId>& layer_ids) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetDisplayLayers(layer_count=" << layer_ids.size() << ")";
+  FX_CHECK(!has_validated_layout_);
   CheckDisplayId(display_id);
   IncrementApiCallsReceived();
 
@@ -237,6 +412,7 @@ void CoordinatorProxy::SetLayerPrimaryConfig(const LayerId& layer_id,
                                              const Extent2& image_dimensions,
                                              uint32_t image_tiling_type) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetLayerPrimaryConfig(layer=" << layer_id.value() << ")";
+  FX_CHECK(!has_validated_layout_);
   IncrementApiCallsReceived();
 
   GetLayer(layer_id).SetPrimaryConfig(image_dimensions, image_tiling_type);
@@ -246,6 +422,7 @@ void CoordinatorProxy::SetLayerPrimaryPosition(const LayerId& layer_id, const Ro
                                                const Rectangle& image_source,
                                                const Rectangle& display_destination) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetLayerPrimaryPosition(layer=" << layer_id.value() << ")";
+  FX_CHECK(!has_validated_layout_);
   IncrementApiCallsReceived();
 
   GetLayer(layer_id).SetPrimaryPosition(transform, image_source, display_destination);
@@ -254,6 +431,7 @@ void CoordinatorProxy::SetLayerPrimaryPosition(const LayerId& layer_id, const Ro
 void CoordinatorProxy::SetLayerPrimaryAlpha(const LayerId& layer_id, const BlendMode& blend_mode,
                                             float alpha_value) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetLayerPrimaryAlpha(layer=" << layer_id.value() << ")";
+  FX_CHECK(!has_validated_layout_);
   IncrementApiCallsReceived();
 
   GetLayer(layer_id).SetPrimaryAlpha(blend_mode, alpha_value);
@@ -271,18 +449,33 @@ void CoordinatorProxy::SetLayerImage(const LayerId& layer_id, const ImageId& ima
 void CoordinatorProxy::SetLayerColorConfig(const LayerId& layer_id, const WireColor& color,
                                            const Rectangle& display_destination) {
   CP_VERBOSE_LOG << "CoordinatorProxy::SetLayerColorConfig(layer=" << layer_id.value() << ")";
+  FX_CHECK(!has_validated_layout_);
   IncrementApiCallsReceived();
 
   GetLayer(layer_id).SetColorConfig(color, display_destination);
 }
 
-zx::result<> CoordinatorProxy::ApplyConfig(const WireConfigStamp& config_stamp) {
-  CP_VERBOSE_LOG << "CoordinatorProxy::ApplyConfig(stamp=" << config_stamp.value << ")";
-  TRACE_DURATION("gfx", "display::CoordinatorProxy::ApplyConfig");
+zx::result<> CoordinatorProxy::ValidateDraftLayout() {
+  CP_VERBOSE_LOG << "CoordinatorProxy::ValidateDraftLayout()";
+  // `cache_hit` is attached at the end of the slice because it is known only after the lookup. It
+  // is true when `check_config_cache_` held a result (success or failure) for the draft layout.
+  TRACE_DURATION_BEGIN("gfx", "display::CoordinatorProxy::ValidateDraftLayout");
+  bool cache_hit = false;
+  auto end_trace = fit::defer([&cache_hit] {
+    TRACE_DURATION_END("gfx", "display::CoordinatorProxy::ValidateDraftLayout", "cache_hit",
+                       cache_hit);
+  });
+  if (has_validated_layout_) {
+    return zx::ok();
+  }
+
+  // Count every validation attempt here rather than in `ApplyConfig()` so callers that drive
+  // `ValidateDraftLayout()` and `CommitValidatedConfig()` directly keep the
+  // `ApplyConfig Calls Received` Inspect counter paired with `ApplyConfig Calls Sent`.
   IncrementApplyConfigCallsReceived();
 
   // Set `temp_display_equivalence_` to have the values we need.
-  UpdateDisplayEquivalenceForApplyConfig();
+  UpdateDisplayEquivalence();
 
   // Avoid thrashing the cache with small variations of failing configs.
   if (HeuristicsSayThatCheckConfigWouldFail()) {
@@ -295,6 +488,7 @@ zx::result<> CoordinatorProxy::ApplyConfig(const WireConfigStamp& config_stamp) 
   // If an equivalent equiv is already in `check_config_cache_` we can skip calling the FIDL method.
   const auto check_config_result = check_config_cache_.Get(temp_display_equivalence_);
   const bool has_cached_check_config = check_config_result.has_value();
+  cache_hit = has_cached_check_config;
 
   if (has_cached_check_config && !check_config_result.value()) {
     // Check config would fail, so we can return immediately.
@@ -304,13 +498,17 @@ zx::result<> CoordinatorProxy::ApplyConfig(const WireConfigStamp& config_stamp) 
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
-  // We always need to send diffs (between the draft and applied states) to the Coordinator,
-  // regardless of whether we need to do a FIDL round-trip `CheckConfig()`.
-  SendDiffsToCoordinator();
+  // Send only layout diffs before `CheckConfig()`: the coordinator validates a layout before layer
+  // images are bound, and skipping `SetLayerImage2()` avoids wasted calls on rejected configs and
+  // avoids sending `kInvalidImageId` when images have not yet been imported.
+  SendLayoutDiffsToCoordinator();
 
   if (has_cached_check_config) {
     // Nothing to do: we know `CheckConfig()` would succeed if we called it, because if the cached
-    // result was a failure we would have returned early above.
+    // result was a failure we would have returned early above. This holds even when layout diffs
+    // were just sent: the cache key is the layout's equivalence class (for example, alpha is keyed
+    // by `AlphaRange`, not its exact value), so equivalent layouts skip the round trip. The
+    // coordinator re-checks the unvalidated draft itself at commit (https://fxbug.dev/397427767).
     IncrementCheckConfigCallSkipped();
   } else {
     // There was no cached result, so a round-trip FIDL call is necessary.
@@ -331,25 +529,61 @@ zx::result<> CoordinatorProxy::ApplyConfig(const WireConfigStamp& config_stamp) 
     CacheCheckConfigResult(true);
   }
 
-  // We know the config is valid, so now we can call `ApplyConfig()`.
-  FidlApplyConfig(config_stamp);
-
-  // The draft config has become the applied config.
-  AcceptDraftState();
-
+  has_validated_layout_ = true;
   return zx::ok();
+}
+
+void CoordinatorProxy::DiscardValidatedLayout() {
+  CP_VERBOSE_LOG << "CoordinatorProxy::DiscardValidatedLayout()";
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::DiscardValidatedLayout");
+  if (!has_validated_layout_) {
+    return;
+  }
+  has_validated_layout_ = false;
+
+  // `ValidateDraftLayout()` may have sent layout diffs to the coordinator, so aborting calls
+  // `DiscardConfig()` in addition to `ResetDraftState()`.
+  ResetDraftState();
+  FidlDiscardConfig();
+}
+
+void CoordinatorProxy::CommitValidatedConfig(const WireConfigStamp& config_stamp) {
+  CP_VERBOSE_LOG << "CoordinatorProxy::CommitValidatedConfig(stamp=" << config_stamp.value << ")";
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::CommitValidatedConfig");
+  FX_CHECK(has_validated_layout_);
+  has_validated_layout_ = false;
+
+  SendImageDiffsToCoordinator();
+  FidlApplyConfig(config_stamp);
+  AcceptDraftState();
+}
+
+zx::result<> CoordinatorProxy::ApplyConfig(const WireConfigStamp& config_stamp) {
+  CP_VERBOSE_LOG << "CoordinatorProxy::ApplyConfig(stamp=" << config_stamp.value << ")";
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::ApplyConfig");
+
+  if (zx::result<> result = ValidateDraftLayout(); result.is_error()) {
+    return result;
+  }
+  CommitValidatedConfig(config_stamp);
+  return zx::ok();
+}
+
+uint64_t CoordinatorProxy::current_image_count() const {
+  std::scoped_lock lock(shared_state_->mutex);
+  return shared_state_->images.size();
 }
 
 internal::Layer& CoordinatorProxy::GetLayer(const LayerId& layer_id) {
   auto it = layers_.find(layer_id);
-  FX_DCHECK(it != layers_.end()) << "Layer " << layer_id.value()
-                                 << " not found in CoordinatorProxy.";
+  FX_CHECK(it != layers_.end()) << "Layer " << layer_id.value()
+                                << " not found in CoordinatorProxy.";
   return it->second;
 }
 
 void CoordinatorProxy::CheckDisplayId(const DisplayId& display_id) {
-  FX_DCHECK(display_id != kInvalidDisplayId);
-  FX_DCHECK(display_id_ == kInvalidDisplayId || display_id_ == display_id)
+  FX_CHECK(display_id != kInvalidDisplayId);
+  FX_CHECK(display_id_ == kInvalidDisplayId || display_id_ == display_id)
       << "New display id=" << display_id.value()
       << " differs from previously-seen display id=" << display_id_.value();
   display_id_ = display_id;
@@ -358,9 +592,10 @@ void CoordinatorProxy::CheckDisplayId(const DisplayId& display_id) {
 void CoordinatorProxy::ResetDraftState() {
   TRACE_DURATION("gfx", "display::CoordinatorProxy::ResetDraftState");
 
-  // Only the layers in the draft display list had their diffs sent; see `SendDiffsToCoordinator()`.
-  // Every other layer keeps its draft, unsent, until it is displayed.  Resetting it here would lose
-  // a draft that was never sent, such as a color config set once while the layer is undisplayed.
+  // Only the layers in the draft display list had their diffs sent; see
+  // `SendLayoutDiffsToCoordinator()`. Every other layer keeps its draft, unsent, until it is
+  // displayed. Resetting it here would lose a draft that was never sent, such as a color config set
+  // once while the layer is undisplayed.
   for (const LayerId& layer_id : draft_display_layers_) {
     GetLayer(layer_id).ResetDraftState();
   }
@@ -381,24 +616,31 @@ void CoordinatorProxy::AcceptDraftState() {
   applied_color_conversion_coefficients_ = draft_color_conversion_coefficients_;
   applied_color_conversion_postoffsets_ = draft_color_conversion_postoffsets_;
 
-  // Only the displayed layers had their diffs sent; see `SendDiffsToCoordinator()`.  Every other
-  // layer keeps its draft, unsent, until it is displayed.
+  // Only the displayed layers had their diffs sent; see `SendLayoutDiffsToCoordinator()` and
+  // `SendImageDiffsToCoordinator()`. Every other layer keeps its draft, unsent, until it is
+  // displayed.
   for (const LayerId& layer_id : applied_display_layers_) {
     GetLayer(layer_id).AcceptDraftState();
   }
 }
 
-void CoordinatorProxy::SendDiffsToCoordinator() {
-  TRACE_DURATION("gfx", "display::CoordinatorProxy::SendDiffsToCoordinator");
+void CoordinatorProxy::SendLayoutDiffsToCoordinator() {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::SendLayoutDiffsToCoordinator");
 
   // Diffs are sent, and later accepted, only for the layers in the draft display list.  The
   // Coordinator's `CommitConfig()` applies draft changes only to layers on a display, and
   // `DiscardConfig()` drops the rest, so this keeps each layer's applied state in this proxy equal
   // to the Coordinator's committed state.
+  //
+  // Batch the per-layer counts into a single `IncrementApiCallsSent()` call: each call takes the
+  // Inspect `State` mutex and allocates, and the layout/image split would otherwise double the
+  // per-layer calls every frame.
+  uint64_t layer_api_calls_sent = 0;
   for (const LayerId& layer_id : draft_display_layers_) {
-    uint64_t api_calls_sent_for_layer =
-        GetLayer(layer_id).SendDiffsToCoordinator(layer_id, coordinator_);
-    IncrementApiCallsSent(api_calls_sent_for_layer);
+    layer_api_calls_sent += GetLayer(layer_id).SendLayoutDiffsToCoordinator(layer_id, coordinator_);
+  }
+  if (layer_api_calls_sent > 0) {
+    IncrementApiCallsSent(layer_api_calls_sent);
   }
 
   if (draft_display_layers_ != applied_display_layers_) {
@@ -440,8 +682,21 @@ void CoordinatorProxy::SendDiffsToCoordinator() {
   }
 }
 
-void CoordinatorProxy::UpdateDisplayEquivalenceForApplyConfig() {
-  TRACE_DURATION("gfx", "display::CoordinatorProxy::UpdateDisplayEquivalenceForApplyConfig");
+void CoordinatorProxy::SendImageDiffsToCoordinator() {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::SendImageDiffsToCoordinator");
+
+  // Batch per-layer Inspect updates; see `SendLayoutDiffsToCoordinator()`.
+  uint64_t layer_api_calls_sent = 0;
+  for (const LayerId& layer_id : draft_display_layers_) {
+    layer_api_calls_sent += GetLayer(layer_id).SendImageDiffToCoordinator(layer_id, coordinator_);
+  }
+  if (layer_api_calls_sent > 0) {
+    IncrementApiCallsSent(layer_api_calls_sent);
+  }
+}
+
+void CoordinatorProxy::UpdateDisplayEquivalence() {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::UpdateDisplayEquivalence");
 
   // This is the only method allowed to mutate `temp_display_equivalence_`.  It is const everywhere
   // else.

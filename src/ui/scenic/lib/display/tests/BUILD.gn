@@ -7,7 +7,29 @@ import("//build/testing/cc_test_executable.gni")
 group("tests") {
   testonly = true
 
-  public_deps = [ ":unittests" ]
+  public_deps = [
+    ":death_unittests",
+    ":unittests",
+  ]
+}
+
+cc_test_executable("death_unittests") {
+  output_name = "display_death_unittests"
+  testonly = true
+  sources = [ "coordinator_proxy_death_unittest.cc" ]
+  deps = [
+    ":mocks",
+    "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
+    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/loop_fixture:gtest",
+    "//src/ui/scenic/lib/display",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
 }
 
 # fx test //src/ui/scenic:display_unittests
@@ -30,6 +52,7 @@ cc_test_executable("unittests") {
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
     "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
     "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
     "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
@@ -57,6 +80,7 @@ source_set("mocks") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
     "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//src/lib/fsl",
     "//src/ui/scenic/lib/display",
   ]
