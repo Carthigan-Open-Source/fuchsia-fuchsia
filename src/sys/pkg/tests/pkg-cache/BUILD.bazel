@@ -49,7 +49,6 @@ rustc_test(
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
-        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
         "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

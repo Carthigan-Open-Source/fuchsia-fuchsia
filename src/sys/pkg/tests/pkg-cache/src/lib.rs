@@ -11,7 +11,6 @@ use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use diagnostics_assertions::TreeAssertion;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
-use fidl_fuchsia_boot as fboot;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
@@ -792,7 +791,6 @@ where
             .add_route(
                 Route::new()
                     .capability(Capability::protocol::<fmetrics::MetricEventLoggerFactoryMarker>())
-                    .capability(Capability::protocol::<fboot::ArgumentsMarker>())
                     .capability(
                         Capability::protocol::<fidl_fuchsia_tracing_provider::RegistryMarker>(),
                     )

@@ -285,7 +285,6 @@ impl TestFixtureBuilder {
             builder
                 .add_route(
                     Route::new()
-                        .capability(Capability::protocol::<fboot::ArgumentsMarker>())
                         .capability(Capability::protocol::<fboot::ItemsMarker>())
                         .from(&mocks)
                         .to(&fshost),
