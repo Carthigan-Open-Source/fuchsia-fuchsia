@@ -200,15 +200,15 @@ impl DocCheck for LinkChecker {
             for ele in links {
                 let link: &'a CowStr<'a> = match ele {
                     Element::Link(link_type, link_url, link_title, elements, _) => {
-                        let link = match link_type {
-                            LinkType::Inline => link_url,
-                            LinkType::Reference => link_url,
-                            LinkType::ReferenceUnknown => {
-                                // Glossary reference links (e.g. [text][glossary.term]) are
-                                // resolved by DocContext::handle_broken_link to canonical in-tree
-                                // links to /docs/glossary/README.md#<anchor>. Process them as normal
-                                // links so their targets and fragment anchors are validated against
-                                // docs/glossary/_glossary.yaml without routing to handle_shortcut_unknown.
+                        match link_type {
+                            LinkType::ReferenceUnknown | LinkType::ShortcutUnknown => {
+                                // Glossary reference and shortcut links (e.g. [text][glossary.term]
+                                // or [glossary.term]) are resolved by
+                                // DocContext::handle_broken_link to canonical in-tree links to
+                                // /docs/glossary/README.md#<anchor>. Process them as normal links
+                                // so their targets and fragment anchors are validated against
+                                // docs/glossary/_glossary.yaml without routing to
+                                // handle_shortcut_unknown.
                                 if link_url.starts_with("/docs/glossary") {
                                     link_url
                                 } else {
@@ -218,7 +218,6 @@ impl DocCheck for LinkChecker {
                                     continue;
                                 }
                             }
-                            LinkType::Collapsed => link_url,
                             LinkType::CollapsedUnknown => {
                                 errors.push(DocCheckError::new_error(
                                     ele.doc_line().line_num,
@@ -230,39 +229,17 @@ impl DocCheck for LinkChecker {
                                 ));
                                 continue;
                             }
-                            LinkType::Shortcut => link_url,
-                            LinkType::ShortcutUnknown => {
-                                // Shortcut glossary links (e.g. [glossary.term]) are resolved by
-                                // DocContext::handle_broken_link to canonical in-tree links
-                                // to /docs/glossary/README.md#<anchor>. Process them as normal links
-                                // so their targets and fragment anchors are validated against
-                                // docs/glossary/_glossary.yaml without routing to handle_shortcut_unknown.
-                                if link_url.starts_with("/docs/glossary") {
-                                    link_url
-                                } else {
-                                    errors.extend(handle_shortcut_unknown(
-                                        ele, link_url, link_title, elements,
-                                    ));
-                                    continue;
-                                }
-                            }
-                            LinkType::Autolink => link_url,
-                            LinkType::Email => continue,
-                            LinkType::WikiLink { .. } => link_url,
-                        };
-                        if link.starts_with("mailto:") {
-                            // do nothing.
-                            continue;
+                            _ => match match_link_type(link_type, link_url) {
+                                Some(link) => link,
+                                None => continue,
+                            },
                         }
-                        link
                     }
                     Element::Image(link_type, link_url, link_title, elements, _) => {
                         // Unknown reference labels are reported here; the alt text is still
                         // checked, but there is no target to look up on disk.
                         let mut is_unknown_ref = false;
                         let link = match link_type {
-                            LinkType::Inline => link_url,
-                            LinkType::Reference => link_url,
                             LinkType::ReferenceUnknown => {
                                 errors.push(DocCheckError::new_error(
                                     ele.doc_line().line_num,
@@ -275,7 +252,6 @@ impl DocCheck for LinkChecker {
                                 is_unknown_ref = true;
                                 link_url
                             }
-                            LinkType::Collapsed => link_url,
                             LinkType::CollapsedUnknown => {
                                 errors.push(DocCheckError::new_error(
                                     ele.doc_line().line_num,
@@ -288,7 +264,6 @@ impl DocCheck for LinkChecker {
                                 is_unknown_ref = true;
                                 link_url
                             }
-                            LinkType::Shortcut => link_url,
                             LinkType::ShortcutUnknown => {
                                 // Check if this is a case where the text is in [].
                                 let text = elements
@@ -323,14 +298,11 @@ impl DocCheck for LinkChecker {
                                 }
                                 link_url
                             }
-                            LinkType::Autolink => link_url,
-                            LinkType::Email => continue,
-                            LinkType::WikiLink { .. } => link_url,
+                            _ => match match_link_type(link_type, link_url) {
+                                Some(link) => link,
+                                None => continue,
+                            },
                         };
-                        if link.starts_with("mailto:") {
-                            // do nothing.
-                            continue;
-                        }
                         // Check for alt text
                         let alt = ele.get_contents().trim().to_string();
                         if DISALLOWED_ALT_IMAGE_TEXT.contains(&alt.as_str()) {
@@ -753,6 +725,28 @@ fn check_link_authority(
         }
     }
     Ok(())
+}
+
+/// Returns the target of a link or image whose link type has a checkable destination, or `None`
+/// when there is nothing to check: e-mail autolinks, `mailto:` destinations, and unknown
+/// references. Callers report unknown references themselves, since the error messages (and the
+/// image alt-text check) depend on the element.
+fn match_link_type<'a, 's>(
+    link_type: &LinkType,
+    link_url: &'a CowStr<'s>,
+) -> Option<&'a CowStr<'s>> {
+    match link_type {
+        LinkType::Inline
+        | LinkType::Reference
+        | LinkType::Collapsed
+        | LinkType::Shortcut
+        | LinkType::Autolink
+        | LinkType::WikiLink { .. } => (!link_url.starts_with("mailto:")).then_some(link_url),
+        LinkType::Email
+        | LinkType::ReferenceUnknown
+        | LinkType::CollapsedUnknown
+        | LinkType::ShortcutUnknown => None,
+    }
 }
 
 fn handle_shortcut_unknown(
@@ -1389,6 +1383,34 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_match_link_type() {
+        let url = CowStr::from("/docs/README.md");
+        let mailto = CowStr::from("mailto:user@example.com");
+        let checkable = [
+            LinkType::Inline,
+            LinkType::Reference,
+            LinkType::Collapsed,
+            LinkType::Shortcut,
+            LinkType::Autolink,
+            LinkType::WikiLink { has_pothole: false },
+        ];
+        for link_type in checkable {
+            assert_eq!(match_link_type(&link_type, &url), Some(&url), "{link_type:?}");
+            assert_eq!(match_link_type(&link_type, &mailto), None, "{link_type:?}");
+        }
+        // Unknown references are reported by the caller, so they never yield a target.
+        let unchecked = [
+            LinkType::Email,
+            LinkType::ReferenceUnknown,
+            LinkType::CollapsedUnknown,
+            LinkType::ShortcutUnknown,
+        ];
+        for link_type in unchecked {
+            assert_eq!(match_link_type(&link_type, &url), None, "{link_type:?}");
+        }
     }
 
     #[test]
