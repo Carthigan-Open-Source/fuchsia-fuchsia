@@ -8,7 +8,7 @@
 use self::toc_checker::Toc;
 use crate::link_checker::{
     LinkReference, PUBLISHED_DOCS_HOST, check_external_links, do_check_link, do_in_tree_check,
-    is_intree_link,
+    is_intree_link, slugify_anchor,
 };
 use crate::path_ext::{DocPathExt, normalize_path};
 use crate::{
@@ -1662,23 +1662,6 @@ fn validate_glossary(filename: &Path, terms: &[GlossaryTerm], errors: &mut Vec<D
     }
 }
 
-/// Converts a glossary term into an anchor slug matching DevSite HTML anchor conventions
-/// (lowercase, non-alphanumeric characters replaced with hyphens, trimmed).
-fn slugify_glossary_term(term: &str) -> String {
-    let mut slug = String::with_capacity(term.len());
-    let mut prev_was_hyphen = false;
-    for c in term.chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
-            prev_was_hyphen = false;
-        } else if !prev_was_hyphen {
-            slug.push('-');
-            prev_was_hyphen = true;
-        }
-    }
-    slug.trim_matches('-').to_string()
-}
-
 /// Returns the anchor of a link that points at another glossary term, or `None`
 /// if the link points somewhere else.
 ///
@@ -1707,8 +1690,7 @@ fn validate_glossary_links(
     external_links: &mut Vec<LinkReference>,
     errors: &mut Vec<DocCheckError>,
 ) {
-    let term_slugs: HashSet<String> =
-        terms.iter().map(|t| slugify_glossary_term(&t.term)).collect();
+    let term_slugs: HashSet<String> = terms.iter().map(|t| slugify_anchor(&t.term)).collect();
     let exact_terms: HashSet<String> =
         terms.iter().map(|t| t.term.trim().to_ascii_lowercase()).collect();
 

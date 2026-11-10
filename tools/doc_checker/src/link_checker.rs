@@ -5,7 +5,7 @@
 //! link_checker implements the [`DocCheck` trait  used to perform checks on the links and images
 //! found in markdown documentation in the Fuchsia project.
 
-use crate::md_element::{CowStr, Element, LinkType};
+use crate::md_element::{CowStr, Element, LinkType, Tag};
 use crate::path_ext::normalize_path;
 use crate::{DocCheck, DocCheckError, DocCheckerArgs, DocLine, DocPathExt, ReachabilityGraph};
 use anyhow::{Result, bail};
@@ -193,6 +193,13 @@ impl DocCheck for LinkChecker {
     /// Applies the checks for links.
     fn check<'a>(&mut self, element: &'a Element<'_>) -> Result<Option<Vec<DocCheckError>>> {
         let mut errors: Vec<DocCheckError> = vec![];
+        if self
+            .reference_docs_root
+            .as_ref()
+            .is_none_or(|r| !element.doc_line().file_name.starts_with(r))
+        {
+            check_headings(element, &mut errors);
+        }
 
         // Get all the links from the element. This is needed since the element is commonly
         // a Block or some other collection of elements.
@@ -916,6 +923,61 @@ fn tcp_options() -> TcpOptions {
     options
 }
 
+/// Converts an input string into a canonical lowercase hyphenated anchor slug.
+pub(crate) fn slugify_anchor(input: &str) -> String {
+    input
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
+}
+
+fn is_valid_heading_anchor(anchor: &str) -> bool {
+    !anchor.is_empty()
+        && anchor.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+fn check_headings(element: &Element<'_>, errors: &mut Vec<DocCheckError>) {
+    match element {
+        Element::Block(Tag::Heading { id: Some(raw), .. }, elements, doc_line) => {
+            let mut tokens = raw.split_whitespace();
+            let anchor = tokens.next().and_then(|t| t.strip_prefix('#')).unwrap_or("");
+            if !is_valid_heading_anchor(anchor) || tokens.any(|t| !t.starts_with('.')) {
+                let title: String = elements.iter().map(|e| e.get_contents()).collect();
+                let title = title.rsplit_once('{').map_or(title.as_str(), |(t, _)| t);
+                let message = format!(
+                    "Invalid heading anchor '{{{raw}}}': anchors must use only lowercase ASCII alphanumeric characters separated by single hyphens"
+                );
+                // Suggest the normalized anchor, falling back to the heading title. Omit the
+                // suggestion when neither contains any ASCII alphanumeric characters.
+                let suggested = [slugify_anchor(anchor), slugify_anchor(title)]
+                    .into_iter()
+                    .find(|s| !s.is_empty());
+                errors.push(match suggested {
+                    Some(slug) => DocCheckError::new_error_helpful(
+                        doc_line.line_num,
+                        doc_line.file_name.clone(),
+                        &message,
+                        &format!("using '{{#{slug}}}'"),
+                    ),
+                    None => DocCheckError::new_error(
+                        doc_line.line_num,
+                        doc_line.file_name.clone(),
+                        &message,
+                    ),
+                });
+            }
+        }
+        Element::Block(_, elements, _) | Element::List(_, elements, _) => {
+            elements.iter().for_each(|e| check_headings(e, errors));
+        }
+        _ => {}
+    }
+}
+
 /// Loads the valid glossary term slugs and keys from docs/glossary/_glossary.yaml if present.
 fn load_glossary_terms(root_dir: &Path, docs_folder: &Path) -> Option<HashSet<String>> {
     let glossary_path = root_dir.join(docs_folder).join("glossary/_glossary.yaml");
@@ -936,32 +998,16 @@ fn load_glossary_terms(root_dir: &Path, docs_folder: &Path) -> Option<HashSet<St
         Ok(e) => e,
         Err(_) => return None,
     };
-    let mut terms = HashSet::new();
     // As defined in docs/_common/_doc_widgets.md:34, DevSite only matches terms
     // that have a non-empty short_description.
-    for entry in entries
-        .into_iter()
-        .filter(|e| !e.term.trim().is_empty() && !e.short_description.trim().is_empty())
-    {
-        let term = entry.term.trim();
-        // Slug form: lowercase, non-alphanumerics collapsed to '-'
-        let mut slug = String::new();
-        let mut last_dash = true;
-        for c in term.chars() {
-            if c.is_alphanumeric() {
-                slug.push(c.to_ascii_lowercase());
-                last_dash = false;
-            } else if !last_dash {
-                slug.push('-');
-                last_dash = true;
-            }
-        }
-        let trimmed_slug = slug.trim_matches('-').to_string();
-        if !trimmed_slug.is_empty() {
-            terms.insert(trimmed_slug);
-        }
-    }
-    Some(terms)
+    Some(
+        entries
+            .into_iter()
+            .filter(|e| !e.term.trim().is_empty() && !e.short_description.trim().is_empty())
+            .map(|e| slugify_anchor(&e.term))
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
 }
 
 /// Called from main to register all the checks to preform which are implemented in this module.
@@ -1747,6 +1793,135 @@ mod tests {
         assert_eq!(terms.len(), 2);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_heading_anchor_validation() -> Result<()> {
+        let opt = DocCheckerArgs {
+            root: PathBuf::from("/path/to/fuchsia"),
+            project: "fuchsia".to_string(),
+            docs_folder: PathBuf::from("docs"),
+            check_external_links: false,
+            json: false,
+            allow_fuchsia_src_links: false,
+            reference_docs_root: None,
+            skip_link_check: false,
+            allow_unreferenced_hidden: false,
+        };
+        let mut checks = register_markdown_checks(&opt, Default::default())?;
+        let checker = checks.first_mut().unwrap();
+        let file = PathBuf::from("/path/to/fuchsia/docs/README.md");
+
+        // 1. Valid anchors (including DevSite {:#...}, {: #... }, .numbered, Jinja, and plain
+        // {C++} text)
+        let valid_input = r#"
+# Valid Title {#valid-title}
+## DevSite syntax {:#devsite-syntax}
+### Spaced syntax {: #spaced-syntax .numbered }
+#### Plain braces {C++}
+##### Jinja {{ var }}
+###### Implicit heading
+"#;
+        let ctx = DocContext::new(file.clone(), valid_input, None::<&mut fn(_) -> _>);
+        for ele in ctx {
+            assert!(
+                checker.check(&ele)?.is_none(),
+                "Expected no errors for valid headings: {ele:?}"
+            );
+        }
+
+        // 2. Invalid anchors and expected helpful suggestions + exact line numbers
+        let invalid_cases = [
+            ("## Uppercase {#TRACE_ENABLED}", Some("using '{#trace-enabled}'")),
+            ("### Underscore {:#rt_sigaction}", Some("using '{#rt-sigaction}'")),
+            ("##### Leading dashes {#--debug}", Some("using '{#debug}'")),
+            ("### Double hyphen {:#a--b .numbered}", Some("using '{#a-b}'")),
+            (
+                "### Colon typo {#:font-collection-outputs}",
+                Some("using '{#font-collection-outputs}'"),
+            ),
+            ("### Dollar sign {#prefix-$target_name}", Some("using '{#prefix-target-name}'")),
+            ("### Trailing star {#forwarding-*}", Some("using '{#forwarding}'")),
+            ("## Empty anchor {#}", Some("using '{#empty-anchor}'")),
+            ("## Symbols only {#---}", Some("using '{#symbols-only}'")),
+            ("### `fx_build` {#}", Some("using '{#fx-build}'")),
+            (
+                "### Extra attr {:#time-an-event transformation=\"converted\"}",
+                Some("using '{#time-an-event}'"),
+            ),
+            ("> ## Quoted heading {#bad_quote}", Some("using '{#bad-quote}'")),
+            ("- ### List heading {#bad_list}", Some("using '{#bad-list}'")),
+            ("### Spaced {: #bad_spaced }", Some("using '{#bad-spaced}'")),
+            ("## Closing hashes {#Bad_close} ##", Some("using '{#bad-close}'")),
+            ("Setext {#Bad_setext}\n===", Some("using '{#bad-setext}'")),
+            ("## Strong {#__init__}", Some("using '{#init}'")),
+            // No ASCII alphanumeric text in the anchor or the title: error without a suggestion.
+            ("## --- {#}", None),
+            ("## 概要 {#}", None),
+        ];
+
+        for (markdown, expected_help) in invalid_cases {
+            let ctx = DocContext::new(file.clone(), markdown, None::<&mut fn(_) -> _>);
+            let mut errs = vec![];
+            for ele in ctx {
+                if let Some(e) = checker.check(&ele)? {
+                    errs.extend(e);
+                }
+            }
+            assert_eq!(errs.len(), 1, "Expected 1 error for '{markdown}', got: {errs:?}");
+            assert_eq!(errs[0].doc_line.line_num, 1);
+            assert!(
+                errs[0].message.contains("Invalid heading anchor"),
+                "Unexpected message: {}",
+                errs[0].message
+            );
+            assert_eq!(errs[0].help_suggestion.as_deref(), expected_help);
+        }
+
+        // 3. Duplicate headings report exact line number of the second heading
+        let dup_input = "## Dup {#bad_dup}\n\nText\n\n## Dup {#bad_dup}\n";
+        let ctx = DocContext::new(file, dup_input, None::<&mut fn(_) -> _>);
+        let mut line_nums = vec![];
+        for ele in ctx {
+            if let Some(e) = checker.check(&ele)? {
+                line_nums.extend(e.into_iter().map(|err| err.doc_line.line_num));
+            }
+        }
+        assert_eq!(line_nums, vec![1, 5]);
+
+        // 4. Auto-generated reference docs under reference_docs_root are skipped
+        let ref_root = PathBuf::from("/path/to/fuchsia/out/all_docs");
+        let mut ref_opt = opt;
+        ref_opt.reference_docs_root = Some(ref_root.clone());
+        let mut ref_checks = register_markdown_checks(&ref_opt, Default::default())?;
+        let ref_checker = ref_checks.first_mut().unwrap();
+        let ref_ctx = DocContext::new(
+            ref_root.join("tools/sdk/ffx.md"),
+            "## Auto {#ffx_wlan_ap_start}\n",
+            None::<&mut fn(_) -> _>,
+        );
+        for ele in ref_ctx {
+            assert!(ref_checker.check(&ele)?.is_none());
+        }
+        // ...while docs outside reference_docs_root are still checked.
+        let docs_ctx = DocContext::new(
+            PathBuf::from("/path/to/fuchsia/docs/README.md"),
+            "## Auto {#ffx_wlan_ap_start}\n",
+            None::<&mut fn(_) -> _>,
+        );
+        let mut docs_errs = vec![];
+        for ele in docs_ctx {
+            if let Some(e) = ref_checker.check(&ele)? {
+                docs_errs.extend(e);
+            }
+        }
+        assert_eq!(
+            docs_errs.len(),
+            1,
+            "Expected 1 error outside reference_docs_root: {docs_errs:?}"
+        );
+
         Ok(())
     }
 }
