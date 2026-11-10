@@ -534,7 +534,7 @@
              path="third_party/vulkan-cts"
              remote="https://fuchsia.googlesource.com/third_party/vulkan-cts"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="a183b0d9932670f5eb08505bdde4d8661839a8a5"
+             revision="8a59f10ccfc2ca0aa7c781d2bdf000fbf5007783"
              attributes="vulkan-cts"/>
     <project name="third_party/Vulkan-Headers"
              path="third_party/Vulkan-Headers/src"
