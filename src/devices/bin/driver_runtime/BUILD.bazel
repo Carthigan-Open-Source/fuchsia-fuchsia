@@ -3,12 +3,32 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library")
 
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["libdriver_runtime.ifs"],
     visibility = ["//src/devices/lib/driver:__pkg__"],
+)
+
+idk_cc_shared_library(
+    name = "driver_runtime",
+    srcs = [],
+    hdrs = [],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_runtime_shared_lib",
+    implementation_deps = [":driver_runtime_impl"],
+    libcxx_linkage = "static",
+    no_headers = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    runtime_deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/svc",
+        "//zircon/system/ulib/trace-engine",
+    ],
 )
 
 fx_cc_library(
@@ -51,8 +71,7 @@ fx_cc_library(
         "//sdk/lib/driver/runtime:driver_runtime_testing",
         "//sdk/lib/fidl/cpp/wire",
         "//src/devices/lib/log",
-        # In Bazel on Fuchsia, Zircon syscall headers come from //src/zircon/lib/zircon:headers.
-        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//src/zircon/lib/zircon:headers",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/trace",
