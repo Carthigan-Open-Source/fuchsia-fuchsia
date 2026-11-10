@@ -4,17 +4,20 @@
 
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/netlink.h>
 
 #include "src/lib/files/file.h"
 #include "src/lib/fxl/strings/split_string.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -198,6 +201,25 @@ TEST(UdevTest, AddInput) {
   ASSERT_EQ(params["DEVNAME"], ("input/" + event_node));
 
   write_fd.reset();
+}
+
+TEST(UdevTest, UeventPreadPastEof) {
+  fbl::unique_fd uevent_fd(open("/sys/devices/virtual/mem/null/uevent", O_RDONLY));
+  ASSERT_TRUE(uevent_fd.is_valid()) << strerror(errno);
+
+  char buf[256] = {};
+  ssize_t initial = pread(uevent_fd.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(initial, SyscallSucceeds());
+  ASSERT_GT(initial, 1);
+  ASSERT_LT(static_cast<size_t>(initial), sizeof(buf));
+
+  char tail_buf[256] = {};
+  ASSERT_THAT(pread(uevent_fd.get(), tail_buf, sizeof(tail_buf), 1),
+              SyscallSucceedsWithValue(initial - 1));
+  EXPECT_EQ(std::string_view(tail_buf, initial - 1), std::string_view(buf + 1, initial - 1));
+
+  EXPECT_THAT(pread(uevent_fd.get(), buf, sizeof(buf), initial), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(uevent_fd.get(), buf, sizeof(buf), initial + 1), SyscallSucceedsWithValue(0));
 }
 
 }  // namespace

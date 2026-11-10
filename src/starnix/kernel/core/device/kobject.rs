@@ -14,9 +14,9 @@ use derivative::Derivative;
 use starnix_logging::track_stub;
 use starnix_rcu::{RcuHashMap, RcuReadScope};
 use starnix_uapi::device_id::DeviceId;
+use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::{errno, error};
 use std::sync::{Arc, Weak};
 
 /// Higher-level view of a device.
@@ -306,8 +306,7 @@ impl FileOps for UEventFile {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         let content = self.device.uevent_properties('\n');
-        let content_bytes: &[u8] = content.as_ref();
-        data.write(content_bytes.get(offset..).ok_or_else(|| errno!(EINVAL))?)
+        data.write_tail(content.as_ref(), offset)
     }
 
     fn write(
