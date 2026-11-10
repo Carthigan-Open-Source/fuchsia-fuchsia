@@ -378,6 +378,8 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 
 	// Loops through all arguments to handle special ones first.
 	var name string
+	var nameExpr syntax.Expr
+	var sharedLibName syntax.Expr
 	var remainingArgs []*syntax.BinaryExpr
 	var wrappingConditions []string
 	var hasWithUnitTests bool
@@ -436,6 +438,11 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		if attrsToOmit[ident.Name] {
 			continue
 		}
+		if bazelRule == "fx_cc_shared_library" && ident.Name == "shared_lib_name" {
+			// Converted to `output_name` by `fxCcSharedLibraryOutputNameToGN()`.
+			sharedLibName = binaryExpr.Y
+			continue
+		}
 		if unsupportedAttrs[ident.Name] {
 			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of %s; use # @bazel2gn:skip and write the GN copy by hand", ident.Name, bazelRule)
 		}
@@ -445,6 +452,7 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 				return nil, fmt.Errorf("converting target name: %v", err)
 			}
 			name = strings.Join(lines, "\n")
+			nameExpr = binaryExpr.Y
 
 			continue
 		}
@@ -505,19 +513,27 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 			ret = append(ret, indent([]string{fmt.Sprintf("output_name = %s", gnQuote(baseName))}, 1)...)
 		}
 	}
+	if bazelRule == "fx_cc_shared_library" {
+		lines, err := fxCcSharedLibraryOutputNameToGN(nameExpr, sharedLibName, rawAttrs)
+		if err != nil {
+			return nil, err
+		}
+		ret = append(ret, indent(lines, 1)...)
+	}
 
 	// `aspect_hints` maps to `deps` in GN, but Buildifier places `aspect_hints`
 	// near the top of the target before `deps` or `implementation_deps`. If
 	// another attribute on the target also maps to `deps`, move `aspect_hints`
+	// (and other attributes appended to `deps`, see `isAppendedDepsAttr()`)
 	// after the last such attribute and append (`+=`) to `deps`.
-	remainingArgs, appendAspectHints, initDeps := reorderAspectHints(remainingArgs, bazelRule)
+	remainingArgs, appendDeps, initDeps := reorderAppendedDeps(remainingArgs, bazelRule)
 	if initDeps {
 		ret = append(ret, indent([]string{"deps = []"}, 1)...)
 	}
 
 	// Loop through all args again to actually build the content of this target.
 	for _, arg := range remainingArgs {
-		lines, err := attrAssignmentToGN(arg, bazelRule, compiledActionOutputs, appendAspectHints, hasWithUnitTests)
+		lines, err := attrAssignmentToGN(arg, bazelRule, compiledActionOutputs, appendDeps, hasWithUnitTests)
 		if err != nil {
 			return nil, fmt.Errorf("converting Bazel attribute to GN: %v", err)
 		}
@@ -683,19 +699,39 @@ func execPropertiesToGN(expr *syntax.BinaryExpr, bazelRule string) ([]string, er
 	return slices.Clone(rustHighmemGN), nil
 }
 
-// reorderAspectHints moves `aspect_hints` to immediately follow the last other
-// attribute that converts to `deps` in GN, if any such attribute exists.
-// Returns the reordered slice, whether `aspect_hints` should use `+=`, and
-// whether `deps = []` must be emitted at the start of the target because the
-// preceding `deps`-mapped attributes only assign to `deps` conditionally.
-func reorderAspectHints(args []*syntax.BinaryExpr, bazelRule string) ([]*syntax.BinaryExpr, bool, bool) {
-	aspectHintsIdx := -1
+// isAppendedDepsAttr returns whether `attr` of `bazelRule` maps to GN `deps`
+// and is appended (`+=`) to the `deps` set by other attributes, instead of
+// being one of the attributes that set `deps`.
+func isAppendedDepsAttr(attr, bazelRule string) bool {
+	switch attr {
+	case "aspect_hints":
+		return true
+	case "dynamic_deps":
+		// `deps` and `dynamic_deps` of `fx_cc_shared_library()` both map to
+		// GN `deps`.
+		return bazelRule == "fx_cc_shared_library"
+	}
+	return false
+}
+
+// reorderAppendedDeps moves attributes appended to GN `deps` (see
+// `isAppendedDepsAttr()`) to immediately follow the last other attribute that
+// converts to `deps` in GN, if any such attribute exists. Returns the
+// reordered slice, whether the appended attributes should use `+=`, and
+// whether `deps = []` must be emitted at the start of the target because no
+// preceding `deps`-mapped attribute unconditionally assigns to `deps`.
+func reorderAppendedDeps(args []*syntax.BinaryExpr, bazelRule string) ([]*syntax.BinaryExpr, bool, bool) {
+	var appended []*syntax.BinaryExpr
+	firstAppendedIdx := -1
 	lastOtherDepsIdx := -1
 	unconditionallyInitializesDeps := false
 	for i, arg := range args {
 		ident := arg.X.(*syntax.Ident)
-		if ident.Name == "aspect_hints" {
-			aspectHintsIdx = i
+		if isAppendedDepsAttr(ident.Name, bazelRule) {
+			if firstAppendedIdx == -1 {
+				firstAppendedIdx = i
+			}
+			appended = append(appended, arg)
 		} else if convertAttrName(ident.Name, bazelRule) == "deps" {
 			lastOtherDepsIdx = i
 			if attrUnconditionallyInitializesGNVar(arg) {
@@ -703,22 +739,25 @@ func reorderAspectHints(args []*syntax.BinaryExpr, bazelRule string) ([]*syntax.
 			}
 		}
 	}
-	if aspectHintsIdx == -1 || lastOtherDepsIdx == -1 {
+	// A single attribute mapping to `deps` can simply assign it.
+	if len(appended) == 0 || (lastOtherDepsIdx == -1 && len(appended) == 1) {
 		return args, false, false
 	}
 	initDeps := !unconditionallyInitializesDeps
-	if aspectHintsIdx > lastOtherDepsIdx {
+	if lastOtherDepsIdx == -1 || firstAppendedIdx > lastOtherDepsIdx {
+		// Either only appended attributes map to `deps`, so they all append
+		// to the `deps = []` emitted first, or they already follow the other
+		// attributes mapping to `deps`.
 		return args, true, initDeps
 	}
-	aspectHintsArg := args[aspectHintsIdx]
 	reordered := make([]*syntax.BinaryExpr, 0, len(args))
 	for i, arg := range args {
-		if i == aspectHintsIdx {
+		if isAppendedDepsAttr(arg.X.(*syntax.Ident).Name, bazelRule) {
 			continue
 		}
 		reordered = append(reordered, arg)
 		if i == lastOtherDepsIdx {
-			reordered = append(reordered, aspectHintsArg)
+			reordered = append(reordered, appended...)
 		}
 	}
 	return reordered, true, initDeps
@@ -786,7 +825,7 @@ func selectHasDefault(expr *syntax.CallExpr) bool {
 // NOTE: Assignment is a special binary expression with operator =.
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#assignments
-func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActionOutputs map[string]string, appendAspectHints bool, hasWithUnitTests bool) ([]string, error) {
+func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActionOutputs map[string]string, appendDeps bool, hasWithUnitTests bool) ([]string, error) {
 	lhs, ok := expr.X.(*syntax.Ident)
 	if !ok {
 		return nil, fmt.Errorf("expecting an identifier on the left hand side of attribute assignment, got %T", expr.X)
@@ -811,7 +850,7 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 	if idkFuchsiaSpecificAttrs[lhs.Name] || idkNonFuchsiaSpecificAttrs[lhs.Name] {
 		op = "+="
 	}
-	if lhs.Name == "aspect_hints" && appendAspectHints {
+	if appendDeps && isAppendedDepsAttr(lhs.Name, bazelRule) {
 		op = "+="
 	}
 

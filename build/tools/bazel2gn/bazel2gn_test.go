@@ -2027,6 +2027,28 @@ func TestCCConversion(t *testing.T) {
 }`,
 		},
 		{
+			name: "fx_cc_library friend",
+			bazel: `fx_cc_library(
+	name = "foo",
+	srcs = ["foo.cc"],
+	friend = [
+		":*",
+		"//bar/*",
+		"//baz:qux",
+	],
+)`,
+			wantGN: `static_library("foo") {
+	sources = [
+		"foo.cc",
+	]
+	friend = [
+		":*",
+		"//bar/*",
+		"//baz:qux",
+	]
+}`,
+		},
+		{
 			name: "cc_binary linkopts and linkshared",
 			bazel: `cc_binary(
 	name = "libfoo.so",

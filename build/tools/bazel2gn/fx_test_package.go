@@ -356,7 +356,7 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	}
 
 	if visArg != nil {
-		lines, err := attrAssignmentToGN(visArg, "fx_package", nil /*compiledActionOutputs*/, false /*appendAspectHints*/, false /*hasWithUnitTests*/)
+		lines, err := attrAssignmentToGN(visArg, "fx_package", nil /*compiledActionOutputs*/, false /*appendDeps*/, false /*hasWithUnitTests*/)
 		if err != nil {
 			return nil, fmt.Errorf("converting fx_package visibility: %v", err)
 		}
@@ -528,7 +528,7 @@ func fxUnittestComponentToGN(call *syntax.CallExpr) ([]string, error) {
 			lines[0] = "deps = " + lines[0]
 			body = append(body, lines...)
 		case "visibility":
-			lines, err := attrAssignmentToGN(binaryExpr, "fx_unittest_component", nil /*compiledActionOutputs*/, false /*appendAspectHints*/, false /*hasWithUnitTests*/)
+			lines, err := attrAssignmentToGN(binaryExpr, "fx_unittest_component", nil /*compiledActionOutputs*/, false /*appendDeps*/, false /*hasWithUnitTests*/)
 			if err != nil {
 				return nil, fmt.Errorf("converting fx_unittest_component visibility: %v", err)
 			}

@@ -97,6 +97,27 @@ Conversely, C++ library rules (`cc_library()`, `fx_cc_library()`, and
 `implementation_deps` to GN `deps`, because Bazel propagates the headers of
 `deps` (but not `implementation_deps`) to dependents.
 
+`fx_cc_library()` also has a `friend` attribute that Bazel ignores. It passes
+through unchanged to GN `friend` (GN label patterns such as `":*"` or
+`"//foo/*"`), which lets the listed targets include the library's private
+headers in GN. Bazel has no such check (the Fuchsia Bazel C++ toolchain does
+not enable `layering_check`).
+
+`fx_cc_shared_library()` (from `//build/bazel/rules/cc:fx_cc_shared_library.bzl`)
+maps to GN `shared_library()`. Both `deps` and `dynamic_deps` map to GN `deps`,
+`user_link_flags` to `ldflags`, and `build_flags` / `disable_build_flags` to
+`configs +=` / `configs -=`. `bazel2gn` sets `output_name`,
+`output_extension`, and `output_prefix_override` so the GN output file name
+matches the Bazel one (`shared_lib_name`, or `lib<name>.so` by default), and
+fails on Bazel-only attributes such as `exports_filter`, `roots`, and
+`transitive_features`. Note that Bazel links the direct `deps` of a
+`cc_shared_library()` whole, while a GN `shared_library()` only links the
+objects it references from a `static_library()`, so direct `deps` need
+`alwayslink = True` (which converts to a GN `source_set()`) for GN to link the
+same code. `bazel2gn` doesn't select the GN shared library toolchain: a
+`BUILD.gn` file that must only be evaluated in `${default_toolchain}-shared`
+keeps its own `assert()` above the sentinel.
+
 #### `compiled_action()`
 
 GN `compiled_action()` targets, which run a tool built in the same build, map to

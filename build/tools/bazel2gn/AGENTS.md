@@ -41,6 +41,10 @@ motivation, and comment annotations.
     `compiled_action` `outs` and `depfile` (placed under `$target_gen_dir`
     unless overwritten), `args` (`$(location <label>)`, `$(execpath <label>)`,
     and `$(RULEDIR)`), `tool`, `tool_output_name`, `deps`, and `mnemonic`.
+-   [`fx_cc_shared_library.go`](./fx_cc_shared_library.go): Converts the
+    `fx_cc_shared_library` output file name (`shared_lib_name`, or the
+    default derived from `name`) into GN `shared_library` `output_name`,
+    `output_extension`, and `output_prefix_override`.
 -   [`fx_component.go`](./fx_component.go): Validates component manifest and
     component rules (`fx_component_manifest`,
     `fx_component_manifest_with_expectations`, `fx_component`, and converted
@@ -175,15 +179,20 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     `cc_binary` and `fx_cc_binary` map to `executable` by default, and convert
     to `loadable_module` when `linkshared = True` is set (stripping any trailing
     `.so` from `name` into `output_name` so GN does not produce `<name>.so.so`).
+    `fx_cc_shared_library` maps to `shared_library`, and
+    `fxCcSharedLibraryOutputNameToGN` sets `output_name`, `output_extension`,
+    and `output_prefix_override` so the GN file name matches Bazel's
+    `shared_lib_name` (default `lib<name>.so`).
 -   **Same-package visibility (`":*"`)**: Bazel grants implicit same-package
     visibility, whereas GN does not. `ensureSamePackageVisibility` injects
     `":*"` into restricted GN visibility lists unless `"*"`, `"//*"`, `":*"`, or
     `"./*"` is already present.
 -   **`aspect_hints` ordering**: `buildifier` sorts `aspect_hints` before `deps`
     / `implementation_deps`, but all three can map to `deps` in GN.
-    `reorderAspectHints` moves `aspect_hints` after other `deps`-mapped
-    attributes and uses `+=` (emitting `deps = []` first if earlier `deps`
-    assignments are conditional).
+    `reorderAppendedDeps` moves `aspect_hints` (and `dynamic_deps` of
+    `fx_cc_shared_library`, which also maps to `deps`) after other
+    `deps`-mapped attributes and uses `+=` (emitting `deps = []` first if
+    earlier `deps` assignments are conditional or absent).
 -   **`exec_properties` is Bazel-only**: GN templates don't accept it, so
     `execPropertiesToGN` maps `exec_properties = RBE_USE_LARGE_WORKER` on Rust
     rules to `concurrent_jobs.rust_highmem` (via a `_concurrent_jobs`
