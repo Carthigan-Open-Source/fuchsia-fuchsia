@@ -101,6 +101,7 @@ test_suite(
         "//src/lib/kalloc:tests",
         "//src/lib/kprint:tests",
         "//src/lib/listnode:listnode-package",
+        "//src/lib/metrics_buffer:tests",
         "//src/lib/process:process_unittests",
         "//src/lib/rust_url:rust_url_unittests",
         "//src/lib/test_diagnostics/rust:test_diagnostics_unittests",
