@@ -30,6 +30,7 @@ cml_shard(
     shard = "realm_builder.shard.cml",
     visibility = [
         "//src/developer/process_explorer/tests:__pkg__",
+        "//src/lib/diagnostics/inspect/runtime/rust:__pkg__",
         "//src/lib/fuchsia-component-test:__pkg__",
         "//src/lib/fuchsia-rseq:__pkg__",
         "//src/performance/memory/thrasher:__pkg__",
