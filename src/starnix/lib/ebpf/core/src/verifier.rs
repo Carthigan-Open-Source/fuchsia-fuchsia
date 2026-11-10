@@ -1199,7 +1199,8 @@ pub enum Type {
     ReleasableParameter { id: MemoryId, inner: Box<Type> },
     /// A function parameter that will release the value.
     ReleaseParameter { id: MemoryId },
-    /// A function parameter that is not checked.
+    /// A function parameter that accepts any initialized scalar, or any initialized non-released
+    /// value when `allow_ptr_leaks` is enabled.
     AnyParameter,
 }
 
@@ -1465,6 +1466,7 @@ impl Type {
                 }
                 Ok(())
             }
+            Self::NullOr { inner, .. } => (**inner).check_not_released(resources),
             _ => Ok(()),
         }
     }
@@ -2010,7 +2012,22 @@ impl Type {
                     next,
                 )
             }
-            (Type::AnyParameter, _) => Ok(()),
+            (Type::AnyParameter, _) => {
+                match self.check_not_released(&next.resources) {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
+                let allowed = if verification_context.calling_context.allow_ptr_leaks {
+                    self.is_initialized()
+                } else {
+                    self.is_written_scalar()
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(VerifierErrorKind::HelperArgumentTypeMismatch(index))
+                }
+            }
             _ => Err(VerifierErrorKind::HelperArgumentTypeMismatch(index)),
         }
     }

@@ -349,8 +349,8 @@ mod tests {
     use crate::{
         ARGUMENT_COUNT, BPF_ABS, BPF_ADD, BPF_ALU64, BPF_AND, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT,
         BPF_H, BPF_JA, BPF_JEQ, BPF_JGT, BPF_JMP, BPF_K, BPF_LD, BPF_LDDW, BPF_LDX,
-        BPF_MAP_TYPE_ARRAY, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_IDX_VALUE, BPF_RSH, BPF_ST, BPF_STX,
-        BPF_SUB, BPF_W, BPF_X, DataWidth, MapFlags, VerifierErrorKind,
+        BPF_MAP_TYPE_ARRAY, BPF_MEM, BPF_MOV, BPF_OR, BPF_PSEUDO_MAP_IDX_VALUE, BPF_RSH, BPF_ST,
+        BPF_STX, BPF_SUB, BPF_W, BPF_X, DataWidth, MapFlags, VerifierErrorKind,
     };
     use core::cmp::Ordering;
     use ebpf_core::scalar_value::{ScalarValueData, U64Range};
@@ -948,6 +948,61 @@ mod tests {
             ),
             Err(VerifierErrorKind::UseAfterRelease),
         );
+        let null_or_t1 = Type::NullOr { id: MemoryId::from_raw(100), inner: Box::new(t1.clone()) };
+        assert_eq!(
+            null_or_t1.match_parameter_type(
+                &verification_context,
+                &comp_ctx,
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::UseAfterRelease),
+        );
+
+        let mut leak_ctx = make_verification_context();
+        leak_ctx.calling_context.allow_ptr_leaks = true;
+        assert_eq!(
+            t2.match_parameter_type(
+                &leak_ctx,
+                &comp_ctx,
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Ok(()),
+        );
+        assert_eq!(
+            null_or_t1.match_parameter_type(
+                &leak_ctx,
+                &comp_ctx,
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::UseAfterRelease),
+        );
+        assert_eq!(
+            Type::UNINITIALIZED.match_parameter_type(
+                &leak_ctx,
+                &comp_ctx,
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::HelperArgumentTypeMismatch(0)),
+        );
+        let partial_uninit = Type::ScalarValue(ScalarValueData::UNINITIALIZED | 1.into());
+        assert_eq!(
+            partial_uninit.match_parameter_type(
+                &leak_ctx,
+                &comp_ctx,
+                &Type::AnyParameter,
+                0,
+                &mut next_after_free.clone(),
+            ),
+            Err(VerifierErrorKind::HelperArgumentTypeMismatch(0)),
+        );
 
         // Releasing an already-released resource reports DoubleRelease even at a non-zero offset.
         let t1_offset = t1.with_offset(8.into());
@@ -979,6 +1034,37 @@ mod tests {
                 t2.clone(),
             ),
             Ok((other_ptr, t2)),
+        );
+    }
+
+    #[test]
+    fn test_any_parameter_rejects_partial_uninitialized_scalar() {
+        let code = vec![
+            EbpfInstruction::new(BPF_ALU64 | BPF_OR | BPF_K, 3, 0, 0, 1),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 1, 3, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, 112),
+            EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let sig = FunctionSignatureBuilder {
+            args: vec![Type::AnyParameter],
+            return_value: Type::UNKNOWN_SCALAR,
+            invalidate_array_bounds: false,
+        }
+        .build();
+        let ctx = CoreCallingContext {
+            maps: vec![],
+            helpers: vec![(112, sig)],
+            args: vec![],
+            packet_type: None,
+            allow_ptr_leaks: false,
+        };
+        assert_eq!(
+            verify_program_core(code, ctx, &mut NullCoreVerifierLogger).err(),
+            Some(VerifierError {
+                kind: VerifierErrorKind::HelperArgumentTypeMismatch(0),
+                pc: Some(2),
+            })
         );
     }
 

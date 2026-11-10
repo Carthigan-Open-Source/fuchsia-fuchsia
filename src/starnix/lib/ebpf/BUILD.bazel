@@ -97,6 +97,7 @@ rustc_test(
     name = "ebpf_test",
     compile_data = [
         "src/tests/access_with_check.data",
+        "src/tests/any_parameter_scalar.data",
         "src/tests/ashr_fully_unknown_u64_stays_unbounded.data",
         "src/tests/atomic_aligned.data",
         "src/tests/bounded_loop_counter_access.data",
@@ -110,6 +111,9 @@ rustc_test(
         "src/tests/datadep_call_oob.data",
         "src/tests/datadep_store_oob.data",
         "src/tests/div_by_range_with_zero.data",
+        "src/tests/err_any_parameter_partial_uninitialized.data",
+        "src/tests/err_any_parameter_ptr_leak.data",
+        "src/tests/err_any_parameter_uninitialized.data",
         "src/tests/err_any_parameter_use_after_free.data",
         "src/tests/err_atomic_misaligned32.data",
         "src/tests/err_atomic_misaligned64.data",
