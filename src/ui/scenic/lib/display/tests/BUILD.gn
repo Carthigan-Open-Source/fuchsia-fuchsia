@@ -16,19 +16,9 @@ group("tests") {
 cc_test_executable("death_unittests") {
   output_name = "display_death_unittests"
   testonly = true
-  sources = [ "coordinator_proxy_death_unittest.cc" ]
   deps = [
-    ":mocks",
-    "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
-    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/loop_fixture:gtest",
-    "//src/ui/scenic/lib/display",
-    "//third_party/googletest:gtest",
-    "//zircon/system/ulib/sync:sync-cpp",
+    "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
   ]
 }
 
@@ -37,11 +27,8 @@ cc_test_executable("unittests") {
   output_name = "display_unittests"
   testonly = true
   sources = [
-    "check_config_cache_unittest.cc",
     "color_converter_unittest.cc",
-    "coordinator_proxy_unittest.cc",
     "display_coordinator_listener_unittest.cc",
-    "display_equivalence_unittest.cc",
     "display_manager_unittest.cc",
     "display_power_manager_unittest.cc",
     "singleton_display_service_unittest.cc",
@@ -52,7 +39,6 @@ cc_test_executable("unittests") {
     "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
     "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
     "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
     "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
@@ -65,9 +51,9 @@ cc_test_executable("unittests") {
     "//src/lib/testing/loop_fixture:gtest",
     "//src/ui/scenic/lib/display",
     "//src/ui/scenic/lib/display:singleton_display_service",
+    "//src/ui/scenic/lib/display/coordinator_proxy/tests:unittests",
     "//third_party/googletest:gmock",
     "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 
@@ -82,6 +68,7 @@ source_set("mocks") {
     "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//src/lib/fsl",
-    "//src/ui/scenic/lib/display",
+    "//src/ui/scenic/lib/display:types",
   ]
+  deps = [ "//sdk/lib/async-default" ]
 }

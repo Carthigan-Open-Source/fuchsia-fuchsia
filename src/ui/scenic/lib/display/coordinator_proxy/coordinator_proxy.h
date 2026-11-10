@@ -2,8 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_H_
-#define SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_H_
+// Design: DESIGN.md in this directory. A change that contradicts a rule
+// there amends the rule in the same CL, with the reason (DESIGN.md#changing).
+
+#ifndef SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_COORDINATOR_PROXY_H_
+#define SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_COORDINATOR_PROXY_H_
 
 #include <fidl/fuchsia.hardware.display.types/cpp/wire.h>
 #include <fidl/fuchsia.hardware.display/cpp/fidl.h>
@@ -20,17 +23,12 @@
 #include <vector>
 
 #include "src/lib/fxl/synchronization/thread_annotations.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/internal/check_config_cache.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/internal/display_equivalence.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/internal/layer.h"
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/display/fidl_typedefs.h"
-#include "src/ui/scenic/lib/display/internal/check_config_cache.h"
-#include "src/ui/scenic/lib/display/internal/display_equivalence.h"
-#include "src/ui/scenic/lib/display/internal/layer.h"
 #include "src/ui/scenic/lib/display/typedefs.h"
-#include "src/ui/scenic/lib/types/blend_mode.h"
-#include "src/ui/scenic/lib/types/display_mode.h"
-#include "src/ui/scenic/lib/types/extent2.h"
-#include "src/ui/scenic/lib/types/rectangle.h"
-#include "src/ui/scenic/lib/types/rotate_flip.h"
 
 namespace display {
 
@@ -498,4 +496,4 @@ class CoordinatorProxy {
 
 }  // namespace display
 
-#endif  // SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_H_
+#endif  // SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_COORDINATOR_PROXY_H_

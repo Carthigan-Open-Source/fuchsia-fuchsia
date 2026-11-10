@@ -12,7 +12,7 @@
 #include <cstdint>
 
 #include "src/ui/scenic/lib/allocation/id.h"
-#include "src/ui/scenic/lib/display/coordinator_proxy.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 
 namespace display {

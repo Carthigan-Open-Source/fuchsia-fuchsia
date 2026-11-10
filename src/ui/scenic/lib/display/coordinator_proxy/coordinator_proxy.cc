@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/ui/scenic/lib/display/coordinator_proxy.h"
+// Design: DESIGN.md in this directory. A change that contradicts a rule
+// there amends the rule in the same CL, with the reason (DESIGN.md#changing).
+
+#include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
 
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
@@ -214,9 +217,10 @@ void CoordinatorProxy::ReleaseImage(const ImageId& image_id) {
 
   // `ReleaseImage()` removes the image from draft state as specified by `coordinator.fidl`, and
   // from applied (committed) state as done by the coordinator driver's `Layer::CleanUpImage()`.
-  // Clearing `applied_image_` keeps `Layer::ResetDraftState()` from copying the released `ImageId`
-  // back into `draft_image_`. A displayed layer left without a replacement `SetLayerImage()` then
-  // fails fast on `FX_CHECK(draft_image_ != kInvalidImageId)` in
+  // Clearing `applied_image_` keeps this proxy's applied state equal to the coordinator's committed
+  // state (DESIGN.md#requirements) and keeps `Layer::ResetDraftState()` from copying the released
+  // `ImageId` back into `draft_image_`. A displayed layer left without a replacement
+  // `SetLayerImage()` then fails fast on `FX_CHECK(draft_image_ != kInvalidImageId)` in
   // `Layer::SendImageDiffToCoordinator()`, instead of committing with a released `image_id`.
   for (auto& [_, layer] : layers_) {
     layer.UnsetImage(image_id);
@@ -508,7 +512,7 @@ zx::result<> CoordinatorProxy::ValidateDraftLayout() {
     // result was a failure we would have returned early above. This holds even when layout diffs
     // were just sent: the cache key is the layout's equivalence class (for example, alpha is keyed
     // by `AlphaRange`, not its exact value), so equivalent layouts skip the round trip. The
-    // coordinator re-checks the unvalidated draft itself at commit (https://fxbug.dev/397427767).
+    // coordinator re-checks the unvalidated draft itself at commit (DESIGN.md#cache).
     IncrementCheckConfigCallSkipped();
   } else {
     // There was no cached result, so a round-trip FIDL call is necessary.

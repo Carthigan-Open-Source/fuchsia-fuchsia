@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 // clang-format off
-#include "src/ui/scenic/lib/display/coordinator_proxy.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
 // clang-format on
 
 #include <lib/async-loop/cpp/loop.h>

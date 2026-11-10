@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_UI_SCENIC_LIB_DISPLAY_INTERNAL_CHECK_CONFIG_CACHE_H_
-#define SRC_UI_SCENIC_LIB_DISPLAY_INTERNAL_CHECK_CONFIG_CACHE_H_
+#ifndef SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_INTERNAL_CHECK_CONFIG_CACHE_H_
+#define SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_INTERNAL_CHECK_CONFIG_CACHE_H_
 
 #include <lib/syslog/cpp/macros.h>
 
@@ -12,7 +12,7 @@
 #include <list>
 #include <unordered_map>
 
-#include "src/ui/scenic/lib/display/internal/display_equivalence.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/internal/display_equivalence.h"
 
 namespace display::internal {
 
@@ -147,4 +147,4 @@ using CheckConfigCache = BoundedLruCache<DisplayEquivalence, bool>;
 
 }  // namespace display::internal
 
-#endif  // SRC_UI_SCENIC_LIB_DISPLAY_INTERNAL_CHECK_CONFIG_CACHE_H_
+#endif  // SRC_UI_SCENIC_LIB_DISPLAY_COORDINATOR_PROXY_INTERNAL_CHECK_CONFIG_CACHE_H_

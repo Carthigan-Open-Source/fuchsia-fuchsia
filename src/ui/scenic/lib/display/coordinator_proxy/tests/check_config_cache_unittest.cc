@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/ui/scenic/lib/display/internal/check_config_cache.h"
+#include "src/ui/scenic/lib/display/coordinator_proxy/internal/check_config_cache.h"
 
 #include <gtest/gtest.h>
 
