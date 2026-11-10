@@ -189,9 +189,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `fx_packaged_binary(..., binary_name = "<elf>")` and pass to `fx_component(deps)` or
   `fx_package(resources)` (`tools` is only for `fuchsia_driver_tool`). GN `resource()` targets
   cannot be translated natively; leave them above the sentinel in `BUILD.gn` and wrap them with
-  `# @bazel2gn:skip` in `BUILD.bazel`. Never add `tags = ["manual"]` to `fx_cc_test_binary` or
-  package targets; only set `tags = ["manual"]` on binaries (`rustc_binary`, `rust_binary`,
-  `fx_cc_binary`, `cc_binary`), an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
+  `# @bazel2gn:skip` in `BUILD.bazel`. Never add `tags = ["manual"]` to `fx_cc_binary`, `fx_cc_test_binary` or
+  package targets; only set it on binaries (`rustc_binary`, `rust_binary`,
+  `cc_binary`), an inner unpacked `rustc_test` wrapped in the same `BUILD.bazel`
   (`fx_unittest_{package,component}`, `fx_packaged_binary`), or Bazel-only packages (no
   `## BAZEL2GN SENTINEL` in `BUILD.gn`).
   Test helper components use `fx_component(testonly = True)`, never `fx_test_component`.
@@ -392,7 +392,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    include **all** applicable items (one per `(source, category, file)`): check contradictions,
    `test_suite_layout/expanded_empty_test_suite`, missing-aggregation-`test_suite()`, or verified
    `review_diff` false positives that still block (dropping stale prior-round entries except
-   `expanded_empty_test_suite`), with a short human-facing `reason` (no `$PLANTER_PROJECT_DIR`).
+   `expanded_empty_test_suite`), with a short human-facing `reason` (no `$PLANTER_PROJECT_DIR` and no literal
+   internal vendor subpath label: say "downstream vendor targets" plus the builders/shac rule).
 4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else Task Note `Test:`,
    `fx test //<dir>:<test>` (in `fx test --dry`), `fx bazel test --config=host @//<dir>:<test>`, or
    `fx bazel build --config=host|--config=fuchsia_platform @//<dir>:<target>` (exit 0).
