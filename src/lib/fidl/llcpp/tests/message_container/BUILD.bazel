@@ -18,6 +18,25 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [
+        ":fidl_llcpp_message_container_tests_test",
+        ":fidl_llcpp_message_storage_tests",
+        ":fidl_llcpp_status_types_tests",
+    ],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        ":fidl_llcpp_status_types_tests_host_test",
+    ],
+    visibility = ["//src/lib:__pkg__"],
+)
+
 fidl_library(
     name = "fidl.llcpp.linearized.test",
     testonly = True,
