@@ -419,6 +419,10 @@ func TestGCEInitTargetRetriesCreateInstanceOnSerialTimeout(t *testing.T) {
 		}
 		return nil
 	}
+	g.resolveIPv4Fn = func() error {
+		g.ipv4 = net.IPv4(10, 128, 0, 2)
+		return nil
+	}
 
 	if err := g.initTarget(ctx); err != nil {
 		t.Fatalf("g.initTarget() failed: %s", err)
@@ -431,6 +435,9 @@ func TestGCEInitTargetRetriesCreateInstanceOnSerialTimeout(t *testing.T) {
 	}
 	if g.config.InstanceName != "fuchsia-gce-live-a" || g.config.Zone != "us-central1-a" {
 		t.Errorf("g.config = (%q, %q), want (\"fuchsia-gce-live-a\", \"us-central1-a\")", g.config.InstanceName, g.config.Zone)
+	}
+	if got := g.Nodename(); got != "fuchsia-4201-0a80-0002" {
+		t.Errorf("g.Nodename() = %q, want %q", got, "fuchsia-4201-0a80-0002")
 	}
 }
 
@@ -551,6 +558,10 @@ func TestGCEInitTargetRetriesCreateInstanceWhileImagePendingAndSucceeds(t *testi
 		connectCalls++
 		return nil
 	}
+	g.resolveIPv4Fn = func() error {
+		g.ipv4 = net.IPv4(10, 128, 5, 155)
+		return nil
+	}
 
 	if err := g.initTarget(ctx); err != nil {
 		t.Fatalf("g.initTarget() failed: %s", err)
@@ -669,5 +680,156 @@ func TestNewGCESerialHandshakeTimeout(t *testing.T) {
 	_, err = newGCESerialWithTimeout(pkeyPath, "test-user", ln.Addr().String(), 50*time.Millisecond)
 	if err == nil {
 		t.Fatal("newGCESerialWithTimeout() succeeded against stalled SSH server, want timeout error")
+	}
+}
+
+func TestGCENodename(t *testing.T) {
+	tests := []struct {
+		name         string
+		instanceName string
+		ipv4         net.IP
+		want         string
+	}{
+		{
+			name:         "derives fuchsia nodename from GCE IPv4 MAC (arm64 shard example)",
+			instanceName: "fuchsia-gce-7bdb5b497c24d410-yth",
+			ipv4:         net.IPv4(10, 128, 5, 155),
+			want:         "fuchsia-4201-0a80-059b",
+		},
+		{
+			name:         "derives fuchsia nodename from GCE IPv4 MAC (x64 shard example)",
+			instanceName: "fuchsia-gce-7bc97a19a29f4610-377",
+			ipv4:         net.ParseIP("10.128.18.117"),
+			want:         "fuchsia-4201-0a80-1275",
+		},
+		{
+			name:         "falls back to GCE instance name when IPv4 is unresolved",
+			instanceName: "fuchsia-gce-fallback-instance",
+			ipv4:         nil,
+			want:         "fuchsia-gce-fallback-instance",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			base, err := newGenericFuchsia(ctx, tc.instanceName, "", nil, nil)
+			if err != nil {
+				t.Fatalf("newGenericFuchsia() failed: %s", err)
+			}
+			g := &GCE{
+				genericFuchsiaTarget: base,
+				config: GCEConfig{
+					InstanceName: tc.instanceName,
+				},
+				ipv4:      tc.ipv4,
+				loggerCtx: ctx,
+			}
+			defer func() {
+				_ = g.Stop()
+			}()
+
+			if got := g.Nodename(); got != tc.want {
+				t.Errorf("g.Nodename() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGCEInitTargetRetriesResolveIPv4AndSetsConsistentNodename(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var resolveCalls int
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			MachineShape: "c4a-standard-4",
+		},
+		loggerCtx:            ctx,
+		resolveIPTimeout:     100 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(5 * time.Millisecond),
+		connectToSerialFn: func() error {
+			return nil
+		},
+	}
+	g.createInstanceFn = func() error {
+		g.config.InstanceName = "fuchsia-gce-7bdb5b497c24d410-yth"
+		g.config.Zone = "us-central1-a"
+		return nil
+	}
+	g.resolveIPv4Fn = func() error {
+		resolveCalls++
+		if resolveCalls < 3 {
+			return errors.New("lookup fuchsia-gce-7bdb5b497c24d410-yth.us-central1-a.c.fuchsia-infra.internal: no such host")
+		}
+		g.ipv4 = net.IPv4(10, 128, 5, 155)
+		return nil
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed: %s", err)
+	}
+	if resolveCalls != 3 {
+		t.Errorf("resolveCalls = %d, want 3", resolveCalls)
+	}
+	base, err := newGenericFuchsia(ctx, g.Nodename(), "", nil, nil)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g.genericFuchsiaTarget = base
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	const wantNodename = "fuchsia-4201-0a80-059b"
+	if got := g.Nodename(); got != wantNodename {
+		t.Errorf("g.Nodename() = %q, want %q", got, wantNodename)
+	}
+	if g.genericFuchsiaTarget.nodename != wantNodename {
+		t.Errorf("g.genericFuchsiaTarget.nodename = %q, want %q", g.genericFuchsiaTarget.nodename, wantNodename)
+	}
+}
+
+func TestGCEInitTargetBoundsResolveIPv4Timeout(t *testing.T) {
+	ctx := context.Background()
+	var resolveCalls int
+	errDNS := errors.New("no such host")
+
+	g := &GCE{
+		config: GCEConfig{
+			CloudProject: "fuchsia-infra",
+			InstanceName: "fuchsia-gce-existing",
+			Zone:         "us-central1-a",
+		},
+		loggerCtx:            ctx,
+		resolveIPTimeout:     25 * time.Millisecond,
+		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
+		addSSHKeyFn: func() error {
+			return nil
+		},
+		connectToSerialFn: func() error {
+			return nil
+		},
+		resolveIPv4Fn: func() error {
+			resolveCalls++
+			return errDNS
+		},
+	}
+
+	err := g.initTarget(ctx)
+	if err == nil {
+		t.Fatal("g.initTarget() succeeded, want error when resolveIPv4 always fails")
+	}
+	if !errors.Is(err, errDNS) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errDNS)
+	}
+	if !strings.Contains(err.Error(), "failed to resolve IPv4") {
+		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to resolve IPv4")
+	}
+	if resolveCalls < 2 {
+		t.Errorf("resolveCalls = %d, want >= 2 retries within resolveIPTimeout", resolveCalls)
 	}
 }

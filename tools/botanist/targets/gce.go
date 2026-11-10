@@ -41,6 +41,7 @@ const (
 	defaultSerialBootTimeout    = 2 * time.Minute
 	defaultSerialReadTimeout    = 5 * time.Second
 	defaultSerialRetryDelay     = 5 * time.Second
+	defaultResolveIPTimeout     = 1 * time.Minute
 	maxCreateInstanceAttempts   = 3
 )
 
@@ -230,8 +231,9 @@ type GCE struct {
 	serial               io.ReadWriteCloser
 	mediatorTimeout      time.Duration
 	serialConnectTimeout time.Duration
+	resolveIPTimeout     time.Duration
 	// serialConnectBackoff overrides the default backoff used when retrying
-	// serial connection and GCE instance creation.
+	// serial connection, GCE instance creation, and IPv4 resolution.
 	serialConnectBackoff retry.Backoff
 	serialBootTimeout    time.Duration
 	serialReadTimeout    time.Duration
@@ -239,6 +241,7 @@ type GCE struct {
 	createInstanceFn     func() error
 	addSSHKeyFn          func() error
 	connectToSerialFn    func() error
+	resolveIPv4Fn        func() error
 }
 
 var _ FuchsiaTarget = (*GCE)(nil)
@@ -268,7 +271,7 @@ func NewGCE(ctx context.Context, config GCEConfig, opts Options) (*GCE, error) {
 		return nil, err
 	}
 
-	base, err := newGenericFuchsia(ctx, g.config.InstanceName, "", []string{g.opts.SSHKey}, g.serial)
+	base, err := newGenericFuchsia(ctx, g.Nodename(), "", []string{g.opts.SSHKey}, g.serial)
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +296,10 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	if connectFn == nil {
 		connectFn = g.connectToSerial
 	}
+	resolveIPFn := g.resolveIPv4Fn
+	if resolveIPFn == nil {
+		resolveIPFn = g.resolveIPv4
+	}
 	mediatorTimeout := g.mediatorTimeout
 	if mediatorTimeout <= 0 {
 		mediatorTimeout = defaultMediatorTimeout
@@ -300,6 +307,10 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	connectTimeout := g.serialConnectTimeout
 	if connectTimeout <= 0 {
 		connectTimeout = defaultSerialConnectTimeout
+	}
+	resolveIPTimeout := g.resolveIPTimeout
+	if resolveIPTimeout <= 0 {
+		resolveIPTimeout = defaultResolveIPTimeout
 	}
 	newBackoff := func(timeout time.Duration) retry.Backoff {
 		baseBackoff := g.serialConnectBackoff
@@ -321,6 +332,22 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		return nil
 	}
 
+	resolveIP := func() error {
+		logger.Infof(ctx, "resolving the IPv4 address of GCE instance %s", g.config.InstanceName)
+		resolveIPErrs := make(chan error)
+		defer close(resolveIPErrs)
+		go logErrors(ctx, "resolveIPv4()", resolveIPErrs)
+		baseBackoff := g.serialConnectBackoff
+		if baseBackoff == nil {
+			baseBackoff = retry.NewExponentialBackoff(time.Second, 10*time.Second, 2)
+		}
+		if err := retry.Retry(ctx, retry.WithMaxDuration(baseBackoff, resolveIPTimeout), resolveIPFn, resolveIPErrs); err != nil {
+			return fmt.Errorf("failed to resolve IPv4 for GCE instance %s: %w", g.config.InstanceName, err)
+		}
+		logger.Infof(ctx, "resolved IPv4 address %s for GCE instance %s (nodename %s)", g.ipv4, g.config.InstanceName, g.Nodename())
+		return nil
+	}
+
 	if g.config.InstanceName == "" && g.config.Zone == "" {
 		// Note: gce_mediator's RPC interface (and gcem_client) does not expose a
 		// DeleteInstance method, so botanist cannot directly delete an orphaned VM
@@ -331,6 +358,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		for attempt := 1; attempt <= maxCreateInstanceAttempts; attempt++ {
 			g.config.InstanceName = ""
 			g.config.Zone = ""
+			g.ipv4 = nil
 			logger.Infof(ctx, "creating the GCE instance (attempt %d/%d)", attempt, maxCreateInstanceAttempts)
 			createErrs := make(chan error)
 			go logErrors(ctx, "createInstance()", createErrs)
@@ -355,7 +383,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 				logger.Warningf(ctx, "failed to connect to serial for GCE instance %s in %s (%s); recreating instance", g.config.InstanceName, g.config.Zone, err)
 				continue
 			}
-			return nil
+			return resolveIP()
 		}
 		return fmt.Errorf("failed to create and connect to GCE instance after %d attempts: %w", maxCreateInstanceAttempts, lastErr)
 	}
@@ -366,7 +394,10 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		return err
 	}
 	logger.Infof(ctx, "successfully added SSH key")
-	return connectSerial()
+	if err := connectSerial(); err != nil {
+		return err
+	}
+	return resolveIP()
 }
 
 func logErrors(ctx context.Context, functionName string, errs <-chan error) {
@@ -637,15 +668,27 @@ func generatePublicKey(pkeyFile string) (string, error) {
 	return f.Name(), err
 }
 
+func (g *GCE) resolveIPv4() error {
+	if g.config.InstanceName == "" || g.config.Zone == "" || g.config.CloudProject == "" {
+		return fmt.Errorf("cannot resolve IPv4 with incomplete GCE config (instance=%q, zone=%q, project=%q)", g.config.InstanceName, g.config.Zone, g.config.CloudProject)
+	}
+	fqdn := fmt.Sprintf("%s.%s.c.%s.internal", g.config.InstanceName, g.config.Zone, g.config.CloudProject)
+	addr, err := net.ResolveIPAddr("ip4", fqdn)
+	if err != nil {
+		if g.loggerCtx != nil {
+			logger.Infof(g.loggerCtx, "failed to resolve IPv4 of instance %s: %s", g.config.InstanceName, err)
+		}
+		return err
+	}
+	g.ipv4 = addr.IP
+	return nil
+}
+
 func (g *GCE) IPv4() (net.IP, error) {
 	if g.ipv4 == nil {
-		fqdn := fmt.Sprintf("%s.%s.c.%s.internal", g.config.InstanceName, g.config.Zone, g.config.CloudProject)
-		addr, err := net.ResolveIPAddr("ip4", fqdn)
-		if err != nil {
-			logger.Infof(g.loggerCtx, "failed to resolve IPv4 of instance %s: %s", g.config.InstanceName, err)
+		if err := g.resolveIPv4(); err != nil {
 			return nil, err
 		}
-		g.ipv4 = addr.IP
 	}
 	return g.ipv4, nil
 }
@@ -655,7 +698,21 @@ func (g *GCE) IPv6() (*net.IPAddr, error) {
 	return nil, nil
 }
 
+// Nodename returns the Fuchsia nodename of the GCE instance.
+//
+// GCE assigns every VM's primary network interface (nic0) a deterministic MAC
+// address with the 42:01 locally administered OUI prefix followed by the 4
+// octets of its internal IPv4 address (42:01:ip[0]:ip[1]:ip[2]:ip[3]), which
+// device-name-provider formats as "fuchsia-4201-XXXX-XXXX".
+//
+// g.ipv4 is resolved during target initialization (initTarget), so Nodename
+// reads the cached IPv4 address without performing network lookups or mutating
+// target state, falling back to the GCE instance name if no IPv4 address is
+// set.
 func (g *GCE) Nodename() string {
+	if ip4 := g.ipv4.To4(); ip4 != nil {
+		return fmt.Sprintf("fuchsia-4201-%02x%02x-%02x%02x", ip4[0], ip4[1], ip4[2], ip4[3])
+	}
 	return g.config.InstanceName
 }
 
