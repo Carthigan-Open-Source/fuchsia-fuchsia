@@ -45,7 +45,8 @@ loadable_module("audio_core_api_test_effects") {
 source_set("audio_api_pipeline_test_shared") {
   testonly = true
   sources = [ "audio_renderer_pipeline_test_shared.h" ]
-  deps = [
+  public_deps = [
+    ":audio_api_test_shared",
     "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test",
   ]
 }
