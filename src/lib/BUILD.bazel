@@ -106,6 +106,7 @@ test_suite(
         "//src/lib/process:process_unittests",
         "//src/lib/rust_url:rust_url_unittests",
         "//src/lib/test_diagnostics/rust:test_diagnostics_unittests",
+        "//src/lib/testing/predicates:tests",
         "//src/lib/ui/carnelian:carnelian-tests",
         "//src/lib/utf_conversion:tests",
         "//src/lib/watch_handler:watch-handler-tests",
