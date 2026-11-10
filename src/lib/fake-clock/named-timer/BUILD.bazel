@@ -48,7 +48,7 @@ rustc_library(
 
 fx_cc_library(
     name = "named-timer-headers",
-    srcs = ["named_timer.h"],
+    hdrs = ["named_timer.h"],
     visibility = ["//src/lib/fake-clock/lib:__pkg__"],
     alwayslink = True,
 )
