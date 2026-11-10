@@ -417,6 +417,11 @@ def record_fuchsia_workspace(
         fuchsia_dir / "build" / "bazel" / "toplevel.BUILD.bazel",
     )
 
+    generated.record_symlink(
+        "workspace/REPO.bazel",
+        fuchsia_dir / "build" / "bazel" / "toplevel.REPO.bazel",
+    )
+
     # Generate top-level symlinks
     for name in os.listdir(fuchsia_dir):
         if not workspace_should_exclude_file(name):
