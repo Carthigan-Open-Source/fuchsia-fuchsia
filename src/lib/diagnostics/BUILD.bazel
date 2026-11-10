@@ -25,6 +25,7 @@ test_suite(
         "//src/lib/diagnostics/inspect/derive/tests:fuchsia-inspect-derive-tests",
         "//src/lib/diagnostics/inspect/rust/bench/snapshot_filter:rust-inspect-benchmarks-test",
         "//src/lib/diagnostics/inspect/rust/bench/utils:inspect-bench-utils-unittests",
+        "//src/lib/diagnostics/log/encoding/rust:tests",
         "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:tests",
         "//src/lib/diagnostics/log/rust_cpp_bridge:tests",
         "//src/lib/diagnostics/selectors-ext:selectors-ext-test",
