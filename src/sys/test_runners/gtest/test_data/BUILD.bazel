@@ -5,6 +5,10 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -204,3 +208,55 @@ fx_cc_test_binary(
     srcs = ["zxtest_env_setup_failure.cc"],
     deps = ["//zircon/system/ulib/zxtest"],
 )
+
+fx_packaged_binary(
+    name = "gunit_huge_runner_example_packaged_bin",
+    testonly = True,
+    binary = ":gunit_huge_runner_example",
+    binary_name = "gunit_huge_runner_example",
+)
+
+fx_packaged_binary(
+    name = "gunit_runner_no_tests_packaged_bin",
+    testonly = True,
+    binary = ":gunit_runner_no_tests",
+    binary_name = "gunit_runner_no_tests",
+)
+
+fx_packaged_binary(
+    name = "gunit_runner_sample_tests_packaged_bin",
+    testonly = True,
+    binary = ":gunit_runner_sample_tests",
+    binary_name = "gunit_runner_sample_tests",
+)
+
+fx_packaged_binary(
+    name = "gunit_runner_test_with_custom_args_packaged_bin",
+    testonly = True,
+    binary = ":gunit_runner_test_with_custom_args",
+    binary_name = "gunit_runner_test_with_custom_args",
+)
+
+fx_packaged_binary(
+    name = "gunit_runner_test_with_environ_packaged_bin",
+    testonly = True,
+    binary = ":gunit_runner_test_with_environ",
+    binary_name = "gunit_runner_test_with_environ",
+)
+
+# Synced manually with GN `group("gunit_all_bins")` in BUILD.gn (`bazel2gn`
+# does not translate `filegroup` or `fx_packaged_binary`).
+# LINT.IfChange(gunit_all_bins)
+# @bazel2gn:skip
+filegroup(
+    name = "gunit_all_bins",
+    testonly = True,
+    srcs = [
+        ":gunit_huge_runner_example_packaged_bin",
+        ":gunit_runner_no_tests_packaged_bin",
+        ":gunit_runner_sample_tests_packaged_bin",
+        ":gunit_runner_test_with_custom_args_packaged_bin",
+        ":gunit_runner_test_with_environ_packaged_bin",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:gunit_all_bins)
