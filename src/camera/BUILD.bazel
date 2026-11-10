@@ -20,5 +20,6 @@ test_suite(
         "//src/camera/lib/fake_camera:fake_camera_unittest_test",
         "//src/camera/lib/raw_formats:tests",
         "//src/camera/lib/tokens:tokens-unittest",
+        "//src/camera/lib/vmo_pool_wrapper:tests",
     ],
 )
