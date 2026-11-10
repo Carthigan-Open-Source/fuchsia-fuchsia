@@ -39,6 +39,10 @@ userspace_policy("binder_policy") {
   sources = [ "binder_policy.conf" ]
 }
 
+userspace_policy("bounds_policy") {
+  sources = [ "bounds_policy.conf" ]
+}
+
 userspace_policy("bpf_policy") {
   sources = [ "bpf_policy.conf" ]
 }
@@ -195,6 +199,7 @@ group("policies") {
     ":append_policy",
     ":audit_access_policy",
     ":binder_policy",
+    ":bounds_policy",
     ":bpf_policy",
     ":capabilities_policy",
     ":cgroupfs_policy",

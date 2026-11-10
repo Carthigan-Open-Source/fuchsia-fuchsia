@@ -273,7 +273,7 @@ fn check_nnp_nosuid_transition(
         if !permission_check.security_server().is_enforcing() {
             return Ok(());
         }
-        return error!(EACCES);
+        return if no_new_privs { error!(EPERM) } else { error!(EACCES) };
     }
 
     if no_new_privs {
@@ -961,7 +961,7 @@ pub(in crate::security) fn set_procattr(
                 // the constraint on permissions of the bounded type has been verified by the policy
                 // build tooling and/or will be enforced at run-time on permission checks.
                 if !security_server.is_bounded_by(new_sid, current_sid) {
-                    return error!(EACCES);
+                    return error!(EPERM);
                 }
             }
 
@@ -1945,7 +1945,7 @@ mod tests {
             );
             assert_eq!(
                 set_procattr(&security_server, &current_task, ProcAttr::Current, UNBOUNDED_CONTEXT),
-                error!(EACCES),
+                error!(EPERM),
                 "Bounded_t->unbounded_t multi-threaded"
             );
         })

@@ -69,7 +69,7 @@ impl Policy {
         self.policy_capabilities.contains(policy_cap)
     }
 
-    /// Returns true if `bounded` is bounded by `parent` in the policy.
+    /// Returns true if `bounded` is bounded by `parent`, directly or transitively.
     pub fn is_bounded_by(&self, bounded: TypeId, parent: TypeId) -> bool {
         let mut current = self.types.get_by_id(bounded).unwrap().bounded_by();
         while let Some(bound_id) = current {
@@ -420,7 +420,8 @@ impl Policy {
     /// An [`AccessDecision`] is accumulated, starting from no permissions to be granted,
     /// nor audit-logged if allowed, and all permissions to be audit-logged if denied.
     /// Permissions that are explicitly `allow`ed, but that are subject to unsatisfied
-    /// constraints, are removed from the allowed set.
+    /// constraints, are removed from the allowed set. If `source` is bounded by a parent type,
+    /// the allowed permissions are further intersected with those granted to the parent.
     pub fn compute_access_decision(
         &self,
         source: &SecurityContext,
@@ -430,6 +431,35 @@ impl Policy {
         let mut access_decision =
             self.compute_explicitly_allowed(source.type_(), target.type_(), class);
         access_decision.allow -= self.compute_denied_by_constraints(source, target, class);
+
+        // If `source` is bounded by a `parent` type then bound the allowed permissions to those
+        // granted to the parent on `target` (or on `target`'s parent type, if `target` is also
+        // bounded).
+        if let Some(parent_source_type) = self.types.get_by_id(source.type_()).unwrap().bounded_by()
+        {
+            let parent_source = SecurityContext::new(
+                source.user(),
+                source.role(),
+                parent_source_type,
+                source.mls_range().clone(),
+            );
+            let parent_target_type = self
+                .types
+                .get_by_id(target.type_())
+                .unwrap()
+                .bounded_by()
+                .unwrap_or_else(|| target.type_());
+            let parent_target = SecurityContext::new(
+                target.user(),
+                target.role(),
+                parent_target_type,
+                target.mls_range().clone(),
+            );
+            let parent_decision =
+                self.compute_access_decision(&parent_source, &parent_target, class);
+            access_decision.allow &= parent_decision.allow;
+        }
+
         access_decision
     }
 
@@ -475,20 +505,6 @@ impl Policy {
             }
         }
 
-        // If `source` is bounded by some `parent` then bound the allowed permissions to those
-        // available to the parent. Doing the calculation here ensures that type-bounds take into
-        // account bounding ancestors, if any.
-        if let Some(parent) = self.types.get_by_id(source).unwrap().bounded_by() {
-            // If `source == target` then this is a "self" permission check, which should be
-            // bounded to the parent domain's "self" permissions.
-            let access = if source == target {
-                self.compute_explicitly_allowed(parent, parent, class)
-            } else {
-                self.compute_explicitly_allowed(parent, target, class)
-            };
-            computed_access_vector &= access.allow;
-        }
-
         if self.is_neveraudit(source) {
             computed_audit_allow = AccessVector::NONE;
             computed_audit_deny = AccessVector::NONE;
@@ -525,6 +541,10 @@ impl Policy {
 
     /// Computes the access decision for a set of extended permissions of a given `kind` and with a
     /// given `prefix` byte, for a particular `source` and `target` context and `class`.
+    ///
+    /// Extended permission bitmaps are evaluated directly for `(source, target)` without applying
+    /// `typebounds` filtering; only the base permission check (`ioctl` / `nlmsg`) performed by
+    /// [`Self::compute_access_decision`] is bounded.
     pub fn compute_xperms_access_decision(
         &self,
         kind: XpermsKind,

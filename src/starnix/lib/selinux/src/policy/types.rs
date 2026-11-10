@@ -319,6 +319,11 @@ impl Types {
     pub(super) fn get_attribute_by_name(&self, name: &[u8]) -> Option<&Type> {
         self.get_entry_by_name(name).filter(|item| item.properties == TypeKind::Attribute)
     }
+
+    #[cfg(test)]
+    pub(super) fn set_bounds_for_test(&mut self, id: TypeId, bounds: Option<TypeId>) {
+        self.ordered.iter_mut().find(|t| t.id == id).unwrap().bounds = bounds;
+    }
 }
 
 /// Type-to-attribute mappings for each primary type in the policy.

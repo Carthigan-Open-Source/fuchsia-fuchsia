@@ -78,6 +78,68 @@
             ]
         },
         {
+            "name": "BoundsTest.AuditAndPermissiveFlagsNotBounded",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_u:test_r:test_bounds_audit_child_s:s0 tcontext=test_u:object_r:test_bounds_audit_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_permissive_parent_s:s0 tcontext=test_u:object_r:test_bounds_audit_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.ExtendedPermissionsPerDomainNotBounded",
+            "audit_expectations": [
+                "avc:  denied  { ioctl } for ioctlcmd=0xabce scontext=test_u:test_r:test_bounds_xperm_parent_s:s0 tcontext=test_u:object_r:test_bounds_xperm_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { ioctl } for ioctlcmd=0xabcd scontext=test_u:test_r:test_bounds_xperm_child_s:s0 tcontext=test_u:object_r:test_bounds_xperm_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.MlsConstrainAppliedAcrossBounds",
+            "audit_expectations": [
+                "avc:  denied  { write } for scontext=test_u:test_r:test_bounds_mls_child_s:s0 tcontext=test_u:object_r:test_bounds_mls_file_t:s1:c0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.MultiLevelMultithreadedDyntransition",
+            "audit_expectations": []
+        },
+        {
+            "name": "BoundsTest.MultiLevelNoNewPrivsExecveTransition",
+            "audit_expectations": []
+        },
+        {
+            "name": "BoundsTest.MultiLevelNosuidMountExecveTransition",
+            "audit_expectations": []
+        },
+        {
+            "name": "BoundsTest.PairedSourceAndTargetBounds",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_parent_s:s0 tcontext=test_u:object_r:test_bounds_child_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.SourceConstrainAppliedAcrossBounds",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_constrain_child_s:s0 tcontext=test_u:object_r:test_bounds_constrain_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { append } for scontext=test_u:test_r:test_bounds_constrain_child_s:s0 tcontext=test_u:object_r:test_bounds_constrain_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_constrain_deep_s:s0 tcontext=test_u:object_r:test_bounds_constrain_deep_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.StandaloneTargetBoundsNotEnforced",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_unbounded_s:s0 tcontext=test_u:object_r:test_bounds_parent_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.TargetConstrainAppliedAcrossBounds",
+            "audit_expectations": [
+                "avc:  denied  { read } for scontext=test_u:test_r:test_bounds_constrain_t2_child_s:s0 tcontext=test_u:object_r:test_bounds_constrain_target_child_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "BoundsTest.UnequalDepthPairedBounds",
+            "audit_expectations": []
+        },
+        {
             "name": "BpfCapabilityAuditTestSuite/BpfCapabilityAuditTest.MapCreate/both",
             "audit_expectations": []
         },

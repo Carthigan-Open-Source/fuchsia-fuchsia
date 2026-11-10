@@ -569,10 +569,7 @@ impl SecurityServer {
         })
     }
 
-    /// Returns true if the `bounded_sid` is bounded by the `parent_sid`.
-    /// Bounds relationships are mostly enforced by policy tooling, so this only requires validating
-    /// that the policy entry for the `TypeId` of `bounded_sid` has the `TypeId` of `parent_sid`
-    /// specified in its `bounds`.
+    /// Returns true if `bounded_sid` is bounded by `parent_sid`, directly or transitively.
     pub fn is_bounded_by(&self, bounded_sid: SecurityId, parent_sid: SecurityId) -> bool {
         let scope = RcuReadScope::new();
         let active_policy = self.expect_active_policy(&scope);
