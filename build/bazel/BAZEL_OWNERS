@@ -12,5 +12,7 @@
 # This is especially important in the context of AI-generated CLs and
 # potentially reduced human review requirements.
 
-# Temporarily defer to build owners.
-file:/build/BUILD_OWNERS
+aaronwood@google.com
+ddorwin@google.com
+digit@google.com
+jayzhuang@google.com
