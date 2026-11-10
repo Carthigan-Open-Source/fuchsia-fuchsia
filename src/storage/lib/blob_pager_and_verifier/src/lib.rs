@@ -212,6 +212,15 @@ impl CacheState {
         key
     }
 
+    // Returns `true` if `key` was previously allocated by `generate_key` and has since been
+    // closed or evicted from both `blob_states_by_key` and `child_vmos`.
+    fn is_expired_key(&self, key: u64) -> bool {
+        0 < key
+            && key < self.next_key
+            && !self.blob_states_by_key.contains_key(&key)
+            && !self.child_vmos.contains_key(&key)
+    }
+
     fn evict_excess_unreferenced(&mut self, capacity: usize) -> Vec<Arc<CachedBlob>> {
         let mut evicted = Vec::new();
         while self.unreferenced_lru.len() > capacity {
@@ -413,6 +422,20 @@ impl Cache {
         }
     }
 
+    // Looks up the `Ready` blob for `key`, returning `Ok(None)` if `key` was previously allocated
+    // and has since been closed or evicted, or `Err` if `key` is invalid (never allocated, still in
+    // `Opening`, or belongs to an active child VMO).
+    fn lookup_ready_blob(&self, key: u64) -> Result<Option<Arc<CachedBlob>>, Error> {
+        let state = self.state.lock();
+        if let Some(BlobState::Ready(cached)) = state.blob_states_by_key.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        if state.is_expired_key(key) {
+            return Ok(None);
+        }
+        bail!("Unknown key {key}");
+    }
+
     // Registers a pager-backed child VMO (`child_key`) with logical byte size `len` under the
     // parent blob `parent_key`.
     fn register_child_vmo(&self, parent_key: u64, child_key: u64, vmo: zx::Vmo, len: u64) {
@@ -424,9 +447,23 @@ impl Cache {
         self.state.lock().child_vmos.remove(&child_key);
     }
 
-    // Looks up the child VMO registered under `child_key`.
+    #[cfg(test)]
     fn get_child_vmo(&self, child_key: u64) -> Option<Arc<ChildVmo>> {
         self.state.lock().child_vmos.get(&child_key).cloned()
+    }
+
+    // Looks up the child VMO registered under `child_key`, returning `Ok(None)` if `child_key` was
+    // previously allocated and has since been closed, or `Err` if `child_key` is invalid (never
+    // allocated or belongs to an active parent blob).
+    fn lookup_child_vmo(&self, child_key: u64) -> Result<Option<Arc<ChildVmo>>, Error> {
+        let state = self.state.lock();
+        if let Some(child_vmo) = state.child_vmos.get(&child_key) {
+            return Ok(Some(child_vmo.clone()));
+        }
+        if state.is_expired_key(child_key) {
+            return Ok(None);
+        }
+        bail!("Unknown child VMO {child_key}");
     }
 
     // Borrows an unbounded temporary transfer VMO from `self.transfer_vmos`, or creates a new one
@@ -514,8 +551,8 @@ impl Cache {
     // message from the FIFO and ensure another delivery worker thread is available (and woken via
     // `receiver.will_maybe_reenter()`) to service incoming `DeliveryCommand::Data` messages.
     fn process_one_inline_tail(&self, data: delivery::ChildInlineTail) -> Result<(), Error> {
-        let Some(child_vmo) = self.get_child_vmo(data.child_key) else {
-            bail!("Unknown child VMO {}", data.child_key);
+        let Some(child_vmo) = self.lookup_child_vmo(data.child_key)? else {
+            return Ok(());
         };
         let parent_key = child_vmo.parent_key;
         let page_size = zx::system_get_page_size() as u64;
@@ -535,11 +572,14 @@ impl Cache {
         let child_range = data.child_target_offset..data.child_target_offset + page_size;
 
         let res: Result<(), Error> = (|| {
-            let cached_blob = self.get_by_key(parent_key).ok_or_else(|| {
-                Error::from(zx::Status::BAD_STATE).context(format!(
-                    "Unknown or expired parent key {parent_key} in deliver_child_inline_tail",
-                ))
-            })?;
+            let cached_blob = match self.state.lock().blob_states_by_key.get(&parent_key) {
+                Some(BlobState::Ready(cached)) => cached.clone(),
+                _ => {
+                    return Err(Error::from(zx::Status::BAD_STATE).context(format!(
+                        "Unknown or expired parent key {parent_key} in deliver_child_inline_tail",
+                    )));
+                }
+            };
             let valid_in_child = child_vmo.len.saturating_sub(data.child_target_offset);
             let copy_len = std::cmp::min(data.tail_length as u64, valid_in_child) as usize;
             let mut page = [0u8; 4096];
@@ -806,9 +846,9 @@ impl<'a> ChildPagesDelivery<'a> {
     // Validates target alignment and bounds `data` to the child VMO's page-aligned size. Returns
     // `Ok(None)` if `child_target_offset` is already at or beyond the end of the child VMO.
     fn new(cache: &'a Cache, data: delivery::ChildData<'a>) -> Result<Option<Self>, Error> {
-        let child_vmo = cache
-            .get_child_vmo(data.child_key)
-            .ok_or_else(|| anyhow!("Unknown child VMO {}", data.child_key))?;
+        let Some(child_vmo) = cache.lookup_child_vmo(data.child_key)? else {
+            return Ok(None);
+        };
 
         let page_size = zx::system_get_page_size() as u64;
         if data.child_target_offset % page_size != 0 {
@@ -934,9 +974,9 @@ impl delivery::DeliveryQueueProvider for Cache {
     fn deliver_pages(&self, mut unverified_pages: UnverifiedPages<'_>) -> Result<(), Error> {
         let key = unverified_pages.key();
         let target_offset = unverified_pages.target_offset();
-        let cached_blob = self
-            .get_by_key(key)
-            .ok_or_else(|| anyhow!("Unknown or expired key {key} in deliver_pages"))?;
+        let Some(cached_blob) = self.lookup_ready_blob(key)? else {
+            return Ok(());
+        };
 
         let page_size = zx::system_get_page_size() as u64;
         let page_aligned_size = cached_blob.len.div_ceil(page_size) * page_size;
@@ -1051,7 +1091,10 @@ impl delivery::DeliveryQueueProvider for Cache {
                 Ok(())
             }
             None => {
-                bail!("RegisterBlob received for unknown or expired key {key}");
+                if state.is_expired_key(key) {
+                    return Ok(());
+                }
+                bail!("RegisterBlob received for unknown key {key}");
             }
         }
     }
@@ -3829,6 +3872,125 @@ mod tests {
         reader.wait_and_verify().await;
 
         drop(paged_vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_expired_keys_silently_ignored_after_close_or_eviction() {
+        fn claim_cmd<'a>(
+            sender: &mut SyncSender<RawDeliveryCommand>,
+            receiver: &'a vmo_fifo::Receiver<RawDeliveryCommand>,
+            page_size: usize,
+            make_cmd: impl FnOnce(u32) -> DeliveryCommand,
+        ) -> (u32, vmo_fifo::Message<'a, RawDeliveryCommand>) {
+            let mut buf = sender.reserve_payload(page_size).unwrap();
+            let offset = buf.offset();
+            buf.commit_prefix(page_size, make_cmd(offset).into()).unwrap();
+            drop(buf);
+            (offset, receiver.claim().unwrap())
+        }
+
+        let page_size = zx::system_get_page_size() as usize;
+        let env = TestEnv::new(page_size as u64).await;
+        let paged_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let cache = &env.pager_and_verifier.cache;
+
+        let child_port = zx::Port::create();
+        let child_key = cache.state.lock().generate_key();
+        let child_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, page_size as u64)
+            .unwrap();
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            page_size as u64,
+        );
+
+        let fifo_vmo = zx::Vmo::create(512 * 1024).unwrap();
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            fifo_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            page_size,
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            fifo_vmo,
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+
+        let make_unverified = |sender: &mut SyncSender<RawDeliveryCommand>, key| {
+            let (offset, msg) = claim_cmd(sender, &receiver, page_size, |offset| {
+                DeliveryCommand::Data { key, target_offset: 0, length: page_size as u32, offset }
+            });
+            UnverifiedPages::new(msg, key, 0, offset, page_size as u32).unwrap()
+        };
+        let make_child_data = |sender: &mut SyncSender<RawDeliveryCommand>, key| {
+            let (offset, msg) =
+                claim_cmd(sender, &receiver, page_size, |offset| DeliveryCommand::ChildData {
+                    parent_offset: 0,
+                    offset,
+                    length: 0,
+                    child_key: key,
+                    child_target_offset: 0,
+                    in_chunk_offset: 0,
+                    child_length: page_size as u32,
+                });
+            delivery::ChildData::new(msg, 0, offset, 0, key, 0, 0, page_size as u32)
+        };
+        let make_inline_tail = |key| delivery::ChildInlineTail {
+            parent_byte_offset: 0,
+            child_key: key,
+            child_target_offset: 0,
+            tail_length: 64,
+        };
+
+        // 1. Never-allocated keys (0 and >= next_key) and active keys of the wrong kind must still
+        // return `Err`.
+        for bogus_key in [0u64, 9999] {
+            assert!(
+                cache
+                    .register_blob(bogus_key, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+                    .is_err()
+            );
+            assert!(cache.deliver_pages(make_unverified(&mut sender, bogus_key)).is_err());
+            assert!(cache.deliver_child_pages(make_child_data(&mut sender, bogus_key)).is_err());
+            assert!(cache.process_one_inline_tail(make_inline_tail(bogus_key)).is_err());
+        }
+        assert!(cache.deliver_pages(make_unverified(&mut sender, child_key)).is_err());
+        assert!(cache.deliver_child_pages(make_child_data(&mut sender, TEST_VMO_KEY)).is_err());
+        assert!(cache.process_one_inline_tail(make_inline_tail(TEST_VMO_KEY)).is_err());
+
+        // 2. Once `child_key` is closed, in-flight child deliveries for `child_key` return `Ok(())`
+        // without warning.
+        cache.unregister_child_vmo(child_key);
+        drop(child_vmo);
+        assert!(cache.deliver_child_pages(make_child_data(&mut sender, child_key)).is_ok());
+        assert!(cache.process_one_inline_tail(make_inline_tail(child_key)).is_ok());
+
+        // 3. Once the parent blob's client VMO is dropped and the blob is evicted, in-flight
+        // `RegisterBlob` and `Data` deliveries for `TEST_VMO_KEY` return `Ok(())` without warning.
+        drop(paged_vmo);
+        while cache
+            .get_by_key(TEST_VMO_KEY)
+            .and_then(|b| b.vmo.info().ok())
+            .is_some_and(|info| info.num_children > 0)
+        {
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+        env.pager_and_verifier.clear_cache();
+        assert!(cache.get_by_key(TEST_VMO_KEY).is_none());
+
+        assert!(
+            cache
+                .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), page_size)
+                .is_ok()
+        );
+        assert!(cache.deliver_pages(make_unverified(&mut sender, TEST_VMO_KEY)).is_ok());
+
         env.teardown().await;
     }
 }
