@@ -65,6 +65,7 @@ rustc_library("mapping") {
     "//src/storage/lib/profile",
     "//src/storage/lib/ptr_slice",
     "//src/storage/lib/storage_device",
+    "//src/storage/lib/trace",
     "//src/storage/lib/vmo-fifo",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:bincode",

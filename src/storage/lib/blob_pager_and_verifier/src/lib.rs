@@ -515,13 +515,17 @@ impl Cache {
         }
         let verify_len =
             std::cmp::min(parent_slice.len(), unaligned_parent_len.next_multiple_of(BLOCK_SIZE));
-        if let Err(e) = verifier.verify_aligned(
-            parent_offset as usize,
-            parent_slice.subslice(0..verify_len),
-            unaligned_parent_len,
-        ) {
-            return Err(Error::from(zx::Status::IO_DATA_INTEGRITY)
-                .context(format!("Failed to verify parent payload for blob {parent_key}: {e:?}")));
+        {
+            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_parent_len);
+            if let Err(e) = verifier.verify_aligned(
+                parent_offset as usize,
+                parent_slice.subslice(0..verify_len),
+                unaligned_parent_len,
+            ) {
+                return Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(format!(
+                    "Failed to verify parent payload for blob {parent_key}: {e:?}"
+                )));
+            }
         }
         if verify_len < parent_slice.len()
             && !is_zeroed(parent_slice.subslice(verify_len..parent_slice.len()))
@@ -996,13 +1000,20 @@ impl delivery::DeliveryQueueProvider for Cache {
         let bounded_bytes = bounded_len as usize;
         let verify_len = std::cmp::min(bounded_bytes, unaligned_len.next_multiple_of(BLOCK_SIZE));
         let slice = unverified_pages.as_ptr_byte_slice();
-        if let Err(e) = verifier.verify_aligned(
-            target_offset as usize,
-            slice.subslice(0..verify_len),
-            unaligned_len,
-        ) {
-            self.report_pager_failure(&cached_blob.vmo, chunk_range, zx::Status::IO_DATA_INTEGRITY);
-            bail!("Failed to verify payload for blob {}: {:?}", key, e);
+        {
+            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_len);
+            if let Err(e) = verifier.verify_aligned(
+                target_offset as usize,
+                slice.subslice(0..verify_len),
+                unaligned_len,
+            ) {
+                self.report_pager_failure(
+                    &cached_blob.vmo,
+                    chunk_range,
+                    zx::Status::IO_DATA_INTEGRITY,
+                );
+                bail!("Failed to verify payload for blob {}: {:?}", key, e);
+            }
         }
         if verify_len < bounded_bytes && !is_zeroed(slice.subslice(verify_len..bounded_bytes)) {
             self.report_pager_failure(&cached_blob.vmo, chunk_range, zx::Status::IO_DATA_INTEGRITY);

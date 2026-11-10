@@ -283,6 +283,11 @@ impl File {
         ) else {
             return;
         };
+        storage_trace::duration!(
+            "storage",
+            "File::read_single_window",
+            "len" => read_range.end - read_range.start
+        );
 
         let chunk_size = self.verification_alignment();
         if page_request.prepare(read_range.clone(), chunk_size as usize).is_err() {
@@ -400,6 +405,11 @@ impl File {
                                 return ControlFlow::Break(());
                             }
                         };
+                        storage_trace::duration!(
+                            "storage",
+                            "blob-decompress",
+                            "len" => buffer.len() as u64
+                        );
                         if decompressor.push(buffer.as_ptr_slice()).is_err() {
                             return ControlFlow::Break(());
                         }
