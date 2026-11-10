@@ -760,14 +760,14 @@ alias(
 )
 
 alias(
-    name = "der-0.8.2",
-    actual = "//third_party/rust_crates/vendor/der-0.8.2:der",
+    name = "der-0.8.3",
+    actual = "//third_party/rust_crates/vendor/der-0.8.3:der",
     tags = ["manual"],
 )
 
 alias(
     name = "der",
-    actual = "//third_party/rust_crates/vendor/der-0.8.2:der",
+    actual = "//third_party/rust_crates/vendor/der-0.8.3:der",
     tags = ["manual"],
 )
 

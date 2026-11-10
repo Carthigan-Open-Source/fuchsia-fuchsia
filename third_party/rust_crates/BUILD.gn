@@ -525,13 +525,13 @@ if (current_os == "fuchsia") {
 
 if (current_os == "fuchsia") {
   group("der") {
-    public_deps = [ ":der-v0_8_2" ]
+    public_deps = [ ":der-v0_8_3" ]
   }
 }
 
 if (current_os == "fuchsia") {
-  group("der-0.8.2") {
-    public_deps = [ ":der-v0_8_2" ]
+  group("der-0.8.3") {
+    public_deps = [ ":der-v0_8_3" ]
   }
 }
 
@@ -7711,18 +7711,18 @@ rustc_library("der-v0_7_10") {
   applicable_licenses = [ ":der-v0_7_10.license" ]
 }
 
-license("der-v0_8_2.license") {
+license("der-v0_8_3.license") {
   public_package_name = "der"
   license_files = [
-    "//third_party/rust_crates/vendor/der-0.8.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/der-0.8.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/der-0.8.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/der-0.8.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("der-v0_8_2") {
+rustc_library("der-v0_8_3") {
   crate_name = "der"
-  source_root = "//third_party/rust_crates/vendor/der-0.8.2/src/lib.rs"
-  output_name = "der-6a22cfca1ebae4a1"
+  source_root = "//third_party/rust_crates/vendor/der-0.8.3/src/lib.rs"
+  output_name = "der-f9d5d6df53a3ae95"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -7739,8 +7739,8 @@ rustc_library("der-v0_8_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6a22cfca1ebae4a1",
-    "-Cextra-filename=-6a22cfca1ebae4a1",
+    "-Cmetadata=f9d5d6df53a3ae95",
+    "-Cextra-filename=-f9d5d6df53a3ae95",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"flagset\"",
@@ -7752,7 +7752,7 @@ rustc_library("der-v0_8_2") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":der-v0_8_2.license" ]
+  applicable_licenses = [ ":der-v0_8_3.license" ]
 }
 
 license("der_derive-v0_7_3.license") {
@@ -8439,7 +8439,7 @@ rustc_library("ecdsa-v0_17_0") {
 
   deps = []
   deps += [ ":zeroize-v1_9_0" ]
-  deps += [ ":der-v0_8_2" ]
+  deps += [ ":der-v0_8_3" ]
   deps += [ ":digest-v0_11_3" ]
   deps += [ ":elliptic-curve-v0_14_1" ]
   deps += [ ":rfc6979-v0_6_0" ]
@@ -16396,7 +16396,7 @@ rustc_library("pkcs8-v0_11_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":der-v0_8_2" ]
+  deps += [ ":der-v0_8_3" ]
   deps += [ ":spki-v0_8_1" ]
 
   rustenv = []
@@ -20611,7 +20611,7 @@ rustc_library("sec1-v0_8_1") {
   deps += [ ":zeroize-v1_9_0" ]
   deps += [ ":base16ct-v1_0_0" ]
   deps += [ ":ctutils-v0_4_6" ]
-  deps += [ ":der-v0_8_2" ]
+  deps += [ ":der-v0_8_3" ]
   deps += [ ":hybrid-array-v0_4_15" ]
   deps += [ ":serdect-v0_4_3" ]
   deps += [ ":subtle-v2_6_1" ]
@@ -21984,7 +21984,7 @@ rustc_library("spki-v0_8_1") {
 
   deps = []
   deps += [ ":base64ct-v1_8_3" ]
-  deps += [ ":der-v0_8_2" ]
+  deps += [ ":der-v0_8_3" ]
 
   rustenv = []
 
@@ -26174,7 +26174,7 @@ rustc_library("x509-cert-v0_3_0") {
 
   deps = []
   deps += [ ":const-oid-v0_10_2" ]
-  deps += [ ":der-v0_8_2" ]
+  deps += [ ":der-v0_8_3" ]
   deps += [ ":spki-v0_8_1" ]
   deps += [ ":tls_codec-v0_4_2" ]
 

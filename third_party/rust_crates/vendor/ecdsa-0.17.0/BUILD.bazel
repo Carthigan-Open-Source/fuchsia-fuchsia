@@ -87,7 +87,7 @@ rust_library(
     version = "0.17.0",
     deps = [
         "//third_party/rust_crates/forks/zeroize",
-        "//third_party/rust_crates/vendor/der-0.8.2:der",
+        "//third_party/rust_crates/vendor/der-0.8.3:der",
         "//third_party/rust_crates/vendor/digest-0.11.3:digest",
         "//third_party/rust_crates/vendor/elliptic-curve-0.14.1:elliptic_curve",
         "//third_party/rust_crates/vendor/rfc6979-0.6.0:rfc6979",
