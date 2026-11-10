@@ -85,13 +85,7 @@ class CodecAdapterSWImpl : public CodecAdapterSW<fit::deferred_action<fit::closu
         }
       });
 
-      bool is_active = [this, &item]() FXL_NO_THREAD_SAFETY_ANALYSIS {
-        std::unique_lock<std::mutex> lock(lock_);
-        while (output_reconfig_pending_ && !item.is_format_details()) {
-          reconfig_cond_.wait(lock);
-        }
-        return stream_active_;
-      }();
+      const bool is_active = WaitForOutputReconfigToComplete();
       if (!is_active) {
         return;
       }
@@ -109,6 +103,9 @@ class CodecAdapterSWImpl : public CodecAdapterSW<fit::deferred_action<fit::closu
         }
         {
           std::lock_guard<std::mutex> lock(lock_);
+          if (!stream_active_) {
+            return;
+          }
           output_reconfig_pending_ = true;
         }
         // CodecImpl guarantees that QueueInputFormatDetails() will happen before

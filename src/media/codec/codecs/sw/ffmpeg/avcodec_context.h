@@ -49,9 +49,9 @@ class AvCodecContext {
   // buffers back when the decoder is done referencing them, set up a free
   // callback in the AVBufferRef provided to each frame.
   //
-  // Calls to get_buffer_callback may also be redirected to
-  // avcodec_default_get_buffer2 if you have an error state and just want ffmpeg
-  // to gracefully conclude its work.
+  // If get_buffer_callback is unable to provide a buffer (for example, on an
+  // unsupported mid-stream format change or when the stream is stopping), it
+  // should return a negative AVERROR code (such as AVERROR(ENOMEM)).
   //
   // See ffmpeg's get_buffer2 and av_buffer_create for more details.
   static std::optional<std::unique_ptr<AvCodecContext>> CreateDecoder(

@@ -111,6 +111,7 @@ class CodecAdapterSW : public CodecAdapter {
     {
       std::lock_guard<std::mutex> lock(lock_);
       stream_active_ = true;
+      output_reconfig_pending_ = false;
     }
     input_format_details_version_ordinal_ = initial_input_format_details_version_ordinal_;
     // It's ok for RecycleInputPacket to make a packet free anywhere in this
@@ -305,6 +306,17 @@ class CodecAdapterSW : public CodecAdapter {
     for (auto buffer : to_add) {
       output_buffer_pool_.AddBuffer(buffer);
     }
+  }
+
+  // Blocks while output reconfiguration is pending and the stream is active.
+  // Returns true if the stream is still active, or false if the stream is
+  // stopping.
+  bool WaitForOutputReconfigToComplete() __TA_EXCLUDES(lock_) FXL_NO_THREAD_SAFETY_ANALYSIS {
+    std::unique_lock<std::mutex> lock(lock_);
+    while (output_reconfig_pending_ && stream_active_) {
+      reconfig_cond_.wait(lock);
+    }
+    return stream_active_;
   }
 
   // Processes input in a loop. Should only execute on input_processing_thread_.

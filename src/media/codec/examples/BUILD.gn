@@ -198,41 +198,14 @@ fuchsia_test_package("use_h264_decoder_stream_switching_tests") {
   subpackages = [ "//src/media/codec:codec_factory_for_test" ]
   test_specs = {
     environments = [
-      {
-        dimensions = {
-          device_type = "Atlas"
-        }
-        tags = [ "flaky" ]  # TODO(https://fxbug.dev/42064464): Re-enable when
-                            # test is no
-                            # longer flaky
-      },
+      atlas_env,
       astro_env,
+      emu_env,
       nelson_env,
       sherlock_env,
       vim3_env,
-      {
-        dimensions = {
-          device_type = "Intel NUC Kit NUC7i5DNHE"
-        }
-        tags = [ "flaky" ]  # TODO(https://fxbug.dev/42064464): Re-enable when
-                            # test is no
-                            # longer flaky
-      },
-      {
-        dimensions = {
-          device_type = "Intel NUC Kit NUC11TNHv5"
-        }
-        tags = [ "flaky" ]  # TODO(https://fxbug.dev/42064464): Re-enable when
-                            # test is no
-                            # longer flaky
-      },
-      {
-        dimensions = emu_env.dimensions
-        tags =
-            [ "flaky" ]  # TODO(https://fxbug.dev/42126698): Re-enable when test
-                         # is no
-                         # longer flaky
-      },
+      nuc7_env,
+      nuc11_env,
     ]
   }
 }

@@ -83,14 +83,23 @@ void CodecAdapterFfmpegDecoder::ProcessInputLoop() {
       DecodeFrames();
     } else if (input_item.is_packet()) {
       ZX_DEBUG_ASSERT(avcodec_context_);
-      int result = avcodec_context_->SendPacket(input_item.packet());
+      auto return_packet = fit::defer(
+          [this, &input_item] { events_->onCoreCodecInputPacketDone(input_item.packet()); });
+      const int result = avcodec_context_->SendPacket(input_item.packet());
       if (result < 0) {
-        events_->onCoreCodecFailCodec("Failed to decode input packet with ffmpeg error: %s",
-                                      av_err2str(result));
+        bool stream_active;
+        {
+          std::lock_guard<std::mutex> lock(lock_);
+          stream_active = stream_active_;
+        }
+        if (stream_active) {
+          events_->onCoreCodecFailCodec("Failed to decode input packet with ffmpeg error: %s",
+                                        av_err2str(result));
+        }
         return;
       }
 
-      events_->onCoreCodecInputPacketDone(input_item.packet());
+      return_packet.call();
 
       DecodeFrames();
     }
@@ -126,34 +135,55 @@ int CodecAdapterFfmpegDecoder::GetBuffer(
   bool need_new_buffers = false;
   {
     std::lock_guard<std::mutex> lock(lock_);
-    need_new_buffers = !decoded_output_info_;
-    if (!decoded_output_info_ ||
+    if (!stream_active_) {
+      return AVERROR(ENOMEM);
+    }
+    need_new_buffers = !decoded_output_info_ || !output_buffer_pool_.has_buffers_configured();
+    if (need_new_buffers ||
         !fidl::Equals((*decoded_output_info_).format, decoded_output_info.format)) {
       output_increased_in_size =
-          decoded_output_info_.has_value() &&
+          !need_new_buffers &&
           decoded_output_info.buffer_bytes_needed > (*decoded_output_info_).buffer_bytes_needed;
-      decoded_output_info_ = {.format = fidl::Clone(decoded_output_info.format),
-                              .buffer_bytes_needed = decoded_output_info.buffer_bytes_needed};
-      should_config_output = true;
+      if (!output_increased_in_size) {
+        // When !need_new_buffers, keep the buffer_bytes_needed that the
+        // currently configured output buffers were allocated for, so a later
+        // switch back to dimensions that still fit in the configured buffers
+        // does not fail the output_increased_in_size check above.
+        decoded_output_info_ = {
+            .format = fidl::Clone(decoded_output_info.format),
+            .buffer_bytes_needed = need_new_buffers ? decoded_output_info.buffer_bytes_needed
+                                                    : (*decoded_output_info_).buffer_bytes_needed};
+        should_config_output = true;
+        if (need_new_buffers) {
+          output_reconfig_pending_ = true;
+        }
+      }
     }
   }
 
   if (output_increased_in_size) {
     events_->onCoreCodecFailCodec(
         "Midstream output config change to larger format is not supported.");
-    return avcodec_default_get_buffer2(avcodec_context, frame, flags);
+    return AVERROR(ENOMEM);
   }
 
   if (should_config_output) {
-    events_->onCoreCodecMidStreamOutputConstraintsChange(
-        /*output_re_config_required=*/need_new_buffers);
+    if (need_new_buffers) {
+      events_->onCoreCodecMidStreamOutputConstraintsChange(
+          /*output_re_config_required=*/true);
+
+      const bool is_active = WaitForOutputReconfigToComplete();
+      if (!is_active) {
+        return AVERROR(ENOMEM);
+      }
+    } else {
+      events_->onCoreCodecOutputFormatChange();
+    }
   }
 
   auto buffer = output_buffer_pool_.AllocateBuffer(decoded_output_info.buffer_bytes_needed);
   if (!buffer) {
-    // This stream is stopping. We let ffmpeg allocate just so it can exit
-    // cleanly.
-    return avcodec_default_get_buffer2(avcodec_context, frame, flags);
+    return AVERROR(ENOMEM);
   }
 
   ZX_ASSERT(decoded_output_info.buffer_bytes_needed <= buffer->size());
@@ -203,8 +233,15 @@ void CodecAdapterFfmpegDecoder::DecodeFrames() {
       events_->onCoreCodecOutputEndOfStream(/*error_detected_before=*/false);
       return;
     } else if (error < 0) {
-      events_->onCoreCodecFailCodec("DecodeFrames(): Failed to decode frame: %s",
-                                    av_err2str(error));
+      bool stream_active;
+      {
+        std::lock_guard<std::mutex> lock(lock_);
+        stream_active = stream_active_;
+      }
+      if (stream_active) {
+        events_->onCoreCodecFailCodec("DecodeFrames(): Failed to decode frame: %s",
+                                      av_err2str(error));
+      }
       return;
     }
 

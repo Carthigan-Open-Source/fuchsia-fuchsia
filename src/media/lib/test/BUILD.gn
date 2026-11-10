@@ -20,6 +20,7 @@ source_set("codec_buffer") {
   deps = [
     "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
     "//sdk/lib/syslog/cpp",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
 }
