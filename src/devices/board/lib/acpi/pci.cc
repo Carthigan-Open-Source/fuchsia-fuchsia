@@ -25,10 +25,7 @@
 #include <acpica/actypes.h>
 #include <acpica/acuuid.h>
 #include <bits/limits.h>
-#include <fbl/alloc_checker.h>
-#include <fbl/array.h>
 #include <fbl/string_buffer.h>
-#include <fbl/vector.h>
 #include <region-alloc/region-alloc.h>
 
 #include "src/devices/board/lib/acpi/acpi.h"
@@ -273,23 +270,18 @@ static zx_status_t read_mcfg_table(std::vector<McfgAllocation>* mcfg_table) {
   return ZX_OK;
 }
 
-zx_status_t pci_init_interrupts(zx_device_t* parent, acpi::Acpi* acpi, ACPI_HANDLE object,
-                                AcpiPciroot::Context* dev_ctx) {
-  zx::vmo routing_vmo{};
-  if (acpi::GetPciRootIrqRouting(acpi, object, dev_ctx) != AE_OK) {
+static void pci_init_interrupts(zx_device_t* parent, acpi::Acpi* acpi, ACPI_HANDLE object,
+                                acpi::PciRootInfo* info) {
+  std::unordered_map<uint32_t, acpi_legacy_irq> irqs;
+  if (acpi::GetPciRootIrqRouting(acpi, object, info, &irqs) != AE_OK) {
     zxlogf(ERROR, "Failed to obtain PCI IRQ routing information, legacy IRQs will not function");
   }
 
-  fbl::Array<pci_legacy_irq> irq_list(new pci_legacy_irq[dev_ctx->irqs.size()]{},
-                                      dev_ctx->irqs.size());
-  size_t irq_cnt = 0;
   fbl::StringBuffer<ZX_MAX_NAME_LEN> name = {};
-  name.Append(dev_ctx->name, sizeof(dev_ctx->name));
+  name.Append(info->name);
   name.Append(" legacy");
 
-  for (const auto& e : dev_ctx->irqs) {
-    const uint32_t& vector = e.first;
-    const acpi_legacy_irq& irq_cfg = e.second;
+  for (const auto& [vector, irq_cfg] : irqs) {
     zx::resource resource;
     zx_status_t status = zx::resource::create(*zx::unowned_resource(get_irq_resource(parent)),
                                               ZX_RSRC_KIND_IRQ | ZX_RSRC_FLAG_EXCLUSIVE, vector, 1,
@@ -301,97 +293,91 @@ zx_status_t pci_init_interrupts(zx_device_t* parent, acpi::Acpi* acpi, ACPI_HAND
       continue;
     }
 
-    status =
-        zx_interrupt_create(resource.get(), vector, irq_cfg.options, &irq_list[irq_cnt].interrupt);
+    zx::interrupt interrupt;
+    status = zx::interrupt::create(resource, vector, irq_cfg.options, &interrupt);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Couldn't create irq for legacy vector %#x: %s, skipping it", vector,
              zx_status_get_string(status));
       continue;
     }
 
-    dev_ctx->irq_resources.push_back(std::move(resource));
-    irq_list[irq_cnt].vector = vector;
-    irq_cnt++;
+    info->irq_resources.push_back(std::move(resource));
+    info->legacy_irqs.emplace(vector, std::move(interrupt));
   }
-
-  dev_ctx->info.legacy_irqs_list = irq_list.release();
-  dev_ctx->info.legacy_irqs_count = irq_cnt;
-  return ZX_OK;
 }
 
-zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* acpi, ACPI_HANDLE object,
-                                      AcpiPciroot::Context* dev_ctx) {
+static zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* acpi,
+                                             ACPI_HANDLE object, acpi::PciRootInfo* info) {
   auto bbn = acpi->CallBbn(object);
   if (bbn.is_error() && acpi_to_zx_status(bbn.error_value()) != ZX_ERR_NOT_FOUND) {
-    zxlogf(DEBUG, "Unable to read _BBN for '%s' (%d), assuming base bus of 0", dev_ctx->name,
+    zxlogf(DEBUG, "Unable to read _BBN for '%s' (%d), assuming base bus of 0", info->name,
            bbn.error_value());
 
     // Until we find an ecam we assume this potential legacy pci bus spans
     // bus 0 to bus 255 in its segment group.
-    dev_ctx->info.end_bus_num = pci::kMaxBuses - 1;
+    info->end_bus_num = pci::kMaxBuses - 1;
   }
   bool found_bbn = false;
   if (bbn.is_ok()) {
-    dev_ctx->info.start_bus_num = bbn.value();
+    info->start_bus_num = bbn.value();
     found_bbn = true;
   }
 
   auto seg = acpi->CallSeg(object);
   if (seg.is_error()) {
-    dev_ctx->info.segment_group = 0;
-    zxlogf(DEBUG, "Unable to read _SEG for '%s' (%d), assuming segment group 0.", dev_ctx->name,
+    info->segment_group = 0;
+    zxlogf(DEBUG, "Unable to read _SEG for '%s' (%d), assuming segment group 0.", info->name,
            seg.error_value());
   } else {
-    dev_ctx->info.segment_group = seg.value();
+    info->segment_group = seg.value();
   }
 
   // If an MCFG is found for the given segment group this root has then we'll
   // cache it for later pciroot operations and use its information to populate
   // any fields missing via _BBN / _SEG.
-  auto& pinfo = dev_ctx->info;
-  memcpy(pinfo.name, dev_ctx->name, sizeof(pinfo.name));
   McfgAllocation mcfg_alloc;
-  zx_status_t status = RootHost->GetSegmentMcfgAllocation(dev_ctx->info.segment_group, &mcfg_alloc);
+  zx_status_t status = RootHost->GetSegmentMcfgAllocation(info->segment_group, &mcfg_alloc);
   if (status == ZX_OK) {
     // Print a warning if _BBN and MCFG bus numbers don't match. We'll use the
     // MCFG first if we have one, but a mismatch likely represents an error in
     // an ACPI table.
-    if (found_bbn && mcfg_alloc.start_bus_number != pinfo.start_bus_num) {
+    if (found_bbn && mcfg_alloc.start_bus_number != info->start_bus_num) {
       zxlogf(WARNING, "conflicting base bus num for '%s', _BBN reports %u and MCFG reports %u",
-             dev_ctx->name, pinfo.start_bus_num, mcfg_alloc.start_bus_number);
+             info->name, info->start_bus_num, mcfg_alloc.start_bus_number);
     }
 
     // Same situation with Segment Group as with bus number above.
-    if (pinfo.segment_group != 0 && pinfo.segment_group != mcfg_alloc.pci_segment) {
+    if (info->segment_group != 0 && info->segment_group != mcfg_alloc.pci_segment) {
       zxlogf(WARNING, "conflicting segment group for '%s', _BBN reports %u and MCFG reports %u",
-             dev_ctx->name, pinfo.segment_group, mcfg_alloc.pci_segment);
+             info->name, info->segment_group, mcfg_alloc.pci_segment);
     }
 
     // Since we have an ecam its metadata will replace anything defined in the ACPI tables.
-    pinfo.segment_group = mcfg_alloc.pci_segment;
-    pinfo.start_bus_num = mcfg_alloc.start_bus_number;
-    pinfo.end_bus_num = mcfg_alloc.end_bus_number;
+    info->segment_group = mcfg_alloc.pci_segment;
+    info->start_bus_num = mcfg_alloc.start_bus_number;
+    info->end_bus_num = mcfg_alloc.end_bus_number;
 
     // The bus driver needs a VMO representing the entire ecam region so it can map it in.
     // The range from start_bus_num to end_bus_num is inclusive.
-    size_t ecam_size = (pinfo.end_bus_num - pinfo.start_bus_num + 1) * pci::kEcamBytesPerBus;
-    zx_paddr_t vmo_base = mcfg_alloc.address + (pinfo.start_bus_num * pci::kEcamBytesPerBus);
+    size_t ecam_size = (info->end_bus_num - info->start_bus_num + 1) * pci::kEcamBytesPerBus;
+    zx_paddr_t vmo_base = mcfg_alloc.address + (info->start_bus_num * pci::kEcamBytesPerBus);
     const size_t vmo_size = fbl::round_up<size_t>(ecam_size, zx_system_get_page_size());
-    status = zx_vmo_create_physical(get_mmio_resource(parent), vmo_base, vmo_size, &pinfo.cam.vmo);
+    zx::vmo ecam;
+    status = zx::vmo::create_physical(*zx::unowned_resource(get_mmio_resource(parent)), vmo_base,
+                                      vmo_size, &ecam);
     if (status != ZX_OK) {
       zxlogf(ERROR, "couldn't create VMO for ecam, mmio cfg will not work: %s!",
              zx_status_get_string(status));
       return status;
     }
-    pinfo.cam.is_extended = true;
+    info->ecam = std::move(ecam);
   }
 
   if (zxlog_level_enabled(DEBUG)) {
     fbl::StringBuffer<128> log;
-    log.AppendPrintf("%s { acpi_obj(%p), bus range: %u:%u, segment: %u", dev_ctx->name,
-                     dev_ctx->acpi_object, pinfo.start_bus_num, pinfo.end_bus_num,
-                     pinfo.segment_group);
-    if (pinfo.cam.vmo != ZX_HANDLE_INVALID) {
+    log.AppendPrintf("%s { acpi_obj(%p), bus range: %u:%u, segment: %u", info->name, object,
+                     info->start_bus_num, info->end_bus_num, info->segment_group);
+    if (info->ecam) {
       log.AppendPrintf(", ecam base: %#" PRIxPTR, mcfg_alloc.address);
     }
     log.AppendPrintf(" }");
@@ -399,6 +385,38 @@ zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* acpi, ACP
   }
 
   return ZX_OK;
+}
+
+// Gathers everything a PCI root needs from ACPI: its bus range, segment group, ECAM, and legacy
+// interrupt routing.
+static zx::result<acpi::PciRootInfo> discover_pci_root(
+    zx_device_t* parent, acpi::Manager* manager, ACPI_HANDLE object,
+    acpi::UniquePtr<ACPI_DEVICE_INFO> device_info, std::vector<ACPI_PCI_ID> acpi_bdfs) {
+  // If we find _BBN / _SEG we will use those, but if we don't we can fall
+  // back on having an ecam from mcfg allocations.
+  acpi::PciRootInfo info{};
+  info.iommu = manager->iommu_manager();
+  // ACPI names are stored as 4 bytes in a u32
+  memcpy(info.name, &device_info->Name, ACPI_NAMESEG_SIZE);
+
+  info.acpi_bdfs.reserve(acpi_bdfs.size());
+  for (const ACPI_PCI_ID& bdf : acpi_bdfs) {
+    info.acpi_bdfs.push_back({
+        .bus_id = static_cast<uint8_t>(bdf.Bus),
+        .device_id = static_cast<uint8_t>(bdf.Device),
+        .function_id = static_cast<uint8_t>(bdf.Function),
+    });
+  }
+
+  zx_status_t status = pci_init_segment_and_ecam(parent, manager->acpi(), object, &info);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "Initializing %s ecam and bus information failed: %s", info.name,
+           zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  pci_init_interrupts(parent, manager->acpi(), object, &info);
+  return zx::ok(std::move(info));
 }
 
 // Parse the MCFG table and initialize the window allocators for the RootHost if this is the first
@@ -438,46 +456,24 @@ zx_status_t pci_root_host_init(zx_device_t* parent, acpi::Acpi* acpi) {
 
 zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
                      acpi::UniquePtr<ACPI_DEVICE_INFO> info, acpi::Manager* manager,
-                     std::vector<pci_bdf_t> acpi_bdfs) {
+                     std::vector<ACPI_PCI_ID> acpi_bdfs) {
   zx_status_t status = pci_root_host_init(parent, manager->acpi());
   if (status != ZX_OK) {
     zxlogf(ERROR, "Error initializing PCI root host: %s", zx_status_get_string(status));
     return status;
   }
 
-  // Build up a context structure for the PCI Root / Host Bridge we've found.
-  // If we find _BBN / _SEG we will use those, but if we don't we can fall
-  // back on having an ecam from mcfg allocations.
-  AcpiPciroot::Context dev_ctx = {};
-  dev_ctx.platform_bus = parent;
-  dev_ctx.acpi_object = object;
-  dev_ctx.acpi_device_info = std::move(info);
-  dev_ctx.iommu = manager->iommu_manager();
-  // ACPI names are stored as 4 bytes in a u32
-  memcpy(dev_ctx.name, &dev_ctx.acpi_device_info->Name, ACPI_NAMESEG_SIZE);
-  dev_ctx.name[sizeof(dev_ctx.name) - 1] = '\0';
-
-  status = pci_init_segment_and_ecam(parent, manager->acpi(), object, &dev_ctx);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Initializing %s ecam and bus information failed: %s", dev_ctx.name,
-           zx_status_get_string(status));
-    return status;
+  zx::result root_info =
+      discover_pci_root(parent, manager, object, std::move(info), std::move(acpi_bdfs));
+  if (root_info.is_error()) {
+    return root_info.status_value();
   }
 
-  status = pci_init_interrupts(parent, manager->acpi(), object, &dev_ctx);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Initializing %s interrupt information failed: %s", dev_ctx.name,
-           zx_status_get_string(status));
-    return status;
-  }
-
-  // These are cached here to work around dev_ctx potentially going out of scope
-  // after device_add in the event that unbind/release are called from the DDK. See
-  // the below TODO for more information.
+  // The name is copied out because |root_info| is moved into the device below.
   char name[ZX_DEVICE_NAME_MAX] = {0};
-  memcpy(name, dev_ctx.name, sizeof(dev_ctx.name));
+  memcpy(name, root_info->name, sizeof(root_info->name));
 
-  status = AcpiPciroot::Create(&*RootHost, std::move(dev_ctx), parent, name, std::move(acpi_bdfs));
+  status = AcpiPciroot::Create(&*RootHost, std::move(*root_info), parent, name);
   if (status != ZX_OK) {
     zxlogf(ERROR, "failed to add pciroot device for '%s': %d", name, status);
   } else {

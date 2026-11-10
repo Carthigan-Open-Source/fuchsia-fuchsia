@@ -55,6 +55,8 @@ shared_fuchsia_deps = [
   "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
   "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
   "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
+  "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+  "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
   "//src/devices/lib/acpi",
   "//src/devices/pci/lib/cpp:headers",
   "//src/devices/pci/lib/pci",
