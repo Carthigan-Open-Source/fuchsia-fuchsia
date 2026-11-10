@@ -11,6 +11,7 @@ exports_files(
     [
         "coverage.shard.cml",
         "elf_test_runner.shard.cml",
+        "gunit_runner.shard.cml",
     ],
     visibility = [
         "//build/bazel/rules/components:__pkg__",

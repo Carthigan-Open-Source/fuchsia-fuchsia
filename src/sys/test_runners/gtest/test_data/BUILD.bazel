@@ -13,6 +13,7 @@ exports_files(
     visibility = [
         "//src/sys/test_manager/tests:__pkg__",
         "//src/sys/test_runners/gtest/tests:__pkg__",
+        "//src/sys/test_runners/gunit/tests:__pkg__",
     ],
 )
 
