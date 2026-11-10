@@ -9,73 +9,72 @@
 //! therefore must not rely on an implicit executor (`fasync::Task::spawn`, `EHandle::local()`,
 //! timers, ...).
 
+// Needed for tests calling `VolumesDirectory::mount_remote_volume` under optimization.
+#![recursion_limit = "256"]
+
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
+use fidl::endpoints::ClientEnd;
+use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
-use futures::executor::block_on;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{self, Filesystem, SyncOptions, TruncateGuard};
+use fxfs::lsm_tree::LSMTree;
+use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
+use fxfs::lsm_tree::types::Layer;
 use fxfs::object_store::allocator::Reservation;
 use fxfs::object_store::transaction::{
     self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
 };
-use fxfs_platform::fuchsia::directory::FxDirectory;
-use fxfs_platform::fuchsia::node::FxNode as _;
-use fxfs_platform::fuchsia::volume::FxVolumeAndRoot;
+use fxfs::object_store::{ObjectKey, ObjectStoreTrait, ObjectValue};
+use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use storage_units::BlockSize;
 use sync_io_client::{
     AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
 };
-use vfs::node::Node as _;
 
 #[cfg(test)]
 mod testing;
 
 /// An Fxfs volume mounted in-process, exposing nodes via `SyncIo`.
-// TODO(https://fxbug.dev/570053552): `Volume` does not own the volume's lifecycle yet; the local
-// Fxfs instance that created the `FxVolumeAndRoot` does. Unmount/shutdown will come with
-// `MountRemote`.
 pub struct Volume {
-    filesystem: Arc<RemoteFilesystem>,
-    root: Arc<FxDirectory>,
+    store: Arc<RemoteObjectStore>,
+    root_directory_object_id: u64,
 }
 
 impl Volume {
-    /// Creates a new `Volume`.
+    /// Creates a new `Volume` from the outputs of `fuchsia.fs.startup.Volume/MountRemote`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the volume's root is not an `FxDirectory` (e.g. a blob volume).
-    // TODO(https://fxbug.dev/570053552): Construct from the outputs of
-    // `fuchsia.fs.startup.Volume/MountRemote` (client-side ObjectStore backed by layer VMOs)
-    // instead of a local volume handle.
-    pub fn new(volume_and_root: FxVolumeAndRoot) -> Result<Self, Error> {
-        let block_size = volume_and_root.volume().store().block_size();
-        let root = volume_and_root
-            .root()
-            .clone()
-            .into_any()
-            .downcast::<FxDirectory>()
-            .map_err(|_| anyhow!("volume root is not an FxDirectory"))?;
+    /// Returns an error if `info.block_size` is invalid or if any of the layer VMOs in
+    /// `initial_layers` cannot be mapped and opened.
+    pub fn new(
+        info: ffxfs::VolumeInfo,
+        initial_layers: ffxfs::LayerSet,
+        _remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
+    ) -> Result<Self, Error> {
+        let block_size = BlockSize::new(info.block_size)
+            .ok_or_else(|| anyhow!("invalid block size: {}", info.block_size))?;
         let filesystem = RemoteFilesystem::new(block_size);
-        Ok(Self { filesystem, root })
+        let store = RemoteObjectStore::new(filesystem, info.store_object_id, initial_layers)?;
+        Ok(Self { store, root_directory_object_id: info.root_directory_object_id })
     }
 
     /// Returns a `SyncIo` handle to the root directory.
     pub fn root(&self) -> LocalFxIo {
-        LocalFxIo { kind: NodeKind::Directory(self.root.clone()) }
+        LocalFxIo { kind: NodeKind::Directory(self.root_directory_object_id) }
     }
 }
 
 impl std::fmt::Debug for Volume {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Volume")
-            .field("name", &self.root.volume().name())
-            .field("root_object_id", &self.root.object_id())
-            .field("filesystem", &self.filesystem)
-            .finish()
+            .field("root_directory_object_id", &self.root_directory_object_id)
+            .field("store", &self.store)
+            .finish_non_exhaustive()
     }
 }
 
@@ -191,17 +190,76 @@ impl Filesystem for RemoteFilesystem {
     }
 }
 
-enum NodeKind {
-    Directory(Arc<FxDirectory>),
-    // TODO(https://fxbug.dev/570053552): Add files and symlinks.
+/// Client-side [`ObjectStoreTrait`] implementation backed by read-only layer VMOs.
+struct RemoteObjectStore {
+    filesystem: Arc<RemoteFilesystem>,
+    store_object_id: u64,
+    tree: LSMTree<ObjectKey, ObjectValue>,
 }
 
-impl std::fmt::Debug for NodeKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NodeKind::Directory(dir) => f.debug_tuple("Directory").field(&dir.object_id()).finish(),
+impl RemoteObjectStore {
+    fn new(
+        filesystem: Arc<RemoteFilesystem>,
+        store_object_id: u64,
+        initial_layers: ffxfs::LayerSet,
+    ) -> Result<Arc<Self>, Error> {
+        let block_size = filesystem.block_size();
+        let mut layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
+            Vec::with_capacity(initial_layers.layers.len());
+        for layer_file in initial_layers.layers {
+            let vmo_object =
+                Arc::new(VmoLayerObject::new(layer_file.vmo, layer_file.object_id, block_size)?);
+            let layer = SyncPersistentLayer::<ObjectKey, ObjectValue>::open(vmo_object)?;
+            layers.push(layer);
         }
+        let tree = LSMTree::new(fxfs::object_store::merge::merge, None);
+        tree.set_layers(layers);
+        Ok(Arc::new(Self { filesystem, store_object_id, tree }))
     }
+}
+
+impl std::fmt::Debug for RemoteObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteObjectStore")
+            .field("store_object_id", &self.store_object_id)
+            .field("filesystem", &self.filesystem)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ObjectStoreTrait for RemoteObjectStore {
+    async fn purge(
+        &self,
+        object_id: u64,
+        truncate_guard: Option<&TruncateGuard<'_>>,
+    ) -> Result<(), Error> {
+        self.filesystem.tombstone_object(self.store_object_id, object_id, truncate_guard).await
+    }
+
+    fn purge_async(&self, object_id: u64) {
+        self.filesystem.queue_tombstone_object(self.store_object_id, object_id);
+    }
+
+    fn tree(&self) -> &LSMTree<ObjectKey, ObjectValue> {
+        &self.tree
+    }
+
+    fn filesystem(&self) -> Arc<dyn Filesystem> {
+        self.filesystem.clone()
+    }
+}
+
+impl AsRef<dyn ObjectStoreTrait> for RemoteObjectStore {
+    fn as_ref(&self) -> &dyn ObjectStoreTrait {
+        self
+    }
+}
+
+#[derive(Debug)]
+enum NodeKind {
+    Directory(u64),
+    // TODO(https://fxbug.dev/570053552): Add files and symlinks.
 }
 
 /// A handle to a node in a `Volume`. Implements `SyncIo`.
@@ -215,12 +273,12 @@ impl SyncIo for LocalFxIo {
 
     fn attr_get(
         &self,
-        query: fio::NodeAttributesQuery,
+        _query: fio::NodeAttributesQuery,
     ) -> Result<(fio::MutableNodeAttributes, fio::ImmutableNodeAttributes), zx::Status> {
-        let attributes = match &self.kind {
-            NodeKind::Directory(dir) => block_on(dir.get_attributes(query))?,
-        };
-        Ok((attributes.mutable_attributes, attributes.immutable_attributes))
+        // TODO(https://fxbug.dev/570053552): Implement attr_get.
+        match &self.kind {
+            NodeKind::Directory(_object_id) => Err(zx::Status::NOT_SUPPORTED),
+        }
     }
 
     fn attr_set(&self, _attributes: fio::MutableNodeAttributes) -> Result<(), zx::Status> {
@@ -229,11 +287,9 @@ impl SyncIo for LocalFxIo {
     }
 
     fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Fxfs implements this with
-        // `FxVolume::filesystem_info_for_volume()`, which calls `ensure_local()`. That will need to
-        // change for remote filesystems.
+        // TODO(https://fxbug.dev/570053552): Implement query_filesystem for remote volumes.
         match &self.kind {
-            NodeKind::Directory(dir) => dir.query_filesystem(),
+            NodeKind::Directory(_object_id) => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -409,6 +465,7 @@ mod tests {
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{Filesystem, SyncOptions};
     use fxfs::object_store::transaction::{self, LockKeys, TransactionSink};
+    use fxfs::object_store::{ObjectKey, ObjectKind, ObjectStoreTrait, ObjectValue};
     use sync_io_client::SyncIo;
 
     #[fuchsia::test]
@@ -420,7 +477,7 @@ mod tests {
     #[fuchsia::test]
     fn remote_filesystem() {
         let test_volume = TestVolume::new();
-        let fs = &test_volume.volume().filesystem;
+        let fs = &test_volume.volume().store.filesystem;
         assert!(fs.is_remote());
         assert_ne!(fs.block_size().get(), 0);
         assert!(fs.layer_pager().is_none());
@@ -448,37 +505,35 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn root_attr_get() {
+    fn remote_object_store() {
         let test_volume = TestVolume::new();
-        let root = test_volume.volume().root();
-        let (_mutable, immutable) = root
-            .attr_get(
-                fio::NodeAttributesQuery::PROTOCOLS
-                    | fio::NodeAttributesQuery::ID
-                    | fio::NodeAttributesQuery::LINK_COUNT,
-            )
-            .expect("attr_get failed");
-        assert_eq!(immutable.protocols, Some(fio::NodeProtocolKinds::DIRECTORY));
-        assert_eq!(immutable.id, Some(test_volume.root_directory_object_id()));
-        // Fxfs reports refs + 1 (for ".") + sub_dirs; a fresh root has one ref and no subdirs.
-        assert_eq!(immutable.link_count, Some(2));
-        // Attributes that weren't requested shouldn't be returned.
-        assert_eq!(immutable.content_size, None);
-    }
+        let store: &dyn ObjectStoreTrait = test_volume.volume().store.as_ref().as_ref();
+        assert!(store.filesystem().is_remote());
 
-    #[fuchsia::test]
-    fn root_query_filesystem() {
-        let test_volume = TestVolume::new();
-        let info = test_volume.volume().root().query_filesystem().expect("query_filesystem failed");
-        assert_ne!(info.block_size, 0);
-        assert_ne!(info.total_bytes, 0);
-        assert_eq!(info.fs_type, fidl_fuchsia_fs::VfsType::Fxfs.into_primitive());
+        let root_id = test_volume.root_directory_object_id();
+        let item = block_on(store.tree().find(&ObjectKey::object(root_id)))
+            .expect("find root directory failed")
+            .expect("root directory should exist in layer set");
+        assert_eq!(item.key, ObjectKey::object(root_id));
+        assert!(
+            matches!(item.value, ObjectValue::Object { kind: ObjectKind::Directory { .. }, .. }),
+            "unexpected root directory value: {:?}",
+            item.value,
+        );
+
+        let err = block_on(store.purge(root_id, None)).expect_err("purge should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
     }
 
     #[fuchsia::test]
     fn unimplemented_op_returns_not_supported() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
+        assert_eq!(
+            root.attr_get(fio::NodeAttributesQuery::ID).err(),
+            Some(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(root.query_filesystem().err(), Some(zx::Status::NOT_SUPPORTED));
         assert_eq!(root.open_directory().err(), Some(zx::Status::NOT_SUPPORTED));
     }
 }

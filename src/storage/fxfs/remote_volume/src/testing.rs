@@ -6,9 +6,11 @@
 //! thread, while tests call `SyncIo` methods from a thread with no executor.
 
 use crate::Volume;
+use fidl_fuchsia_fxfs as ffxfs;
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
 use fxfs::filesystem::FxFilesystemBuilder;
+use fxfs::object_store::NewChildStoreOptions;
 use fxfs::object_store::volume::root_volume;
 use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
 use fxfs_platform::fuchsia::volumes_directory::VolumesDirectory;
@@ -25,15 +27,14 @@ use storage_device::fake_device::FakeDevice;
 pub struct TestVolume {
     volume: Option<Volume>,
     root_directory_object_id: u64,
-    // The volume is handed back to the executor thread on shutdown so that it's dropped there.
-    shutdown: Option<oneshot::Sender<Volume>>,
+    shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TestVolume {
     pub fn new() -> Self {
         let (init_tx, init_rx) = mpsc::channel();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Volume>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         let thread = std::thread::Builder::new()
             .name("remote-volume-test-executor".to_string())
@@ -45,6 +46,10 @@ impl TestVolume {
                         .expect("format filesystem failed");
                     let root_volume =
                         root_volume(filesystem.clone()).await.expect("root_volume failed");
+                    root_volume
+                        .new_volume("vol", NewChildStoreOptions::default())
+                        .await
+                        .expect("new_volume failed");
                     let page_fault_counter = Arc::new(
                         PageFaultCounter::new().expect("Failed to create PageFaultCounter"),
                     );
@@ -57,18 +62,19 @@ impl TestVolume {
                     )
                     .await
                     .expect("VolumesDirectory::new failed");
-                    let volume_and_root = volumes_directory
-                        .create_and_mount_volume("vol", None, false, Default::default())
+                    let (client_end, server_end) =
+                        fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
+                    let (info, initial_layers, _guid) = volumes_directory
+                        .mount_remote_volume("vol", None, server_end)
                         .await
-                        .expect("create_and_mount_volume failed");
-                    let root_directory_object_id =
-                        volume_and_root.volume().store().root_directory_object_id();
-                    let volume = Volume::new(volume_and_root).expect("Volume::new failed");
+                        .expect("mount_remote_volume failed");
+                    let root_directory_object_id = info.root_directory_object_id;
+                    let volume =
+                        Volume::new(info, initial_layers, client_end).expect("Volume::new failed");
 
                     init_tx.send((volume, root_directory_object_id)).unwrap();
 
-                    // Wait for `TestVolume::drop` to hand the volume back, and drop it here.
-                    drop(shutdown_rx.await);
+                    let _ = shutdown_rx.await;
 
                     volumes_directory.terminate().await;
                     drop(volumes_directory);
@@ -104,10 +110,13 @@ impl TestVolume {
 
 impl Drop for TestVolume {
     fn drop(&mut self) {
-        if let (Some(shutdown), Some(volume)) = (self.shutdown.take(), self.volume.take()) {
+        // Drop the volume on the client thread first so its `Close` FIDL call completes while the
+        // executor thread is still running.
+        drop(self.volume.take());
+        if let Some(shutdown) = self.shutdown.take() {
             // This only fails if the executor thread already exited, in which case the join below
             // reports why.
-            let _ = shutdown.send(volume);
+            let _ = shutdown.send(());
         }
         if let Some(thread) = self.thread.take() {
             if let Err(panic) = thread.join() {
