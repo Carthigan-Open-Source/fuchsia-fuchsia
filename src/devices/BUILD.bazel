@@ -37,6 +37,7 @@ test_suite(
         "//src/devices/rtc/lib/rtc:fuchsia-rtc-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",
+        "//src/devices/testing/driver-unit-test/test:tests",
         "//src/devices/testing/fake-bti/test:fake-bti-test",
         "//src/devices/testing/fake-msi/test:tests",
         "//src/devices/testing/fake-object/test:fake-object-test",
