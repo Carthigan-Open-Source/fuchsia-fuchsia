@@ -206,6 +206,48 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   delete it from `BUILD.gn`, wire `"//<dir>:<pkg>"` in `//bundles/assembly/BUILD.bazel`, delete its
   `bazel_inputs` entry/files, and set `visibility = ["//bundles/assembly:__subpackages__"]`. Omit
   `## BAZEL2GN SENTINEL` when `BUILD.gn` retains only GN-only targets.
+- **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_test_package`,
+  `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and adding a Bazel package
+  with the same package name, or replacing a `//bundles/assembly/bazel_inputs/...` label in
+  `//bundles/assembly/BUILD.bazel`, is a cutover; `cutover_consistency` compares the two packages.
+  Create the Bazel package and cut over in this same change, but never mix in unrelated edits:
+  only the package and its close deps (its components, binaries used only by it, their
+  manifests; `cutover_scope` flags the rest).
+  1. **Phase 1 (parallel)**: add the Bazel package next to the GN one (same `package_name`, not in
+     assembly, no `bazel_fuchsia_package` bridge, GN package untouched), build both
+     (`fx build //<dir>:<gn pkg>`,
+     `fx bazel build --config=fuchsia_platform @//<dir>:<pkg>`, or `:<pkg>.package` for
+     `fx_unittest_package`), optionally run
+     `PLANTER_CUTOVER_PHASE=parallel run_checks.sh --only cutover_consistency` to see differences
+     early, then stop (skipping the
+     final full `run_checks.sh`): report `"cutover_phase": "parallel"`. Planter runs
+     `cutover_consistency`, records the Bazel `meta.far`, and resumes you for phase 2 with the
+     `cutover_diff_*` findings.
+  2. **Phase 2 (final)**: delete the GN package, point `//bundles/assembly/BUILD.bazel` at
+     `//<dir>:<pkg>`, remove the `bazel_inputs` bridge, and add a
+     `//build/bazel/bazel_fuchsia_package.gni` bridge only if GN still consumes the package. Do
+     not change the Bazel package's inputs unless you are fixing a reported difference (the
+     guard reports `cutover_diff_guard` when its `meta.far` changes after phase 1). Report
+     `"cutover_phase": ""` and one `cutover_dispositions` entry per `cutover_diff_*` finding you
+     were shown: `{"category", "key" (the `[...]` prefix of its message), "disposition", "note",
+     "proposed_normalization"}`. Dispositions (the uploader sees your note next to the raw
+     difference, never instead of it):
+     - `fixed`: you changed the tree so the difference is gone (say what you changed), e.g.
+       `--crate-name` `bin` vs `reachability` fixed by `crate_name = "reachability"`.
+     - `expected`: you know the cause and it is benign on a device; cite the reason or bug, and add
+       a `proposed_normalization` (a `cutover_normalizations.json` entry: `id`, `comparison`,
+       `match`, `reason`, `source`, `fixture`) if it will recur on other cutovers, e.g. a `.cm`
+       line that only records the generated `.cml` path (`obj/...` vs `bazel-out/...`).
+     - `unexplained`: you cannot account for it, e.g. a capability `use` present only in the GN
+       `.cm` for no reason you can find. Known but unfixed causes are `expected` (with the reason
+       or bug) when benign, or should be fixed; do not use `unexplained` for them.
+     Packages that stay dual-built (a bazel2gn `<name>-gn` mirror, or a migrated test package
+     that the assembly does not use) are not cut over and get no dispositions. The uploader
+     acknowledges the `cutover_diff_*` findings in one batch together with disputes, and the
+     reviewer sees each one as an inline comment on its target in `BUILD.bazel` (the package,
+     component manifest or binary rule).
+  Without a `cutover_phase` hook in Planter, skip phase 1's stop and do both phases in one round;
+  the check then reports `cutover_info_phase1_missing`.
 - **`ffx_plugin`, `ffx_tool` & `idk_ffx_tool`**: Map GN `ffx_plugin` to `ffx_plugin`
   (`//src/developer/ffx/build:ffx_plugin.bzl`, `sources` -> `srcs`, `args_sources` -> `args_srcs`,
   synced via `fx bazel2gn`; never decompose `ffx_plugin` into `rustc_library` targets, and in
@@ -355,5 +397,6 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 5. List files changed vs. `$PLANTER_CHANGE_BASE` (or `HEAD~1..HEAD` if `HEAD` has `TAG: planter`) in
    `modified_files`. Keep commit/summary text ASCII (`<= 65` subject, `<= 72` body; no `NO_IFTTT=...`).
 
-Always output a final JSON block matching CoderReport:
-{"summary": "...", "modified_files": ["..."], "migration_case": "case1_full_removal|case2_dual_build", "test_footers": ["..."], "disputed_findings": []}
+Always output a final JSON block matching CoderReport (`cutover_phase` and `cutover_dispositions`
+only for a package cutover, see **Package cutover (two phases)**):
+{"summary": "...", "modified_files": ["..."], "migration_case": "case1_full_removal|case2_dual_build", "test_footers": ["..."], "disputed_findings": [], "cutover_phase": "", "cutover_dispositions": []}

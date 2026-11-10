@@ -1668,5 +1668,29 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         self.assertEqual(execroot, self.bazel_paths.execroot)
 
 
+class ConfiguredBazelLabelCpuTest(unittest.TestCase):
+    def test_config_name(self) -> None:
+        self.assertEqual(
+            compare_utils.ConfiguredBazelLabel(
+                "//a:b", "fuchsia_platform"
+            ).config_name,
+            "fuchsia_platform",
+        )
+        self.assertEqual(
+            compare_utils.ConfiguredBazelLabel(
+                "//a:b", "fuchsia_platform", cpu="arm64"
+            ).config_name,
+            "fuchsia_platform_arm64",
+        )
+
+    def test_invalid_cpu(self) -> None:
+        with self.assertRaises(ValueError):
+            compare_utils.ConfiguredBazelLabel(
+                "//a:b", "fuchsia_platform", cpu="mips"
+            )
+        with self.assertRaises(ValueError):
+            compare_utils.ConfiguredBazelLabel("//a:b", "host", cpu="arm64")
+
+
 if __name__ == "__main__":
     unittest.main()

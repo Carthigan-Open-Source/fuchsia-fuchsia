@@ -1,6 +1,6 @@
 {
     "version": 1,
-    "min_planter_cl": 1016751681,
+    "min_planter_cl": 1017220652,
     "checks": [
         {
             "name": "planter_version",
@@ -156,6 +156,18 @@
             "name": "cq_reachability",
             "description": "Verifies tests reach group(\"tests\"), umbrella ffx_plugin test sections/comments, and aggregation test_suite(), and HEAD stacks cleanly without squashing prerequisite commits onto origin/main or composite dependency stack refs (unexported_bazel_test, stale_plugin_tests_aggregation_comment, ungrouped_migrated_plugin_tests, unrebased_composite_stack, squashed_prerequisite_commit, unstacked_depends_on_commit, prerequisite_bazel_targets_overwritten, upstream_rebase_conflict).",
             "script_file": "cq_reachability.sh",
+            "enabled": true
+        },
+        {
+            "name": "cutover_consistency",
+            "description": "On a GN-to-Bazel package cutover, builds both packages and compares contents and the x64 and arm64 build commands; records phase 1 and guards the Bazel meta.far in the final phase (INFO cutover_diff_<kind>, cutover_summary, cutover_info_<kind>).",
+            "script_file": "cutover_consistency.sh",
+            "enabled": true
+        },
+        {
+            "name": "cutover_scope",
+            "description": "On a GN-to-Bazel package cutover, flags edits outside the package's logical group (INFO cutover_scope_outside_group).",
+            "script_file": "cutover_scope.sh",
             "enabled": true
         }
     ]

@@ -45,6 +45,16 @@ if (is_host) {
     deps = [ ":gn_runner" ]
   }
 
+  python_library("cutover_utils") {
+    sources = [ "cutover_utils.py" ]
+  }
+
+  python_build_time_tests("cutover_utils_test") {
+    tests = [ "cutover_utils_test.py" ]
+    deps = [ ":cutover_utils" ]
+    inputs = [ "//build/beads/verifications/cutover_categories.json" ]
+  }
+
   python_library("shell_utils") {
     sources = [ "shell_utils.py" ]
   }
@@ -112,6 +122,7 @@ if (is_host) {
     testonly = true
     deps = [
       ":compare_utils_test",
+      ":cutover_utils_test",
       ":discover_migration_candidates_test",
       ":flags_differences_test",
       ":gn_runner_test",

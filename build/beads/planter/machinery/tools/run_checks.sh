@@ -39,7 +39,7 @@ back, 0 otherwise.
   --list        list the checks and exit
   DIR...        target directories (default: $PLANTER_TARGET_DIRS)"""
 
-SERIAL_BUILD_CHECKS = ("build_verification", "tests_json_parity")
+SERIAL_BUILD_CHECKS = ("build_verification", "tests_json_parity", "cutover_consistency")
 # Must match planter's upload gate (mergeReviewDiffFindings): only visibility_narrowed
 # honors check waivers. Listing other review_diff categories here hides blocking
 # diffengine findings during coder runs that planter's upload gate still rejects.
@@ -257,8 +257,9 @@ builds_skipped = skip_build or os.environ.get("PLANTER_SKIP_BUILD", "").strip() 
 log(f"{len(enabled)} check(s) in {workdir}; target dirs: {' '.join(target_dirs) or '(none)'}; change base: {change_base}" + ("; builds skipped" if builds_skipped else ""))
 max_workers = 1 if os.environ.get("PLANTER_SERIAL_CHECKS", "").strip() in ("1", "true") else min(8, os.cpu_count() or 4)
 
-# Static checks run in parallel; build_verification and tests_json_parity NEVER run concurrently
-# with static checks or with each other so tests_json_parity's tree/args.gn swap never races fx build.
+# Static checks run in parallel; build_verification, tests_json_parity and cutover_consistency NEVER
+# run concurrently with static checks or with each other so tests_json_parity's tree/args.gn swap
+# never races fx build.
 static_specs = [s for s in enabled if s["name"] not in SERIAL_BUILD_CHECKS]
 serial_specs = [s for s in enabled if s["name"] in SERIAL_BUILD_CHECKS]
 
