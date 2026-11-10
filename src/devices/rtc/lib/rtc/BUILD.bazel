@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules:zx_library.bzl", "cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -12,7 +12,7 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_source_library_zx(
+fx_cc_source_library_zx(
     name = "rtc",
     srcs = ["librtc.c"],
     hdrs = ["include/librtc.h"],
@@ -24,7 +24,7 @@ cc_source_library_zx(
     deps = ["//zircon/system/public"],
 )
 
-cc_source_library_zx(
+fx_cc_source_library_zx(
     name = "rtc_llcpp",
     srcs = ["librtc_llcpp.cc"],
     hdrs = ["include/librtc_llcpp.h"],

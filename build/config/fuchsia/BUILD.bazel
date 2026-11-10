@@ -93,7 +93,7 @@ build_flags(
 #
 # Like all `ldflags`, these only apply to targets that link, i.e. binaries and
 # shared libraries, such as the `cc_shared_library()` created by
-# `cc_shared_library_zx()`. They have no effect on `cc_library()` targets.
+# `fx_cc_shared_library()`. They have no effect on `cc_library()` targets.
 #
 # The `static_cpp_standard_library` C++ toolchain feature provides a subset of
 # these flags. Use this target where the equivalent GN config is needed, e.g.

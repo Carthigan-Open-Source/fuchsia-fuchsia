@@ -2215,9 +2215,9 @@ func TestZxConversion(t *testing.T) {
 	}{
 		{
 			name: "extra gn expression",
-			bazel: `load("//build/bazel/rules:zx_library.bzl", "cc_source_library_zx")
+			bazel: `load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
 
-cc_source_library_zx(
+fx_cc_source_library_zx(
     name = "cmdline",
     srcs = ["args_parser.cc"],
     hdrs = [
@@ -2249,9 +2249,9 @@ cc_source_library_zx(
 		},
 		{
 			name: "zx library build_flags",
-			bazel: `load("//build/bazel/rules:zx_library.bzl", "cc_shared_library_zx")
+			bazel: `load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
 
-cc_shared_library_zx(
+fx_cc_shared_library_zx(
     name = "foo",
     srcs = ["foo.cc"],
     build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],

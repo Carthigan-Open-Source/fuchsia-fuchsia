@@ -92,7 +92,7 @@ filegroup(
         "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
         "//zircon/system/ulib/zircon-internal",
-        # Tests the macros in zx_library.bzl.
+        # Tests the macros in fx_cc_*_library_zx.bzl.
         "//build/bazel/rules/cc/tests:build_only_tests",
         # Tests `fx_package()`.
         "//src/security/bin/root_ssl_certificates",

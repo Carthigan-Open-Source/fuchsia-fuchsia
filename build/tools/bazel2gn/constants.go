@@ -111,9 +111,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	ccLinkStubFromIfsFileRule: "ifs_shared_library",
 
 	// C++ Zircon
-	"cc_shared_library_zx": "zx_library", // With `sdk="shared"` and `sdk_publishable` not specified.
-	"cc_source_library_zx": "zx_library", // With `sdk="source"` and `sdk_publishable` not specified.
-	"cc_static_library_zx": "zx_library", // With `sdk="static"` and `sdk_publishable` not specified.
+	"fx_cc_shared_library_zx": "zx_library", // With `sdk="shared"` and `sdk_publishable` not specified.
+	"fx_cc_source_library_zx": "zx_library", // With `sdk="source"` and `sdk_publishable` not specified.
+	"fx_cc_static_library_zx": "zx_library", // With `sdk="static"` and `sdk_publishable` not specified.
 
 	// FIDL
 	"fidl_library":        "fidl",
@@ -584,9 +584,9 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// C++ Zircon
 	// These macros wrap `fx_cc_library()` and support `build_flags`.
-	"cc_shared_library_zx": fxCcLibAttrMap,
-	"cc_source_library_zx": fxCcLibAttrMap,
-	"cc_static_library_zx": fxCcLibAttrMap,
+	"fx_cc_shared_library_zx": fxCcLibAttrMap,
+	"fx_cc_source_library_zx": fxCcLibAttrMap,
+	"fx_cc_static_library_zx": fxCcLibAttrMap,
 
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,
@@ -639,9 +639,9 @@ var attrMapsByRules = map[string]map[string]string{
 }
 
 var extraGnExpressionByRules = map[string][]string{
-	"cc_shared_library_zx":     {`sdk = "shared"`},
-	"cc_source_library_zx":     {`sdk = "source"`},
-	"cc_static_library_zx":     {`sdk = "static"`},
+	"fx_cc_shared_library_zx":  {`sdk = "shared"`},
+	"fx_cc_source_library_zx":  {`sdk = "source"`},
+	"fx_cc_static_library_zx":  {`sdk = "static"`},
 	"idk_cc_shared_library_zx": {`sdk = "shared"`},
 	"idk_cc_source_library_zx": {`sdk = "source"`},
 	"idk_cc_static_library_zx": {`sdk = "static"`},
