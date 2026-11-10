@@ -317,6 +317,7 @@ async fn protect_open_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{expect_get_vmo, get_meta_far, next_get_vmo, respond_get_vmo};
     use crate::upgradable_packages::UpgradablePackages;
     use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
@@ -530,12 +531,13 @@ mod tests {
                 assert_matches!(res, Ok(()));
                 return deleted;
             }
-            if let Poll::Ready(Some(Ok(request))) =
-                executor.run_until_stalled(&mut blob_reader_stream.next())
+            if let Poll::Ready(Some(Ok(ffxfs::BlobReaderRequest::GetVmo {
+                blob_hash,
+                responder,
+            }))) = executor.run_until_stalled(&mut blob_reader_stream.next())
             {
-                let ffxfs::BlobReaderRequest::GetVmo { blob_hash, .. } = &request;
-                let blob_hash = fuchsia_hash::Hash::from(*blob_hash);
-                respond_with_blob(request, blob_hash, &meta_fars[&blob_hash]);
+                let blob_hash = fuchsia_hash::Hash::from(blob_hash);
+                respond_get_vmo(responder, &meta_fars[&blob_hash]);
                 continue;
             }
             match executor.run_until_stalled(&mut blobfs_dir_stream.next()) {
@@ -549,16 +551,6 @@ mod tests {
                 }
                 other => panic!("unexpected blobfs dir request: {other:?}"),
             }
-        }
-    }
-
-    fn next_blob_reader_request(
-        executor: &mut fasync::TestExecutor,
-        blob_reader_stream: &mut ffxfs::BlobReaderRequestStream,
-    ) -> ffxfs::BlobReaderRequest {
-        match executor.run_until_stalled(&mut blob_reader_stream.next()) {
-            Poll::Ready(Some(Ok(request))) => request,
-            other => panic!("unexpected blob reader request: {other:?}"),
         }
     }
 
@@ -1198,21 +1190,6 @@ mod tests {
         );
     }
 
-    fn respond_with_blob(
-        request: ffxfs::BlobReaderRequest,
-        expected_hash: fuchsia_hash::Hash,
-        contents: &[u8],
-    ) {
-        match request {
-            ffxfs::BlobReaderRequest::GetVmo { blob_hash, responder } => {
-                assert_eq!(fuchsia_hash::Hash::from(blob_hash), expected_hash);
-                let vmo = zx::Vmo::create(contents.len() as u64).unwrap();
-                vmo.write(contents, 0).unwrap();
-                responder.send(Ok(vmo)).unwrap();
-            }
-        }
-    }
-
     #[fuchsia::test]
     fn set_upgradable_urls_waits_for_gc_pass_in_progress() {
         let mut executor = fasync::TestExecutor::new();
@@ -1224,11 +1201,11 @@ mod tests {
         const URL: &str = "fuchsia-pkg://fuchsia.com/upgradable";
         let old_content = fuchsia_hash::Hash::from([1u8; 32]);
         let old_meta = fuchsia_hash::Hash::from([2u8; 32]);
-        let old_meta_bytes = crate::test_utils::get_meta_far("upgradable", [old_content], []);
+        let old_meta_bytes = get_meta_far("upgradable", [old_content], []);
 
         let new_content = fuchsia_hash::Hash::from([3u8; 32]);
         let new_meta = fuchsia_hash::Hash::from([4u8; 32]);
-        let new_meta_bytes = crate::test_utils::get_meta_far("upgradable", [new_content], []);
+        let new_meta_bytes = get_meta_far("upgradable", [new_content], []);
 
         let unowned = fuchsia_hash::Hash::from([5u8; 32]);
 
@@ -1238,8 +1215,8 @@ mod tests {
         let new_pkg_dir = {
             let mut open_fut = pin!(gc_service.open_packages.get_or_insert(new_meta, None));
             assert!(executor.run_until_stalled(&mut open_fut).is_pending());
-            let request = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
-            respond_with_blob(request, new_meta, &new_meta_bytes);
+            let responder = expect_get_vmo(&mut executor, &mut blob_reader_stream, new_meta);
+            respond_get_vmo(responder, &new_meta_bytes);
             match executor.run_until_stalled(&mut open_fut) {
                 Poll::Ready(Ok(dir)) => dir,
                 other => panic!("unexpected get_or_insert result: {other:?}"),
@@ -1266,7 +1243,7 @@ mod tests {
         // Advance `gc_fut` into `package_index.protected_blobs().await`, where it locks the index
         // for reading and pauses reading `old_meta`.
         assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
-        let get_old_meta = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_old_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, old_meta);
 
         // Try to replace `old_meta` with `new_meta` while the pass is reading `old_meta`; `set_fut`
         // must wait for the pass to finish.
@@ -1276,7 +1253,7 @@ mod tests {
         ));
         assert!(executor.run_until_stalled(&mut set_fut).is_pending());
 
-        respond_with_blob(get_old_meta, old_meta, &old_meta_bytes);
+        respond_get_vmo(get_old_meta, &old_meta_bytes);
         assert!(executor.run_until_stalled(&mut gc_fut).is_pending());
 
         // The pass protects both the upgradable package from the start of the pass (`old_meta`) and
@@ -1325,14 +1302,14 @@ mod tests {
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
-        let meta_far = crate::test_utils::get_meta_far("pkg", [content], []);
+        let meta_far = get_meta_far("pkg", [content], []);
         let _event_pair_peer = set_committed(&mut executor, &gc_service, &mut commit_stream);
 
         // Replacing the retained index swaps in the new retained index, then pauses while reading
         // `meta` to find the blobs of the newly retained package.
         let mut set_fut = pin!(gc_service.package_index.set_retained_index(HashSet::from([meta])));
         assert!(executor.run_until_stalled(&mut set_fut).is_pending());
-        let get_meta = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta);
 
         // A GC pass started now does not wait for the replacement to finish. It protects the newly
         // retained package by reading `meta` itself.
@@ -1349,7 +1326,7 @@ mod tests {
             HashSet::from([unowned])
         );
 
-        respond_with_blob(get_meta, meta, &meta_far);
+        respond_get_vmo(get_meta, &meta_far);
         assert_matches!(executor.run_until_stalled(&mut set_fut), Poll::Ready(()));
     }
 
@@ -1361,14 +1338,14 @@ mod tests {
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
-        let meta_far = crate::test_utils::get_meta_far("pkg", [content], []);
+        let meta_far = get_meta_far("pkg", [content], []);
         let _event_pair_peer = set_committed(&mut executor, &gc_service, &mut commit_stream);
 
         // Retaining an already cached package adds the package to the retained index, then pauses
         // while reading `meta` to find the package's required blobs.
         let mut retain_fut = pin!(gc_service.package_index.retain_package(meta));
         assert!(executor.run_until_stalled(&mut retain_fut).is_pending());
-        let get_meta = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta);
 
         // A GC pass started now does not wait for the retain to finish. It protects the package's
         // required blobs by reading `meta` itself.
@@ -1385,7 +1362,7 @@ mod tests {
             HashSet::from([unowned])
         );
 
-        respond_with_blob(get_meta, meta, &meta_far);
+        respond_get_vmo(get_meta, &meta_far);
         assert_matches!(executor.run_until_stalled(&mut retain_fut), Poll::Ready(()));
     }
 
@@ -1396,12 +1373,12 @@ mod tests {
             create_test_gc_service_with_blob_reader(&mut executor, None);
         let content0 = fuchsia_hash::Hash::from([1u8; 32]);
         let meta0 = fuchsia_hash::Hash::from([2u8; 32]);
-        let meta0_far = crate::test_utils::get_meta_far("pkg0", [content0], []);
+        let meta0_far = get_meta_far("pkg0", [content0], []);
 
         let content1_a = fuchsia_hash::Hash::from([3u8; 32]);
         let content1_b = fuchsia_hash::Hash::from([4u8; 32]);
         let meta1 = fuchsia_hash::Hash::from([5u8; 32]);
-        let meta1_far = crate::test_utils::get_meta_far("pkg1", [content1_a, content1_b], []);
+        let meta1_far = get_meta_far("pkg1", [content1_a, content1_b], []);
 
         let unowned = fuchsia_hash::Hash::from([6u8; 32]);
         let meta_fars = HashMap::from([(meta0, meta0_far), (meta1, meta1_far)]);
@@ -1436,7 +1413,7 @@ mod tests {
         let mut set_fut =
             pin!(gc_service.package_index.set_retained_index(HashSet::from([meta0, meta1])));
         assert!(executor.run_until_stalled(&mut set_fut).is_pending());
-        let first_get = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let (first_hash, first_responder) = next_get_vmo(&mut executor, &mut blob_reader_stream);
 
         // Both `OpenPackageTracking` operations finish before `set_retained_index` finishes reading
         // meta.fars, removing `meta0` and `meta1` from the writing index.
@@ -1464,14 +1441,10 @@ mod tests {
             HashSet::from([unowned])
         );
 
-        let ffxfs::BlobReaderRequest::GetVmo { blob_hash, .. } = &first_get;
-        let first_hash = fuchsia_hash::Hash::from(*blob_hash);
-        respond_with_blob(first_get, first_hash, &meta_fars[&first_hash]);
+        respond_get_vmo(first_responder, &meta_fars[&first_hash]);
         assert!(executor.run_until_stalled(&mut set_fut).is_pending());
-        let second_get = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
-        let ffxfs::BlobReaderRequest::GetVmo { blob_hash, .. } = &second_get;
-        let second_hash = fuchsia_hash::Hash::from(*blob_hash);
-        respond_with_blob(second_get, second_hash, &meta_fars[&second_hash]);
+        let (second_hash, second_responder) = next_get_vmo(&mut executor, &mut blob_reader_stream);
+        respond_get_vmo(second_responder, &meta_fars[&second_hash]);
         assert_matches!(executor.run_until_stalled(&mut set_fut), Poll::Ready(()));
     }
 
@@ -1484,7 +1457,7 @@ mod tests {
         let content1 = fuchsia_hash::Hash::from([2u8; 32]);
         let meta = fuchsia_hash::Hash::from([3u8; 32]);
         let unowned = fuchsia_hash::Hash::from([4u8; 32]);
-        let meta_far = crate::test_utils::get_meta_far("pkg", [content0, content1], []);
+        let meta_far = get_meta_far("pkg", [content0, content1], []);
         let _event_pair_peer = set_committed(&mut executor, &gc_service, &mut commit_stream);
 
         // Put `meta` in the writing index with a partial blob set (`content0` only, missing
@@ -1508,7 +1481,7 @@ mod tests {
         // then pauses while reading `meta` from blobfs.
         let mut retain_fut = pin!(gc_service.package_index.retain_package(meta));
         assert!(executor.run_until_stalled(&mut retain_fut).is_pending());
-        let get_meta = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_meta = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta);
 
         // Finish the `OpenPackageTracking` write so `meta` is no longer in the writing index.
         assert_matches!(
@@ -1531,7 +1504,7 @@ mod tests {
             HashSet::from([unowned])
         );
 
-        respond_with_blob(get_meta, meta, &meta_far);
+        respond_get_vmo(get_meta, &meta_far);
         assert_matches!(executor.run_until_stalled(&mut retain_fut), Poll::Ready(()));
     }
 
@@ -1631,22 +1604,14 @@ mod tests {
         // While one retain is paused reading its meta.far, another retain starts reading its own.
         let mut retain0_fut = pin!(gc_service.package_index.retain_package(meta0));
         assert!(executor.run_until_stalled(&mut retain0_fut).is_pending());
-        let get_meta0 = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_meta0 = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta0);
         let mut retain1_fut = pin!(gc_service.package_index.retain_package(meta1));
         assert!(executor.run_until_stalled(&mut retain1_fut).is_pending());
-        let get_meta1 = next_blob_reader_request(&mut executor, &mut blob_reader_stream);
+        let get_meta1 = expect_get_vmo(&mut executor, &mut blob_reader_stream, meta1);
 
-        respond_with_blob(
-            get_meta1,
-            meta1,
-            &crate::test_utils::get_meta_far("pkg1", [content1], []),
-        );
+        respond_get_vmo(get_meta1, &get_meta_far("pkg1", [content1], []));
         assert_matches!(executor.run_until_stalled(&mut retain1_fut), Poll::Ready(()));
-        respond_with_blob(
-            get_meta0,
-            meta0,
-            &crate::test_utils::get_meta_far("pkg0", [content0], []),
-        );
+        respond_get_vmo(get_meta0, &get_meta_far("pkg0", [content0], []));
         assert_matches!(executor.run_until_stalled(&mut retain0_fut), Poll::Ready(()));
 
         let mut protected_fut = pin!(async {

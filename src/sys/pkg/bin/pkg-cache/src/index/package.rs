@@ -390,9 +390,10 @@ impl State {
 mod tests {
     use super::*;
     use crate::frozen_index::CacheIndex;
-    use crate::test_utils::{add_meta_far_to_blobfs, get_meta_far};
+    use crate::test_utils::{
+        add_meta_far_to_blobfs, expect_get_vmo_async, get_meta_far, respond_get_vmo,
+    };
     use assert_matches::assert_matches;
-    use fidl_fuchsia_fxfs as ffxfs;
     use fuchsia_async as fasync;
     use futures::StreamExt as _;
     use maplit::hashmap;
@@ -880,52 +881,25 @@ mod tests {
         );
     }
 
-    fn respond_to_get_vmo(
-        executor: &mut fasync::TestExecutor,
-        blob_reader_stream: &mut ffxfs::BlobReaderRequestStream,
-        expected_hash: Hash,
-        contents: &[u8],
-    ) {
-        match executor.run_until_stalled(&mut blob_reader_stream.next()) {
-            Poll::Ready(Some(Ok(ffxfs::BlobReaderRequest::GetVmo { blob_hash, responder }))) => {
-                assert_eq!(Hash::from(blob_hash), expected_hash);
-                let vmo = zx::Vmo::create(contents.len() as u64).unwrap();
-                vmo.write(contents, 0).unwrap();
-                responder.send(Ok(vmo)).unwrap();
-            }
-            other => panic!("unexpected blob reader request: {other:?}"),
-        }
-    }
-
-    #[fuchsia::test]
-    fn retain_package_and_set_retained_index_skip_blobfs_for_complete_packages() {
-        let mut executor = fasync::TestExecutor::new();
+    #[fuchsia::test(allow_stalls = false)]
+    async fn retain_package_and_set_retained_index_skip_blobfs_for_complete_packages() {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
         let index = PackageIndex::new(blobfs, None);
-        index.state.try_write().unwrap().set_retained_index(RetainedIndex::from_packages(
-            hashmap! {
-                hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
-            },
-        ));
+        index.state.write().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
+            hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
+        }));
 
+        index.retain_package(hash(1)).await;
         assert_matches!(
-            executor.run_until_stalled(&mut pin!(index.retain_package(hash(1)))),
-            Poll::Ready(())
-        );
-        assert_matches!(
-            executor.run_until_stalled(&mut blob_reader_stream.next()),
+            fasync::TestExecutor::poll_until_stalled(&mut blob_reader_stream.next()).await,
             Poll::Pending,
             "retain_package must not read blobfs for a Complete package"
         );
 
         // `set_retained_index` with only already-`Complete` packages also skips blobfs.
+        index.set_retained_index(HashSet::from([hash(1)])).await;
         assert_matches!(
-            executor
-                .run_until_stalled(&mut pin!(index.set_retained_index(HashSet::from([hash(1)])))),
-            Poll::Ready(())
-        );
-        assert_matches!(
-            executor.run_until_stalled(&mut blob_reader_stream.next()),
+            fasync::TestExecutor::poll_until_stalled(&mut blob_reader_stream.next()).await,
             Poll::Pending,
             "set_retained_index must not read blobfs for Complete packages"
         );
@@ -933,88 +907,53 @@ mod tests {
         // `set_retained_index` with both `Complete` (`hash(1)`) and new (`hash(2)`) packages only
         // reads `hash(2)` from blobfs.
         let mut set_fut = pin!(index.set_retained_index(HashSet::from([hash(1), hash(2)])));
-        assert_matches!(executor.run_until_stalled(&mut set_fut), Poll::Pending);
-        respond_to_get_vmo(
-            &mut executor,
-            &mut blob_reader_stream,
-            hash(2),
-            &get_meta_far("pkg-2", [hash(21)], []),
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut set_fut).await,
+            Poll::Pending
         );
-        assert_matches!(executor.run_until_stalled(&mut set_fut), Poll::Ready(()));
-        assert_matches!(executor.run_until_stalled(&mut blob_reader_stream.next()), Poll::Pending);
+        let responder = expect_get_vmo_async(&mut blob_reader_stream, hash(2)).await;
+        respond_get_vmo(responder, &get_meta_far("pkg-2", [hash(21)], []));
+        set_fut.await;
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut blob_reader_stream.next()).await,
+            Poll::Pending
+        );
         assert_eq!(
-            executor.run_until_stalled(&mut pin!(async {
-                index.state.read().await.retained.packages()
-            })),
-            Poll::Ready(hashmap! {
+            index.state.read().await.retained.packages(),
+            hashmap! {
                 hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
                 hash(2) => RequiredBlobs::Complete(HashSet::from_iter([hash(21)])),
-            })
+            }
         );
     }
 
-    #[fuchsia::test]
-    fn in_flight_blobfs_reads_do_not_resurrect_removed_retained_packages() {
-        let mut executor = fasync::TestExecutor::new();
+    #[fuchsia::test(allow_stalls = false)]
+    async fn in_flight_blobfs_reads_do_not_resurrect_removed_retained_packages() {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
         let index = PackageIndex::new(blobfs, None);
 
         // Pause `retain_package(hash(1))` while its meta.far read is in flight, then clear the
         // retained index before the read completes.
         let mut retain_fut = pin!(index.retain_package(hash(1)));
-        assert!(executor.run_until_stalled(&mut retain_fut).is_pending());
-        let get_hash_1 = match executor.run_until_stalled(&mut blob_reader_stream.next()) {
-            Poll::Ready(Some(Ok(ffxfs::BlobReaderRequest::GetVmo { blob_hash, responder }))) => {
-                assert_eq!(Hash::from(blob_hash), hash(1));
-                responder
-            }
-            other => panic!("unexpected blob reader request: {other:?}"),
-        };
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut retain_fut).await.is_pending());
+        let get_hash_1 = expect_get_vmo_async(&mut blob_reader_stream, hash(1)).await;
 
-        assert_matches!(
-            executor.run_until_stalled(&mut pin!(index.set_retained_index(HashSet::new()))),
-            Poll::Ready(())
-        );
+        index.set_retained_index(HashSet::new()).await;
 
-        let meta_1 = get_meta_far("pkg-1", [hash(11)], []);
-        let vmo_1 = zx::Vmo::create(meta_1.len() as u64).unwrap();
-        vmo_1.write(&meta_1, 0).unwrap();
-        get_hash_1.send(Ok(vmo_1)).unwrap();
-        assert_matches!(executor.run_until_stalled(&mut retain_fut), Poll::Ready(()));
-        assert_eq!(
-            executor.run_until_stalled(&mut pin!(async {
-                index.state.read().await.retained.packages()
-            })),
-            Poll::Ready(hashmap! {})
-        );
+        respond_get_vmo(get_hash_1, &get_meta_far("pkg-1", [hash(11)], []));
+        retain_fut.await;
+        assert_eq!(index.state.read().await.retained.packages(), hashmap! {});
 
         // Likewise, pause `set_retained_index({hash(2)})` while its meta.far read is in flight,
         // then clear the retained index before the read completes.
         let mut set_fut = pin!(index.set_retained_index(HashSet::from([hash(2)])));
-        assert!(executor.run_until_stalled(&mut set_fut).is_pending());
-        let get_hash_2 = match executor.run_until_stalled(&mut blob_reader_stream.next()) {
-            Poll::Ready(Some(Ok(ffxfs::BlobReaderRequest::GetVmo { blob_hash, responder }))) => {
-                assert_eq!(Hash::from(blob_hash), hash(2));
-                responder
-            }
-            other => panic!("unexpected blob reader request: {other:?}"),
-        };
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut set_fut).await.is_pending());
+        let get_hash_2 = expect_get_vmo_async(&mut blob_reader_stream, hash(2)).await;
 
-        assert_matches!(
-            executor.run_until_stalled(&mut pin!(index.set_retained_index(HashSet::new()))),
-            Poll::Ready(())
-        );
+        index.set_retained_index(HashSet::new()).await;
 
-        let meta_2 = get_meta_far("pkg-2", [hash(21)], []);
-        let vmo_2 = zx::Vmo::create(meta_2.len() as u64).unwrap();
-        vmo_2.write(&meta_2, 0).unwrap();
-        get_hash_2.send(Ok(vmo_2)).unwrap();
-        assert_matches!(executor.run_until_stalled(&mut set_fut), Poll::Ready(()));
-        assert_eq!(
-            executor.run_until_stalled(&mut pin!(async {
-                index.state.read().await.retained.packages()
-            })),
-            Poll::Ready(hashmap! {})
-        );
+        respond_get_vmo(get_hash_2, &get_meta_far("pkg-2", [hash(21)], []));
+        set_fut.await;
+        assert_eq!(index.state.read().await.retained.packages(), hashmap! {});
     }
 }
