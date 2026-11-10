@@ -4,6 +4,7 @@
 
 use crate::fs::fuchsia::RemoteFs;
 use crate::task::CurrentTask;
+use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
@@ -320,7 +321,8 @@ pub fn new_remote_vol(
 
     let open_flags =
         fio::PERM_READABLE | fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_DIRECTORY;
-    let (root, subdir) = kernel.open_ns_dir(key_location, open_flags)?;
+    let (root, subdir) =
+        kernel.open_ns_dir(key_location, open_flags, NamespaceNodePurpose::VolumeKeys)?;
 
     let open_rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };

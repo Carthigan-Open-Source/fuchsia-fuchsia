@@ -5,6 +5,7 @@
 use crate::fs::fuchsia::update_info_from_attrs;
 use crate::mm::memory::MemoryObject;
 use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
+use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
@@ -58,8 +59,11 @@ impl RemoteBundle {
         let kernel = current_task.kernel();
         let requested_path = std::str::from_utf8(&options.source)
             .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
-        let (root_proxy, subdir) =
-            kernel.open_ns_dir(requested_path, fio::Flags::PROTOCOL_DIRECTORY)?;
+        let (root_proxy, subdir) = kernel.open_ns_dir(
+            requested_path,
+            fio::Flags::PROTOCOL_DIRECTORY,
+            NamespaceNodePurpose::DirectoryMount { read_only: true },
+        )?;
         options.source = subdir.into();
         Self::new_fs_in_base(
             current_task.kernel(),

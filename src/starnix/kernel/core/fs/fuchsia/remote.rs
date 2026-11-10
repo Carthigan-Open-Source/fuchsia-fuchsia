@@ -9,6 +9,7 @@ use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::memory::MemoryObject;
 use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
 use crate::security;
+use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::file_server::serve_file_tagged;
@@ -99,7 +100,11 @@ pub fn new_remote_fs(
         open_rights |= fio::PERM_WRITABLE;
         create_flags |= fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE;
     }
-    let (root_proxy, subdir) = kernel.open_ns_dir(requested_path, create_flags)?;
+    let (root_proxy, subdir) = kernel.open_ns_dir(
+        requested_path,
+        create_flags,
+        NamespaceNodePurpose::DirectoryMount { read_only },
+    )?;
 
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };
     let mut subdir_options = options;

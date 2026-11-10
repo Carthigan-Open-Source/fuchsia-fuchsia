@@ -4,8 +4,64 @@
 use fidl::endpoints::create_endpoints;
 use fidl_fuchsia_component_runner as frunner;
 use fidl_fuchsia_unknown as funknown;
+use starnix_uapi::errno;
+use starnix_uapi::errors::Errno;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Purpose for which a container namespace directory is being opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceNodePurpose {
+    /// Backing directory for a `remotefs` or `remote_bundle` filesystem mount.
+    DirectoryMount { read_only: bool },
+    /// Encryption key directory (`keylocation=`) for a `remotevol` volume mount.
+    VolumeKeys,
+}
+
+/// Returns whether `path` is a canonical absolute path suitable for addressing a container
+/// namespace entry or subdirectory.
+///
+/// Canonical namespace paths start with `/`, contain at least one path segment, do not end with
+/// `/`, and contain no empty (`//`), `.`, or `..` segments.
+fn is_canonical_ns_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && !path.ends_with('/')
+        && path[1..]
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Returns whether `path` refers to a namespace capability that must never be mounted or opened as
+/// a directory tree in the container VFS.
+fn is_disallowed_ns_dir_path(path: &str) -> bool {
+    matches!(path, "/svc" | "/tmp_lifecycle")
+        || path.starts_with("/svc/")
+        || path.starts_with("/tmp_lifecycle/")
+}
+
+/// Validates that `path` is a canonical container namespace path allowed for `purpose`.
+pub fn check_ns_dir_path(path: &str, purpose: NamespaceNodePurpose) -> Result<(), Errno> {
+    if !is_canonical_ns_path(path) || is_disallowed_ns_dir_path(path) {
+        return Err(errno!(ENOENT));
+    }
+
+    if path == "/pkg" || path.starts_with("/pkg/") {
+        match purpose {
+            NamespaceNodePurpose::DirectoryMount { read_only } => {
+                if !read_only || !path.strip_prefix("/pkg/data/").is_some_and(|sub| !sub.is_empty())
+                {
+                    return Err(errno!(EACCES));
+                }
+            }
+            NamespaceNodePurpose::VolumeKeys => {
+                return Err(errno!(EACCES));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct ContainerNamespace {
@@ -83,9 +139,18 @@ impl ContainerNamespace {
         search_path: impl AsRef<Path>,
     ) -> Result<(zx::Channel, String), anyhow::Error> {
         let search_path = search_path.as_ref();
-        if !search_path.is_absolute() {
+        let Some(search_path_str) = search_path.to_str() else {
+            anyhow::bail!("Non-UTF-8 path provided to find_closest_channel");
+        };
+        if !is_canonical_ns_path(search_path_str) {
             anyhow::bail!(
-                "Non-absolute path provided to find_closest_channel: {}",
+                "Non-canonical path provided to find_closest_channel: {}",
+                search_path.display()
+            );
+        }
+        if is_disallowed_ns_dir_path(search_path_str) {
+            anyhow::bail!(
+                "Disallowed namespace path provided to find_closest_channel: {}",
                 search_path.display()
             );
         }
@@ -362,5 +427,107 @@ mod test {
         assert!(removed_channel.write(b"hello", &mut vec![]).is_ok());
         assert!(!cn_under_test.has_channel_entry("/tmp_lifecycle"));
         assert!(cn_under_test.remove_namespace_channel("/tmp_lifecycle").is_err());
+    }
+
+    #[::fuchsia::test]
+    fn rejects_non_canonical_and_disallowed_paths() {
+        let _stub_exec = fuchsia_async::TestExecutor::new();
+        let mut ns = Vec::<frunner::ComponentNamespaceEntry>::new();
+        for path in ["/pkg", "/svc", "/tmp_lifecycle"] {
+            let pkg_channel: zx::Channel =
+                directory::open_in_namespace("/pkg", fio::PERM_READABLE | fio::PERM_EXECUTABLE)
+                    .expect("failed to open /pkg")
+                    .into_channel()
+                    .expect("into_channel")
+                    .into();
+            ns.push(frunner::ComponentNamespaceEntry {
+                path: Some(path.to_string()),
+                directory: Some(ClientEnd::new(pkg_channel)),
+                ..Default::default()
+            });
+        }
+        let cn_under_test = ContainerNamespace::from(ns);
+
+        for invalid in [
+            "",
+            "/",
+            ".",
+            "..",
+            "pkg",
+            "/pkg/",
+            "//pkg",
+            "/pkg//data",
+            "/pkg/.",
+            "/pkg/..",
+            "/pkg/data/../meta",
+            "/svc",
+            "/svc/fuchsia.logger.LogSink",
+            "/tmp_lifecycle",
+            "/tmp_lifecycle/bootreason",
+        ] {
+            assert!(
+                cn_under_test.find_closest_channel(invalid).is_err(),
+                "expected find_closest_channel({invalid:?}) to fail"
+            );
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(
+                    check_ns_dir_path(invalid, purpose),
+                    Err(errno!(ENOENT)),
+                    "expected check_ns_dir_path({invalid:?}, {purpose:?}) to fail with ENOENT"
+                );
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    fn checks_ns_dir_path_by_purpose() {
+        for denied_pkg_path in ["/pkg", "/pkg/data", "/pkg/meta", "/pkg/bin/starnix_kernel"] {
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(
+                    check_ns_dir_path(denied_pkg_path, purpose),
+                    Err(errno!(EACCES)),
+                    "expected check_ns_dir_path({denied_pkg_path:?}, {purpose:?}) to fail with EACCES"
+                );
+            }
+        }
+
+        for allowed_pkg_data_path in ["/pkg/data/system", "/pkg/data/system/subdir"] {
+            assert_eq!(
+                check_ns_dir_path(
+                    allowed_pkg_data_path,
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_ns_dir_path(
+                    allowed_pkg_data_path,
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                ),
+                Err(errno!(EACCES))
+            );
+            assert_eq!(
+                check_ns_dir_path(allowed_pkg_data_path, NamespaceNodePurpose::VolumeKeys),
+                Err(errno!(EACCES))
+            );
+        }
+
+        for data_path in ["/data", "/data/subdir"] {
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(check_ns_dir_path(data_path, purpose), Ok(()));
+            }
+        }
     }
 }

@@ -10,7 +10,9 @@ use crate::mm::{FutexTable, MappingSummary, MlockPinFlavor};
 use crate::power::{SuspendResumeManagerHandle, create_watcher_for_wake_events};
 use crate::ptrace::StopState;
 use crate::security::{self, AuditLogger};
-use crate::task::container_namespace::ContainerNamespace;
+use crate::task::container_namespace::{
+    ContainerNamespace, NamespaceNodePurpose, check_ns_dir_path,
+};
 use crate::task::limits::SystemLimits;
 use crate::task::memory_attribution::MemoryAttributionManager;
 use crate::task::net::NetstackDevices;
@@ -64,7 +66,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Deref;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use zx::{CpuFeatureFlags, CpuSveFeatureFlags};
@@ -1209,9 +1210,11 @@ impl Kernel {
         &self,
         path: &str,
         open_flags: fio::Flags,
+        purpose: NamespaceNodePurpose,
     ) -> Result<(fio::DirectorySynchronousProxy, String), Errno> {
-        let ns_path = PathBuf::from(path);
-        match self.container_namespace.find_closest_channel(&ns_path) {
+        check_ns_dir_path(path, purpose)?;
+
+        match self.container_namespace.find_closest_channel(path) {
             Ok((root_channel, remaining_subdir)) => {
                 let root_proxy = fio::DirectorySynchronousProxy::new(root_channel);
                 if !remaining_subdir.is_empty() {
@@ -1230,11 +1233,7 @@ impl Kernel {
                 Ok((root_proxy, remaining_subdir))
             }
             Err(err) => {
-                log_error!(
-                    "Unable to find a channel for {}. Received error: {}",
-                    ns_path.display(),
-                    err
-                );
+                log_error!("Unable to find a channel for {}. Received error: {}", path, err);
                 Err(errno!(ENOENT))
             }
         }

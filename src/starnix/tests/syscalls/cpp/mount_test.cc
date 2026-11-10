@@ -905,6 +905,66 @@ TEST_F(MountTest, RemotefsRelativePath) {
   ASSERT_THAT(mount(".", dir.c_str(), "remotefs", MS_RDONLY, nullptr), SyscallFailsWithErrno(2));
   ASSERT_THAT(mount("/", dir.c_str(), "remotefs", MS_RDONLY, nullptr), SyscallFailsWithErrno(2));
   ASSERT_THAT(mount("", dir.c_str(), "remotefs", MS_RDONLY, nullptr), SyscallFailsWithErrno(2));
+  ASSERT_THAT(mount("/data/", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("//data", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("/data/.", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("/data/..", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("/data/../pkg", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsRestrictedNamespacePaths cannot be run on Linux, skipping.";
+  }
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+
+  for (const char *fs_type : {"remotefs", "remote_bundle"}) {
+    // Service and lifecycle capabilities cannot be mounted as directory trees.
+    ASSERT_THAT(mount("/svc", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(mount("/svc/fuchsia.logger.LogSink", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(mount("/tmp_lifecycle", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(mount("/tmp_lifecycle/sub", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+
+    // Package paths outside read-only `/pkg/data/<subdir>` mounts are denied.
+    ASSERT_THAT(mount("/pkg", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(EACCES));
+    ASSERT_THAT(mount("/pkg/data", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(EACCES));
+    ASSERT_THAT(mount("/pkg/meta", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallFailsWithErrno(EACCES));
+    ASSERT_THAT(mount("/pkg/data/system", dir.c_str(), fs_type, MS_RDONLY, nullptr),
+                SyscallSucceeds());
+    ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount("/pkg/data/system", dir.c_str(), "remotefs", 0, nullptr),
+              SyscallFailsWithErrno(EACCES));
+
+  // `remotevol` `keylocation=` rejects non-canonical, disallowed, and `/pkg` paths (including
+  // `/pkg/data/<subdir>`, which is only valid for read-only directory mounts).
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/svc"),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/svc/fuchsia.logger.LogSink"),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/tmp_lifecycle"),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/tmp_lifecycle/sub"),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/data/../pkg"),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/pkg"),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/pkg/data/foo"),
+              SyscallFailsWithErrno(EACCES));
 }
 
 // Verifies that permissions changed via `chmod` on a special file (like a socket) in a remote
