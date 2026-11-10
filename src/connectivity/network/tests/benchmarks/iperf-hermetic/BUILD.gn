@@ -42,6 +42,7 @@ fuchsia_component("iperf-component") {
   component_name = "iperf"
   manifest = "meta/iperf.cml"
   deps = [ "//third_party/iperf:bin" ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_test_component("iperf-benchmark-component") {

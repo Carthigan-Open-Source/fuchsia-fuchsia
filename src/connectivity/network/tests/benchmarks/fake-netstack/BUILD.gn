@@ -4,6 +4,12 @@
 
 import("//build/bazel/bazel_fuchsia_package.gni")
 
+bazel_fuchsia_package("package") {
+  package_name = "fake-netstack"
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
 bazel_fuchsia_package("fake-netstack-pkg") {
   bazel_config = "fuchsia_platform"
   package_name = "netstack"
@@ -69,14 +75,19 @@ fuchsia_component_manifest("fake-netstack-manifest") {
   testonly = true
   component_name = "fake-netstack"
   manifest = "meta/fake-netstack.cml"
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("fake-netstack") {
   testonly = true
   cm_label = ":fake-netstack-manifest"
-  visibility = [
-    ":*",
-    "//src/connectivity/network/tests/benchmarks/socket-loopback:*",
-  ]
   deps = [ ":bin" ]
+  visibility = [ ":*" ]
+}
+
+fuchsia_component_manifest("component-dropin-manifest") {
+  testonly = true
+  component_name = "netstack3"
+  manifest = "meta/fake-netstack.cml"
+  visibility = [ ":*" ]
 }

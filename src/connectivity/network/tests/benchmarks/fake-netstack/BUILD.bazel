@@ -57,6 +57,7 @@ fx_packaged_binary(
     binary_name = "fake_netstack",
 )
 
+# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "fake-netstack-manifest",
     testonly = True,
@@ -65,14 +66,15 @@ fx_component_manifest(
     manifest = "meta/fake-netstack.cml",
 )
 
+# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "fake-netstack",
     testonly = True,
     compiled_manifest = ":fake-netstack-manifest",
-    visibility = ["//src/connectivity/network/tests/benchmarks/socket-loopback:__pkg__"],
     deps = [":fake_netstack_packaged_bin"],
 )
 
+# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "component-dropin-manifest",
     testonly = True,
@@ -95,4 +97,11 @@ fx_package(
     package_name = "netstack",
     testonly = True,
     components = [":component-dropin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "fake-netstack",
+    testonly = True,
+    components = [":fake-netstack"],
 )

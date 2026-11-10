@@ -2,6 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+bazel_fuchsia_package("package") {
+  package_name = "filter-setup"
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -50,14 +58,12 @@ fuchsia_component_manifest("filter-setup-manifest") {
   testonly = true
   component_name = "filter-setup"
   manifest = "meta/filter-setup.cml"
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("filter-setup") {
   testonly = true
   cm_label = ":filter-setup-manifest"
-  visibility = [
-    ":*",
-    "//src/connectivity/network/tests/tproxy:*",
-  ]
   deps = [ ":bin" ]
+  visibility = [ ":*" ]
 }
