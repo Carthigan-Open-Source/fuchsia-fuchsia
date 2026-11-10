@@ -24,6 +24,7 @@ test_suite(
         "//src/devices/gpio/bin/gpioutil:gpioutil-test",
         "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",
         "//src/devices/lib/bind:bind_tests",
+        "//src/devices/lib/dma-buffer/rust:tests",
         "//src/devices/lib/dma-buffer/test:tests",
         "//src/devices/lib/fidl-metadata/test:tests",
         "//src/devices/lib/io-buffer/tests:phys-iter-test",
