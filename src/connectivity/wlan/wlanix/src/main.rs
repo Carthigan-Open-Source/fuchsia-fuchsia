@@ -55,7 +55,7 @@ use nl80211::{
 };
 use scheduled_scans::ScheduledScanController;
 use wlan_power_manager::{
-    DevicePowerManager, POWER_LEVEL_ACTIVE, POWER_LEVEL_SUSPEND, PowerManager,
+    DevicePowerManager, POWER_LEVEL_ACTIVE, POWER_LEVEL_SUSPEND, PowerManager, WakeLease,
 };
 
 // TODO(https://fxbug.dev/368005870): Need to reconsider the consequences of using
@@ -773,42 +773,46 @@ impl MulticastProxySet for ScanMulticastProxySet {
 }
 
 impl ScanMulticastProxySet {
-    fn send_new_scan_results(&mut self, iface_id: u32) {
+    fn send_new_scan_results(&mut self, iface_id: u32, wake_lease: Option<&WakeLease>) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::NewScanResults,
                 vec![Nl80211Attr::IfaceIndex(iface_id)],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
 
-    fn send_scan_aborted(&mut self, iface_id: u32) {
+    fn send_scan_aborted(&mut self, iface_id: u32, wake_lease: Option<&WakeLease>) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::ScanAborted,
                 vec![Nl80211Attr::IfaceIndex(iface_id)],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
 
-    fn send_sched_scan_results(&mut self, iface_id: u32) {
+    fn send_sched_scan_results(&mut self, iface_id: u32, wake_lease: Option<&WakeLease>) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::SchedScanResults,
                 vec![Nl80211Attr::IfaceIndex(iface_id)],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
 
-    fn send_sched_scan_stopped(&mut self, iface_id: u32) {
+    fn send_sched_scan_stopped(&mut self, iface_id: u32, wake_lease: Option<&WakeLease>) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::SchedScanStopped,
                 vec![Nl80211Attr::IfaceIndex(iface_id)],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
@@ -833,17 +837,24 @@ impl MulticastProxySet for MlmeMulticastProxySet {
 }
 
 impl MlmeMulticastProxySet {
-    fn send_disconnect(&mut self, iface_id: u32, mac: [u8; 6]) {
+    fn send_disconnect(&mut self, iface_id: u32, mac: [u8; 6], wake_lease: Option<&WakeLease>) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::Disconnect,
                 vec![Nl80211Attr::IfaceIndex(iface_id), Nl80211Attr::Mac(mac)],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
 
-    fn send_connect(&mut self, iface_id: u32, mac: [u8; 6], status_code: u16) {
+    fn send_connect(
+        &mut self,
+        iface_id: u32,
+        mac: [u8; 6],
+        status_code: u16,
+        wake_lease: Option<&WakeLease>,
+    ) {
         self.send(|| fidl_wlanix::Nl80211MulticastMessageRequest {
             message: Some(build_nl80211_message(
                 Nl80211Cmd::Connect,
@@ -853,6 +864,7 @@ impl MlmeMulticastProxySet {
                     Nl80211Attr::StatusCode(status_code),
                 ],
             )),
+            wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
             ..Default::default()
         });
     }
@@ -1178,6 +1190,7 @@ fn send_disconnect_event<C: ClientIface>(
     wifi_state: &mut WifiState,
     iface: &C,
     iface_id: u16,
+    wake_lease: Option<&WakeLease>,
 ) {
     // We expect both an OnDisconnected and an OnStateChanged event.
     let (locally_generated, reason_code) = match source {
@@ -1213,9 +1226,11 @@ fn send_disconnect_event<C: ClientIface>(
         &mut sta_iface_state.callback,
     );
     // Also communicate the state change via nl80211.
-    wifi_state
-        .mlme_multicast_proxies
-        .send_disconnect(iface_id.into(), ctx.original_bss_desc.bssid.to_array());
+    wifi_state.mlme_multicast_proxies.send_disconnect(
+        iface_id.into(),
+        ctx.original_bss_desc.bssid.to_array(),
+        wake_lease,
+    );
     // Disconnection automatically invalidates any rssi monitor (and rssi
     // monitoring cannot be started without a valid connection).
     wifi_state.rssi_monitor_cmd_id = None;
@@ -1246,7 +1261,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
         };
         match req {
             Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult { result }) => {
-                let _wake_lease =
+                let wake_lease =
                     power_manager.take_wake_lease("wlanix-process-connect-result").await;
                 match (disconnect_with_ongoing_reconnect.as_ref(), result.is_reconnect) {
                     (Some(info), true) => {
@@ -1261,6 +1276,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                                 &mut wifi_state.lock(),
                                 &*iface,
                                 iface_id,
+                                wake_lease.as_ref(),
                             );
                         }
                         disconnect_with_ongoing_reconnect = None;
@@ -1276,7 +1292,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                 }
             }
             Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult { result }) => {
-                let _wake_lease = power_manager.take_wake_lease("wlanix-process-roam-result").await;
+                let wake_lease = power_manager.take_wake_lease("wlanix-process-roam-result").await;
                 match result.status_code {
                     fidl_fuchsia_wlan_ieee80211::StatusCode::Success => {
                         info!("Connection roamed successfully");
@@ -1305,12 +1321,13 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                             &mut wifi_state.lock(),
                             &*iface,
                             iface_id,
+                            wake_lease.as_ref(),
                         );
                     }
                 }
             }
             Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect { info }) => {
-                let _wake_lease = power_manager.take_wake_lease("wlanix-process-disconnect").await;
+                let wake_lease = power_manager.take_wake_lease("wlanix-process-disconnect").await;
                 let connected_duration = fasync::BootInstant::now() - ctx.most_recent_connect_time;
                 let (current_rssi_dbm, current_snr_db) =
                     iface.get_connected_network().map(|n| (n.rssi, n.snr)).unwrap_or((
@@ -1344,6 +1361,7 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                         &mut wifi_state.lock(),
                         &*iface,
                         iface_id,
+                        wake_lease.as_ref(),
                     );
                     disconnect_with_ongoing_reconnect = None;
                 }
@@ -1659,6 +1677,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                     iface_id.into(),
                     bssid,
                     status_code.into_primitive(),
+                    wake_lease.as_ref(),
                 );
             }
             // Drop the wake lease now that the connection is established, before the long-running
@@ -2364,7 +2383,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
             info!("Nl80211Cmd::TriggerScan, attrs={:?}", message.payload.attrs);
             match get_client_iface_and_id(&message.payload.attrs[..], &iface_manager).await {
                 Ok((client_iface, iface_id)) => {
-                    let _wake_lease = power_manager.take_wake_lease("wlanix-trigger-scan").await;
+                    let wake_lease = power_manager.take_wake_lease("wlanix-trigger-scan").await;
                     responder
                         .take()
                         .send(Ok(vec![build_nl80211_ack()]))
@@ -2378,21 +2397,30 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                                     num_results: client_iface.get_last_scan_results().len(),
                                 },
                             });
-                            state.lock().scan_multicast_proxies.send_new_scan_results(iface_id);
+                            state
+                                .lock()
+                                .scan_multicast_proxies
+                                .send_new_scan_results(iface_id, wake_lease.as_ref());
                         }
                         Ok(ScanEnd::Cancelled) => {
                             info!("Passive scan terminated");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Cancelled,
                             });
-                            state.lock().scan_multicast_proxies.send_scan_aborted(iface_id);
+                            state
+                                .lock()
+                                .scan_multicast_proxies
+                                .send_scan_aborted(iface_id, wake_lease.as_ref());
                         }
                         Err(e) => {
                             error!("Failed to run passive scan: {:?}", e);
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Failed,
                             });
-                            state.lock().scan_multicast_proxies.send_scan_aborted(iface_id);
+                            state
+                                .lock()
+                                .scan_multicast_proxies
+                                .send_scan_aborted(iface_id, wake_lease.as_ref());
                         }
                     }
                 }
@@ -3398,11 +3426,14 @@ async fn handle_scheduled_scan_events(
     use scheduled_scans::ScheduledScanEvent;
     while let Some(event) = receiver.next().await {
         match event {
-            ScheduledScanEvent::ResultsAvailable { iface_id, _wake_lease } => {
-                state.lock().scan_multicast_proxies.send_sched_scan_results(iface_id);
+            ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease } => {
+                state
+                    .lock()
+                    .scan_multicast_proxies
+                    .send_sched_scan_results(iface_id, wake_lease.as_ref());
             }
             ScheduledScanEvent::Stopped { iface_id } => {
-                state.lock().scan_multicast_proxies.send_sched_scan_stopped(iface_id);
+                state.lock().scan_multicast_proxies.send_sched_scan_stopped(iface_id, None);
             }
         }
     }
@@ -4992,7 +5023,9 @@ mod tests {
             test_helper.exec.run_until_stalled(&mut network_select_fut),
             Poll::Ready(Ok(Ok(())))
         );
-        assert!(test_helper.power_manager.is_lease_dropped("wlanix-select-connect"));
+        // The duplicated wake lease baton remains active while `Nl80211Multicast`
+        // notifications are still unread in their channels.
+        assert!(!test_helper.power_manager.is_lease_dropped("wlanix-select-connect"));
 
         let iface_calls = test_helper.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
@@ -5012,6 +5045,7 @@ mod tests {
         let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
         assert!(mcast_msg.payload.attrs.contains(&Nl80211Attr::Mac([42, 42, 42, 42, 42, 42])));
+        assert!(test_helper.power_manager.is_lease_dropped("wlanix-select-connect"));
 
         assert_matches!(
             test_helper.telemetry_receiver.try_recv(),
@@ -5485,11 +5519,13 @@ mod tests {
             on_state_changed.new_state,
             Some(fidl_wlanix::StaIfaceCallbackState::Disconnected)
         );
+        assert!(!test_helper.power_manager.is_lease_dropped("wlanix-process-disconnect"));
 
         let next_mcast = next_mcast_message(&mut mcast_stream);
         let mut next_mcast = pin!(next_mcast);
         let mcast_msg = assert_matches!(test_helper.exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
+        assert!(test_helper.power_manager.is_lease_dropped("wlanix-process-disconnect"));
 
         let iface_calls = test_helper.iface_manager.get_iface_call_history();
         let disconnect_info = assert_matches!(
@@ -6033,9 +6069,27 @@ mod tests {
             .await
             .expect("Failed to request multicast message")
             .expect("Multicast message stream terminated");
-        let mcast_msg = assert_matches!(req, fidl_wlanix::Nl80211MulticastRequest::Message {
-            payload: fidl_wlanix::Nl80211MulticastMessageRequest {message: Some(m), .. }, ..} => m);
-        expect_nl80211_message(&mcast_msg)
+        let payload = assert_matches!(
+            req,
+            fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. } => payload
+        );
+        let mcast_msg = payload.message.as_ref().expect("Missing message in multicast payload");
+        let genl_msg = expect_nl80211_message(mcast_msg);
+        match genl_msg.payload.cmd {
+            Nl80211Cmd::NewScanResults
+            | Nl80211Cmd::ScanAborted
+            | Nl80211Cmd::SchedScanResults
+            | Nl80211Cmd::Connect
+            | Nl80211Cmd::Disconnect => {
+                assert!(
+                    payload.wake_lease.is_some(),
+                    "Expected wake_lease on multicast {:?}",
+                    genl_msg.payload.cmd
+                );
+            }
+            _ => {}
+        }
+        genl_msg
     }
 
     struct Nl80211TestValues {
@@ -6418,6 +6472,10 @@ mod tests {
             Ok(TelemetryEvent::ScanResult { result: wlan_telemetry::ScanResult::Complete { .. } })
         );
 
+        // Before the multicast receiver reads the channel, the duplicated wake lease baton keeps
+        // `wlanix-trigger-scan` alive even after `TriggerScan` finishes in wlanix.
+        assert!(!test_values.power_manager.is_lease_dropped("wlanix-trigger-scan"));
+
         // With our faked scan results we expect an immediate multicast notification.
         let mcast_msg =
             assert_matches!(exec.run_until_stalled(&mut next_mcast), Poll::Ready(msg) => msg);
@@ -6434,6 +6492,9 @@ mod tests {
     fn test_handle_scheduled_scan_events_results_available() {
         let mut exec = fasync::TestExecutor::new();
         let state = Arc::new(Mutex::new(WifiState::default()));
+        let (mcast_proxy, mut mcast_stream) =
+            create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
+        state.lock().scan_multicast_proxies.add_proxy(mcast_proxy);
         let (sender, receiver) = mpsc::unbounded();
         let power_manager = Arc::new(TestPowerManager::new());
         let wake_lease = exec.run_singlethreaded(power_manager.take_wake_lease("test-lease"));
@@ -6444,13 +6505,23 @@ mod tests {
         sender
             .unbounded_send(scheduled_scans::ScheduledScanEvent::ResultsAvailable {
                 iface_id: 1,
-                _wake_lease: wake_lease,
+                wake_lease,
             })
             .expect("Failed to send scheduled scan event");
 
         assert!(!power_manager.is_lease_dropped("test-lease"));
         assert_matches!(exec.run_until_stalled(&mut events_fut), Poll::Pending);
-        // After handle_scheduled_scan_events processes the event, the wake lease is dropped.
+        // The duplicated wake lease baton in the multicast channel keeps the lease active until
+        // the recipient reads and drops it.
+        assert!(!power_manager.is_lease_dropped("test-lease"));
+
+        let mut next_mcast = mcast_stream.next();
+        let payload = assert_matches!(
+            exec.run_until_stalled(&mut next_mcast),
+            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. }))) => payload
+        );
+        assert!(payload.wake_lease.is_some());
+        drop(payload);
         assert!(power_manager.is_lease_dropped("test-lease"));
     }
 
@@ -8222,7 +8293,7 @@ mod tests {
         assert_eq!(test_values.state.lock().scan_multicast_proxies.len(), 2);
 
         // Send a multicast message
-        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0);
+        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
 
         assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
 
@@ -8245,7 +8316,7 @@ mod tests {
         assert_matches!(exec.run_until_stalled(&mut test_values.nl80211_fut), Poll::Pending);
 
         // Send another message
-        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0);
+        test_values.state.lock().scan_multicast_proxies.send_new_scan_results(0, None);
         // Only Client 2 should be in the proxies vector now
         assert_eq!(test_values.state.lock().scan_multicast_proxies.len(), 1);
 

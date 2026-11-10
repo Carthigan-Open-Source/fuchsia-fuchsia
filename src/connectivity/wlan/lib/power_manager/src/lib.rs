@@ -22,6 +22,12 @@ impl WakeLease {
         Self { _token: token }
     }
 
+    /// Returns a duplicate handle to the underlying wake lease token so one-way FIDL senders can
+    /// pass a wake baton to recipients without prematurely releasing the lease.
+    pub fn duplicate_token(&self) -> Option<fsystem::LeaseToken> {
+        self._token.duplicate_handle(zx::Rights::SAME_RIGHTS).ok()
+    }
+
     /// Constructs a WakeLease from an underlying token.
     /// This is intended strictly for use in test environments.
     #[doc(hidden)]
@@ -422,5 +428,32 @@ mod tests {
         let lease = pm.take_wake_lease("test-sync-wake-lease");
         assert!(lease.is_none());
         thread_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_wake_lease_duplicate_token_keeps_peer_open() {
+        let (server_token, client_token) = fsystem::LeaseToken::create();
+        let lease = WakeLease::from_token(client_token);
+        let duplicated = lease.duplicate_token().expect("duplicate_token should succeed");
+
+        assert_eq!(
+            duplicated.basic_info().expect("duplicated info").related_koid,
+            server_token.koid().expect("server koid")
+        );
+
+        // Dropping the original `WakeLease` must not close the peer while the duplicate is held.
+        drop(lease);
+        assert_eq!(
+            server_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(zx::Signals::empty())
+        );
+
+        drop(duplicated);
+        assert_matches!(
+            server_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(signals) if signals.contains(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
     }
 }

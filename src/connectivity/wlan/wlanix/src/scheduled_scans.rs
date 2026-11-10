@@ -24,7 +24,7 @@ type IfaceId = u32;
 /// Events to be reported to the wlanix main loop, for netlink serialization.
 #[derive(Debug)]
 pub(crate) enum ScheduledScanEvent {
-    ResultsAvailable { iface_id: IfaceId, _wake_lease: Option<WakeLease> },
+    ResultsAvailable { iface_id: IfaceId, wake_lease: Option<WakeLease> },
     Stopped { iface_id: IfaceId },
 }
 
@@ -357,7 +357,7 @@ async fn software_scheduled_scan_loop(
                     telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
                     let _ = event_sender.unbounded_send(ScheduledScanEvent::ResultsAvailable {
                         iface_id,
-                        _wake_lease: wake_lease,
+                        wake_lease,
                     });
                 }
             }
@@ -411,10 +411,8 @@ async fn handle_scheduled_scan_transactions(
                 iface.update_last_scan_results(results);
 
                 telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
-                let _ = event_sender.unbounded_send(ScheduledScanEvent::ResultsAvailable {
-                    iface_id,
-                    _wake_lease: wake_lease,
-                });
+                let _ = event_sender
+                    .unbounded_send(ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease });
             }
             Err(fidl::Error::ClientChannelClosed { .. }) => {
                 info!("Scheduled scan transaction channel closed by SME for iface {}", iface_id);
@@ -871,7 +869,7 @@ mod test {
         let event = event_receiver.try_recv().unwrap();
         let (iface_id, wake_lease) = assert_matches!(
             event,
-            ScheduledScanEvent::ResultsAvailable { iface_id, _wake_lease } => (iface_id, _wake_lease)
+            ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease } => (iface_id, wake_lease)
         );
         assert_eq!(iface_id, 1);
         assert!(wake_lease.is_some());
@@ -922,7 +920,7 @@ mod test {
         let event = event_receiver.try_recv().unwrap();
         let (iface_id, wake_lease) = assert_matches!(
             event,
-            ScheduledScanEvent::ResultsAvailable { iface_id, _wake_lease } => (iface_id, _wake_lease)
+            ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease } => (iface_id, wake_lease)
         );
         assert_eq!(iface_id, 1);
         assert!(wake_lease.is_some());

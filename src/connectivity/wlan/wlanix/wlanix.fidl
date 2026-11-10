@@ -4,6 +4,7 @@
 @available(added=HEAD)
 library fuchsia.wlan.wlanix;
 
+using fuchsia.power.system;
 using fuchsia.wlan.ieee80211;
 using fuchsia.wlan.stats;
 using zx;
@@ -410,6 +411,13 @@ open protocol Nl80211 {
 open protocol Nl80211Multicast {
     flexible Message(resource table {
         1: message Nl80211Message;
+        /// Populated when this multicast notification is emitted while wlanix holds a wake lease
+        /// (e.g. scan completion, scheduled scan events, or MLME connect/roam/disconnect events)
+        /// so the system remains awake until the notification is delivered.
+        ///
+        /// Receivers that need the system to stay awake while processing the message must acquire
+        /// their own wake lease or wakeup source before dropping this token.
+        2: wake_lease fuchsia.power.system.LeaseToken;
     });
 };
 
