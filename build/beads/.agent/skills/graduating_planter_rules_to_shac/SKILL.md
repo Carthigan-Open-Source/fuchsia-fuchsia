@@ -226,7 +226,7 @@ Then validate:
   rule alone uses, and search every check and `machinery/tools/` for callers
   before changing a shared helper's return value.
 - **Stricter Planter rules aren't duplicates.** Planter's
-  `internal_vendor_subpath_visibility` forbids `//vendor/google/<x>` entries
+  `confidentiality_violation` forbids entries inside the internal vendor tree
   that shac's `bazel_vendor_paths` allows: PARTIAL by trigger.
 
 ## Related skills

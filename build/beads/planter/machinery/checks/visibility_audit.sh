@@ -1686,17 +1686,8 @@ for rel_path in sorted(candidate_files):
                     )
             else:
                 if val.startswith("//" + rl.VG_ROOT + "/"):
-                    emit_finding(
-                        "internal_vendor_subpath_visibility",
-                        "error",
-                        rel_path,
-                        lineno,
-                        (
-                            f"Target '{target_name}' exposes internal vendor subpath '{val}' in visibility. "
-                            f"Never use internal vendor subpaths in visibility; expose to '{rl.VG_SUBPKGS}' instead."
-                        ),
-                        f"Replace '{val}' with '\"{rl.VG_SUBPKGS}\"' and re-run fx bazel2gn.",
-                    )
+                    # confidentiality_check reports internal vendor subpaths
+                    # (confidentiality_violation); skip the narrowing checks.
                     continue
 
                 if preserved_gn_vis and val in preserved_gn_vis:
