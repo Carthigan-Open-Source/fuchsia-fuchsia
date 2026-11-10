@@ -74,7 +74,7 @@ fn security_requirements_from_str(s: &str) -> Result<Option<SecurityRequirements
 
 /// Listen on the control event channel for new events.
 async fn connection_receiver(
-    mut connection_requests: ConnectionReceiverRequestStream,
+    mut connection_requests: ConnectionReceiver2RequestStream,
     end_ad_receiver: oneshot::Receiver<()>,
     state: Arc<Mutex<ProfileState>>,
     service_id: u32,
@@ -89,9 +89,11 @@ async fn connection_receiver(
                 Ok(None) => return Err(anyhow!("{} channel closed", tag)),
                 Ok(Some(event)) => event,
             };
-            let ConnectionReceiverRequest::Connected { channel, .. } = event else {
-                    return Err(anyhow!("ConnectionReceiverRequest: unknown method"));
+            let ConnectionReceiver2Request::Connected { payload, responder } = event else {
+                return Err(anyhow!("ConnectionReceiver2Request: unknown method"));
             };
+            let _ = responder.send();
+            let channel = payload.channel.ok_or_else(|| anyhow!("{}: missing channel", tag))?;
             let socket = channel.socket.ok_or_else(|| anyhow!("{}: missing socket", tag))?;
             let mode = channel.channel_mode.ok_or_else(|| anyhow!("{}: missing channel mode", tag))?;
             let max_tx_sdu_size = channel.max_tx_sdu_size.ok_or_else(|| anyhow!("{}: missing max tx sdu", tag))?;
@@ -153,7 +155,7 @@ async fn advertise(
         .advertise(ProfileAdvertiseRequest {
             services: Some(svc_defs),
             parameters: Some(params),
-            receiver: Some(connect_client),
+            connection_receiver: Some(connect_client),
             ..Default::default()
         })
         .check()?;
