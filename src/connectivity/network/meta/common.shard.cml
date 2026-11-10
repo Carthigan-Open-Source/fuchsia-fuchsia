@@ -65,6 +65,16 @@
             availability: "optional",
         },
         {
+            // netcfg configurations only used in tests.
+            config: [
+                "fuchsia.netcfg.ConfigData",
+                "fuchsia.netcfg.MinSeverity",
+            ],
+            from: "void",
+            to: "#netcfg",
+            availability: "optional",
+        },
+        {
             protocol: [ "fuchsia.scheduler.RoleManager" ],
             from: "parent",
             to: [ "#dns-resolver" ],

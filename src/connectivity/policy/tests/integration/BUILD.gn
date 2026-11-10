@@ -42,11 +42,6 @@ package_deps_for_tests = [
   # the DNS resolver under test uses the fake clock.
   "//src/lib/fake-clock/svc",
 
-  # netcfg integration with netstack is tested.
-  ":netcfg-netemul-configs",
-  "//src/connectivity/policy/netcfg:component",
-  "//src/connectivity/policy/netcfg/integration/fake-netcfg:component",
-
   # netcfg integration with socket-proxy is tested.
   "//src/connectivity/policy/socket-proxy:component",
 
@@ -70,6 +65,10 @@ subpackages_for_tests = [
   # Netstack3 is under test.
   "//src/connectivity/network/netstack3:package-debug",
   "//src/connectivity/network/netstack3:package-for-tests",
+
+  # netcfg integration with netstack is tested.
+  "//src/connectivity/policy/netcfg:package-for-tests",
+  "//src/connectivity/policy/netcfg/integration/fake-netcfg:package",
 ]
 
 fuchsia_test_package("policy-integration-tests") {
@@ -184,6 +183,7 @@ foreach(test, tests_with_err_logs) {
 # network/tests/integration/common/src/realms.rs with an enum type.
 resource("netcfg-netemul-configs") {
   testonly = true
+  visibility = [ "//src/connectivity/policy/netcfg:*" ]
 
   sources = [
     "management/config/all_delegated.json",

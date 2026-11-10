@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::num::NonZeroU64;
 use std::pin::{Pin, pin};
-use std::str::FromStr;
 use std::{fs, io, path};
 
 use fidl::endpoints::{ProtocolMarker, RequestStream as _, Responder as _};
@@ -190,46 +189,6 @@ pub(crate) struct DnsServerUpdate {
 /// are started or stopped.
 type DnsServerWatchers<'a> =
     async_utils::stream::StreamMap<DnsServersUpdateSource, BoxStream<'a, DnsServerUpdate>>;
-
-/// Defines log levels.
-#[derive(Debug, Copy, Clone)]
-pub struct LogLevel(diagnostics_log::Severity);
-
-impl Default for LogLevel {
-    fn default() -> Self {
-        Self(diagnostics_log::Severity::Info)
-    }
-}
-
-impl FromStr for LogLevel {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, anyhow::Error> {
-        match s.to_uppercase().as_str() {
-            "TRACE" => Ok(Self(diagnostics_log::Severity::Trace)),
-            "DEBUG" => Ok(Self(diagnostics_log::Severity::Debug)),
-            "INFO" => Ok(Self(diagnostics_log::Severity::Info)),
-            "WARN" => Ok(Self(diagnostics_log::Severity::Warn)),
-            "ERROR" => Ok(Self(diagnostics_log::Severity::Error)),
-            "FATAL" => Ok(Self(diagnostics_log::Severity::Fatal)),
-            _ => Err(anyhow::anyhow!("unrecognized log level = {}", s)),
-        }
-    }
-}
-
-/// Network Configuration tool.
-///
-/// Configures network components in response to events.
-#[derive(argh::FromArgs, Debug)]
-struct Opt {
-    /// minimum severity for logs
-    #[argh(option, default = "Default::default()")]
-    min_severity: LogLevel,
-
-    /// config file to use
-    #[argh(option, default = "\"/netcfg-config/netcfg_default.json5\".to_string()")]
-    config_data: String,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3671,14 +3630,16 @@ impl<'a> NetCfg<'a> {
 }
 
 pub async fn run() -> Result<(), anyhow::Error> {
-    let opt: Opt = argh::from_env();
-    let Opt { min_severity: LogLevel(min_severity), config_data } = &opt;
+    let structured_config = netcfg_structured_config::Config::take_from_startup_handle();
+    let netcfg_structured_config::Config { config_data, min_severity, redact_network_identifiers } =
+        &structured_config;
+    let min_severity: diagnostics_log::Severity = min_severity.parse()?;
 
     // Use the diagnostics_log library directly rather than e.g. the #[fuchsia::main] macro on
-    // the main function, so that we can specify the logging severity level at runtime based on a
-    // command line argument.
+    // the main function, so that we can specify the logging severity level at runtime based on
+    // structured config.
     diagnostics_log::initialize(
-        diagnostics_log::PublishOptions::default().minimum_severity(*min_severity),
+        diagnostics_log::PublishOptions::default().minimum_severity(min_severity),
     )?;
 
     // Enable redaction of MAC addresses in logs and Inspect before anything
@@ -3687,14 +3648,12 @@ pub async fn run() -> Result<(), anyhow::Error> {
     // starts so that the identifiers it logs are hashed rather than masked.
     // TODO(https://fxbug.dev/576752502): Initialize the redactor synchronously
     // once the salt is provided at startup.
-    let netcfg_structured_config::Config { redact_network_identifiers } =
-        netcfg_structured_config::Config::take_from_startup_handle();
-    if redact_network_identifiers {
+    if *redact_network_identifiers {
         redactor_client::enable().await;
     }
 
     info!("starting");
-    debug!("starting with options = {:?}", opt);
+    debug!("starting with structured_config = {structured_config:?}");
 
     let Config {
         dns_config: DnsConfig { servers },

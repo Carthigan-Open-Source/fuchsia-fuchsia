@@ -60,7 +60,6 @@ rustc_library("lib") {
     "//src/lib/network/fidl_fuchsia_net_routes_ext",
     "//src/lib/windowed-stats",
     "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:argh",
     "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:derivative",
     "//third_party/rust_crates:either",
@@ -121,22 +120,34 @@ rustc_binary("bin") {
 fuchsia_component_manifest("manifest") {
   component_name = "netcfg"
   manifest = "meta/netcfg.cml"
+  visibility = [ ":*" ]
 }
 
 fuchsia_structured_config_rust_lib("netcfg-structured-config") {
   name = "netcfg_structured_config"
   cm_label = ":manifest"
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("component") {
   cm_label = ":manifest"
   deps = [ ":bin" ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_package("package") {
   package_name = "netcfg"
   deps = [ ":component" ]
   visibility = [ "//bundles/assembly/*" ]
+}
+
+fuchsia_package("package-for-tests") {
+  testonly = true
+  package_name = "netcfg"
+  deps = [
+    ":component",
+    "//src/connectivity/policy/tests/integration:netcfg-netemul-configs",
+  ]
 }
 
 fuchsia_unittest_package("netcfg-tests") {

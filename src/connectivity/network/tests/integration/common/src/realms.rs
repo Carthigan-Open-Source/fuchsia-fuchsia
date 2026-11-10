@@ -208,9 +208,9 @@ pub mod constants {
     }
     pub mod netcfg {
         pub const COMPONENT_NAME: &str = "netcfg";
-        pub const COMPONENT_URL: &str = "#meta/netcfg.cm";
+        pub const COMPONENT_URL: &str = "netcfg#meta/netcfg.cm";
         pub mod fake {
-            pub const COMPONENT_URL: &str = "#meta/fake_netcfg.cm";
+            pub const COMPONENT_URL: &str = "fake-netcfg#meta/fake_netcfg.cm";
         }
         // These capability names and filepaths should match the devfs capabilities used by netcfg
         // in its component manifest, i.e. netcfg.cml.
@@ -342,12 +342,16 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                     source: Some(fnetemul::ChildSource::Component(
                         constants::netcfg::COMPONENT_URL.to_string(),
                     )),
-                    program_args: Some(
-                        ["--min-severity", "DEBUG", "--config-data", config.as_str()]
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                    ),
+                    config_values: Some(vec![
+                        fnetemul::ChildConfigValue {
+                            capability: "fuchsia.netcfg.MinSeverity".to_string(),
+                            value: cm_rust::ConfigValue::from("DEBUG").native_into_fidl(),
+                        },
+                        fnetemul::ChildConfigValue {
+                            capability: "fuchsia.netcfg.ConfigData".to_string(),
+                            value: cm_rust::ConfigValue::from(config.as_str()).native_into_fidl(),
+                        },
+                    ]),
                     exposes: Some(
                         [
                             fnet_dhcpv6::PrefixProviderMarker::PROTOCOL_NAME,

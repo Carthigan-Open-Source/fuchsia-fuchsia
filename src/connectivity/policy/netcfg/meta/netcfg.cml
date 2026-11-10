@@ -82,6 +82,22 @@
             from: "parent/diagnostics",
             availability: "optional",
         },
+        {
+            config: "fuchsia.netcfg.ConfigData",
+            key: "config_data",
+            type: "string",
+            max_size: 100,
+            availability: "optional",
+            default: "/netcfg-config/netcfg_default.json5",
+        },
+        {
+            config: "fuchsia.netcfg.MinSeverity",
+            key: "min_severity",
+            type: "string",
+            max_size: 10,
+            availability: "optional",
+            default: "INFO",
+        },
     ],
     expose: [
         {

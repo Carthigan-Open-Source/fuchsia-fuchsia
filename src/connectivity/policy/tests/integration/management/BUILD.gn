@@ -36,7 +36,6 @@ rustc_test("management") {
     "//src/connectivity/network/tests/integration/common:netstack_testing_common",
     "//src/connectivity/network/tests/integration/macros:netstack_testing_macros",
     "//src/connectivity/policy/lib/properties",
-    "//src/connectivity/policy/tests/integration:netcfg-netemul-configs",
     "//src/connectivity/policy/tests/integration/common:policy_testing_common",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
