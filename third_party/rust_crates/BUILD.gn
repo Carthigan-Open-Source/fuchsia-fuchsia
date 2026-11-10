@@ -15119,19 +15119,19 @@ rustc_macro("openssl-macros-v0_1_1") {
   applicable_licenses = [ ":openssl-macros-v0_1_1.license" ]
 }
 
-license("openssl-probe-v0_2_1.license") {
+license("openssl-probe-v0_2_2.license") {
   public_package_name = "openssl_probe"
   license_files = [
-    "//third_party/rust_crates/vendor/openssl-probe-0.2.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/openssl-probe-0.2.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/openssl-probe-0.2.2/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/openssl-probe-0.2.2/LICENSE-MIT",
   ]
 }
 
-rustc_library("openssl-probe-v0_2_1") {
+rustc_library("openssl-probe-v0_2_2") {
   crate_name = "openssl_probe"
   source_root =
-      "//third_party/rust_crates/vendor/openssl-probe-0.2.1/src/lib.rs"
-  output_name = "openssl_probe-ec997f3e6ed8618a"
+      "//third_party/rust_crates/vendor/openssl-probe-0.2.2/src/lib.rs"
+  output_name = "openssl_probe-9bc3f8e31ba0f673"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -15143,13 +15143,13 @@ rustc_library("openssl-probe-v0_2_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=ec997f3e6ed8618a",
-    "-Cextra-filename=-ec997f3e6ed8618a",
+    "-Cmetadata=9bc3f8e31ba0f673",
+    "-Cextra-filename=-9bc3f8e31ba0f673",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":openssl-probe-v0_2_1.license" ]
+  applicable_licenses = [ ":openssl-probe-v0_2_2.license" ]
 }
 
 license("openssl-sys-v0_9_117.license") {
@@ -19379,7 +19379,7 @@ rustc_library("rustls-native-certs-v0_8_5") {
   deps = []
   deps += [ ":rustls-pki-types-v1_15_1" ]
   if (true && !(current_os == "mac")) {
-    deps += [ ":openssl-probe-v0_2_1" ]
+    deps += [ ":openssl-probe-v0_2_2" ]
   }
   if (current_os == "mac") {
     deps += [ ":security-framework-v3_7_0" ]
