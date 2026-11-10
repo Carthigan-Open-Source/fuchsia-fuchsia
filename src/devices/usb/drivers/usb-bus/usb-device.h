@@ -5,6 +5,7 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_BUS_USB_DEVICE_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_BUS_USB_DEVICE_H_
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.device/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
@@ -13,14 +14,22 @@
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hub/cpp/banjo.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/async/cpp/wait.h>
+#include <lib/driver/compat/cpp/banjo_server.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/devfs/cpp/connector.h>
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
+#include <lib/fdf/cpp/dispatcher.h>
+#include <lib/fit/function.h>
 #include <lib/sync/completion.h>
-#include <threads.h>
 
+#include <memory>
 #include <optional>
+#include <string>
 
-#include <ddktl/device.h>
 #include <fbl/array.h>
+#include <fbl/macros.h>
 #include <fbl/mutex.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
@@ -40,15 +49,20 @@ class UsbWaiterInterface : public fbl::RefCounted<UsbWaiterInterface> {
   virtual ~UsbWaiterInterface() = default;
 };
 
-class UsbDevice;
-using UsbDeviceType = ddk::Device<UsbDevice, ddk::GetProtocolable,
-                                  ddk::Messageable<fuchsia_hardware_usb_device::Device>::Mixin>;
-
-class UsbDevice : public UsbDeviceType,
-                  public ddk::UsbProtocol<UsbDevice, ddk::base_protocol>,
+// This class represents a USB device attached to the bus. It is published as a child node of the
+// bus and serves the Banjo usb and usb-bus protocols (through compat), the fuchsia.hardware.usb/Usb
+// FIDL protocol and, through devfs, the fuchsia.hardware.usb.device/Device FIDL protocol.
+//
+// Instances are owned by UsbBus. All lifecycle methods (Init, AddChild, AsyncRemove, the
+// destructor and the node removal notification) run on the bus's driver dispatcher. The Banjo
+// protocol methods are called directly on the threads of the bound (colocated) child driver.
+class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
                   public ddk::UsbBusProtocol<UsbDevice>,
-                  public fbl::RefCounted<UsbDevice> {
+                  public fbl::RefCounted<UsbDevice>,
+                  public fidl::WireServer<fuchsia_hardware_usb_device::Device> {
  public:
+  // Serves the fuchsia.hardware.usb/Usb protocol. This is a separate class because some of its
+  // methods have the same names as those of fuchsia.hardware.usb.device/Device.
   class UsbProtocolServer : public fidl::Server<fuchsia_hardware_usb::Usb> {
    public:
     explicit UsbProtocolServer(UsbDevice* owner) : owner_(owner) {}
@@ -87,30 +101,43 @@ class UsbDevice : public UsbDeviceType,
     fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> bindings_;
   };
 
-  UsbDevice(zx_device_t* parent, const ddk::UsbHciProtocolClient& hci,
+  // Called on the driver dispatcher once the device's child node has been removed.
+  using RemovedCallback = fit::callback<void(UsbDevice*)>;
+
+  UsbDevice(const ddk::UsbHciProtocolClient& hci,
             fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new, uint32_t device_id,
             uint32_t hub_id, usb_speed_t speed, fbl::RefPtr<UsbWaiterInterface> waiter,
             async_dispatcher_t* dispatcher)
-      : UsbDeviceType(parent),
-        device_id_(device_id),
+      : device_id_(device_id),
         hub_id_(hub_id),
         speed_(speed),
         hci_(hci),
         waiter_(waiter),
         usb_server_(this),
-        outgoing_(dispatcher) {
+        dispatcher_(dispatcher) {
     ZX_ASSERT(hci_new.is_valid());
     hci_new_.Bind(std::move(hci_new));
   }
+  ~UsbDevice() override;
 
-  static zx_status_t Create(zx_device_t* parent, const ddk::UsbHciProtocolClient& hci,
-                            fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new,
-                            uint32_t device_id, uint32_t hub_id, usb_speed_t speed,
-                            async_dispatcher_t* dispatcher, fbl::RefPtr<UsbDevice>* out_device);
+  // Creates and initializes a device. The caller must then publish it with AddChild().
+  static zx::result<fbl::RefPtr<UsbDevice>> Create(
+      const ddk::UsbHciProtocolClient& hci,
+      fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new, uint32_t device_id,
+      uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher);
 
-  // Device protocol implementation.
-  zx_status_t DdkGetProtocol(uint32_t proto_id, void* out);
-  void DdkRelease();
+  // Reads the device's descriptors, selects its configuration and creates the callback dispatcher.
+  zx_status_t Init();
+
+  // Serves this device's protocols in |outgoing| and adds a child node for it to |parent|.
+  // |on_removed| is called once the node has been removed.
+  zx_status_t AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework::Node> parent,
+                       const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
+                       RemovedCallback on_removed);
+
+  // Asynchronously removes the child node. Once the node is gone, the callback passed to
+  // AddChild() is called.
+  void AsyncRemove();
 
   // USB protocol implementation.
   zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
@@ -214,7 +241,6 @@ class UsbDevice : public UsbDeviceType,
 
   inline uint32_t GetHubId() const { return hub_id_; }
   inline usb_speed_t GetSpeed() const { return speed_; }
-  zx_status_t Init(async_dispatcher_t* dispatcher);
 
   uint32_t device_id() const { return device_id_; }
 
@@ -224,6 +250,8 @@ class UsbDevice : public UsbDeviceType,
   }
 
  private:
+  friend class DeviceTest;
+
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbDevice);
 
   struct RequestData {
@@ -244,11 +272,14 @@ class UsbDevice : public UsbDeviceType,
     fbl::Mutex lock;
   };
 
-  int CallbackThread();
-  void StartCallbackThread();
-  void StopCallbackThread();
+  zx_status_t StartCallbackDispatcher();
+  void StopCallbackDispatcher();
+
+  // Calls the client's completion callback for every request in |completed_reqs_|.
+  void CompleteQueuedRequests();
 
   Endpoint* GetEndpoint(uint8_t ep_address);
+
   // Updates the endpoint state with the completed request.
   // As erroneous requests may complete out of order, the request queued prior to it will also
   // get a callback. If that prior request has also already completed,
@@ -264,8 +295,19 @@ class UsbDevice : public UsbDeviceType,
                       void* out_read_buffer, size_t read_size, size_t* out_read_actual);
   const usb_configuration_descriptor_t* GetConfigDesc(uint8_t config);
 
+  // Serves the fuchsia.hardware.usb.device/Device protocol to a devfs client.
+  void ServeDevfs(fidl::ServerEnd<fuchsia_hardware_usb_device::Device> server);
+
+  // Stops serving this device's protocols from the outgoing directory.
+  void StopServing();
+
+  // Called when |controller_| is closed by the driver framework.
+  void OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
+                          const zx_packet_signal_t* signal);
+
   // ID assigned by host controller driver.
   const uint32_t device_id_;
+
   // device_id of the hub we are attached to (or zero for root hub).
   const uint32_t hub_id_;
   const usb_speed_t speed_;
@@ -286,18 +328,25 @@ class UsbDevice : public UsbDeviceType,
   std::optional<usb_langid_desc_t> lang_ids_ __TA_GUARDED(state_lock_);
 
   bool resetting_ __TA_GUARDED(state_lock_) = false;
+
   // mutex that protects the resetting state member
   fbl::Mutex state_lock_;
 
   Endpoint eps_[USB_MAX_EPS];
 
-  // thread for calling client's usb request complete callback
-  thrd_t callback_thread_ = 0;
-  bool callback_thread_stop_ __TA_GUARDED(callback_lock_) = false;
-  // completion used for signalling callback_thread
-  sync_completion_t callback_thread_completion_;
+  // Dispatcher for calling the client's usb request complete callback. Created by Init().
+  fdf::SynchronizedDispatcher callback_dispatcher_;
+
+  // Signaled once |callback_dispatcher_| has completed shutting down.
+  sync_completion_t callback_dispatcher_shutdown_;
+
+  // Whether a task to drain |completed_reqs_| has been posted to |callback_dispatcher_| and has
+  // not yet started running.
+  bool callback_task_pending_ __TA_GUARDED(callback_lock_) = false;
+
   // list of requests that need to have client's completion callback called
   UnownedRequestQueue completed_reqs_ __TA_GUARDED(callback_lock_);
+
   // mutex that protects the callback_* members above
   fbl::Mutex callback_lock_;
 
@@ -309,7 +358,27 @@ class UsbDevice : public UsbDeviceType,
   fbl::RefPtr<UsbWaiterInterface> waiter_;
 
   UsbProtocolServer usb_server_;
-  component::OutgoingDirectory outgoing_;
+  async_dispatcher_t* const dispatcher_;
+  fidl::ServerBindingGroup<fuchsia_hardware_usb_device::Device> device_bindings_;
+
+  // Banjo protocols served to the child driver through |compat_server_|.
+  compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
+  compat::BanjoServer usb_bus_banjo_server_{ZX_PROTOCOL_USB_BUS, this, &usb_bus_protocol_ops_};
+  std::optional<compat::DeviceServer> compat_server_;
+
+  driver_devfs::Connector<fuchsia_hardware_usb_device::Device> devfs_connector_{
+      fit::bind_member<&UsbDevice::ServeDevfs>(this)};
+
+  // Set by AddChild().
+  std::string name_;
+  std::shared_ptr<fdf::OutgoingDirectory> outgoing_;
+  RemovedCallback on_removed_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> controller_;
+
+  // Signaled when the node controller channel is closed, which means the child node was removed.
+  // Declared after |controller_| so the wait is cancelled before the channel is closed.
+  async::WaitMethod<UsbDevice, &UsbDevice::OnControllerClosed> controller_wait_{this};
+  bool node_removed_ = false;
 };
 
 }  // namespace usb_bus

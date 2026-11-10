@@ -70,7 +70,7 @@ zx::result<std::unique_ptr<UsbVirtualHost>> UsbVirtualBus::CreateHost() {
       fdf::error("Failed to add child: {}", result);
       return result.take_error();
     }
-    child->controller().Bind(std::move(*result));
+    child->controller().Bind(std::move(*result), dispatcher(), child.get());
   }
   return zx::ok(std::move(child));
 }
@@ -105,24 +105,33 @@ zx::result<std::unique_ptr<UsbVirtualDevice>> UsbVirtualBus::CreateDevice() {
       fdf::error("Failed to add child: {}", result);
       return result.take_error();
     }
-    child->controller().Bind(std::move(*result));
+    child->controller().Bind(std::move(*result), dispatcher(), child.get());
   }
   return zx::ok(std::move(child));
 }
 
 template <typename T>
-zx::result<> UsbVirtualBus::RemoveChild(std::unique_ptr<T>& child) {
+zx::result<> UsbVirtualBus::RemoveChild() {
+  auto& child = get<T>();
   if (!child) {
     return zx::ok();
   }
 
-  if (child->controller()) {
-    auto result = child->controller()->Remove();
-    if (!result.ok()) {
-      fdf::error("Failed to remove child: {}", result.FormatDescription().c_str());
-      return zx::error(result.status());
+  if (!child->controller().is_valid()) {
+    FinishRemove<T>();
+    return zx::ok();
+  }
+
+  fidl::OneWayStatus result = child->controller()->Remove();
+  if (!result.ok()) {
+    // If |Remove()| failed with a transport error, |SendOneWay| may have already invoked
+    // |on_fidl_error| -> |FinishRemove<T>()| synchronously, resetting |child|. Clean up |child|
+    // explicitly if it is still alive so |Disable()| never hangs waiting for |on_fidl_error|.
+    if (child) {
+      FinishRemove<T>();
     }
-    removed_ = true;
+    fdf::error("Failed to remove child: {}", result.FormatDescription().c_str());
+    return zx::error(result.status());
   }
   return zx::ok();
 }
@@ -510,6 +519,10 @@ zx::result<> UsbVirtualBus::SetDciInterface(fidl::ClientEnd<fdci::UsbDciInterfac
 }
 
 void UsbVirtualBus::Enable(EnableCompleter::Sync& completer) {
+  if (!disable_callbacks_.empty()) {
+    completer.Reply(ZX_ERR_BAD_STATE);
+    return;
+  }
   if (host_ == nullptr) {
     zx::result result = CreateHost();
     if (result.is_error()) {
@@ -589,39 +602,48 @@ void UsbVirtualBus::Disable(fit::callback<void(zx_status_t)> callback) {
     }
     hci_intf_ = {};
     dci_intf_ = {};
-    zx_status_t final_status = status;
+    disable_status_ = status;
 
-    if (host_) {
-      zx::result host_result = RemoveChild(host_);
-      if (host_result.is_error()) {
-        fdf::error("Failed to remove host {}", host_result.status_string());
-        if (final_status == ZX_OK) {
-          final_status = host_result.error_value();
-        }
+    zx::result host_result = RemoveChild<UsbVirtualHost>();
+    if (host_result.is_error()) {
+      fdf::error("Failed to remove host {}", host_result.status_string());
+      if (disable_status_ == ZX_OK) {
+        disable_status_ = host_result.error_value();
       }
-      host_ = nullptr;
     }
 
-    if (device_) {
-      zx::result device_result = RemoveChild(device_);
-      if (device_result.is_error()) {
-        fdf::error("Failed to remove device {}", device_result.status_string());
-        if (final_status == ZX_OK) {
-          final_status = device_result.error_value();
-        }
+    zx::result device_result = RemoveChild<UsbVirtualDevice>();
+    if (device_result.is_error()) {
+      fdf::error("Failed to remove device {}", device_result.status_string());
+      if (disable_status_ == ZX_OK) {
+        disable_status_ = device_result.error_value();
       }
-      device_ = nullptr;
     }
 
-    auto callbacks = std::move(disable_callbacks_);
-    for (auto& cb : callbacks) {
-      cb(final_status);
-    }
+    // Defer destroying |host_| and |device_| (and completing |disable_callbacks_|) until their
+    // NodeController channels close in FinishRemove(), ensuring bound child drivers (e.g. usb-bus)
+    // have finished Stop() before the Banjo/FIDL servers they reference are freed.
+    removing_children_ = true;
+    MaybeCompleteDisable();
   });
 }
 
+void UsbVirtualBus::MaybeCompleteDisable() {
+  if (!removing_children_ || host_ || device_) {
+    return;
+  }
+  removing_children_ = false;
+  zx_status_t status = disable_status_;
+  disable_status_ = ZX_OK;
+  auto callbacks = std::move(disable_callbacks_);
+  for (auto& cb : callbacks) {
+    cb(status);
+  }
+}
+
 void UsbVirtualBus::Connect(ConnectCompleter::Sync& completer) {
-  if (!host_ || !device_ || connected_ == ConnectedState::kDisconnecting) {
+  if (!host_ || !device_ || !disable_callbacks_.empty() ||
+      connected_ == ConnectedState::kDisconnecting) {
     completer.Reply(ZX_ERR_BAD_STATE);
     return;
   }
@@ -631,7 +653,8 @@ void UsbVirtualBus::Connect(ConnectCompleter::Sync& completer) {
 }
 
 void UsbVirtualBus::Disconnect(DisconnectCompleter::Sync& completer) {
-  if (!host_ || !device_ || connected_ == ConnectedState::kConnecting) {
+  if (!host_ || !device_ || !disable_callbacks_.empty() ||
+      connected_ == ConnectedState::kConnecting) {
     completer.Reply(ZX_ERR_BAD_STATE);
     return;
   }

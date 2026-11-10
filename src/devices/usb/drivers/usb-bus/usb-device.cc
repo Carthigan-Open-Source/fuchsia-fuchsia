@@ -9,18 +9,18 @@
 #include <fuchsia/hardware/usb/bus/c/banjo.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <lib/async/cpp/task.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/metadata.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/zx/time.h>
+#include <stdio.h>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
-#include <ddktl/fidl.h>
+#include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
 #include <usb/usb.h>
 
-#include "src/devices/usb/drivers/usb-bus/usb-bus.h"
 #include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -55,65 +55,56 @@ static const UsbConfigOverride config_overrides[] = {
     {0, 0, 0},
 };
 
-// This thread is for calling the usb request completion callback for requests received from our
-// client. We do this on a separate thread because it is unsafe to call out on our own completion
-// callback, which is called on the main thread of the USB HCI driver.
-int UsbDevice::CallbackThread() {
-  bool done = false;
-
-  while (!done) {
-    UnownedRequestQueue temp_queue;
-
-    // Wait for new usb requests to complete or for signal to exit this thread.
-    sync_completion_wait(&callback_thread_completion_, ZX_TIME_INFINITE);
-    sync_completion_reset(&callback_thread_completion_);
-
-    {
-      fbl::AutoLock lock(&callback_lock_);
-
-      done = callback_thread_stop_;
-
-      // Copy completed requests to a temp list so we can process them outside of our lock.
-      temp_queue = std::move(completed_reqs_);
-    }
-
-    // Call completion callbacks outside of the lock.
-    for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
-      if (req->operation()->reset) {
-        req->Complete(hci_.ResetEndpoint(device_id_, req->operation()->reset_address), 0,
-                      req->private_storage()->silent_completions_count);
-        continue;
-      }
-      const auto& response = req->request()->response;
-      req->Complete(response.status, response.actual,
-                    req->private_storage()->silent_completions_count);
-    }
-  }
-
-  return 0;
-}
-
-void UsbDevice::StartCallbackThread() {
-  // TODO(voydanoff) Once we have a way of knowing when a driver has bound to us, move the thread
-  // start there so we don't have to start a thread unless we know we will need it.
-  thrd_create_with_name(
-      &callback_thread_,
-      [](void* arg) -> int { return static_cast<UsbDevice*>(arg)->CallbackThread(); }, this,
-      "usb-device-callback-thread");
-}
-
-void UsbDevice::StopCallbackThread() {
-  bool was_thread_stopped;
+// Requests from our client are completed on |callback_dispatcher_|. We do this on a separate
+// dispatcher because it is unsafe to call out on our own completion callback, which is called on
+// the main thread of the USB HCI driver.
+void UsbDevice::CompleteQueuedRequests() {
+  UnownedRequestQueue temp_queue;
   {
     fbl::AutoLock lock(&callback_lock_);
-    was_thread_stopped = callback_thread_stop_;
-    callback_thread_stop_ = true;
+    // Copy completed requests to a temp list so we can process them outside of our lock.
+    temp_queue = std::move(completed_reqs_);
   }
 
-  sync_completion_signal(&callback_thread_completion_);
-  if (!was_thread_stopped) {
-    thrd_join(callback_thread_, nullptr);
+  // Call completion callbacks outside of the lock.
+  for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
+    if (req->operation()->reset) {
+      req->Complete(hci_.ResetEndpoint(device_id_, req->operation()->reset_address), 0,
+                    req->private_storage()->silent_completions_count);
+      continue;
+    }
+    const auto& response = req->request()->response;
+    req->Complete(response.status, response.actual,
+                  req->private_storage()->silent_completions_count);
   }
+}
+
+zx_status_t UsbDevice::StartCallbackDispatcher() {
+  // TODO(voydanoff) Once we have a way of knowing when a driver has bound to us, move the
+  // dispatcher creation there so we don't have to create one unless we know we will need it.
+  //
+  // Client completion callbacks may block, so allow sync calls.
+  zx::result dispatcher = fdf::SynchronizedDispatcher::Create(
+      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "usb-device-callback",
+      [this](fdf_dispatcher_t*) { sync_completion_signal(&callback_dispatcher_shutdown_); });
+  if (dispatcher.is_error()) {
+    fdf::error("Failed to create callback dispatcher: {}", dispatcher);
+    return dispatcher.status_value();
+  }
+  callback_dispatcher_ = std::move(*dispatcher);
+  return ZX_OK;
+}
+
+void UsbDevice::StopCallbackDispatcher() {
+  if (callback_dispatcher_.get() == nullptr) {
+    return;
+  }
+  callback_dispatcher_.ShutdownAsync();
+  sync_completion_wait(&callback_dispatcher_shutdown_, ZX_TIME_INFINITE);
+  callback_dispatcher_.reset();
+
+  // Complete any requests whose drain task was cancelled by the shutdown.
+  CompleteQueuedRequests();
 }
 
 UsbDevice::Endpoint* UsbDevice::GetEndpoint(uint8_t ep_address) {
@@ -135,8 +126,8 @@ bool UsbDevice::UpdateEndpoint(Endpoint* ep, usb_request_t* completed_req) {
 
   std::optional<size_t> completed_req_idx = ep->pending_reqs.find(&unowned);
   if (!completed_req_idx.has_value()) {
-    zxlogf(ERROR, "could not find completed req %p in pending list of endpoint: 0x%x",
-           unowned.request(), completed_req->header.ep_address);
+    fdf::error("could not find completed req {} in pending list of endpoint: {:#x}",
+               static_cast<void*>(unowned.request()), completed_req->header.ep_address);
     // This should never happen, but we should probably still do a callback.
     return true;
   }
@@ -194,7 +185,7 @@ void UsbDevice::RequestComplete(usb_request_t* req) {
   }
   auto* ep = GetEndpoint(req->header.ep_address);
   if (!ep) {
-    zxlogf(ERROR, "could not find endpoint with address 0x%x", req->header.ep_address);
+    fdf::error("could not find endpoint with address {:#x}", req->header.ep_address);
     // This should never happen, but we should probably still do a callback.
     QueueCallback(req);
     return;
@@ -207,13 +198,30 @@ void UsbDevice::RequestComplete(usb_request_t* req) {
 }
 
 void UsbDevice::QueueCallback(usb_request_t* req) {
+  bool post_task;
   {
     fbl::AutoLock lock(&callback_lock_);
 
-    // move original request to completed_reqs list so it can be completed on the callback_thread
+    // move original request to completed_reqs list so it can be completed on the
+    // callback_dispatcher
     completed_reqs_.push(UnownedRequest(req, parent_req_size_));
+    post_task = !callback_task_pending_;
+    callback_task_pending_ = true;
   }
-  sync_completion_signal(&callback_thread_completion_);
+  if (!post_task) {
+    return;
+  }
+  zx_status_t status = async::PostTask(callback_dispatcher_.async_dispatcher(), [this]() {
+    {
+      fbl::AutoLock lock(&callback_lock_);
+      callback_task_pending_ = false;
+    }
+    CompleteQueuedRequests();
+  });
+  if (status != ZX_OK) {
+    // The dispatcher is shutting down. StopCallbackDispatcher() completes the queued requests.
+    fdf::warn("Failed to post callback task: {}", zx_status_get_string(status));
+  }
 }
 
 void UsbDevice::SetHubInterface(const usb_hub_interface_protocol_t* hub_intf) {
@@ -234,32 +242,6 @@ const usb_configuration_descriptor_t* UsbDevice::GetConfigDesc(uint8_t config) {
   return nullptr;
 }
 
-zx_status_t UsbDevice::DdkGetProtocol(uint32_t proto_id, void* protocol) {
-  zx_status_t status;
-
-  switch (proto_id) {
-    case ZX_PROTOCOL_USB: {
-      auto* usb_proto = static_cast<usb_protocol_t*>(protocol);
-      usb_proto->ctx = this;
-      usb_proto->ops = &usb_protocol_ops_;
-      status = ZX_OK;
-      break;
-    }
-    case ZX_PROTOCOL_USB_BUS: {
-      auto* bus_proto = static_cast<usb_bus_protocol_t*>(protocol);
-      bus_proto->ctx = this;
-      bus_proto->ops = &usb_bus_protocol_ops_;
-      status = ZX_OK;
-      break;
-    }
-    default:
-      status = ZX_ERR_NOT_SUPPORTED;
-      break;
-  }
-
-  return status;
-}
-
 zx_status_t UsbDevice::UsbBusConfigureHub(usb_speed_t speed, const usb_hub_descriptor_t* desc,
                                           bool multi_tt) {
   return hci_.ConfigureHub(device_id_, speed, desc, multi_tt);
@@ -278,11 +260,154 @@ zx_status_t UsbDevice::UsbBusSetHubInterface(const usb_hub_interface_protocol_t*
   return ZX_OK;
 }
 
-void UsbDevice::DdkRelease() {
-  StopCallbackThread();
+UsbDevice::~UsbDevice() {
+  if (controller_.is_valid() && !node_removed_) {
+    fidl::OneWayStatus result = fidl::WireCall(controller_)->Remove();
+    if (!result.ok()) {
+      fdf::debug("Failed to remove node {}: {}", name_, result.FormatDescription());
+    }
+  }
+  StopServing();
+  StopCallbackDispatcher();
+}
 
-  if (Release()) {
-    delete this;
+void UsbDevice::StopServing() {
+  compat_server_.reset();
+  if (outgoing_ != nullptr) {
+    if (zx::result result = outgoing_->RemoveService<fuchsia_hardware_usb::UsbService>(name_);
+        result.is_error()) {
+      fdf::warn("Failed to remove UsbService instance {}: {}", name_, result);
+    }
+    outgoing_.reset();
+  }
+}
+
+void UsbDevice::ServeDevfs(fidl::ServerEnd<fuchsia_hardware_usb_device::Device> server) {
+  device_bindings_.AddBinding(dispatcher_, std::move(server), this, fidl::kIgnoreBindingClosure);
+}
+
+zx_status_t UsbDevice::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework::Node> parent,
+                                const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
+                                RemovedCallback on_removed) {
+  if (controller_.is_valid()) {
+    return ZX_ERR_ALREADY_BOUND;
+  }
+
+  char name[16];
+  snprintf(name, sizeof(name), "%03d", device_id_);
+  name_ = name;
+
+  // Serve the Banjo protocols that DFv1 returned from DdkGetProtocol(). Child drivers bind to us as
+  // ZX_PROTOCOL_USB_DEVICE, which also exposes the USB protocol.
+  compat::DeviceServer::BanjoConfig banjo_config{.default_proto_id = ZX_PROTOCOL_USB_DEVICE};
+  banjo_config.callbacks[ZX_PROTOCOL_USB_DEVICE] = usb_banjo_server_.callback();
+  banjo_config.callbacks[ZX_PROTOCOL_USB] = usb_banjo_server_.callback();
+  banjo_config.callbacks[ZX_PROTOCOL_USB_BUS] = usb_bus_banjo_server_.callback();
+  compat_server_.emplace();
+  compat_server_->Initialize(name_, std::nullopt, std::move(banjo_config));
+  if (zx_status_t status = compat_server_->Serve(dispatcher_, outgoing.get()); status != ZX_OK) {
+    fdf::error("Failed to serve compat device server: {}", zx_status_get_string(status));
+    return status;
+  }
+
+  zx::result result = outgoing->AddService<fuchsia_hardware_usb::UsbService>(
+      fuchsia_hardware_usb::UsbService::InstanceHandler({
+          .device = usb_server_.CreateHandler(dispatcher_),
+      }),
+      name_);
+  if (result.is_error()) {
+    fdf::error("Failed to add service: {}", result);
+    return result.status_value();
+  }
+  outgoing_ = outgoing;
+
+  zx::result connector = devfs_connector_.Bind(dispatcher_);
+  if (connector.is_error()) {
+    fdf::error("Failed to bind devfs connector: {}", connector);
+    return connector.status_value();
+  }
+
+  std::vector offers = compat_server_->CreateOffers2();
+  offers.push_back(fdf::MakeOffer2<fuchsia_hardware_usb::UsbService>(name_));
+
+  std::vector properties = {
+      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_DEVICE),
+      fdf::MakeProperty2(bind_fuchsia::USB_VID, static_cast<uint32_t>(device_desc_.id_vendor)),
+      fdf::MakeProperty2(bind_fuchsia::USB_PID, static_cast<uint32_t>(device_desc_.id_product)),
+      fdf::MakeProperty2(bind_fuchsia::USB_CLASS,
+                         static_cast<uint32_t>(device_desc_.b_device_class)),
+      fdf::MakeProperty2(bind_fuchsia::USB_SUBCLASS,
+                         static_cast<uint32_t>(device_desc_.b_device_sub_class)),
+      fdf::MakeProperty2(bind_fuchsia::USB_PROTOCOL,
+                         static_cast<uint32_t>(device_desc_.b_device_protocol)),
+  };
+
+  fuchsia_driver_framework::NodeAddArgs args{{
+      .name = name_,
+      .devfs_args = fuchsia_driver_framework::DevfsAddArgs{{
+          .connector = std::move(*connector),
+          .class_name = "usb-device",
+      }},
+      .offers2 = std::move(offers),
+      .bus_info = fuchsia_driver_framework::BusInfo{{
+          .bus = fuchsia_driver_framework::BusType::kUsb,
+          .address = fuchsia_driver_framework::DeviceAddress::WithIntValue(
+              static_cast<uint8_t>(device_id_)),
+          .address_stability =
+              fuchsia_driver_framework::DeviceAddressStability::kUnstableBetweenBoot,
+      }},
+      .properties2 = std::move(properties),
+  }};
+
+  auto [controller_client_end, controller_server_end] =
+      fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  fidl::Result add_child_result =
+      fidl::Call(parent)->AddChild({std::move(args), std::move(controller_server_end), {}});
+  if (add_child_result.is_error()) {
+    fdf::error("Failed to add child {}: {}", name_,
+               add_child_result.error_value().FormatDescription());
+    return add_child_result.error_value().is_framework_error()
+               ? add_child_result.error_value().framework_error().status()
+               : ZX_ERR_INTERNAL;
+  }
+
+  controller_ = std::move(controller_client_end);
+  on_removed_ = std::move(on_removed);
+  controller_wait_.set_object(controller_.channel().get());
+  controller_wait_.set_trigger(ZX_CHANNEL_PEER_CLOSED);
+  if (zx_status_t status = controller_wait_.Begin(dispatcher_); status != ZX_OK) {
+    fdf::error("Failed to wait on node controller for {}: {}", name_, zx_status_get_string(status));
+    // The destructor removes the node, since |controller_| is valid.
+    return status;
+  }
+  return ZX_OK;
+}
+
+void UsbDevice::AsyncRemove() {
+  if (!controller_.is_valid() || node_removed_) {
+    return;
+  }
+  fidl::OneWayStatus result = fidl::WireCall(controller_)->Remove();
+  if (!result.ok()) {
+    fdf::warn("Failed to remove node {}: {}", name_, result.FormatDescription());
+  }
+}
+
+void UsbDevice::OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                   zx_status_t status, const zx_packet_signal_t* signal) {
+  if (status != ZX_OK) {
+    // The wait was cancelled, e.g. because the dispatcher is shutting down.
+    return;
+  }
+  node_removed_ = true;
+  // Stop serving now so that a replacement device with the same name can be published from
+  // |on_removed_|.
+  StopServing();
+  // This may destroy |this|, so it must be the last thing done here. That is safe from within
+  // OnControllerClosed() because |controller_wait_| is no longer pending when its handler runs.
+  RemovedCallback on_removed = std::move(on_removed_);
+  if (on_removed) {
+    on_removed(this);
   }
 }
 
@@ -318,7 +443,7 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
     }
   }
   if (!req.has_value()) {
-    zxlogf(ERROR, "usb-bus: failed to allocate request for control transfer");
+    fdf::error("failed to allocate request for control transfer");
     return ZX_ERR_INTERNAL;
   }
   Request& req_ref = *req;
@@ -361,13 +486,13 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
       ZX_ASSERT(result == length);
       zx_status_t status = req_ref.CacheFlush(0, length);
       if (status != ZX_OK) {
-        zxlogf(ERROR, "usb-bus: CacheFlush failed: %s", zx_status_get_string(status));
+        fdf::error("CacheFlush failed: {}", zx_status_get_string(status));
         return status;
       }
     } else {
       zx_status_t status = req_ref.CacheFlushInvalidate(0, length);
       if (status != ZX_OK) {
-        zxlogf(ERROR, "usb-bus: CacheFlushInvalidate failed: %s", zx_status_get_string(status));
+        fdf::error("CacheFlushInvalidate failed: {}", zx_status_get_string(status));
         return status;
       }
     }
@@ -399,11 +524,11 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
   }
 
   if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_IO_INVALID) {
-    zxlogf(ERROR, "Control transfer failed with %s; resetting endpoint 0",
-           zx_status_get_string(status));
+    fdf::error("Control transfer failed with {}; resetting endpoint 0",
+               zx_status_get_string(status));
     zx_status_t reset_status = hci_.ResetEndpoint(device_id_, 0);
     if (reset_status != ZX_OK) {
-      zxlogf(ERROR, "Failed to reset endpoint 0: %s", zx_status_get_string(reset_status));
+      fdf::error("Failed to reset endpoint 0: {}", zx_status_get_string(reset_status));
     }
   }
   if (status == ZX_OK && !out) {
@@ -411,8 +536,7 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
     if (length > 0) {
       zx_status_t cache_status = req_ref.CacheFlushInvalidate(0, actual);
       if (cache_status != ZX_OK) {
-        zxlogf(ERROR, "usb-bus: CacheFlushInvalidate failed: %s",
-               zx_status_get_string(cache_status));
+        fdf::error("CacheFlushInvalidate failed: {}", zx_status_get_string(cache_status));
         return cache_status;
       }
       auto result = req_ref.CachedCopyFrom(out_read_buffer, actual, 0);
@@ -479,7 +603,7 @@ void UsbDevice::UsbRequestQueue(usb_request_t* req,
 
   auto* ep = GetEndpoint(req->header.ep_address);
   if (!ep) {
-    zxlogf(ERROR, "could not find endpoint with address 0x%x", req->header.ep_address);
+    fdf::error("could not find endpoint with address {:#x}", req->header.ep_address);
   }
 
   {
@@ -543,7 +667,7 @@ zx_status_t UsbDevice::UsbResetDevice() {
     fbl::AutoLock lock(&state_lock_);
 
     if (resetting_) {
-      zxlogf(ERROR, "%s: resetting_ already set", __func__);
+      fdf::error("{}: resetting_ already set", __func__);
       return ZX_ERR_BAD_STATE;
     }
     resetting_ = true;
@@ -625,17 +749,17 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
     auto result = GetDescriptor(fdescriptor::DescriptorType::kString, 0, 0, &id_desc,
                                 sizeof(id_desc), &actual);
     if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
-      zxlogf(WARNING,
-             "Failed to get string descriptor language list due to error %s. Resetting endpoint.",
-             zx_status_get_string(result));
+      fdf::warn(
+          "Failed to get string descriptor language list due to error {}. Resetting endpoint.",
+          zx_status_get_string(result));
       // some devices do not support fetching language list
       // in that case assume US English (0x0409)
       zx_status_t reset_result = hci_.ResetEndpoint(device_id_, 0);
       if (reset_result != ZX_OK) {
-        zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
+        fdf::error("failed to reset endpoint, err: {}", reset_result);
         return result;
       }
-      zxlogf(INFO, "Reset endpoint complete with status %s", zx_status_get_string(reset_result));
+      fdf::info("Reset endpoint complete with status {}", zx_status_get_string(reset_result));
       id_desc.b_length = 4;
       id_desc.w_lang_ids[0] = htole16(0x0409);
       actual = 4;
@@ -684,27 +808,26 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
   }
 
   usb_string_desc_t string_desc = {};
-  zxlogf(DEBUG, "Fetching string descriptor with lang_id %u", lang_id);
+  fdf::debug("Fetching string descriptor with lang_id {}", lang_id);
   size_t actual = 0;
   auto result = GetDescriptor(fdescriptor::DescriptorType::kString, desc_id, le16toh(lang_id),
                               &string_desc, sizeof(string_desc), &actual);
 
   if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
-    zxlogf(WARNING, "Fetching string descriptor failed with error %s",
-           zx_status_get_string(result));
+    fdf::warn("Fetching string descriptor failed with error {}", zx_status_get_string(result));
     zx_status_t reset_result = hci_.ResetEndpoint(device_id_, 0);
     if (reset_result != ZX_OK) {
-      zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
+      fdf::error("failed to reset endpoint, err: {}", reset_result);
       return result;
     }
     result = GetDescriptor(fdescriptor::DescriptorType::kString, desc_id, le16toh(lang_id),
                            &string_desc, sizeof(string_desc), &actual);
     if (result == ZX_ERR_IO_REFUSED || result == ZX_ERR_IO_INVALID) {
-      zxlogf(WARNING, "Fetching string descriptor after reset failed with error %s",
-             zx_status_get_string(result));
+      fdf::warn("Fetching string descriptor after reset failed with error {}",
+                zx_status_get_string(result));
       reset_result = hci_.ResetEndpoint(device_id_, 0);
       if (reset_result != ZX_OK) {
-        zxlogf(ERROR, "failed to reset endpoint, err: %d", reset_result);
+        fdf::error("failed to reset endpoint, err: {}", reset_result);
         return result;
       }
     }
@@ -732,7 +855,7 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
     *out_actual = utf8_actual;
 
     if (utf8_actual > buflen) {
-      zxlogf(ERROR, "insufficient space for UTF8 conversion");
+      fdf::error("insufficient space for UTF8 conversion");
       return ZX_ERR_BUFFER_TOO_SMALL;
     }
   }
@@ -745,37 +868,28 @@ zx_status_t UsbDevice::UsbCancelAll(uint8_t ep_address) {
   if (status != ZX_OK) {
     return status;
   }
-  // Stop the callback thread to prevent races.
-  StopCallbackThread();
   // Complete all outstanding requests (host controller should have invoked all of the callbacks
-  // at this layer in the stack.
-  UnownedRequestQueue temp_queue;
-  {
-    fbl::AutoLock lock(&callback_lock_);
-    // Copy completed requests to a temp list so we can process them outside of our lock.
-    temp_queue = std::move(completed_reqs_);
-  }
-  // Call completion callbacks outside of the lock.
-  for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
-    if (req->operation()->reset) {
-      req->Complete(hci_.ResetEndpoint(device_id_, req->operation()->reset_address), 0,
-                    req->private_storage()->silent_completions_count);
-      continue;
+  // at this layer in the stack) before returning. The drain runs on the callback dispatcher so
+  // that it is serialized with, and ordered after, any callbacks already in flight.
+  if (fdf::Dispatcher::GetCurrent()->get() == callback_dispatcher_.get()) {
+    CompleteQueuedRequests();
+  } else {
+    sync_completion_t done;
+    // |signal| runs whether the task runs or is cancelled by dispatcher shutdown.
+    status = async::PostTask(callback_dispatcher_.async_dispatcher(),
+                             [this, signal = fit::defer([&done]() {
+                                      sync_completion_signal(&done);
+                                    })]() { CompleteQueuedRequests(); });
+    if (status != ZX_OK) {
+      return status;
     }
-    const auto& response = req->request()->response;
-    req->Complete(response.status, response.actual,
-                  req->private_storage()->silent_completions_count);
+    sync_completion_wait(&done, ZX_TIME_INFINITE);
   }
 
   // TODO(jocelyndang): after cancelling, we should check if the ep pending_reqs has any items.
   // We may have to do callbacks now if the requests already completed before the cancel
   // occurred, but the client did not request any callbacks.
 
-  {
-    fbl::AutoLock lock(&callback_lock_);
-    callback_thread_stop_ = false;
-    StartCallbackThread();
-  }
   return ZX_OK;
 }
 
@@ -869,13 +983,12 @@ void UsbDevice::UsbProtocolServer::ConnectToEndpoint(ConnectToEndpointRequest& r
       owner_->hci_new_->ConnectToEndpoint(owner_->device_id_, request.ep_addr(),
                                           std::move(request.ep()));
   if (!result.ok()) {
-    zxlogf(ERROR, "Failed to call ConnectToEndpoint(): %s",
-           result.error().FormatDescription().c_str());
+    fdf::error("Failed to call ConnectToEndpoint(): {}", result.error().FormatDescription());
     completer.Reply(fit::as_error(result.status()));
     return;
   }
   if (result->is_error()) {
-    zxlogf(ERROR, "ConnectToEndpoint() error: %s", zx_status_get_string(result->error_value()));
+    fdf::error("ConnectToEndpoint() error: {}", zx_status_get_string(result->error_value()));
     completer.Reply(fit::as_error(result->error_value()));
     return;
   }
@@ -1089,45 +1202,37 @@ void UsbDevice::UsbProtocolServer::ControlTransfer(ControlTransferRequest& reque
 void UsbDevice::UsbProtocolServer::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(WARNING, "usb-bus: unknown fuchsia.hardware.usb/Usb method ordinal %lu",
-         metadata.method_ordinal);
+  fdf::warn("unknown fuchsia.hardware.usb/Usb method ordinal {}", metadata.method_ordinal);
 }
 
 zx_status_t UsbDevice::HubResetPort(uint32_t port) {
   if (!hub_intf_.is_valid()) {
-    zxlogf(ERROR, "hub interface not set in usb_bus_reset_hub_port");
+    fdf::error("hub interface not set in usb_bus_reset_hub_port");
     return ZX_ERR_BAD_STATE;
   }
   return hub_intf_.ResetPort(port);
 }
 
-zx_status_t UsbDevice::Create(zx_device_t* parent, const ddk::UsbHciProtocolClient& hci,
-                              fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new,
-                              uint32_t device_id, uint32_t hub_id, usb_speed_t speed,
-                              async_dispatcher_t* dispatcher, fbl::RefPtr<UsbDevice>* out_device) {
+zx::result<fbl::RefPtr<UsbDevice>> UsbDevice::Create(
+    const ddk::UsbHciProtocolClient& hci, fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new,
+    uint32_t device_id, uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher) {
   fbl::AllocChecker ac;
-  auto device = fbl::MakeRefCountedChecked<UsbDevice>(
-      &ac, parent, hci, std::move(hci_new), device_id, hub_id, speed,
-      fbl::MakeRefCounted<UsbWaiterImpl>(), dispatcher);
+  auto device =
+      fbl::MakeRefCountedChecked<UsbDevice>(&ac, hci, std::move(hci_new), device_id, hub_id, speed,
+                                            fbl::MakeRefCounted<UsbWaiterImpl>(), dispatcher);
   if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
+    return zx::error(ZX_ERR_NO_MEMORY);
   }
 
-  // devices_[device_id] must be set before calling DdkAdd().
-  *out_device = device;
-
-  auto status = device->Init(dispatcher);
+  auto status = device->Init();
   if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to Init UsbDevice: %s", zx_status_get_string(status));
-    out_device->reset();
+    fdf::error("Failed to Init UsbDevice: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
-  return status;
+  return zx::ok(std::move(device));
 }
 
-zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
-  // We implement ZX_PROTOCOL_USB, but drivers bind to us as ZX_PROTOCOL_USB_DEVICE.
-  // We also need this for the device to appear in /dev/class/usb-device/.
-  ddk_proto_id_ = ZX_PROTOCOL_USB_DEVICE;
+zx_status_t UsbDevice::Init() {
   parent_req_size_ = hci_.GetRequestSize();
 
   // read device descriptor
@@ -1138,7 +1243,7 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
     status = ZX_ERR_IO;
   }
   if (status != ZX_OK) {
-    zxlogf(ERROR, "%s: GetDescriptor(kDevice) failed", __func__);
+    fdf::error("{}: GetDescriptor(kDevice) failed", __func__);
     return status;
   }
 
@@ -1161,15 +1266,15 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
       status = ZX_ERR_IO;
     }
     if (status != ZX_OK) {
-      zxlogf(ERROR, "%s: GetDescriptor(kConfiguration) failed", __func__);
+      fdf::error("{}: GetDescriptor(kConfiguration) failed", __func__);
       return status;
     }
     uint16_t config_desc_size = letoh16(config_desc_header.w_total_length);
     if (config_desc_size < sizeof(config_desc_header)) {
-      zxlogf(ERROR,
-             "%s: GetDescriptor(kConfiguration) gave length shorter than self: "
-             "expected at least %lu, got %u\n",
-             __func__, sizeof(config_desc_header), config_desc_size);
+      fdf::error(
+          "{}: GetDescriptor(kConfiguration) gave length shorter than self: "
+          "expected at least {}, got {}",
+          __func__, sizeof(config_desc_header), config_desc_size);
       return ZX_ERR_IO;
     }
     auto* config_desc = new (&ac) uint8_t[config_desc_size];
@@ -1182,7 +1287,7 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
     status = GetDescriptor(fdescriptor::DescriptorType::kConfiguration, config, 0, config_desc,
                            config_desc_size, &actual);
     if (status != ZX_OK) {
-      zxlogf(ERROR, "%s: GetDescriptor(kConfiguration) failed", __func__);
+      fdf::error("{}: GetDescriptor(kConfiguration) failed", __func__);
       return status;
     }
 
@@ -1192,8 +1297,8 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
     // match the number of bytes the descriptor said we should
     // expect when we first asked for the descriptor header, return an error.
     if (actual != config_desc_size) {
-      zxlogf(ERROR, "%s GetDescriptor(kConfiguration) config %u expected %u bytes, got %lu\n",
-             __func__, config, config_desc_size, actual);
+      fdf::error("{} GetDescriptor(kConfiguration) config {} expected {} bytes, got {}", __func__,
+                 config, config_desc_size, actual);
       return ZX_ERR_IO;
     }
 
@@ -1203,10 +1308,10 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
     uint16_t config_desc_size_on_second_read =
         letoh16(reinterpret_cast<usb_configuration_descriptor_t*>(config_desc)->w_total_length);
     if (actual != config_desc_size_on_second_read) {
-      zxlogf(ERROR,
-             "%s GetDescriptor(kConfiguration) config %u length changed between reads: "
-             "was %u bytes, then became %u\n",
-             __func__, config, config_desc_size, config_desc_size_on_second_read);
+      fdf::error(
+          "{} GetDescriptor(kConfiguration) config {} length changed between reads: "
+          "was {} bytes, then became {}",
+          __func__, config, config_desc_size, config_desc_size_on_second_read);
       return ZX_ERR_IO;
     }
   }
@@ -1216,17 +1321,16 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
   while (override->configuration) {
     if (override->vid == le16toh(device_desc_.id_vendor) &&
         override->pid == le16toh(device_desc_.id_product)) {
-      zxlogf(INFO, "Overriding %x:%x with configuration number %d", override->vid, override->pid,
-             override->configuration);
+      fdf::info("Overriding {:x}:{:x} with configuration number {}", override->vid, override->pid,
+                override->configuration);
       configuration = override->configuration;
       break;
     }
     override++;
   }
   if (configuration > num_configurations) {
-    zxlogf(
-        ERROR,
-        "usb_device_add: override configuration number (%d) out of range (num_configurations %d)",
+    fdf::error(
+        "usb_device_add: override configuration number ({}) out of range (num_configurations {})",
         configuration, num_configurations);
     return ZX_ERR_INTERNAL;
   }
@@ -1239,81 +1343,23 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
                          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
                          config_desc->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "%s: kSetConfiguration failed", __func__);
+    fdf::error("{}: kSetConfiguration failed", __func__);
     return status;
   }
-  zxlogf(INFO, "* found USB device (0x%04x:0x%04x, USB %x.%x) config %u", device_desc_.id_vendor,
-         device_desc_.id_product, device_desc_.bcd_usb >> 8, device_desc_.bcd_usb & 0xff,
-         configuration);
+  fdf::info("* found USB device (0x{:04x}:0x{:04x}, USB {:x}.{:x}) config {}",
+            device_desc_.id_vendor, device_desc_.id_product, device_desc_.bcd_usb >> 8,
+            device_desc_.bcd_usb & 0xff, configuration);
 
-  // Callback thread must be started before device_add() since it will recursively
-  // bind other drivers to us before it returns.
-  StartCallbackThread();
-
-  zx::result result = outgoing_.AddService<fuchsia_hardware_usb::UsbService>(
-      fuchsia_hardware_usb::UsbService::InstanceHandler({
-          .device = usb_server_.CreateHandler(dispatcher),
-      }));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to add service");
-    return result.status_value();
-  }
-  auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-  if (endpoints.is_error()) {
-    return endpoints.status_value();
-  }
-  result = outgoing_.Serve(std::move(endpoints->server));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to service the outgoing directory");
-    return result.status_value();
-  }
-
-  std::array offers = {
-      fuchsia_hardware_usb::UsbService::Name,
-  };
-
-  char name[16];
-  snprintf(name, sizeof(name), "%03d", device_id_);
-
-  zx_device_str_prop_t props[] = {
-      ddk::MakeStrProperty(bind_fuchsia::USB_VID, static_cast<uint32_t>(device_desc_.id_vendor)),
-      ddk::MakeStrProperty(bind_fuchsia::USB_PID, static_cast<uint32_t>(device_desc_.id_product)),
-      ddk::MakeStrProperty(bind_fuchsia::USB_CLASS,
-                           static_cast<uint32_t>(device_desc_.b_device_class)),
-      ddk::MakeStrProperty(bind_fuchsia::USB_SUBCLASS,
-                           static_cast<uint32_t>(device_desc_.b_device_sub_class)),
-      ddk::MakeStrProperty(bind_fuchsia::USB_PROTOCOL,
-                           static_cast<uint32_t>(device_desc_.b_device_protocol)),
-  };
-  auto bus_info =
-      std::make_unique<fuchsia_driver_framework::BusInfo>(fuchsia_driver_framework::BusInfo{{
-          .bus = fuchsia_driver_framework::BusType::kUsb,
-          .address = fuchsia_driver_framework::DeviceAddress::WithIntValue(
-              static_cast<uint8_t>(device_id_)),
-          .address_stability =
-              fuchsia_driver_framework::DeviceAddressStability::kUnstableBetweenBoot,
-      }});
-
-  status = DdkAdd(ddk::DeviceAddArgs(name)
-                      .set_str_props(props)
-                      .set_proto_id(bind_fuchsia_usb::BIND_PROTOCOL_DEVICE)
-                      .set_fidl_service_offers(offers)
-                      .set_outgoing_dir(endpoints->client.TakeChannel())
-                      .set_bus_info(std::move(bus_info)));
-  if (status != ZX_OK) {
-    return status;
-  }
-  // Hold a reference while devmgr has a pointer to this object.
-  AddRef();
-
-  return ZX_OK;
+  // Callback dispatcher must be created before the child node is added since drivers may bind to it
+  // immediately.
+  return StartCallbackDispatcher();
 }
 
 zx_status_t UsbDevice::Reinitialize() {
   fbl::AutoLock lock(&state_lock_);
 
   if (!resetting_) {
-    zxlogf(ERROR, "%s: resetting_ not set", __func__);
+    fdf::error("{}: resetting_ not set", __func__);
     return ZX_ERR_BAD_STATE;
   }
   resetting_ = false;
@@ -1324,8 +1370,8 @@ zx_status_t UsbDevice::Reinitialize() {
                               fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
                               descriptor->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "could not restore configuration to %u, got err: %d",
-           descriptor->b_configuration_value, status);
+    fdf::error("could not restore configuration to {}, got err: {}",
+               descriptor->b_configuration_value, status);
     return status;
   }
 

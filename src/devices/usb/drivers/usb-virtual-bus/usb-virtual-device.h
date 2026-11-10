@@ -36,9 +36,7 @@ class UsbVirtualDevice
 
   fuchsia_hardware_usb_dci::UsbDciService::InstanceHandler GetInstanceHandler();
 
-  fidl::WireSyncClient<fuchsia_driver_framework::NodeController>& controller() {
-    return controller_;
-  }
+  fidl::WireClient<fuchsia_driver_framework::NodeController>& controller() { return controller_; }
 
  private:
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbVirtualDevice);
@@ -74,7 +72,7 @@ class UsbVirtualDevice
 
   UsbVirtualBus* bus_;
 
-  fidl::WireSyncClient<fuchsia_driver_framework::NodeController> controller_;
+  fidl::WireClient<fuchsia_driver_framework::NodeController> controller_;
   fidl::ServerBindingGroup<fuchsia_hardware_usb_dci::UsbDci> bindings_;
 };
 

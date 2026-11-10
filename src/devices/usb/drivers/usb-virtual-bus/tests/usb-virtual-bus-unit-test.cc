@@ -372,11 +372,16 @@ TEST_F(UsbVirtualBusTest, EnableDisableTest) {
   ASSERT_TRUE(disable_result.ok());
   ASSERT_EQ(disable_result->status, ZX_OK);
 
-  // After disabling, the host and device children should eventually go away.
-  while (driver_test().RunInNodeContext<size_t>(
-             [](auto& node) { return node.children().size(); }) != 1) {
-    zx::nanosleep(zx::deadline_after(zx::usec(30)));
-  }
+  // Disable() waits for child NodeController channels to close, so both children are already
+  // removed and services unregistered when Disable() returns, allowing immediate re-enable.
+  driver_test().RunInNodeContext(
+      [](fdf_testing::TestNode& node) { ASSERT_EQ(1UL, node.children().size()); });
+
+  auto reenable_result = virtual_bus().sync()->Enable();
+  ASSERT_TRUE(reenable_result.ok());
+  ASSERT_EQ(reenable_result->status, ZX_OK);
+  driver_test().RunInNodeContext(
+      [](fdf_testing::TestNode& node) { ASSERT_EQ(3UL, node.children().size()); });
 }
 
 TEST_F(UsbVirtualBusTest, ReconnectTest) {

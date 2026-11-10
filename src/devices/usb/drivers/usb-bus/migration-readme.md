@@ -54,12 +54,18 @@ descriptors like `UsbSetup` or `UsbDeviceDescriptor`.
 
 ## Current Testing State
 
-The current unit test implementation (`tests/usb-device.cc`) utilizes established
-mocking patterns to verify driver behavior.
+The driver runs natively on the Driver Framework v2 (DFv2). Unit tests live in
+`tests/usb-bus.cc` (driver lifecycle and device enumeration) and
+`tests/usb-device.cc` (per-device protocols).
 
-*   **DDK Mocking**: Relies on `mock-ddk` (`MockDevice`) for driver lifecycle
-    simulation. This is a current dependency targeted for future migration to the
-    Driver Testing Framework (DTF).
+*   **Driver Testing Framework**: `tests/usb-bus.cc` uses
+    `fdf_testing::BackgroundDriverTest` to start the driver against an
+    environment that serves a `FakeHci` through compat (Banjo) and
+    `UsbHciService` (FIDL), and inspects the published nodes with
+    `fdf_testing::TestNode`.
+*   **Standalone Devices**: `tests/usb-device.cc` exercises `UsbDevice`
+    directly, without publishing a child node, and fetches its Banjo protocols
+    through the same compat callbacks a child driver would use.
 *   **Protocol Fakes**: Implements a `FakeHci` supporting both `UsbHciProtocol`
     (Banjo) and `UsbHciInterface` (FIDL) to emulate hardware controller
     callbacks.
@@ -80,5 +86,8 @@ which validates the entire stack's behavior under realistic conditions
 - [ ] Complete the migration of the core data-path (`RequestQueue`) to FIDL
   once performance parity is verified and downstream class drivers (e.g., UMS)
   are updated.
-- [ ] Migrate from `ddktl` and `mock-ddk` to the new Driver Framework (DFv2)
+- [x] Migrate from `ddktl` and `mock-ddk` to the new Driver Framework (DFv2)
   and its corresponding Driver Testing Framework.
+- [ ] Remove the Banjo `fuchsia.hardware.usb` and `fuchsia.hardware.usb.bus`
+  protocols served to child drivers through compat once all child drivers
+  (e.g., `usb-hub`) use FIDL.
