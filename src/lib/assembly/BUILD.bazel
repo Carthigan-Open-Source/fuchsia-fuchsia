@@ -23,6 +23,7 @@ test_suite(
         "//src/lib/assembly/components:components_test",
         "//src/lib/assembly/config_capabilities:config_capabilities_test",
         "//src/lib/assembly/config_data:config_data_test",
+        "//src/lib/assembly/config_schema:host_tests",
         "//src/lib/assembly/constants:constants_test",
         "//src/lib/assembly/container:container_test",
         "//src/lib/assembly/driver_manifest:driver_manifest_test",
