@@ -57,6 +57,11 @@ set -euo pipefail
 #    fx_cc_test / rustc_test targets is reported by bazel_minimality
 #    cc_binary_raw_output_name_annotation / rustc_test_raw_output_name_annotation.)
 #
+# 10. non_testonly_fidl_cpp_testing_dep: a non-testonly C/C++ target in
+#     BUILD.bazel that depends on a `<fidl>_cpp_testing` target (or includes
+#     `<fidl/.../cpp/*test_base.h>`), since `fidl_cc_library.bzl` marks all
+#     `<fidl>_cpp_testing` targets unconditionally `testonly = True`.
+#
 # A new directive that check 7, bazel_minimality (raw_attribute:output_name) or
 # migration_sanity (redundant_bazel2gn_skip on a noGNEquivalent rule) asks to
 # remove is not also flagged by check 1.
@@ -365,6 +370,101 @@ def check_header_deps(d, rel, text):
                 "so dependents need it (GN public_deps).",
                 HEADER_REMEDIATION,
             )
+    check_non_testonly_fidl_cpp_testing_deps(d, rel, text)
+
+
+NON_TEST_CC_RULE_RE = re.compile(
+    r"^(fx_cc_library|fx_cc_binary|cc_library|cc_binary|fuchsia_cc_driver|"
+    r"idk_cc_source_library\w*|idk_cc_shared_library\w*|idk_cc_static_library\w*|"
+    r"idk_cc_binary_host_tool|cc_binary_host_tool)\(\s*$",
+    re.M,
+)
+FIDL_TEST_BASE_INC_RE = re.compile(
+    r"^\s*#\s*include\s*<(fidl/[^/>]+/cpp/(?:driver/)?(?:wire_)?test_base\.h)>",
+    re.M,
+)
+
+
+# Check non-testonly C/C++ targets depending on testonly <fidl>_cpp_testing targets
+# or including <fidl/.../cpp/*test_base.h> headers.
+def check_non_testonly_fidl_cpp_testing_deps(d, rel, text):
+    if re.search(r"\bdefault_testonly\s*=\s*True\b", text):
+        return
+    lines = text.splitlines()
+    for m in NON_TEST_CC_RULE_RE.finditer(text):
+        block = block_at(text, m.end() - 1)
+        if re.search(r"^\s+testonly\s*=\s*True\b", block, re.M):
+            continue
+        name_m = re.search(r'^\s+name\s*=\s*"([^"]+)"', block, re.M)
+        tname = name_m.group(1) if name_m else "?"
+        rule_line = text[: m.start()].count("\n") + 1
+        all_deps = list_attr(block, "deps") + list_attr(block, "implementation_deps")
+        testing_deps = [lab for lab in all_deps if lab.endswith("_cpp_testing")]
+        test_base_incs = []
+        for src_or_hdr in list_attr(block, "srcs") + list_attr(block, "hdrs"):
+            if src_or_hdr.startswith((":", "//", "@")):
+                continue
+            fpath = os.path.join(workdir, d, src_or_hdr)
+            if not os.path.isfile(fpath):
+                continue
+            with open(fpath, encoding="utf-8", errors="replace") as sf:
+                for inc in FIDL_TEST_BASE_INC_RE.findall(sf.read()):
+                    test_base_incs.append((src_or_hdr, inc))
+        if not testing_deps and not test_base_incs:
+            continue
+        rep_line = rule_line
+        if testing_deps:
+            first_dep = f'"{testing_deps[0]}"'
+            for idx in range(rule_line - 1, len(lines)):
+                if first_dep in lines[idx]:
+                    rep_line = idx + 1
+                    break
+        dep_desc = (
+            "depends on testonly FIDL C++ testing target(s) "
+            + ", ".join(f'`"{lab}"`' for lab in testing_deps)
+            if testing_deps
+            else "is not `testonly = True`"
+        )
+        inc_desc = (
+            " and includes "
+            + ", ".join(f"`<{inc}>` in `{src}`" for src, inc in test_base_incs)
+            if test_base_incs
+            else ""
+        )
+        src_files = sorted({f"{d}/{src}" for src, _ in test_base_incs})
+        src_hint = (
+            f"from {', '.join(f'`{s}`' for s in src_files)} "
+            f"(and run `fx format-code --changed-lines --files={','.join(src_files)}`)"
+            if src_files
+            else "from the C/C++ source/header file"
+        )
+        _emit(
+            findings,
+            "non_testonly_fidl_cpp_testing_dep",
+            "ERROR",
+            rel,
+            rep_line,
+            f'{m.group(1)}(name = "{tname}") is not `testonly = True`, but '
+            f"{dep_desc}{inc_desc}. In Bazel (`//build/bazel/rules/fidl:"
+            "fidl_cc_library.bzl`), `<fidl>_cpp_testing` targets (which expose "
+            "`test_base.h` and `wire_test_base.h`) are unconditionally "
+            "`testonly = True`, so non-testonly targets fail Bazel analysis "
+            "when depending on them.",
+            f"If `{tname}` must remain non-testonly (e.g. it was not `testonly` "
+            "in `BUILD.gn` or is packaged into a non-testonly "
+            "`assembly_input_bundle` in `//bundles/assembly/BUILD.bazel`) and "
+            "the `<fidl/.../cpp/*test_base.h>` include is unused (or only needs "
+            "`<fidl/.../cpp/fidl.h>`), remove the `#include <fidl/.../cpp/"
+            f"*test_base.h>` line {src_hint}, remove any `*_cpp_testing` "
+            f"dependency and its `# @bazel2gn:skip` directive from `{rel}`, and "
+            "note the unused `test_base.h` include removal in the commit body "
+            "(`build_only_scope` allows removing unused FIDL `test_base.h` "
+            "includes). Otherwise, if the target genuinely subclasses "
+            "`fidl::testing::*TestBase` and all its transitive dependents are "
+            "`testonly`, set `testonly = True` on the target (and its package "
+            "wrappers) and remove `# @bazel2gn:skip` from the `*_cpp_testing` "
+            "dependency.",
+        )
 
 
 RUSTC_CONFIGS_REMOVE_REMEDIATION = """\

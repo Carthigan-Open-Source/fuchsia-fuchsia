@@ -588,9 +588,20 @@ def is_package_readme_label_update(path: str) -> bool:
 # Check whether a modified C/C++ file only normalizes checkout-root-relative
 # `#include <sdk/lib/...>` directives to `<lib/...>` (for `idk_cc_source_library`
 # targets with `include_base = "//sdk"`, where GN's `-I//` allowed `<sdk/lib/...>`
-# while Bazel exposes `<lib/...>` on `-isystem`) plus clang-format include sorting.
+# while Bazel exposes `<lib/...>` on `-isystem`) or removes unused
+# `#include <fidl/.../cpp/*test_base.h>` directives (isolated in `testonly = True`
+# `<fidl>_cpp_testing` targets in Bazel), plus clang-format include sorting.
 INCLUDE_LINE_RE = re.compile(r'^#\s*include\s+[<"][^>"]+[>"]\s*(?://.*|/\*.*\*/)?$')
 SDK_LIB_INCLUDE_RE = re.compile(r"^(\s*#\s*include\s+<)sdk/(lib/[^>]+>.*)$")
+FIDL_TEST_BASE_INCLUDE_RE = re.compile(
+    r"^#\s*include\s+<fidl/([^/>]+)/cpp/(?:driver/)?(?:wire_)?test_base\.h>"
+    r"\s*(?://.*|/\*.*\*/)?$"
+)
+FIDL_STD_HEADER_INCLUDE_RE = re.compile(
+    r"^#\s*include\s+<fidl/([^/>]+)/cpp/(?:driver/)?"
+    r"(?:fidl|wire|natural_types|wire_types|common_types|markers)\.h>"
+    r"\s*(?://.*|/\*.*\*/)?$"
+)
 
 
 def is_idk_include_path_fix(path: str) -> bool:
@@ -622,6 +633,31 @@ def is_idk_include_path_fix(path: str) -> bool:
         stripped = line.strip()
         if stripped and not INCLUDE_LINE_RE.match(stripped):
             return False
+    removed_test_base_libs = {
+        m.group(1)
+        for l in removed
+        if (m := FIDL_TEST_BASE_INCLUDE_RE.match(l.strip()))
+    }
+    if removed_test_base_libs:
+        pkg, _ = find_nearest_bazel_package(path)
+        if pkg and (f"{pkg}/BUILD.bazel" in changed or f"{pkg}/BUILD.gn" in changed):
+            kept_removed = sorted(
+                l.strip()
+                for l in removed
+                if l.strip() and not FIDL_TEST_BASE_INCLUDE_RE.match(l.strip())
+            )
+            kept_added = sorted(
+                l.strip()
+                for l in added_lines
+                if l.strip()
+                and not (
+                    (m := FIDL_STD_HEADER_INCLUDE_RE.match(l.strip()))
+                    and m.group(1) in removed_test_base_libs
+                    and l.strip() not in kept_removed
+                )
+            )
+            if kept_removed == kept_added:
+                return True
     has_sdk_lib_rewrite = any(SDK_LIB_INCLUDE_RE.match(l.strip()) for l in removed)
     if not has_sdk_lib_rewrite:
         return False

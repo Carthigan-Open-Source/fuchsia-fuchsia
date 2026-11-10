@@ -105,13 +105,17 @@ set -euo pipefail
 #     assigned target directory with BUILD.gn to define BUILD.bazel unless any convertible or
 #     test target in BUILD.gn is blocked by unmigrated external packages outside CL scope,
 #     GN-blocked constructs, //docs/ `{% includecode %}` references to BUILD.gn, disconnected
-#     zero-caller dead code, or a recorded pre-existing GN compile failure at the change base.
+#     zero-caller dead code, a recorded pre-existing GN compile failure at the change base, or
+#     residing under //zircon/kernel (which belongs to the kernel build).
 # 16. empty_build_bazel (error): flags a newly created (or newly emptied) BUILD.bazel file that
 #     contains only metadata calls (`load`, `package`, `licenses`) in a directory without `.bzl`
 #     or workspace boundary files.
 # 17. includecode_region_tag_removed (error): flags deleting a BUILD.gn file or removing a
 #     `# [START <tag>]` / `# [END <tag>]` region from BUILD.gn when referenced by `{% includecode %}`
 #     under //docs/.
+# 18. zircon_kernel_build_migration (error): rejects automated BUILD.bazel / BUILD.gn target
+#     migrations under //zircon/kernel (including host proc-macro crates and helper libraries
+#     used solely by the kernel build).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -2665,6 +2669,36 @@ for pkg_dir in sorted(candidate_dirs):
             and not os.path.isfile(expected_bazel_abs)
             and not os.path.isfile(os.path.join(workdir, expected_bazel_dir, "BUILD"))
         ):
+            # Directories under //zircon/kernel belong to the kernel build (even when they
+            # define host proc-macro crates or helper libraries evaluated in $host_toolchain)
+            # and must remain unmigrated in automated migration runs.
+            if pkg_dir == "zircon/kernel" or pkg_dir.startswith("zircon/kernel/"):
+                msg = (
+                    f"Assigned migration target directory '{pkg_dir}' is under "
+                    "`//zircon/kernel` (part of the Zircon kernel build, which remains in "
+                    "GN) and is excluded from automated Bazel migration."
+                )
+                rem = (
+                    f"Do not create '{bazel_rel}' or modify '{gn_rel}': directories under "
+                    "`//zircon/kernel` (including host `rustc_macro` proc macros and helper "
+                    "libraries used to compile the kernel or kernel tests) belong to the "
+                    "kernel build and must not be migrated by automated changes. Leave "
+                    f"'{pkg_dir}' completely unmigrated (`modified_files: []`, "
+                    "`disputed_findings: []`, and "
+                    "`test_footers: [\"fx lint\"]`) and note in "
+                    "`CoderReport.summary` that `//zircon/kernel` directories are excluded "
+                    "from automated Bazel migration."
+                )
+                _emit(
+                    findings,
+                    "target_blocked_by_unmigrated_deps",
+                    "INFO",
+                    gn_rel,
+                    1,
+                    msg,
+                    rem,
+                )
+                continue
             # Allow an assigned target directory to remain unmigrated (INFO) when any
             # convertible or test target in its BUILD.gn depends on unmigrated external
             # packages outside the assigned CL scope or GN-blocked constructs (complete-
@@ -10312,9 +10346,82 @@ def _suppress_unwritable_migration_findings():
 
 
 _check_corrupted_working_tree_build_files()
+
+
+# Reject automated BUILD.bazel / BUILD.gn target migrations under //zircon/kernel.
+# The kernel build (including host proc macros and test support crates under
+# //zircon/kernel) stays in GN; only narrow ancillary visibility updates on a
+# BUILD.bazel that already existed at change_base for a non-kernel consumer are allowed.
+def _check_zircon_kernel_build_migrations():
+    kernel_target_assigned = any(
+        td == "zircon/kernel" or td.startswith("zircon/kernel/")
+        for td in target_dirs
+    )
+    kernel_pkgs = set()
+    for rel_p in sorted(changed):
+        if os.path.basename(rel_p) not in ("BUILD.bazel", "BUILD.gn", "BUILD"):
+            continue
+        pkg = os.path.dirname(rel_p).strip("/")
+        if pkg == "zircon/kernel" or pkg.startswith("zircon/kernel/"):
+            kernel_pkgs.add(pkg)
+
+    for pkg in sorted(kernel_pkgs):
+        bz_rel = f"{pkg}/BUILD.bazel"
+        gn_rel = f"{pkg}/BUILD.gn"
+        bz_full = os.path.join(workdir, bz_rel)
+        base_bz = _git_show_base_file(bz_rel)
+        is_new_bz = not bool(base_bz)
+
+        # Allow a narrow visibility-only update on an already-existing BUILD.bazel
+        # under //zircon/kernel when no //zircon/kernel directory is the assigned
+        # migration target and the package already exposes targets outside //zircon/kernel.
+        if not is_new_bz and not kernel_target_assigned and pkg not in target_dirs:
+            has_non_kernel_vis = any(
+                not (
+                    m.group(1) == "zircon/kernel"
+                    or m.group(1).startswith("zircon/kernel/")
+                )
+                for m in re.finditer(r'"//([A-Za-z0-9_./-]+)(?::[^"]*)?"', base_bz)
+                if not m.group(1).startswith("visibility")
+            )
+            if has_non_kernel_vis:
+                continue
+
+        report_file = bz_rel if os.path.isfile(bz_full) or bz_rel in changed else gn_rel
+        msg = (
+            f"Change adds or modifies Bazel migration build definitions in '{pkg}' "
+            "under `//zircon/kernel`. Directories under `//zircon/kernel` (including "
+            "host `rustc_macro` / `rustc_proc_macro` crates and libraries built in "
+            "`$host_toolchain` solely for compiling the kernel or kernel tests) are "
+            "part of the Zircon kernel build and must not be migrated by automated "
+            "build changes."
+        )
+        rem = (
+            f"Revert all build changes under '{pkg}': if `HEAD` is a local task "
+            "migration commit whose only migrated package(s) are under `//zircon/kernel`, "
+            "reset `HEAD` to its parent (`git reset --hard HEAD~1`); otherwise remove "
+            f"'{bz_rel}' (`rm -f {bz_rel}`) and restore '{gn_rel}' "
+            f"(`git checkout -- {gn_rel}`). Then re-run `run_checks.sh` on the clean "
+            "tree and finish with `modified_files: []`, `disputed_findings: []`, and "
+            "`test_footers: [\"fx lint\"]`, noting in "
+            "`CoderReport.summary` that `//zircon/kernel` directories are excluded "
+            "from automated Bazel migration."
+        )
+        _emit(
+            findings,
+            "zircon_kernel_build_migration",
+            "error",
+            report_file,
+            1,
+            msg,
+            rem,
+        )
+
+
 _check_toplevel_compiled_targets()
 _check_removed_includecode_regions()
 _check_unsynced_ancillary_and_hdrs()
+_check_zircon_kernel_build_migrations()
 _suppress_unwritable_migration_findings()
 
 print(json.dumps(findings, indent=2))

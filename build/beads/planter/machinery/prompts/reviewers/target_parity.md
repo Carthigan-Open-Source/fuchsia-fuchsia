@@ -34,6 +34,16 @@ emit findings to re-litigate rules owned by passing checks:
   passes (INFO `cc_test_executable_converted`), do not flag `template_parity` for a GN
   `cc_test_executable()` migrated to `fx_cc_binary(testonly = True)` that keeps
   `build_flags = ["//build/config/lto:no-fat-lto-objects-linking"]`.
+- **Header-only `source_set()` without `alwayslink`** (`gn_target_type_parity`,
+  `migration_sanity`): When these checks pass, do not flag `alwayslink` or `template_parity` when a
+  header-only GN `source_set()` (declaring only headers with no compiled C/C++/assembly sources)
+  migrates to `fx_cc_library` or `cc_library` without `alwayslink = True` (which `bazel2gn` emits
+  as `static_library()` below `## BAZEL2GN SENTINEL`).
+- **Dropped unreferenced GN assembly wrappers** (`migration_sanity`): When it passes, do not flag
+  `unmatched_target` when an unreferenced `bootfs_files_for_assembly` or
+  `export_fuchsia_package_to_bazel` target (with no callers in
+  `//bundles/assembly/bazel_inputs/BUILD.gn`) is dropped in a package migrated to `fx_package` or
+  `fx_bootfs_files_package`.
 - **Cross-language GN metadata & unused C/C++ deps on Rust targets** (`gn_dep_parity`): When it
   passes, do not flag `dep_alignment` when a C/C++ (`fx_cc_*`, `cc_*`) or component/package target
   (`fx_component`, `fx_test_component`, `fx_package`) omits a GN `deps` entry on a Rust crate
@@ -174,6 +184,12 @@ emit findings to re-litigate rules owned by passing checks:
      `@com_google_googletest//:gtest` (with `# @bazel2gn:path_overwrite:` alone, or
      `# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]` alongside `:gtest`)
      is valid and must not be flagged as `dep_alignment`.
+   - Do **NOT** flag `dep_alignment` when a C/C++ target adds a split FIDL C++ sub-target
+     dependency (`<fidl>_cpp_testing` for `test_base.h` / `wire_test_base.h`,
+     `<fidl>_cpp_hlcpp_conversion` for `hlcpp_conversion.h`, or `<fidl>_cpp_driver_headers`)
+     alongside `<fidl>_cpp` (in GN, `<fidl>_cpp` exposed those headers from a shared codegen
+     include directory, whereas Bazel `fidl_library` separates them into dedicated sub-targets
+     that `bazel2gn` syncs back below `## BAZEL2GN SENTINEL`).
 2. **Public vs. Private Dependency Edges**:
    - In C/C++, `bazel2gn` maps `deps` to GN `public_deps` and `implementation_deps` to GN `deps`.
      Any dependency whose headers are `#include`d by public `hdrs` must be in `deps`.
