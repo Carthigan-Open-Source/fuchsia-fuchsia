@@ -1466,13 +1466,13 @@ impl FileOps for MemFile {
 const STUBBED_MEM_BYTES: usize = 4096;
 
 // Workaround for b/525059309: Zircon VMAR walks (`ZX_INFO_VMAR_MAPS`) are extremely
-// slow and cause Perfetto's `traced_probes` watchdog timeouts and `lmkd` `cmd_procs_prio`
-// VMAR lock contention when sweeping thread status files. We bypass them when the reader
-// is `traced_probes` or `lmkd` by returning a 1 page/KB stub.
+// slow and cause Perfetto's `traced` / `traced_probes` watchdog timeouts and `lmkd`
+// `cmd_procs_prio` VMAR lock contention when sweeping thread status files. We bypass them
+// when the reader is `traced`, `traced_probes`, or `lmkd`.
 fn should_skip_memory_stats(current_task: &CurrentTask) -> bool {
     let comm = current_task.persistent_info.command_guard();
     let name = comm.comm_name();
-    name == b"traced_probes" || name == b"lmkd"
+    name == b"traced" || name == b"traced_probes" || name == b"lmkd"
 }
 fn stub_memory_stats() -> MemoryStats {
     MemoryStats {
@@ -1607,25 +1607,28 @@ impl DynamicFileSource for StatFile {
         }
 
         if let Ok(mm) = task.mm() {
-            // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
-            let mem_stats = if should_skip_memory_stats(current_task) {
-                stub_memory_stats()
-            } else {
-                mm.get_stats(current_task, SelfStatsCacheMode::AllowCached)
-            };
             let page_size = *PAGE_SIZE as usize;
-            vsize = mem_stats.vm_size;
-            rss = mem_stats.vm_rss / page_size;
-            rsslim = task.thread_group().limits.lock().get(Resource::RSS).rlim_max;
-
             {
                 let mm_state = mm.state.read();
+                let (vm_size, vm_rss) = if should_skip_memory_stats(current_task) {
+                    mm.get_stat_vsize_and_rss(&mm_state)
+                } else {
+                    let mem_stats = mm.get_stats_locked(
+                        current_task,
+                        &mm_state,
+                        SelfStatsCacheMode::AllowCached,
+                    );
+                    (mem_stats.vm_size, mem_stats.vm_rss)
+                };
+                vsize = vm_size;
+                rss = vm_rss / page_size;
                 startstack = mm_state.stack_start.ptr();
                 arg_start = mm_state.argv_start.ptr();
                 arg_end = mm_state.argv_end.ptr();
                 env_start = mm_state.environ_start.ptr();
                 env_end = mm_state.environ_end.ptr();
             }
+            rsslim = task.thread_group().limits.lock().get(Resource::RSS).rlim_max;
         }
 
         // The man page describes that the following fields have "... values displayed as 0" if the
@@ -1651,6 +1654,7 @@ impl DynamicFileSource for StatFile {
             exit_code = 0;
         }
 
+        sink.reserve(512);
         write!(sink, "{pid} (")?;
         sink.write(comm.comm_name());
         writeln!(
@@ -1995,7 +1999,8 @@ mod tests {
     use starnix_core::mm::DumpPolicy;
     use starnix_core::task::{ExitStatus, KernelFeatures};
     use starnix_core::testing::{
-        anon_test_file, create_task, spawn_kernel_and_run, spawn_kernel_with_features_and_run,
+        anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
+        spawn_kernel_with_features_and_run,
     };
     use starnix_core::vfs::{
         FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer, WhatToMount,
@@ -2089,6 +2094,84 @@ mod tests {
                 // Like Linux, an exiting task keeps reporting its run state until it has exited.
                 target_task.write().set_exiting(ExitStatus::Exit(0));
                 assert!(has_line("State:\tR (running)"));
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_stat_file_avoids_zx_vmar_walk() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                current_task.set_command_name(TaskCommand::new(b"traced"));
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let read_stat_vsize_and_rss = || -> (usize, usize) {
+                    let mut buf = VecOutputBuffer::new(512);
+                    let n = stat_file.read_at(current_task, 0, &mut buf).expect("read stat");
+                    let text = std::str::from_utf8(&buf.data()[..n]).unwrap().trim_end();
+                    let comm_end = text.rfind(')').expect("comm end");
+                    let after_comm: Vec<&str> = text[comm_end + 1..].split_whitespace().collect();
+                    // Fields after `)` start at field 3 (`state`); `vsize` is field 23 (index 20)
+                    // and `rss` is field 24 (index 21).
+                    let vsize = after_comm[20].parse::<usize>().expect("vsize");
+                    let rss = after_comm[21].parse::<usize>().expect("rss");
+                    (vsize, rss)
+                };
+
+                assert!(mm.cached_stats.lock().is_none());
+                let addr = map_memory_anywhere(current_task, 4 * *PAGE_SIZE);
+                current_task.write_memory(addr, &[1u8; 8]).unwrap();
+                current_task.write_memory((addr + 2 * page_size).unwrap(), &[1u8; 8]).unwrap();
+
+                // 1. Reading `/proc/[pid]/stat` on the `should_skip_memory_stats` fast path when
+                // `cached_stats` is `None` must not trigger a `ZX_INFO_VMAR_MAPS` walk (which would
+                // populate `cached_stats`), reports exact `vsize`, and reports a 1-page fallback
+                // `rss`.
+                let (vsize_uncached, rss_uncached) = read_stat_vsize_and_rss();
+                assert!(mm.cached_stats.lock().is_none());
+                assert_eq!(vsize_uncached, mm.get_total_usage());
+                assert_eq!(rss_uncached, 1);
+
+                // 2. Once `cached_stats` is populated (e.g. by `/proc/[pid]/status`), `/proc/[pid]/stat`
+                // uses the cached `vm_rss` (including 0) even if the entry is older than
+                // `CACHE_TTL`, and clamps `rss * page_size <= vsize` after `munmap`.
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: 0, ..Default::default() },
+                ));
+                let (_, rss_zero) = read_stat_vsize_and_rss();
+                assert_eq!(rss_zero, 0);
+
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: vsize_uncached - page_size, ..Default::default() },
+                ));
+                let (vsize_cached, rss_cached) = read_stat_vsize_and_rss();
+                assert_eq!(vsize_cached, vsize_uncached);
+                assert_eq!(rss_cached, (vsize_uncached - page_size) / page_size);
+
+                mm.unmap(addr, 2 * page_size).unwrap();
+                let (vsize_after_unmap, rss_after_unmap) = read_stat_vsize_and_rss();
+                assert_eq!(vsize_after_unmap, vsize_uncached - 2 * page_size);
+                assert_eq!(rss_after_unmap, vsize_after_unmap / page_size);
+
+                // 3. General callers populate `cached_stats` via `get_stats_locked` under a single
+                // `mm.state.read()` acquisition.
+                *mm.cached_stats.lock() = None;
+                current_task.set_command_name(TaskCommand::new(b"app_reader"));
+                let (vsize_populated, rss_populated) = read_stat_vsize_and_rss();
+                assert!(mm.cached_stats.lock().is_some());
+                assert_eq!(vsize_populated, vsize_after_unmap);
+                assert!(rss_populated >= 1);
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )

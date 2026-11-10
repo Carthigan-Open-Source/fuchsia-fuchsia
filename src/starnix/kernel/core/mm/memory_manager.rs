@@ -5778,6 +5778,20 @@ impl MemoryManager {
         self.state.read().mappings.total_usage
     }
 
+    /// Returns `(vm_size, vm_rss)` in bytes for `/proc/[pid]/stat` without walking Zircon VMARs.
+    ///
+    /// Used on the `should_skip_memory_stats` fast path (e.g. `traced`, `traced_probes`, and
+    /// `lmkd`) to avoid `ZX_INFO_VMAR_MAPS` walks while still reporting exact `O(1)` `vsize` from
+    /// `state.mappings.total_usage` and the most recent cached `vm_rss` (or 1 page when uncached
+    /// and `vsize >= PAGE_SIZE`), clamped to `vsize` so `vm_rss <= vm_size` always holds.
+    pub fn get_stat_vsize_and_rss(&self, state: &MemoryManagerState) -> (usize, usize) {
+        let vsize = state.mappings.total_usage;
+        let page_size = *PAGE_SIZE as usize;
+        let vm_rss =
+            self.cached_stats.lock().map_or(page_size, |(_, stats)| stats.vm_rss).min(vsize);
+        (vsize, vm_rss)
+    }
+
     /// Returns memory statistics for this address space.
     ///
     /// Computing resident stats requires an expensive Zircon `ZX_INFO_VMAR_MAPS` walk, so results
@@ -5800,13 +5814,22 @@ impl MemoryManager {
         current_task: &CurrentTask,
         self_cache_mode: SelfStatsCacheMode,
     ) -> MemoryStats {
-        let is_self_read =
-            current_task.mm().map_or(false, |mm| std::ptr::eq(Arc::as_ptr(&mm), self));
-
         // Grab our state lock before reading zircon mappings so that the two are consistent.
         // Other Starnix threads should not make any changes to the Zircon mappings while we hold
         // a read lock to the memory manager state.
         let state = self.state.read();
+        self.get_stats_locked(current_task, &state, self_cache_mode)
+    }
+
+    pub fn get_stats_locked(
+        &self,
+        current_task: &CurrentTask,
+        state: &MemoryManagerState,
+        self_cache_mode: SelfStatsCacheMode,
+    ) -> MemoryStats {
+        let is_self_read =
+            current_task.mm().map_or(false, |mm| std::ptr::eq(Arc::as_ptr(&mm), self));
+
         let total_usage = state.mappings.total_usage;
         let stack_usage = state.mappings.stack_usage;
         let now = zx::MonotonicInstant::get();
