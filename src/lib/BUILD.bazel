@@ -53,6 +53,7 @@ test_suite(
         "//src/lib/cobalt:cobalt_lib_tests",
         "//src/lib/containers/cpp:tests",
         "//src/lib/cstringify:cstringify-test",
+        "//src/lib/ddk/tests",
         "//src/lib/debug/test:backtrace-request-integration-test-pkg",
         "//src/lib/debug/test:backtrace-request-test-pkg",
         "//src/lib/digest/test:tests",
