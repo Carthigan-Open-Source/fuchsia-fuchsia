@@ -35,6 +35,7 @@ struct HooksTable {
     post_commit: Option<Arc<SyncHookFn<'static>>>,
     unlock_resources_acquired: Option<Arc<SyncHookFn<'static>>>,
     waiting_for_journal_space: Option<Arc<SyncHookFn<'static>>>,
+    before_did_commit: Option<Arc<SyncHookFn<'static>>>,
 }
 
 struct SendOnDrop(mpsc::Sender<()>);
@@ -144,6 +145,20 @@ impl<'a> Hooks<'a> {
         }
     }
 
+    /// Sets the hook executed in `Journal::write_and_apply_mutations` after writing a
+    /// transaction's records to the journal buffer, right before calling
+    /// `ObjectManager::did_commit_transaction`.
+    pub fn set_before_did_commit(&mut self, hook: impl Fn() + Send + Sync + 'a) {
+        let boxed: Box<SyncHookFn<'a>> = Box::new(hook);
+        // SAFETY: `'a` is transmuted to `'static`. This is safe because `Hooks<'a>` owns the
+        // `Arc<HooksInner>` and its `detach` method (or `drop`) blocks until all `Arc<HooksInner>`
+        // references drop.
+        let static_hook: Box<SyncHookFn<'static>> = unsafe { std::mem::transmute(boxed) };
+        if let Some(inner) = &self.inner {
+            inner.table.lock().before_did_commit = Some(Arc::from(static_hook));
+        }
+    }
+
     fn detach(&mut self) {
         if let Some(inner) = self.inner.take() {
             drop(inner);
@@ -220,6 +235,17 @@ impl HooksHandle {
             }
         }
     }
+
+    /// Invokes the registered `before_did_commit` hook, if any.
+    pub fn on_before_did_commit(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            // The strong is held until after the hook is called.
+            let hook = inner.table.lock().before_did_commit.clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +282,20 @@ mod tests {
         // hooks dropped here
         handle.on_before_commit();
         assert!(!called.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_hooks_before_did_commit() {
+        let called = AtomicBool::new(false);
+        let (mut hooks, handle) = Hooks::new();
+
+        let called_ref = &called;
+        hooks.set_before_did_commit(move || {
+            called_ref.store(true, Ordering::SeqCst);
+        });
+
+        handle.on_before_did_commit();
+        assert!(called.load(Ordering::SeqCst));
     }
 
     #[test]

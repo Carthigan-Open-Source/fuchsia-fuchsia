@@ -1947,12 +1947,19 @@ impl Journal {
 
                 inner.writer.journal_file_checkpoint()
             };
+
+            self.hooks.on_before_did_commit();
+
+            // Keep `writer_mutex` held through `did_commit_transaction` so `Journal::sync` cannot
+            // pad `inner.writer` and let `write_super_block` (`reconcile_metadata_reservation`)
+            // advance `last_end_offset` past `checkpoint_after.file_offset` or reclaim metadata
+            // reservation space before this transaction transfers its hold.
+            self.objects.did_commit_transaction(
+                transaction,
+                checkpoint_after.file_offset,
+                &object_usages,
+            );
         }
-        self.objects.did_commit_transaction(
-            transaction,
-            checkpoint_after.file_offset,
-            &object_usages,
-        );
 
         if let Some(waker) = self.inner.lock().flush_waker.take() {
             waker.wake();
@@ -4824,6 +4831,187 @@ mod tests {
         fs.journal().force_compact().await.expect("force_compact failed");
         assert_eq!(fs.object_manager().borrowed_metadata_space(), 0);
 
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_commit_races_with_sync_and_write_super_block() {
+        use super::JournalOptions;
+        use crate::hooks::Hooks;
+        use crate::object_store::SetExtendedAttributeMode;
+        use fuchsia_sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Keep all 4 executor worker threads awake throughout both phases so blocking a worker on a
+        // synchronous test hook or `writer_mutex` never stalls the executor.
+        let _executor_tasks = crate::testing::force_executor_threads_to_run(4).await;
+
+        let reclaim_size = 65_536;
+        let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let fs = FxFilesystemBuilder::new()
+            .hooks(fs_hooks)
+            .journal_options(JournalOptions { reclaim_size, ..Default::default() })
+            .format(device)
+            .await
+            .expect("format failed");
+
+        let (file_0, file_1) = {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_vol
+                .new_volume("test", NewChildStoreOptions::default())
+                .await
+                .expect("new_volume failed");
+            let root_dir = Directory::open(&store, store.root_directory_object_id())
+                .await
+                .expect("Directory::open failed");
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let f0 = Arc::new(
+                root_dir
+                    .create_child_file(&mut transaction, "f0")
+                    .await
+                    .expect("create_child_file failed"),
+            );
+            let f1 = Arc::new(
+                root_dir
+                    .create_child_file(&mut transaction, "f1")
+                    .await
+                    .expect("create_child_file failed"),
+            );
+            transaction.commit().await.expect("commit failed");
+            (f0, f1)
+        };
+
+        // Compact initial format/volume/file setup so `journal_bytes` starts near zero (`<<
+        // reclaim_size`), pause automatic compactions, and run one warm-up commit to clear
+        // post-compaction `zero_offset` state before arming the Phase 1 hook.
+        fs.journal().force_compact().await.expect("force_compact failed");
+        fs.journal().pause_compactions().await;
+        file_1
+            .set_extended_attribute(b"init".to_vec(), vec![0u8; 8], SetExtendedAttributeMode::Set)
+            .await
+            .expect("set_extended_attribute failed");
+
+        // Phase 1: deterministically pause a committing transaction right before
+        // `did_commit_transaction` and run `Journal::sync` + `Journal::write_super_block` without
+        // wall-clock sleeps. Without `writer_mutex` covering `did_commit_transaction`, `sync` pads
+        // `inner.writer` to the next block boundary and `write_super_block` advances
+        // `ObjectManager::last_end_offset` to that padded offset before `did_commit_transaction`
+        // subtracts `last_end_offset` from `checkpoint_after.file_offset`.
+        let (reached_tx, reached_rx) = futures::channel::oneshot::channel::<()>();
+        let reached_tx = Mutex::new(Some(reached_tx));
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let resume_tx = Arc::new(Mutex::new(Some(resume_tx)));
+        let resume_rx = Mutex::new(resume_rx);
+        hooks.set_before_did_commit(move || {
+            let first = reached_tx.lock().take();
+            if let Some(tx) = first {
+                let _ = tx.send(());
+                resume_rx.lock().recv().expect("failed to wait for resume");
+            }
+        });
+
+        let fs_interleave = fs.clone();
+        let interleaver_task = fasync::Task::spawn(async move {
+            reached_rx.await.expect("commit never reached before_did_commit");
+            let resume_from_sync = resume_tx.clone();
+            fs_interleave
+                .journal()
+                .sync(SyncOptions {
+                    flush_device: false,
+                    precondition: Some(Box::new(|| {
+                        if fs_interleave.journal().writer_mutex.try_lock().is_none() {
+                            // `writer_mutex` is held by the paused commit (fixed behavior): unblock
+                            // the commit right before `sync` blocks on `writer_mutex`.
+                            if let Some(tx) = resume_from_sync.lock().take() {
+                                tx.send(()).expect("failed to resume commit");
+                            }
+                        }
+                        true
+                    })),
+                })
+                .await
+                .expect("sync failed");
+            fs_interleave.journal().write_super_block().await.expect("write_super_block failed");
+            if let Some(tx) = resume_tx.lock().take() {
+                tx.send(()).expect("failed to resume commit");
+            }
+        });
+
+        file_0
+            .set_extended_attribute(b"attr".to_vec(), vec![0u8; 64], SetExtendedAttributeMode::Set)
+            .await
+            .expect("set_extended_attribute failed");
+        interleaver_task.await;
+        drop(hooks);
+        assert_eq!(fs.object_manager().last_end_offset() % super::BLOCK_SIZE, 0);
+
+        // Phase 2: resume automatic `reclaim_size` compactions and exercise unhooked multi-threaded
+        // contention across exposed `set_extended_attribute`, `fs.sync`, and background compaction.
+        // Writing > `reclaim_size` bytes across the two tasks guarantees `check_journal_space`
+        // requires at least one automatic background compaction to complete before they finish.
+        fs.journal().resume_compactions();
+        let generation_before = fs.journal().super_block_header().generation;
+        let done = Arc::new(AtomicBool::new(false));
+
+        let fs_sync = fs.clone();
+        let done_sync = done.clone();
+        let sync_loop = fasync::Task::spawn(async move {
+            while !done_sync.load(Ordering::Acquire) {
+                fs_sync
+                    .sync(SyncOptions { flush_device: true, ..Default::default() })
+                    .await
+                    .expect("sync failed");
+                fasync::yield_now().await;
+            }
+        });
+
+        let mut writer_tasks = Vec::new();
+        for file in [file_0, file_1] {
+            writer_tasks.push(fasync::Task::spawn(async move {
+                let attr_name = vec![b'x'; 200];
+                for i in 0u8..80 {
+                    file.set_extended_attribute(
+                        attr_name.clone(),
+                        vec![i; 256],
+                        SetExtendedAttributeMode::Set,
+                    )
+                    .await
+                    .expect("set_extended_attribute failed");
+                    fasync::yield_now().await;
+                }
+            }));
+        }
+        for task in writer_tasks {
+            task.await;
+        }
+        done.store(true, Ordering::Release);
+        sync_loop.await;
+
+        assert!(
+            fs.journal().super_block_header().generation > generation_before,
+            "reclaim_size should trigger background compaction during Phase 2"
+        );
+
+        fs.journal().force_compact().await.expect("force_compact failed");
+        let expected_reservation = fs.object_manager().metadata_reservation().amount();
+        let expected_borrowed = fs.object_manager().borrowed_metadata_space();
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+
+        // Verify persisted super-block reservation state matches live state across replay.
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        assert_eq!(fs.object_manager().metadata_reservation().amount(), expected_reservation);
+        assert_eq!(fs.object_manager().borrowed_metadata_space(), expected_borrowed);
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
