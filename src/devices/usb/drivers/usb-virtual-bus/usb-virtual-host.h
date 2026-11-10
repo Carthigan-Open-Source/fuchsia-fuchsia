@@ -88,7 +88,9 @@ class UsbVirtualHost
     return banjo_config;
   }
   compat::SyncInitializedDeviceServer& compat_server() { return compat_server_; }
-  fidl::WireClient<fuchsia_driver_framework::NodeController>& controller() { return controller_; }
+  fidl::WireSyncClient<fuchsia_driver_framework::NodeController>& controller() {
+    return controller_;
+  }
 
  private:
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbVirtualHost);
@@ -100,7 +102,7 @@ class UsbVirtualHost
 
   UsbVirtualBus* bus_;
 
-  fidl::WireClient<fuchsia_driver_framework::NodeController> controller_;
+  fidl::WireSyncClient<fuchsia_driver_framework::NodeController> controller_;
   compat::SyncInitializedDeviceServer compat_server_;
   compat::BanjoServer banjo_server_{ZX_PROTOCOL_USB_HCI, this, &usb_hci_protocol_ops_};
   fidl::ServerBindingGroup<fuchsia_hardware_usb_hci::UsbHci> bindings_;

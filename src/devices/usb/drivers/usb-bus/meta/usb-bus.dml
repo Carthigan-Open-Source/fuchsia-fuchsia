@@ -3,9 +3,10 @@
 // found in the LICENSE file.
 {
     name: "usb-bus",
-    include: [ "driver_component/driver.shard.cml" ],
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
     program: {
         colocate: "true",
+        compat: "driver/usb-bus.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { banjo: "fuchsia.usb.BIND_PROTOCOL.HCI" },
     },

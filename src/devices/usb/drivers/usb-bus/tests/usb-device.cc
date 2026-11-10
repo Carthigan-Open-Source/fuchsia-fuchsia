@@ -7,8 +7,8 @@
 #include <fidl/fuchsia.hardware.usb.device/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
-#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/function.h>
 
 #include <thread>
@@ -18,7 +18,9 @@
 #include <usb/request-cpp.h>
 #include <zxtest/zxtest.h>
 
+#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
+#include "src/devices/usb/drivers/usb-bus/usb-bus.h"
 #include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -26,10 +28,6 @@ namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace usb_bus {
 
 class DeviceTest : public zxtest::Test {
- private:
-  // Declared first so that it outlives everything that uses its dispatchers.
-  fdf_testing::DriverRuntime runtime_;
-
  public:
   auto& get_fidl() { return fidl_; }
   auto& get_usb_fidl() { return usb_fidl_; }
@@ -37,8 +35,9 @@ class DeviceTest : public zxtest::Test {
   auto& get_device() { return *device_; }
 
   void SetUp() override {
+    auto runtime = fdf_testing::DriverRuntime::GetInstance();
     dispatcher_ =
-        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime_.StartBackgroundDispatcher());
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
     hci_ = std::make_unique<FakeHci>((*dispatcher_)->async_dispatcher());
 
     timer_ = fbl::MakeRefCounted<FakeTimer>();
@@ -47,26 +46,27 @@ class DeviceTest : public zxtest::Test {
     });
 
     auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
-    auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
     auto usb_endpoints = fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
     auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
-      device_ = fbl::MakeRefCounted<UsbDevice>(
-          ddk::UsbHciProtocolClient(hci_->proto()), std::move(hci_endpoints.client), kDeviceId,
-          kHubId, kDeviceSpeed, timer_, (*dispatcher_)->async_dispatcher());
-      ASSERT_OK(device_->Init());
-      // Connect the same way a devfs client would.
-      device_->ServeDevfs(std::move(endpoints.server));
-      device_->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
+      auto device = fbl::MakeRefCounted<UsbDevice>(
+          root_.get(), ddk::UsbHciProtocolClient(hci_->proto()), std::move(hci_endpoints.client),
+          kDeviceId, kHubId, kDeviceSpeed, timer_, (*dispatcher_)->async_dispatcher());
+      ASSERT_OK(device->Init((*dispatcher_)->async_dispatcher()));
+      device->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
+      device_ = device.get();
     });
     EXPECT_TRUE(result.is_ok());
+    auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_device::Device>::Create();
+    fidl::BindServer((*dispatcher_)->async_dispatcher(), std::move(endpoints.server), device_);
     fidl_.Bind(std::move(endpoints.client));
     usb_fidl_.Bind(std::move(usb_endpoints.client));
   }
 
   void TearDown() override {
-    // The device must be destroyed on its dispatcher.
-    auto result =
-        fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() { device_.reset(); });
+    auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
+      device_->DdkAsyncRemove();
+      mock_ddk::ReleaseFlaggedDevices(root_.get());
+    });
     EXPECT_TRUE(result.is_ok());
     hci_.reset();
     dispatcher_.reset();
@@ -76,23 +76,16 @@ class DeviceTest : public zxtest::Test {
 
   size_t get_parent_request_size() { return device_->UsbGetRequestSize(); }
 
-  // Fetch the Banjo protocols the same way a child driver would, through the compat callbacks.
   ddk::UsbProtocolClient get_usb_protocol() {
-    compat::DeviceServer::GenericProtocol generic = device_->usb_banjo_server_.callback()();
-    usb_protocol_t usb = {
-        .ops = static_cast<const usb_protocol_ops_t*>(generic.ops),
-        .ctx = generic.ctx,
-    };
+    usb_protocol_t usb;
+    device_->DdkGetProtocol(ZX_PROTOCOL_USB, &usb);
     return ddk::UsbProtocolClient(&usb);
   }
 
   ddk::UsbBusProtocolClient get_usb_bus_protocol() {
-    compat::DeviceServer::GenericProtocol generic = device_->usb_bus_banjo_server_.callback()();
-    usb_bus_protocol_t usb_bus = {
-        .ops = static_cast<const usb_bus_protocol_ops_t*>(generic.ops),
-        .ctx = generic.ctx,
-    };
-    return ddk::UsbBusProtocolClient(&usb_bus);
+    usb_bus_protocol_t usb;
+    device_->DdkGetProtocol(ZX_PROTOCOL_USB_BUS, &usb);
+    return ddk::UsbBusProtocolClient(&usb);
   }
 
   void set_custom_control_handling(bool enabled) { hci_->set_custom_control_handling(enabled); }
@@ -117,15 +110,17 @@ class DeviceTest : public zxtest::Test {
   FakeHci& hci() { return *hci_; }
 
  protected:
+  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
+  fdf_testing::DriverRuntime* runtime() { return fdf_testing::DriverRuntime::GetInstance(); }
   std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
 
  private:
-  fdf_testing::ScopedGlobalLogger logger_;
   fbl::RefPtr<FakeTimer> timer_;
   fidl::WireSyncClient<fuchsia_hardware_usb_device::Device> fidl_;
   fidl::WireSyncClient<fuchsia_hardware_usb::Usb> usb_fidl_;
   std::unique_ptr<FakeHci> hci_;
-  fbl::RefPtr<UsbDevice> device_;
+  // UsbDevice context pointer owned by us through MockDdk
+  UsbDevice* device_;
 };
 
 // CancelAll-specific test
@@ -987,19 +982,21 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
     return sync_completion_wait(completion, duration);
   });
 
+  std::shared_ptr<MockDevice> custom_root = MockDevice::FakeRootParent();
   fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci> hci_endpoints =
       fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
   fidl::BindServer(hci_loop.dispatcher(), std::move(hci_endpoints.server), hci.get());
 
   fidl::Endpoints<fuchsia_hardware_usb::Usb> usb_endpoints =
       fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
-  fbl::RefPtr<UsbDevice> custom_dev;
+  UsbDevice* custom_dev = nullptr;
   zx::result init_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] {
-    custom_dev = fbl::MakeRefCounted<UsbDevice>(
-        ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client), kDeviceId, kHubId,
-        kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
-    ASSERT_OK(custom_dev->Init());
-    custom_dev->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
+    auto dev = fbl::MakeRefCounted<UsbDevice>(
+        custom_root.get(), ddk::UsbHciProtocolClient(hci->proto()), std::move(hci_endpoints.client),
+        kDeviceId, kHubId, kDeviceSpeed, timer, (*dispatcher_)->async_dispatcher());
+    ASSERT_OK(dev->Init((*dispatcher_)->async_dispatcher()));
+    dev->BindUsbServer((*dispatcher_)->async_dispatcher(), std::move(usb_endpoints.server));
+    custom_dev = dev.get();
   });
   ASSERT_TRUE(init_res.is_ok());
 
@@ -1090,9 +1087,10 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
   EXPECT_EQ(fail_res->error_value(), ZX_ERR_IO_REFUSED);
   next_enable_status = ZX_OK;
 
-  // The device must be destroyed on its dispatcher.
-  zx::result tear_res =
-      fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] { custom_dev.reset(); });
+  zx::result tear_res = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&] {
+    custom_dev->DdkAsyncRemove();
+    mock_ddk::ReleaseFlaggedDevices(custom_root.get());
+  });
   ASSERT_TRUE(tear_res.is_ok());
   hci_loop.Shutdown();
 }
@@ -1273,21 +1271,20 @@ class EvilFakeHci : public FakeHci {
 };
 
 class EvilDeviceTest : public zxtest::Test {
- private:
-  fdf_testing::DriverRuntime runtime_;
-
  public:
   EvilDeviceTest() : hci_(nullptr) {}
 
   void SetUp() override {
+    auto runtime = fdf_testing::DriverRuntime::GetInstance();
     dispatcher_ =
-        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime_.StartBackgroundDispatcher());
+        std::make_unique<fdf::UnownedSynchronizedDispatcher>(runtime->StartBackgroundDispatcher());
   }
 
   void TearDown() override { dispatcher_.reset(); }
 
  protected:
-  fdf_testing::ScopedGlobalLogger logger_;
+  std::shared_ptr<MockDevice> root_{MockDevice::FakeRootParent()};
+  fdf_testing::DriverRuntime* runtime() { return fdf_testing::DriverRuntime::GetInstance(); }
   std::unique_ptr<fdf::UnownedSynchronizedDispatcher> dispatcher_;
   std::unique_ptr<EvilFakeHci> hci_;
 };
@@ -1304,10 +1301,10 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorTooShortRejected) {
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
-  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci_->proto()),
-                                               std::move(endpoints.client), kDeviceId, kHubId,
-                                               kDeviceSpeed, timer, loop.dispatcher());
-  auto result = device->Init();
+  auto device = fbl::MakeRefCounted<UsbDevice>(
+      root_.get(), ddk::UsbHciProtocolClient(hci_->proto()), std::move(endpoints.client), kDeviceId,
+      kHubId, kDeviceSpeed, timer, loop.dispatcher());
+  auto result = device->Init(loop.dispatcher());
   ASSERT_EQ(result, ZX_ERR_IO);
 }
 
@@ -1323,12 +1320,13 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorDifferentSizesAreRejected) {
   });
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
   ASSERT_OK(endpoints);
-  auto device = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci_->proto()),
+  auto device = fbl::MakeRefCounted<UsbDevice>(root.get(), ddk::UsbHciProtocolClient(hci_->proto()),
                                                std::move(endpoints->client), kDeviceId, kHubId,
                                                kDeviceSpeed, timer, loop.dispatcher());
-  auto result = device->Init();
+  auto result = device->Init(loop.dispatcher());
   ASSERT_EQ(result, ZX_ERR_IO);
 }
 }  // namespace usb_bus
