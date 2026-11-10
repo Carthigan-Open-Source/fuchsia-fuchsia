@@ -80,6 +80,8 @@ group("tests") {
     "efi",
     "monitor",
     "triage",
+    "uart",
+    "uart_driver",
   ]
   foreach(tool, _tools - _bazel_tested_tools) {
     deps += [ "$tool:tests" ]

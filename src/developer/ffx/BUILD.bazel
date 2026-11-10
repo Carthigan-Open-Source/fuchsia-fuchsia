@@ -234,6 +234,9 @@ test_suite(
         "//src/developer/ffx/tools/monitor:host_tests",
         "//src/developer/ffx/tools/speedtest/common:speedtest_fdomain_test",
         "//src/developer/ffx/tools/triage:ffx_triage_lib_test",
+        "//src/developer/ffx/tools/uart:host_tests",
+        "//src/developer/ffx/tools/uart_driver:host_tests",
+        "//src/developer/ffx/tools/uart_driver/impl:host_tests",
         "//src/developer/ffx/tools/usb:lib_test",
     ],
 )
