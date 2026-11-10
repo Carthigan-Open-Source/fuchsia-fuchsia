@@ -210,6 +210,44 @@ Every Starnix change should be verified with appropriate automated tests:
     starnix_syscalls_rust_tests`), and verify relevant gVisor
     (`//src/starnix/tests/gvisor`) or LTP (`//src/starnix/tests/ltp`) test
     suites.
+    - **Minimizing `test_helper::IsStarnix()`**: Keep use of
+      `test_helper::IsStarnix()` in `//src/starnix/tests/syscalls` to an
+      absolute minimum. Because these suites execute the same tests against both
+      Linux (`host`, `linux_syscalls_cpp_tests`, and
+      `linux_syscalls_rust_tests`) and Starnix to validate that their behavior
+      matches, Starnix-exclusive tests or assertions undermine cross-platform
+      verification and usually indicate a bug in Starnix or a flawed test
+      assumption:
+      - Write syscall tests to perform the same actions and assert the same
+        Linux-conformant outcomes unconditionally on both Linux and Starnix. Do
+        not add `IsStarnix()` branches to assert Starnix-internal implementation
+        side effects or current Starnix limitations.
+      - When a test fails on Linux, first investigate whether the Starnix
+        behavior diverges from Linux or whether the test can be written with
+        portable Linux primitives so that it runs identically on both platforms.
+      - When Starnix does not yet match Linux behavior due to a known limitation
+        or unimplemented feature, write the test to assert the Linux behavior
+        and record the failure in the test expectations file
+        (`//src/starnix/tests/syscalls/cpp/expectations/*.json5` or
+        `//src/starnix/tests/syscalls/rust/expectations/*.json5`) with a
+        `TODO(https://fxbug.dev/...)` comment rather than branching on
+        `test_helper::IsStarnix()`.
+      - When a test depends on privileges, kernel version, or optional system
+        features, gate on the specific capability or runtime probe (such as
+        `test_helper::HasCapability(...)`, `test_helper::HasSysAdmin()`,
+        `test_helper::IsKernelVersionAtLeast(...)`, or `access(..., F_OK)`)
+        rather than `test_helper::IsStarnix()` alone; pair a probe with
+        `!test_helper::IsStarnix()` only so Starnix fails loudly rather than
+        silently skipping a feature it is expected to provide.
+      - In the rare cases where `test_helper::IsStarnix()` is unavoidable (such
+        as testing a strictly Starnix-specific container feature like `remotefs`
+        or `remote_bundle`, or isolating a documented, bug-tracked divergence so
+        the rest of a test still runs on both platforms), keep the `IsStarnix()`
+        scope as narrow as possible, either perform the same actions and branch
+        only on the platform-dependent expectation or perform platform-dependent
+        setup to confirm the same result (never both different actions and
+        different assertions), and explain why in a comment (with a
+        `TODO(https://fxbug.dev/...)` when tracking a bug).
     - **Documenting Unreachable Syscall Coverage (Commit Authoring)**: When
       authoring a commit for a production code change in `//src/starnix` that
       modifies userspace-observable syscall or kernel behavior but cannot be
