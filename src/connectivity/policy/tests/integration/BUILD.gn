@@ -33,9 +33,6 @@ package_deps_for_tests = [
   # netemul-sandbox is used to create hermetic test realms.
   "//src/connectivity/network/testing/netemul/service:netemul-sandbox",
 
-  # reachability monitor is under test.
-  "//src/connectivity/policy/reachability:component_with_fake_time",
-
   # stash_secure is used by dhcpd and netstack.
   "//src/sys/stash:stash_secure_v2",
 
@@ -69,6 +66,9 @@ subpackages_for_tests = [
   # netcfg integration with netstack is tested.
   "//src/connectivity/policy/netcfg:package-for-tests",
   "//src/connectivity/policy/netcfg/integration/fake-netcfg:package",
+
+  # reachability monitor is under test.
+  "//src/connectivity/policy/reachability:package-for-tests",
 ]
 
 fuchsia_test_package("policy-integration-tests") {

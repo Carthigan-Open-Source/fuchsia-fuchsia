@@ -244,7 +244,7 @@ pub mod constants {
     }
     pub mod reachability {
         pub const COMPONENT_NAME: &str = "reachability";
-        pub const COMPONENT_URL: &str = "#meta/reachability_with_fake_time.cm";
+        pub const COMPONENT_URL: &str = "reachability#meta/reachability_with_fake_time.cm";
     }
     pub mod network_test_realm {
         pub const COMPONENT_NAME: &str = "controller";
