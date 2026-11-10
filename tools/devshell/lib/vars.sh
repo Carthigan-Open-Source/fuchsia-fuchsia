@@ -1089,41 +1089,56 @@ function get-device-addr-url {
 # Args:
 #   $1: The fx command name.
 function _fx-command-resolve {
-  local -r command_name="$1"
-  local dispatch_info dispatch_rc
-  dispatch_info="$(resolve_fx_command_dispatch "${command_name}")"
-  dispatch_rc=$?
-  if [[ ${dispatch_rc} -eq 2 ]]; then
-    exit 2
-  elif [[ ${dispatch_rc} -ne 0 ]]; then
-    fx-error "Unknown command ${command_name}"
-    exit 1
-  fi
-  local -a df
-  mapfile -t df <<< "${dispatch_info}"
-  local d_kind="${df[0]:-}"
-  local d_vendor="${df[1]:-}"
-  local d_target="${df[2]:-}"
-  local d_script_or_path="${df[3]:-}"
-  local d_inject="${df[4]:-1}"
-  local raw_command_path=""
-  if [[ "${d_kind}" == "registered" ]]; then
-    fx-ensure-registered-host-tool "${command_name}" "${d_vendor}" "${d_target}" "${d_script_or_path}" || exit $?
-    raw_command_path="$(_find_registered_executable_from_entry "${command_name}" "${d_target}" "${d_script_or_path}" "${d_vendor}")" || {
+  local -r command_name="${1:-}"
+  local d_kind="" d_inject=1
+  local _fx_resolved_exec=""
+  if _fx_registry_log_enabled || _maybe_is_registered_host_tool "${command_name}"; then
+    local dispatch_info dispatch_rc=0
+    dispatch_info="$(resolve_fx_command_dispatch "${command_name}")" || dispatch_rc=$?
+    if [[ ${dispatch_rc} -eq 2 ]]; then
+      exit 2
+    elif [[ ${dispatch_rc} -ne 0 ]]; then
       fx-error "Unknown command ${command_name}"
       exit 1
-    }
-    if [[ -n "${raw_command_path}" ]]; then
-      mapfile -t _fx_command_resolve_result <<< "${raw_command_path}"
+    fi
+    local -a df
+    mapfile -t df <<< "${dispatch_info}"
+    d_kind="${df[0]:-}"
+    local d_vendor="${df[1]:-}"
+    local d_target="${df[2]:-}"
+    local d_script_or_path="${df[3]:-}"
+    d_inject="${df[4]:-1}"
+    if [[ "${d_kind}" == "registered" ]]; then
+      fx-ensure-registered-host-tool "${command_name}" "${d_vendor}" "${d_target}" "${d_script_or_path}" || exit $?
+      local raw_command_path=""
+      raw_command_path="$(_find_registered_executable_from_entry "${command_name}" "${d_target}" "${d_script_or_path}" "${d_vendor}")" || {
+        fx-error "Unknown command ${command_name}"
+        exit 1
+      }
+      if [[ -n "${raw_command_path}" ]]; then
+        mapfile -t _fx_command_resolve_result <<< "${raw_command_path}"
+      else
+        _fx_command_resolve_result=()
+      fi
     else
-      _fx_command_resolve_result=()
+      _resolve_exec_from_path "${d_script_or_path}" || {
+        fx-error "Unknown command ${command_name}"
+        exit 1
+      }
     fi
   else
-    raw_command_path="$(find_exec_from_path "${d_script_or_path}")" || {
+    _resolve_unregistered_executable "${command_name}" || {
       fx-error "Unknown command ${command_name}"
       exit 1
     }
-    read -r -a _fx_command_resolve_result <<< "${raw_command_path}"
+  fi
+
+  if [[ "${d_kind}" != "registered" ]]; then
+    if [[ -n "${_fx_resolved_exec}" && -x "${_fx_resolved_exec}" ]]; then
+      _fx_command_resolve_result=("${_fx_resolved_exec}")
+    else
+      IFS=$' \t\r\n' read -r -a _fx_command_resolve_result <<< "${_fx_resolved_exec}"
+    fi
   fi
   if [[ ${#_fx_command_resolve_result[@]} -eq 0 || ! -x "${_fx_command_resolve_result[0]}" ]]; then
     fx-error "Unknown command ${command_name}"
@@ -1131,7 +1146,9 @@ function _fx-command-resolve {
   fi
 
   _fx_command_inject_prebuilt_paths="${d_inject}"
-  _fx_command_child_path="$(_fx_compute_command_path "${d_inject}" "${PATH}")"
+  local _fx_computed_path=""
+  _fx_compute_command_path_into_var "${d_inject}" "${PATH}"
+  _fx_command_child_path="${_fx_computed_path}"
 }
 
 function fx-command-run {
@@ -1140,8 +1157,7 @@ function fx-command-run {
   local _fx_command_child_path
   _fx-command-resolve "$1"
   shift
-  env \
-    FX_CALLER="$0" \
+  FX_CALLER="$0" \
     FX_INJECT_PREBUILT_PATHS="${_fx_command_inject_prebuilt_paths}" \
     PATH="${_fx_command_child_path}" \
     "${_fx_command_resolve_result[@]}" "$@"
@@ -1153,11 +1169,10 @@ function fx-command-exec {
   local _fx_command_child_path
   _fx-command-resolve "$1"
   shift
-  exec env \
-    FX_CALLER="$0" \
+  FX_CALLER="$0" \
     FX_INJECT_PREBUILT_PATHS="${_fx_command_inject_prebuilt_paths}" \
     PATH="${_fx_command_child_path}" \
-    "${_fx_command_resolve_result[@]}" "$@"
+    exec "${_fx_command_resolve_result[@]}" "$@"
 }
 
 function fx-print-command-help {
