@@ -1000,26 +1000,39 @@ mod tests {
 
     lock_ordering! {
         LevelA => LevelB,
-        Terminal(TerminalC),
+        LevelA => LevelC,
         Terminal(TerminalD),
+        Terminal(TerminalE),
     }
 
     #[test]
     fn test_valid_lock_ordering() {
         tracking::clear_state();
+        assert!(<LevelA as crate::LockLevel>::LOCK_ID < <LevelB as crate::LockLevel>::LOCK_ID);
+        assert_eq!(<LevelB as crate::LockLevel>::LOCK_ID, <LevelC as crate::LockLevel>::LOCK_ID);
+        assert!(<LevelB as crate::LockLevel>::LOCK_ID < <TerminalD as crate::LockLevel>::LOCK_ID);
+
         let lock_a: LockDepMutex<i32, LevelA> = 0.into();
         let lock_b: LockDepMutex<i32, LevelB> = 0.into();
-        let lock_c: LockDepMutex<i32, TerminalC> = 0.into();
+        let lock_c: LockDepMutex<i32, LevelC> = 0.into();
         let lock_d: LockDepMutex<i32, TerminalD> = 0.into();
+        let lock_e: LockDepMutex<i32, TerminalE> = 0.into();
 
         let _guard_a = lock_a.lock();
-        let _guard_b = lock_b.lock();
-
         {
-            let _guard_c = lock_c.lock();
+            let _guard_b = lock_b.lock();
+            {
+                let _guard_d = lock_d.lock();
+            }
+            {
+                let _guard_e = lock_e.lock();
+            }
         }
         {
-            let _guard_d = lock_d.lock();
+            let _guard_c = lock_c.lock();
+            {
+                let _guard_d = lock_d.lock();
+            }
         }
     }
 
@@ -1146,16 +1159,46 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "LockDep: Invalid lock ordering detected: acquired lock 'TerminalD' while holding lock 'TerminalC'"
+        expected = "LockDep: Invalid lock ordering detected: acquired lock 'TerminalE' while holding lock 'TerminalD'"
     )]
     fn test_terminal_locks_self_deadlock() {
         tracking::clear_state();
         {
-            let lock_c: LockDepMutex<i32, TerminalC> = 0.into();
             let lock_d: LockDepMutex<i32, TerminalD> = 0.into();
+            let lock_e: LockDepMutex<i32, TerminalE> = 0.into();
+
+            let _guard_d = lock_d.lock();
+            let _guard_e = lock_e.lock();
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "LockDep: Invalid lock ordering detected: acquired lock 'LevelC' while holding lock 'LevelB'"
+    )]
+    fn test_unordered_non_terminal_locks_b_then_c() {
+        tracking::clear_state();
+        {
+            let lock_b: LockDepMutex<i32, LevelB> = 0.into();
+            let lock_c: LockDepMutex<i32, LevelC> = 0.into();
+
+            let _guard_b = lock_b.lock();
+            let _guard_c = lock_c.lock();
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "LockDep: Invalid lock ordering detected: acquired lock 'LevelB' while holding lock 'LevelC'"
+    )]
+    fn test_unordered_non_terminal_locks_c_then_b() {
+        tracking::clear_state();
+        {
+            let lock_b: LockDepMutex<i32, LevelB> = 0.into();
+            let lock_c: LockDepMutex<i32, LevelC> = 0.into();
 
             let _guard_c = lock_c.lock();
-            let _guard_d = lock_d.lock();
+            let _guard_b = lock_b.lock();
         }
     }
 
@@ -1372,7 +1415,7 @@ mod tests {
     #[test]
     fn test_rcu_droppable() {
         assert_rcu_droppable::<LevelA>();
-        assert_rcu_droppable::<TerminalC>();
+        assert_rcu_droppable::<TerminalD>();
         assert_rcu_droppable::<DynamicLockDepMutex<i32>>();
         assert_rcu_droppable::<DynamicLockDepRwLock<i32>>();
         assert_rcu_droppable::<LockDepMutex<i32, LevelA>>();
