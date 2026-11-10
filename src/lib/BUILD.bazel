@@ -102,6 +102,7 @@ test_suite(
         "//src/lib/fidl_server:fidl-server-tests",
         "//src/lib/fidl_table_validation/fidl_table_validation_tests:tests",
         "//src/lib/fuchsia-image-format:fuchsia-image-format-tests",
+        "//src/lib/fuchsia-rcu-collections:tests",
         "//src/lib/fuchsia-url:tests",
         "//src/lib/fuchsia/tests/log_return_value:log_return_value_tests",
         "//src/lib/fxl:tests",
