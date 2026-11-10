@@ -247,8 +247,9 @@ def _idk_cc_prebuilt_library_impl(
         # the exported `cc_shared_library`, rather than the `fx_cc_library()`,
         # which will not be a shared library.
         # Give the `fx_cc_library()` a different name to make the base name
-        # available for the imported library.
-        fx_cc_library_name = "%s_impl" % name
+        # available for the imported library. `.inner_impl` is chosen to avoid
+        # conflicts with `<name>_impl` targets in the same package.
+        fx_cc_library_name = "%s.inner_impl" % name
 
         # The `fx_cc_library()` is not a shared object. Prevent use.
         fx_cc_library_visibility = ["//build/bazel/bazel_idk/tests:__subpackages__"]
@@ -499,6 +500,7 @@ def _idk_cc_prebuilt_library_impl(
         api_area = api_area,
         api_file_path = api_path,
         api_contents_map = api_contents_map,
+        no_headers = no_headers,
         files_map = idk_files_map,
         deps = atom_idk_deps,
         underlying_library = ":%s" % underlying_library_info_target_name,
