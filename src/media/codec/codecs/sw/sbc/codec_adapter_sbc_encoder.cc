@@ -59,14 +59,7 @@ void CodecAdapterSbcEncoder::ProcessInputLoop() {
       }
     });
 
-    bool is_active = [this, &input_item]() FXL_NO_THREAD_SAFETY_ANALYSIS {
-      std::unique_lock<std::mutex> lock(lock_);
-      while (output_reconfig_pending_ && !input_item.is_format_details()) {
-        reconfig_cond_.wait(lock);
-      }
-      return stream_active_;
-    }();
-
+    const bool is_active = WaitForOutputReconfigToComplete();
     if (!is_active) {
       return;
     }
@@ -84,6 +77,9 @@ void CodecAdapterSbcEncoder::ProcessInputLoop() {
 
       {
         std::lock_guard<std::mutex> lock(lock_);
+        if (!stream_active_) {
+          return;
+        }
         output_reconfig_pending_ = true;
       }
 
