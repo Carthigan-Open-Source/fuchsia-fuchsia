@@ -198,6 +198,16 @@ compiler_build_flags(
 )
 # LINT.ThenChange(BUILD.gn:icf)
 
+# LINT.IfChange(all_source)
+# "_ALL_SOURCE" is used by some system headers to expose more features (say in
+# fcntl.h) beyond those strictly defined in standard.
+build_flags(
+    name = "all_source",
+    defines = ["_ALL_SOURCE"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:all_source)
+
 # LINT.IfChange(auto_var_init)
 # NOTE: This assumes is_gcc=false in Bazel.
 build_flags(

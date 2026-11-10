@@ -1450,9 +1450,12 @@ compiler_config("icf") {
 
 # "_ALL_SOURCE" is used by some system headers to expose more features (say in
 # fcntl.h) beyond those strictly defined in standard.
+# LINT.IfChange(all_source)
 config("all_source") {
   defines = [ "_ALL_SOURCE" ]
 }
+
+# LINT.ThenChange(BUILD.bazel:all_source)
 
 # LINT.IfChange(auto_var_init)
 config("auto_var_init") {
