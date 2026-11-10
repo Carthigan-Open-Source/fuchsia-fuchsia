@@ -23,20 +23,31 @@ type TestMetadata struct {
 
 func GetMetadata(testSpecs []build.TestSpec, checkoutDir string) (map[string]TestMetadata, error) {
 	resultMap := make(map[string]TestMetadata)
+	if len(testSpecs) == 0 {
+		return resultMap, nil
+	}
+	ownersResolver, err := owners.NewResolver(checkoutDir)
+	if err != nil {
+		return nil, err
+	}
 	for _, testSpec := range testSpecs {
 		testName := testSpec.Test.Name
 		sourceLabel := testSpec.Test.SourceLabel
 		if sourceLabel == "" {
 			return nil, fmt.Errorf("test %q has no source_label", testName)
 		}
-		if checkoutDir == "" {
-			return nil, fmt.Errorf("checkout directory path cannot be empty")
-		}
 		// Strip off the toolchain, target name, and leading slashes.
 		relativeTestDir := strings.Trim(strings.Split(strings.Split(sourceLabel, "(")[0], ":")[0], "/")
-		dirOwners, err := owners.Find(checkoutDir, relativeTestDir)
+		entries, err := ownersResolver.Find(relativeTestDir)
 		if err != nil {
 			return nil, err
+		}
+		var dirOwners []string
+		if len(entries) > 0 {
+			dirOwners = make([]string, len(entries))
+			for i, entry := range entries {
+				dirOwners[i] = entry.Email
+			}
 		}
 		componentID, err := metadata.FindComponentID(checkoutDir, relativeTestDir)
 		if err != nil {
