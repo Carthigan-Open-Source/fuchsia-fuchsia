@@ -1638,11 +1638,11 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("proptest") {
-  public_deps = [ ":proptest-v1_11_0" ]
+  public_deps = [ ":proptest-v1_12_0" ]
 }
 
-group("proptest-1.11.0") {
-  public_deps = [ ":proptest-v1_11_0" ]
+group("proptest-1.12.0") {
+  public_deps = [ ":proptest-v1_12_0" ]
 }
 
 group("proptest-derive") {
@@ -4628,41 +4628,6 @@ rustc_library("bit-set-v0_5_3") {
   applicable_licenses = [ ":bit-set-v0_5_3.license" ]
 }
 
-license("bit-set-v0_8_0.license") {
-  public_package_name = "bit_set"
-  license_files = [
-    "//third_party/rust_crates/vendor/bit-set-0.8.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bit-set-0.8.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("bit-set-v0_8_0") {
-  crate_name = "bit_set"
-  source_root = "//third_party/rust_crates/vendor/bit-set-0.8.0/src/lib.rs"
-  output_name = "bit_set-9a7f8bbf47ab0a10"
-  edition = "2015"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":bit-vec-v0_8_0" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=9a7f8bbf47ab0a10",
-    "-Cextra-filename=-9a7f8bbf47ab0a10",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"std\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":bit-set-v0_8_0.license" ]
-}
-
 license("bit-vec-v0_10_1.license") {
   public_package_name = "bit_vec"
   license_files = [
@@ -4731,40 +4696,6 @@ rustc_library("bit-vec-v0_6_3") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":bit-vec-v0_6_3.license" ]
-}
-
-license("bit-vec-v0_8_0.license") {
-  public_package_name = "bit_vec"
-  license_files = [
-    "//third_party/rust_crates/vendor/bit-vec-0.8.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bit-vec-0.8.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("bit-vec-v0_8_0") {
-  crate_name = "bit_vec"
-  source_root = "//third_party/rust_crates/vendor/bit-vec-0.8.0/src/lib.rs"
-  output_name = "bit_vec-1ba65b48c247c698"
-  edition = "2015"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=1ba65b48c247c698",
-    "-Cextra-filename=-1ba65b48c247c698",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"std\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":bit-vec-v0_8_0.license" ]
 }
 
 license("bitfield-v0_20_0.license") {
@@ -5619,7 +5550,6 @@ rustc_library("camino-v1_2_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":proptest-v1_11_0" ]
   deps += [ ":serde_core-v1_0_229" ]
 
   rustenv = []
@@ -5628,7 +5558,6 @@ rustc_library("camino-v1_2_6") {
     "--cap-lints=allow",
     "-Cmetadata=128469037764beca",
     "-Cextra-filename=-128469037764beca",
-    "--cfg=feature=\"proptest1\"",
     "--cfg=feature=\"serde1\"",
     "--cfg=absolute_path",
     "--cfg=os_str_bytes",
@@ -6426,6 +6355,39 @@ rustc_library("const-oid-v0_9_6") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":const-oid-v0_9_6.license" ]
+}
+
+license("core_detect-v1_0_0.license") {
+  public_package_name = "core_detect"
+  license_files = [
+    "//third_party/rust_crates/vendor/core_detect-1.0.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/core_detect-1.0.0/LICENSE-MIT",
+  ]
+}
+
+rustc_library("core_detect-v1_0_0") {
+  crate_name = "core_detect"
+  source_root = "//third_party/rust_crates/vendor/core_detect-1.0.0/src/lib.rs"
+  output_name = "core_detect-3227c30d114b8c0c"
+  edition = "2018"
+  disable_clippy = true
+  enforce_source_listing = false
+  configs -= [ "//build/config/rust:2018_idioms" ]
+
+  deps = []
+
+  rustenv = []
+
+  rustflags = [
+    "--cap-lints=allow",
+    "-Cmetadata=3227c30d114b8c0c",
+    "-Cextra-filename=-3227c30d114b8c0c",
+    "--cfg=feature=\"default\"",
+  ]
+
+  visibility = [ ":*" ]
+
+  applicable_licenses = [ ":core_detect-v1_0_0.license" ]
 }
 
 rustc_library("core-foundation-sys-v0_8_7") {
@@ -17047,31 +17009,32 @@ rustc_library("proc-macro2-v1_0_107") {
   applicable_licenses = [ ":proc-macro2-v1_0_107.license" ]
 }
 
-license("proptest-v1_11_0.license") {
+license("proptest-v1_12_0.license") {
   public_package_name = "proptest"
   license_files = [
-    "//third_party/rust_crates/vendor/proptest-1.11.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/proptest-1.11.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/proptest-1.12.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/proptest-1.12.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("proptest-v1_11_0") {
+rustc_library("proptest-v1_12_0") {
   crate_name = "proptest"
-  source_root = "//third_party/rust_crates/vendor/proptest-1.11.0/src/lib.rs"
-  output_name = "proptest-2500e6041601b69b"
+  source_root = "//third_party/rust_crates/vendor/proptest-1.12.0/src/lib.rs"
+  output_name = "proptest-1afe70070cb18ba"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bit-set-v0_8_0" ]
-  deps += [ ":bit-vec-v0_8_0" ]
+  deps += [ ":bit-set-v0_11_1" ]
+  deps += [ ":bit-vec-v0_10_1" ]
   deps += [ ":bitflags-v2_13_2" ]
+  deps += [ ":chacha20-v0_10_2" ]
+  deps += [ ":core_detect-v1_0_0" ]
   deps += [ ":num-traits-v0_2_19" ]
-  deps += [ ":rand-v0_9_5" ]
-  deps += [ ":rand_chacha-v0_9_0" ]
-  deps += [ ":rand_xorshift-v0_4_0" ]
+  deps += [ ":rand-v0_10_3" ]
+  deps += [ ":rand_xorshift-v0_5_0" ]
   deps += [ ":regex-syntax-v0_8_11" ]
   deps += [ ":rusty-fork-v0_3_1" ]
   deps += [ ":tempfile-v3_27_0" ]
@@ -17081,8 +17044,8 @@ rustc_library("proptest-v1_11_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=2500e6041601b69b",
-    "-Cextra-filename=-2500e6041601b69b",
+    "-Cmetadata=1afe70070cb18ba",
+    "-Cextra-filename=-1afe70070cb18ba",
     "--cfg=feature=\"bit-set\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"fork\"",
@@ -17095,7 +17058,7 @@ rustc_library("proptest-v1_11_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":proptest-v1_11_0.license" ]
+  applicable_licenses = [ ":proptest-v1_12_0.license" ]
 }
 
 license("proptest-derive-v0_9_0.license") {
@@ -17983,41 +17946,6 @@ rustc_library("rand_core-v0_9_5") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":rand_core-v0_9_5.license" ]
-}
-
-license("rand_xorshift-v0_4_0.license") {
-  public_package_name = "rand_xorshift"
-  license_files = [
-    "//third_party/rust_crates/vendor/rand_xorshift-0.4.0/COPYRIGHT",
-    "//third_party/rust_crates/vendor/rand_xorshift-0.4.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/rand_xorshift-0.4.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("rand_xorshift-v0_4_0") {
-  crate_name = "rand_xorshift"
-  source_root =
-      "//third_party/rust_crates/vendor/rand_xorshift-0.4.0/src/lib.rs"
-  output_name = "rand_xorshift-820b0dffe93ae658"
-  edition = "2021"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":rand_core-v0_9_5" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=820b0dffe93ae658",
-    "-Cextra-filename=-820b0dffe93ae658",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":rand_xorshift-v0_4_0.license" ]
 }
 
 license("rand_xorshift-v0_5_0.license") {
@@ -19820,7 +19748,7 @@ rustc_test("sapphire-async-v0_1_0.test") {
   deps += [ ":sapphire-collections-v0_1_0" ]
   deps += [ ":sapphire-sync-v0_1_0" ]
   deps += [ ":futures-v0_3_34" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
   deps += [ ":thiserror-v2_0_21" ]
 
   rustenv = []
@@ -19881,7 +19809,7 @@ rustc_test("sapphire-buffer-v0_1_0.test") {
 
   deps = []
   deps += [ ":sapphire-collections-v0_1_0" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
 
   rustenv = []
 
@@ -19939,7 +19867,7 @@ rustc_test("sapphire-collections-v0_1_0.test") {
 
   deps = []
   deps += [ ":sapphire-collections-v0_1_0" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
 
   rustenv = []
 
@@ -19994,7 +19922,7 @@ rustc_test("sapphire-common-v0_1_0.test") {
 
   deps = []
   deps += [ ":sapphire-common-v0_1_0" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
 
   rustenv = []
 
@@ -20117,7 +20045,7 @@ rustc_test("sapphire-gatt-v0_1_0.test") {
   deps += [ ":sapphire-emboss-v0_1_0" ]
   deps += [ ":sapphire-sync-v0_1_0" ]
   deps += [ ":futures-v0_3_34" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":zerocopy-v0_8_63" ]
 
@@ -20313,7 +20241,7 @@ rustc_test("sapphire-sync-v0_1_0.test") {
 
   deps = []
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":proptest-v1_11_0" ]
+  deps += [ ":proptest-v1_12_0" ]
 
   rustenv = []
 

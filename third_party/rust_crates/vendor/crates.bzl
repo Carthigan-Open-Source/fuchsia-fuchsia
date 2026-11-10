@@ -456,7 +456,7 @@ _NORMAL_DEPENDENCIES = {
             "pretty": Label("//third_party/rust_crates/vendor/pretty-0.12.5:pretty"),
             "pretty_assertions": Label("//third_party/rust_crates/vendor/pretty_assertions-1.4.1:pretty_assertions"),
             "prettytable-rs": Label("//third_party/rust_crates/vendor/prettytable-rs-0.10.0:prettytable"),
-            "proptest": Label("//third_party/rust_crates/vendor/proptest-1.11.0:proptest"),
+            "proptest": Label("//third_party/rust_crates/vendor/proptest-1.12.0:proptest"),
             "prost": Label("//third_party/rust_crates/vendor/prost-0.14.4:prost"),
             "prost-build": Label("//third_party/rust_crates/vendor/prost-build-0.14.4:prost_build"),
             "rand": Label("//third_party/rust_crates/vendor/rand-0.10.3:rand"),
