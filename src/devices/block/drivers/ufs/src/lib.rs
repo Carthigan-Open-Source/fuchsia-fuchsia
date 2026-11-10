@@ -60,6 +60,7 @@ use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::Inspector;
 use fuchsia_sync::Mutex;
 use futures::future::{FusedFuture, join_all};
+use futures::lock::Mutex as AsyncMutex;
 use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{error, info, warn};
 use mmio::Mmio;
@@ -939,8 +940,8 @@ impl UfsDriver {
 
         let (rpmb_server, rpmb_node) =
             Self::init_rpmb(&parent_node, &mut service_fs, &device_manager, processor).await;
-        let ufs_server =
-            Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(device_manager.flags())));
+        let device_manager = Arc::new(AsyncMutex::new(device_manager));
+        let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor), device_manager));
         Self::serve_outgoing_services(
             context,
             scope,
