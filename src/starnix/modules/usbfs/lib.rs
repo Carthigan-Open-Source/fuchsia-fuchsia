@@ -5,6 +5,9 @@
 #![recursion_limit = "256"]
 
 pub(crate) mod device;
+#[cfg(test)]
+#[path = "testing/starnix_replayer.rs"]
+mod starnix_replayer;
 pub(crate) mod sysfs;
 
 use crate::device::{

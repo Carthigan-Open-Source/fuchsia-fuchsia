@@ -26,7 +26,7 @@ use linux_uapi::{
     usbdevfs_ctrltransfer, usbdevfs_disconnect_claim, usbdevfs_getdriver, usbdevfs_setinterface,
     usbdevfs_urb,
 };
-use serial_test::serial;
+pub(crate) use serial_test::serial;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -1203,3 +1203,20 @@ fn test_usb_async_urb_submit_poll_reap_and_discard() {
     // SAFETY: Testing rejection of non-existent endpoint.
     assert_eq!(unsafe { usb_submit_urb(&fd, &mut bad_ep_urb) }, Err(libc::ENOENT));
 }
+
+fn replay_golden_trace(_name: &str, trace_json: &str) {
+    let trace: usbfs_trace_schema::RecordedTrace =
+        serde_json::from_str(trace_json).expect("valid RecordedTrace JSON");
+    let divergences: usbfs_trace_schema::DivergenceManifest =
+        serde_json::from_str(usbfs_trace_schema::scenarios::DIVERGENCES_JSON)
+            .expect("valid DivergenceManifest JSON");
+    let apply_divergences = !Path::new("/sys/class/udc").exists();
+    usbfs_linux_trace_exec::replay_trace(
+        &trace,
+        &divergences,
+        apply_divergences,
+        usbfs_trace_schema::DEFAULT_CONTROL_ADDR,
+    );
+}
+
+usbfs_trace_schema::usbfs_trace_tests!(replay_golden_trace, #[serial_test::serial]);

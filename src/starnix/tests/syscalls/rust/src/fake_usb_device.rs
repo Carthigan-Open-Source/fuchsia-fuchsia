@@ -377,6 +377,14 @@ async fn handle_usb_stream(
     }
 }
 
+#[allow(dead_code)]
+fn handle_device_command_json(line: &str) -> String {
+    let cmd: usbfs_trace_schema::DeviceCommand =
+        serde_json::from_str(line).expect("valid DeviceCommand JSON");
+    let _ = (cmd, usbfs_trace_schema::DEFAULT_CONTROL_ADDR);
+    todo!("b/579597237: implement DeviceCommand handler in fake_usb_device")
+}
+
 #[fuchsia::main]
 async fn main() -> Result<(), Error> {
     let state = Arc::new(SharedUsbState { active_config: AtomicU8::new(1), ..Default::default() });

@@ -143,8 +143,12 @@ rust_syscall_tests = [
     includes = [ "//src/starnix/tests/syscalls/rust/meta/usb_test.shard.cml" ]
     deps = [
       "//src/starnix/lib/linux_uapi",
+      "//src/starnix/modules/usbfs/testing:usbfs_linux_trace_exec",
+      "//src/starnix/modules/usbfs/testing:usbfs_trace_schema",
       "//third_party/rust_crates:libc",
+      "//third_party/rust_crates:serde_json",
       "//third_party/rust_crates:serial_test",
+      "//third_party/rust_crates:test-case",
       "//third_party/rust_crates:zerocopy",
     ]
   },
@@ -201,8 +205,10 @@ rustc_binary("fake_usb_device_bin") {
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-sync",
+    "//src/starnix/modules/usbfs/testing:usbfs_trace_schema",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:serde_json",
   ]
 }
 
