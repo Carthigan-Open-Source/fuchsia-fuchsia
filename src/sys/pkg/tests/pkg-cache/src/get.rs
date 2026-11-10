@@ -660,7 +660,8 @@ async fn get_with_retained_protection_refetches_blobs() {
     let () = get_fut.await.unwrap().unwrap();
     assert_matches!(
         pkg.verify_contents(&dir).await,
-        Err(fuchsia_pkg_testing::VerificationError::MissingFile{path}) if path == "blob-to-refetch"
+        Err(fuchsia_pkg_testing::VerificationError::EntryExistsButBlobMissing { path })
+            if path == "blob-to-refetch"
     );
     assert!(!blobfs.blob_present_and_up_to_date(&blob_hash).await);
 

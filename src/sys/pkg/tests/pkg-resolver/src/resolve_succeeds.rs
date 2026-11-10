@@ -918,7 +918,8 @@ async fn ota_resolver_does_not_protect_blobs_from_gc() {
 
     assert_matches!(
         pkg.verify_contents(&resolved_pkg).await,
-        Err(fuchsia_pkg_testing::VerificationError::MissingFile{path}) if path == "unprotected-blob"
+        Err(fuchsia_pkg_testing::VerificationError::EntryExistsButBlobMissing { path })
+            if path == "unprotected-blob"
     );
 
     env.stop().await;
