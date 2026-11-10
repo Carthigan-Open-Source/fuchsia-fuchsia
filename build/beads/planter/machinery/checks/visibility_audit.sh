@@ -37,6 +37,13 @@ target_dirs = [
 ]
 target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 
+# Rules that are public by default in Bazel. shac's
+# bazel_visibility_for_public_by_default_types requires them to set
+# `visibility` explicitly, so a lone `"//visibility:private"` entry is not
+# redundant on them and omitting `visibility` is not a fix. Keep in sync with
+# PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
+PUBLIC_BY_DEFAULT_TYPES = frozenset({"config_setting", "exports_files"})
+
 candidate_files = {
     rel_bazel
     for rel_bazel in sorted(target_bazel_files)
@@ -1532,7 +1539,11 @@ for rel_path in sorted(candidate_files):
             if val in preexisting_vis:
                 continue
             if val == "//visibility:private":
-                if not has_pkg_default_vis and not (is_gn_synced_target and len(entries) == 1):
+                if (
+                    not has_pkg_default_vis
+                    and not (is_gn_synced_target and len(entries) == 1)
+                    and not (func_name in PUBLIC_BY_DEFAULT_TYPES and len(entries) == 1)
+                ):
                     emit_finding(
                         "redundant_private_visibility",
                         "error",
@@ -1576,6 +1587,13 @@ for rel_path in sorted(candidate_files):
                         "Never use '//visibility:public' when migrating GN targets to Bazel (per "
                         "determining_bazel_visibility/SKILL.md). Replace '//visibility:public' with "
                         '["//:__subpackages__"] for test support libraries and re-run fx bazel2gn.'
+                    )
+                elif len(target_rdeps) == 0 and not has_macro_injected_rdeps and func_name in PUBLIC_BY_DEFAULT_TYPES:
+                    rem = (
+                        f"Replace '//visibility:public' on '{target_name}' with "
+                        "visibility = [\"//visibility:private\"] as no external packages depend on it "
+                        f"(`{func_name}()` is public by default, so it must keep an explicit `visibility`), "
+                        "and re-run fx bazel2gn."
                     )
                 elif len(target_rdeps) == 0 and not has_macro_injected_rdeps:
                     rem = f"Omit 'visibility' on '{target_name}' (default private) as no external packages depend on it, and re-run fx bazel2gn."
