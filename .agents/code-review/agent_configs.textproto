@@ -8,10 +8,9 @@
 # Skills referenced without a "/" resolve under .agents/skills/<name>/SKILL.md.
 # Skills containing a "/" resolve relative to the fuchsia repository root.
 #
-# All entries must carry the "code-review-agent" tag. Most entries are
-# currently scoped to the vendor/google project while hosted agentic reviews
-# are being evaluated; subsystem-owned entries may be scoped to the fuchsia
-# project for their own paths.
+# Entries invoked automatically by the Gerrit CL Review Agent must carry the
+# "code-review-agent" tag. On-demand Gerrit Checks entries set automatic: false
+# and omit "code-review-agent" so they run only when manually triggered.
 
 # Default multi-perspective review agent for fuchsia CLs. Mirrors the
 # "turquoise-code-review-agent" entry in vendor/google; ids
@@ -356,5 +355,18 @@ configs: {
   skills: "starnix-guidelines"
   include_filters: {
     path_regex: "(.*/)?starnix/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-code-simplification"
+  display_name: "Fuchsia Code Simplification"
+  description: "On-demand review for dead branches, duplicated helpers, abstraction altitude, and localized clarity simplifications."
+  automatic: false
+  skills: "code-simplification"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.(rs|c|cc|cpp|h|hpp|py|go|gn|gni|bzl|bazel|fidl|cml)"
   }
 }

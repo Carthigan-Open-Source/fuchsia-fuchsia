@@ -159,6 +159,34 @@ class ResolveSkillsTest(unittest.TestCase):
     def test_entries_without_skills_add_nothing(self):
         self.assertEqual(_resolve(["docs/README.yaml"]), {})
 
+    def test_manual_automatic_false_entry_is_skipped(self):
+        cfg = (
+            CONFIG
+            + r"""
+configs: {
+  id: "manual-simplify"
+  automatic: false
+  skills: "code-simplification"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.rs"
+  }
+}
+"""
+        )
+        resolved = {
+            r["skill_path"]: r["files"]
+            for r in resolve_skills.resolve(cfg, ["src/lib/foo.rs"], ROOT)
+        }
+        self.assertEqual(
+            resolved,
+            {
+                "/repo/.agents/skills/rust_best_practices/SKILL.md": [
+                    "src/lib/foo.rs"
+                ]
+            },
+        )
+
     def test_exclude_filters(self):
         # Like CRACS, a file matching any exclude_filters block is dropped.
         self.assertEqual(
@@ -301,6 +329,15 @@ class ResolveSkillsTest(unittest.TestCase):
             "src/devices/skills/devicetree_schema/SKILL.md",
         ):
             self.assertEqual(resolved.get(skill), sorted(dts_files))
+        rs_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, ["src/lib/foo.rs"], root, project="fuchsia"
+            )
+        }
+        self.assertNotIn(
+            ".agents/skills/code-simplification/SKILL.md", rs_resolved
+        )
 
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
