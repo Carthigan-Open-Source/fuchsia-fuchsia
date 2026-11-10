@@ -28,6 +28,7 @@ cc_library(
     ],
     visibility = ["//src/lib/fsl:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_hlcpp",
         "//sdk/lib/syslog/cpp",
         "//src/lib/files",
