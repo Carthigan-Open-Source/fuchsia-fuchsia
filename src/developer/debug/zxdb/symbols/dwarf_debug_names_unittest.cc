@@ -11,6 +11,7 @@
 #include "llvm/DebugInfo/DWARF/DWARFContext.h"
 #include "src/developer/debug/zxdb/symbols/dwarf_binary_impl.h"
 #include "src/developer/debug/zxdb/symbols/function.h"
+#include "src/developer/debug/zxdb/symbols/input_location.h"
 #include "src/developer/debug/zxdb/symbols/module_symbols_impl.h"
 #include "src/developer/debug/zxdb/symbols/test_symbol_module.h"
 #include "src/developer/debug/zxdb/symbols/variable.h"
@@ -25,8 +26,9 @@ TEST(DwarfDebugNamesTest, LookupBuiltBinary) {
 
   ModuleSymbolsImpl* module = setup.symbols();
   ASSERT_TRUE(module);
+  EXPECT_TRUE(module->HasDebugNames());
 
-  const llvm::DWARFDebugNames* debug_names = module->binary()->GetDebugNames();
+  const llvm::DWARFDebugNames* debug_names = module->GetDebugNames();
   ASSERT_TRUE(debug_names);
 
   // Look up a known global function by unqualified name.
@@ -129,6 +131,55 @@ TEST(DwarfDebugNamesTest, LookupBuiltBinary) {
   EXPECT_TRUE(FindDebugNamesPrefixEntries(*debug_names, *module->binary(), "").empty());
   EXPECT_TRUE(
       FindDebugNamesPrefixEntries(*debug_names, *module->binary(), std::string_view()).empty());
+
+  // Resolving symbol input locations functions via .debug_names lookup.
+  SymbolContext symbol_context = SymbolContext::ForRelativeAddresses();
+  InputLocation input_loc((Identifier(TestSymbolModule::kMyFunctionName)));
+  auto locs = module->ResolveInputLocation(symbol_context, input_loc);
+  EXPECT_FALSE(locs.empty());
+
+  // Empty and global-only identifiers return empty without crashing or undefined behavior.
+  InputLocation empty_loc((Identifier()));
+  EXPECT_TRUE(module->ResolveInputLocation(symbol_context, empty_loc).empty());
+  InputLocation global_only_loc((Identifier(IdentifierQualification::kGlobal)));
+  EXPECT_TRUE(module->ResolveInputLocation(symbol_context, global_only_loc).empty());
+
+  // Unqualified lookups do not suffix-match namespaced or class member functions, while
+  // fully-qualified lookups succeed.
+  InputLocation unqual_ns_loc((Identifier(IdentifierComponent("NamespaceFunction"))));
+  EXPECT_TRUE(module->ResolveInputLocation(symbol_context, unqual_ns_loc).empty());
+  InputLocation unqual_member_loc((Identifier(IdentifierComponent("MyMemberOne"))));
+  EXPECT_TRUE(module->ResolveInputLocation(symbol_context, unqual_member_loc).empty());
+  InputLocation qual_ns_loc(TestSymbolModule::SplitName(TestSymbolModule::kNamespaceFunctionName));
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, qual_ns_loc).empty());
+
+  // Template function lookup succeeds even when -gsimple-template-names indexes only the base name.
+  InputLocation template_loc((Identifier(IdentifierComponent("LineLookupTest<0>"))));
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, template_loc).empty());
+
+  // Anonymous namespace functions resolve through .debug_names, both unqualified and when
+  // round-tripping the symbol's full identifier or explicit $anon qualification.
+  InputLocation anon_loc((Identifier(TestSymbolModule::kAnonNSFunctionName)));
+  auto anon_locs = module->ResolveInputLocation(symbol_context, anon_loc);
+  ASSERT_FALSE(anon_locs.empty());
+  InputLocation anon_roundtrip_loc(anon_locs[0].symbol().Get()->GetIdentifier());
+  EXPECT_FALSE(module->ResolveInputLocation(symbol_context, anon_roundtrip_loc).empty());
+  Identifier explicit_anon_id{IdentifierComponent(SpecialIdentifier::kAnon)};
+  explicit_anon_id.AppendComponent(IdentifierComponent(TestSymbolModule::kAnonNSFunctionName));
+  EXPECT_FALSE(
+      module->ResolveInputLocation(symbol_context, InputLocation(explicit_anon_id)).empty());
+
+  // Forcing the zxdb index disables both HasDebugNames() and GetDebugNames().
+  module->SetForceSlowIndex(true);
+  EXPECT_FALSE(module->HasDebugNames());
+  EXPECT_EQ(module->GetDebugNames(), nullptr);
+  module->SetForceSlowIndex(false);
+  EXPECT_TRUE(module->HasDebugNames());
+  EXPECT_NE(module->GetDebugNames(), nullptr);
+
+  // Source file lookup works via line table indexing without full DIE scans.
+  auto file_matches = module->FindFileMatches("zxdb_symbol_test.cc");
+  EXPECT_FALSE(file_matches.empty());
 }
 
 TEST(DwarfDebugNamesTest, IndexFallbackWhenAbsent) {
@@ -138,7 +189,17 @@ TEST(DwarfDebugNamesTest, IndexFallbackWhenAbsent) {
 
   ModuleSymbolsImpl* module = setup.symbols();
   ASSERT_TRUE(module);
-  EXPECT_EQ(module->binary()->GetDebugNames(), nullptr);
+  EXPECT_FALSE(module->HasDebugNames());
+  EXPECT_EQ(module->GetDebugNames(), nullptr);
+
+  // The zxdb index resolves symbols and source files when .debug_names is absent.
+  SymbolContext symbol_context = SymbolContext::ForRelativeAddresses();
+  InputLocation input_loc((Identifier(TestSymbolModule::kMyFunctionName)));
+  auto locs = module->ResolveInputLocation(symbol_context, input_loc);
+  EXPECT_FALSE(locs.empty());
+
+  auto file_matches = module->FindFileMatches("zxdb_symbol_test.cc");
+  EXPECT_FALSE(file_matches.empty());
 }
 
 }  // namespace

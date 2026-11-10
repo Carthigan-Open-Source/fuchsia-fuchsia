@@ -98,6 +98,9 @@ Callers and implementations must preserve these invariants:
 - Local type units in `.debug_names` use `.debug_info` offsets. Foreign type
   unit entries return `std::nullopt` until `zxdb` supports split DWARF
   (https://fxbug.dev/583730372).
+- Index fallback: when `.debug_names` is absent or empty, or when
+  `force_slow_index` is set, `ModuleSymbolsImpl` falls back to the full-DIE
+  `Index`.
 
 ## Side Effects
 
