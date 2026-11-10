@@ -49,10 +49,6 @@ pub struct SwdConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excessive_update_duration_seconds: Option<u32>,
 
-    /// Whether to use driver blob paging in pkg-cache.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
-    pub use_driver_blob_paging: bool,
-
     /// Earliest time, in seconds on the boot timeline (starting at 0), at which pkg-cache will
     /// trigger garbage collection after the system is committed during that boot. If the commit
     /// occurs after this time, garbage collection runs immediately. It is skipped if any garbage
