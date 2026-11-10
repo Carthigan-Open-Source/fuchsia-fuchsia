@@ -991,17 +991,27 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy, S: Deref<Target = SyncSender
     }
 }
 
+// Minimum number of additional unclaimed messages remaining in the FIFO (after the currently
+// claiming worker takes its message) before the receiver wakes another sleeping worker thread.
+// Keeping this at 4 ensures that a single 128 KiB page-in split into four 32 KiB chunks is
+// processed end-to-end by one worker thread without paying the scheduler cost of waking a second
+// worker for the tail chunk(s).
+const WAKE_ADDITIONAL_WORKER_THRESHOLD: u64 = 4;
+
 struct ReceiverState {
     claim_index: u64,
     committed_read_index: u64,
-    last_claim_write_index: u64,
     completed_slots: Box<[bool]>,
     data_available: EventSignal,
     space_available: EventSignal,
     wait_async_armed: bool,
     shutting_down: bool,
+    // Number of worker threads currently blocked in `port.wait`.
     sleeping_workers: usize,
+    // Number of claimed messages that have not yet been popped/retired.
     active_workers: usize,
+    // Number of unconsumed `PORT_KEY_WAKE` user packets currently queued on `port`.
+    pending_wakes: usize,
 }
 
 impl ReceiverState {
@@ -1010,7 +1020,6 @@ impl ReceiverState {
         Self {
             claim_index: initial_index,
             committed_read_index: initial_index,
-            last_claim_write_index: initial_index,
             completed_slots: vec![false; capacity as usize].into_boxed_slice(),
             data_available: EventSignal::new(SIG_DATA_AVAILABLE_0, SIG_DATA_AVAILABLE_1),
             space_available: EventSignal::new(SIG_SPACE_AVAILABLE_0, SIG_SPACE_AVAILABLE_1),
@@ -1018,6 +1027,7 @@ impl ReceiverState {
             shutting_down: false,
             sleeping_workers: 0,
             active_workers: 0,
+            pending_wakes: 0,
         }
     }
 }
@@ -1152,21 +1162,85 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
     }
 
     /// Notifies the receiver that the current worker thread (after popping its message) is about to
-    /// perform an operation that may block waiting for a subsequent message on this queue. If all
-    /// other workers are sleeping and unread messages were already queued before the waiter flag
-    /// was armed, wakes a sleeping worker to process them.
+    /// perform an operation that may block waiting for a subsequent message on this queue. If no
+    /// other worker is currently active, either wakes a sleeping worker immediately (if unread
+    /// messages are already queued) or arms `HAS_WAITER` and `wait_async` so the next incoming
+    /// message wakes a sleeping worker.
     pub fn will_maybe_reenter(&self) {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         if state.active_workers == 0
             && state.sleeping_workers > 0
-            && state.claim_index != state.last_claim_write_index
+            && !state.wait_async_armed
+            && !state.shutting_down
         {
-            let _ = self.port.queue(&zx::Packet::from_user_packet(
-                PORT_KEY_WAKE,
-                0,
-                zx::UserPacket::from_u8_array([0; 32]),
-            ));
+            let mut curr_write_head = self.inner.load_write_head(Ordering::Acquire);
+            loop {
+                if state.claim_index != curr_write_head.index() {
+                    self.wake_one_sleeping_worker(&mut state);
+                    break;
+                }
+                if self.try_arm_wait_async(&mut state, &mut curr_write_head).unwrap_or(true) {
+                    break;
+                }
+            }
         }
+    }
+
+    // Queues a user packet on `self.port` to wake one sleeping worker thread if any sleeping
+    // worker does not already have a wake or signal packet in flight.
+    fn wake_one_sleeping_worker(&self, state: &mut ReceiverState) {
+        if state.sleeping_workers > state.pending_wakes + usize::from(state.wait_async_armed)
+            && self
+                .port
+                .queue(&zx::Packet::from_user_packet(
+                    PORT_KEY_WAKE,
+                    0,
+                    zx::UserPacket::from_u8_array([0; 32]),
+                ))
+                .is_ok()
+        {
+            state.pending_wakes += 1;
+        }
+    }
+
+    // Wakes a sleeping worker if the unclaimed backlog after claiming a slot still has at least
+    // `WAKE_ADDITIONAL_WORKER_THRESHOLD` messages remaining.
+    fn maybe_wake_for_backlog(&self, state: &mut ReceiverState, curr_write_head: State) {
+        let remaining = curr_write_head.index().wrapping_sub(state.claim_index) & State::INDEX_MASK;
+        if remaining >= WAKE_ADDITIONAL_WORKER_THRESHOLD && !state.shutting_down {
+            self.wake_one_sleeping_worker(state);
+        }
+    }
+
+    // Attempts to set `HAS_WAITER` on `write_head` (expected to equal `*curr_write_head`) and arm
+    // `wait_async` on the VMO if not already armed. Returns `Ok(true)` if `wait_async` is armed,
+    // or `Ok(false)` (updating `*curr_write_head` to the observed value) if `write_head` changed
+    // concurrently.
+    fn try_arm_wait_async(
+        &self,
+        state: &mut ReceiverState,
+        curr_write_head: &mut State,
+    ) -> Result<bool, zx::Status> {
+        if !state.wait_async_armed {
+            let asleep_write_head = curr_write_head.with_waiter();
+            if let Err(actual) = self.inner.write_head_atomic().compare_exchange_weak(
+                curr_write_head.0,
+                asleep_write_head.0,
+                // `Ordering::Relaxed`: We are just publishing a sleep signal.
+                Ordering::Relaxed,
+                // `Ordering::Acquire`: exchange failed (writer likely pushed an item).
+                Ordering::Acquire,
+            ) {
+                *curr_write_head = State(actual);
+                return Ok(false);
+            }
+
+            let vmo = self.inner.mapping.vmo();
+            let mask = state.data_available.current_mask(SIG_SHUTDOWN);
+            vmo.wait_async(&self.port, PORT_KEY_SIGNAL, mask, zx::WaitAsyncOpts::empty())?;
+            state.wait_async_armed = true;
+        }
+        Ok(true)
     }
 
     // Waits for the next available message in the FIFO, optionally advancing `claim_index` and
@@ -1180,10 +1254,10 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
         F: FnOnce(&mut Message<'_, T>) -> R,
     {
         let mut state = self.state.lock();
+        // `Ordering::Acquire`: guarantees the writer has finished writing the new data to the
+        // VMO before the reader attempts to read it.
+        let mut curr_write_head = self.inner.load_write_head(Ordering::Acquire);
         loop {
-            // `Ordering::Acquire`: guarantees the writer has finished writing the new data to the
-            // VMO before the reader attempts to read it.
-            let mut curr_write_head = self.inner.load_write_head(Ordering::Acquire);
             if state.claim_index != curr_write_head.index() {
                 let slot_index = state.claim_index;
                 let slot_ptr = self.inner.get_slot_ptr(slot_index);
@@ -1200,36 +1274,12 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
                     Message { receiver: self, slot_index, claimed: claim, popped: false, item };
                 let res = on_claim(&mut msg);
 
-                // If another worker thread is still asleep, re-arm `HAS_WAITER` and `wait_async`
-                // so that if more items are pushed while this thread is busy processing `msg`,
-                // the sender will signal the VMO and wake the sleeping worker.
+                // Avoid arming `HAS_WAITER` while a worker is already active so the sender does not
+                // pay `zx_object_signal` and wake a second thread for a nearly empty queue.
+                // Instead, wake a sleeping worker from the receiver side only when the remaining
+                // unclaimed backlog reaches `WAKE_ADDITIONAL_WORKER_THRESHOLD`.
                 if claim {
-                    while state.sleeping_workers > 0
-                        && !state.wait_async_armed
-                        && !state.shutting_down
-                    {
-                        let asleep_write_head = curr_write_head.with_waiter();
-                        match self.inner.write_head_atomic().compare_exchange_weak(
-                            curr_write_head.0,
-                            asleep_write_head.0,
-                            Ordering::Relaxed,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => {
-                                let vmo = self.inner.mapping.vmo();
-                                let mask = state.data_available.current_mask(SIG_SHUTDOWN);
-                                vmo.wait_async(
-                                    &self.port,
-                                    PORT_KEY_SIGNAL,
-                                    mask,
-                                    zx::WaitAsyncOpts::empty(),
-                                )?;
-                                state.wait_async_armed = true;
-                            }
-                            Err(actual) => curr_write_head = State(actual),
-                        }
-                    }
-                    state.last_claim_write_index = curr_write_head.index();
+                    self.maybe_wake_for_backlog(&mut state, curr_write_head);
                 }
 
                 return Ok((msg, res));
@@ -1239,30 +1289,13 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
                 return Err(zx::Status::CANCELED);
             }
 
-            // The queue is empty. Inform the writer that we are going to sleep and waiting for a
-            // signal when new items are pushed.
-            if !state.wait_async_armed {
-                let asleep_write_head = curr_write_head.with_waiter();
-                if self
-                    .inner
-                    .write_head_atomic()
-                    .compare_exchange_weak(
-                        curr_write_head.0,
-                        asleep_write_head.0,
-                        // `Ordering::Relaxed`: We are just publishing a sleep signal.
-                        Ordering::Relaxed,
-                        // `Ordering::Acquire`: exchange failed (writer likely pushed an item).
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    continue;
-                }
-
-                let vmo = self.inner.mapping.vmo();
-                let mask = state.data_available.current_mask(SIG_SHUTDOWN);
-                vmo.wait_async(&self.port, PORT_KEY_SIGNAL, mask, zx::WaitAsyncOpts::empty())?;
-                state.wait_async_armed = true;
+            // The queue is empty. Only arm `HAS_WAITER` and `wait_async` when no other worker is
+            // currently active; an active worker will return to `next_internal` (or call
+            // `will_maybe_reenter`) once it finishes its message.
+            if state.active_workers == 0
+                && !self.try_arm_wait_async(&mut state, &mut curr_write_head)?
+            {
+                continue;
             }
 
             state.sleeping_workers += 1;
@@ -1273,7 +1306,9 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
             state.sleeping_workers -= 1;
             let packet = wait_res?;
 
-            if packet.key() == PORT_KEY_SIGNAL {
+            if packet.key() == PORT_KEY_WAKE {
+                state.pending_wakes = state.pending_wakes.saturating_sub(1);
+            } else if packet.key() == PORT_KEY_SIGNAL {
                 state.wait_async_armed = false;
                 if let zx::PacketContents::SignalOne(signals) = packet.contents() {
                     let observed = signals.observed();
@@ -1282,16 +1317,25 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
                     }
                     if observed.contains(SIG_SHUTDOWN) && !state.shutting_down {
                         state.shutting_down = true;
-                        for _ in 0..state.sleeping_workers {
-                            let _ = self.port.queue(&zx::Packet::from_user_packet(
-                                PORT_KEY_WAKE,
-                                0,
-                                zx::UserPacket::from_u8_array([0; 32]),
-                            ));
+                        let to_wake = state.sleeping_workers.saturating_sub(state.pending_wakes);
+                        for _ in 0..to_wake {
+                            if self
+                                .port
+                                .queue(&zx::Packet::from_user_packet(
+                                    PORT_KEY_WAKE,
+                                    0,
+                                    zx::UserPacket::from_u8_array([0; 32]),
+                                ))
+                                .is_ok()
+                            {
+                                state.pending_wakes += 1;
+                            }
                         }
                     }
                 }
             }
+
+            curr_write_head = self.inner.load_write_head(Ordering::Acquire);
         }
     }
 
@@ -2329,5 +2373,149 @@ mod tests {
         for h in handles {
             assert_eq!(h.join().expect("writer panicked"), Some(zx::Status::CANCELED));
         }
+    }
+
+    #[fuchsia::test]
+    fn test_receiver_avoids_waking_second_worker_when_nearly_empty_and_wakes_on_threshold() {
+        let vmo = zx::Vmo::create(65536).expect("VMO creation failed");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
+
+        let sender = SyncSender::<TestMessage>::new(vmo, 8, 16).expect("Sender creation failed");
+        let receiver =
+            Arc::new(Receiver::<TestMessage>::new(vmo_dup, 16).expect("Receiver creation failed"));
+
+        // Push 1 item and claim it on Worker 1 (this thread) so `active_workers == 1`.
+        sender.push(TestMessage { val: 1 }).expect("push 1");
+        let msg1 = receiver.claim().expect("claim 1");
+        assert_eq!(msg1.val, 1);
+
+        // Spawn Worker 2 while Worker 1 is active (`active_workers == 1`).
+        let rx2 = Arc::clone(&receiver);
+        let worker2 = thread::spawn(move || {
+            let msg = rx2.claim().expect("worker 2 claim");
+            let val = msg.val;
+            msg.pop().expect("worker 2 pop");
+            val
+        });
+
+        // Wait until Worker 2 is asleep in `next_internal`.
+        while receiver.state.lock().sleeping_workers == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Because Worker 1 is active, `HAS_WAITER` must not be armed on `write_head`.
+        assert!(!receiver.inner.load_write_head(Ordering::Acquire).has_waiter());
+        assert!(!receiver.state.lock().wait_async_armed);
+
+        // Push 4 more items (so claiming the first leaves `remaining == 3 ==
+        // WAKE_ADDITIONAL_WORKER_THRESHOLD - 1`). Neither pushing nor claiming should wake
+        // Worker 2!
+        for val in [2, 3, 4, 5] {
+            sender.push(TestMessage { val }).expect("push");
+        }
+        msg1.pop().expect("pop 1");
+
+        // Worker 1 claims item 2 (remaining = 3 < 4), item 3 (remaining = 2 < 4), item 4
+        // (remaining = 1 < 4), and item 5 (remaining = 0).
+        for expected in [2, 3, 4, 5] {
+            let msg = receiver.claim().expect("claim");
+            assert_eq!(msg.val, expected);
+            assert_eq!(receiver.state.lock().sleeping_workers, 1);
+            msg.pop().expect("pop");
+        }
+
+        // Now push 6 items (vals 10..16). When Worker 1 claims val 10 (`remaining == 5 >= 4`) and
+        // val 11 (`remaining == 4 >= 4`), `pending_wakes` must deduplicate the wake packet so only
+        // 1 `PORT_KEY_WAKE` packet is queued for Worker 2.
+        for val in 10..16 {
+            sender.push(TestMessage { val }).expect("push burst");
+        }
+        let msg10 = receiver.claim().expect("claim 10");
+        assert_eq!(msg10.val, 10);
+        let msg11 = receiver.claim().expect("claim 11");
+        assert_eq!(msg11.val, 11);
+
+        let worker2_val = worker2.join().expect("worker 2 panicked");
+        assert_eq!(worker2_val, 12);
+        assert_eq!(receiver.state.lock().pending_wakes, 0);
+        msg10.pop().expect("pop 10");
+        msg11.pop().expect("pop 11");
+
+        for expected in 13..16 {
+            let msg = receiver.claim().expect("claim rest");
+            assert_eq!(msg.val, expected);
+            msg.pop().expect("pop rest");
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_receiver_will_maybe_reenter_arms_waiter_or_wakes_worker() {
+        let vmo = zx::Vmo::create(65536).expect("VMO creation failed");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
+
+        let sender = SyncSender::<TestMessage>::new(vmo, 8, 16).expect("Sender creation failed");
+        let receiver =
+            Arc::new(Receiver::<TestMessage>::new(vmo_dup, 16).expect("Receiver creation failed"));
+
+        // Case 1: Queue is empty when `will_maybe_reenter` is called -> arms `HAS_WAITER` +
+        // `wait_async` so a subsequent push wakes the sleeping worker.
+        sender.push(TestMessage { val: 100 }).expect("push 100");
+        let msg100 = receiver.claim().expect("claim 100");
+
+        let rx2 = Arc::clone(&receiver);
+        let worker2 = thread::spawn(move || {
+            let msg = rx2.claim().expect("worker 2 claim");
+            let val = msg.val;
+            msg.pop().expect("worker 2 pop");
+            val
+        });
+        while receiver.state.lock().sleeping_workers == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Calling `will_maybe_reenter` while `msg100` is still claimed (`active_workers == 1`) is a
+        // no-op.
+        receiver.will_maybe_reenter();
+        assert!(!receiver.state.lock().wait_async_armed);
+        assert!(!receiver.inner.load_write_head(Ordering::Acquire).has_waiter());
+
+        // Worker 1 pops its message (`active_workers` -> 0) and calls `will_maybe_reenter` before
+        // blocking on a re-entrant operation.
+        msg100.pop().expect("pop 100");
+        assert!(!receiver.state.lock().wait_async_armed);
+        receiver.will_maybe_reenter();
+        assert!(receiver.state.lock().wait_async_armed);
+        assert!(receiver.inner.load_write_head(Ordering::Acquire).has_waiter());
+
+        sender.push(TestMessage { val: 101 }).expect("push 101");
+        assert_eq!(worker2.join().expect("worker 2 panicked"), 101);
+
+        // Case 2: An item was already pushed while Worker 1 was active (without waking Worker 2) ->
+        // `will_maybe_reenter` wakes Worker 2 immediately via `PORT_KEY_WAKE`.
+        sender.push(TestMessage { val: 200 }).expect("push 200");
+        let msg200 = receiver.claim().expect("claim 200");
+
+        let rx3 = Arc::clone(&receiver);
+        let worker3 = thread::spawn(move || {
+            let msg = rx3.claim().expect("worker 3 claim");
+            let val = msg.val;
+            msg.pop().expect("worker 3 pop");
+            val
+        });
+        while receiver.state.lock().sleeping_workers == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Push 201 while Worker 1 is still active (`HAS_WAITER` is not set, so Worker 3 stays
+        // asleep).
+        sender.push(TestMessage { val: 201 }).expect("push 201");
+        assert_eq!(receiver.state.lock().sleeping_workers, 1);
+
+        // Worker 1 pops 200 and calls `will_maybe_reenter`, which must wake Worker 3 for 201.
+        msg200.pop().expect("pop 200");
+        receiver.will_maybe_reenter();
+        assert_eq!(worker3.join().expect("worker 3 panicked"), 201);
     }
 }

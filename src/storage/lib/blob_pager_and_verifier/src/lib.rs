@@ -1116,13 +1116,13 @@ impl delivery::DeliveryQueueProvider for Cache {
             queue.busy = true;
         }
 
-        // `process_one_inline_tail` is reentrant and may block on a parent VMO page fault that
-        // requires another delivery worker thread to process `DeliveryCommand::Data` from
-        // `receiver`.
-        receiver.will_maybe_reenter();
-
         let mut current = data;
         loop {
+            // `process_one_inline_tail` is reentrant and may block on a parent VMO page fault that
+            // requires another delivery worker thread to process `DeliveryCommand::Data` from
+            // `receiver`.
+            receiver.will_maybe_reenter();
+
             if let Err(error) = self.process_one_inline_tail(current) {
                 log::warn!(error:?; "Failed to process ChildInlineTail");
             }
