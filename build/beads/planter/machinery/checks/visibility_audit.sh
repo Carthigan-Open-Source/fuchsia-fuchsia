@@ -42,6 +42,30 @@ target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 # `visibility` explicitly, so a lone `"//visibility:private"` entry is not
 # redundant on them and omitting `visibility` is not a fix. Keep in sync with
 # PUBLIC_BY_DEFAULT_TYPES in scripts/shac/bazel_lint/checks/visibility_utils.py.
+
+# Normalize a visibility label to (package, kind), or None if it is not a package spec.
+def parse_spec(label, pkg):
+    if label == "//visibility:public":
+        return ("", "public")
+    if label.startswith(":"):
+        label = "//" + pkg + label
+    m = re.fullmatch(r"//([^:]*):(__pkg__|__subpackages__)", label)
+    if not m:
+        return None
+    return (m.group(1), m.group(2))
+
+# True when `cover` (a __subpackages__ or public spec) grants everything `spec` grants.
+def covers(cover, spec):
+    if cover == spec:
+        return False
+    c_pkg, c_kind = cover
+    s_pkg, s_kind = spec
+    if c_kind == "public":
+        return s_kind != "public"
+    if c_kind != "__subpackages__" or s_kind == "public":
+        return False
+    return c_pkg == "" or s_pkg == c_pkg or s_pkg.startswith(c_pkg + "/")
+
 PUBLIC_BY_DEFAULT_TYPES = frozenset({"config_setting", "exports_files"})
 
 candidate_files = {
@@ -1500,6 +1524,8 @@ for rel_path in sorted(candidate_files):
             and target_name not in orig_gn_vis_map
             and target_name in orig_gn_unrestricted_targets
             and is_public_lib_rule
+            # testonly libraries are never tree-wide SDK API, so narrowing them is allowed.
+            and not (is_testonly and not func_name.startswith("idk_"))
             and (func_name.startswith("idk_") or rl.is_public_sdk_or_ulib_pkg(pkg_path))
         )
         allow_unrestricted_gn_subpkgs = is_unrestricted_public_lib
@@ -2295,6 +2321,29 @@ for rel_path in sorted(candidate_files):
                                 "visibility if private to the package) and re-run fx bazel2gn."
                             ),
                         )
+
+
+        vis_specs = []
+        for val, lineno in entries:
+            spec = parse_spec(val, pkg_path)
+            if spec:
+                vis_specs.append((val, spec, lineno))
+
+        for val, spec, lineno in vis_specs:
+            if new_lines is not None and lineno not in new_lines:
+                continue
+            if lineno > 0 and lineno <= len(src_lines) and "bazel2gn" in src_lines[lineno - 1]:
+                continue
+            cover_val = next((c_val for c_val, c_spec, _ in vis_specs if covers(c_spec, spec)), None)
+            if cover_val:
+                emit_finding(
+                    "redundant_visibility_entry",
+                    "error",
+                    rel_path,
+                    lineno,
+                    f"Visibility entry \"{val}\" is redundant: \"{cover_val}\" in the same list already grants it.",
+                    "Delete the redundant entry. A \"//<pkg>:__subpackages__\" entry already covers \"//<pkg>:__pkg__\" and every \"//<pkg>/<sub>:__pkg__\" or \"//<pkg>/<sub>:__subpackages__\" entry, and \"//visibility:public\" covers all entries. Then re-run `fx bazel2gn` so BUILD.gn drops the matching GN visibility entry too.",
+                )
 
         has_target_err = any(
             f.get("severity", "").lower() != "info" for f in findings[target_start_findings:]

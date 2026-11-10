@@ -40,7 +40,7 @@
         },
         {
             "name": "visibility_audit",
-            "description": "Audits BUILD.bazel visibility via find_rdeps, restricted rust_crates allowlists, and cross-package dep access (overbroad_public_visibility, visibility_narrowed, visibility_widened_beyond_gn, missing_rust_crates_visibility, inaccessible_cross_package_dep).",
+            "description": "Audits BUILD.bazel visibility via find_rdeps, restricted rust_crates allowlists, and cross-package dep access (overbroad_public_visibility, visibility_narrowed, redundant_covered_visibility_entry, visibility_widened_beyond_gn, missing_rust_crates_visibility, inaccessible_cross_package_dep).",
             "script_file": "visibility_audit.sh",
             "enabled": true
         },
