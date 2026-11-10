@@ -50,6 +50,7 @@ cml_shard(
         "//src/devices/testing:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",
+        "//src/memory/pressure_signaler:__pkg__",
         "//src/storage/fxfs:__pkg__",
         "//src/sys/test_runners/elf:__pkg__",
         "//src/sys/test_runners/gtest:__pkg__",
