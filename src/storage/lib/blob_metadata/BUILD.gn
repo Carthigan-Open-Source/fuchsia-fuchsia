@@ -54,8 +54,6 @@ rustc_library("blob_metadata") {
   deps = [
     "//src/storage/lib/delivery_blob",
     "//src/storage/type-fprint:fprint",
-    "//src/sys/pkg/lib/fuchsia-merkle",
-    "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:serde",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:zerocopy",

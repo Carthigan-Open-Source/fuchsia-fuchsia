@@ -6,7 +6,6 @@ pub mod zerocopy_serialization;
 
 use delivery_blob::compression::{ChunkedArchiveError, CompressionAlgorithm, CompressionInfo};
 use fprint::TypeFingerprint;
-use fuchsia_merkle::{Hash, MerkleVerifier};
 use fxfs_macros::{Migrate, migrate_nodefault};
 use serde::{Deserialize, Serialize};
 
@@ -28,15 +27,6 @@ impl BlobMetadata {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::empty()
-    }
-
-    pub fn into_merkle_verifier(self, root: Hash) -> Result<MerkleVerifier, anyhow::Error> {
-        let hashes = if self.merkle_leaves.is_empty() {
-            Box::new([root])
-        } else {
-            self.merkle_leaves.into_iter().map(Into::into).collect::<Box<[Hash]>>()
-        };
-        Ok(MerkleVerifier::new(root, hashes)?)
     }
 }
 
