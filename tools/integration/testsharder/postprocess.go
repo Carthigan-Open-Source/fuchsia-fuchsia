@@ -433,13 +433,7 @@ func MarkShardsSkipped(shards []*Shard) ([]*Shard, error) {
 			if test.Affected {
 				return nil, errSkippedAffectedTest
 			}
-			summary.Tests = append(summary.Tests, runtests.TestDetails{
-				Name:        test.Name,
-				GNLabel:     test.Label,
-				SourceLabel: test.SourceLabel,
-				Status:      runtests.TestSkipped,
-				Tags:        test.Tags,
-			})
+			summary.Tests = append(summary.Tests, skippedTestDetails(test))
 		}
 		newShard := *shard
 		newShard.Skippable = true
@@ -456,19 +450,24 @@ func AddSummariesToShards(shards []*Shard) []*Shard {
 	for _, shard := range shards {
 		var summary runtests.TestSummary
 		for _, test := range shard.Tests {
-			summary.Tests = append(summary.Tests, runtests.TestDetails{
-				Name:        test.Name,
-				GNLabel:     test.Label,
-				SourceLabel: test.SourceLabel,
-				Status:      runtests.TestSkipped,
-				Tags:        test.Tags,
-			})
+			summary.Tests = append(summary.Tests, skippedTestDetails(test))
 		}
 		newShard := *shard
 		newShard.SummaryIfSkipped = summary
 		newShards = append(newShards, &newShard)
 	}
 	return newShards
+}
+
+func skippedTestDetails(test Test) runtests.TestDetails {
+	return runtests.TestDetails{
+		Name:        test.Name,
+		GNLabel:     test.Label,
+		SourceLabel: test.SourceLabel,
+		Status:      runtests.TestSkipped,
+		Tags:        test.Tags,
+		Metadata:    test.Metadata,
+	}
 }
 
 func divRoundUp(a, b int) int {
