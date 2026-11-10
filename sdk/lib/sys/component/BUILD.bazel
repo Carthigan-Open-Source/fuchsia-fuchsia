@@ -29,6 +29,7 @@ cml_shard(
     includes = [":realm_builder_no_diagnostics.shard"],
     shard = "realm_builder.shard.cml",
     visibility = [
+        "//src/developer/process_explorer/tests:__pkg__",
         "//src/lib/fuchsia-component-test:__pkg__",
         "//src/lib/fuchsia-rseq:__pkg__",
         "//src/performance/memory/thrasher:__pkg__",

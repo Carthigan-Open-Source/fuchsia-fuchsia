@@ -20,6 +20,7 @@ test_suite(
     tests = [
         "//src/developer/console/test:tests",
         "//src/developer/hw_info:tests",
+        "//src/developer/process_explorer/tests",
         "//src/developer/remote-control/identify-host:tests",
     ],
 )
