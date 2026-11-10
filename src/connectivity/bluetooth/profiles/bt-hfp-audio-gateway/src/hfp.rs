@@ -504,11 +504,17 @@ mod tests {
                 .iter()
                 .map(Into::into)
                 .collect();
-        server
+        let _ = server
             .receiver
             .as_ref()
             .unwrap()
-            .connected(&bt::PeerId { value: 1 }, chan, &proto)
+            .connected(bredr::ConnectionReceiver2ConnectedRequest {
+                peer_id: Some(bt::PeerId { value: 1 }),
+                channel: Some(chan),
+                protocol: Some(proto),
+                ..Default::default()
+            })
+            .check()
             .expect("succeed");
         assert!(exec.run_until_stalled(&mut call_manager).is_ready());
     }

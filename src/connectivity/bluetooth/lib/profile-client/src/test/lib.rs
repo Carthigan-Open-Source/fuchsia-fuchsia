@@ -32,7 +32,7 @@ pub enum ConnectChannel {
 pub struct TestProfileServer {
     profile_request_stream: bredr::ProfileRequestStream,
     search_results_proxy: Option<bredr::SearchResultsProxy>,
-    connection_receiver_proxy: Option<bredr::ConnectionReceiverProxy>,
+    connection_receiver_proxy: Option<bredr::ConnectionReceiver2Proxy>,
     advertise_responder: Option<bredr::ProfileAdvertiseResponder>,
 }
 
@@ -96,7 +96,8 @@ impl TestProfileServer {
         let request = self.profile_request_stream.next().await;
         match request {
             Some(Ok(bredr::ProfileRequest::Advertise { payload, responder, .. })) => {
-                self.connection_receiver_proxy = Some(payload.receiver.unwrap().into_proxy());
+                self.connection_receiver_proxy =
+                    Some(payload.connection_receiver.unwrap().into_proxy());
                 if let Some(_old_responder) = self.advertise_responder.replace(responder) {
                     panic!("Got new advertise request before old request is complete.");
                 }
@@ -194,8 +195,14 @@ impl TestProfileServer {
 
         let connection_receiver_proxy =
             self.connection_receiver_proxy.as_ref().expect("Connection receiver proxy");
-        connection_receiver_proxy
-            .connected(&peer_id.into(), far_bredr_channel, &protocol_list)
+        let _ = connection_receiver_proxy
+            .connected(bredr::ConnectionReceiver2ConnectedRequest {
+                peer_id: Some(peer_id.into()),
+                channel: Some(far_bredr_channel),
+                protocol: Some(protocol_list),
+                ..Default::default()
+            })
+            .check()
             .expect("Connected");
 
         near_bt_channel

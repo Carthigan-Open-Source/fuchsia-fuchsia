@@ -203,7 +203,9 @@ mod tests {
     use crate::types::ModelId;
     use assert_matches::assert_matches;
     use bt_channel_test_support::{Transport, create_test_channels};
-    use fidl_fuchsia_bluetooth_bredr::{DataElement, ProfileMarker};
+    use fidl_fuchsia_bluetooth_bredr::{
+        ConnectionReceiver2ConnectedRequest, DataElement, ProfileMarker,
+    };
     use fuchsia_bluetooth::types::Address;
     use futures::FutureExt;
     use test_case::test_case;
@@ -228,12 +230,12 @@ mod tests {
         // Expect the RFCOMM advertisement.
         let profile_event = profile_server.select_next_some().await.expect("FIDL response");
         let (request, _responder) = profile_event.into_advertise().expect("Advertise request");
-        let connect_proxy = request.receiver.unwrap().into_proxy();
+        let connect_proxy = request.connection_receiver.unwrap().into_proxy();
 
         // Remote peer connection.
         let id = PeerId(123);
         let (local, mut remote) = create_test_channels(transport);
-        let protocol = &[
+        let protocol = vec![
             ProtocolDescriptor {
                 protocol: Some(ProtocolIdentifier::L2Cap),
                 params: Some(vec![]),
@@ -246,7 +248,15 @@ mod tests {
                 ..Default::default()
             },
         ];
-        connect_proxy.connected(&id.into(), local.try_into().unwrap(), protocol).unwrap();
+        let _ = connect_proxy
+            .connected(ConnectionReceiver2ConnectedRequest {
+                peer_id: Some(id.into()),
+                channel: Some(local.try_into().unwrap()),
+                protocol: Some(protocol),
+                ..Default::default()
+            })
+            .check()
+            .unwrap();
 
         // Expect the MessageStream to produce the connected event.
         let connected_id = message_stream.select_next_some().await;

@@ -437,14 +437,14 @@ mod tests {
         profile: &mut ProfileRequestStream,
     ) -> (
         bredr::SearchResultsProxy,
-        (bredr::ConnectionReceiverProxy, bredr::ProfileAdvertiseResponder),
+        (bredr::ConnectionReceiver2Proxy, bredr::ProfileAdvertiseResponder),
     ) {
         let mut search_request = None;
         let mut advertisement = None;
         while let Some(req) = profile.next().await {
             match req {
                 Ok(bredr::ProfileRequest::Advertise { payload, responder, .. }) => {
-                    let connect_proxy = payload.receiver.unwrap().into_proxy();
+                    let connect_proxy = payload.connection_receiver.unwrap().into_proxy();
                     advertisement = Some((connect_proxy, responder));
                 }
                 Ok(bredr::ProfileRequest::Search { payload, .. }) => {
@@ -539,11 +539,14 @@ mod tests {
         let protocol: Vec<bredr::ProtocolDescriptor> =
             build_rfcomm_protocol(random_channel_number).iter().map(Into::into).collect();
         assert_matches!(
-            connect_proxy.connected(
-                &remote_id.into(),
-                local_channel.try_into().unwrap(),
-                &protocol,
-            ),
+            connect_proxy
+                .connected(bredr::ConnectionReceiver2ConnectedRequest {
+                    peer_id: Some(remote_id.into()),
+                    channel: Some(local_channel.try_into().unwrap()),
+                    protocol: Some(protocol),
+                    ..Default::default()
+                })
+                .check(),
             Ok(_)
         );
     }

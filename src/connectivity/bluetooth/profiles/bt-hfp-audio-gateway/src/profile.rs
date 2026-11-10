@@ -62,7 +62,7 @@ pub(crate) mod test_server {
     /// registration.
     pub(crate) struct LocalProfileTestServer {
         pub stream: bredr::ProfileRequestStream,
-        pub receiver: Option<bredr::ConnectionReceiverProxy>,
+        pub receiver: Option<bredr::ConnectionReceiver2Proxy>,
         pub results: Option<bredr::SearchResultsProxy>,
         pub connections: Vec<Channel>,
     }
@@ -87,7 +87,7 @@ pub(crate) mod test_server {
                         if self.is_registration_complete() {
                             panic!("unexpected second advertise request");
                         }
-                        self.receiver = Some(payload.receiver.unwrap().into_proxy());
+                        self.receiver = Some(payload.connection_receiver.unwrap().into_proxy());
                         let _ = responder.send(Ok(&bredr::ProfileAdvertiseResponse {
                             services: payload.services.clone(),
                             ..Default::default()
