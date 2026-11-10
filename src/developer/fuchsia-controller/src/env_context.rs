@@ -176,7 +176,7 @@ impl EnvContext {
         Ok(Self { context, device_connection, target_spec, lib_ctx })
     }
 
-    async fn invariant_check(&self) -> Result<()> {
+    async fn invariant_check(&self) -> Result<Arc<Connection>> {
         log::debug!(
             "Checking connectivity invariant for EnvContext: {}",
             logging::log_id(&self.context)
@@ -194,12 +194,16 @@ impl EnvContext {
                 logging::log_id(&self.context)
             );
         }
-        if device_connection.is_none() || device_connection_is_terminated {
-            *device_connection =
-                Some(new_device_connection(&self.context, &self.target_spec).await?);
-        }
+        let conn = match &*device_connection {
+            Some(conn) if !device_connection_is_terminated => Arc::clone(conn),
+            _ => {
+                let conn = new_device_connection(&self.context, &self.target_spec).await?;
+                *device_connection = Some(Arc::clone(&conn));
+                conn
+            }
+        };
         log::debug!("Invariant check successful: {}", logging::log_id(&self.context));
-        Ok(())
+        Ok(conn)
     }
 
     async fn connect_remote_control_helper<F, Fut>(&self, func: F) -> Result<zx_types::zx_handle_t>
@@ -232,23 +236,32 @@ impl EnvContext {
         // hurt to keep this here, but we may want to re-examine its usefulness in the future.
         const MAX_RECONNECT_ATTEMPTS: u32 = 1;
         for attempt in 0..=MAX_RECONNECT_ATTEMPTS {
-            self.invariant_check().await?;
+            let conn = self.invariant_check().await?;
             let t = Duration::from_secs_f64(self.context.get(ffx_config::keys::PROXY_TIMEOUT)?);
-            match timeout::timeout(t, async {
-                let rcs_proxy = self.device_connection.lock().await.as_ref().unwrap().rcs_proxy_fdomain().await?;
-                log::debug!(
-                    "Acquired remote_control_proxy for EnvContext instance: {}",
-                    logging::log_id(&self.context)
-                );
-                func(rcs_proxy).await
-            }).await.map_err(|_| {
-            anyhow::anyhow!("Timed out attempting to get remote control proxy. This happened after verifying that we can connect to the device, so the device has likely disconnected in the interim.")
-                }) {
-                // No timeout here (there are two layers of errors)
-                Ok(res) => {
-                    return Ok(res?);
+            let rcs_res = timeout::timeout(t, conn.rcs_proxy_fdomain())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Timed out attempting to get remote control proxy. This happened after \
+                         verifying that we can connect to the device, so the device has likely \
+                         disconnected in the interim."
+                    )
+                })
+                .and_then(|res| res.map_err(anyhow::Error::from));
+            match rcs_res {
+                Ok(rcs_proxy) => {
+                    log::debug!(
+                        "Acquired remote_control_proxy for EnvContext instance: {}",
+                        logging::log_id(&self.context)
+                    );
+                    return func(rcs_proxy).await;
                 }
                 Err(e) => {
+                    let mut guard = self.device_connection.lock().await;
+                    if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                        *guard = None;
+                    }
+                    drop(guard);
                     if attempt < MAX_RECONNECT_ATTEMPTS {
                         log::warn!("{e} Attempting to connect once more");
                     } else {
@@ -271,9 +284,8 @@ impl EnvContext {
         // first place.
         //
         // See said function for the explanation of what it's doing and a "bit of history."
-        self.invariant_check().await?;
-        let (fdomain, _) =
-            self.device_connection.lock().await.as_ref().unwrap().fdomain_client().await?;
+        let conn = self.invariant_check().await?;
+        let (fdomain, _) = conn.fdomain_client().await?;
         Ok(fdomain)
     }
 
@@ -412,5 +424,78 @@ mod tests {
     fn test_unflatten_conflict_dict_then_scalar() {
         let input = json!({"foo.bar": 2, "foo": 1});
         assert!(unflatten_json(input).is_err());
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_connect_remote_control_helper_clears_stale_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let isolate_dir = tempfile::tempdir().unwrap();
+        let sock_path = isolate_dir.path().join("nonexistent_usb.sock");
+        let config = json!({
+            "proxy.timeout_secs": 0.05,
+            "connectivity.usb_socket_path": sock_path.to_str().unwrap(),
+            "target.default": "usb:cid:999",
+        });
+        let env_ctx = EnvContext::new(
+            Weak::new(),
+            Some(config.to_string()),
+            Some(isolate_dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let stale_conn =
+            Arc::new(Connection::from_fdomain_client(fdomain_local::local_client(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Err(zx_status::Status::PEER_CLOSED)
+            })));
+        assert!(!stale_conn.is_terminated());
+        *env_ctx.device_connection.lock().await = Some(stale_conn);
+        let res = env_ctx.connect_remote_control_helper(|_| async { Ok(1) }).await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(env_ctx.device_connection.lock().await.is_none());
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_connect_remote_control_helper_preserves_concurrent_reconnect_and_retries() {
+        let isolate_dir = tempfile::tempdir().unwrap();
+        let sock_path = isolate_dir.path().join("nonexistent_usb.sock");
+        let config = json!({
+            "proxy.timeout_secs": 0.05,
+            "connectivity.usb_socket_path": sock_path.to_str().unwrap(),
+            "target.default": "usb:cid:999",
+        });
+        let env_ctx = Arc::new(
+            EnvContext::new(
+                Weak::new(),
+                Some(config.to_string()),
+                Some(isolate_dir.path().to_path_buf()),
+            )
+            .unwrap(),
+        );
+        let healthy_conn = Arc::new(Connection::from_fdomain_client(
+            fdomain_local::local_client_fdomain(|_channel| {}),
+        ));
+        let env_ctx_clone = Arc::clone(&env_ctx);
+        let healthy_conn_clone = Arc::clone(&healthy_conn);
+        let stale_conn =
+            Arc::new(Connection::from_fdomain_client(fdomain_local::local_client(move || {
+                *env_ctx_clone.device_connection.lock_blocking() =
+                    Some(Arc::clone(&healthy_conn_clone));
+                Err(zx_status::Status::PEER_CLOSED)
+            })));
+        *env_ctx.device_connection.lock().await = Some(stale_conn);
+        let res = env_ctx.connect_remote_control_helper(|_| async { Ok(42) }).await.unwrap();
+        assert_eq!(res, 42);
+        assert!(
+            env_ctx
+                .device_connection
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &healthy_conn))
+        );
     }
 }
