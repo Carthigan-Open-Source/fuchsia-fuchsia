@@ -29,7 +29,6 @@ go_library(
         "//tools/lib/osmisc",
         "//tools/lib/retry",
         "//tools/net/sshutil",
-        "//tools/net/tftp",
     ],
 )
 

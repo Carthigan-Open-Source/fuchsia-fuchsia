@@ -26,7 +26,6 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
 	"go.fuchsia.dev/fuchsia/tools/net/netboot"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
-	"go.fuchsia.dev/fuchsia/tools/net/tftp"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -124,7 +123,6 @@ type Device struct {
 	opts     Options
 	signers  []ssh.Signer
 	serial   io.ReadWriteCloser
-	tftp     tftp.Client
 	stopping uint32
 }
 
@@ -179,11 +177,6 @@ func NewDevice(ctx context.Context, config DeviceConfig, opts Options) (*Device,
 		signers:              signers,
 		serial:               s,
 	}, nil
-}
-
-// Tftp returns a tftp client interface for the device.
-func (t *Device) Tftp() tftp.Client {
-	return t.tftp
 }
 
 // Nodename returns the name of the node.

@@ -64,7 +64,6 @@ if (is_host) {
       "//tools/lib/streams",
       "//tools/lib/subprocess",
       "//tools/net/netboot",
-      "//tools/net/tftp",
     ]
   }
 }
@@ -123,7 +122,6 @@ if (is_host) {
       "//tools/net/netboot",
       "//tools/net/netutil",
       "//tools/net/sshutil",
-      "//tools/net/tftp",
       "//tools/testing/testrunner:constants",
     ]
   }
