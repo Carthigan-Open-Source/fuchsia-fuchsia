@@ -1187,16 +1187,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/zircon/lib/zircon/BUILD.bazel",
-            "targets": [
-                "headers",
-                "zircon",
-                "zircon.as-needed",
-                "zircon_idk"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "third_party/crashpad/BUILD.bazel",
             "targets": [
                 "compat",

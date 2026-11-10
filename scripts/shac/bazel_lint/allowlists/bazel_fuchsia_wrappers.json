@@ -831,16 +831,6 @@
             ]
         },
         {
-            "path": "src/zircon/lib/zircon/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "headers",
-                "zircon",
-                "zircon-headers",
-                "zircon.as-needed"
-            ]
-        },
-        {
             "path": "third_party/boringssl/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [
