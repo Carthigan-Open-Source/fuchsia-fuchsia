@@ -43,7 +43,10 @@ template("ctf_or_integration_test") {
       }
     }
   } else {
+    # Retained in GN because bazel2gn does not translate `resources` on an
+    # `fx_package` with `test_components`.
     fuchsia_test_package(target_name) {
+      package_name = "${target_name}-gn"
       deps = DEPS + [
                # https://fxbug.dev/42052321: Dep included for affected tests presubmit
                "//src/sys/component_manager:component-manager-realm-builder-cmp",
@@ -105,34 +108,37 @@ group("ctf-tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-rustc_test("realm_integration_test_bin") {
-  sources = [ "src/integration_test.rs" ]
-  source_root = "src/integration_test.rs"
-  edition = "2024"
-  deps = [
-    "//examples/components/routing/fidl:echo_rust",
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
-    "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-fs",
-  ]
+if (is_fuchsia) {
+  rustc_test("realm_integration_test_bin") {
+    sources = [ "src/integration_test.rs" ]
+    source_root = "src/integration_test.rs"
+    edition = "2024"
+    deps = [
+      "//examples/components/routing/fidl:echo_rust",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+      "//sdk/rust/zx",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-fs",
+    ]
+  }
 }
-
-rustc_test("realm_namespace_test_bin") {
-  sources = [ "src/namespace_test.rs" ]
-  source_root = "src/namespace_test.rs"
-  edition = "2024"
-  deps = [
-    "//examples/components/routing/fidl:echo_rust",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-component",
-  ]
+if (is_fuchsia) {
+  rustc_test("realm_namespace_test_bin") {
+    sources = [ "src/namespace_test.rs" ]
+    source_root = "src/namespace_test.rs"
+    edition = "2024"
+    deps = [
+      "//examples/components/routing/fidl:echo_rust",
+      "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-component",
+    ]
+  }
 }
 
 fuchsia_component_manifest("no_program-manifest") {

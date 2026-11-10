@@ -576,6 +576,7 @@ test_suite(
         "//src/sys/component_manager/tests/ota_health_verification:ota-health-verification-test",
         "//src/sys/component_manager/tests/panic-test:component_manager_panic_test",
         "//src/sys/component_manager/tests/pkg_from_framework:pkg_from_framework_test",
+        "//src/sys/component_manager/tests/realm:tests",
         "//src/sys/component_manager/tests/reboot_on_terminate:reboot_on_terminate_test",
         "//src/sys/component_manager/tests/resolvers/cast:cast_resolver_test",
         "//src/sys/component_manager/tests/resolvers/custom:component-manager-test-resolver",
