@@ -22,12 +22,12 @@ use starnix_core::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
-    DirectoryEntryType, DirentSink, FdFlags, FdNumber, FdTable, FileObject, FileOps,
-    FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags,
-    SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
-    fileops_impl_seekable, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
-    fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, fs_node_impl_symlink,
+    DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileObject, FileOps, FileSystemHandle,
+    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MountNamespaceFile, Namespace,
+    ProcMountinfoFile, ProcMountsFile, SeekTarget, StatxFlags, SymlinkTarget, default_seek,
+    emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
+    fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops,
+    fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
@@ -409,10 +409,11 @@ impl FsNodeOps for FdDirectory {
         _current_task: &CurrentTask,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        let task = self.target.get_task()?;
-        let entries =
-            task.files().map_or_else(|_| Vec::new(), |files| fds_to_directory_entries(&files));
-        Ok(VecDirectory::new_file(entries))
+        let _task = self.target.get_task()?;
+        Ok(Box::new(FdDirectoryFileOps {
+            target: self.target.clone(),
+            entry_type: DirectoryEntryType::LNK,
+        }))
     }
 
     fn lookup(
@@ -922,9 +923,10 @@ impl FsNodeOps for FdInfoDirectory {
             .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
             .map_err(|_| errno!(EACCES))?;
 
-        let entries =
-            task.files().map_or_else(|_| Vec::new(), |files| fds_to_directory_entries(&files));
-        Ok(VecDirectory::new_file(entries))
+        Ok(Box::new(FdDirectoryFileOps {
+            target: self.target.clone(),
+            entry_type: DirectoryEntryType::REG,
+        }))
     }
 
     fn lookup(
@@ -977,17 +979,57 @@ impl DynamicFileSource for FdInfoFile {
     }
 }
 
-fn fds_to_directory_entries(files: &FdTable) -> Vec<VecDirectoryEntry> {
-    let mut buf = itoa::Buffer::new();
-    let mut entries = Vec::new();
-    files.for_each_fd(|fd| {
-        entries.push(VecDirectoryEntry {
-            entry_type: DirectoryEntryType::DIR,
-            name: buf.format(fd.raw()).as_bytes().into(),
-            inode: None,
-        });
-    });
-    entries
+const FD_READDIR_BATCH_SIZE: usize = 64;
+
+struct FdDirectoryFileOps {
+    target: TaskContainer,
+    entry_type: DirectoryEntryType,
+}
+
+impl FileOps for FdDirectoryFileOps {
+    fileops_impl_directory!();
+    fileops_impl_noop_sync!();
+    fileops_impl_unbounded_seek!();
+
+    fn readdir(
+        &self,
+        file: &FileObject,
+        _current_task: &CurrentTask,
+        sink: &mut dyn DirentSink,
+    ) -> Result<(), Errno> {
+        let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        emit_dotdot(file, sink)?;
+
+        let Ok(files) = task.files() else {
+            return Ok(());
+        };
+        let mut next_fd = usize::try_from(sink.offset().saturating_sub(2)).unwrap_or(usize::MAX);
+        let mut buf = itoa::Buffer::new();
+        let mut batch = [FdNumber::from_raw(0); FD_READDIR_BATCH_SIZE];
+        loop {
+            // Collect a batch of descriptor numbers while `fill_fd_batch` holds its `RcuReadScope`
+            // so `sink.add` (which writes to user memory) runs outside the RCU read section.
+            let count = files.fill_fd_batch(next_fd, &mut batch);
+            if count == 0 {
+                break;
+            }
+            for &fd in &batch[..count] {
+                let raw = fd.raw();
+                let name = buf.format(raw);
+                sink.add(
+                    file.fs.allocate_ino(),
+                    raw as off_t + 3,
+                    self.entry_type,
+                    name.as_bytes().into(),
+                )?;
+            }
+            if count < batch.len() {
+                break;
+            }
+            next_fd = batch[count - 1].raw() as usize + 1;
+        }
+        Ok(())
+    }
 }
 
 /// Directory that lists the task IDs (tid) in a process. Located at `/proc/<pid>/task/`.
@@ -2911,6 +2953,190 @@ mod tests {
                 let name = name.to_string();
                 assert_eq!(attr_entry(current_task, &name).entry.node.ino, ino, "{name}");
             }
+        })
+        .await;
+    }
+
+    struct TestDirentSink {
+        offset: off_t,
+        max_entries: Option<usize>,
+        entries: Vec<(FsString, DirectoryEntryType)>,
+    }
+
+    impl TestDirentSink {
+        fn new(offset: off_t, max_entries: Option<usize>) -> Self {
+            Self { offset, max_entries, entries: Vec::new() }
+        }
+    }
+
+    impl DirentSink for TestDirentSink {
+        fn add(
+            &mut self,
+            _inode_num: ino_t,
+            offset: off_t,
+            entry_type: DirectoryEntryType,
+            name: &FsStr,
+        ) -> Result<(), Errno> {
+            if let Some(max) = self.max_entries {
+                if self.entries.len() >= max {
+                    return error!(ENOSPC);
+                }
+            }
+            self.offset = offset;
+            self.entries.push((name.into(), entry_type));
+            Ok(())
+        }
+
+        fn offset(&self) -> off_t {
+            self.offset
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_directory_file_ops_streaming_and_resume() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let target_file = anon_test_file(
+                current_task,
+                Box::new(BytesFile::new(b"".to_vec())),
+                OpenFlags::RDONLY,
+            );
+            let _fd0 = current_task
+                .files()
+                .add(current_task, target_file.clone(), FdFlags::empty())
+                .expect("add fd0");
+            let fd1 = current_task
+                .files()
+                .add(current_task, target_file.clone(), FdFlags::empty())
+                .expect("add fd1");
+            let _fd2 = current_task
+                .files()
+                .add(current_task, target_file.clone(), FdFlags::empty())
+                .expect("add fd2");
+            // Create a gap at fd 1.
+            current_task.files().close(fd1).expect("close fd1");
+
+            let dir_file = current_task
+                .open_file("/proc/self/fd".into(), OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open fd dir");
+
+            // First batch stops after ".", "..", and "0".
+            let mut sink1 = TestDirentSink::new(0, Some(3));
+            assert_eq!(dir_file.readdir(current_task, &mut sink1), error!(ENOSPC));
+            assert_eq!(
+                sink1.entries,
+                vec![
+                    (FsString::from("."), DirectoryEntryType::DIR),
+                    (FsString::from(".."), DirectoryEntryType::DIR),
+                    (FsString::from("0"), DirectoryEntryType::LNK),
+                ]
+            );
+            assert_eq!(sink1.offset(), 3);
+
+            // Second batch resumes from offset 3 and emits "2".
+            let mut sink2 = TestDirentSink::new(sink1.offset(), None);
+            dir_file.readdir(current_task, &mut sink2).expect("readdir resume");
+            assert_eq!(sink2.entries, vec![(FsString::from("2"), DirectoryEntryType::LNK)]);
+            assert_eq!(sink2.offset(), 5);
+
+            // Open more descriptors than `FD_READDIR_BATCH_SIZE` to exercise multi-batch iteration
+            // and resuming mid-way through a subsequent batch.
+            let mut expected_fds = vec![0i32, 2i32];
+            for _ in 0..(FD_READDIR_BATCH_SIZE + 5) {
+                let fd = current_task
+                    .files()
+                    .add(current_task, target_file.clone(), FdFlags::empty())
+                    .expect("add extra fd");
+                expected_fds.push(fd.raw());
+            }
+            expected_fds.sort_unstable();
+
+            // Stop 2 FDs into the second `FD_READDIR_BATCH_SIZE` chunk (plus "." and "..").
+            let first_chunk_len = FD_READDIR_BATCH_SIZE + 4;
+            let mut sink3 = TestDirentSink::new(0, Some(first_chunk_len));
+            assert_eq!(dir_file.readdir(current_task, &mut sink3), error!(ENOSPC));
+            assert_eq!(sink3.entries.len(), first_chunk_len);
+
+            let mut sink4 = TestDirentSink::new(sink3.offset(), None);
+            dir_file.readdir(current_task, &mut sink4).expect("readdir multi-batch resume");
+
+            let mut all_entries = sink3.entries;
+            all_entries.extend(sink4.entries);
+            let mut expected_entries = vec![
+                (FsString::from("."), DirectoryEntryType::DIR),
+                (FsString::from(".."), DirectoryEntryType::DIR),
+            ];
+            expected_entries.extend(
+                expected_fds
+                    .iter()
+                    .map(|fd| (FsString::from(fd.to_string()), DirectoryEntryType::LNK)),
+            );
+            assert_eq!(all_entries, expected_entries);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_readdir_zombie_emits_only_dots() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let fd_file = {
+                let target_task = create_task(current_task.kernel(), "fd_zombie_target");
+                let target_file = anon_test_file(
+                    &target_task,
+                    Box::new(BytesFile::new(b"".to_vec())),
+                    OpenFlags::RDONLY,
+                );
+                let _fd = target_task
+                    .files()
+                    .add(&target_task, target_file, FdFlags::empty())
+                    .expect("add fd");
+                let target_pid = target_task.get_pid();
+                let fd_file = current_task
+                    .open_file(
+                        format!("/proc/{target_pid}/fd").as_str().into(),
+                        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                    )
+                    .expect("open fd dir");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                fd_file
+            };
+            let mut sink = TestDirentSink::new(0, None);
+            fd_file.readdir(current_task, &mut sink).expect("readdir zombie fd dir");
+            assert_eq!(
+                sink.entries,
+                vec![
+                    (FsString::from("."), DirectoryEntryType::DIR),
+                    (FsString::from(".."), DirectoryEntryType::DIR),
+                ]
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_readdir_reaped_task_returns_enoent() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task
+                .thread_group()
+                .signal_actions
+                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
+            let fd_file = {
+                let target_task = create_task(current_task.kernel(), "fd_reaped_target");
+                let target_pid = target_task.get_pid();
+                let fd_file = current_task
+                    .open_file(
+                        format!("/proc/{target_pid}/fd").as_str().into(),
+                        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                    )
+                    .expect("open fd dir");
+                target_task.write().set_exiting(ExitStatus::Exit(0));
+                fd_file
+            };
+            let mut sink = TestDirentSink::new(0, None);
+            assert_matches!(
+                fd_file.readdir(current_task, &mut sink),
+                Err(e) if e == errno!(ENOENT)
+            );
+            assert!(sink.entries.is_empty());
         })
         .await;
     }

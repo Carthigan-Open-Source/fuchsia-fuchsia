@@ -773,6 +773,30 @@ impl FdTable {
         }
     }
 
+    /// Fills `batch` with open file descriptors starting at `start_fd` (inclusive), returning
+    /// the number of descriptors written to `batch`.
+    pub fn fill_fd_batch(&self, start_fd: usize, batch: &mut [FdNumber]) -> usize {
+        if batch.is_empty() {
+            return 0;
+        }
+        let scope = RcuReadScope::new();
+        let view = self.read_entries(&scope);
+        let Some(slice) = view.slice.get(start_fd..) else {
+            return 0;
+        };
+        let mut count = 0;
+        for (offset, encoded_entry) in slice.iter().enumerate() {
+            if !encoded_entry.is_none() {
+                batch[count] = FdNumber::from_raw((start_fd + offset) as i32);
+                count += 1;
+                if count == batch.len() {
+                    break;
+                }
+            }
+        }
+        count
+    }
+
     /// Returns a vector of all current file descriptors in the table.
     pub fn get_all_fds(&self) -> Vec<FdNumber> {
         let mut fds = Vec::new();
@@ -1038,6 +1062,33 @@ mod test {
             let mut visited = Vec::new();
             files.for_each_fd(|fd| visited.push(fd));
             assert_eq!(visited, vec![fd1, fd2]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_fill_fd_batch() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let fd0 = add(&current_task, &files, file.clone()).unwrap();
+            let fd1 = add(&current_task, &files, file.clone()).unwrap();
+            let fd2 = add(&current_task, &files, file.clone()).unwrap();
+            let fd3 = add(&current_task, &files, file).unwrap();
+            files.close(fd1).unwrap();
+
+            let mut batch = [FdNumber::from_raw(0); 2];
+            assert_eq!(files.fill_fd_batch(0, &mut batch), 2);
+            assert_eq!(batch, [fd0, fd2]);
+
+            let next_start = batch[1].raw() as usize + 1;
+            assert_eq!(files.fill_fd_batch(next_start, &mut batch), 1);
+            assert_eq!(batch[0], fd3);
+
+            let after_last = batch[0].raw() as usize + 1;
+            assert_eq!(files.fill_fd_batch(after_last, &mut batch), 0);
+            assert_eq!(files.fill_fd_batch(100, &mut batch), 0);
         })
         .await;
     }
