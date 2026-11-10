@@ -119,8 +119,12 @@ pub fn ufs_lun_from_scsi_lun(scsi_lun: u16) -> Result<u8, zx::Status> {
 pub enum ScsiOpcode {
     /// Checks if the logical unit is ready (`TEST UNIT READY`, `0x00`).
     TestUnitReady = 0x00,
+    /// Requests sense data (`REQUEST SENSE`, `0x03`).
+    RequestSense = 0x03,
     /// Queries standard device identification (`INQUIRY`, `0x12`).
     Inquiry = 0x12,
+    /// Reads mode pages using 6-byte CDB (`MODE SENSE (6)`, `0x1A`).
+    ModeSense6 = 0x1A,
     /// Controls logical unit power condition (`START STOP UNIT`, `0x1B`).
     StartStopUnit = 0x1B,
     /// Writes a device buffer (`WRITE BUFFER`, `0x3B`).
@@ -137,6 +141,8 @@ pub enum ScsiOpcode {
     SynchronizeCache10 = 0x35,
     /// Deallocates / trims logical block ranges (`UNMAP`, `0x42`).
     Unmap = 0x42,
+    /// Reads mode pages using 10-byte CDB (`MODE SENSE (10)`, `0x5A`).
+    ModeSense10 = 0x5A,
     /// Reads logical blocks using 16-byte CDB (`READ (16)`, `0x88`).
     Read16 = 0x88,
     /// Writes logical blocks using 16-byte CDB (`WRITE (16)`, `0x8A`).
@@ -149,6 +155,62 @@ pub enum ScsiOpcode {
     SecurityProtocolIn = 0xA2,
     /// Transmits security protocol frames such as RPMB (`SECURITY PROTOCOL OUT`, `0xB5`).
     SecurityProtocolOut = 0xB5,
+}
+
+impl ScsiOpcode {
+    /// Converts a raw CDB byte 0 opcode into a known [`ScsiOpcode`].
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0x00 => Some(Self::TestUnitReady),
+            0x03 => Some(Self::RequestSense),
+            0x12 => Some(Self::Inquiry),
+            0x1A => Some(Self::ModeSense6),
+            0x1B => Some(Self::StartStopUnit),
+            0x25 => Some(Self::ReadCapacity10),
+            0x28 => Some(Self::Read10),
+            0x2A => Some(Self::Write10),
+            0x35 => Some(Self::SynchronizeCache10),
+            0x3B => Some(Self::WriteBuffer),
+            0x3C => Some(Self::ReadBuffer),
+            0x42 => Some(Self::Unmap),
+            0x5A => Some(Self::ModeSense10),
+            0x88 => Some(Self::Read16),
+            0x8A => Some(Self::Write16),
+            0x9E => Some(Self::ReadCapacity16),
+            0xA0 => Some(Self::ReportLuns),
+            0xA2 => Some(Self::SecurityProtocolIn),
+            0xB5 => Some(Self::SecurityProtocolOut),
+            _ => None,
+        }
+    }
+
+    /// Returns whether residual underflow is permitted because the response payload is
+    /// variable-length up to the CDB allocation length. READ CAPACITY (16) (fixed 32-byte
+    /// parameter data) and SECURITY PROTOCOL IN (whole 512-byte RPMB frames) stay strict: a
+    /// short transfer of a fixed-size payload is unusable.
+    pub const fn allows_underflow(self) -> bool {
+        match self {
+            Self::RequestSense
+            | Self::Inquiry
+            | Self::ModeSense6
+            | Self::ModeSense10
+            | Self::ReadBuffer
+            | Self::ReportLuns => true,
+            Self::TestUnitReady
+            | Self::StartStopUnit
+            | Self::ReadCapacity10
+            | Self::Read10
+            | Self::Write10
+            | Self::SynchronizeCache10
+            | Self::WriteBuffer
+            | Self::Unmap
+            | Self::Read16
+            | Self::Write16
+            | Self::ReadCapacity16
+            | Self::SecurityProtocolIn
+            | Self::SecurityProtocolOut => false,
+        }
+    }
 }
 
 /// Standard SCSI Inquiry Data response (36 bytes minimum).

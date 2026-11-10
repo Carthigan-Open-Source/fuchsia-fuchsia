@@ -1266,7 +1266,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Decodes the RESPONSE UPIU of a finished SCSI command in `slot`'s UCD (`slots 0..30`).
-    fn decode_io_response(list: &RequestList, slot: u8, lun: u8) -> ScsiOutcome {
+    fn decode_io_response(list: &RequestList, slot: u8, lun: u8, scsi_opcode: u8) -> ScsiOutcome {
         let Ok(request_slot) = list.slot(slot) else {
             return ScsiOutcome::Fail(UfsError::InvalidSlot(u32::from(slot)));
         };
@@ -1281,7 +1281,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         {
             return ScsiOutcome::Fail(err);
         }
-        check_scsi_status(lun, &response)
+        check_scsi_status(lun, scsi_opcode, &response)
     }
 
     /// Decodes the slot's [`ScsiOutcome`], releases `slot` to `Free`, and pushes read-back cache
@@ -1295,11 +1295,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         deferred: &mut Deferred<'_, M>,
     ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
+        let scsi_opcode = request_slot.scsi_opcode;
         let completion =
             request_slot.completion.take().expect("Scheduled slot must have a completion");
         let outcome = match result {
             Ok(()) if slot == ADMIN_SLOT => ScsiOutcome::Good,
-            Ok(()) => Self::decode_io_response(list, slot, completion.lun),
+            Ok(()) => Self::decode_io_response(list, slot, completion.lun, scsi_opcode),
             Err(err) => ScsiOutcome::Fail(err),
         };
         let (read_back, pmt) = self.release_slot_locked(list, slot);
@@ -1566,14 +1567,15 @@ fn read_scsi_response(
     ucd: &ContiguousDmaBuffer,
     offset: usize,
 ) -> Result<(ResponseUpiu, UpiuHeader), UfsError> {
-    // Read 16 bytes (two 64-bit loads) to inspect the 12-byte UPIU header without copying the
-    // remaining 40 bytes (reserved fields, sense data and padding) on the fast path.
+    // Read 16 bytes (two 64-bit loads: the 12-byte UPIU header plus the 4-byte
+    // `residual_transfer_count`) without copying the remaining 40 bytes (reserved fields, sense
+    // data, and padding) on the fast path.
     let words: [u64; 2] = ucd.read_struct(offset).map_err(|_| UfsError::IoError)?;
     let (header, _) =
         UpiuHeader::read_from_prefix(words.as_bytes()).map_err(|_| UfsError::IoError)?;
     if header.status == ScsiStatus::Good.as_u8() && header.response == 0 && header.flags == 0 {
         let mut response = ResponseUpiu::new_zeroed();
-        response.header = header;
+        response.as_mut_bytes()[..size_of_val(&words)].copy_from_slice(words.as_bytes());
         Ok((response, header))
     } else {
         let full: ResponseUpiu = ucd.read_struct(offset).map_err(|_| UfsError::IoError)?;
@@ -1677,14 +1679,38 @@ impl ScsiOutcome {
     }
 }
 
+/// Validates UPIU overflow/underflow flags and `residual_transfer_count` on a completed SCSI
+/// command (`Good` or `RecoveredError`/`NoSense`), allowing underflow only on SPC-4
+/// allocation-length opcodes.
+fn check_scsi_residual(lun: u8, scsi_opcode: u8, response: &ResponseUpiu) -> ScsiOutcome {
+    let flags = response.header.flags;
+    let residual = response.residual_transfer_count.get();
+    if (flags & ResponseUpiu::FLAG_OVERFLOW) != 0 {
+        error!(lun, scsi_opcode, flags, residual; "SCSI response reported residual overflow");
+        return ScsiOutcome::Fail(UfsError::IoError);
+    }
+    let underflow = (flags & ResponseUpiu::FLAG_UNDERFLOW) != 0 || residual != 0;
+    if underflow && !ScsiOpcode::from_raw(scsi_opcode).is_some_and(ScsiOpcode::allows_underflow) {
+        error!(
+            lun,
+            scsi_opcode,
+            flags,
+            residual;
+            "SCSI response reported unexpected residual underflow"
+        );
+        return ScsiOutcome::Fail(UfsError::IoError);
+    }
+    ScsiOutcome::Good
+}
+
 /// Classifies a RESPONSE UPIU and logs failures.
-fn check_scsi_status(lun: u8, response: &ResponseUpiu) -> ScsiOutcome {
+fn check_scsi_status(lun: u8, scsi_opcode: u8, response: &ResponseUpiu) -> ScsiOutcome {
     let raw_status = response.header.status;
     let Some(status) = ScsiStatus::from_raw(raw_status) else {
         error!(lun, status = raw_status; "SCSI error status");
         return ScsiOutcome::Fail(UfsError::IoError);
     };
-    match status {
+    let outcome = match status {
         ScsiStatus::Good if response.header.response == 0 => ScsiOutcome::Good,
         ScsiStatus::Good => {
             warn!(lun, response = response.header.response; "Target failure");
@@ -1730,6 +1756,11 @@ fn check_scsi_status(lun: u8, response: &ResponseUpiu) -> ScsiOutcome {
             warn!(lun, status = status.as_u8(); "Transient SCSI status");
             ScsiOutcome::Retry { error: UfsError::IoError, delay: true }
         }
+    };
+    if matches!(outcome, ScsiOutcome::Good) {
+        check_scsi_residual(lun, scsi_opcode, response)
+    } else {
+        outcome
     }
 }
 
@@ -2207,6 +2238,121 @@ mod tests {
 
         assert_eq!(processor.send_scsi_command(0, cdb, None).await, Err(UfsError::CheckCondition));
         assert_eq!(processor.send_scsi_command(0, cdb, None).await, Err(UfsError::CheckCondition));
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_scsi_residual_underflow_and_overflow_validation() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let hardware = thread::spawn(move || {
+            // 1. READ(10) with FLAG_UNDERFLOW fails with IoError.
+            let slot1 = wait_for_any_doorbell(&utp);
+            let mut resp1 = scsi_response(slot1, ScsiStatus::Good.as_u8());
+            resp1.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            resp1.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(2048);
+            utp.complete(slot1, resp1.as_bytes(), OCS_SUCCESS);
+
+            // 2. WRITE(10) with non-zero residual_transfer_count and flags == 0 (fast path) fails.
+            let slot2 = wait_for_any_doorbell(&utp);
+            let mut resp2 = scsi_response(slot2, ScsiStatus::Good.as_u8());
+            resp2.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(4096);
+            utp.complete(slot2, resp2.as_bytes(), OCS_SUCCESS);
+
+            // 3. INQUIRY with FLAG_UNDERFLOW (SPC-4 allocation-length truncation) succeeds.
+            let slot3 = wait_for_any_doorbell(&utp);
+            let mut resp3 = scsi_response(slot3, ScsiStatus::Good.as_u8());
+            resp3.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            resp3.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(60);
+            utp.complete(slot3, resp3.as_bytes(), OCS_SUCCESS);
+
+            // 4. INQUIRY with FLAG_OVERFLOW still fails.
+            let slot4 = wait_for_any_doorbell(&utp);
+            let mut resp4 = scsi_response(slot4, ScsiStatus::Good.as_u8());
+            resp4.header.flags = ResponseUpiu::FLAG_OVERFLOW;
+            resp4.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(16);
+            utp.complete(slot4, resp4.as_bytes(), OCS_SUCCESS);
+
+            // 5. READ BUFFER with FLAG_UNDERFLOW (short error-history directory) succeeds.
+            let slot5 = wait_for_any_doorbell(&utp);
+            let mut resp5 = scsi_response(slot5, ScsiStatus::Good.as_u8());
+            resp5.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            resp5.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(4032);
+            utp.complete(slot5, resp5.as_bytes(), OCS_SUCCESS);
+
+            // 6. WRITE BUFFER with FLAG_UNDERFLOW (data-out parameter list length) fails.
+            let slot6 = wait_for_any_doorbell(&utp);
+            let mut resp6 = scsi_response(slot6, ScsiStatus::Good.as_u8());
+            resp6.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            resp6.residual_transfer_count = zerocopy::byteorder::big_endian::U32::new(2048);
+            utp.complete(slot6, resp6.as_bytes(), OCS_SUCCESS);
+        });
+
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (done1, rx1) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+            done1,
+        );
+        assert_eq!(rx1.await.unwrap().io_status(), Err(zx::Status::IO));
+
+        let (done2, rx2) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(DataTransfer::write(Arc::clone(&data_vmo), 0, 4096)),
+            done2,
+        );
+        assert_eq!(rx2.await.unwrap().io_status(), Err(zx::Status::IO));
+
+        let inquiry_cdb = ScsiOpcode::build_inquiry_cdb(96);
+        assert_eq!(
+            processor
+                .send_scsi_command(
+                    0,
+                    inquiry_cdb,
+                    Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 96)),
+                )
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            processor
+                .send_scsi_command(
+                    0,
+                    inquiry_cdb,
+                    Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 96)),
+                )
+                .await,
+            Err(UfsError::IoError)
+        );
+        let read_buf_cdb =
+            ScsiOpcode::build_buffer_cdb(DataDirection::DeviceToHost, 0x1C, 0, 0, 4096);
+        assert_eq!(
+            processor
+                .send_scsi_command(
+                    0,
+                    read_buf_cdb,
+                    Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+                )
+                .await,
+            Ok(())
+        );
+        let write_buf_cdb =
+            ScsiOpcode::build_buffer_cdb(DataDirection::HostToDevice, 0x02, 0, 0, 4096);
+        assert_eq!(
+            processor
+                .send_scsi_command(
+                    0,
+                    write_buf_cdb,
+                    Some(DataTransfer::write(Arc::clone(&data_vmo), 0, 4096)),
+                )
+                .await,
+            Err(UfsError::IoError)
+        );
         hardware.join().unwrap();
     }
 
