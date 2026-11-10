@@ -1042,6 +1042,7 @@ pub struct Receiver<T> {
 pub struct Message<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> {
     receiver: &'a Receiver<T>,
     slot_index: u64,
+    slot_count: u32,
     claimed: bool,
     popped: bool,
     item: T,
@@ -1081,18 +1082,38 @@ impl<'a, T: FromBytes + IntoBytes + KnownLayout + Copy> Message<'a, T> {
         unsafe { self.receiver.payload_mut_slice_unchecked(vmo_offset, len) }
     }
 
+    /// Attempts to claim the next message in the queue without blocking if it is immediately
+    /// contiguous with this message's slot range and `f` returns `Some`.
+    ///
+    /// When this returns `Some`, `self` owns the newly claimed slot in addition to its previously
+    /// claimed slot(s), `Deref` yields the new message, and calling [`Self::pop`] (or dropping
+    /// `self`) retires all merged slots together.
+    ///
+    /// Note: Must not be called from inside the `on_claim` closure of [`Receiver::claim_with`],
+    /// which already holds the receiver's state lock.
+    pub fn try_claim_next<R, F>(&mut self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> Option<R>,
+    {
+        if !self.claimed {
+            return None;
+        }
+        self.receiver.try_claim_next_into(self, f)
+    }
+
     /// Commit the read, freeing the slot.
     pub fn pop(mut self) -> Result<(), zx::Status> {
         self.pop_internal()
     }
 
-    // Marks this message as popped and retires `self.slot_index` in the receiver.
+    // Marks this message as popped and retires `self.slot_index..self.slot_index + self.slot_count`
+    // in the receiver.
     fn pop_internal(&mut self) -> Result<(), zx::Status> {
         if self.popped {
             return Ok(());
         }
         self.popped = true;
-        self.receiver.retire_slot(self.slot_index, self.claimed)
+        self.receiver.retire_slot(self.slot_index, self.slot_count, self.claimed)
     }
 }
 
@@ -1270,8 +1291,14 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
                     state.active_workers += 1;
                 }
 
-                let mut msg =
-                    Message { receiver: self, slot_index, claimed: claim, popped: false, item };
+                let mut msg = Message {
+                    receiver: self,
+                    slot_index,
+                    slot_count: 1,
+                    claimed: claim,
+                    popped: false,
+                    item,
+                };
                 let res = on_claim(&mut msg);
 
                 // Avoid arming `HAS_WAITER` while a worker is already active so the sender does not
@@ -1339,17 +1366,63 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> Receiver<T> {
         }
     }
 
-    // Records `slot_index` as completed and advances the shared `read_head` across all contiguous
-    // completed slots from `committed_read_index`.
-    fn retire_slot(&self, slot_index: u64, claimed: bool) -> Result<(), zx::Status> {
+    // Attempts to claim the next slot into `msg` without blocking if `state.claim_index` is
+    // immediately contiguous with `msg` and `f` returns `Some`.
+    fn try_claim_next_into<R, F>(&self, msg: &mut Message<'_, T>, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> Option<R>,
+    {
+        // Cap coalescing at half the ring capacity so a single message never pins the entire slot
+        // ring or wraps `(slot_index + i) & mask` before `pop()` retires the slots.
+        if msg.slot_count >= self.inner.capacity() / 2 {
+            return None;
+        }
+        let expected_slot = (msg.slot_index + msg.slot_count as u64) & State::INDEX_MASK;
+        // Fast-path check before locking `self.state`: `state.claim_index` never advances past
+        // `write_head.index()`, so if `write_head` is still at `expected_slot`, no continuation
+        // has been published yet.
+        if self.inner.load_write_head(Ordering::Acquire).index() == expected_slot {
+            return None;
+        }
+        let mut state = self.state.lock();
+        if state.claim_index != expected_slot {
+            return None;
+        }
+        let curr_write_head = self.inner.load_write_head(Ordering::Acquire);
+        if state.claim_index == curr_write_head.index() {
+            return None;
+        }
+        let slot_ptr = self.inner.get_slot_ptr(expected_slot);
+        // SAFETY: `slot_ptr` enforces VMO bounds, `Acquire` ordering guarantees the sender
+        // finished writing before we read, and `T: FromBytes` ensures any bit pattern is valid.
+        let next_item = unsafe { std::ptr::read(slot_ptr) };
+        let res = f(&next_item)?;
+        state.claim_index = (state.claim_index + 1) & State::INDEX_MASK;
+        msg.slot_count += 1;
+        msg.item = next_item;
+
+        self.maybe_wake_for_backlog(&mut state, curr_write_head);
+        Some(res)
+    }
+
+    // Records `slot_index..slot_index + slot_count` as completed and advances the shared
+    // `read_head` across all contiguous completed slots from `committed_read_index`.
+    fn retire_slot(
+        &self,
+        slot_index: u64,
+        slot_count: u32,
+        claimed: bool,
+    ) -> Result<(), zx::Status> {
         let mut state = self.state.lock();
         if claimed {
             state.active_workers -= 1;
         } else if state.claim_index == slot_index {
-            state.claim_index = (state.claim_index + 1) & State::INDEX_MASK;
+            state.claim_index = (state.claim_index + slot_count as u64) & State::INDEX_MASK;
         }
         let mask = (self.inner.capacity() - 1) as u64;
-        state.completed_slots[(slot_index & mask) as usize] = true;
+        for i in 0..slot_count as u64 {
+            state.completed_slots[(slot_index.wrapping_add(i) & mask) as usize] = true;
+        }
         let mut advanced = false;
         loop {
             let committed_slot = (state.committed_read_index & mask) as usize;
@@ -2517,5 +2590,72 @@ mod tests {
         msg200.pop().expect("pop 200");
         receiver.will_maybe_reenter();
         assert_eq!(worker3.join().expect("worker 3 panicked"), 201);
+    }
+
+    #[fuchsia::test]
+    fn test_try_claim_next_coalesces_and_retires_slots() {
+        let vmo = zx::Vmo::create(65536).expect("VMO creation failed");
+        let vmo_dup =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
+
+        let mut sender = SyncSender::<TestMessage>::new(vmo, 8, 8).expect("Sender creation failed");
+        let receiver = Receiver::<TestMessage>::new(vmo_dup, 8).expect("Receiver creation failed");
+
+        // Reserve a single 96-byte payload and split it across 3 prefixes (32 bytes each),
+        // followed by an unrelated message.
+        let mut buf = sender.reserve_payload(96).expect("reserve 96");
+        buf.data().fill(0xAA);
+        let base_off = buf.offset();
+        for val in 10..13 {
+            buf.commit_prefix(32, TestMessage { val }).expect("commit_prefix");
+        }
+        drop(buf);
+        sender.push(TestMessage { val: 99 }).expect("push 99");
+
+        let mut msg = receiver.claim().expect("claim 10");
+        assert_eq!(msg.val, 10);
+
+        let mut claimed_vals = vec![msg.val];
+        while let Some(val) = msg.try_claim_next(|next| {
+            (next.val == claimed_vals.last().unwrap() + 1).then_some(next.val)
+        }) {
+            claimed_vals.push(val);
+        }
+        assert_eq!(claimed_vals, vec![10, 11, 12]);
+
+        // All 3 slots remain pinned until `msg.pop()` is called, then all 3 are retired together
+        // and the 96-byte payload allocation is freed.
+        assert_eq!(receiver.inner.load_read_head(Ordering::Acquire).index(), 0);
+        msg.pop().expect("pop coalesced");
+        assert_eq!(receiver.inner.load_read_head(Ordering::Acquire).index(), 3);
+
+        // Next claim must return the un-coalesced item 99.
+        let msg99 = receiver.claim().expect("claim 99");
+        assert_eq!(msg99.val, 99);
+        msg99.pop().expect("pop 99");
+        assert_eq!(receiver.inner.load_read_head(Ordering::Acquire).index(), 4);
+
+        // Verify the 96-byte payload was freed after all 3 coalesced slots were popped.
+        let buf2 = sender.reserve_payload(96).expect("re-reserve 96");
+        assert_eq!(buf2.offset(), base_off);
+        drop(buf2);
+
+        // Verify `capacity / 2` (4 slots for capacity 8) cap and automatic retirement on `Drop`.
+        for val in 50..56 {
+            sender.push(TestMessage { val }).expect("push cap test");
+        }
+        let mut msg_cap = receiver.claim().expect("claim 50");
+        let mut cap_count = 1;
+        while msg_cap.try_claim_next(|_| Some(())).is_some() {
+            cap_count += 1;
+        }
+        assert_eq!(cap_count, 4);
+        drop(msg_cap);
+        assert_eq!(receiver.inner.load_read_head(Ordering::Acquire).index(), 8);
+        for expected in 54..56 {
+            let m = receiver.claim().expect("claim remaining");
+            assert_eq!(m.val, expected);
+            m.pop().expect("pop remaining");
+        }
     }
 }

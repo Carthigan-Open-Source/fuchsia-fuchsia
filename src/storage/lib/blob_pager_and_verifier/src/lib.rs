@@ -39,9 +39,8 @@
 mod delivery;
 mod profile;
 
-pub use delivery::{
-    DeliveryQueueProcessor, DeliveryQueueProvider, TestVmoProvider, UnverifiedPages,
-};
+use delivery::UnverifiedPages;
+pub use delivery::{DeliveryQueueProcessor, DeliveryQueueProvider, TestVmoProvider};
 pub use profile::ProfileRecording;
 pub use storage_profile::BOOT_PROFILE_NAME;
 
@@ -467,72 +466,39 @@ impl Cache {
         Ok(())
     }
 
-    // Validates alignment/bounds of a parent blob chunk at `[offset .. offset + length)` and
-    // verifies it against `parent_key`'s Merkle tree at `parent_offset`.
-    fn verify_parent_chunk(
-        &self,
-        parent_key: u64,
-        parent_offset: u64,
-        offset: u32,
-        length: u32,
-        payload: Option<PtrByteSlice<'_>>,
+    // Verifies `slice` at `blob_offset` against `verifier` for a blob of logical size `blob_len`,
+    // confirming any page-padding bytes beyond `BLOCK_SIZE` alignment are zero.
+    fn verify_blob_chunk(
+        blob_key: u64,
+        blob_len: u64,
+        verifier: &ReadSizedMerkleVerifier,
+        blob_offset: u64,
+        slice: PtrByteSlice<'_>,
     ) -> Result<(), Error> {
-        let page_size = zx::system_get_page_size() as u64;
-        let page_size_u32 = page_size as u32;
-        let Some(parent_slice) = payload else {
-            return Err(
-                Error::from(zx::Status::INVALID_ARGS).context("ChildData payload out of bounds")
-            );
-        };
-        if offset % page_size_u32 != 0 {
-            return Err(Error::from(zx::Status::INVALID_ARGS)
-                .context(format!("ChildData payload offset must be page aligned: {offset}")));
+        // For the final chunk of an unaligned blob, the buffer passed to `verify_aligned` is
+        // page-aligned and zero-padded, and `verify_aligned` requires the slice not to extend into
+        // blocks beyond `unaligned_len.next_multiple_of(BLOCK_SIZE)`. When the system page size
+        // exceeds `BLOCK_SIZE` (e.g. 16 KiB or 64 KiB pages) or the parent chunk exceeds the blob
+        // tail, verify the Merkle-covered prefix and confirm any remaining bytes in `slice` are
+        // zero before supplying pages.
+        let remaining_in_blob = blob_len.saturating_sub(blob_offset);
+        let unaligned_len = std::cmp::min(slice.len() as u64, remaining_in_blob) as usize;
+        if unaligned_len == 0 {
+            bail!("Empty or out-of-bounds payload for blob {blob_key}");
         }
-        if length % page_size_u32 != 0 {
-            return Err(Error::from(zx::Status::INVALID_ARGS)
-                .context(format!("ChildData payload length must be page aligned: {length}")));
-        }
-        if parent_offset % page_size != 0 {
-            return Err(Error::from(zx::Status::INVALID_ARGS).context(format!(
-                "ChildData parent_offset must be page aligned: {parent_offset}"
-            )));
-        }
-
-        let cached_blob = self.get_by_key(parent_key).ok_or_else(|| {
-            Error::from(zx::Status::BAD_STATE).context(format!(
-                "Unknown or expired parent key {parent_key} in deliver_child_pages"
-            ))
-        })?;
-        let verifier = cached_blob.merkle_verifier.get().ok_or_else(|| {
-            Error::from(zx::Status::BAD_STATE)
-                .context(format!("ChildData received for uninitialized parent blob {parent_key}"))
-        })?;
-        let remaining_in_parent = cached_blob.len.saturating_sub(parent_offset);
-        let unaligned_parent_len = std::cmp::min(length as u64, remaining_in_parent) as usize;
-        if unaligned_parent_len == 0 {
-            return Err(Error::from(zx::Status::IO_DATA_INTEGRITY)
-                .context(format!("Empty or out-of-bounds parent payload for blob {parent_key}")));
-        }
-        let verify_len =
-            std::cmp::min(parent_slice.len(), unaligned_parent_len.next_multiple_of(BLOCK_SIZE));
+        let verify_len = std::cmp::min(slice.len(), unaligned_len.next_multiple_of(BLOCK_SIZE));
         {
-            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_parent_len);
+            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_len);
             if let Err(e) = verifier.verify_aligned(
-                parent_offset as usize,
-                parent_slice.subslice(0..verify_len),
-                unaligned_parent_len,
+                blob_offset as usize,
+                slice.subslice(0..verify_len),
+                unaligned_len,
             ) {
-                return Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(format!(
-                    "Failed to verify parent payload for blob {parent_key}: {e:?}"
-                )));
+                bail!("Failed to verify payload for blob {blob_key}: {e:?}");
             }
         }
-        if verify_len < parent_slice.len()
-            && !is_zeroed(parent_slice.subslice(verify_len..parent_slice.len()))
-        {
-            return Err(Error::from(zx::Status::IO_DATA_INTEGRITY).context(format!(
-                "Non-zero trailing bytes in parent payload for blob {parent_key}"
-            )));
+        if verify_len < slice.len() && !is_zeroed(slice.subslice(verify_len..slice.len())) {
+            bail!("Non-zero trailing bytes in payload for blob {blob_key}");
         }
         Ok(())
     }
@@ -823,12 +789,20 @@ fn is_zeroed(slice: PtrByteSlice<'_>) -> bool {
 struct ChildPagesDelivery<'a> {
     cache: &'a Cache,
     child_vmo: Arc<ChildVmo>,
-    child_range: Range<u64>,
+    child_page_aligned_size: u64,
     data: delivery::ChildData<'a>,
     status: Option<zx::Status>,
 }
 
 impl<'a> ChildPagesDelivery<'a> {
+    fn child_range(&self) -> Range<u64> {
+        let bounded_len = std::cmp::min(
+            self.data.child_length as u64,
+            self.child_page_aligned_size.saturating_sub(self.data.child_target_offset),
+        );
+        self.data.child_target_offset..self.data.child_target_offset + bounded_len
+    }
+
     // Validates target alignment and bounds `data` to the child VMO's page-aligned size. Returns
     // `Ok(None)` if `child_target_offset` is already at or beyond the end of the child VMO.
     fn new(cache: &'a Cache, data: delivery::ChildData<'a>) -> Result<Option<Self>, Error> {
@@ -851,23 +825,24 @@ impl<'a> ChildPagesDelivery<'a> {
         }
 
         let child_page_aligned_size = child_vmo.len.next_multiple_of(page_size);
-        let bounded_child_len = std::cmp::min(
-            data.child_length as u64,
-            child_page_aligned_size.saturating_sub(data.child_target_offset),
-        );
-        if bounded_child_len == 0 {
+        if data.child_target_offset >= child_page_aligned_size {
             return Ok(None);
         }
-        let child_range = data.child_target_offset..data.child_target_offset + bounded_child_len;
-        Ok(Some(Self { cache, child_vmo, child_range, data, status: Some(zx::Status::BAD_STATE) }))
+        Ok(Some(Self {
+            cache,
+            child_vmo,
+            child_page_aligned_size,
+            data,
+            status: Some(zx::Status::BAD_STATE),
+        }))
     }
 
-    // Supplies `self.child_range` in `self.child_vmo` from `source_vmo` at `source_offset` and
+    // Supplies `self.child_range()` in `self.child_vmo` from `source_vmo` at `source_offset` and
     // clears `self.status` so `Drop` does not report a pager failure.
     fn supply_pages(&mut self, source_vmo: &zx::Vmo, source_offset: u64) -> Result<(), Error> {
         match self.cache.pager.supply_pages(
             &self.child_vmo.vmo,
-            self.child_range.clone(),
+            self.child_range(),
             source_vmo,
             source_offset,
         ) {
@@ -882,14 +857,10 @@ impl<'a> ChildPagesDelivery<'a> {
         }
     }
 
-    // Verifies the parent chunk, zeroes any trailing bytes beyond `self.child_vmo.len`, and
+    // Verifies the parent chunk(s), zeroes any trailing bytes beyond `self.child_vmo.len`, and
     // supplies the pages to `self.child_vmo`.
     fn deliver(mut self) -> Result<(), Error> {
-        let page_size = zx::system_get_page_size() as u64;
-        let page_size_u32 = page_size as u32;
-        let bounded_child_len = self.child_range.end - self.child_range.start;
-
-        if self.data.length == 0 {
+        if self.data.length() == 0 {
             // A zero-length parent payload indicates a sparse extent in the child file.
             let transfer_vmo = self.cache.acquire_transfer_vmo()?;
             self.supply_pages(&transfer_vmo, 0)?;
@@ -897,44 +868,56 @@ impl<'a> ChildPagesDelivery<'a> {
             return Ok(());
         }
 
-        if let Err(err) = self.cache.verify_parent_chunk(
-            self.child_vmo.parent_key,
-            self.data.parent_offset,
-            self.data.offset,
-            self.data.length,
-            self.data.payload.as_ref().map(|p| p.as_ptr_slice()),
-        ) {
-            self.status = Some(status_from_error(&err));
-            return Err(err);
-        }
-
-        if self.data.in_chunk_offset % page_size_u32 != 0 {
+        self.data.validate()?;
+        if self.data.in_chunk_offset % zx::system_get_page_size() != 0 {
             bail!("ChildData in_chunk_offset must be page aligned: {}", self.data.in_chunk_offset);
         }
+
+        let parent_key = self.child_vmo.parent_key;
+        let cached_blob = self
+            .cache
+            .get_by_key(parent_key)
+            .ok_or_else(|| anyhow!("Unknown or expired parent key {parent_key}"))?;
+        let verifier = cached_blob.merkle_verifier.get().ok_or_else(|| {
+            anyhow!("ChildData received for uninitialized parent blob {parent_key}")
+        })?;
+
+        while let Some((parent_offset, slice)) = self.data.next_chunk() {
+            if let Err(err) = Cache::verify_blob_chunk(
+                parent_key,
+                cached_blob.len,
+                verifier,
+                parent_offset,
+                slice,
+            ) {
+                self.status = Some(zx::Status::IO_DATA_INTEGRITY);
+                return Err(err);
+            }
+        }
+
+        let child_range = self.child_range();
+        let bounded_child_len = child_range.end - child_range.start;
         if self.data.in_chunk_offset.checked_add(bounded_child_len as u32).unwrap_or(u32::MAX)
-            > self.data.length
+            > self.data.length()
         {
             bail!("Child slice out of parent chunk bounds");
         }
-        let source_offset = self.data.offset + self.data.in_chunk_offset;
 
         // Zero any bytes beyond the child file's logical size (`child_vmo.len`).
-        if self.child_range.end > self.child_vmo.len {
+        if child_range.end > self.child_vmo.len {
             let valid_in_slice =
                 self.child_vmo.len.saturating_sub(self.data.child_target_offset) as usize;
             let bounded_usize = bounded_child_len as usize;
             if valid_in_slice < bounded_usize {
                 let in_chunk = self.data.in_chunk_offset as usize;
                 self.data
-                    .payload
-                    .as_mut()
-                    .unwrap()
+                    .payload_mut_slice()
                     .subslice_mut((in_chunk + valid_in_slice)..(in_chunk + bounded_usize))
                     .fill(0);
             }
         }
 
-        let vmo_offset = self.data.payload_region_offset + source_offset as u64;
+        let vmo_offset = self.data.delivery_offset() + self.data.in_chunk_offset as u64;
         self.supply_pages(&self.cache.delivery_vmo, vmo_offset)
     }
 }
@@ -942,18 +925,15 @@ impl<'a> ChildPagesDelivery<'a> {
 impl Drop for ChildPagesDelivery<'_> {
     fn drop(&mut self) {
         if let Some(status) = self.status.take() {
-            self.cache.report_pager_failure(&self.child_vmo.vmo, self.child_range.clone(), status);
+            self.cache.report_pager_failure(&self.child_vmo.vmo, self.child_range(), status);
         }
     }
 }
 
 impl delivery::DeliveryQueueProvider for Cache {
-    fn deliver_pages(
-        &self,
-        key: u64,
-        target_offset: u64,
-        unverified_pages: UnverifiedPages<'_>,
-    ) -> Result<(), Error> {
+    fn deliver_pages(&self, mut unverified_pages: UnverifiedPages<'_>) -> Result<(), Error> {
+        let key = unverified_pages.key();
+        let target_offset = unverified_pages.target_offset();
         let cached_blob = self
             .get_by_key(key)
             .ok_or_else(|| anyhow!("Unknown or expired key {key} in deliver_pages"))?;
@@ -961,65 +941,50 @@ impl delivery::DeliveryQueueProvider for Cache {
         let page_size = zx::system_get_page_size() as u64;
         let page_aligned_size = cached_blob.len.div_ceil(page_size) * page_size;
 
-        let verifier = match cached_blob.merkle_verifier.get() {
-            Some(v) => v,
-            None => {
-                // If data arrives before `RegisterBlob` (or if registration failed), the blob has
-                // no cryptographic metadata, so no pages can ever be verified or supplied. Fail the
-                // entire page-aligned range of the VMO with `BAD_STATE` to unblock any waiting
-                // client threads on this blob.
-                self.report_pager_failure(
-                    &cached_blob.vmo,
-                    0..page_aligned_size,
-                    zx::Status::BAD_STATE,
-                );
-                bail!("Data received for uninitialized blob {}", key);
-            }
+        let Some(verifier) = cached_blob.merkle_verifier.get() else {
+            // If data arrives before `RegisterBlob` (or if registration failed), the blob has no
+            // cryptographic metadata, so no pages can ever be verified or supplied. Fail the
+            // entire page-aligned range of the VMO with `BAD_STATE` to unblock any waiting client
+            // threads on this blob.
+            self.report_pager_failure(
+                &cached_blob.vmo,
+                0..page_aligned_size,
+                zx::Status::BAD_STATE,
+            );
+            bail!("Data received for uninitialized blob {key}");
         };
 
-        let chunk_len = unverified_pages.len_in_bytes() as u64;
-
         // `zx_pager_supply_pages` and `zx_pager_op_range(Fail)` require the range to be within the
-        // page-aligned capacity of the VMO. If the range extends past the end of the VMO, the
-        // kernel fails the call with `ZX_ERR_OUT_OF_RANGE`. Clamp the range to the VMO's
-        // page-aligned limit.
-        let bounded_len = std::cmp::min(chunk_len, page_aligned_size.saturating_sub(target_offset));
-        let chunk_range = target_offset..target_offset + bounded_len;
+        // page-aligned capacity of the VMO; clamp to avoid `ZX_ERR_OUT_OF_RANGE`.
+        let bounded_range = |pages: &UnverifiedPages<'_>| {
+            let bounded_len = std::cmp::min(
+                pages.len_in_bytes() as u64,
+                page_aligned_size.saturating_sub(target_offset),
+            );
+            target_offset..target_offset + bounded_len
+        };
 
-        // For the final chunk of an unaligned blob, the buffer passed to `verify_aligned` is
-        // page-aligned and zero-padded, and `verify_aligned` requires the slice not to extend into
-        // blocks beyond `unaligned_len.next_multiple_of(BLOCK_SIZE)`. When the system page size
-        // exceeds `BLOCK_SIZE` (e.g. 16 KiB or 64 KiB pages), verify the Merkle-covered prefix and
-        // confirm any remaining bytes up to `bounded_len` are zero before supplying pages.
-        let remaining_in_blob = cached_blob.len.saturating_sub(target_offset);
-        let unaligned_len = std::cmp::min(chunk_len, remaining_in_blob) as usize;
-        if unaligned_len == 0 {
-            self.report_pager_failure(&cached_blob.vmo, chunk_range, zx::Status::IO_DATA_INTEGRITY);
-            bail!("Empty or out-of-bounds payload for blob {}", key);
-        }
-        let bounded_bytes = bounded_len as usize;
-        let verify_len = std::cmp::min(bounded_bytes, unaligned_len.next_multiple_of(BLOCK_SIZE));
-        let slice = unverified_pages.as_ptr_byte_slice();
-        {
-            storage_trace::duration!("storage", "blob-verify", "len" => unaligned_len);
-            if let Err(e) = verifier.verify_aligned(
-                target_offset as usize,
-                slice.subslice(0..verify_len),
-                unaligned_len,
+        while let Some((chunk_offset, slice)) = unverified_pages.next_chunk() {
+            let bounded_bytes =
+                std::cmp::min(slice.len() as u64, page_aligned_size.saturating_sub(chunk_offset))
+                    as usize;
+            if let Err(err) = Self::verify_blob_chunk(
+                key,
+                cached_blob.len,
+                verifier,
+                chunk_offset,
+                slice.subslice(0..bounded_bytes),
             ) {
                 self.report_pager_failure(
                     &cached_blob.vmo,
-                    chunk_range,
+                    bounded_range(&unverified_pages),
                     zx::Status::IO_DATA_INTEGRITY,
                 );
-                bail!("Failed to verify payload for blob {}: {:?}", key, e);
+                return Err(err);
             }
         }
-        if verify_len < bounded_bytes && !is_zeroed(slice.subslice(verify_len..bounded_bytes)) {
-            self.report_pager_failure(&cached_blob.vmo, chunk_range, zx::Status::IO_DATA_INTEGRITY);
-            bail!("Non-zero trailing bytes in payload for blob {}", key);
-        }
 
+        let chunk_range = bounded_range(&unverified_pages);
         if let Err(e) = self.pager.supply_pages(
             &cached_blob.vmo,
             chunk_range.clone(),
@@ -1027,7 +992,7 @@ impl delivery::DeliveryQueueProvider for Cache {
             unverified_pages.delivery_offset(),
         ) {
             self.report_pager_failure(&cached_blob.vmo, chunk_range, e);
-            bail!("Failed to supply pages: {:?}", e);
+            bail!("Failed to supply pages: {e:?}");
         }
 
         Ok(())
@@ -1471,7 +1436,11 @@ mod tests {
 
     impl TestEnv {
         async fn new(blob_size: u64) -> Self {
-            let blob_data = vec![0x42u8; blob_size as usize];
+            Self::new_with_data(vec![0x42u8; blob_size as usize]).await
+        }
+
+        async fn new_with_data(blob_data: Vec<u8>) -> Self {
+            let blob_size = blob_data.len() as u64;
             let (root, leaf_hashes) =
                 fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
             let expected_hash: [u8; 32] = root.into();
@@ -1558,6 +1527,50 @@ mod tests {
                 valid_leaves: flat_leaves,
                 blob_data,
             }
+        }
+
+        async fn register_blob(&self, read_alignment: usize) -> SyncSender<RawDeliveryCommand> {
+            let mut sender = SyncSender::<RawDeliveryCommand>::new(
+                self.delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                zx::system_get_page_size() as usize,
+                mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+            )
+            .unwrap();
+            let mut payload = sender.reserve_payload(self.valid_leaves.len()).unwrap();
+            payload.data().copy_from_slice(&self.valid_leaves);
+            let offset = payload.offset();
+            payload
+                .commit(
+                    DeliveryCommand::RegisterBlob {
+                        key: TEST_VMO_KEY,
+                        offset,
+                        length: self.valid_leaves.len() as u32,
+                        read_alignment: read_alignment as u32,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let blob = self.pager_and_verifier.cache.get_by_key(TEST_VMO_KEY).unwrap();
+            while blob.merkle_verifier.get().is_none() {
+                fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+            }
+            sender
+        }
+
+        fn register_child_vmo(&self, port: &zx::Port, child_key: u64, logical_len: u64) -> zx::Vmo {
+            let vmo = self
+                .pager_and_verifier
+                .cache
+                .pager
+                .create_vmo(zx::VmoOptions::empty(), port, child_key, logical_len)
+                .unwrap();
+            self.pager_and_verifier.cache.register_child_vmo(
+                TEST_VMO_KEY,
+                child_key,
+                vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                logical_len,
+            );
+            vmo
         }
 
         async fn teardown(self) {
@@ -3702,6 +3715,120 @@ mod tests {
             .expect("commit dirty ChildData failed");
         reader.wait_and_verify().await;
 
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_coalesced_data_and_child_data_continuations() {
+        let blob_size = 128 * 1024usize;
+        let chunk_size = 32 * 1024usize;
+        let page_size = zx::system_get_page_size() as usize;
+        let blob_data: Vec<u8> =
+            (0..blob_size).map(|i| ((i / page_size) as u8).wrapping_add(1)).collect();
+        let env = TestEnv::new_with_data(blob_data).await;
+        let paged_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let mut sender = env.register_blob(chunk_size).await;
+
+        // 1. Reserve a single 128 KiB payload and commit 4 contiguous 32 KiB `Data` prefixes.
+        let mut buf = sender.reserve_payload(blob_size).unwrap();
+        buf.data().copy_from_slice(&env.blob_data);
+        for i in 0..4 {
+            let offset = buf.offset();
+            buf.commit_prefix(
+                chunk_size,
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: (i * chunk_size) as u64,
+                    length: chunk_size as u32,
+                    offset,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        drop(buf);
+
+        let mut read_buf = vec![0u8; blob_size];
+        paged_vmo.read(&mut read_buf, 0).expect("read coalesced parent VMO");
+        assert_eq!(read_buf, env.blob_data);
+
+        // 2. Register a child VMO starting at page 1 (offset 4096) of the parent blob, spanning
+        // two contiguous 32 KiB parent chunks with zero-padding beyond `child_logical_len`.
+        let child_port = zx::Port::create();
+        let child_logical_len = (28 * 1024 + 28 * 1024 + 100) as u64;
+        let child_aligned_len = 28 * 1024 + 32 * 1024;
+        let child_vmo = env.register_child_vmo(&child_port, 88, child_logical_len);
+
+        let mut child_buf = sender.reserve_payload(2 * chunk_size).unwrap();
+        child_buf.data().copy_from_slice(&env.blob_data[..2 * chunk_size]);
+        for (parent_off, child_off, in_chunk, child_len) in
+            [(0, 0, 4096, 28 * 1024), (chunk_size as u64, (28 * 1024) as u64, 0, chunk_size as u32)]
+        {
+            let offset = child_buf.offset();
+            child_buf
+                .commit_prefix(
+                    chunk_size,
+                    DeliveryCommand::ChildData {
+                        parent_offset: parent_off,
+                        offset,
+                        length: chunk_size as u32,
+                        child_key: 88,
+                        child_target_offset: child_off,
+                        in_chunk_offset: in_chunk,
+                        child_length: child_len,
+                    }
+                    .into(),
+                )
+                .unwrap();
+        }
+        drop(child_buf);
+
+        let mut child_read = vec![0u8; child_aligned_len];
+        child_vmo.read(&mut child_read, 0).expect("read coalesced child VMO");
+        assert_eq!(
+            &child_read[..child_logical_len as usize],
+            &env.blob_data[4096..4096 + child_logical_len as usize]
+        );
+        assert!(child_read[child_logical_len as usize..].iter().all(|&b| b == 0));
+
+        // 3. Corrupting the second continuation chunk of a coalesced `ChildData` delivery must fail
+        // the pager request with `zx::Status::IO_DATA_INTEGRITY`.
+        let corrupt_vmo = env.register_child_vmo(&child_port, 89, (2 * chunk_size) as u64);
+        let mut reader = spawn_reader_expect_error(
+            &corrupt_vmo,
+            0,
+            2 * chunk_size,
+            zx::Status::IO_DATA_INTEGRITY,
+        );
+        reader.wait_started().await;
+        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+
+        let mut bad_buf = sender.reserve_payload(2 * chunk_size).unwrap();
+        let mut bad_bytes = env.blob_data[..2 * chunk_size].to_vec();
+        bad_bytes[chunk_size + 128] ^= 0xFF;
+        bad_buf.data().copy_from_slice(&bad_bytes);
+        for i in 0..2 {
+            let offset = bad_buf.offset();
+            bad_buf
+                .commit_prefix(
+                    chunk_size,
+                    DeliveryCommand::ChildData {
+                        parent_offset: (i * chunk_size) as u64,
+                        offset,
+                        length: chunk_size as u32,
+                        child_key: 89,
+                        child_target_offset: (i * chunk_size) as u64,
+                        in_chunk_offset: 0,
+                        child_length: chunk_size as u32,
+                    }
+                    .into(),
+                )
+                .unwrap();
+        }
+        reader.wait_and_verify().await;
+
+        drop(paged_vmo);
         env.teardown().await;
     }
 }

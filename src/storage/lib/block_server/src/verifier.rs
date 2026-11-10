@@ -17,7 +17,11 @@ use vmo_fifo::{OwnedPayloadBuffer, SyncSender};
 // completion threads never block behind in-flight page-in reservations.
 const REGISTER_BLOB_HEADROOM_BYTES: usize = 512 * 1024;
 const MIN_CAPACITY_FOR_HEADROOM_BYTES: usize = 1024 * 1024;
-const VERIFICATION_FLUSH_THRESHOLD: usize = 96 * 1024;
+// Flush decompressed data to the verifier queue every 32 KiB (rounded up to a multiple of
+// `read_alignment`) so Merkle verification overlaps with decompressing the remainder of a 128 KiB
+// readahead window, while keeping per-chunk FIFO overhead low and allowing the verifier to coalesce
+// contiguous chunks into a single `zx_pager_supply_pages` syscall.
+const VERIFICATION_FLUSH_THRESHOLD: usize = 32 * 1024;
 
 /// Manages data verification and page supply via the delivery queue VMO.
 #[derive(Debug)]
@@ -274,7 +278,7 @@ impl DataBuffer for Buffer {
 
         let undelivered = self.committed_len - self.delivered_len;
         if self.committed_len < self.total_len {
-            // Once at least `self.flush_threshold` (96 KiB, rounded to a multiple of
+            // Once at least `self.flush_threshold` (32 KiB, rounded to a multiple of
             // `read_alignment`) has been committed, deliver complete `read_alignment` chunks so
             // verification overlaps with decompressing the remainder of the readahead window.
             if undelivered >= self.flush_threshold {
@@ -307,7 +311,7 @@ impl PageRequest for Buffer {
         // `DeliveryCommand::Data` must be page-aligned; only the final chunk of a request may have
         // an unaligned tail that gets zero-padded to a page boundary.
         self.flush_threshold = if read_alignment.is_multiple_of(page_size) {
-            (VERIFICATION_FLUSH_THRESHOLD / read_alignment).max(1) * read_alignment
+            VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(read_alignment)
         } else {
             usize::MAX
         };
@@ -584,9 +588,10 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_verifier_buffer_96k_overlap() {
+    fn test_verifier_buffer_32k_overlap() {
         let total_size = 128 * 1024;
-        let chunk_size = 32 * 1024;
+        let sub_chunk_size = 16 * 1024;
+        let flush_size = 32 * 1024;
         let delivery_queue = zx::Vmo::create(total_size as u64 * 2 + 65536).unwrap();
         let mut receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
             delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
@@ -598,35 +603,30 @@ mod tests {
         let key = 45u64;
 
         let mut request = verifier.get_page_request(key, 0..total_size as u64);
-        request.prepare(0..total_size as u64, chunk_size).expect("prepare");
+        // With `read_alignment == 16 KiB`, `flush_threshold` rounds up to 32 KiB
+        // (`VERIFICATION_FLUSH_THRESHOLD`).
+        request.prepare(0..total_size as u64, sub_chunk_size).expect("prepare");
 
-        let chunk = vec![0x55u8; chunk_size];
+        let sub_chunk = vec![0x55u8; sub_chunk_size];
+        let mut base_payload_offset = None;
 
-        // First two 32 KiB chunks (64 KiB total) should not flush yet.
-        for _ in 0..2 {
-            request.mut_ptr_slice().subslice_mut(0..chunk_size).copy_from_slice(&chunk);
-            request.commit(chunk_size).expect("commit");
+        for i in 0..4 {
+            // First 16 KiB commit is below the 32 KiB flush threshold, so nothing is flushed yet.
+            request.mut_ptr_slice().subslice_mut(0..sub_chunk_size).copy_from_slice(&sub_chunk);
+            request.commit(sub_chunk_size).expect("commit first 16 KiB");
+            assert!(receiver.is_empty());
+
+            // Second 16 KiB commit reaches the 32 KiB flush threshold and flushes a 32 KiB chunk.
+            request.mut_ptr_slice().subslice_mut(0..sub_chunk_size).copy_from_slice(&sub_chunk);
+            request.commit(sub_chunk_size).expect("commit second 16 KiB");
+
+            let msg = receiver.peek().expect("msg");
+            let base = *base_payload_offset.get_or_insert(msg.offset);
+            assert_eq!(msg.offset, base + (i * flush_size) as u32);
+            assert_eq!(msg.target_offset, (i * flush_size) as u64);
+            assert_eq!(msg.length, flush_size as u32);
+            msg.pop().expect("pop msg");
         }
-        assert!(receiver.is_empty());
-
-        // Third 32 KiB chunk reaches 96 KiB and flushes 96 KiB so verification overlaps with
-        // decompressing the final 32 KiB.
-        request.mut_ptr_slice().subslice_mut(0..chunk_size).copy_from_slice(&chunk);
-        request.commit(chunk_size).expect("commit");
-
-        let msg1 = receiver.peek().expect("msg1");
-        assert_eq!(msg1.target_offset, 0);
-        assert_eq!(msg1.length, 96 * 1024);
-        msg1.pop().expect("pop msg1");
-
-        // Fourth 32 KiB chunk completes the 128 KiB window and flushes the remaining 32 KiB.
-        request.mut_ptr_slice().subslice_mut(0..chunk_size).copy_from_slice(&chunk);
-        request.commit(chunk_size).expect("commit");
-
-        let msg2 = receiver.peek().expect("msg2");
-        assert_eq!(msg2.target_offset, 96 * 1024);
-        assert_eq!(msg2.length, 32 * 1024);
-        msg2.pop().expect("pop msg2");
     }
 
     #[fuchsia::test]
