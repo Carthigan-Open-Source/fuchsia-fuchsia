@@ -17,6 +17,7 @@ cc_library(
         "scoped_test_env.h",
         "test_with_loop.h",
     ],
+    visibility = ["//src/developer/debug:__subpackages__"],
     deps = [
         ":common",
         "//src/developer/debug/shared:test_support",

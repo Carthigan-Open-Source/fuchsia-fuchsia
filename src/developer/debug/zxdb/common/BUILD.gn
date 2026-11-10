@@ -33,6 +33,10 @@ source_set("test_support") {
     "scoped_test_env.h",
     "test_with_loop.h",
   ]
+  visibility = [
+    ":*",
+    "//src/developer/debug/*",
+  ]
   public_deps = [
     ":common",
     "//src/developer/debug/shared:test_support",
