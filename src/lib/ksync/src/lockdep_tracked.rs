@@ -151,6 +151,21 @@ pub struct LockdepTracked<
 impl<L: RawLock, P, const LOCK_FLAGS: lockdep::LockFlags> LockdepTracked<L, P, LOCK_FLAGS> {
     /// Flags specifying validation rules for the lock class.
     pub const LOCK_FLAGS: lockdep::LockFlags = LOCK_FLAGS;
+
+    /// Returns the lockdep lock class ID this lock was initialized with, or `None` if lock class
+    /// metadata is not compiled in (neither the `lock_dep` nor the `lock_metadata_only` feature is
+    /// enabled).
+    #[inline]
+    pub fn class_id(&self) -> Option<*const c_void> {
+        #[cfg(any(feature = "lock_dep", feature = "lock_metadata_only"))]
+        {
+            Some(self.class_id)
+        }
+        #[cfg(not(any(feature = "lock_dep", feature = "lock_metadata_only")))]
+        {
+            None
+        }
+    }
 }
 
 impl<L: ConstRawLock, P, const LOCK_FLAGS: lockdep::LockFlags> LockdepTracked<L, P, LOCK_FLAGS> {

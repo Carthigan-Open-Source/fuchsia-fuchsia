@@ -64,8 +64,7 @@ fn parse_mutex_or_brwlock_args(
     errors: &mut Vec<syn::Error>,
     attr_name: &str,
 ) {
-    // `untracked` is only meaningful for `#[mutex]`: `BrwLockPi` has no untracked storage type
-    // and the brwlock codegen always registers a lock class.
+    // `untracked` is only meaningful for `#[mutex]`: `#[brwlock]` always registers a lock class.
     let supports_untracked = attr_name == "mutex";
     let accepted_args = if supports_untracked {
         "`LockClass`, `untracked`, or `flags = <expr>`"
@@ -1318,10 +1317,10 @@ fn generate_pinned_guard_struct(
 ///   with lockdep (`ID` is null); cannot be combined with `flags` or `CustomClass`. Fields of an
 ///   untracked storage type (e.g. the kernel's `KMutex<Mutex>`) are untracked implicitly.
 /// - `#[brwlock]` / `#[brwlock(flags = ...)]` / `#[brwlock(CustomClass)]`: Marks a `BrwLockPi<L>`
-///   field, where `L` is the raw reader-writer lock type (e.g. the kernel's `RawBrwLockPi`; there
-///   is no default), and generates `read_<name>()` / `write_<name>()` / `guard_read_<name>()` /
-///   `guard_write_<name>()` methods, with the same lock class rules as `#[mutex]` (except that
-///   `untracked` is not supported).
+///   field, where `L` is the raw reader-writer lock type (e.g. the kernel's `TrackedBrwLockPi`;
+///   there is no default), and generates `read_<name>()` / `write_<name>()` /
+///   `guard_read_<name>()` / `guard_write_<name>()` methods, with the same lock class rules as
+///   `#[mutex]` (except that `untracked` is not supported).
 /// - `#[guarded_by(lock1)]` or `#[guarded_by(lock1, lock2, ...)]`: Wraps a field in `KCell` (or
 ///   parameterizes a `KOnceCell<T>` field) with the lock class (or tuple of lock classes) of the
 ///   specified lock(s).
@@ -1510,7 +1509,7 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                 ));
             } else if analysis.is_brwlock {
                 // As with `KMutex`, there is no default raw lock type: `ksync` cannot name the
-                // kernel's `RawBrwLockPi`, so it must be given explicitly.
+                // kernel's `TrackedBrwLockPi`, so it must be given explicitly.
                 let mut raw_lock_type = quote! { () };
                 if !is_brwlock_type(&field.ty) {
                     errors.push(syn::Error::new(
@@ -3125,14 +3124,17 @@ fn is_monitored_spinlock_type(tokens: &proc_macro2::TokenStream) -> bool {
 
 fn is_untracked_storage_type(tokens: &proc_macro2::TokenStream) -> bool {
     if let Ok(ty) = syn::parse2::<Type>(tokens.clone()) {
-        // The kernel's untracked `Mutex`, `SpinLock` and `MonitoredSpinLock` have generic names, so
-        // only match them as the final path segment (e.g. `Mutex` or
+        // The kernel's untracked `Mutex`, `SpinLock`, `MonitoredSpinLock`, and `BrwLock` types
+        // have generic names, so only match them as the final path segment (e.g. `Mutex` or
         // `crate::kernel::mutex::Mutex`).
         // Matching is by name only: an alias of one under another name must be marked
         // `#[mutex(untracked)]` explicitly.
         is_type_last_named(&ty, "Mutex")
             || is_type_last_named(&ty, "SpinLock")
             || is_type_last_named(&ty, "MonitoredSpinLock")
+            || is_type_last_named(&ty, "BrwLock")
+            || is_type_last_named(&ty, "BrwLockPi")
+            || is_type_last_named(&ty, "BrwLockNoPi")
             || is_type_named(&ty, "RawMutexStorage")
             || is_type_named(&ty, "RawBrwLockPiStorage")
     } else {
@@ -3207,7 +3209,8 @@ fn extract_brwlock_type(ty: &Type) -> Result<proc_macro2::TokenStream, syn::Erro
         syn::Error::new(
             ty.span(),
             "BrwLockPi fields must specify the raw lock type explicitly, e.g. \
-             `BrwLockPi<RawBrwLockPi>` (specify a custom lock class with #[brwlock(LockClass)])",
+             `BrwLockPi<TrackedBrwLockPi>` (specify a custom lock class with \
+             #[brwlock(LockClass)])",
         )
     };
     let Type::Path(type_path) = ty else { return Err(missing()) };

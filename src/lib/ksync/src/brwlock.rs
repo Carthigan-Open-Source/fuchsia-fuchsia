@@ -15,8 +15,13 @@ type ReadPolicy<L> = <L as RawSharedLock>::SharedPolicy;
 
 /// A priority-inheriting reader-writer lock.
 ///
-/// `L` is the raw reader-writer lock type (e.g. the kernel's `RawBrwLockPi`). There is no default,
-/// since the kernel's `RawBrwLockPi` is not part of this crate.
+/// `L` is the raw reader-writer lock type (e.g. the kernel's `TrackedBrwLockPi`). There is no
+/// default, since the kernel's `TrackedBrwLockPi` is not part of this crate.
+///
+/// Note: unlike kernel `Mutex`, `BrwLock` does not synchronize teardown against an in-flight
+/// release, so the enclosing object's lifetime must be managed externally (for example via
+/// `fbl::RefPtr`) rather than via a reference count protected solely by this lock so that the
+/// lock remains live until every read and write guard drop returns.
 #[repr(transparent)]
 #[pin_data]
 pub struct BrwLockPi<Class: LockClass, L: RawSharedLock> {

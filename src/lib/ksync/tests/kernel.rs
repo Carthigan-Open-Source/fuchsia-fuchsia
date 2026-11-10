@@ -22,11 +22,15 @@
 #[unittest::suite]
 /// Tests for Rust ksync bindings
 mod ksync_tests {
+    use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi};
     use crate::kernel::mutex::Mutex;
+    use crate::kernel::spin_tracing::{
+        IdStringRef, RWLOCK_NAME_TRACING_ENABLED, RwLockNameStorage,
+    };
     use crate::kernel::spinlock::{MonitoredSpinLock, SpinLock};
     use crate::ksync_kernel::{
         CriticalMutexOrderedPolicy, CriticalMutexPolicy, IrqSavePolicy, MutexSpinMaxDurationPolicy,
-        NoIrqSavePolicy, RawBrwLockNoPi, RawBrwLockPi, TrackedCriticalMutex,
+        NoIrqSavePolicy, TrackedBrwLockNoPi, TrackedBrwLockPi, TrackedCriticalMutex,
         TrackedMonitoredSpinlock, TrackedMutex, TrackedSpinlock, TryAcquireResult,
         declare_singleton_critical_mutex, declare_singleton_monitored_spinlock,
         declare_singleton_mutex, declare_singleton_spinlock,
@@ -122,7 +126,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedBrwLockObj {
         #[brwlock]
-        lock: ksync::BrwLockPi<RawBrwLockPi>,
+        lock: ksync::BrwLockPi<TrackedBrwLockPi>,
         #[guarded_by(lock)]
         value: u32,
     }
@@ -130,7 +134,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedBrwLockNoPiObj {
         #[brwlock]
-        lock: ksync::BrwLockPi<RawBrwLockNoPi>,
+        lock: ksync::BrwLockPi<TrackedBrwLockNoPi>,
         #[guarded_by(lock)]
         value: u32,
     }
@@ -138,7 +142,7 @@ mod ksync_tests {
     #[ksync::guarded]
     struct GuardedBrwLockMultiAcquireObj {
         #[brwlock(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
-        lock: ksync::BrwLockPi<RawBrwLockPi>,
+        lock: ksync::BrwLockPi<TrackedBrwLockPi>,
         #[guarded_by(lock)]
         value: u32,
     }
@@ -193,14 +197,6 @@ mod ksync_tests {
             expected_id: *const core::ffi::c_void,
         ) -> bool;
         fn cpp_verify_monitored_spinlock_id(
-            lock: *const core::ffi::c_void,
-            expected_id: *const core::ffi::c_void,
-        ) -> bool;
-        fn cpp_verify_brwlock_id(
-            lock: *const core::ffi::c_void,
-            expected_id: *const core::ffi::c_void,
-        ) -> bool;
-        fn cpp_verify_brwlock_no_pi_id(
             lock: *const core::ffi::c_void,
             expected_id: *const core::ffi::c_void,
         ) -> bool;
@@ -508,32 +504,51 @@ mod ksync_tests {
         }
     }
 
-    /// test Rust BrwLockPi and RawBrwLockNoPi IDs
+    /// Returns the lock class name that lock tracing records for a lock of the class `C`.
+    fn expected_class_name_ref<C: ksync::LockClass>() -> IdStringRef {
+        let mut name_storage = RwLockNameStorage::<RWLOCK_NAME_TRACING_ENABLED>::new();
+        // SAFETY: `C::ID` is either null or a valid static `LockClassId` (`*const LockClassState`),
+        // whose `#[repr(C)]` first field at offset 0 is a null or `'static InternedString` pointer
+        // in `__fxt_interned_string_table`.
+        unsafe { name_storage.set_lock_class_id(C::ID) };
+        name_storage.class_name_ref()
+    }
+
+    /// Returns whether `lock` was initialized with the lockdep lock class ID of `C` (when lock
+    /// class metadata is compiled in).
+    fn verify_brwlock_id<C: ksync::LockClass, P: BrwLockEnablePi>(
+        lock: &ksync::LockdepTracked<BrwLock<P>>,
+    ) -> bool {
+        lock.class_id().is_none_or(|class_id| class_id == C::ID)
+    }
+
+    /// Returns whether `lock` was assigned a lock ID and the lock class name of `C` for lock
+    /// tracing (when enabled).
+    fn verify_brwlock_name<C: ksync::LockClass, P: BrwLockEnablePi>(lock: &BrwLock<P>) -> bool {
+        lock.class_name_ref() == expected_class_name_ref::<C>()
+            && (!RWLOCK_NAME_TRACING_ENABLED || lock.encoded_lock_id().id() != 0)
+    }
+
+    /// test Rust BrwLockPi with TrackedBrwLockPi and TrackedBrwLockNoPi IDs
     #[test]
     fn brwlock_id() {
         stack_pin_init!(let obj = pin_init!(GuardedBrwLockObj {
             lock <- ksync::BrwLockPi::init(),
             value: 0.into(),
         }));
-        // SAFETY: `obj.lock` is an initialized `BrwLockPi`.
-        unsafe {
-            assert_true!(cpp_verify_brwlock_id(
-                (&raw const obj.lock).cast::<core::ffi::c_void>(),
-                <GuardedBrwLockObjLockClass as ksync::LockClass>::ID,
-            ));
-        }
+        expect_true!(verify_brwlock_id::<GuardedBrwLockObjLockClass, _>(obj.lock.raw_lock()));
+        expect_true!(verify_brwlock_name::<GuardedBrwLockObjLockClass, _>(&**obj.lock.raw_lock()));
 
         stack_pin_init!(let no_pi_obj = pin_init!(GuardedBrwLockNoPiObj {
             lock <- ksync::BrwLockPi::init(),
             value: 0.into(),
         }));
-        // SAFETY: `no_pi_obj.lock` is an initialized `BrwLockPi<_, RawBrwLockNoPi>`.
-        unsafe {
-            assert_true!(cpp_verify_brwlock_no_pi_id(
-                (&raw const no_pi_obj.lock).cast::<core::ffi::c_void>(),
-                <GuardedBrwLockNoPiObjLockClass as ksync::LockClass>::ID,
-            ));
-        }
+        expect_true!(verify_brwlock_id::<GuardedBrwLockNoPiObjLockClass, _>(
+            no_pi_obj.lock.raw_lock()
+        ));
+        expect_true!(verify_brwlock_name::<GuardedBrwLockNoPiObjLockClass, _>(
+            &**no_pi_obj.lock.raw_lock()
+        ));
     }
 
     /// test Rust KSpinlock
@@ -1000,7 +1015,7 @@ mod ksync_tests {
         }
     }
 
-    /// test Rust BrwLockPi with RawBrwLockPi and RawBrwLockNoPi
+    /// test Rust BrwLockPi with TrackedBrwLockPi and TrackedBrwLockNoPi
     #[test]
     fn brwlock() {
         stack_pin_init!(let obj = pin_init!(GuardedBrwLockObj {

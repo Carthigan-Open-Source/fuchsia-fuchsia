@@ -73,7 +73,7 @@ while others simply stress test a part of the system (e.g.
 
 To run a diagnostic, simply pass its name to the `k` command. For example, to
 run the kernel's [builtin
-benchmarks](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/benchmarks.cc),
+benchmarks](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/benchmarks.rs),
 run `k bench`. To find the full set of kernel diagnostics statically, search for
 `STATIC_COMMAND`. To enumerate them dynamically, run `k help`.
 
