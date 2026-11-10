@@ -1650,7 +1650,7 @@ Makes clippy targets fail to build when any "deny" lints are found
 
 **Current value (from the default):** `true`
 
-From //build/rust/config.gni:85
+From //build/rust/config.gni:91
 
 ### clippy_force_warn_all
 
@@ -1660,7 +1660,7 @@ should only be used to collect stats about clippy lints in our source tree.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:82
+From //build/rust/config.gni:88
 
 ### clippy_ignore_rustc
 
@@ -1673,7 +1673,7 @@ clippy lints, they just wont show up in ninja's stderr
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:102
+From //build/rust/config.gni:108
 
 ### clippy_warn_all
 
@@ -1682,7 +1682,7 @@ Note: setting lint levels in source takes precedence over this.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:77
+From //build/rust/config.gni:83
 
 ### cmpct_debug
 
@@ -4114,21 +4114,15 @@ From //src/media/lib/ffmpeg/ffmpeg_args.gni:37
 
 ### ffx_build_dual_mode_plugins_as_subtools
 
-Build any ffx plugins that can be built either as built-in or as separate
-subtools as subtools.
+DEPRECATED: The dual-mode ffx plugins are always built as separate
+subtools, and setting this to false is no longer supported.
 
-Note that if you change this and don't `fx clean` you may wind up with stale
-copies of either the main `ffx` binary (with all the plugins built in) or
-the separately compiled ones, and that might produce confusing `ffx help`
-or `ffx commands` output.
-
-When all subtools that will be migrated to the SDK have been migrated,
-this config flag will be set to true by default, deprecated, and eventually
-removed: TODO(b/287779902)
+This declaration remains only until builder configurations and other
+repositories stop setting or reading it: TODO(b/287779902)
 
 **Current value (from the default):** `true`
 
-From //src/developer/ffx/config.gni:19
+From //src/developer/ffx/config.gni:13
 
 ### fidl_api_coverage
 
@@ -4449,7 +4443,7 @@ From //BUILD.gn:69
 
 **Current value (from the default):** `"//third_party/android/platform/vendor/google/security/adb"`
 
-From //src/testing/end_to_end/honeydew/BUILD.gn:20
+From //src/testing/end_to_end/honeydew/BUILD.gn:19
 
 ### host_byteorder
 
@@ -5290,7 +5284,7 @@ From //zircon/kernel/params.gni:27
 
 **Current value (from the default):** `"30000"`
 
-From //src/diagnostics/log_listener/BUILD.gn:14
+From //src/diagnostics/log_listener/BUILD.gn:12
 
 ### lsan_default_options
 
@@ -5371,7 +5365,7 @@ Should be a string value that only contains digits.
 
 **Current value (from the default):** `"0"`
 
-From //src/diagnostics/log_listener/BUILD.gn:13
+From //src/diagnostics/log_listener/BUILD.gn:11
 
 ### mbedtls_config_file
 
@@ -8340,6 +8334,16 @@ Whether to enable the use of RISC-V vector instructions.
 
 From //build/config/riscv64/riscv64.gni:11
 
+### rust_bindgen_prefix
+
+Sets a custom base directory for `bindgen`. This is used to compile Fuchsia
+with custom bindgen binaries, in order to test upstream bindgen changes or
+locally created patches.
+
+**Current value (from the default):** `"//prebuilt/third_party/rust_bindgen/linux-x64"`
+
+From //build/rust/config.gni:28
+
 ### rust_cap_lints
 
 Sets the maximum lint level. "deny" will make all warnings into errors,
@@ -8348,7 +8352,7 @@ LINT.IfChange
 
 **Current value (from the default):** `"deny"`
 
-From //build/rust/config.gni:71
+From //build/rust/config.gni:77
 
 ### rust_debug_assertions
 
@@ -8356,7 +8360,7 @@ Enable debug assertions, e.g. for overflow checking.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:24
+From //build/rust/config.gni:31
 
 ### rust_incremental
 
@@ -8373,7 +8377,7 @@ Sets the default LTO type for rustc builds.
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:66
+From //build/rust/config.gni:72
 
 ### rust_one_rlib_per_dir
 
@@ -8392,7 +8396,7 @@ Enable the rust parallel front-end with N threads
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:27
+From //build/rust/config.gni:34
 
 ### rust_rbe_check
 
@@ -8481,7 +8485,7 @@ Controls whether the rust compiler uses v0 symbol mangling scheme
 
 **Current value (from the default):** `true`
 
-From //build/rust/config.gni:31
+From //build/rust/config.gni:38
 
 ### rust_virtio_net
 
@@ -8500,7 +8504,7 @@ LINT.IfChange
 
 **Current value (from the default):** `"//prebuilt/third_party/rust/linux-x64"`
 
-From //build/rust/config.gni:21
+From //build/rust/config.gni:23
 
 ### rustc_timeout
 
@@ -8531,7 +8535,7 @@ e.g., clang_version_description = read_file("$_rustc_lib_dir/VERSION")
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:63
+From //build/rust/config.gni:69
 
 ### rustc_version_string
 
@@ -8544,13 +8548,13 @@ prebuilt is used.
 
 **Current value (from the default):** `"IUASEg9BqcUUJMfq-eGpRh9fao7ko9ynyHIJQBr_ctoC"`
 
-From //build/rust/config.gni:57
+From //build/rust/config.gni:63
 
 ### rustdoc_extern_html_root_url_base
 
 **Current value (from the default):** `"https://fuchsia-docs.firebaseapp.com/rust"`
 
-From //build/rust/config.gni:94
+From //build/rust/config.gni:100
 
 ### scenic_enable_vulkan_validation
 
