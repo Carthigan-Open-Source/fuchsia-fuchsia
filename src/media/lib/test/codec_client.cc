@@ -216,19 +216,9 @@ void CodecClient::Start() {
       const zx_status_t dup_status =
           all_input_buffers_.at(i)->vmo().duplicate(ZX_RIGHT_SAME_RIGHTS, &dup_vmo);
       ZX_ASSERT(dup_status == ZX_OK);
-      fuchsia::media::StreamProcessorAddBufferRequest add_request;
-      add_request.set_port(fuchsia::media::Port::INPUT);
-      add_request.set_buffer_constraints_version_ordinal(
-          input_constraints_->buffer_constraints_version_ordinal());
-      add_request.set_buffer_lifetime_ordinal(kInputBufferLifetimeOrdinal);
-      add_request.set_buffer_index(i);
-      add_request.set_buffer(std::move(dup_vmo));
-      PostToFidlThread([this, add_request = std::move(add_request)]() mutable {
-        if (!codec_) {
-          return;
-        }
-        codec_->AddBuffer(std::move(add_request));
-      });
+      PostAddBuffer(fuchsia::media::Port::INPUT,
+                    input_constraints_->buffer_constraints_version_ordinal(),
+                    kInputBufferLifetimeOrdinal, i, std::move(dup_vmo));
     }
   }
 
@@ -854,19 +844,9 @@ std::unique_ptr<CodecOutput> CodecClient::BlockingGetEmittedOutput() {
     // We're ready to receive output.
     if (dynamic_buffer_count.has_value()) {
       for (uint32_t i = 0; i < packet_count; ++i) {
-        fuchsia::media::StreamProcessorAddBufferRequest add_request;
-        add_request.set_port(fuchsia::media::Port::OUTPUT);
-        add_request.set_buffer_constraints_version_ordinal(
-            buffer_constraints.buffer_constraints_version_ordinal());
-        add_request.set_buffer_lifetime_ordinal(new_output_buffer_lifetime_ordinal);
-        add_request.set_buffer_index(i);
-        add_request.set_buffer(std::move(dup_vmos.at(i)));
-        PostToFidlThread([this, add_request = std::move(add_request)]() mutable {
-          if (!codec_) {
-            return;
-          }
-          codec_->AddBuffer(std::move(add_request));
-        });
+        PostAddBuffer(fuchsia::media::Port::OUTPUT,
+                      buffer_constraints.buffer_constraints_version_ordinal(),
+                      new_output_buffer_lifetime_ordinal, i, std::move(dup_vmos.at(i)));
       }
     } else {
       PostToFidlThread([this, output_buffer_lifetime_ordinal = new_output_buffer_lifetime_ordinal] {
@@ -883,6 +863,24 @@ std::unique_ptr<CodecOutput> CodecClient::BlockingGetEmittedOutput() {
       });
     }
   }
+}
+
+void CodecClient::PostAddBuffer(fuchsia::media::Port port,
+                                uint64_t buffer_constraints_version_ordinal,
+                                uint64_t buffer_lifetime_ordinal, uint32_t buffer_index,
+                                zx::vmo buffer) {
+  fuchsia::media::StreamProcessorAddBufferRequest add_request;
+  add_request.set_port(port);
+  add_request.set_buffer_constraints_version_ordinal(buffer_constraints_version_ordinal);
+  add_request.set_buffer_lifetime_ordinal(buffer_lifetime_ordinal);
+  add_request.set_buffer_index(buffer_index);
+  add_request.set_buffer(std::move(buffer));
+  PostToFidlThread([this, add_request = std::move(add_request)]() mutable {
+    if (!codec_) {
+      return;
+    }
+    codec_->AddBuffer(std::move(add_request));
+  });
 }
 
 bool CodecClient::ConfigurePortBufferCollection(
