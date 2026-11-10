@@ -6,6 +6,7 @@
 import("//vendor/google/build/hlcpp_visibility.gni")
 
 # Targets in this tree.
+# LINT.IfChange
 hlcpp_visibility = [
   # Dependencies between SDK FIDL libraries.
   "//sdk/fidl/*",
@@ -16,6 +17,7 @@ hlcpp_visibility = [
   "//src/camera/bin/factory:fuchsia.factory.camera_libfuzzer",
 
   # FIDL implementation, tests, examples.
+  "//build/bazel/rules/fidl/*",
   "//examples/fidl/fuchsia.examples:*",
   "//sdk/ctf/tests/pkg/fidl/cpp:*",
   "//src/lib/fostr/*",
@@ -337,5 +339,7 @@ hlcpp_visibility = [
   "//sdk/lib/devicetree/tests:*",
   "//zircon/system/ulib/ktrace/*",
 ]
+
+# LINT.ThenChange(hlcpp_visibility.bzl)
 
 hlcpp_visibility += vendor_hlcpp_visibility
