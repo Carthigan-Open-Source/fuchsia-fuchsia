@@ -90,10 +90,10 @@ void CodecAdapterSbcDecoder::ProcessInputLoop() {
       if (format_changed) {
         {
           std::lock_guard<std::mutex> lock(lock_);
-          if (!stream_active_) {
+          if (!IsStreamActiveLocked()) {
             return;
           }
-          output_reconfig_pending_ = true;
+          SetOutputReconfigPendingLocked();
         }
         events_->onCoreCodecMidStreamOutputConstraintsChange(
             /*output_re_config_required=*/true);

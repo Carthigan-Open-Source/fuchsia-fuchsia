@@ -319,6 +319,21 @@ class CodecAdapterSW : public CodecAdapter {
     return stream_active_;
   }
 
+  bool IsStreamActive() __TA_EXCLUDES(lock_) {
+    std::lock_guard<std::mutex> lock(lock_);
+    return IsStreamActiveLocked();
+  }
+
+  bool IsStreamActiveLocked() const __TA_REQUIRES(lock_) { return stream_active_; }
+
+  // Marks output reconfiguration pending while holding `lock_`. Clearing
+  // `output_reconfig_pending_` (and notifying `reconfig_cond_`) is handled by
+  // `CodecAdapterSW`.
+  void SetOutputReconfigPendingLocked() __TA_REQUIRES(lock_) {
+    ZX_DEBUG_ASSERT(stream_active_);
+    output_reconfig_pending_ = true;
+  }
+
   // Processes input in a loop. Should only execute on input_processing_thread_.
   // Loops for the lifetime of a stream.
   virtual void ProcessInputLoop() = 0;
@@ -389,11 +404,11 @@ class CodecAdapterSW : public CodecAdapter {
   // hold intervals potentially ending early without TA noticing.
   thrd_t input_processing_thread_;
 
+ private:
   bool output_reconfig_pending_ FXL_GUARDED_BY(lock_) = false;
   bool stream_active_ FXL_GUARDED_BY(lock_) = false;
   std::condition_variable reconfig_cond_;
 
- private:
   uint64_t initial_input_format_details_version_ordinal_;
 };
 

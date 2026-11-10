@@ -85,12 +85,7 @@ void CodecAdapterFfmpegDecoder::ProcessInputLoop() {
           [this, &input_item] { events_->onCoreCodecInputPacketDone(input_item.packet()); });
       const int result = avcodec_context_->SendPacket(input_item.packet());
       if (result < 0) {
-        bool stream_active;
-        {
-          std::lock_guard<std::mutex> lock(lock_);
-          stream_active = stream_active_;
-        }
-        if (stream_active) {
+        if (IsStreamActive()) {
           events_->onCoreCodecFailCodec("Failed to decode input packet with ffmpeg error: %s",
                                         av_err2str(result));
         }
@@ -132,7 +127,7 @@ int CodecAdapterFfmpegDecoder::GetBuffer(
   bool need_new_buffers = false;
   {
     std::lock_guard<std::mutex> lock(lock_);
-    if (!stream_active_) {
+    if (!IsStreamActiveLocked()) {
       return AVERROR(ENOMEM);
     }
     need_new_buffers = !decoded_output_info_ || !output_buffer_pool_.has_buffers_configured();
@@ -152,7 +147,7 @@ int CodecAdapterFfmpegDecoder::GetBuffer(
                                                     : (*decoded_output_info_).buffer_bytes_needed};
         should_config_output = true;
         if (need_new_buffers) {
-          output_reconfig_pending_ = true;
+          SetOutputReconfigPendingLocked();
         }
       }
     }
@@ -230,12 +225,7 @@ void CodecAdapterFfmpegDecoder::DecodeFrames() {
       events_->onCoreCodecOutputEndOfStream(/*error_detected_before=*/false);
       return;
     } else if (error < 0) {
-      bool stream_active;
-      {
-        std::lock_guard<std::mutex> lock(lock_);
-        stream_active = stream_active_;
-      }
-      if (stream_active) {
+      if (IsStreamActive()) {
         events_->onCoreCodecFailCodec("DecodeFrames(): Failed to decode frame: %s",
                                       av_err2str(error));
       }

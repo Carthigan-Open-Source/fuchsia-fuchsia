@@ -103,10 +103,10 @@ class CodecAdapterSWImpl : public CodecAdapterSW<fit::deferred_action<fit::closu
         }
         {
           std::lock_guard<std::mutex> lock(lock_);
-          if (!stream_active_) {
+          if (!IsStreamActiveLocked()) {
             return;
           }
-          output_reconfig_pending_ = true;
+          SetOutputReconfigPendingLocked();
         }
         // CodecImpl guarantees that QueueInputFormatDetails() will happen before
         // any input packets (in CodecImpl::HandlePendingInputFormatDetails()),
@@ -150,12 +150,7 @@ class CodecAdapterSWImpl : public CodecAdapterSW<fit::deferred_action<fit::closu
           if (!output_item_ || output_item_->packet == nullptr) {
             std::optional<CodecPacket*> maybe_output_packet = free_output_packets_.WaitForElement();
             if (!maybe_output_packet) {
-              bool active;
-              {
-                std::lock_guard<std::mutex> lock(lock_);
-                active = stream_active_;
-              }
-              if (!active) {
+              if (!IsStreamActive()) {
                 return ChunkInputStream::kTerminate;
               }
               // We should close the stream since we couldn't fetch output buffer.
@@ -167,12 +162,7 @@ class CodecAdapterSWImpl : public CodecAdapterSW<fit::deferred_action<fit::closu
 
             const CodecBuffer* buffer = output_buffer_pool_.AllocateBuffer();
             if (!buffer) {
-              bool active;
-              {
-                std::lock_guard<std::mutex> lock(lock_);
-                active = stream_active_;
-              }
-              if (!active) {
+              if (!IsStreamActive()) {
                 return ChunkInputStream::kTerminate;
               }
               events_->onCoreCodecFailCodec("Could not get output buffer.");
