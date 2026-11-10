@@ -64,5 +64,6 @@ if (is_host) {
     ]
     embed = [ ":runtests" ]
     visibility = [ "//*" ]
+    deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

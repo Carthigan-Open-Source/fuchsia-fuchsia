@@ -65,6 +65,58 @@ func IsFailure(tr TestStatus) bool {
 	return tr != TestSuccess && tr != TestSkipped
 }
 
+// FailureCategory classifies who owns investigating a shard-level failure mode
+// and whether it should fail presubmit vs. surface as an infra failure.
+type FailureCategory string
+
+const (
+	CategoryInfra         FailureCategory = "infra"
+	CategoryInfraOrSystem FailureCategory = "infra_or_system"
+	CategorySystemOrTest  FailureCategory = "system_or_test"
+)
+
+// FailureModeResult indicates whether a tefmocheck failure mode was fatal to
+// the shard or only observed as a flake.
+type FailureModeResult string
+
+const (
+	FailureModeFail  FailureModeResult = "FAIL"
+	FailureModeFlaky FailureModeResult = "FLAKY"
+)
+
+// InfraDomain identifies the sub-system or layer responsible for an infrastructure failure mode.
+type InfraDomain string
+
+const (
+	InfraDomainTools       InfraDomain = "tools"
+	InfraDomainEnvironment InfraDomain = "environment"
+)
+
+// InfraDetails provides infrastructure-specific metadata when a failure mode's
+// effective category is CategoryInfra.
+type InfraDetails struct {
+	Domain InfraDomain `json:"domain,omitempty"`
+}
+
+// CheckFailure describes a single matched tefmocheck check on a shard.
+type CheckFailure struct {
+	Name           string            `json:"name"`
+	Result         FailureModeResult `json:"result"`
+	FailureMessage string            `json:"failure_message,omitempty"`
+	OutputFiles    []string          `json:"output_files,omitempty"`
+	Category       FailureCategory   `json:"category,omitempty"`
+}
+
+// FailureModeSummary aggregates shard-level failure modes detected by
+// tefmocheck so recipes can classify task failures without parsing synthetic
+// test entries out of Tests.
+type FailureModeSummary struct {
+	Category FailureCategory   `json:"category,omitempty"`
+	Result   FailureModeResult `json:"result"`
+	Infra    *InfraDetails     `json:"infra,omitempty"`
+	Failures []CheckFailure    `json:"failures"`
+}
+
 // TestSummary is a summary of a suite of test runs. It represents the output
 // file format of a runtests invocation.
 type TestSummary struct {
@@ -74,11 +126,14 @@ type TestSummary struct {
 	// Outputs gives the suite-wide outputs, mapping canonical name of the
 	// output to its path.
 	Outputs map[string]string `json:"outputs,omitempty"`
-
 	// ExonerationError records any error encountered while loading the
 	// stability exoneration config or querying LUCI Analysis when stability
 	// exoneration fails open.
 	ExonerationError string `json:"exoneration_error,omitempty"`
+
+	// FailureMode summarizes shard-level failure modes detected by tefmocheck,
+	// or is nil when no non-exoneration failure mode matched.
+	FailureMode *FailureModeSummary `json:"failure_mode,omitempty"`
 }
 
 // DataSink is a data sink exported by the test.

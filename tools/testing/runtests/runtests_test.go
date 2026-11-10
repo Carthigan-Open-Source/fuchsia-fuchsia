@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestTestSummarySerialization(t *testing.T) {
@@ -112,6 +114,87 @@ func TestTestResultOmitEmpty(t *testing.T) {
 		if jsonContainsField(jsonStr, field) {
 			t.Errorf("expected field %q to be omitted when unset, got json: %s", field, jsonStr)
 		}
+	}
+}
+
+func TestFailureModeSummarySerialization(t *testing.T) {
+	// Nil FailureMode should be omitted from TestSummary JSON.
+	emptySummary := TestSummary{Tests: []TestDetails{}}
+	emptyBytes, err := json.Marshal(emptySummary)
+	if err != nil {
+		t.Fatalf("json.Marshal(emptySummary) failed: %v", err)
+	}
+	var gotEmpty map[string]any
+	if err := json.Unmarshal(emptyBytes, &gotEmpty); err != nil {
+		t.Fatalf("json.Unmarshal(emptyBytes) failed: %v", err)
+	}
+	wantEmpty := map[string]any{
+		"tests": []any{},
+	}
+	if diff := cmp.Diff(wantEmpty, gotEmpty); diff != "" {
+		t.Errorf("json.Marshal(emptySummary) mismatch (-want +got):\n%s", diff)
+	}
+
+	// Domain is included when set, while empty optional fields (FailureMessage,
+	// OutputFiles, uncategorized Category) are omitted.
+	infraSummary := TestSummary{
+		Tests: []TestDetails{},
+		FailureMode: &FailureModeSummary{
+			Category: CategoryInfra,
+			Result:   FailureModeFail,
+			Infra:    &InfraDetails{Domain: InfraDomainTools},
+			Failures: []CheckFailure{
+				{
+					Name:     "task_state/BOT_DIED",
+					Result:   FailureModeFail,
+					Category: CategoryInfra,
+				},
+				{
+					Name:   "generic_check",
+					Result: FailureModeFlaky,
+				},
+			},
+		},
+	}
+	infraBytes, err := json.Marshal(infraSummary)
+	if err != nil {
+		t.Fatalf("json.Marshal(infraSummary) failed: %v", err)
+	}
+	var gotInfra map[string]any
+	if err := json.Unmarshal(infraBytes, &gotInfra); err != nil {
+		t.Fatalf("json.Unmarshal(infraBytes) failed: %v", err)
+	}
+	wantInfra := map[string]any{
+		"tests": []any{},
+		"failure_mode": map[string]any{
+			"category": string(CategoryInfra),
+			"result":   string(FailureModeFail),
+			"infra": map[string]any{
+				"domain": string(InfraDomainTools),
+			},
+			"failures": []any{
+				map[string]any{
+					"name":     "task_state/BOT_DIED",
+					"result":   string(FailureModeFail),
+					"category": string(CategoryInfra),
+				},
+				map[string]any{
+					"name":   "generic_check",
+					"result": string(FailureModeFlaky),
+				},
+			},
+		},
+	}
+	if diff := cmp.Diff(wantInfra, gotInfra); diff != "" {
+		t.Errorf("json.Marshal(infraSummary) mismatch (-want +got):\n%s", diff)
+	}
+
+	var roundTrip TestSummary
+	if err := json.Unmarshal(infraBytes, &roundTrip); err != nil {
+		t.Fatalf("json.Unmarshal(infraBytes, &roundTrip) failed: %v", err)
+	}
+	if diff := cmp.Diff(infraSummary, roundTrip); diff != "" {
+		t.Errorf("round-trip TestSummary mismatch (-want +got):\n%s", diff)
 	}
 }
 

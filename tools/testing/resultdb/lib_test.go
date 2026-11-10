@@ -1245,6 +1245,11 @@ func TestForEachSummaryTest(t *testing.T) {
 			wantNames: nil,
 		},
 		{
+			name:      "ignores failure_mode object alongside tests",
+			jsonInput: `{"failure_mode":{"category":"infra","result":"FAIL","infra":{"domain":"tools"},"failures":[{"name":"task_state/BOT_DIED","result":"FAIL","category":"infra"}]},"tests":[{"name":"t1"},{"name":"t2"}],"outputs":{"a":"b"}}`,
+			wantNames: []string{"t1", "t2"},
+		},
+		{
 			name:      "top-level array instead of object",
 			jsonInput: `[{"name":"t1"}]`,
 			wantErr:   true,

@@ -93,18 +93,67 @@ func (c infraFailureCheck) IsInfraFailure() bool {
 	return true
 }
 
+type categorizedCheck struct {
+	baseCheck
+	name          string
+	category      runtests.FailureCategory
+	infraDomain   runtests.InfraDomain
+	isFlake       bool
+	failureReason string
+}
+
+func (c categorizedCheck) Name() string                       { return c.name }
+func (c categorizedCheck) Category() runtests.FailureCategory { return c.category }
+func (c categorizedCheck) InfraDomain() runtests.InfraDomain  { return c.infraDomain }
+func (c categorizedCheck) IsFlake() bool                      { return c.isFlake }
+func (c categorizedCheck) FailureReason() string              { return c.failureReason }
+
 func TestRunChecks(t *testing.T) {
 	falseCheck := alwaysFalseCheck{}
 	outputsDir := t.TempDir()
 	trueCheck := alwaysTrueCheck{outputsDir: outputsDir}
 	flakeCheck := alwaysFlakeCheck{}
 	infraFailCheck := infraFailureCheck{}
+	infraFlakeCheck := categorizedCheck{
+		name:        "infra_flake",
+		category:    runtests.CategoryInfra,
+		infraDomain: runtests.InfraDomainTools,
+		isFlake:     true,
+	}
+	infraOrSystemFlakeCheck := categorizedCheck{
+		name:     "infra_or_system_flake",
+		category: runtests.CategoryInfraOrSystem,
+		isFlake:  true,
+	}
+	systemOrTestFlakeCheck := categorizedCheck{
+		name:     "system_or_test_flake",
+		category: runtests.CategorySystemOrTest,
+		isFlake:  true,
+	}
+	systemOrTestFatalCheck := categorizedCheck{
+		name:          "system_or_test_fatal",
+		category:      runtests.CategorySystemOrTest,
+		failureReason: "  assertion failed  \n",
+	}
+	infraDomainCheck := categorizedCheck{
+		name:          "infra_domain",
+		category:      runtests.CategoryInfra,
+		infraDomain:   runtests.InfraDomainEnvironment,
+		failureReason: "invalid boot config",
+	}
 
 	tests := []struct {
-		name   string
-		checks []FailureModeCheck
-		want   []runtests.TestDetails
+		name            string
+		checks          []FailureModeCheck
+		want            []runtests.TestDetails
+		wantFailureMode *runtests.FailureModeSummary
 	}{
+		{
+			name:            "no_matching_checks",
+			checks:          []FailureModeCheck{falseCheck},
+			want:            nil,
+			wantFailureMode: nil,
+		},
 		{
 			name: "mixed_checks",
 			checks: []FailureModeCheck{
@@ -129,7 +178,23 @@ func TestRunChecks(t *testing.T) {
 					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(trueCheck)}},
 				},
 			},
-		}, {
+			wantFailureMode: &runtests.FailureModeSummary{
+				Result: runtests.FailureModeFail,
+				Failures: []runtests.CheckFailure{
+					{
+						Name:        flakeCheck.Name(),
+						Result:      runtests.FailureModeFlaky,
+						OutputFiles: []string{debugPathForCheck(flakeCheck)},
+					},
+					{
+						Name:        trueCheck.Name(),
+						Result:      runtests.FailureModeFail,
+						OutputFiles: []string{debugPathForCheck(trueCheck), "true.txt"},
+					},
+				},
+			},
+		},
+		{
 			name:   "infra_failure_check",
 			checks: []FailureModeCheck{infraFailCheck},
 			want: []runtests.TestDetails{
@@ -138,6 +203,157 @@ func TestRunChecks(t *testing.T) {
 					Status:               runtests.TestInfraFailure,
 					IsTestingFailureMode: true,
 					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(infraFailCheck)}},
+				},
+			},
+			wantFailureMode: &runtests.FailureModeSummary{
+				Category: runtests.CategoryInfra,
+				Result:   runtests.FailureModeFail,
+				Infra:    nil,
+				Failures: []runtests.CheckFailure{
+					{
+						Name:        infraFailCheck.Name(),
+						Result:      runtests.FailureModeFail,
+						Category:    runtests.CategoryInfra,
+						OutputFiles: []string{debugPathForCheck(infraFailCheck)},
+					},
+				},
+			},
+		},
+		{
+			name:   "fatal_check_strictly_determines_category_over_earlier_infra_flake",
+			checks: []FailureModeCheck{infraFlakeCheck, systemOrTestFatalCheck},
+			want: []runtests.TestDetails{
+				{
+					Name:                 checkTestNamePrefix + infraFlakeCheck.Name(),
+					Status:               runtests.TestInfraFailure,
+					IsTestingFailureMode: true,
+					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(infraFlakeCheck)}},
+				},
+				{
+					Name:                 checkTestNamePrefix + infraFlakeCheck.Name(),
+					Status:               runtests.TestSuccess,
+					IsTestingFailureMode: true,
+				},
+				{
+					Name:                 checkTestNamePrefix + systemOrTestFatalCheck.Name(),
+					Status:               runtests.TestFailure,
+					IsTestingFailureMode: true,
+					TestResult: runtests.TestResult{
+						OutputFiles:   []string{debugPathForCheck(systemOrTestFatalCheck)},
+						FailureReason: runtests.FailureReasonFromMessage("assertion failed"),
+					},
+				},
+			},
+			wantFailureMode: &runtests.FailureModeSummary{
+				Category: runtests.CategorySystemOrTest,
+				Result:   runtests.FailureModeFail,
+				Failures: []runtests.CheckFailure{
+					{
+						Name:        infraFlakeCheck.Name(),
+						Result:      runtests.FailureModeFlaky,
+						Category:    runtests.CategoryInfra,
+						OutputFiles: []string{debugPathForCheck(infraFlakeCheck)},
+					},
+					{
+						Name:           systemOrTestFatalCheck.Name(),
+						Result:         runtests.FailureModeFail,
+						FailureMessage: "assertion failed",
+						Category:       runtests.CategorySystemOrTest,
+						OutputFiles:    []string{debugPathForCheck(systemOrTestFatalCheck)},
+					},
+				},
+			},
+		},
+		{
+			name:   "flake_only_category_precedence",
+			checks: []FailureModeCheck{systemOrTestFlakeCheck, infraOrSystemFlakeCheck, flakeCheck},
+			want: []runtests.TestDetails{
+				{
+					Name:                 checkTestNamePrefix + systemOrTestFlakeCheck.Name(),
+					Status:               runtests.TestFailure,
+					IsTestingFailureMode: true,
+					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(systemOrTestFlakeCheck)}},
+				},
+				{
+					Name:                 checkTestNamePrefix + systemOrTestFlakeCheck.Name(),
+					Status:               runtests.TestSuccess,
+					IsTestingFailureMode: true,
+				},
+				{
+					Name:                 checkTestNamePrefix + infraOrSystemFlakeCheck.Name(),
+					Status:               runtests.TestFailure,
+					IsTestingFailureMode: true,
+					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(infraOrSystemFlakeCheck)}},
+				},
+				{
+					Name:                 checkTestNamePrefix + infraOrSystemFlakeCheck.Name(),
+					Status:               runtests.TestSuccess,
+					IsTestingFailureMode: true,
+				},
+				{
+					Name:                 checkTestNamePrefix + flakeCheck.Name(),
+					Status:               runtests.TestFailure,
+					IsTestingFailureMode: true,
+					TestResult:           runtests.TestResult{OutputFiles: []string{debugPathForCheck(flakeCheck)}},
+				},
+				{
+					Name:                 checkTestNamePrefix + flakeCheck.Name(),
+					Status:               runtests.TestSuccess,
+					IsTestingFailureMode: true,
+				},
+			},
+			wantFailureMode: &runtests.FailureModeSummary{
+				Category: runtests.CategoryInfraOrSystem,
+				Result:   runtests.FailureModeFlaky,
+				Failures: []runtests.CheckFailure{
+					{
+						Name:        systemOrTestFlakeCheck.Name(),
+						Result:      runtests.FailureModeFlaky,
+						Category:    runtests.CategorySystemOrTest,
+						OutputFiles: []string{debugPathForCheck(systemOrTestFlakeCheck)},
+					},
+					{
+						Name:        infraOrSystemFlakeCheck.Name(),
+						Result:      runtests.FailureModeFlaky,
+						Category:    runtests.CategoryInfraOrSystem,
+						OutputFiles: []string{debugPathForCheck(infraOrSystemFlakeCheck)},
+					},
+					{
+						Name:        flakeCheck.Name(),
+						Result:      runtests.FailureModeFlaky,
+						OutputFiles: []string{debugPathForCheck(flakeCheck)},
+					},
+				},
+			},
+		},
+		{
+			name:   "infra_with_domain",
+			checks: []FailureModeCheck{infraDomainCheck},
+			want: []runtests.TestDetails{
+				{
+					Name:                 checkTestNamePrefix + infraDomainCheck.Name(),
+					Status:               runtests.TestInfraFailure,
+					IsTestingFailureMode: true,
+					TestResult: runtests.TestResult{
+						OutputFiles:   []string{debugPathForCheck(infraDomainCheck)},
+						FailureReason: runtests.FailureReasonFromMessage("invalid boot config"),
+					},
+				},
+			},
+			wantFailureMode: &runtests.FailureModeSummary{
+				Category: runtests.CategoryInfra,
+				Result:   runtests.FailureModeFail,
+				Infra: &runtests.InfraDetails{
+					Domain: runtests.InfraDomainEnvironment,
+				},
+				Failures: []runtests.CheckFailure{
+					{
+						Name:           infraDomainCheck.Name(),
+						Result:         runtests.FailureModeFail,
+						FailureMessage: "invalid boot config",
+						Category:       runtests.CategoryInfra,
+						OutputFiles:    []string{debugPathForCheck(infraDomainCheck)},
+					},
 				},
 			},
 		},
@@ -152,7 +368,7 @@ func TestRunChecks(t *testing.T) {
 			}
 			startTime := time.Now()
 
-			got, err := RunChecks(test.checks, nil, outputsDir)
+			got, gotFailureMode, err := RunChecks(test.checks, nil, outputsDir)
 			if err != nil {
 				t.Error("RunChecks() failed with:", err)
 			}
@@ -178,6 +394,9 @@ func TestRunChecks(t *testing.T) {
 			}
 			if diff := cmp.Diff(test.want, got, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("RunChecks() returned unexpected tests (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(test.wantFailureMode, gotFailureMode); diff != "" {
+				t.Errorf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -246,7 +465,7 @@ func TestRunChecks_TargetedSyntheticTestCase(t *testing.T) {
 	// This check should only be attributed to "failing_test_1".
 	check := targetedCheck{testName: "failing_test_1"}
 
-	_, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
+	_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
 	if err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
@@ -305,7 +524,7 @@ func TestRunChecks_GlobalSyntheticTestCase(t *testing.T) {
 	outputsDir := t.TempDir()
 	check := syntheticCheck{}
 
-	_, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
+	_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
 	if err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
@@ -378,7 +597,7 @@ func TestRunChecks_TargetedSyntheticTestCase_NotFound(t *testing.T) {
 		log.SetOutput(&buf)
 		defer log.SetOutput(os.Stderr)
 
-		_, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
+		_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
 		if err != nil {
 			t.Fatalf("RunChecks() failed: %v", err)
 		}
@@ -394,7 +613,7 @@ func TestRunChecks_TargetedSyntheticTestCase_NotFound(t *testing.T) {
 		log.SetOutput(&buf)
 		defer log.SetOutput(os.Stderr)
 
-		_, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
+		_, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
 		if err != nil {
 			t.Fatalf("RunChecks() failed: %v", err)
 		}
@@ -488,7 +707,7 @@ func TestRunChecks_TargetedEnrichment(t *testing.T) {
 	}
 	wantErrMsg := check.FailureReason()
 
-	if _, err := RunChecks([]FailureModeCheck{check}, &TestingOutputs{TestSummary: &summary}, outputsDir); err != nil {
+	if _, _, err := RunChecks([]FailureModeCheck{check}, &TestingOutputs{TestSummary: &summary}, outputsDir); err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
 
@@ -544,7 +763,7 @@ func TestRunChecks_TargetedEnrichment(t *testing.T) {
 				log.SetOutput(&buf)
 				defer log.SetOutput(os.Stderr)
 
-				if _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir); err != nil {
+				if _, _, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir); err != nil {
 					t.Fatalf("RunChecks() failed: %v", err)
 				}
 				wantLog := fmt.Sprintf("Warning: targeted check %s attributed to test %q but test not found in summary", check.Name(), tc.testName)
@@ -617,12 +836,26 @@ func TestRunChecks_GlobalEnrichment(t *testing.T) {
 	check1 := mockCheck{name: "global_check_1", failureReason: "global failure reason 1"}
 	check2 := mockCheck{name: "global_check_2", failureReason: "global failure reason 2"}
 
-	got, err := RunChecks([]FailureModeCheck{check1, check2}, &TestingOutputs{TestSummary: &summary}, outputsDir)
+	got, gotFailureMode, err := RunChecks([]FailureModeCheck{check1, check2}, &TestingOutputs{TestSummary: &summary}, outputsDir)
 	if err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
 	if len(got) != 1 || got[0].Name != checkTestNamePrefix+check1.Name() {
 		t.Errorf("RunChecks() returned top-level tests %+v, want only %q", got, checkTestNamePrefix+check1.Name())
+	}
+	wantFailureMode := &runtests.FailureModeSummary{
+		Result: runtests.FailureModeFail,
+		Failures: []runtests.CheckFailure{
+			{
+				Name:           check1.Name(),
+				Result:         runtests.FailureModeFail,
+				FailureMessage: check1.FailureReason(),
+				OutputFiles:    []string{debugPathForCheck(check1)},
+			},
+		},
+	}
+	if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+		t.Errorf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
 	}
 
 	// 1. failing_test_mixed_cases: top-level test and both failing cases preserve pre-existing error at index 0 and append both check errors.
@@ -699,7 +932,7 @@ func TestRunChecks_EmptyFailureReasonNotEnriched(t *testing.T) {
 
 	// Check with empty FailureReason() (inheriting baseCheck.FailureReason()).
 	check := mockCheck{name: "empty_reason_check", failureReason: ""}
-	if _, err := RunChecks([]FailureModeCheck{check}, &TestingOutputs{TestSummary: &summary}, outputsDir); err != nil {
+	if _, _, err := RunChecks([]FailureModeCheck{check}, &TestingOutputs{TestSummary: &summary}, outputsDir); err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
 
@@ -755,14 +988,17 @@ func TestRunChecks_Exoneration(t *testing.T) {
 	outputsDir := t.TempDir()
 	check := exonerationCheck{testName: "failing_test"}
 
-	got, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
+	got, gotFailureMode, err := RunChecks([]FailureModeCheck{check}, &to, outputsDir)
 	if err != nil {
 		t.Fatalf("RunChecks() failed: %v", err)
 	}
 
-	// No synthetic tests should be returned for exoneration.
+	// No synthetic tests or failure_mode should be returned for exoneration.
 	if len(got) != 0 {
 		t.Fatalf("RunChecks() returned %d tests, want 0", len(got))
+	}
+	if gotFailureMode != nil {
+		t.Fatalf("RunChecks() returned failureMode %+v, want nil", gotFailureMode)
 	}
 
 	// The actual test status should be updated to TestExonerated.
@@ -812,14 +1048,28 @@ func TestRunChecks_Exoneration(t *testing.T) {
 		nonExonerationCheck := mockCheck{name: "first_failure_check", failureReason: "first failure"}
 		exonCheck := exonerationCheck{testName: "failing_test"}
 
-		got, err := RunChecks([]FailureModeCheck{nonExonerationCheck, exonCheck}, &to, outputsDir)
+		got, gotFailureMode, err := RunChecks([]FailureModeCheck{nonExonerationCheck, exonCheck}, &to, outputsDir)
 		if err != nil {
 			t.Fatalf("RunChecks() failed: %v", err)
 		}
 
-		// The non-exoneration check should still emit its top-level synthetic test.
+		// The non-exoneration check should still emit its top-level synthetic test and failure_mode.
 		if len(got) != 1 || got[0].Name != checkTestNamePrefix+nonExonerationCheck.Name() {
 			t.Fatalf("RunChecks() returned %+v, want only %q", got, checkTestNamePrefix+nonExonerationCheck.Name())
+		}
+		wantFailureMode := &runtests.FailureModeSummary{
+			Result: runtests.FailureModeFail,
+			Failures: []runtests.CheckFailure{
+				{
+					Name:           nonExonerationCheck.Name(),
+					Result:         runtests.FailureModeFail,
+					FailureMessage: nonExonerationCheck.FailureReason(),
+					OutputFiles:    []string{debugPathForCheck(nonExonerationCheck)},
+				},
+			},
+		}
+		if diff := cmp.Diff(wantFailureMode, gotFailureMode); diff != "" {
+			t.Fatalf("RunChecks() returned unexpected failureMode (-want +got):\n%s", diff)
 		}
 
 		// The subsequent exoneration check should still exonerate the test and its failing case.

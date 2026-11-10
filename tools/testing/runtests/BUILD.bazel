@@ -42,4 +42,5 @@ host_go_test(
     embed = [":runtests"],
     target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
+    deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

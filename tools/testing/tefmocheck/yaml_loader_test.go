@@ -33,6 +33,8 @@ failure_mode_checks:
   - kind: "string_in_log"
     string: "cas: failed to call UploadIfMissing"
     infra_failure: true
+    category: "infra"
+    infra_domain: "tools"
     log_types:
       - swarmingOutputType
     only_on_states:
@@ -110,6 +112,8 @@ failure_mode_checks:
 			String:          "cas: failed to call UploadIfMissing",
 			Type:            swarmingOutputType,
 			InfraFailure:    true,
+			FailureCategory: runtests.CategoryInfra,
+			Domain:          runtests.InfraDomainTools,
 			OnlyOnStates:    []string{"BOT_DIED"},
 			SkipPassedTest:  true,
 			IgnoreFlakes:    true,
@@ -209,6 +213,21 @@ func TestLoadChecksFromYAML_Errors(t *testing.T) {
 			name:    "unknown log type",
 			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', log_types: ['invalidLogType']}]",
 			wantErr: "invalid log type",
+		},
+		{
+			name:    "invalid category",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'bogus', log_types: ['swarmingOutputType']}]",
+			wantErr: "invalid 'category'",
+		},
+		{
+			name:    "contradictory infra_failure and category",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', infra_failure: true, category: 'system_or_test', log_types: ['swarmingOutputType']}]",
+			wantErr: "cannot set both 'infra_failure: true'",
+		},
+		{
+			name:    "invalid infra_domain",
+			yaml:    "failure_mode_checks: [{kind: 'string_in_log', string: 'error', category: 'infra', infra_domain: 'network', log_types: ['swarmingOutputType']}]",
+			wantErr: "invalid 'infra_domain'",
 		},
 	}
 
@@ -356,7 +375,7 @@ func TestFastbootAndHealthCheckOrdering(t *testing.T) {
 						},
 					},
 				}
-				got, err := RunChecks(checks, &to, "")
+				got, _, err := RunChecks(checks, &to, "")
 				if err != nil {
 					t.Fatalf("RunChecks failed: %v", err)
 				}
@@ -380,7 +399,7 @@ func TestFastbootAndHealthCheckOrdering(t *testing.T) {
 						},
 					},
 				}
-				got, err := RunChecks(checks, &passedTo, "")
+				got, _, err := RunChecks(checks, &passedTo, "")
 				if err != nil {
 					t.Fatalf("RunChecks on passed task failed: %v", err)
 				}
@@ -535,7 +554,7 @@ func TestGoCrashChecks(t *testing.T) {
 					},
 				},
 			}
-			got, err := RunChecks(checks, &to, "")
+			got, _, err := RunChecks(checks, &to, "")
 			if err != nil {
 				t.Fatalf("RunChecks failed: %v", err)
 			}

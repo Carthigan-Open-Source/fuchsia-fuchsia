@@ -165,12 +165,13 @@ func main() {
 		}
 	}
 
-	checkTests, err := tefmocheck.RunChecks(checks, &testingOutputs, *outputsDir)
+	checkTests, failureMode, err := tefmocheck.RunChecks(checks, &testingOutputs, *outputsDir)
 	if err != nil {
 		log.Fatalf("failed to run checks: %v", err)
 	}
 
 	inputSummary.Tests = append(inputSummary.Tests, checkTests...)
+	inputSummary.FailureMode = failureMode
 	outFile := os.Stdout
 	if *jsonOutput != "" {
 		outFile, err = osmisc.CreateFile(*jsonOutput)
