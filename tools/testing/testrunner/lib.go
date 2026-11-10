@@ -738,6 +738,7 @@ func runTestOnce(
 	logger.Debugf(ctx, "test timeout: %v, orig timeout: %v\n", test.Timeout, origTest.Timeout)
 
 	startTime := clock.Now(ctx)
+	isMultiplied := !collectOutputsOnPass || (test.Runs > 1 && test.RunAlgorithm != testsharder.StopOnSuccess)
 	multipliedTag := build.TestTag{Key: runtests.MultipliedRunTagKey, Value: "true"}
 
 	if err := t.SetupTest(ctx, test); err != nil {
@@ -748,7 +749,7 @@ func runTestOnce(
 		result.StartTime = startTime
 		result.EndTime = clock.Now(ctx)
 		result.Affected = test.Affected
-		if !collectOutputsOnPass {
+		if isMultiplied {
 			result.Tags = append(result.Tags, multipliedTag)
 		}
 		return result, nil
@@ -926,7 +927,7 @@ func runTestOnce(
 			result.OutputDir = outDir
 		}
 	}
-	if !result.Passed() && !collectOutputsOnPass {
+	if isMultiplied {
 		result.Tags = append(result.Tags, multipliedTag)
 		for i := range result.Cases {
 			result.Cases[i].Tags = append(result.Cases[i].Tags, multipliedTag)

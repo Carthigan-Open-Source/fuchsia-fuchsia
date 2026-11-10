@@ -629,12 +629,28 @@ func TestRunAndOutputTests(t *testing.T) {
 				"foo/5": {fail: true},
 			},
 			expectedResults: []runtests.TestDetails{
-				succeededTest("foo", 0, defaultDuration),
+				multipliedRun(succeededTest("foo", 0, defaultDuration)),
 				multipliedRun(succeededTest("foo", 1, defaultDuration)),
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
 				multipliedRun(succeededTest("foo", 3, defaultDuration)),
 				multipliedRun(succeededTest("foo", 4, defaultDuration)),
 				multipliedRun(failedTest("foo", 5, defaultDuration)),
+			},
+		},
+		{
+			name: "stop on failure fails on first run",
+			tests: []testsharder.Test{
+				{
+					Test:         build.Test{Name: "foo"},
+					RunAlgorithm: testsharder.StopOnFailure,
+					Runs:         5,
+				},
+			},
+			behavior: map[string]testBehavior{
+				"foo/0": {fail: true},
+			},
+			expectedResults: []runtests.TestDetails{
+				multipliedRun(failedTest("foo", 0, defaultDuration)),
 			},
 		},
 		{
@@ -673,7 +689,7 @@ func TestRunAndOutputTests(t *testing.T) {
 				},
 			},
 			expectedResults: []runtests.TestDetails{
-				succeededTest("foo", 0, defaultDuration),
+				multipliedRun(succeededTest("foo", 0, defaultDuration)),
 				multipliedRun(succeededTest("foo", 1, defaultDuration)),
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
 				multipliedRun(succeededTest("foo", 3, defaultDuration)),
@@ -694,8 +710,8 @@ func TestRunAndOutputTests(t *testing.T) {
 				"foo/3": {fail: true},
 			},
 			expectedResults: []runtests.TestDetails{
-				failedTest("foo", 0, defaultDuration),
-				succeededTest("foo", 1, defaultDuration),
+				multipliedRun(failedTest("foo", 0, defaultDuration)),
+				multipliedRun(succeededTest("foo", 1, defaultDuration)),
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
 				multipliedRun(failedTest("foo", 3, defaultDuration)),
 				multipliedRun(succeededTest("foo", 4, defaultDuration)),
@@ -818,7 +834,7 @@ func TestRunAndOutputTests(t *testing.T) {
 				},
 			},
 			expectedResults: []runtests.TestDetails{
-				succeededTest("foo", 0, defaultDuration),
+				multipliedRun(succeededTest("foo", 0, defaultDuration)),
 				multipliedRun(succeededTest("foo", 1, defaultDuration)),
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
 				multipliedRun(succeededTest("foo", 3, defaultDuration)),
@@ -839,7 +855,7 @@ func TestRunAndOutputTests(t *testing.T) {
 				"foo/1": {fail: true},
 			},
 			expectedResults: []runtests.TestDetails{
-				succeededTest("foo", 0, defaultDuration),
+				multipliedRun(succeededTest("foo", 0, defaultDuration)),
 				multipliedRun(failedTest("foo", 1, defaultDuration)),
 			},
 		},
@@ -937,7 +953,7 @@ func TestRunAndOutputTests(t *testing.T) {
 			// test, but all previous results should still be reported.
 			expectedResults: []runtests.TestDetails{
 				failedTest("foo", 0, defaultDuration),
-				succeededTest("bar", 0, defaultDuration),
+				multipliedRun(succeededTest("bar", 0, defaultDuration)),
 				succeededTest("foo", 1, defaultDuration),
 			},
 			wantErr: true,
