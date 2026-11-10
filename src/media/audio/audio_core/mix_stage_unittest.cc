@@ -346,6 +346,102 @@ TEST_F(MixStageTest, AddInputHighPassWindowedSinc) {
   }
 }
 
+// Verifies MixStage with LowPassWindowedSinc rejects invalid source rates and filters ultrasound.
+TEST_F(MixStageTest, AddInputLowPassWindowedSinc) {
+  const Format k96kFormat =
+      Format::Create(fuchsia::media::AudioStreamType{
+                         .sample_format = fuchsia::media::AudioSampleFormat::FLOAT,
+                         .channels = 1,
+                         .frames_per_second = 96000,
+                     })
+          .take_value();
+  const Format kFormat48k =
+      Format::Create(fuchsia::media::AudioStreamType{
+                         .sample_format = fuchsia::media::AudioSampleFormat::FLOAT,
+                         .channels = 1,
+                         .frames_per_second = 48000,
+                     })
+          .take_value();
+  const Format kFormat44k =
+      Format::Create(fuchsia::media::AudioStreamType{
+                         .sample_format = fuchsia::media::AudioSampleFormat::FLOAT,
+                         .channels = 1,
+                         .frames_per_second = 44100,
+                     })
+          .take_value();
+
+  // Source rates <= 2 * kAudioMaxFrequencyHz (46 kHz) must be rejected.
+  EXPECT_EQ(Mixer::Select(kFormat44k.stream_type(), kFormat44k.stream_type(),
+                          Mixer::Resampler::LowPassWindowedSinc),
+            nullptr);
+  EXPECT_EQ(Mixer::Select(kFormat44k.stream_type(), kFormat48k.stream_type(),
+                          Mixer::Resampler::LowPassWindowedSinc),
+            nullptr);
+
+  auto timeline_96k = fbl::MakeRefCounted<VersionedTimelineFunction>(TimelineFunction(
+      TimelineRate(Fixed(k96kFormat.frames_per_second()).raw_value(), zx::sec(1).to_nsecs())));
+  auto timeline_48k = fbl::MakeRefCounted<VersionedTimelineFunction>(TimelineFunction(
+      TimelineRate(Fixed(kFormat48k.frames_per_second()).raw_value(), zx::sec(1).to_nsecs())));
+
+  auto fixed_device_clock = context().clock_factory()->CreateDeviceFixed(clock::CloneOfMonotonic(),
+                                                                         Clock::kMonotonicDomain);
+  auto stage_96k =
+      std::make_shared<MixStage>(k96kFormat, kBlockSizeFrames, timeline_96k, fixed_device_clock);
+  auto stage_48k =
+      std::make_shared<MixStage>(kFormat48k, kBlockSizeFrames, timeline_48k, fixed_device_clock);
+
+  auto custom_client = std::make_shared<PacketQueue>(
+      k96kFormat, timeline_96k,
+      context().clock_factory()->CreateClientFixed(clock::CloneOfMonotonic()));
+
+  auto mixer_96k =
+      stage_96k->AddInput(custom_client, std::nullopt, Mixer::Resampler::LowPassWindowedSinc);
+  ASSERT_THAT(mixer_96k, ::testing::NotNull());
+  EXPECT_EQ(mixer_96k->pos_filter_width(),
+            Fixed::FromRaw(media_audio::SincFilter::kFracHighPassSideLength - 1));
+
+  auto mixer_48k =
+      stage_48k->AddInput(custom_client, std::nullopt, Mixer::Resampler::LowPassWindowedSinc);
+  ASSERT_THAT(mixer_48k, ::testing::NotNull());
+  EXPECT_EQ(mixer_48k->pos_filter_width(),
+            Fixed::FromRaw(media_audio::SincFilter::kFracHighPassSideLength - 1));
+
+  // Verify filtering of 1 kHz tone (passed) and 28 kHz tone (attenuated).
+  auto stage_for_filtering =
+      std::make_shared<MixStage>(k96kFormat, kBlockSizeFrames, timeline_96k, fixed_device_clock);
+  auto stream_1k = std::make_shared<SineStream>(k96kFormat, fixed_device_clock, 1000.0);
+  stage_for_filtering->AddInput(stream_1k, std::nullopt, Mixer::Resampler::LowPassWindowedSinc);
+
+  {
+    stage_for_filtering->ReadLock(rlctx, Fixed(0), 100).reset();
+    auto buf_1k = stage_for_filtering->ReadLock(rlctx, Fixed(100), 200);
+    ASSERT_TRUE(buf_1k);
+    const float* payload_1k = reinterpret_cast<const float*>(buf_1k->payload());
+    float max_1k = 0.0f;
+    for (int64_t i = 0; i < buf_1k->length(); ++i) {
+      max_1k = std::max(max_1k, std::abs(payload_1k[i]));
+    }
+    EXPECT_GT(max_1k, 0.95f);
+  }
+
+  stage_for_filtering->RemoveInput(*stream_1k);
+
+  auto stream_28k = std::make_shared<SineStream>(k96kFormat, fixed_device_clock, 28000.0);
+  stage_for_filtering->AddInput(stream_28k, std::nullopt, Mixer::Resampler::LowPassWindowedSinc);
+
+  {
+    stage_for_filtering->ReadLock(rlctx, Fixed(300), 100).reset();
+    auto buf_28k = stage_for_filtering->ReadLock(rlctx, Fixed(400), 200);
+    ASSERT_TRUE(buf_28k);
+    const float* payload_28k = reinterpret_cast<const float*>(buf_28k->payload());
+    float max_28k = 0.0f;
+    for (int64_t i = 0; i < buf_28k->length(); ++i) {
+      max_28k = std::max(max_28k, std::abs(payload_28k[i]));
+    }
+    EXPECT_LT(max_28k, 0.002f);
+  }
+}
+
 // TODO(https://fxbug.dev/42127037): Verify we can read from mix stages with unaligned frames.
 
 std::shared_ptr<Clock> MixStageTest::SetPacketFactoryWithOffsetAudioClock(

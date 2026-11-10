@@ -39,6 +39,7 @@ constexpr char kSamplerSwitch[] = "samplers";
 constexpr char kSamplerPointOption[] = "point";
 constexpr char kSamplerSincOption[] = "sinc";
 constexpr char kSamplerHighPassSincOption[] = "high-pass-sinc";
+constexpr char kSamplerLowPassSincOption[] = "low-pass-sinc";
 
 constexpr char kChannelsSwitch[] = "channels";
 
@@ -113,17 +114,17 @@ struct Options {
   std::optional<std::string> perftest_json;
 
   // Provide matching source and dest rates if available; else return a default.
-  std::pair<int32_t, int32_t> matching_rates(bool high_pass = false) const {
-    if (high_pass && source_dest_rates.contains({96000, 96000})) {
+  std::pair<int32_t, int32_t> matching_rates(bool ultrasound_rate = false) const {
+    if (ultrasound_rate && source_dest_rates.contains({96000, 96000})) {
       return {96000, 96000};
     }
     for (auto [src, dest] : source_dest_rates) {
-      if (src == dest && (!high_pass || src > 2 * Sampler::kUltrasoundMinFrequencyHz)) {
+      if (src == dest && (!ultrasound_rate || src > 2 * Sampler::kUltrasoundMinFrequencyHz)) {
         return {src, dest};
       }
     }
-    return high_pass ? std::pair{96000, 96000}
-                     : std::pair{kPreferredSourceRate, kPreferredDestRate};
+    return ultrasound_rate ? std::pair{96000, 96000}
+                           : std::pair{kPreferredSourceRate, kPreferredDestRate};
   }
 };
 
@@ -135,12 +136,17 @@ std::vector<MixerConfig> ConfigsForMixerCreation(const Options& opt) {
   std::vector<MixerConfig> out;
   out.reserve(opt.source_dest_rates.size());
   for (auto sampler : opt.samplers) {
-    if (sampler != Resampler::WindowedSinc && sampler != Resampler::HighPassWindowedSinc) {
+    if (sampler != Resampler::WindowedSinc && sampler != Resampler::HighPassWindowedSinc &&
+        sampler != Resampler::LowPassWindowedSinc) {
       continue;
     }
     for (auto [source_rate, dest_rate] : opt.source_dest_rates) {
       if (sampler == Resampler::HighPassWindowedSinc &&
           (source_rate != dest_rate || source_rate <= 2 * Sampler::kUltrasoundMinFrequencyHz)) {
+        continue;
+      }
+      if (sampler == Resampler::LowPassWindowedSinc &&
+          source_rate <= 2 * Sampler::kAudioMaxFrequencyHz) {
         continue;
       }
       out.push_back({
@@ -173,6 +179,10 @@ std::vector<MixerConfig> ConfigsForMixing(const Options& opt) {
       }
       if (sampler == Resampler::HighPassWindowedSinc &&
           source_rate <= 2 * Sampler::kUltrasoundMinFrequencyHz) {
+        continue;
+      }
+      if (sampler == Resampler::LowPassWindowedSinc &&
+          source_rate <= 2 * Sampler::kAudioMaxFrequencyHz) {
         continue;
       }
       for (auto [num_input_chans, num_output_chans] : opt.num_input_output_chans) {
@@ -208,8 +218,8 @@ std::vector<MixerConfig> ConfigsForMixingReduced(const Options& opt) {
   std::vector<MixerConfig> out;
 
   for (auto sampler : opt.samplers) {
-    // Create base config from which to deviate. Note: point sampler and high-pass sinc can only
-    // accept matching source and dest rates, so we accommodate that here.
+    // Create base config from which to deviate. Note: point sampler, high-pass sinc, and low-pass
+    // sinc have rate constraints (matching rates or >46 kHz source rate), accommodated here.
     MixerConfig base_config = {
         .sampler_type = sampler,
         .num_input_chans = kPreferredInputChans,
@@ -217,7 +227,7 @@ std::vector<MixerConfig> ConfigsForMixingReduced(const Options& opt) {
         .source_rate =
             (sampler == Resampler::SampleAndHold || sampler == Resampler::HighPassWindowedSinc)
                 ? opt.matching_rates(sampler == Resampler::HighPassWindowedSinc).first
-                : kPreferredSourceRate,
+                : (sampler == Resampler::LowPassWindowedSinc ? 96000 : kPreferredSourceRate),
         .dest_rate =
             (sampler == Resampler::SampleAndHold || sampler == Resampler::HighPassWindowedSinc)
                 ? opt.matching_rates(sampler == Resampler::HighPassWindowedSinc).second
@@ -235,7 +245,7 @@ std::vector<MixerConfig> ConfigsForMixingReduced(const Options& opt) {
         .source_rate =
             (sampler == Resampler::SampleAndHold || sampler == Resampler::HighPassWindowedSinc)
                 ? opt.matching_rates(sampler == Resampler::HighPassWindowedSinc).first
-                : kAltPreferredSourceRate,
+                : (sampler == Resampler::LowPassWindowedSinc ? 96000 : kAltPreferredSourceRate),
         .dest_rate =
             (sampler == Resampler::SampleAndHold || sampler == Resampler::HighPassWindowedSinc)
                 ? opt.matching_rates(sampler == Resampler::HighPassWindowedSinc).second
@@ -253,6 +263,10 @@ std::vector<MixerConfig> ConfigsForMixingReduced(const Options& opt) {
       }
       if (sampler == Resampler::HighPassWindowedSinc &&
           source_rate <= 2 * Sampler::kUltrasoundMinFrequencyHz) {
+        continue;
+      }
+      if (sampler == Resampler::LowPassWindowedSinc &&
+          source_rate <= 2 * Sampler::kAudioMaxFrequencyHz) {
         continue;
       }
 
@@ -493,8 +507,8 @@ void Usage(const char* prog_name) {
   printf("  --%s=<bool>\n", kEnablePprofSwitch);
   printf("    Save a pprof-compatible log to /tmp/audio_mixer_profiler.pprof (default: false).\n");
   printf("\n");
-  printf("  --%s=[%s|%s|%s]*\n", kSamplerSwitch, kSamplerPointOption, kSamplerSincOption,
-         kSamplerHighPassSincOption);
+  printf("  --%s=[%s|%s|%s|%s]*\n", kSamplerSwitch, kSamplerPointOption, kSamplerSincOption,
+         kSamplerHighPassSincOption, kSamplerLowPassSincOption);
   printf("    Profile these samplers. Multiple samplers can be separated by commas.\n");
   printf("    For example: --%s=%s,%s\n", kSamplerSwitch, kSamplerPointOption, kSamplerSincOption);
   printf("\n");
@@ -631,13 +645,19 @@ Options ParseCommandLine(int argc, char** argv) {
                    {kSamplerPointOption, Resampler::SampleAndHold},
                    {kSamplerSincOption, Resampler::WindowedSinc},
                    {kSamplerHighPassSincOption, Resampler::HighPassWindowedSinc},
+                   {kSamplerLowPassSincOption, Resampler::LowPassWindowedSinc},
                });
 
   int32_pair_flagset(kChannelsSwitch, opt.num_input_output_chans);
   int32_pair_flagset(kFrameRatesSwitch, opt.source_dest_rates);
-  if (!command_line.HasOption(kFrameRatesSwitch) &&
-      opt.samplers.contains(Resampler::HighPassWindowedSinc)) {
-    opt.source_dest_rates.insert({96000, 96000});
+  if (!command_line.HasOption(kFrameRatesSwitch)) {
+    if (opt.samplers.contains(Resampler::HighPassWindowedSinc) ||
+        opt.samplers.contains(Resampler::LowPassWindowedSinc)) {
+      opt.source_dest_rates.insert({96000, 96000});
+    }
+    if (opt.samplers.contains(Resampler::LowPassWindowedSinc)) {
+      opt.source_dest_rates.insert({96000, 48000});
+    }
   }
 
   enum_flagset(kSampleFormatsSwitch, opt.sample_formats,

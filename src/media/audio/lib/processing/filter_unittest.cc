@@ -339,8 +339,49 @@ TEST(SincFilterTest, HighPassFrequencyResponse) {
     for (double freq : {26000.0, 31000.0, 36000.0, 40000.0}) {
       auto mag = MeasureFilterMagnitude(filter, alpha, freq);
       EXPECT_GE(mag, 0.992) << "freq = " << freq;
+      EXPECT_LE(mag, 0.008 + 1.0) << "freq = " << freq;
+    }
+  }
+}
+
+// Verifies LowPass SincFilter length, audible passband ripple, and >43.9 dB ultrasonic stopband.
+TEST(SincFilterTest, LowPassFrequencyResponse) {
+  EXPECT_EQ(SincFilter::Length(96000, 96000, /*high_pass=*/false, /*low_pass=*/true),
+            Fixed::FromRaw(SincFilter::kFracHighPassSideLength));
+  EXPECT_EQ(SincFilter::Length(96000, 48000, /*high_pass=*/false, /*low_pass=*/true),
+            Fixed::FromRaw(SincFilter::kFracHighPassSideLength));
+  EXPECT_EQ(SincFilter::Length(96000, 16000, /*high_pass=*/false, /*low_pass=*/true),
+            SincFilter::Length(96000, 16000));
+
+  SincFilter filter(96000, 96000, SincFilter::kFracHighPassSideLength,
+                    Fixed::Format::FractionalBits, /*high_pass=*/false, /*low_pass=*/true);
+  EXPECT_FALSE(filter.high_pass());
+  EXPECT_TRUE(filter.low_pass());
+  EXPECT_EQ(filter.side_length(), SincFilter::kFracHighPassSideLength);
+
+  const std::vector<int64_t> test_alphas = {0, 1, 2048, 4096, 8191};
+  for (auto alpha : test_alphas) {
+    SCOPED_TRACE(testing::Message() << "alpha = " << alpha);
+
+    // Audible passband (DC through 20 kHz)
+    for (double freq : {0.0, 1000.0, 10000.0, 18000.0, 19500.0, 20000.0}) {
+      auto mag = MeasureFilterMagnitude(filter, alpha, freq);
+      EXPECT_GE(mag, 0.992) << "freq = " << freq;
       EXPECT_LE(mag, 1.008) << "freq = " << freq;
     }
+
+    // Cutoff (23 kHz)
+    auto mag_23k = MeasureFilterMagnitude(filter, alpha, 23000.0);
+    EXPECT_GE(mag_23k, 0.499);
+    EXPECT_LE(mag_23k, 0.501);
+
+    // Ultrasonic stopband (>= 26 kHz)
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 26000.0), 0.0035);
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 26500.0), 0.0065);
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 28000.0), 0.002);
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 36000.0), 5e-5);
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 40000.0), 1e-4);
+    EXPECT_LT(MeasureFilterMagnitude(filter, alpha, 45000.0), 5e-5);
   }
 }
 

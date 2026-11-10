@@ -34,6 +34,12 @@ namespace media_audio {
 // (> 50 dB at <= 19 kHz) and unity passband (+-0.06 dB) at >= 26 kHz.
 inline constexpr int32_t kUltrasoundMinFrequencyHz = 23000;
 
+// Half-amplitude (-6.02 dB) cutoff frequency ceiling for the audio low-pass filter.
+// With a 28-frame side_length Hann-windowed sinc filter at 96 kHz, the transition
+// band spans 20 kHz to 26 kHz, achieving > 43.9 dB stopband attenuation at >= 26 kHz
+// (> 50 dB at >= 27 kHz).
+inline constexpr int32_t kAudioMaxFrequencyHz = 23000;
+
 // `CoefficientTable` is a shim around `std::vector` that maps indices into a physical addressing
 // scheme that is most optimal with respect to how this table is typically accessed. More
 // specifically, they are most commonly accessed with an integral stride (that is `1 << frac_bits`
@@ -184,10 +190,18 @@ class SincFilterCoefficientTable {
     }
   };
 
-  static Fixed Length(int32_t source_frame_rate, int32_t dest_frame_rate, bool high_pass = false) {
+  static Fixed Length(int32_t source_frame_rate, int32_t dest_frame_rate, bool high_pass = false,
+                      bool low_pass = false) {
+    FX_CHECK(!(high_pass && low_pass));
     if (high_pass) {
       FX_CHECK(source_frame_rate == dest_frame_rate);
       return Fixed::FromRaw(kFracHighPassSideLength);
+    }
+    if (low_pass) {
+      FX_CHECK(source_frame_rate > 2 * kAudioMaxFrequencyHz);
+      if (dest_frame_rate > 2 * kAudioMaxFrequencyHz) {
+        return std::max(Fixed::FromRaw(kFracHighPassSideLength), Length(source_frame_rate, 48000));
+      }
     }
     int64_t filter_length = kFracSideLength;
     if (source_frame_rate > dest_frame_rate) {
@@ -226,6 +240,26 @@ class SincFilterCoefficientTable {
     };
   }
 
+  // Creates inputs for a low-pass windowed-sinc filter. For dest rates above 2 * cutoff_hz
+  // (e.g. 96 kHz -> 96 kHz or 96 kHz -> 48 kHz), this clamps bandwidth to cutoff_hz (23 kHz).
+  // For dest rates <= 2 * cutoff_hz (e.g. 16 kHz), the dest Nyquist rate governs downsampling.
+  static Inputs MakeLowPassInputs(int32_t source_rate, int32_t dest_rate,
+                                  int32_t cutoff_hz = kAudioMaxFrequencyHz,
+                                  std::optional<int64_t> side_length = std::nullopt,
+                                  int32_t num_frac_bits = kPtsFractionalBits) {
+    FX_CHECK(cutoff_hz > 0 && 2 * static_cast<int64_t>(cutoff_hz) < source_rate);
+    const double effective_dest_rate =
+        std::min(static_cast<double>(dest_rate), 2.0 * static_cast<double>(cutoff_hz));
+    return Inputs{
+        .side_length = side_length.value_or(Length(source_rate, dest_rate, /*high_pass=*/false,
+                                                   /*low_pass=*/true)
+                                                .raw_value()),
+        .num_frac_bits = num_frac_bits,
+        .rate_conversion_ratio = effective_dest_rate / static_cast<double>(source_rate),
+        .high_pass = false,
+    };
+  }
+
   // Creates a low-pass or high-pass windowed-sinc FIR filter.
   static std::unique_ptr<CoefficientTable> Create(Inputs);
 };
@@ -236,6 +270,7 @@ struct PrebuiltSincFilterCoefficientTable {
   int32_t dest_rate;
   cpp20::span<const float> table;
   bool high_pass = false;
+  bool low_pass = false;
 };
 
 // The list of prebuilt coefficient tables.

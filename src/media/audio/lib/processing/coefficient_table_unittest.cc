@@ -118,5 +118,41 @@ TEST(SincFilterCoefficientTableTest, HighPassSymmetryAndSpectralInversion) {
   }
 }
 
+// Verifies low-pass inputs and spectral complementarity with the high-pass table.
+TEST(SincFilterCoefficientTableTest, LowPassComplementsHighPass) {
+  auto lp_96k = SincFilterCoefficientTable::MakeLowPassInputs(96000, 96000, kAudioMaxFrequencyHz);
+  auto lp_48k = SincFilterCoefficientTable::MakeLowPassInputs(96000, 48000, kAudioMaxFrequencyHz);
+  EXPECT_FALSE(lp_96k.high_pass);
+  EXPECT_EQ(lp_96k.side_length, SincFilterCoefficientTable::kFracHighPassSideLength);
+  EXPECT_DOUBLE_EQ(lp_96k.rate_conversion_ratio, 46000.0 / 96000.0);
+
+  // 96k->96k and 96k->48k low-pass filters share the exact same Inputs and coefficient table.
+  EXPECT_EQ(lp_96k.side_length, lp_48k.side_length);
+  EXPECT_EQ(lp_96k.num_frac_bits, lp_48k.num_frac_bits);
+  EXPECT_DOUBLE_EQ(lp_96k.rate_conversion_ratio, lp_48k.rate_conversion_ratio);
+  EXPECT_EQ(lp_96k.high_pass, lp_48k.high_pass);
+
+  // When dest_rate <= 2 * kAudioMaxFrequencyHz (e.g. 16 kHz), MakeLowPassInputs matches MakeInputs.
+  auto lp_16k = SincFilterCoefficientTable::MakeLowPassInputs(96000, 16000, kAudioMaxFrequencyHz);
+  auto std_16k = SincFilterCoefficientTable::MakeInputs(96000, 16000);
+  EXPECT_EQ(lp_16k.side_length, std_16k.side_length);
+  EXPECT_DOUBLE_EQ(lp_16k.rate_conversion_ratio, std_16k.rate_conversion_ratio);
+
+  auto lp_table = SincFilterCoefficientTable::Create(lp_96k);
+  auto hp_table = SincFilterCoefficientTable::Create(
+      SincFilterCoefficientTable::MakeHighPassInputs(96000, kUltrasoundMinFrequencyHz));
+  ASSERT_NE(lp_table, nullptr);
+  ASSERT_NE(hp_table, nullptr);
+
+  // At integer index 0: LP[0] + HP[0] == 1.0f.
+  EXPECT_NEAR((*lp_table)[0] + (*hp_table)[0], 1.0f, 1e-6f);
+
+  // At integer indices k > 0: LP[k << 13] + HP[k << 13] == 0.0f.
+  for (int64_t k = 1; k < 28; ++k) {
+    int64_t idx = k << Fixed::Format::FractionalBits;
+    EXPECT_NEAR((*lp_table)[idx] + (*hp_table)[idx], 0.0f, 1e-6f) << "tap k=" << k;
+  }
+}
+
 }  // namespace
 }  // namespace media_audio

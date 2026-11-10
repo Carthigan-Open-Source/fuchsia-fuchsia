@@ -42,6 +42,7 @@ class Mixer {
     SampleAndHold,
     WindowedSinc,
     HighPassWindowedSinc,
+    LowPassWindowedSinc,
   };
 
   // Returns a no-op mixer.

@@ -126,6 +126,14 @@ std::unique_ptr<Mixer> Mixer::Select(const fuchsia::media::AudioStreamType& sour
     return nullptr;
   }
 
+  if (resampler == Resampler::LowPassWindowedSinc &&
+      source_format.frames_per_second <= 2 * Sampler::kAudioMaxFrequencyHz) {
+    FX_LOGS(WARNING) << "LowPassWindowedSinc mixer source frame rate ("
+                     << source_format.frames_per_second << ") must exceed "
+                     << 2 * Sampler::kAudioMaxFrequencyHz;
+    return nullptr;
+  }
+
   Sampler::Type sampler_type = Sampler::Type::kDefault;
   switch (resampler) {
     case Resampler::WindowedSinc:
@@ -133,6 +141,9 @@ std::unique_ptr<Mixer> Mixer::Select(const fuchsia::media::AudioStreamType& sour
       break;
     case Resampler::HighPassWindowedSinc:
       sampler_type = Sampler::Type::kHighPassSincSampler;
+      break;
+    case Resampler::LowPassWindowedSinc:
+      sampler_type = Sampler::Type::kLowPassSincSampler;
       break;
     case Resampler::Default:
     case Resampler::SampleAndHold:
