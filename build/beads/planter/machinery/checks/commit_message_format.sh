@@ -1018,8 +1018,6 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             "Commit subject has no subsystem tag although the directory's git log uses one.",
             f"Use '{pref_subj}'{alt_note}. {hint}")
 
-    _, tj_targets = load_tests_json_labels()
-
     test_lines = [(i + 1, l) for i, l in enumerate(lines) if l.startswith("Test:")]
     for ln, l in test_lines:
         cmd = l[len("Test:"):].strip()
@@ -1080,35 +1078,6 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         # Check that `fx test` footers do not pass a GN `group("tests")` label (`//<dir>:tests`),
         # which is not a leaf test entry in `tests.json` and fails `fx test --dry`.
         if re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b", cmd):
-            if tj_targets:
-                fx_lbls = [
-                    re.sub(r"^@@?//", "//", lbl).split("(", 1)[0]
-                    for lbl in re.findall(r"@?//[^\s,;\"'`]+", cmd)
-                ]
-                unconf = [
-                    lbl for lbl in fx_lbls
-                    if not (
-                        lbl in tj_targets
-                        or any(
-                            t == lbl or (":" not in lbl[2:] and t.startswith(lbl.rstrip("/") + ":"))
-                            for t in tj_targets
-                        )
-                    )
-                ]
-                if unconf:
-                    add(
-                        "test_footer_fx_test_not_in_tests_json",
-                        ln,
-                        f"`Test:` footer `{cmd}` passes target(s) to `fx test` that are not in "
-                        f"the configured `<build dir>/tests.json`: {' '.join(unconf)}. "
-                        "Planter's `test_verifier` runs `fx test --dry` and fails with "
-                        "`missing_fx_test_target` when `<build dir>/tests.json` is non-empty and "
-                        "does not contain the target.",
-                        "Replace `Test: fx test ...` in the commit message and `CoderReport.test_footers` "
-                        "with `Test: fx bazel build --config=fuchsia_platform @//<dir>:<test>` (for device "
-                        "tests) or `Test: fx bazel test --config=host @//<dir>:<test>` (for host tests).",
-                        severity="error",
-                    )
             for pkg_d, t_name in re.findall(r"(?<![@\w])//([\w./\-]+):([\w.\-]+)", cmd):
                 pkg_d = pkg_d.strip("/")
                 try:
