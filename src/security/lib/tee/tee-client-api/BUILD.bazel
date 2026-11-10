@@ -32,6 +32,7 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
     ],
     visibility = [
+        "//src/security/lib/kms-stateless:__pkg__",
         "//src/security/lib/tee/rust:__pkg__",
         "//src/sys/pkg/bin/system-update-configurator:__pkg__",
     ],
