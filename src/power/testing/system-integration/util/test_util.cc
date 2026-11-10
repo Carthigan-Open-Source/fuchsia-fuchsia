@@ -42,14 +42,9 @@ class TestElementControlServer : public fidl::Server<fuchsia_power_broker::Eleme
                                RegisterDependencyTokenCompleter::Sync& completer) override {
     FX_LOGS(DEBUG) << "[INTERCEPTOR] RegisterDependencyToken called for element: " << element_name_;
     zx::event token;
-    zx_status_t status = request.token().duplicate(ZX_RIGHT_SAME_RIGHTS, &token);
-    if (status == ZX_OK) {
-      std::lock_guard<std::mutex> lock(g_tokens_mutex);
-      g_captured_tokens[element_name_] = std::move(token);
-      FX_LOGS(DEBUG) << "[INTERCEPTOR] Successfully duplicated and stashed token for element: "
-                     << element_name_;
-    } else {
-      FX_LOGS(ERROR) << "[INTERCEPTOR] Failed to duplicate token: " << status;
+    zx_status_t dup_status = request.token().duplicate(ZX_RIGHT_SAME_RIGHTS, &token);
+    if (dup_status != ZX_OK) {
+      FX_LOGS(ERROR) << "[INTERCEPTOR] Failed to duplicate token: " << dup_status;
     }
 
     auto result = fidl::Call(real_control_)->RegisterDependencyToken(std::move(request));
@@ -60,6 +55,12 @@ class TestElementControlServer : public fidl::Server<fuchsia_power_broker::Eleme
         completer.Reply(fit::error(result.error_value().domain_error()));
       }
     } else {
+      if (dup_status == ZX_OK) {
+        std::scoped_lock lock(g_tokens_mutex);
+        g_captured_tokens[element_name_] = std::move(token);
+        FX_LOGS(DEBUG) << "[INTERCEPTOR] Successfully duplicated and stashed token for element: "
+                       << element_name_;
+      }
       completer.Reply(fit::ok());
     }
   }
@@ -257,6 +258,11 @@ zx::event TestLoopBase::GetCapturedToken(const std::string& element_name) {
 }
 
 void TestLoopBase::Initialize() {
+  {
+    std::scoped_lock lock(g_tokens_mutex);
+    g_captured_tokens.clear();
+  }
+
   {
     auto result = component::Connect<test_sagcontrol::State>();
     ASSERT_EQ(ZX_OK, result.status_value());
@@ -507,8 +513,9 @@ zx::eventpair TestLoopBase::PrepareDriver(std::string_view node_filter,
     FX_LOGS(INFO) << "Found " << node_vec.size() << " nodes matching filter '" << node_filter
                   << "'.";
     for (auto& node : node_vec) {
-      if (node.bound_driver_url().has_value() &&
-          node.bound_driver_url().value().ends_with(driver_url_suffix)) {
+      if (node.moniker().has_value() && node.bound_driver_url().has_value() &&
+          node.bound_driver_url().value().ends_with(driver_url_suffix) &&
+          node.driver_host_koid().has_value()) {
         FX_LOGS(INFO) << "driver found with moniker '" << node.moniker().value() << "'";
         found.emplace(node.moniker().value());
         old_koid = node.driver_host_koid().value();
@@ -543,6 +550,7 @@ zx::eventpair TestLoopBase::PrepareDriver(std::string_view node_filter,
       return {};
     }
     if (!cpu_token_result->assertive_dependency_token().has_value()) {
+      ADD_FAILURE() << "GetCpuDependencyToken response missing assertive_dependency_token";
       FX_LOGS(ERROR) << "GetCpuDependencyToken response missing assertive_dependency_token";
       return {};
     }
@@ -653,16 +661,24 @@ zx::eventpair TestLoopBase::PrepareDriver(std::string_view node_filter,
     while (!child_found) {
       auto child_vec = GetNodeInfo(child_name);
       for (auto& child_node : child_vec) {
-        std::string driver_url = child_node.bound_driver_url().has_value()
-                                     ? child_node.bound_driver_url().value()
-                                     : "<none>";
+        std::string_view child_moniker = child_node.moniker().has_value()
+                                             ? std::string_view(child_node.moniker().value())
+                                             : "<none>";
+        std::string_view driver_url = child_node.bound_driver_url().has_value()
+                                          ? std::string_view(child_node.bound_driver_url().value())
+                                          : "<none>";
         FX_LOGS(INFO) << "Found candidate child node '" << child_name << "' with moniker '"
-                      << child_node.moniker().value_or("<none>") << "' and driver URL '"
-                      << driver_url << "'";
+                      << child_moniker << "', driver URL '" << driver_url
+                      << "', bound=" << std::boolalpha << child_node.driver_host_koid().has_value();
+        // Driver Manager populates bound_driver_url as soon as Node::StartDriver enters the
+        // Starting state, before it creates the node's power element and registers its dependency
+        // token with Power Broker. Wait until driver_host_koid is populated, which only happens
+        // once the node transitions to DriverComponent after RegisterDependencyToken completes.
         if (child_node.bound_driver_url().has_value() &&
             !child_node.bound_driver_url().value().empty() &&
             child_node.bound_driver_url().value() != "unbound" &&
-            child_node.bound_driver_url().value() != "owned by composite(s)") {
+            child_node.bound_driver_url().value() != "owned by composite(s)" &&
+            child_node.driver_host_koid().has_value()) {
           FX_LOGS(INFO) << "child node '" << child_name << "' successfully bound to driver '"
                         << child_node.bound_driver_url().value() << "'";
           child_found = true;
