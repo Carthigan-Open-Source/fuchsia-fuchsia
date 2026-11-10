@@ -1189,12 +1189,14 @@ impl MemoryManagerState {
         addr: UserAddress,
         length: Option<usize>,
         context: &MappingContext,
+        released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Errno> {
         self.ensure_range_mapped_in_user_vmar_for_access(
             addr,
             length,
             MappingAccess::ForReading,
             context,
+            released_mappings,
         )
     }
 
@@ -1209,11 +1211,13 @@ impl MemoryManagerState {
         length: Option<usize>,
         access: MappingAccess,
         context: &MappingContext,
+        released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Errno> {
         self.ensure_ranges_mapped_in_user_vmar_for_access(
             std::iter::once((addr, length)),
             access,
             context,
+            released_mappings,
         )
     }
 
@@ -1229,6 +1233,7 @@ impl MemoryManagerState {
         ranges: I,
         access: MappingAccess,
         context: &MappingContext,
+        _released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Errno>
     where
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
@@ -1998,7 +2003,7 @@ impl MemoryManagerState {
                     && Self::can_promote_lazy_private(&mapping)
                 {
                     mapping = self.promote_to_private_child(
-                        current_task.kernel(),
+                        Some(current_task.kernel()),
                         mapping_context,
                         range.clone(),
                         mapping,
@@ -2015,6 +2020,7 @@ impl MemoryManagerState {
                         range.start,
                         Some(range.end - range.start),
                         mapping_context,
+                        released_mappings,
                     )?;
                     // Keep the local copy in sync, since it is written back to `self.mappings`
                     // below.
@@ -2075,20 +2081,32 @@ impl MemoryManagerState {
     ///
     /// Each entry's VMAR mapping and `RangeMap` entry are updated together, so a failure part way
     /// through leaves the address space consistent.
+    ///
+    /// `kernel` is needed to move mlock pins. Without it, locked neighbors are left out of the
+    /// run, and `mapping` must not be locked.
     fn promote_to_private_child(
         &mut self,
-        kernel: &Kernel,
+        kernel: Option<&Kernel>,
         context: &MappingContext,
         range: Range<UserAddress>,
         mapping: Mapping,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<Mapping, Errno> {
         debug_assert!(!mapping.flags().contains(MappingFlags::SHARED));
+        debug_assert!(
+            kernel.is_some() || !mapping.flags().contains(MappingFlags::LOCKED),
+            "locked mappings need the kernel to be promoted",
+        );
         let MappingBacking::Memory(backing) = mapping.get_backing_internal() else {
             unreachable!("only memory-backed mappings can be promoted to a private child");
         };
         let run = if mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE) {
-            self.collect_lazy_private_run(&range, &mapping, backing)
+            self.collect_lazy_private_run(
+                &range,
+                &mapping,
+                backing,
+                /* include_locked = */ kernel.is_some(),
+            )
         } else {
             vec![(range.clone(), mapping.clone())]
         };
@@ -2127,6 +2145,7 @@ impl MemoryManagerState {
             run_mapping.set_mapping_mode(MappingMode::Eager);
             released_mappings.extend(self.mappings.insert(run_range.clone(), run_mapping.clone()));
             if run_mapping.flags().contains(MappingFlags::LOCKED) {
+                let kernel = kernel.expect("locked mappings are only promoted with the kernel");
                 self.repin_locked_mapping(
                     kernel,
                     context,
@@ -2148,12 +2167,13 @@ impl MemoryManagerState {
     ///
     /// These are typically pieces of a single read-only `MAP_PRIVATE` file mapping that were split
     /// into multiple entries by `mprotect` or `madvise`. Promoting them together ensures they keep
-    /// sharing a single backing VMO.
+    /// sharing a single backing VMO. Locked neighbors are left out unless `include_locked`.
     fn collect_lazy_private_run(
         &self,
         range: &Range<UserAddress>,
         mapping: &Mapping,
         backing: &MappingBackingMemory,
+        include_locked: bool,
     ) -> Vec<(Range<UserAddress>, Mapping)> {
         let memory = backing.memory();
         let memory_koid = memory.get_koid();
@@ -2161,6 +2181,7 @@ impl MemoryManagerState {
         let can_promote_together = |adj_mapping: &Mapping, shared_addr: UserAddress| -> bool {
             if !adj_mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE)
                 || adj_mapping.name() != mapping.name()
+                || (!include_locked && adj_mapping.flags().contains(MappingFlags::LOCKED))
             {
                 return false;
             }
@@ -2519,7 +2540,12 @@ impl MemoryManagerState {
             }
         }
 
-        self.ensure_range_mapped_in_user_vmar(start_addr, Some(end_addr - start_addr), context)?;
+        self.ensure_range_mapped_in_user_vmar(
+            start_addr,
+            Some(end_addr - start_addr),
+            context,
+            released_mappings,
+        )?;
 
         // Lock the mappings before populating so a populate failure leaves the range locked.
         for (range, mut mapping, shadow_mapping) in updates {
@@ -3331,8 +3357,13 @@ impl MemoryManagerState {
             };
 
         if needs_private_child {
-            mapping =
-                self.promote_to_private_child(kernel, context, range, mapping, released_mappings)?;
+            mapping = self.promote_to_private_child(
+                Some(kernel),
+                context,
+                range,
+                mapping,
+                released_mappings,
+            )?;
             Self::mapping_vmo(context, &mapping)?
                 .write(bytes, addr_offset)
                 .map_err(MemoryManager::get_errno_for_vmo_err)?;
@@ -3580,7 +3611,12 @@ impl MemoryManagerState {
     ) -> Result<(), Errno> {
         let end_addr = addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?;
         let range_for_op = addr..end_addr;
-        self.ensure_range_mapped_in_user_vmar(addr, Some(length), &mm.mapping_context)?;
+        self.ensure_range_mapped_in_user_vmar(
+            addr,
+            Some(length),
+            &mm.mapping_context,
+            released_mappings,
+        )?;
 
         let mut updates = vec![];
 
@@ -3854,11 +3890,16 @@ impl MemoryManager {
         if !self.state.read().any_ranges_need_vmar_update(ranges.clone(), access) {
             return Ok(false);
         }
-        self.state.write().ensure_ranges_mapped_in_user_vmar_for_access(
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        let result = state.ensure_ranges_mapped_in_user_vmar_for_access(
             ranges,
             access,
             &self.mapping_context,
-        )
+            &mut released_mappings,
+        );
+        released_mappings.finalize(state);
+        result
     }
 
     /// Releases private anonymous memory for an exiting process (`process_mrelease(2)`).
@@ -5483,24 +5524,28 @@ impl MemoryManager {
                         std::mem::drop(state);
                         checked_vmar_mapping = true;
                         let mut state = self.state.write();
-                        match state.ensure_range_mapped_in_user_vmar_for_access(
+                        let mut released_mappings = ReleasedMappings::default();
+                        let handled = match state.ensure_range_mapped_in_user_vmar_for_access(
                             addr,
                             /* length = */ None,
                             MappingAccess::ForWriting,
                             &self.mapping_context,
+                            &mut released_mappings,
                         ) {
-                            Ok(true) => return ExceptionResult::Handled,
+                            Ok(true) => true,
+                            // Another thread may have enabled write access concurrently, or
+                            // changed the mapping's protection before we acquired the write lock.
                             Ok(false) => {
-                                // Another thread may have enabled write access concurrently, or
-                                // changed the mapping's protection before we acquired the write
-                                // lock.
-                                if state.mappings.get(addr).is_some_and(|(_, m)| m.can_write()) {
-                                    return ExceptionResult::Handled;
-                                }
+                                state.mappings.get(addr).is_some_and(|(_, m)| m.can_write())
                             }
                             Err(e) => {
                                 log_error!("Failed to enable write access to mapping: {e}");
+                                false
                             }
+                        };
+                        released_mappings.finalize(state);
+                        if handled {
+                            return ExceptionResult::Handled;
                         }
                     } else {
                         // The access may have been denied because of a race between updating
@@ -5524,13 +5569,15 @@ impl MemoryManager {
                 let access =
                     if is_write { MappingAccess::ForWriting } else { MappingAccess::ForReading };
                 let mut state = self.state.write();
-                match state.ensure_range_mapped_in_user_vmar_for_access(
+                let mut released_mappings = ReleasedMappings::default();
+                let handled = match state.ensure_range_mapped_in_user_vmar_for_access(
                     addr,
                     /* length = */ None,
                     access,
                     &self.mapping_context,
+                    &mut released_mappings,
                 ) {
-                    Ok(true) => return ExceptionResult::Handled,
+                    Ok(true) => true,
                     Ok(false) => {
                         // If the mapping generation has changed since the last time this thread
                         // saw it, we return `Handled` to retry the faulting instruction.
@@ -5539,13 +5586,16 @@ impl MemoryManager {
                         // don't loop infinitely.
                         let current_gen = state.mappings.generation;
                         let old_gen = LAST_SEEN_MAPPING_GENERATION.with(|c| c.replace(current_gen));
-                        if current_gen != old_gen {
-                            return ExceptionResult::Handled;
-                        }
+                        current_gen != old_gen
                     }
                     Err(e) => {
-                        log_error!("Failed to map lazy memory: {e}")
+                        log_error!("Failed to map lazy memory: {e}");
+                        false
                     }
+                };
+                released_mappings.finalize(state);
+                if handled {
+                    return ExceptionResult::Handled;
                 }
             }
 
@@ -6437,11 +6487,16 @@ impl DynamicFileSource for ProcSmapsFile {
                 .collect()
         };
         if !lazy_ranges.is_empty() {
-            mm.state.write().ensure_ranges_mapped_in_user_vmar_for_access(
+            let mut state = mm.state.write();
+            let mut released_mappings = ReleasedMappings::default();
+            let result = state.ensure_ranges_mapped_in_user_vmar_for_access(
                 lazy_ranges,
                 MappingAccess::ForReading,
                 &mm.mapping_context,
-            )?;
+                &mut released_mappings,
+            );
+            released_mappings.finalize(state);
+            result?;
         }
 
         let fs_context = task.fs().ok();
