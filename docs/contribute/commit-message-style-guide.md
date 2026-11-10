@@ -24,7 +24,7 @@ follow these guidelines:
     is well explained by the first line.
   * The 50 characters limit is not a hard limit.
 
-* Make use of [issue tracker integration](#add-bug), but not the in first line.
+* Make use of [issue tracker integration](#add-bug), but not in the first line.
 * Use the [imperative mood](https://en.wikipedia.org/wiki/Imperative_mood) to
   summarize the commit. For example, "Fix memory leak in file.cc", not "I fixed
   a memory leak the file.cc".
