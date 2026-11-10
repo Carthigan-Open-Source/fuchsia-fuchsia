@@ -38,7 +38,8 @@ use crate::constants::{
     ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
     INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, OCS_OFFSET, OCS_RETRIES,
     REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
-    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_RESPONSE_CODE_MASK,
+    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
+    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
     SMALL_TRANSFER_PAGES, TEST_UNIT_READY_ATTEMPTS,
 };
 use crate::controller::UfsController;
@@ -1605,17 +1606,50 @@ fn check_response_header(
     Ok(())
 }
 
-/// Returns `(sense key, ASC, ASCQ)` from descriptor-format (SPC-4 section 4.5.2: bytes 1..=3) or
-/// fixed-format (SPC-4 section 4.5.3: bytes 2, 12, 13) sense data.
-fn parse_sense(response: &ResponseUpiu) -> (u8, u8, u8) {
+/// Decoded fields from fixed- or descriptor-format SCSI sense data (SPC-4 section 4.5).
+struct ParsedSense {
+    deferred: bool,
+    /// True only for current fixed-format sense (`0x70`) with `FILEMARK`, `EOM`, and `ILI` clear
+    /// in byte 2 (SPC-4 section 4.5.3), matching C++ `scsi::Controller::CheckSenseData()`.
+    /// Descriptor-format sense (`0x72`) carries `ILI`/`EOM`/`FILEMARK` in optional sense data
+    /// descriptors that UFS does not parse, so `NoSense`/`RecoveredError` never complete as
+    /// `Good` from descriptor format.
+    can_complete_with_sense: bool,
+    sense_key: u8,
+    asc: u8,
+    ascq: u8,
+}
+
+/// Decodes descriptor-format (SPC-4 section 4.5.2: bytes 1..=3) or fixed-format (SPC-4 section
+/// 4.5.3: bytes 2, 12, 13) sense data, or returns `None` if sense data is absent, truncated, or
+/// carries an unrecognized response code.
+fn parse_sense(response: &ResponseUpiu) -> Option<ParsedSense> {
     let length = (response.sense_data_length.get() as usize).min(response.sense_data.len());
     let sense = &response.sense_data[..length];
     let byte = |index: usize| sense.get(index).copied().unwrap_or(0);
-    match byte(0) & SENSE_RESPONSE_CODE_MASK {
-        SENSE_DESCRIPTOR_FORMAT_CURRENT | SENSE_DESCRIPTOR_FORMAT_DEFERRED => {
-            (byte(1) & 0xF, byte(2), byte(3))
+    let response_code = sense.first().copied()? & SENSE_RESPONSE_CODE_MASK;
+    match response_code {
+        SENSE_DESCRIPTOR_FORMAT_CURRENT | SENSE_DESCRIPTOR_FORMAT_DEFERRED if sense.len() >= 2 => {
+            Some(ParsedSense {
+                deferred: response_code == SENSE_DESCRIPTOR_FORMAT_DEFERRED,
+                can_complete_with_sense: false,
+                sense_key: sense[1] & 0xF,
+                asc: byte(2),
+                ascq: byte(3),
+            })
         }
-        _ => (byte(2) & 0xF, byte(12), byte(13)),
+        SENSE_FIXED_FORMAT_CURRENT | SENSE_FIXED_FORMAT_DEFERRED if sense.len() >= 3 => {
+            let deferred = response_code == SENSE_FIXED_FORMAT_DEFERRED;
+            let status_bits = sense[2] & (SENSE_FILEMARK | SENSE_EOM | SENSE_ILI);
+            Some(ParsedSense {
+                deferred,
+                can_complete_with_sense: !deferred && status_bits == 0,
+                sense_key: sense[2] & 0xF,
+                asc: byte(12),
+                ascq: byte(13),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1657,18 +1691,37 @@ fn check_scsi_status(lun: u8, response: &ResponseUpiu) -> ScsiOutcome {
             ScsiOutcome::Fail(UfsError::IoError)
         }
         ScsiStatus::CheckCondition => {
-            let (raw_sense_key, asc, ascq) = parse_sense(response);
-            match SenseKey::from_raw(raw_sense_key) {
+            let Some(parsed) = parse_sense(response) else {
+                warn!(lun; "CHECK CONDITION without valid sense data");
+                return ScsiOutcome::Fail(UfsError::CheckCondition);
+            };
+            match SenseKey::from_raw(parsed.sense_key) {
+                // Per SPC-4 sections 4.5.3, 4.5.5, and 4.5.6 (matching C++
+                // `scsi::Controller::CheckSenseData()`), only current fixed-format sense (`0x70`)
+                // with `FILEMARK`, `EOM`, and `ILI` clear indicates full command completion.
+                Some(SenseKey::NoSense) if parsed.can_complete_with_sense => ScsiOutcome::Good,
+                Some(SenseKey::RecoveredError) if parsed.can_complete_with_sense => {
+                    warn!(lun, asc = parsed.asc, ascq = parsed.ascq; "SCSI recovered error");
+                    ScsiOutcome::Good
+                }
                 Some(SenseKey::UnitAttention) => {
-                    info!(lun, asc, ascq; "UNIT ATTENTION");
+                    info!(lun, asc = parsed.asc, ascq = parsed.ascq; "UNIT ATTENTION");
                     ScsiOutcome::Retry { error: UfsError::CheckCondition, delay: false }
                 }
                 Some(SenseKey::NotReady) => {
-                    info!(lun, asc, ascq; "NOT READY");
+                    info!(lun, asc = parsed.asc, ascq = parsed.ascq; "NOT READY");
                     ScsiOutcome::Retry { error: UfsError::CheckCondition, delay: true }
                 }
-                Some(_) | None => {
-                    warn!(lun, sense_key = raw_sense_key, asc, ascq; "CHECK CONDITION");
+                Some(SenseKey::NoSense | SenseKey::RecoveredError | SenseKey::IllegalRequest)
+                | None => {
+                    warn!(
+                        lun,
+                        deferred = parsed.deferred,
+                        sense_key = parsed.sense_key,
+                        asc = parsed.asc,
+                        ascq = parsed.ascq;
+                        "CHECK CONDITION"
+                    );
                     ScsiOutcome::Fail(UfsError::CheckCondition)
                 }
             }
@@ -2073,6 +2126,88 @@ mod tests {
         assert_eq!(result.err(), Some(UfsError::CheckCondition));
         let utp = hardware.join().unwrap();
         assert_eq!(utp.doorbell(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn test_scsi_check_condition_recovered_error_and_no_sense_succeed() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let hardware = thread::spawn(move || {
+            // 1. Plain fixed-format (0x70) RECOVERED ERROR (0x01) on READ(10) completes Ok(()).
+            let slot1 = wait_for_any_doorbell(&utp);
+            let mut resp1 = check_condition(slot1, SenseKey::RecoveredError.as_u8());
+            resp1.sense_data[12] = 0x17;
+            resp1.sense_data[13] = 0x01;
+            utp.complete(slot1, resp1.as_bytes(), OCS_SUCCESS);
+
+            // 2. Plain fixed-format (0x70) NO SENSE (0x00) completes Ok(()).
+            let slot2 = wait_for_any_doorbell(&utp);
+            let resp2 = check_condition(slot2, SenseKey::NoSense.as_u8());
+            utp.complete(slot2, resp2.as_bytes(), OCS_SUCCESS);
+
+            // 3. Fixed-format NO SENSE with ILI (0x20) set on READ(10) fails with CheckCondition.
+            let slot3 = wait_for_any_doorbell(&utp);
+            let mut resp3 = check_condition(slot3, SenseKey::NoSense.as_u8());
+            resp3.sense_data[2] |= SENSE_ILI;
+            utp.complete(slot3, resp3.as_bytes(), OCS_SUCCESS);
+
+            // 4. Fixed-format RECOVERED ERROR with EOM (0x40) set fails with CheckCondition.
+            let slot4 = wait_for_any_doorbell(&utp);
+            let mut resp4 = check_condition(slot4, SenseKey::RecoveredError.as_u8());
+            resp4.sense_data[2] |= SENSE_EOM;
+            utp.complete(slot4, resp4.as_bytes(), OCS_SUCCESS);
+
+            // 5. Fixed-format NO SENSE with FILEMARK (0x80) set fails with CheckCondition.
+            let slot5 = wait_for_any_doorbell(&utp);
+            let mut resp5 = check_condition(slot5, SenseKey::NoSense.as_u8());
+            resp5.sense_data[2] |= SENSE_FILEMARK;
+            utp.complete(slot5, resp5.as_bytes(), OCS_SUCCESS);
+
+            // 6. Descriptor-format (0x72) NO SENSE fails with CheckCondition (matching C++
+            //    `scsi::Controller::CheckSenseData()`).
+            let slot6 = wait_for_any_doorbell(&utp);
+            let mut resp6 = scsi_response(slot6, ScsiStatus::CheckCondition.as_u8());
+            resp6.sense_data_length = zerocopy::byteorder::big_endian::U16::new(8);
+            resp6.sense_data[0] = SENSE_DESCRIPTOR_FORMAT_CURRENT;
+            resp6.sense_data[1] = SenseKey::NoSense.as_u8();
+            utp.complete(slot6, resp6.as_bytes(), OCS_SUCCESS);
+        });
+
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (done1, rx1) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+            done1,
+        );
+        assert_eq!(rx1.await.unwrap().io_status(), Ok(()));
+
+        let cdb = ScsiOpcode::build_test_unit_ready_cdb();
+        assert_eq!(processor.send_scsi_command(0, cdb, None).await, Ok(()));
+
+        let (done3, rx3) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+            done3,
+        );
+        assert_eq!(rx3.await.unwrap().io_status(), Err(zx::Status::IO_REFUSED));
+
+        let (done4, rx4) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, 4096)),
+            done4,
+        );
+        assert_eq!(rx4.await.unwrap().io_status(), Err(zx::Status::IO_REFUSED));
+
+        assert_eq!(processor.send_scsi_command(0, cdb, None).await, Err(UfsError::CheckCondition));
+        assert_eq!(processor.send_scsi_command(0, cdb, None).await, Err(UfsError::CheckCondition));
+        hardware.join().unwrap();
     }
 
     #[fuchsia::test]

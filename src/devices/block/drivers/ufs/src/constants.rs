@@ -326,11 +326,21 @@ pub const LINK_STATE_ACTIVE: u64 = 1;
 
 /// Mask of the sense data `RESPONSE CODE` in byte 0; bit 7 is `VALID` (SPC-4 section 4.5).
 pub const SENSE_RESPONSE_CODE_MASK: u8 = 0x7F;
+/// Sense `RESPONSE CODE` for fixed-format current errors (SPC-4 section 4.5.3).
+pub const SENSE_FIXED_FORMAT_CURRENT: u8 = 0x70;
+/// Sense `RESPONSE CODE` for fixed-format deferred errors (SPC-4 section 4.5.3).
+pub const SENSE_FIXED_FORMAT_DEFERRED: u8 = 0x71;
 /// Sense `RESPONSE CODE` for descriptor-format current errors, whose sense key is in byte 1
 /// rather than byte 2 (SPC-4 section 4.5.2).
 pub const SENSE_DESCRIPTOR_FORMAT_CURRENT: u8 = 0x72;
 /// Sense `RESPONSE CODE` for descriptor-format deferred errors (SPC-4 section 4.5.2).
 pub const SENSE_DESCRIPTOR_FORMAT_DEFERRED: u8 = 0x73;
+/// Fixed-format sense byte 2 bit 7: `FILEMARK` encountered (SPC-4 section 4.5.3).
+pub const SENSE_FILEMARK: u8 = 0x80;
+/// Fixed-format sense byte 2 bit 6: End-of-Medium (`EOM`, SPC-4 section 4.5.3).
+pub const SENSE_EOM: u8 = 0x40;
+/// Fixed-format sense byte 2 bit 5: Incorrect Length Indicator (`ILI`, SPC-4 section 4.5.3).
+pub const SENSE_ILI: u8 = 0x20;
 /// SCSI LUN prefix of the well-known logical unit addressing method (SAM-5 section 4.7.8).
 pub const SCSI_WELL_KNOWN_LUN_ID: u16 = 0xC100;
 /// Mask selecting the addressing method byte of a 16-bit SCSI LUN (SAM-5 section 4.7.8).

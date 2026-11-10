@@ -55,6 +55,8 @@ impl ScsiStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SenseKey {
+    NoSense = 0x00,
+    RecoveredError = 0x01,
     NotReady = 0x02,
     IllegalRequest = 0x05,
     UnitAttention = 0x06,
@@ -64,6 +66,8 @@ impl SenseKey {
     /// Converts a 4-bit raw sense key into a known [`SenseKey`].
     pub const fn from_raw(raw: u8) -> Option<Self> {
         match raw {
+            0x00 => Some(Self::NoSense),
+            0x01 => Some(Self::RecoveredError),
             0x02 => Some(Self::NotReady),
             0x05 => Some(Self::IllegalRequest),
             0x06 => Some(Self::UnitAttention),
