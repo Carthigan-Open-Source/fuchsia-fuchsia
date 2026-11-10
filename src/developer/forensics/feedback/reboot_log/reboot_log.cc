@@ -376,22 +376,28 @@ RebootLog RebootLog::ParseRebootLog(const std::string& zircon_reboot_log_path,
   ExtractZirconRebootInfo(zircon_reboot_log_path, &hw_reason, &zircon_reason, &zircon_reboot_log,
                           &last_boot_uptime, &last_boot_runtime, &critical_process);
 
+  const std::optional<GracefulShutdownInfo> graceful_info =
+      ExtractGracefulShutdownInfo(graceful_shutdown_info_path, legacy_graceful_reboot_log_path);
+
   std::optional<zx::duration> fallback_uptime;
   std::optional<zx::duration> fallback_runtime;
 
   if (!last_boot_uptime.has_value() && !last_boot_runtime.has_value()) {
-    if (const std::optional<SystemTime> system_time =
-            GetPreviousSystemTime(previous_system_time_path);
-        system_time.has_value()) {
+    if (graceful_info.has_value() &&
+        (graceful_info->uptime.has_value() || graceful_info->runtime.has_value())) {
+      last_boot_uptime = graceful_info->uptime;
+      last_boot_runtime = graceful_info->runtime;
+      fallback_uptime = graceful_info->uptime;
+      fallback_runtime = graceful_info->runtime;
+    } else if (const std::optional<SystemTime> system_time =
+                   GetPreviousSystemTime(previous_system_time_path);
+               system_time.has_value()) {
       last_boot_uptime = system_time->uptime;
       last_boot_runtime = system_time->runtime;
       fallback_uptime = system_time->uptime;
       fallback_runtime = system_time->runtime;
     }
   }
-
-  const std::optional<GracefulShutdownInfo> graceful_info =
-      ExtractGracefulShutdownInfo(graceful_shutdown_info_path, legacy_graceful_reboot_log_path);
 
   FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
       hw_reason, zircon_reason, graceful_info, not_a_fdr, supports_user_initiated_poweroffs,
