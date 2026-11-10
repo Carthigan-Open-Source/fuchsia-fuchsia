@@ -62,14 +62,12 @@ fuchsia_component_manifest("svc_manifest") {
   testonly = true
   component_name = "fake_socket_proxy"
   manifest = "meta/fake_socket_proxy.cml"
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("svc") {
   testonly = true
   cm_label = ":svc_manifest"
-  visibility = [
-    ":*",
-    "//src/connectivity/policy/tests/integration:*",
-  ]
   deps = [ ":fake_socket_proxy_svc" ]
+  visibility = [ ":*" ]
 }

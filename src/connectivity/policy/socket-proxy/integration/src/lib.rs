@@ -612,7 +612,11 @@ impl TestRealm {
             )
             .await?;
         let socket_proxy = builder
-            .add_child("socket_proxy", "#meta/network-socket-proxy.cm", ChildOptions::new().eager())
+            .add_child(
+                "socket_proxy",
+                "network-socket-proxy#meta/network-socket-proxy.cm",
+                ChildOptions::new().eager(),
+            )
             .await?;
         builder
             .add_route(

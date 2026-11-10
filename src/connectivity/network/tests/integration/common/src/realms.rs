@@ -219,7 +219,7 @@ pub mod constants {
     }
     pub mod socket_proxy {
         pub const COMPONENT_NAME: &str = "network-socket-proxy";
-        pub const COMPONENT_URL: &str = "#meta/network-socket-proxy.cm";
+        pub const COMPONENT_URL: &str = "network-socket-proxy#meta/network-socket-proxy.cm";
     }
     pub mod secure_stash {
         pub const COMPONENT_NAME: &str = "stash_secure";
@@ -256,7 +256,7 @@ pub mod constants {
     }
     pub mod fake_socket_proxy {
         pub const COMPONENT_NAME: &str = "fake_socket_proxy";
-        pub const COMPONENT_URL: &str = "#meta/fake_socket_proxy.cm";
+        pub const COMPONENT_URL: &str = "fake_socket_proxy#meta/fake_socket_proxy.cm";
     }
 }
 

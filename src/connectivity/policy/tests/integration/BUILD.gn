@@ -38,12 +38,6 @@ package_deps_for_tests = [
 
   # the DNS resolver under test uses the fake clock.
   "//src/lib/fake-clock/svc",
-
-  # netcfg integration with socket-proxy is tested.
-  "//src/connectivity/policy/socket-proxy:component",
-
-  # fake socket proxy for netcfg testing.
-  "//src/connectivity/policy/socket-proxy/integration/fake-socket-proxy:svc",
 ]
 
 subpackages_for_tests = [
@@ -69,6 +63,12 @@ subpackages_for_tests = [
 
   # reachability monitor is under test.
   "//src/connectivity/policy/reachability:package-for-tests",
+
+  # netcfg integration with socket-proxy is tested.
+  "//src/connectivity/policy/socket-proxy:package",
+
+  # fake socket proxy for netcfg testing.
+  "//src/connectivity/policy/socket-proxy/integration/fake-socket-proxy:pkg",
 ]
 
 fuchsia_test_package("policy-integration-tests") {

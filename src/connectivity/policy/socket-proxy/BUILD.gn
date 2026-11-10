@@ -57,11 +57,13 @@ rustc_binary("socket_proxy") {
 }
 
 fuchsia_component_manifest("manifest") {
+  visibility = [ ":*" ]
   component_name = "network-socket-proxy"
   manifest = "meta/network_socket_proxy.cml"
 }
 
 fuchsia_component("component") {
+  visibility = [ ":*" ]
   cm_label = ":manifest"
   deps = [ ":socket_proxy" ]
 }

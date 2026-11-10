@@ -40,9 +40,9 @@ fuchsia_test_component("component") {
 
 fuchsia_test_package("socket-proxy-integration-tests") {
   test_components = [ ":component" ]
-  deps = [
+  subpackages = [
     # The component under test.
-    "../:component",
+    "//src/connectivity/policy/socket-proxy:package",
   ]
 }
 
