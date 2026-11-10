@@ -74,7 +74,7 @@ test_suite(
         "//src/lib/fidl/c/walker_tests:fidl-handle-closing-tests_test",
         "//src/lib/fidl/c/walker_tests:fidl-walker-tests",
         "//src/lib/fidl/contrib/tests/connection:tests",
-        "//src/lib/fidl/contrib/tests/fpromise:fidl_cpp_fpromise_tests",
+        "//src/lib/fidl/contrib/tests/fpromise:tests",
         "//src/lib/fidl/llcpp/tests/conformance:fidl_llcpp_manual_conformance_tests",
         "//src/lib/fidl/llcpp/tests/conformance:fidl_llcpp_request_response_tests",
         "//src/lib/fidl/llcpp/tests/dispatcher:fidl_llcpp_dispatcher_tests",
