@@ -27,6 +27,7 @@
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -2748,6 +2749,77 @@ TEST_F(BpfCgroupTest, QueryProg) {
   EXPECT_NE(prog_ids[0], 0u);
 
   DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+}
+
+TEST(BpfTest, SocketFilterDiamondBranchingBounded) {
+  // Construct a cBPF diamond-branching program (64 conditional branches that converge at every
+  // step: 2^64 abstract paths without state pruning). Both Linux and Starnix must complete
+  // verification quickly without unbounded memory or CPU growth.
+  std::vector<sock_filter> filter;
+  filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0));
+  for (int i = 0; i < 64; ++i) {
+    filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(i), 0, 1));
+    filter.push_back(BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 1));
+  }
+  filter.push_back(BPF_STMT(BPF_RET | BPF_K, 0xffff));
+
+  sock_fprog prog = {
+      .len = static_cast<unsigned short>(filter.size()),
+      .filter = filter.data(),
+  };
+
+  bool verified_on_at_least_one_socket = false;
+
+  fbl::unique_fd udp_sock(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(udp_sock.is_valid()) << strerror(errno);
+  if (setsockopt(udp_sock.get(), SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) == 0) {
+    verified_on_at_least_one_socket = true;
+  } else {
+    // Starnix currently supports SO_ATTACH_FILTER only on AF_PACKET sockets and returns ENOTSUP
+    // on AF_INET sockets.
+    EXPECT_THAT(errno, testing::AnyOf(testing::Eq(ENOTSUP), testing::Eq(EOPNOTSUPP)))
+        << "Unexpected errno: " << strerror(errno);
+  }
+
+  fbl::unique_fd packet_sock(socket(AF_PACKET, SOCK_RAW, 0));
+  if (packet_sock.is_valid()) {
+    EXPECT_THAT(setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)),
+                SyscallSucceeds());
+    verified_on_at_least_one_socket = true;
+  } else {
+    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(errno);
+    if (!verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    }
+  }
+
+  EXPECT_TRUE(verified_on_at_least_one_socket);
+}
+
+TEST_F(BpfTestBase, VerifierRejectsUnboundedBackwardLoop) {
+  // Backward jump loop: r0 = 0; loop: r0 += 1; if r0 != 2000000 goto loop; exit
+  // In Starnix, this exceeds MAX_JMP_SEQ (8,192) after 8,193 jumps (16,385 instructions, well
+  // below BPF_MAX_INSTS = 65,536). In Linux, 2,000,000 iterations also exceeds the verifier
+  // complexity limits (BPF_COMPLEXITY_LIMIT_JMP_SEQ / BPF_COMPLEXITY_LIMIT_INSNS).
+  // Load with log_level = 0 so the Linux kernel verifier returns E2BIG directly rather than
+  // ENOSPC from overflowing a small log_buf.
+  bpf_insn program[] = {
+      BPF_MOV_IMM(0, 0),
+      BPF_ADD_IMM(0, 1),
+      BPF_JNE_IMM(0, 2000000, -2),
+      BPF_RETURN(),
+  };
+
+  union bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insns = reinterpret_cast<uint64_t>(program);
+  attr.insn_cnt = static_cast<uint32_t>(sizeof(program) / sizeof(program[0]));
+  attr.license = reinterpret_cast<uint64_t>("N/A");
+
+  fbl::unique_fd fd(bpf(BPF_PROG_LOAD, &attr));
+  EXPECT_THAT(fd.get(), SyscallFailsWithErrno(E2BIG));
 }
 
 }  // namespace

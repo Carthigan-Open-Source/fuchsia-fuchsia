@@ -356,8 +356,9 @@ mod tests {
     use ebpf_core::scalar_value::{ScalarValueData, U64Range};
     use ebpf_core::verifier::{
         BoundsMap, ComputationContext, DataDependencies, ExplorerArena, ExplorerNode, Field, IdSet,
-        JumpType, JumpWidth, KnownScalars, Namespace, NullCoreVerifierLogger, Stack, StackOffset,
-        TerminatingContexts, VerificationContext, Worklist, WorklistEntry, comp_eq32, comp_eq64,
+        JumpType, JumpWidth, KnownScalars, MAX_PENDING_STATES, MAX_TERMINATING_CONTEXTS_PER_PC,
+        Namespace, NullCoreVerifierLogger, Stack, StackOffset, TerminatingContexts,
+        VerificationContext, Worklist, WorklistEntry, comp_eq32, comp_eq64,
     };
     use linux_uapi::{EACCES, EINVAL};
     use std::collections::BTreeSet;
@@ -2406,5 +2407,75 @@ mod tests {
             verify_program(packet_load_program, make_ctx(65536), &mut NullVerifierLogger).err(),
             Some(VerifierError { kind: VerifierErrorKind::OutOfBoundsMemoryAccess, pc: Some(5) })
         );
+    }
+
+    #[test]
+    fn test_verifier_bounds_pending_states_and_terminating_contexts() {
+        // 1. A chain of `MAX_PENDING_STATES` sequential conditional branches keeps `jmp_seq` and
+        // `path_depth` within bounds (`8191 <= MAX_JMP_SEQ`, `8191 <= BPF_MAX_INSTS`) while
+        // exceeding `MAX_PENDING_STATES` when queuing the 8192nd branch's two successors. One fewer
+        // branch (`MAX_PENDING_STATES - 1`) stays within `MAX_PENDING_STATES` and succeeds.
+        let build_pending_states_prog = |branch_count: usize| {
+            let mut prog = Vec::with_capacity(branch_count + 2);
+            for idx in 0..branch_count {
+                prog.push(EbpfInstruction::new(
+                    BPF_JMP | BPF_JEQ | BPF_K,
+                    1,
+                    0,
+                    (branch_count - idx - 1) as i16,
+                    idx as i32,
+                ));
+            }
+            prog.push(EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0));
+            prog.push(EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+            prog
+        };
+        let pending_ctx =
+            || CallingContext { args: vec![Type::UNKNOWN_SCALAR], ..Default::default() };
+        assert!(
+            verify_program(
+                build_pending_states_prog(MAX_PENDING_STATES - 1),
+                pending_ctx(),
+                &mut NullVerifierLogger,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            verify_program(
+                build_pending_states_prog(MAX_PENDING_STATES),
+                pending_ctx(),
+                &mut NullVerifierLogger,
+            )
+            .unwrap_err(),
+            VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None }
+        );
+
+        // 2. TerminatingContexts per-PC cache must stay bounded by MAX_TERMINATING_CONTEXTS_PER_PC
+        // even when fed hundreds of incomparable register constant combinations, evicting the
+        // oldest entries while retaining the newest `MAX_TERMINATING_CONTEXTS_PER_PC` entries.
+        let mut contexts = TerminatingContexts::default();
+        let total_inserted = MAX_TERMINATING_CONTEXTS_PER_PC * 3;
+        for i in 0..total_inserted {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            contexts.insert(ctx, DataDependencies::default());
+        }
+        assert_eq!(contexts.contexts.len(), MAX_TERMINATING_CONTEXTS_PER_PC);
+        for i in 0..(total_inserted - MAX_TERMINATING_CONTEXTS_PER_PC) {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            assert!(
+                contexts.find_greater_or_equal(&ctx).is_none(),
+                "evicted context {i} should no longer be present"
+            );
+        }
+        for i in (total_inserted - MAX_TERMINATING_CONTEXTS_PER_PC)..total_inserted {
+            let mut ctx = ComputationContext::default();
+            ctx.set_reg(0, Type::from(i as u64)).unwrap();
+            assert!(
+                contexts.find_greater_or_equal(&ctx).is_some(),
+                "retained context {i} should still be present"
+            );
+        }
     }
 }

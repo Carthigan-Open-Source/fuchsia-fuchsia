@@ -64,6 +64,11 @@ const fn cmp_u64(a: u64, b: u64) -> Ordering {
 }
 
 #[inline]
+const fn saturating_inc_u32(x: u32) -> u32 {
+    if x < u32::MAX { x + 1 } else { u32::MAX }
+}
+
+#[inline]
 fn popcount_u64(mut x: u64) -> usize {
     let mut count = 0usize;
     while x != 0 {
@@ -2444,6 +2449,19 @@ fn prescan_step(
     }
 }
 
+/// Maximum number of jumps permitted along any single unpruned verification path, matching Linux's
+/// `BPF_COMPLEXITY_LIMIT_JMP_SEQ`.
+const MAX_JMP_SEQ: u32 = 8192;
+
+/// Maximum number of unexplored branch states queued simultaneously on the verifier worklist.
+#[doc(hidden)]
+pub const MAX_PENDING_STATES: usize = 8192;
+
+/// Maximum number of incomparable terminating contexts retained at a single prune-point PC,
+/// matching Linux's `BPF_COMPLEXITY_LIMIT_STATES`.
+#[doc(hidden)]
+pub const MAX_TERMINATING_CONTEXTS_PER_PC: usize = 64;
+
 /// Pure verification entry point independent of `std` collections and dynamic trait objects.
 ///
 /// Returned `VerifiedEbpfProgram` should be linked before execution. Note that `code` may be
@@ -2826,7 +2844,11 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
         return Ok(());
     }
 
-    if verification_context.iteration > 10 * BPF_MAX_INSTS {
+    if verification_context.iteration > 10 * BPF_MAX_INSTS
+        || context.path_depth > (BPF_MAX_INSTS as u32)
+        || context.jmp_seq > MAX_JMP_SEQ
+        || worklist.len > MAX_PENDING_STATES
+    {
         return error_and_log(
             logger,
             VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None },
@@ -2856,6 +2878,13 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
     }
 
     let num_succ = verification_context.pending_successors.len();
+    if worklist.len + num_succ > MAX_PENDING_STATES {
+        verification_context.pending_successors = Vec::new();
+        return error_and_log(
+            logger,
+            VerifierError { kind: VerifierErrorKind::ComplexityLimitExceeded, pc: None },
+        );
+    }
     if num_succ > 0 {
         let node_idx = arena.push(ExplorerNode {
             context,
@@ -3531,6 +3560,10 @@ pub struct ComputationContext {
     pub array_bounds: BoundsMap,
     /// The currently allocated resources.
     pub resources: IdSet,
+    /// Total dynamic instructions visited along the active path to this context.
+    pub path_depth: u32,
+    /// Total jump instructions visited along the active path to this context.
+    pub jmp_seq: u32,
 }
 
 impl Default for ComputationContext {
@@ -3552,6 +3585,8 @@ impl Default for ComputationContext {
             stack: Stack::default(),
             array_bounds: BoundsMap::new(),
             resources: IdSet::new(),
+            path_depth: 0,
+            jmp_seq: 0,
         }
     }
 }
@@ -3564,6 +3599,8 @@ impl Clone for ComputationContext {
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
+            path_depth: self.path_depth,
+            jmp_seq: self.jmp_seq,
         }
     }
 }
@@ -3658,6 +3695,8 @@ impl ComputationContext {
             stack: self.stack.clone(),
             array_bounds: self.array_bounds.clone(),
             resources: self.resources.clone(),
+            path_depth: saturating_inc_u32(self.path_depth),
+            jmp_seq: self.jmp_seq,
         })
     }
 
@@ -3668,13 +3707,14 @@ impl ComputationContext {
         verification_context: &VerificationContext,
         offset: i16,
     ) -> Result<Self, VerifierErrorKind> {
-        let result = match self.jump_with_offset(offset) {
+        let mut result = match self.jump_with_offset(offset) {
             Ok(r) => r,
             Err(err) => return Err(err),
         };
         if result.pc >= verification_context.code.len() {
             return Err(VerifierErrorKind::JumpOutOfBounds);
         }
+        result.jmp_seq = saturating_inc_u32(result.jmp_seq);
         Ok(result)
     }
 
@@ -4550,10 +4590,11 @@ impl ComputationContext {
             verification_context.push_successor(constrained);
         }
         if skip_jump {
-            let fallthrough = match self.jump_with_offset(0) {
+            let mut fallthrough = match self.jump_with_offset(0) {
                 Ok(f) => f,
                 Err(err) => return Err(err),
             };
+            fallthrough.jmp_seq = saturating_inc_u32(fallthrough.jmp_seq);
             let constrained = match Self::apply_constraints_and_register(
                 fallthrough,
                 jump_type.invert(),
@@ -5581,6 +5622,34 @@ fn compare_terminating_entry(
     }
 }
 
+/// Clones `contexts[start..end]` into a fresh `Vec`.
+fn clone_terminating_contexts_range(
+    contexts: &[TerminatingContext],
+    start: usize,
+    end: usize,
+) -> Vec<TerminatingContext> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        out.push(contexts[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Appends `entry` while keeping `contexts.len() <= MAX_TERMINATING_CONTEXTS_PER_PC` by evicting
+/// the oldest entries from the front if needed.
+fn append_bounded_terminating_context(
+    contexts: &mut Vec<TerminatingContext>,
+    entry: TerminatingContext,
+) {
+    if contexts.len() >= MAX_TERMINATING_CONTEXTS_PER_PC {
+        let start = (contexts.len() - MAX_TERMINATING_CONTEXTS_PER_PC) + 1;
+        *contexts = clone_terminating_contexts_range(contexts, start, contexts.len());
+    }
+    contexts.push(entry);
+}
+
 impl TerminatingContexts {
     /// Returns the most recently inserted context that is greater than or equal to `context`.
     pub fn find_greater_or_equal(
@@ -5624,11 +5693,7 @@ impl TerminatingContexts {
             }
             if !keep {
                 if !any_removed {
-                    let mut j = 0;
-                    while j < i {
-                        new_contexts.push(self.contexts[j].clone());
-                        j += 1;
-                    }
+                    new_contexts = clone_terminating_contexts_range(&self.contexts, 0, i);
                     any_removed = true;
                 }
             } else if any_removed {
@@ -5639,10 +5704,10 @@ impl TerminatingContexts {
         let entry =
             TerminatingContext { computation_context: context, dependencies, known_scalars };
         if any_removed {
-            new_contexts.push(entry);
+            append_bounded_terminating_context(&mut new_contexts, entry);
             self.contexts = new_contexts;
         } else {
-            self.contexts.push(entry);
+            append_bounded_terminating_context(&mut self.contexts, entry);
         }
     }
 }
