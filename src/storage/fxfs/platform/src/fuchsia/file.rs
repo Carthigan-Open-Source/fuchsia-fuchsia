@@ -2977,6 +2977,98 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_file_link_into_self_replacement_in_locked_directory() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let crypt = fixture.crypt().unwrap();
+
+        let encrypted_dir = open_dir_checked(
+            &root,
+            "encrypted_dir",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_DIRECTORY
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            fio::Options::default(),
+        )
+        .await;
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).unwrap();
+        encrypted_dir
+            .update_attributes(&fio::MutableNodeAttributes {
+                encryption_policy: Some(fio::FscryptPolicy {
+                    key_identifier: WRAPPING_KEY_ID,
+                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("update_attributes wire call failed")
+            .map_err(zx::ok)
+            .expect("update_attributes failed");
+
+        let file = open_file_checked(
+            &encrypted_dir,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_FILE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        file::write(&file, b"secret").await.expect("write failed");
+        file.sync()
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
+
+        let sub_dir = open_dir_checked(
+            &encrypted_dir,
+            "subdir",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PROTOCOL_DIRECTORY
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            fio::Options::default(),
+        )
+        .await;
+        crate::testing::close_dir_checked(sub_dir).await;
+
+        // Lock the directory and obtain the proxy filenames for "foo" and "subdir".
+        crypt.forget_wrapping_key(&WRAPPING_KEY_ID).unwrap();
+        fixture.volume().volume().store().clear_caches();
+        let entries = fuchsia_fs::directory::readdir(&encrypted_dir).await.expect("readdir failed");
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_ne!(entry.name, "foo");
+            assert_ne!(entry.name, "subdir");
+            let dst_token = encrypted_dir
+                .get_token()
+                .await
+                .expect("FIDL call failed")
+                .expect("get_token failed");
+            let status = file
+                .link_into(
+                    dst_token,
+                    &entry.name,
+                    &fio::LinkIntoOptions {
+                        flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("link_into FIDL call failed")
+                .map_err(zx::Status::err_from_raw);
+            assert_eq!(status, Err(zx::Status::ACCESS_DENIED));
+        }
+
+        close_file_checked(file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
     async fn test_symlink_link_into_replace_file() {
         let fixture = TestFixture::new().await;
         let root = fixture.root();

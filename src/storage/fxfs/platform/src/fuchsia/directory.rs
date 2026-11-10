@@ -456,16 +456,27 @@ impl FxDirectory {
         if self.is_deleted() {
             return Err(zx::Status::ACCESS_DENIED);
         }
+        if self.directory().dir_type().is_encrypted()
+            && self
+                .directory()
+                .get_fscrypt_key()
+                .await
+                .map_err(map_to_status)?
+                .into_cipher()
+                .is_none()
+        {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
 
         let mut transaction = replace_context.transaction;
         let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(name).to_owned();
 
         if let Some((dst_id, dst_descriptor)) = replace_context.dst_id_and_descriptor.as_ref() {
-            if *dst_id == source_id {
-                return Ok(());
-            }
             if !matches!(dst_descriptor, ObjectDescriptor::File | ObjectDescriptor::Symlink) {
                 return Err(zx::Status::NOT_FILE);
+            }
+            if *dst_id == source_id && actual_dst_name == name {
+                return Ok(());
             }
         }
 
@@ -6299,6 +6310,102 @@ mod tests {
         assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "FOO").await;
 
         close_file_checked(tmpfile).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_casefold_link_into_self_replace_case_only() {
+        let fixture = TestFixture::new().await;
+        let (dir, mut watcher) = set_up_casefold_dir_with_files(&fixture, "dir", &["foo"]).await;
+
+        let file = open_file_checked(
+            &dir,
+            "foo",
+            fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        file::write(&file, b"hello").await.expect("write failed");
+
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        file.link_into(
+            dst_token,
+            "FOO",
+            &fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("link_into FIDL call failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("link_into failed");
+
+        assert_watch_event(&mut watcher, WatchEvent::REMOVE_FILE, "foo").await;
+        assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "FOO").await;
+
+        let entries = fuchsia_fs::directory::readdir(&dir).await.expect("readdir failed");
+        assert_eq!(
+            entries,
+            vec![fuchsia_fs::directory::DirEntry {
+                name: "FOO".to_string(),
+                kind: fuchsia_fs::directory::DirentKind::File,
+            }]
+        );
+
+        let (_, immutable_attrs) = file
+            .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(immutable_attrs.link_count, Some(1));
+
+        let reopened = open_file_checked(
+            &dir,
+            "FOO",
+            fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        assert_eq!(file::read(&reopened).await.expect("read failed"), b"hello");
+        close_file_checked(reopened).await;
+
+        // Also verify case-only self-replacement when the file has multiple hard links.
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        file.link_into(dst_token, "other", &fio::LinkIntoOptions::default())
+            .await
+            .expect("link_into FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("link_into failed");
+        assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "other").await;
+
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        file.link_into(
+            dst_token,
+            "Foo",
+            &fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("link_into FIDL call failed")
+        .map_err(zx::Status::err_from_raw)
+        .expect("link_into failed");
+        assert_watch_event(&mut watcher, WatchEvent::REMOVE_FILE, "FOO").await;
+        assert_watch_event(&mut watcher, WatchEvent::ADD_FILE, "Foo").await;
+
+        let (_, immutable_attrs) = file
+            .get_attributes(fio::NodeAttributesQuery::LINK_COUNT)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(immutable_attrs.link_count, Some(2));
+
+        close_file_checked(file).await;
+        fxfs::fsck::fsck(fixture.fs().clone()).await.expect("fsck failed");
         fixture.close().await;
     }
 
