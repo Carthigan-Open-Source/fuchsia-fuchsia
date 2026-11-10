@@ -111,10 +111,13 @@ ffx config env get
     |                                         | `auto`, but can be overridden by   |
     |                                         | the user.                          |
     | `emu.instance_dir`                      | The root directory for storing     |
-    |                                         | instance specific data. Instances  |
-    |                                         | should create a subdirectory in    |
-    |                                         | this directory to store data.      |
-    |                                         | Defaults to `$DATA/emu/instances`  |
+    |                                         | instance specific data, or a list  |
+    |                                         | of them. Instances are created in  |
+    |                                         | the first directory; the others    |
+    |                                         | are only searched for existing     |
+    |                                         | instances. Defaults to             |
+    |                                         | `$SHARED_DATA/emu/instances`, then |
+    |                                         | `$DATA/emu/instances`.             |
     | `emu.kvm_path`                          | The filesystem path to the         |
     |                                         | system's KVM device. Must be       |
     |                                         | writable by the running process to |

@@ -341,24 +341,18 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
     /// the instance paths.
     async fn stage_image_files(
         env: &EnvironmentContext,
-        instance_name: &str,
         emu_config: &EmulatorConfiguration,
         reuse: bool,
     ) -> Result<GuestConfig> {
         let mut updated_guest = emu_config.guest.clone();
 
-        // Create the data directory if needed. Images are always staged in the
-        // primary (first) instance root; the other roots are only used for
-        // reading existing instances. This uses `get` rather than `get_file`,
-        // which would skip the primary root if it doesn't exist yet.
-        let mut instance_root: PathBuf = env
-            .get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)
-            .map_err(|e| bug!("Error reading config for instance root: {e}"))?;
-        // An `emu.instance_dir` override may be a relative path.
+        // Stage the images in the instance directory, which `EngineBuilder::build` has already
+        // created. `canonicalize` relies on that when an `emu.instance_dir` override makes the
+        // path relative.
+        let mut instance_root = emu_config.runtime.instance_directory.clone();
         if !instance_root.has_root() {
             instance_root = std::fs::canonicalize(instance_root).bug()?;
         }
-        instance_root.push(instance_name);
         fs::create_dir_all(&instance_root)
             .map_err(|e| bug!("Error creating {instance_root:?}: {e}"))?;
 
@@ -748,9 +742,8 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
     async fn stage(&mut self, context: &EnvironmentContext) -> Result<()> {
         let emu_config = self.emu_config_mut();
         let reuse = emu_config.runtime.reuse;
-        let name = &emu_config.runtime.name;
 
-        emu_config.guest = Self::stage_image_files(context, &name, emu_config, reuse).await?;
+        emu_config.guest = Self::stage_image_files(context, emu_config, reuse).await?;
 
         // This is done to avoid running emu in the same directory as the kernel or other files
         // that are used by qemu. If the multiboot.bin file is in the current directory, it does
@@ -1540,18 +1533,20 @@ pub(crate) mod tests {
         let mut builder = ffx_config::test_env();
         builder = make_fake_sdk(builder).await;
         builder = builder
-            .user_config(config::EMU_INSTANCE_ROOT_DIR, root.display().to_string())
+            .runtime_config("shared_data", root.display().to_string())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]));
 
         let env = builder.build().expect("test env");
 
         let instance_name = "test-instance";
+        let instance_dir = root.join("emu/instances").join(instance_name);
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = instance_dir.clone();
         emu_config.device.storage = DataAmount { quantity: 32, units: DataUnits::Bytes };
 
         setup_files(&mut emu_config.guest, &temp, disk_image_format).await?;
-        fs::create_dir_all(&root.join(instance_name)).expect("create test-instance dir");
+        fs::create_dir_all(&instance_dir).expect("create test-instance dir");
 
         emu_config.guest.vbmeta_key_file = Some(root.join("atx_psk.pem"));
         emu_config.guest.vbmeta_key_metadata_file = Some(root.join("avb_atx_metadata.bin"));
@@ -1570,16 +1565,12 @@ pub(crate) mod tests {
         // Need to place a fake zbi file in the `test-instance` because fake_zbi does not actually
         // stage the file into this dir when it is called, but vbmeta signing requires the file
         // to exist.
-        fs::write(&root.join(instance_name).join("zbi"), ORIGINAL)
+        fs::write(&instance_dir.join("zbi"), ORIGINAL)
             .map_err(|e| bug!("cannot write fake zbi file: {e}"))?;
 
-        let updated = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await;
+        let updated =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await;
 
         // Staging of GPT images is only expected work when mkfs-msdosfs is guaranteed to be found.
         // When make-fuchsia-vol is guaranteed to create the required FAT EFI partition
@@ -1601,24 +1592,19 @@ pub(crate) mod tests {
         let expected = if disk_image_format == DiskImageFormat::Gpt {
             GuestConfig {
                 disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("gpt_disk.img")),
+                    disk_image_format.as_disk_image(instance_dir.join("gpt_disk.img")),
                 ),
                 is_gpt: true,
-                ovmf_vars: root.join(instance_name).join("OVMF_VARS.fd"),
+                ovmf_vars: instance_dir.join("OVMF_VARS.fd"),
                 vbmeta_key_file: Some(root.join("atx_psk.pem")),
                 vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
                 ..Default::default()
             }
         } else {
             GuestConfig {
-                kernel_image: Some(root.join(instance_name).join("kernel")),
-                ramdisk: Some(Ramdisk {
-                    path: root.join(instance_name).join("zbi"),
-                    kind: RamdiskKind::Zbi,
-                }),
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("disk")),
-                ),
+                kernel_image: Some(instance_dir.join("kernel")),
+                ramdisk: Some(Ramdisk { path: instance_dir.join("zbi"), kind: RamdiskKind::Zbi }),
+                disk_image: Some(disk_image_format.as_disk_image(instance_dir.join("disk"))),
                 ovmf_vars: root.join("OVMF_VARS.fd"),
                 vbmeta_key_file: Some(root.join("atx_psk.pem")),
                 vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
@@ -1633,44 +1619,13 @@ pub(crate) mod tests {
         write_to(emu_config.guest.disk_image.as_ref().unwrap(), UPDATED)
             .map_err(|e| bug!("cannot write updated value to disk image file: {e}"))?;
 
-        let updated = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await;
+        let updated =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await;
 
         assert!(updated.is_ok(), "expected OK got {:?}", updated.unwrap_err());
 
         let actual = updated.map_err(|e| bug!("cannot get updated guest config, reuse: {e}"))?;
-        let expected = if disk_image_format == DiskImageFormat::Gpt {
-            GuestConfig {
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("gpt_disk.img")),
-                ),
-                is_gpt: true,
-                ovmf_vars: root.join(instance_name).join("OVMF_VARS.fd"),
-                vbmeta_key_file: Some(root.join("atx_psk.pem")),
-                vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
-                ..Default::default()
-            }
-        } else {
-            GuestConfig {
-                kernel_image: Some(root.join(instance_name).join("kernel")),
-                ramdisk: Some(Ramdisk {
-                    path: root.join(instance_name).join("zbi"),
-                    kind: RamdiskKind::Zbi,
-                }),
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("disk")),
-                ),
-                ovmf_vars: root.join("OVMF_VARS.fd"),
-                vbmeta_key_file: Some(root.join("atx_psk.pem")),
-                vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
-                ..Default::default()
-            }
-        };
         assert_eq!(actual, expected);
 
         // The following parts are not applicable for GPT images as those are constructed via
@@ -1730,18 +1685,20 @@ pub(crate) mod tests {
         let mut builder = ffx_config::test_env();
         builder = make_fake_sdk(builder).await;
         builder = builder
-            .user_config(config::EMU_INSTANCE_ROOT_DIR, root.display().to_string())
+            .runtime_config("shared_data", root.display().to_string())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]));
 
         let env = builder.build().expect("test env");
 
         let instance_name = "test-instance";
+        let instance_dir = root.join("emu/instances").join(instance_name);
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = instance_dir.clone();
         emu_config.device.storage = DataAmount { quantity: 32, units: DataUnits::Bytes };
 
         setup_files(&mut emu_config.guest, &temp, disk_image_format).await?;
-        fs::create_dir_all(&root.join(instance_name)).expect("create test-instance dir");
+        fs::create_dir_all(&instance_dir).expect("create test-instance dir");
 
         emu_config.guest.vbmeta_key_file = Some(root.join("atx_psk.pem"));
         emu_config.guest.vbmeta_key_metadata_file = Some(root.join("avb_atx_metadata.bin"));
@@ -1760,16 +1717,12 @@ pub(crate) mod tests {
         // Need to place a fake zbi file in the `test-instance` because fake_zbi does not actually
         // stage the file into this dir when it is called, but vbmeta signing requires the file
         // to exist.
-        fs::write(&root.join(instance_name).join("zbi"), ORIGINAL)
+        fs::write(&instance_dir.join("zbi"), ORIGINAL)
             .map_err(|e| bug!("cannot write fake zbi file: {e}"))?;
 
-        let updated: Result<GuestConfig> = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            true,
-        )
-        .await;
+        let updated: Result<GuestConfig> =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, true)
+                .await;
 
         // Staging of GPT images is only expected work when mkfs-msdosfs is guaranteed to be found.
         // When make-fuchsia-vol is guaranteed to create the required FAT EFI partition
@@ -1791,24 +1744,19 @@ pub(crate) mod tests {
         let expected = if disk_image_format == DiskImageFormat::Gpt {
             GuestConfig {
                 disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("gpt_disk.img")),
+                    disk_image_format.as_disk_image(instance_dir.join("gpt_disk.img")),
                 ),
                 is_gpt: true,
-                ovmf_vars: root.join(instance_name).join("OVMF_VARS.fd"),
+                ovmf_vars: instance_dir.join("OVMF_VARS.fd"),
                 vbmeta_key_file: Some(root.join("atx_psk.pem")),
                 vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
                 ..Default::default()
             }
         } else {
             GuestConfig {
-                kernel_image: Some(root.join(instance_name).join("kernel")),
-                ramdisk: Some(Ramdisk {
-                    path: root.join(instance_name).join("zbi"),
-                    kind: RamdiskKind::Zbi,
-                }),
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("disk")),
-                ),
+                kernel_image: Some(instance_dir.join("kernel")),
+                ramdisk: Some(Ramdisk { path: instance_dir.join("zbi"), kind: RamdiskKind::Zbi }),
+                disk_image: Some(disk_image_format.as_disk_image(instance_dir.join("disk"))),
                 ovmf_vars: root.join("OVMF_VARS.fd"),
                 vbmeta_key_file: Some(root.join("atx_psk.pem")),
                 vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
@@ -1824,44 +1772,13 @@ pub(crate) mod tests {
         write_to(emu_config.guest.disk_image.as_ref().unwrap(), UPDATED)
             .expect("cannot write updated value to disk image file");
 
-        let updated = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            true,
-        )
-        .await;
+        let updated =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, true)
+                .await;
 
         assert!(updated.is_ok(), "expected OK got {:?}", updated.unwrap_err());
 
         let actual = updated.expect("cannot get updated guest config, reuse");
-        let expected = if disk_image_format == DiskImageFormat::Gpt {
-            GuestConfig {
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("gpt_disk.img")),
-                ),
-                is_gpt: true,
-                ovmf_vars: root.join(instance_name).join("OVMF_VARS.fd"),
-                vbmeta_key_file: Some(root.join("atx_psk.pem")),
-                vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
-                ..Default::default()
-            }
-        } else {
-            GuestConfig {
-                kernel_image: Some(root.join(instance_name).join("kernel")),
-                ramdisk: Some(Ramdisk {
-                    path: root.join(instance_name).join("zbi"),
-                    kind: RamdiskKind::Zbi,
-                }),
-                disk_image: Some(
-                    disk_image_format.as_disk_image(root.join(instance_name).join("disk")),
-                ),
-                ovmf_vars: root.join("OVMF_VARS.fd"),
-                vbmeta_key_file: Some(root.join("atx_psk.pem")),
-                vbmeta_key_metadata_file: Some(root.join("avb_atx_metadata.bin")),
-                ..Default::default()
-            }
-        };
         assert_eq!(actual, expected);
 
         // The following parts are not applicable for GPT images as those are constructed via
@@ -1925,13 +1842,15 @@ pub(crate) mod tests {
         let temp = tempdir().expect("cannot get tempdir");
         let root = temp.path();
         let env = builder
-            .user_config(ffx_config::keys::EMU_INSTANCE_ROOT_DIR, root.to_string_lossy())
+            .runtime_config("shared_data", root.to_string_lossy())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]))
             .build()
             .unwrap();
         let instance_name = "test-instance";
+        let instance_dir = root.join("emu/instances").join(instance_name);
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = instance_dir.clone();
         let root = setup_files(&mut emu_config.guest, &temp, DiskImageFormat::Fxfs).await?;
 
         const EXPECTED_DATA: &[u8] = b"hello, world";
@@ -1953,22 +1872,15 @@ pub(crate) mod tests {
 
         emu_config.device.storage = DataAmount { units: DataUnits::Kilobytes, quantity: 4 };
 
-        let config = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await
-        .expect("Failed to get guest config");
+        let config =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await
+                .expect("Failed to get guest config");
 
         let expected = GuestConfig {
-            kernel_image: Some(root.join(instance_name).join("kernel")),
-            ramdisk: Some(Ramdisk {
-                path: root.join(instance_name).join("zbi"),
-                kind: RamdiskKind::Zbi,
-            }),
-            disk_image: Some(DiskImage::Fxfs(root.join(instance_name).join("disk"))),
+            kernel_image: Some(instance_dir.join("kernel")),
+            ramdisk: Some(Ramdisk { path: instance_dir.join("zbi"), kind: RamdiskKind::Zbi }),
+            disk_image: Some(DiskImage::Fxfs(instance_dir.join("disk"))),
             ovmf_vars: root.join("OVMF_VARS.fd"),
             ..Default::default()
         };
@@ -2000,32 +1912,30 @@ pub(crate) mod tests {
         let builder = ffx_config::test_env();
         let builder = make_fake_sdk(builder).await;
         let env = builder
-            .user_config(config::EMU_INSTANCE_ROOT_DIR, root.display().to_string())
+            .runtime_config("shared_data", root.display().to_string())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]))
             .build()
             .expect("test env");
 
         let instance_name = "test-instance";
+        let instance_dir = root.join("emu/instances").join(instance_name);
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = instance_dir.clone();
         emu_config.runtime.snapshots_enabled = true;
         emu_config.device.storage = DataAmount { quantity: 32, units: DataUnits::Bytes };
         setup_files(&mut emu_config.guest, &temp, disk_image_format).await?;
         write_to(emu_config.guest.disk_image.as_ref().unwrap(), ORIGINAL)?;
 
-        let raw_path = root.join(instance_name).join("disk");
-        let qcow2_path = root.join(instance_name).join("disk.qcow2");
+        let raw_path = instance_dir.join("disk");
+        let qcow2_path = instance_dir.join("disk.qcow2");
         // The fake qemu-img tool writes the arguments it was called with to the converted image.
         let conversion =
             format!("convert -f raw -O qcow2 {} {}\n", raw_path.display(), qcow2_path.display());
 
-        let staged = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await?;
+        let staged =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await?;
 
         // The emulator is given the converted image, and the raw image it was made from is gone.
         assert_eq!(staged.disk_image, Some(disk_image_format.as_disk_image(&qcow2_path)));
@@ -2035,25 +1945,17 @@ pub(crate) mod tests {
         // When the instance is reused the converted image, which holds the snapshots, is kept.
         const SNAPSHOTS: &str = "this image now contains snapshots";
         fs::write(&qcow2_path, SNAPSHOTS).expect("write converted image");
-        let staged = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            true,
-        )
-        .await?;
+        let staged =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, true)
+                .await?;
         assert_eq!(staged.disk_image, Some(disk_image_format.as_disk_image(&qcow2_path)));
         assert_eq!(fs::read_to_string(&qcow2_path).expect("read converted image"), SNAPSHOTS);
         assert!(!raw_path.exists());
 
         // When the instance is not reused, the disk image is staged and converted again.
-        let staged = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await?;
+        let staged =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await?;
         assert_eq!(staged.disk_image, Some(disk_image_format.as_disk_image(&qcow2_path)));
         assert_eq!(fs::read_to_string(&qcow2_path).expect("read converted image"), conversion);
         assert!(!raw_path.exists());
@@ -2061,13 +1963,9 @@ pub(crate) mod tests {
         // When the instance is staged again without snapshots, the emulator runs from a raw image
         // again, and the converted image, which nothing uses any more, is removed.
         emu_config.runtime.snapshots_enabled = false;
-        let staged = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await?;
+        let staged =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await?;
         assert_eq!(staged.disk_image, Some(disk_image_format.as_disk_image(&raw_path)));
         assert!(raw_path.exists());
         assert!(!qcow2_path.exists(), "the unused qcow2 disk image should be removed");
@@ -2092,14 +1990,16 @@ pub(crate) mod tests {
         let builder = ffx_config::test_env();
         let builder = make_fake_sdk(builder).await;
         let env = builder
-            .user_config(config::EMU_INSTANCE_ROOT_DIR, root.display().to_string())
+            .runtime_config("shared_data", root.display().to_string())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]))
             .build()
             .expect("test env");
 
         let instance_name = "test-instance";
+        let instance_dir = root.join("emu/instances").join(instance_name);
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = instance_dir.clone();
         emu_config.runtime.snapshots_enabled = true;
         emu_config.device.storage = DataAmount { quantity: 32, units: DataUnits::Bytes };
         setup_files(&mut emu_config.guest, &temp, DiskImageFormat::Gpt).await?;
@@ -2115,19 +2015,15 @@ pub(crate) mod tests {
             VBMETA_TEST_KEY_METADATA,
         )
         .expect("write test key metadata file");
-        fs::create_dir_all(&root.join(instance_name)).expect("create test-instance dir");
-        fs::write(&root.join(instance_name).join("zbi"), ORIGINAL).expect("write fake zbi file");
+        fs::create_dir_all(&instance_dir).expect("create test-instance dir");
+        fs::write(&instance_dir.join("zbi"), ORIGINAL).expect("write fake zbi file");
 
         // Snapshots are not supported for GPT disk images. The engine reports this when it is
         // configured, but staging must not silently carry on with a raw image either.
-        let err = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            instance_name,
-            &emu_config,
-            false,
-        )
-        .await
-        .expect_err("staging a GPT image with snapshots enabled");
+        let err =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await
+                .expect_err("staging a GPT image with snapshots enabled");
         assert!(err.to_string().contains("Snapshots are not supported"), "unexpected error: {err}");
 
         Ok(())
@@ -2142,25 +2038,22 @@ pub(crate) mod tests {
         // Remove the tool which the fake SDK provides next to the QEMU binary.
         fs::remove_file(builder.isolate_root().join(QEMU_IMG_TOOL)).expect("remove fake qemu-img");
         let env = builder
-            .user_config(config::EMU_INSTANCE_ROOT_DIR, root.display().to_string())
+            .runtime_config("shared_data", root.display().to_string())
             .user_config("ssh.pub", json!([root.join("test_authorized_keys")]))
             .user_config("ssh.priv", json!([root.join("test_ed25519_key")]))
             .build()
             .expect("test env");
 
         let mut emu_config = EmulatorConfiguration::default();
+        emu_config.runtime.instance_directory = root.join("emu/instances/test-instance");
         emu_config.runtime.snapshots_enabled = true;
         emu_config.device.storage = DataAmount { quantity: 32, units: DataUnits::Bytes };
         setup_files(&mut emu_config.guest, &temp, DiskImageFormat::Fxfs).await?;
 
-        let err = <TestEngine as QemuBasedEngine>::stage_image_files(
-            &env.context,
-            "test-instance",
-            &emu_config,
-            false,
-        )
-        .await
-        .expect_err("staging without the qemu-img tool");
+        let err =
+            <TestEngine as QemuBasedEngine>::stage_image_files(&env.context, &emu_config, false)
+                .await
+                .expect_err("staging without the qemu-img tool");
         assert!(
             err.to_string().contains("Cannot find the qemu-img tool"),
             "unexpected error: {err}"

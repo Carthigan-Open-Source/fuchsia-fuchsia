@@ -501,12 +501,6 @@ mod test {
         Ok((pub_key, priv_key))
     }
 
-    fn setup_emu_dir(isolate_root: &Path) -> Result<PathBuf> {
-        let emu_dir = isolate_root.join("emu_data");
-        fs::create_dir_all(&emu_dir)?;
-        Ok(emu_dir)
-    }
-
     async fn setup_driver_socket_file(isolate_root: &Path) -> Result<PathBuf> {
         let socket_file_dir = isolate_root.join("test_usb_driver_socket");
         fs::create_dir_all(&socket_file_dir)?;
@@ -749,11 +743,9 @@ mod test {
         let socket_file = setup_driver_socket_file(&isolate_root)
             .await
             .expect("setting up fake driver socket file");
-        let emu_dir = setup_emu_dir(&isolate_root).expect("setting up emulator data");
 
         let test_env = builder
             .user_config(usb_driver_api::CONFIG_USB_SOCKET_PATH, json!(socket_file))
-            .user_config(ffx_config::keys::EMU_INSTANCE_ROOT_DIR, json!(&emu_dir))
             .build()
             .unwrap();
         // No instances
@@ -771,8 +763,9 @@ mod test {
         }
 
         // One running instance
-        let instance_dir = emu_dir.as_path().join("fuchsia-emulator");
-        fs::create_dir(&instance_dir)?;
+        let emu_dir: PathBuf = test_env.context.get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)?;
+        let instance_dir = emu_dir.join("fuchsia-emulator");
+        fs::create_dir_all(&instance_dir)?;
         let mut instance_data =
             EmulatorInstanceData::new_with_state("fuchsia-emulator", EngineState::Running);
         instance_data.set_pid(std::process::id());
@@ -845,12 +838,10 @@ mod test {
 
         let (pub_key, priv_key) =
             setup_ssh_keys(&isolate_root).await.expect("setting up ssh test keys");
-        let emu_dir = setup_emu_dir(&isolate_root).expect("setting up emulator data");
 
         let test_env = builder
             .user_config("ssh.pub", json!([&pub_key]))
             .user_config("ssh.priv", json!([&priv_key]))
-            .user_config(ffx_config::keys::EMU_INSTANCE_ROOT_DIR, json!(&emu_dir))
             .user_config(ffx_config::keys::USB_ENABLED, json!(true))
             .build()
             .unwrap();
@@ -903,12 +894,10 @@ mod test {
 
         let (pub_key, priv_key) =
             setup_ssh_keys(&isolate_root).await.expect("setting up ssh test keys");
-        let emu_dir = setup_emu_dir(&isolate_root).expect("setting up emulator data");
 
         let test_env = builder
             .user_config("ssh.pub", json!([&pub_key]))
             .user_config("ssh.priv", json!([&priv_key]))
-            .user_config(ffx_config::keys::EMU_INSTANCE_ROOT_DIR, json!(&emu_dir))
             .user_config(ffx_config::keys::USB_ENABLED, json!(false))
             .build()
             .unwrap();
