@@ -187,15 +187,15 @@ int AvCodecContext::GetBufferCallbackRouter(AVCodecContext* avcodec_context, AVF
                                             int flags) {
   auto instance = reinterpret_cast<AvCodecContext*>(avcodec_context->opaque);
   ZX_DEBUG_ASSERT(instance);
-  return instance->GetBufferHandler(avcodec_context, frame, flags);
+  return instance->GetBufferHandler(frame, flags);
 }
 
-int AvCodecContext::GetBufferHandler(AVCodecContext* avcodec_context, AVFrame* frame, int flags) {
+int AvCodecContext::GetBufferHandler(AVFrame* frame, int flags) {
   ZX_DEBUG_ASSERT(avcodec_context_);
   ZX_DEBUG_ASSERT(get_buffer_callback_);
   ZX_DEBUG_ASSERT(frame->width);
 
-  return get_buffer_callback_(frame_buffer_request(frame), avcodec_context, frame, flags);
+  return get_buffer_callback_(frame_buffer_request(frame), frame, flags);
 }
 
 AvCodecContext::AvCodecContext(

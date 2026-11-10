@@ -65,10 +65,8 @@ void CodecAdapterFfmpegDecoder::ProcessInputLoop() {
       }
       auto maybe_avcodec_context = AvCodecContext::CreateDecoder(
           input_item.format_details(),
-          [this](const AvCodecContext::FrameBufferRequest& frame_buffer_request,
-                 AVCodecContext* avcodec_context, AVFrame* frame, int flags) {
-            return GetBuffer(frame_buffer_request, avcodec_context, frame, flags);
-          });
+          [this](const AvCodecContext::FrameBufferRequest& frame_buffer_request, AVFrame* frame,
+                 int flags) { return GetBuffer(frame_buffer_request, frame, flags); });
       if (!maybe_avcodec_context) {
         events_->onCoreCodecFailCodec("Failed to create ffmpeg decoder.");
         return;
@@ -128,8 +126,7 @@ void CodecAdapterFfmpegDecoder::FfmpegFreeBufferCallback(void* ctx, uint8_t* bas
 }
 
 int CodecAdapterFfmpegDecoder::GetBuffer(
-    const AvCodecContext::FrameBufferRequest& decoded_output_info, AVCodecContext* avcodec_context,
-    AVFrame* frame, int flags) {
+    const AvCodecContext::FrameBufferRequest& decoded_output_info, AVFrame* frame, int flags) {
   bool should_config_output = false;
   bool output_increased_in_size = false;
   bool need_new_buffers = false;

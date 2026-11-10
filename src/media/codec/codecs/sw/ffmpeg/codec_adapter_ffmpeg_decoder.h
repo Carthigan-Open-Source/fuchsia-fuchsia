@@ -36,8 +36,8 @@ class CodecAdapterFfmpegDecoder : public CodecAdapterSW<AvCodecContext::AVFrameP
   static void FfmpegFreeBufferCallback(void* ctx, uint8_t* base);
 
   // Allocates buffer for a frame for ffmpeg.
-  int GetBuffer(const AvCodecContext::FrameBufferRequest& decoded_output_info,
-                AVCodecContext* avcodec_context, AVFrame* frame, int flags) __TA_EXCLUDES(lock_);
+  int GetBuffer(const AvCodecContext::FrameBufferRequest& decoded_output_info, AVFrame* frame,
+                int flags) __TA_EXCLUDES(lock_);
 
   // Decodes frames until the decoder is empty.
   void DecodeFrames();

@@ -30,9 +30,8 @@ class AvCodecContext {
     size_t buffer_bytes_needed;
   };
 
-  using GetBufferCallback =
-      ::fit::function<int(const FrameBufferRequest& frame_buffer_request,
-                          AVCodecContext* avcodec_context, AVFrame* frame, int flags)>;
+  using GetBufferCallback = ::fit::function<int(const FrameBufferRequest& frame_buffer_request,
+                                                AVFrame* frame, int flags)>;
 
   using AVFramePtr = ::std::unique_ptr<AVFrame, fit::function<void(AVFrame*)>>;
 
@@ -78,9 +77,9 @@ class AvCodecContext {
   static AVPixelFormat GetFormatCallback(AVCodecContext* avcodec_context,
                                          const AVPixelFormat* pix_fmts);
 
-  static int GetBufferCallbackRouter(AVCodecContext* avcodec_context, AVFrame* frame, int flag);
+  static int GetBufferCallbackRouter(AVCodecContext* avcodec_context, AVFrame* frame, int flags);
 
-  int GetBufferHandler(AVCodecContext* avcodec_context, AVFrame* frame, int flag);
+  int GetBufferHandler(AVFrame* frame, int flags);
 
   // Takes ownership of ffmpeg's AVCodecContext type (note uppercase V).
   AvCodecContext(
