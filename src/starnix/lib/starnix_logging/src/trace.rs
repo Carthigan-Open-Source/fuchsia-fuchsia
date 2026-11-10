@@ -9,6 +9,9 @@ pub const CATEGORY_STARNIX: &'static str = "starnix";
 // (`sys_*` events).
 pub const CATEGORY_STARNIX_SYSCALLS: &'static str = "starnix:syscalls";
 
+// The trace category used for storage-backed filesystem syscall durations (`sys_*` events).
+pub const CATEGORY_STARNIX_SYSCALLS_FS: &'static str = "starnix:syscalls:fs";
+
 // The trace category used for memory manager related traces.
 pub const CATEGORY_STARNIX_MM: &'static str = "starnix:mm";
 

@@ -47,6 +47,10 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         "remotevol".into()
     }
 
+    fn is_storage_backed(&self) -> bool {
+        true
+    }
+
     fn uses_external_node_ids(&self) -> bool {
         self.remotefs.uses_external_node_ids()
     }

@@ -11,7 +11,7 @@ use crate::mm::{
 };
 use crate::security;
 use crate::syscalls::time::TimeSpecPtr;
-use crate::task::{CurrentTask, ProcessEntryRef};
+use crate::task::{CurrentTask, ProcessEntryRef, confirm_fs_syscall_trace_if};
 use crate::time::TargetTime;
 use crate::time::utc::estimate_boot_deadline_from_utc;
 use crate::vfs::buffers::{OutputBuffer, UserBuffersInputBuffer, UserBuffersOutputBuffer};
@@ -122,7 +122,13 @@ pub fn do_mmap(
         return error!(EINVAL);
     }
 
-    let file = if flags & MAP_ANONYMOUS != 0 { None } else { Some(current_task.get_file(fd)?) };
+    let file = if flags & MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        let file = current_task.get_file(fd)?;
+        confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
+        Some(file)
+    };
 
     // With `READ_IMPLIES_EXEC`, `PROT_READ` implies `PROT_EXEC` (see personality(2)). Files that
     // cannot be executed (e.g. on a `noexec` mount), or whose `mmap()` can't map them executable

@@ -1325,6 +1325,10 @@ impl FileSystemOps for OverlayFs {
         "overlay".into()
     }
 
+    fn is_storage_backed(&self) -> bool {
+        self.stack.lower_fs.is_storage_backed() || self.stack.upper_fs.is_storage_backed()
+    }
+
     fn rename(
         &self,
         _fs: &FileSystem,

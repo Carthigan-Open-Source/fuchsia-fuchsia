@@ -46,6 +46,10 @@ impl FileSystemOps for ExtFilesystem {
         "ext4".into()
     }
 
+    fn is_storage_backed(&self) -> bool {
+        true
+    }
+
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
         Ok(default_statfs(EXT4_SUPER_MAGIC))
     }

@@ -17,7 +17,7 @@ use crate::task::loader::{
 use crate::task::{
     CurrentTaskCredentialsWriteGuard, ExitStatus, PageFaultExceptionReport, RobustListHeadPtr,
     RunState, SeccompFilter, SeccompFilterContainer, SeccompState, SeccompStateValue, Task,
-    TaskFlags, TaskRunningState, ThreadState, Waiter,
+    TaskFlags, TaskRunningState, ThreadState, Waiter, confirm_fs_syscall_trace_if,
 };
 use crate::vfs::{
     AccessCheck, CreationStatus, DirEntry, DirectoryMode, FdFlags, FdNumber, FdTable, FileHandle,
@@ -725,10 +725,15 @@ impl CurrentTask {
         };
 
         if !path.is_empty() {
-            if !dir.entry.node.is_dir() {
-                return error!(ENOTDIR);
+            let result = if !dir.entry.node.is_dir() {
+                error!(ENOTDIR)
+            } else {
+                dir.check_access(self, AccessCheck::for_internal(Access::EXEC))
+            };
+            if let Err(e) = result {
+                confirm_fs_syscall_trace_if(|| dir.entry.node.fs().is_storage_backed());
+                return Err(e);
             }
-            dir.check_access(self, AccessCheck::for_internal(Access::EXEC))?;
         }
         Ok((dir, path.into()))
     }
@@ -786,6 +791,7 @@ impl CurrentTask {
             LookupContext::new(if nofollow { SymlinkMode::NoFollow } else { SymlinkMode::Follow });
         context.update_for_path(path);
         let name = self.lookup_path(&mut context, dir, path)?;
+        confirm_fs_syscall_trace_if(|| name.entry.node.fs().is_storage_backed());
 
         // From <https://man7.org/linux/man-pages/man2/execveat.2.html>:
         //
@@ -847,23 +853,33 @@ impl CurrentTask {
             // When creating, look up and create the child in a single step under the parent's
             // children lock, like Linux's lookup_open(). A separate lookup first would just be
             // repeated under the lock, which costs an extra round trip on remote filesystems.
-            let (child, status) = parent.open_create_node(
+            match parent.open_create_node(
                 self,
                 basename,
                 mode.with_type(FileMode::IFREG),
                 DeviceId::NONE,
-            )?;
-            if status == CreationStatus::Created {
-                return Ok((child, true));
+            ) {
+                Ok((child, CreationStatus::Created)) => {
+                    confirm_fs_syscall_trace_if(|| child.entry.node.fs().is_storage_backed());
+                    return Ok((child, true));
+                }
+                Ok((child, CreationStatus::Existed)) => {
+                    // The child already exists. Resolve the node that was found rather than looking it
+                    // up again, which would revalidate it a second time. O_EXCL is only checked below,
+                    // after mounts have been entered, so that RESOLVE_NO_XDEV takes precedence over
+                    // EEXIST, as in Linux.
+                    parent.resolve_child(self, &mut child_context, child)
+                }
+                Err(e) => Err(e),
             }
-            // The child already exists. Resolve the node that was found rather than looking it
-            // up again, which would revalidate it a second time. O_EXCL is only checked below,
-            // after mounts have been entered, so that RESOLVE_NO_XDEV takes precedence over
-            // EEXIST, as in Linux.
-            parent.resolve_child(self, &mut child_context, child)
         } else {
             parent.lookup_child(self, &mut child_context, basename)
         };
+
+        match &child {
+            Ok(name) => confirm_fs_syscall_trace_if(|| name.entry.node.fs().is_storage_backed()),
+            Err(_) => confirm_fs_syscall_trace_if(|| parent.entry.node.fs().is_storage_backed()),
+        }
 
         match child {
             Ok(name) => {
@@ -898,6 +914,9 @@ impl CurrentTask {
                             self.resolve_open_path(context, &dir, path.as_ref(), mode, flags)
                         }
                         ResolvedSymlink::Node(target) => {
+                            confirm_fs_syscall_trace_if(|| {
+                                target.entry.node.fs().is_storage_backed()
+                            });
                             if target.entry.node.is_lnk() {
                                 return error!(ELOOP);
                             }

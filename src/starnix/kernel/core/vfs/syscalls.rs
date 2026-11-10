@@ -5,7 +5,10 @@
 use crate::mm::{IOVecPtr, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::syscalls::time::{ITimerSpecPtr, TimeSpecPtr, TimeValPtr};
-use crate::task::{CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter};
+use crate::task::{
+    CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace,
+    confirm_fs_syscall_trace_if,
+};
 use crate::time::{Timeline, TimerWakeup};
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
@@ -203,6 +206,7 @@ pub fn sys_read(
     length: usize,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.read(
         current_task,
         &mut UserBuffersOutputBuffer::unified_new_at(current_task, address, length)?,
@@ -217,6 +221,7 @@ pub fn sys_write(
     length: usize,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.write(
         current_task,
         &mut UserBuffersInputBuffer::unified_new_at(current_task, address, length)?,
@@ -268,6 +273,7 @@ pub fn sys_lseek(
     whence: u32,
 ) -> Result<off_t, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.seek(current_task, SeekTarget::from_raw(whence, offset)?)
 }
 
@@ -415,6 +421,7 @@ pub fn sys_pread64(
     offset: off_t,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let offset = offset.try_into().map_err(|_| errno!(EINVAL))?;
     file.read_at(
         current_task,
@@ -431,6 +438,7 @@ pub fn sys_pwrite64(
     offset: off_t,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let offset = offset.try_into().map_err(|_| errno!(EINVAL))?;
     file.write_at(
         current_task,
@@ -454,6 +462,7 @@ fn do_readv(
         track_stub!(TODO("https://fxbug.dev/322875072"), "preadv2 flags", flags);
     }
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let iovec = current_task.read_iovec(iovec_addr, iovec_count)?;
     let mut data = UserBuffersOutputBuffer::unified_new(current_task, iovec)?;
     if let Some(offset) = offset {
@@ -511,6 +520,7 @@ fn do_writev(
     }
 
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let iovec = current_task.read_iovec(iovec_addr, iovec_count)?;
     let mut data = UserBuffersInputBuffer::unified_new(current_task, iovec)?;
     let res = if let Some(offset) = offset {
@@ -574,6 +584,7 @@ pub fn fstatfs<T32: IntoBytes + Immutable + TryFrom<uapi::statfs>>(
     //
     // See https://man7.org/linux/man-pages/man2/open.2.html
     let file = current_task.get_file_allowing_opath(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let mut stat = file.fs.statfs(current_task)?;
     stat.f_flags |= file.name.mount.flags().bits() as i64;
     current_task.write_multi_arch_object(user_buf, stat)?;
@@ -652,6 +663,7 @@ where
     }
     let mut context = LookupContext::default();
     let (parent, basename) = current_task.lookup_parent_at(&mut context, dir_fd, path.as_ref())?;
+    confirm_fs_syscall_trace_if(|| parent.entry.node.fs().is_storage_backed());
     callback(context, parent, basename)
 }
 
@@ -746,6 +758,7 @@ pub fn lookup_at(
         if options.allow_empty_path {
             let (node, _) =
                 current_task.resolve_dir_fd(dir_fd, path.as_ref(), ResolveFlags::empty())?;
+            confirm_fs_syscall_trace_if(|| node.entry.node.fs().is_storage_backed());
             return Ok(node);
         }
         return error!(ENOENT);
@@ -772,7 +785,12 @@ pub fn lookup_at(
     };
     let mut child_context = parent_context.with(symlink_mode, directory_mode);
 
-    parent.lookup_child(current_task, &mut child_context, basename)
+    let child = parent.lookup_child(current_task, &mut child_context, basename);
+    match &child {
+        Ok(node) => confirm_fs_syscall_trace_if(|| node.entry.node.fs().is_storage_backed()),
+        Err(_) => confirm_fs_syscall_trace_if(|| parent.entry.node.fs().is_storage_backed()),
+    }
+    child
 }
 
 fn do_openat(
@@ -920,6 +938,7 @@ pub fn sys_getdents64(
     user_capacity: usize,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let mut offset = file.offset.copy();
     let mut sink = DirentSink64::new(current_task, &mut *offset, user_buffer, user_capacity);
     let result = file.readdir(current_task, &mut sink);
@@ -947,6 +966,7 @@ pub fn sys_fchdir(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno>
     //
     // See https://man7.org/linux/man-pages/man2/open.2.html
     let file = current_task.get_file_allowing_opath(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     if !file.name.entry.node.is_dir() {
         return error!(ENOTDIR);
     }
@@ -964,6 +984,7 @@ pub fn sys_fstat(
     //
     // See https://man7.org/linux/man-pages/man2/open.2.html
     let file = current_task.get_file_allowing_opath(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let result = file.node().stat(current_task)?;
     current_task.write_object(buffer, &result)?;
     Ok(())
@@ -1104,6 +1125,7 @@ pub fn sys_truncate(
 pub fn sys_ftruncate(current_task: &CurrentTask, fd: FdNumber, length: off_t) -> Result<(), Errno> {
     let length = length.try_into().map_err(|_| errno!(EINVAL))?;
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.ftruncate(current_task, length)?;
     Ok(())
 }
@@ -1114,14 +1136,9 @@ pub fn sys_mkdirat(
     user_path: UserCString,
     mode: FileMode,
 ) -> Result<(), Errno> {
-    let path = current_task.read_path(user_path)?;
-
-    if path.is_empty() {
-        return error!(ENOENT);
-    }
-    let (parent, basename) =
-        current_task.lookup_parent_at(&mut LookupContext::default(), dir_fd, path.as_ref())?;
-    parent.create_node(current_task, basename, mode.with_type(FileMode::IFDIR), DeviceId::NONE)?;
+    lookup_parent_at(current_task, dir_fd, user_path, |_, parent, basename| {
+        parent.create_node(current_task, basename, mode.with_type(FileMode::IFDIR), DeviceId::NONE)
+    })?;
     Ok(())
 }
 
@@ -1252,6 +1269,7 @@ pub fn sys_fchmod(current_task: &CurrentTask, fd: FdNumber, mode: FileMode) -> R
     // Remove the filetype from the mode.
     let mode = mode & FileMode::PERMISSIONS;
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.name.entry.node.chmod(current_task, &file.name.mount, mode)?;
     file.name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
     Ok(())
@@ -1282,6 +1300,7 @@ pub fn sys_fchown(
     group: u32,
 ) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.name.entry.node.chown(
         current_task,
         &file.name.mount,
@@ -1365,6 +1384,7 @@ pub fn sys_fgetxattr(
     size: usize,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     do_getxattr(current_task, &file.name, name_addr, value_addr, size)
 }
 
@@ -1411,6 +1431,7 @@ pub fn sys_fsetxattr(
     flags: u32,
 ) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     do_setxattr(current_task, &file.name, name_addr, value_addr, size, flags)
 }
 
@@ -1475,6 +1496,7 @@ pub fn sys_fremovexattr(
     name_addr: UserCString,
 ) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     do_removexattr(current_task, &file.name, name_addr)
 }
 
@@ -1544,6 +1566,7 @@ pub fn sys_flistxattr(
     size: usize,
 ) -> Result<usize, Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     do_listxattr(current_task, &file.name, list_addr, size)
 }
 
@@ -1554,6 +1577,7 @@ pub fn sys_getcwd(
 ) -> Result<usize, Errno> {
     let root = current_task.fs().root();
     let cwd = current_task.fs().cwd();
+    confirm_fs_syscall_trace_if(|| cwd.entry.node.fs().is_storage_backed());
     let mut user_cwd = match cwd.path_from_root(Some(&root)) {
         PathWithReachability::Reachable(path) => path,
         PathWithReachability::Unreachable(mut path) => {
@@ -1625,6 +1649,7 @@ pub fn sys_ioctl(
         }
         _ => {
             let file = current_task.get_file(fd)?;
+            confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
             file.ioctl(current_task, request, arg)
         }
     }
@@ -1911,6 +1936,7 @@ fn do_mount_create(
     };
 
     let fs = current_task.create_filesystem(fs_type.as_ref(), options)?;
+    confirm_fs_syscall_trace_if(|| fs.is_storage_backed());
 
     security::sb_kern_mount(current_task, &fs)?;
     target.mount(WhatToMount::Fs(fs), flags.mountpoint_flags())
@@ -2867,26 +2893,31 @@ pub fn sys_ppoll(
 
 pub fn sys_flock(current_task: &CurrentTask, fd: FdNumber, operation: u32) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let operation = FlockOperation::from_flags(operation)?;
     file.flock(current_task, operation)
 }
 
 pub fn sys_sync(current_task: &CurrentTask) -> Result<(), Errno> {
+    confirm_fs_syscall_trace();
     current_task.kernel().mounts.sync_all(current_task)
 }
 
 pub fn sys_syncfs(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.fs.sync(current_task)
 }
 
 pub fn sys_fsync(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.sync(current_task)
 }
 
 pub fn sys_fdatasync(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     file.data_sync(current_task)
 }
 
@@ -2905,6 +2936,7 @@ pub fn sys_sync_file_range(
     }
 
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
 
     if offset < 0 || length < 0 {
         return error!(EINVAL);
@@ -2962,6 +2994,7 @@ pub fn sys_fadvise64(
     }
 
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     // fadvise does not work on pipes.
     if file.downcast_file::<PipeFileObject>().is_some() {
         return error!(ESPIPE);
@@ -2983,6 +3016,7 @@ pub fn sys_fallocate(
     len: off_t,
 ) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
 
     // Offset must not be less than 0.
     // Length must not be less than or equal to 0.
@@ -3058,7 +3092,9 @@ pub fn sys_utimensat(
         if flags != 0 {
             return error!(EINVAL);
         }
-        current_task.get_file(dir_fd)?.name.to_passive()
+        let file = current_task.get_file(dir_fd)?;
+        confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
+        file.name.to_passive()
     } else {
         let lookup_flags = LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?;
         lookup_at(current_task, dir_fd, user_path, lookup_flags)?
@@ -3124,6 +3160,7 @@ pub fn sys_readahead(
     length: usize,
 ) -> Result<(), Errno> {
     let file = current_task.get_file(fd)?;
+    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     // Allow only non-negative values of `offset`. Some versions of Linux allow it to be negative,
     // but GVisor tests require `readahead()` to fail in this case.
     let offset: usize = offset.try_into().map_err(|_| errno!(EINVAL))?;
@@ -3240,7 +3277,7 @@ pub fn sys_io_destroy(current_task: &CurrentTask, ctx_id: aio_context_t) -> Resu
 #[cfg(target_arch = "aarch64")]
 mod arch32 {
     use crate::mm::MemoryAccessorExt;
-    use crate::task::CurrentTask;
+    use crate::task::{CurrentTask, confirm_fs_syscall_trace_if};
     use crate::vfs::syscalls::{
         LookupFlags, OpenFlags, lookup_at, sys_dup3, sys_faccessat, sys_fallocate, sys_lseek,
         sys_mkdirat, sys_openat, sys_readlinkat, sys_unlinkat,
@@ -3296,6 +3333,7 @@ mod arch32 {
         arch32_stat_buf: UserRef<uapi::arch32::stat64>,
     ) -> Result<(), Errno> {
         let file = current_task.get_file_allowing_opath(fd)?;
+        confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
         stat64(current_task, file.node(), arch32_stat_buf)
     }
 

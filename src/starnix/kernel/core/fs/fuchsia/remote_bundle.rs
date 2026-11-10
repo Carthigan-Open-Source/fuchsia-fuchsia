@@ -167,6 +167,9 @@ impl FileSystemOps for RemoteBundle {
     fn name(&self) -> &'static FsStr {
         "remote_bundle".into()
     }
+    fn is_storage_backed(&self) -> bool {
+        true
+    }
     fn reconfigure(
         &self,
         fs: &FileSystem,

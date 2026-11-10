@@ -503,6 +503,10 @@ impl FileSystem {
         self.ops.name()
     }
 
+    pub fn is_storage_backed(&self) -> bool {
+        self.ops.is_storage_backed()
+    }
+
     /// Returns the filesystem-specific mount options for display in /proc/mounts and
     /// /proc/[pid]/mountinfo, each preceded by a comma: the LSM options followed by the remaining
     /// mount parameters.
@@ -612,6 +616,13 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     }
 
     fn name(&self) -> &'static FsStr;
+
+    /// Returns whether this filesystem is backed by storage (such as `ext4`) as opposed to an
+    /// in-memory or pseudo filesystem (such as `tmpfs` or `procfs`). Used to filter
+    /// `starnix:syscalls:fs` syscall tracing.
+    fn is_storage_backed(&self) -> bool {
+        false
+    }
 
     /// Whether this file system uses external node IDs.
     ///

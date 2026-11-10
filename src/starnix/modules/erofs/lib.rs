@@ -79,6 +79,10 @@ impl FileSystemOps for ErofsFileSystem {
         "erofs".into()
     }
 
+    fn is_storage_backed(&self) -> bool {
+        true
+    }
+
     fn uses_external_node_ids(&self) -> bool {
         true
     }

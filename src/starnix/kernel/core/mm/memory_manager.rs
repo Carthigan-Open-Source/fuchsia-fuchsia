@@ -16,6 +16,7 @@ use crate::security;
 use crate::signals::{SignalDetail, SignalInfo};
 use crate::task::{
     CurrentTask, ExceptionResult, Kernel, PageFaultExceptionReport, Task, TaskContainer,
+    confirm_fs_syscall_trace_if,
 };
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
@@ -5314,8 +5315,9 @@ impl MemoryManager {
                     return error!(EBUSY);
                 }
 
-                if flags.contains(MsyncFlags::SYNC) {
-                    if let MappingNameRef::File(file_mapping) = mapping.name() {
+                if let MappingNameRef::File(file_mapping) = mapping.name() {
+                    confirm_fs_syscall_trace_if(|| file_mapping.node().fs().is_storage_backed());
+                    if flags.contains(MsyncFlags::SYNC) {
                         nodes.push(file_mapping.node().clone());
                     }
                 }

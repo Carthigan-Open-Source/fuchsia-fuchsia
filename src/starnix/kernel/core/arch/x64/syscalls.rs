@@ -207,7 +207,8 @@ pub fn sys_getdents(
     user_buffer: UserAddress,
     user_capacity: usize,
 ) -> Result<usize, Errno> {
-    let file = current_task.files().get(fd)?;
+    let file = current_task.get_file(fd)?;
+    crate::task::confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let mut offset = file.offset.copy();
     let mut sink = DirentSink32::new(current_task, &mut *offset, user_buffer, user_capacity);
     let result = file.readdir(current_task, &mut sink);

@@ -335,6 +335,9 @@ impl FileSystemOps for FuseFs {
     fn name(&self) -> &'static FsStr {
         "fuse".into()
     }
+    fn is_storage_backed(&self) -> bool {
+        true
+    }
     fn unmount(&self) {
         self.connection.lock().disconnect();
     }

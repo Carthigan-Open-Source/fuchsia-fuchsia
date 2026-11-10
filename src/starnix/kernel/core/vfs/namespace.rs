@@ -5,7 +5,7 @@
 use crate::security;
 use crate::task::{
     CurrentTask, EventHandler, Kernel, MountsWriteToken, TaskContainer, WaitCanceler, Waiter,
-    register_delayed_call,
+    confirm_fs_syscall_trace_if, register_delayed_call,
 };
 use crate::time::utc;
 use crate::vfs::fs_args::MountParams;
@@ -1774,6 +1774,7 @@ impl NamespaceNode {
             if !node.entry.node.is_lnk() || context.symlink_mode == SymlinkMode::NoFollow {
                 break;
             }
+            confirm_fs_syscall_trace_if(|| node.entry.node.fs().is_storage_backed());
             node = match node.resolve_symlink(current_task, context)? {
                 ResolvedSymlink::Path(link_directory, link_target) => {
                     current_task.lookup_path(context, link_directory, link_target.as_ref())?
@@ -1828,7 +1829,9 @@ impl NamespaceNode {
             }
         }
 
-        let mut current_namespace_node = self.clone();
+        let mut current_namespace_node = scopeguard::guard(self.clone(), |node| {
+            confirm_fs_syscall_trace_if(|| node.entry.node.fs().is_storage_backed());
+        });
 
         while basenames.len() > 0 {
             if !current_namespace_node.entry.node.is_dir() {
@@ -1853,7 +1856,7 @@ impl NamespaceNode {
                     ResolveBase::None => current_task.fs().root(),
                     ResolveBase::Beneath(node) => {
                         // Do not allow traversal out of the 'node'.
-                        if current_namespace_node == *node {
+                        if *current_namespace_node == *node {
                             return error!(EXDEV);
                         }
                         current_task.fs().root()
@@ -1862,9 +1865,10 @@ impl NamespaceNode {
                 };
 
                 // Make sure this can't escape a chroot.
-                if current_namespace_node != root {
-                    current_namespace_node =
-                        current_namespace_node.parent().unwrap_or(current_namespace_node)
+                if *current_namespace_node != root {
+                    if let Some(parent) = current_namespace_node.parent() {
+                        *current_namespace_node = parent;
+                    }
                 }
                 if context.resolve_flags.contains(ResolveFlags::NO_XDEV)
                     && current_namespace_node.mount != self.mount
@@ -1890,7 +1894,7 @@ impl NamespaceNode {
                         basename,
                     )?,
                 );
-                current_namespace_node =
+                *current_namespace_node =
                     current_namespace_node.resolve_child(current_task, context, child)?;
                 basenames = &basenames[1..];
                 continue;
@@ -1911,15 +1915,15 @@ impl NamespaceNode {
             for entry in precomputed_entries {
                 basenames = &basenames[1..];
                 let child = current_namespace_node.with_new_entry(entry?);
-                current_namespace_node =
+                *current_namespace_node =
                     current_namespace_node.resolve_child(current_task, context, child.clone())?;
-                if current_namespace_node != child {
+                if *current_namespace_node != child {
                     break;
                 }
             }
         }
 
-        Ok(current_namespace_node)
+        Ok(scopeguard::ScopeGuard::into_inner(current_namespace_node))
     }
 
     /// Traverse up a child-to-parent link in the namespace.
