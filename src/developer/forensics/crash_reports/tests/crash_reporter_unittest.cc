@@ -83,7 +83,6 @@ constexpr CrashServer::UploadStatus kUploadTimeout = CrashServer::UploadStatus::
 
 constexpr char kProgramName[] = "crashing_program";
 
-constexpr char kBuildVersion[] = "some-version";
 constexpr char kBuildPlatformVersion[] = "some-platform-version";
 constexpr char kBuildProductVersion[] = "some-product-version";
 const std::string kProductVersion =
@@ -104,7 +103,6 @@ constexpr size_t kDailyPerProductQuota = 100u;
 constexpr zx::duration kResetOffset = zx::min(20);
 
 const std::map<std::string, std::string> kFeedbackAnnotations = {
-    {feedback::kBuildVersionKey, kBuildVersion},
     {feedback::kBuildBoardKey, kBuildBoard},
     {feedback::kBuildPlatformVersionKey, kBuildPlatformVersion},
     {feedback::kBuildProductVersionKey, kBuildProductVersion},
@@ -187,7 +185,6 @@ class CrashReporterTest : public UnitTestFixture {
     annotation_manager_ = std::make_unique<feedback::AnnotationManager>(
         dispatcher(),
         std::set<std::string>{
-            feedback::kBuildVersionKey,
             feedback::kBuildBoardKey,
             feedback::kBuildPlatformVersionKey,
             feedback::kBuildProductVersionKey,
@@ -197,7 +194,6 @@ class CrashReporterTest : public UnitTestFixture {
             feedback::kSystemUpdateChannelCurrentKey,
         },
         feedback::Annotations{
-            {feedback::kBuildVersionKey, ErrorOrString(kBuildVersion)},
             {feedback::kBuildBoardKey, ErrorOrString(kBuildBoard)},
             {feedback::kBuildPlatformVersionKey, ErrorOrString(kBuildPlatformVersion)},
             {feedback::kBuildProductVersionKey, ErrorOrString(kBuildProductVersion)},
@@ -280,7 +276,6 @@ class CrashReporterTest : public UnitTestFixture {
         {feedback::kOSNameKey, "Fuchsia"},
         {feedback::kOSVersionKey, kBuildPlatformVersion},
         {feedback::kOSChannelKey, kDefaultChannel},
-        {feedback::kBuildVersionKey, kBuildVersion},
         {feedback::kBuildBoardKey, kBuildBoard},
         {feedback::kBuildPlatformVersionKey, kBuildPlatformVersion},
         {feedback::kBuildProductVersionKey, kBuildProductVersion},

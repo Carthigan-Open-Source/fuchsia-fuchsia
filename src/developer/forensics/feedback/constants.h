@@ -60,7 +60,6 @@ constexpr zx::duration kOOMCrashReportingDelay = zx::sec(90);
 // Crash reporting
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-const char kBuildVersionPath[] = "/config/build-info/version";
 const char kBuildPlatformVersionPath[] = "/config/build-info/platform_version";
 const char kBuildProductVersionPath[] = "/config/build-info/product_version";
 const char kBuildBoardPath[] = "/config/build-info/board";
@@ -100,8 +99,6 @@ constexpr char kCurrentBootIdPath[] = "/data/boot_id.txt";
 constexpr char kPreviousSystemTimePath[] = "/tmp/system_time.json";
 constexpr char kCurrentSystemTimePath[] = "/cache/system_time.json";
 constexpr char kBootIdTimelinePath[] = "/data/boot_id_timeline.txt";
-constexpr char kPreviousBuildVersionPath[] = "/tmp/build_version.txt";
-constexpr char kCurrentBuildVersionPath[] = "/data/build_version.txt";
 constexpr char kPreviousBuildPlatformVersionPath[] = "/tmp/build_platform_version.txt";
 constexpr char kCurrentBuildPlatformVersionPath[] = "/data/build_platform_version.txt";
 constexpr char kPreviousBuildProductVersionPath[] = "/tmp/build_product_version.txt";

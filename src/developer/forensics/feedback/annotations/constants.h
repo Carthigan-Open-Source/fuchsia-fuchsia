@@ -17,8 +17,6 @@ namespace forensics::feedback {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 constexpr const char kBuildBoardKey[] = "build.board";
 constexpr const char kBuildCompilationModeKey[] = "build.compilation-mode";
-constexpr const char kBuildVersionKey[] = "build.version";
-constexpr const char kBuildVersionPreviousBootKey[] = "build.version.previous-boot";
 constexpr const char kBuildPlatformVersionKey[] = "build.platform.version";
 constexpr const char kBuildPlatformVersionPreviousBootKey[] =
     "build.platform.version.previous-boot";
