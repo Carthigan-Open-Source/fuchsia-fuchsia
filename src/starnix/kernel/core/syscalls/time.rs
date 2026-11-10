@@ -25,6 +25,7 @@ use starnix_uapi::{
     CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, MAX_CLOCKS, TIMER_ABSTIME, errno,
     error, from_status_like_fdio, pid_t, timespec, timezone, tms, uapi,
 };
+use std::sync::Arc;
 use zx::{
     Task as _, {self as zx},
 };
@@ -386,6 +387,10 @@ fn get_dynamic_clock(current_task: &CurrentTask, which_clock: i32) -> Result<i64
 
     if is_thread_clock(which_clock) {
         let task = target_pid.get_task().map_err(|_| errno!(EINVAL))?;
+        // Like Linux, a thread CPU clock may only refer to a thread in the caller's thread group.
+        if !Arc::ptr_eq(task.thread_group(), current_task.thread_group()) {
+            return error!(EINVAL);
+        }
         get_thread_cpu_time(&task)
     } else {
         let tg = target_pid.get_thread_group().map_err(|_| errno!(EINVAL))?;
@@ -600,7 +605,6 @@ mod test {
     use fuchsia_runtime::{UtcDuration, UtcTimeline};
     use starnix_uapi::signals;
     use starnix_uapi::user_address::UserAddress;
-    use std::sync::Arc;
     use test_util::{assert_geq, assert_leq};
     use zx::{BootTimeline, Clock, ClockUpdate};
 

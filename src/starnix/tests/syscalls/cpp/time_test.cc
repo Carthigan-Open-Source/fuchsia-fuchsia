@@ -4,9 +4,29 @@
 
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <future>
+#include <thread>
 
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+namespace {
+
+// Returns the ID of the CPU-time clock of the thread with the given `tid`, encoded like Linux's
+// `MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)`.
+clockid_t ThreadCpuClock(pid_t tid) {
+  constexpr clockid_t kCpuClockPerThreadMask = 4;
+  constexpr clockid_t kCpuClockSched = 2;
+  return static_cast<clockid_t>(~static_cast<unsigned>(tid) << 3) | kCpuClockPerThreadMask |
+         kCpuClockSched;
+}
+
+pid_t GetTid() { return static_cast<pid_t>(syscall(SYS_gettid)); }
+
+}  // namespace
 
 TEST(TimeTest, ClockGetResMonotonic) {
   clockid_t clockid = CLOCK_MONOTONIC;
@@ -32,6 +52,48 @@ TEST(TimeTest, ClockGetResSyscallFail) {
   struct timespec tp;
   tp.tv_nsec = 0;
   ASSERT_THAT(clock_getres(clockid, &tp), SyscallFails());
+}
+
+// A thread CPU clock may refer to any thread in the caller's thread group.
+TEST(TimeTest, ThreadCpuClockInThreadGroupIsValid) {
+  struct timespec tp;
+  EXPECT_THAT(clock_gettime(ThreadCpuClock(GetTid()), &tp), SyscallSucceeds());
+  EXPECT_THAT(clock_getres(ThreadCpuClock(GetTid()), &tp), SyscallSucceeds());
+
+  // Retrieve both futures before starting the sibling so that no member function of either promise
+  // is called concurrently from both threads.
+  std::promise<pid_t> sibling_tid_promise;
+  std::future<pid_t> sibling_tid_future = sibling_tid_promise.get_future();
+  std::promise<void> sibling_exit_promise;
+  std::future<void> sibling_exit_future = sibling_exit_promise.get_future();
+  std::thread sibling([&] {
+    sibling_tid_promise.set_value(GetTid());
+    sibling_exit_future.wait();
+  });
+  pid_t sibling_tid = sibling_tid_future.get();
+
+  EXPECT_THAT(clock_gettime(ThreadCpuClock(sibling_tid), &tp), SyscallSucceeds());
+  EXPECT_THAT(clock_getres(ThreadCpuClock(sibling_tid), &tp), SyscallSucceeds());
+
+  sibling_exit_promise.set_value();
+  sibling.join();
+}
+
+// A thread CPU clock may not refer to a thread outside the caller's thread group.
+TEST(TimeTest, ThreadCpuClockOutsideThreadGroupIsInvalid) {
+  test_helper::Rendezvous exit_child = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.OnlyWaitForForkedChildren();
+  pid_t child_pid = helper.RunInForkedProcess([&] { exit_child.holder.hold(); });
+
+  struct timespec tp;
+  EXPECT_THAT(clock_gettime(ThreadCpuClock(child_pid), &tp), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(clock_getres(ThreadCpuClock(child_pid), &tp), SyscallFailsWithErrno(EINVAL));
+
+  exit_child.poker.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 // TODO(https://fxbug.dev/350763590) remove no_sanitize attribute and diagnostic suppression
