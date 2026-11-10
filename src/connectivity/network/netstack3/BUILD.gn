@@ -42,6 +42,7 @@ common_deps = [
   "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
   "//sdk/fidl/fuchsia.posix.socket.packet:fuchsia.posix.socket.packet_rust",
   "//sdk/fidl/fuchsia.posix.socket.raw:fuchsia.posix.socket.raw_rust",
+  "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
   "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
   "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
   "//sdk/rust/zx",

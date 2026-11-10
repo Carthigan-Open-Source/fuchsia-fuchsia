@@ -267,7 +267,7 @@ mod ctx {
             let (multicast_admin_workers, multicast_admin_sinks) =
                 multicast_admin::new_workers_and_sinks();
             let (ndp_watcher_worker, ndp_watcher_sink, ndp_ra_sink) = ndp_watcher::Worker::new();
-            let (power_worker, power_sink) = PowerWorker::new();
+            let (power_worker, power_sink) = PowerWorker::new(config.suspend_enabled);
             let destruction_dispatcher = SocketDestructionDispatcher::default();
 
             let ctx = Ctx::new(

@@ -29,7 +29,7 @@ use thiserror::Error;
 
 use fidl_fuchsia_net_interfaces as fnet_interfaces;
 
-use crate::bindings::power::TransmitSuspensionHandler;
+use crate::bindings::power::{PowerDependencyToken, TransmitSuspensionHandler};
 use crate::bindings::routes::interface_local::LocalRouteTables;
 use crate::bindings::stats_sampler::InterfaceStatusSampler;
 use crate::bindings::sync::CoreRwLock;
@@ -389,6 +389,7 @@ pub(crate) struct TxTask {
     device_id: DeviceId<BindingsCtx>,
     watcher: NeedsDataWatcher,
     task_state: TxTaskState,
+    power_dependency_token: Option<PowerDependencyToken>,
 }
 
 impl TxTask {
@@ -397,13 +398,14 @@ impl TxTask {
         device_id: DeviceId<BindingsCtx>,
         watcher: NeedsDataWatcher,
         task_state: TxTaskState,
+        power_dependency_token: Option<PowerDependencyToken>,
     ) -> Self {
-        Self { ctx, device_id, watcher, task_state }
+        Self { ctx, device_id, watcher, task_state, power_dependency_token }
     }
 
     pub(crate) async fn run(self) -> Result<!, TxTaskError> {
-        let Self { ctx, device_id, watcher, task_state } = self;
-        tx_task(ctx, device_id, watcher, task_state).await
+        let Self { ctx, device_id, watcher, task_state, power_dependency_token } = self;
+        tx_task(ctx, device_id, watcher, task_state, power_dependency_token).await
     }
 }
 
@@ -558,9 +560,11 @@ pub(crate) async fn tx_task(
     device_id: DeviceId<BindingsCtx>,
     mut watcher: NeedsDataWatcher,
     mut task_state: TxTaskState,
+    power_dependency_token: Option<PowerDependencyToken>,
 ) -> Result<!, TxTaskError> {
     let mut yield_fut = futures::future::OptionFuture::default();
-    let mut suspension_handler = TransmitSuspensionHandler::new(&ctx, device_id.downgrade()).await;
+    let mut suspension_handler =
+        TransmitSuspensionHandler::new(&ctx, device_id.downgrade(), power_dependency_token).await;
 
     // This control loop selects an action which may be:
     //   - suspension:

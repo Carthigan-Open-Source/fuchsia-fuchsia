@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::pin::pin;
 
 use fidl::endpoints::{ControlHandle as _, Responder as _};
+use fidl_fuchsia_power_broker as fbroker;
 use fidl_fuchsia_power_system as fpower_system;
 use futures::channel::mpsc;
 use futures::future::{Future, OptionFuture};
@@ -19,7 +20,7 @@ use thiserror::Error;
 
 use element::InternalLessor;
 use suspension_block::{SuspensionBlock, SuspensionBlockControl};
-pub(crate) use transmit_suspension_handler::TransmitSuspensionHandler;
+pub(crate) use transmit_suspension_handler::{PowerDependencyToken, TransmitSuspensionHandler};
 
 use crate::bindings::BindingsCtx;
 use crate::bindings::power::element::InternalLease;
@@ -32,12 +33,26 @@ pub(crate) struct PowerWorker {
 }
 
 impl PowerWorker {
-    pub(crate) fn new() -> (Self, PowerWorkerSink) {
+    pub(crate) fn new(suspend_enabled: bool) -> (Self, PowerWorkerSink) {
         let (work_sink, work_stream) = mpsc::unbounded();
         let suspension_control = SuspensionBlockControl::new();
         let suspension_block = suspension_control.issuer();
+        let topology = if suspend_enabled {
+            match fuchsia_component::client::connect_to_protocol::<fbroker::TopologyMarker>() {
+                Ok(proxy) => Some(proxy),
+                Err(e) => {
+                    error!(
+                        "failed to connect to power broker topology, \
+                        proceeding without driver power leases: {e:#}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let this = Self { work_stream, suspension_control };
-        (this, PowerWorkerSink { work_sink, suspension_block })
+        (this, PowerWorkerSink { work_sink, suspension_block, topology })
     }
 
     pub(crate) async fn run(self, suspend_enabled: bool, wake_groups: WakeGroups<BindingsCtx>) {
@@ -310,6 +325,9 @@ impl SuspensionState {
 pub(crate) struct PowerWorkerSink {
     work_sink: mpsc::UnboundedSender<SinkWork>,
     suspension_block: SuspensionBlock,
+    /// Shared `fuchsia.power.broker.Topology` connection; `None` if suspension
+    /// is disabled or connecting failed.
+    topology: Option<fbroker::TopologyProxy>,
 }
 
 impl PowerWorkerSink {
@@ -403,7 +421,7 @@ mod tests {
 
     impl FakeDeps {
         fn new(wake_groups: WakeGroups<BindingsCtx>) -> (Self, PowerWorkerSink, fasync::Task<()>) {
-            let (worker, sink) = PowerWorker::new();
+            let (worker, sink) = PowerWorker::new(false);
             let (proxy, stream) =
                 fidl::endpoints::create_proxy_and_stream::<fpower_system::SuspendBlockerMarker>();
             let (suspend_blocker_sink, suspend_blocker_stream) = mpsc::unbounded();
