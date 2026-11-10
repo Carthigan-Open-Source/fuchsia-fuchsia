@@ -8,9 +8,7 @@
 #include <inttypes.h>
 #include <lib/ddk/debug.h>
 #include <lib/pci/constants.h>
-#include <lib/pci/pciroot.h>
 #include <lib/pci/pio.h>
-#include <lib/pci/root_host.h>
 #include <lib/zx/resource.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,13 +18,14 @@
 #include <zircon/types.h>
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include <acpica/acpi.h>
 #include <acpica/actypes.h>
 #include <acpica/acuuid.h>
 #include <bits/limits.h>
 #include <fbl/string_buffer.h>
-#include <region-alloc/region-alloc.h>
 
 #include "src/devices/board/lib/acpi/acpi.h"
 #include "src/devices/board/lib/acpi/manager.h"
@@ -34,12 +33,8 @@
 #include "src/devices/board/lib/acpi/resources.h"
 #include "third_party/acpica/src/source/include/actypes.h"
 
-// This file contains the implementation for the code supporting the in-progress userland
-// pci bus driver.
-std::unique_ptr<PciRootHost> RootHost = {};
-
 struct ResourceContext {
-  zx_handle_t pci_handle;
+  acpi::PciRootWindows* windows;
   bool device_is_root_bridge;
   bool add_pass;
 };
@@ -128,18 +123,10 @@ static acpi::status<> resource_report_callback(ACPI_RESOURCE* res, ResourceConte
     return acpi::ok();
   }
 
-  // Add/Subtract the [base, len] region we found through ACPI to the allocators
+  // Add/Subtract the [base, len] region we found through ACPI to the windows
   // that PCI can use to allocate BARs.
-  RegionAllocator* alloc;
-  if (is_mmio) {
-    if (base + len < UINT32_MAX) {
-      alloc = &RootHost->Mmio32();
-    } else {
-      alloc = &RootHost->Mmio64();
-    }
-  } else {
-    alloc = &RootHost->Io();
-  }
+  const acpi::PciRootWindows::Space space =
+      is_mmio ? acpi::PciRootWindows::Space::kMemory : acpi::PciRootWindows::Space::kIo;
 
   zxlogf(DEBUG, "ACPI range modification: %sing %s %016lx %016lx", add_range ? "add" : "subtract",
          is_mmio ? "MMIO" : "PIO", base, len);
@@ -147,10 +134,9 @@ static acpi::status<> resource_report_callback(ACPI_RESOURCE* res, ResourceConte
   // resources in the first search, so we allow Incomplete ranges in both add
   // and subtract passes.
   if (add_range) {
-    status = alloc->AddRegion({.base = base, .size = len}, RegionAllocator::AllowOverlap::Yes);
+    status = ctx->windows->AddWindow(space, base, len);
   } else {
-    status =
-        alloc->SubtractRegion({.base = base, .size = len}, RegionAllocator::AllowIncomplete::Yes);
+    status = ctx->windows->SubtractWindow(space, base, len);
   }
 
   if (status != ZX_OK) {
@@ -189,34 +175,25 @@ static acpi::status<> walk_devices_callback(ACPI_HANDLE object, ResourceContext*
   return status;
 }
 
-/* @brief Report current resources to the kernel PCI driver
- *
- * Walks the ACPI namespace and use the reported current resources to inform
-   the kernel PCI interface about what memory it shouldn't use.
- *
- * @param mmio_resource_handle The handle to pass to the kernel when talking
- * to the PCI driver.
- *
- * @return ZX_OK on success
- */
-zx_status_t scan_acpi_tree_for_resources(acpi::Acpi* acpi, zx_handle_t mmio_resource_handle) {
+// Fills |windows| with the address space the PCI root |root| produces, minus anything consumed
+// by other devices in the platform.
+static zx_status_t scan_acpi_tree_for_resources(acpi::Acpi* acpi, ACPI_HANDLE root,
+                                                acpi::PciRootWindows* windows) {
   // First we search for resources to add, then we subtract out things that
   // are being consumed elsewhere.  This forces an ordering on the
   // operations so that it should be consistent, and should protect against
   // inconistencies in the _CRS methods.
 
-  // Walk the device tree and add to the PCIe IO ranges any resources
-  // "produced" by the PCI root in the ACPI namespace.
+  // Add the ranges this root "produces" in its own _CRS.
   ResourceContext ctx = {
-      .pci_handle = mmio_resource_handle,
-      .device_is_root_bridge = false,
+      .windows = windows,
+      .device_is_root_bridge = true,
       .add_pass = true,
   };
-  acpi::status<> status =
-      acpi->GetDevices(nullptr, [acpi, ctx = &ctx](ACPI_HANDLE device, uint32_t) {
-        return walk_devices_callback(device, ctx, acpi);
-      });
-  if (status.is_error()) {
+  acpi::status<> status = acpi->WalkResources(root, "_CRS", [ctx = &ctx](ACPI_RESOURCE* rsrc) {
+    return resource_report_callback(rsrc, ctx);
+  });
+  if (status.is_error() && status.error_value() != AE_NOT_FOUND) {
     return ZX_ERR_INTERNAL;
   }
 
@@ -232,42 +209,31 @@ zx_status_t scan_acpi_tree_for_resources(acpi::Acpi* acpi, zx_handle_t mmio_reso
   return ZX_OK;
 }
 
-// Reads the MCFG table from ACPI and caches it for later calls
-// to pci_ger_segment_mcfg_alloc()
-static zx_status_t read_mcfg_table(std::vector<McfgAllocation>* mcfg_table) {
-  // Systems will have an MCFG table unless they only support legacy PCI.
+// Looks up the MCFG allocation entry for |segment_group|, if the platform has an MCFG table.
+static std::optional<ACPI_MCFG_ALLOCATION> read_mcfg_allocation(uint16_t segment_group) {
   ACPI_TABLE_HEADER* raw_table = nullptr;
   ACPI_STATUS status = AcpiGetTable(const_cast<char*>(ACPI_SIG_MCFG), 1, &raw_table);
   if (status != AE_OK) {
-    zxlogf(DEBUG, "no MCFG table found.");
-    return ZX_ERR_NOT_FOUND;
+    zxlogf(DEBUG, "no MCFG table found: %d", status);
+    return std::nullopt;
   }
 
-  // The MCFG table contains a variable number of Extended Config tables
-  // hanging off of the end.  Typically there will be one, but more
-  // complicated systems may have multiple per PCI Host Bridge. The length in
-  // the header is the overall size, so that is used to calculate how many
-  // ECAMs are included.
   auto* mcfg = reinterpret_cast<ACPI_TABLE_MCFG*>(raw_table);
   uintptr_t table_start = reinterpret_cast<uintptr_t>(mcfg) + sizeof(ACPI_TABLE_MCFG);
   uintptr_t table_end = reinterpret_cast<uintptr_t>(mcfg) + mcfg->Header.Length;
-  size_t table_bytes = table_end - table_start;
-  if (table_bytes % sizeof(McfgAllocation)) {
-    zxlogf(ERROR, "MCFG table has invalid size %zu", table_bytes);
-    return ZX_ERR_INTERNAL;
+  if (table_end < table_start || (table_end - table_start) % sizeof(ACPI_MCFG_ALLOCATION) != 0) {
+    zxlogf(ERROR, "MCFG table has invalid size %u", mcfg->Header.Length);
+    return std::nullopt;
   }
 
-  // Each allocation corresponds to a particular PCI Segment Group. We'll
-  // store them so that the protocol can return them for bus driver instances
-  // later.
-  for (unsigned i = 0; i < table_bytes / sizeof(acpi_mcfg_allocation); i++) {
-    auto entry = &(reinterpret_cast<acpi_mcfg_allocation*>(table_start))[i];
-    zxlogf(DEBUG, "MCFG allocation %u (Addr = %#llx, Segment = %u, Start = %u, End = %u)", i,
-           entry->Address, entry->PciSegment, entry->StartBusNumber, entry->EndBusNumber);
-    mcfg_table->push_back(
-        {entry->Address, entry->PciSegment, entry->StartBusNumber, entry->EndBusNumber});
+  const size_t count = (table_end - table_start) / sizeof(ACPI_MCFG_ALLOCATION);
+  const auto* entries = reinterpret_cast<const ACPI_MCFG_ALLOCATION*>(table_start);
+  for (size_t i = 0; i < count; i++) {
+    if (entries[i].PciSegment == segment_group) {
+      return entries[i];
+    }
   }
-  return ZX_OK;
+  return std::nullopt;
 }
 
 static void pci_init_interrupts(zx_device_t* parent, acpi::Acpi* acpi, ACPI_HANDLE object,
@@ -333,38 +299,31 @@ static zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* ac
   }
 
   // If an MCFG is found for the given segment group this root has then we'll
-  // cache it for later pciroot operations and use its information to populate
-  // any fields missing via _BBN / _SEG.
-  McfgAllocation mcfg_alloc;
-  zx_status_t status = RootHost->GetSegmentMcfgAllocation(info->segment_group, &mcfg_alloc);
-  if (status == ZX_OK) {
+  // use its information to populate any fields missing via _BBN / _SEG.
+  // Per the PCI Firmware spec v3 table 4-3 note 1, a given segment group will
+  // contain only a single MCFG allocation entry.
+  std::optional<ACPI_MCFG_ALLOCATION> mcfg = read_mcfg_allocation(info->segment_group);
+  if (mcfg.has_value()) {
     // Print a warning if _BBN and MCFG bus numbers don't match. We'll use the
     // MCFG first if we have one, but a mismatch likely represents an error in
     // an ACPI table.
-    if (found_bbn && mcfg_alloc.start_bus_number != info->start_bus_num) {
+    if (found_bbn && mcfg->StartBusNumber != info->start_bus_num) {
       zxlogf(WARNING, "conflicting base bus num for '%s', _BBN reports %u and MCFG reports %u",
-             info->name, info->start_bus_num, mcfg_alloc.start_bus_number);
-    }
-
-    // Same situation with Segment Group as with bus number above.
-    if (info->segment_group != 0 && info->segment_group != mcfg_alloc.pci_segment) {
-      zxlogf(WARNING, "conflicting segment group for '%s', _BBN reports %u and MCFG reports %u",
-             info->name, info->segment_group, mcfg_alloc.pci_segment);
+             info->name, info->start_bus_num, mcfg->StartBusNumber);
     }
 
     // Since we have an ecam its metadata will replace anything defined in the ACPI tables.
-    info->segment_group = mcfg_alloc.pci_segment;
-    info->start_bus_num = mcfg_alloc.start_bus_number;
-    info->end_bus_num = mcfg_alloc.end_bus_number;
+    info->start_bus_num = mcfg->StartBusNumber;
+    info->end_bus_num = mcfg->EndBusNumber;
 
     // The bus driver needs a VMO representing the entire ecam region so it can map it in.
     // The range from start_bus_num to end_bus_num is inclusive.
     size_t ecam_size = (info->end_bus_num - info->start_bus_num + 1) * pci::kEcamBytesPerBus;
-    zx_paddr_t vmo_base = mcfg_alloc.address + (info->start_bus_num * pci::kEcamBytesPerBus);
+    zx_paddr_t vmo_base = mcfg->Address + (info->start_bus_num * pci::kEcamBytesPerBus);
     const size_t vmo_size = fbl::round_up<size_t>(ecam_size, zx_system_get_page_size());
     zx::vmo ecam;
-    status = zx::vmo::create_physical(*zx::unowned_resource(get_mmio_resource(parent)), vmo_base,
-                                      vmo_size, &ecam);
+    zx_status_t status = zx::vmo::create_physical(*zx::unowned_resource(get_mmio_resource(parent)),
+                                                  vmo_base, vmo_size, &ecam);
     if (status != ZX_OK) {
       zxlogf(ERROR, "couldn't create VMO for ecam, mmio cfg will not work: %s!",
              zx_status_get_string(status));
@@ -378,7 +337,7 @@ static zx_status_t pci_init_segment_and_ecam(zx_device_t* parent, acpi::Acpi* ac
     log.AppendPrintf("%s { acpi_obj(%p), bus range: %u:%u, segment: %u", info->name, object,
                      info->start_bus_num, info->end_bus_num, info->segment_group);
     if (info->ecam) {
-      log.AppendPrintf(", ecam base: %#" PRIxPTR, mcfg_alloc.address);
+      log.AppendPrintf(", ecam base: %#llx", mcfg->Address);
     }
     log.AppendPrintf(" }");
     zxlogf(DEBUG, "%s", log.c_str());
@@ -408,7 +367,18 @@ static zx::result<acpi::PciRootInfo> discover_pci_root(
     });
   }
 
-  zx_status_t status = pci_init_segment_and_ecam(parent, manager->acpi(), object, &info);
+  info.windows =
+      std::make_unique<acpi::PciRootWindows>(zx::unowned_resource(get_mmio_resource(parent)),
+                                             zx::unowned_resource(get_ioport_resource(parent)));
+  info.msi_resource = zx::unowned_resource(get_msi_resource(parent));
+  zx_status_t status = scan_acpi_tree_for_resources(manager->acpi(), object, info.windows.get());
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "Scanning acpi resources for %s failed: %s", info.name,
+           zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  status = pci_init_segment_and_ecam(parent, manager->acpi(), object, &info);
   if (status != ZX_OK) {
     zxlogf(ERROR, "Initializing %s ecam and bus information failed: %s", info.name,
            zx_status_get_string(status));
@@ -419,50 +389,9 @@ static zx::result<acpi::PciRootInfo> discover_pci_root(
   return zx::ok(std::move(info));
 }
 
-// Parse the MCFG table and initialize the window allocators for the RootHost if this is the first
-// root found.
-zx_status_t pci_root_host_init(zx_device_t* parent, acpi::Acpi* acpi) {
-  static bool initialized = false;
-  if (initialized) {
-    return ZX_OK;
-  }
-
-  if (!RootHost) {
-    auto io_type = PCI_ADDRESS_SPACE_IO;
-#ifdef __aarch64__
-    io_type = PCI_ADDRESS_SPACE_MEMORY;
-#endif
-    RootHost =
-        std::make_unique<PciRootHost>(zx::unowned_resource(get_msi_resource(parent)),
-                                      zx::unowned_resource(get_mmio_resource(parent)),
-                                      zx::unowned_resource(get_ioport_resource(parent)), io_type);
-  }
-
-  zx_status_t st = read_mcfg_table(&RootHost->mcfgs());
-  if (st != ZX_OK) {
-    zxlogf(WARNING, "Couldn't read MCFG table, PCI config MMIO will be unavailable: %s",
-           zx_status_get_string(st));
-  }
-
-  st = scan_acpi_tree_for_resources(acpi, get_mmio_resource(parent));
-  if (st != ZX_OK) {
-    zxlogf(ERROR, "Scanning acpi resources failed: %s", zx_status_get_string(st));
-    return st;
-  }
-
-  initialized = true;
-  return ZX_OK;
-}
-
 zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
                      acpi::UniquePtr<ACPI_DEVICE_INFO> info, acpi::Manager* manager,
                      std::vector<ACPI_PCI_ID> acpi_bdfs) {
-  zx_status_t status = pci_root_host_init(parent, manager->acpi());
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Error initializing PCI root host: %s", zx_status_get_string(status));
-    return status;
-  }
-
   zx::result root_info =
       discover_pci_root(parent, manager, object, std::move(info), std::move(acpi_bdfs));
   if (root_info.is_error()) {
@@ -473,7 +402,7 @@ zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
   char name[ZX_DEVICE_NAME_MAX] = {0};
   memcpy(name, root_info->name, sizeof(root_info->name));
 
-  status = AcpiPciroot::Create(&*RootHost, std::move(*root_info), parent, name);
+  zx_status_t status = AcpiPciroot::Create(std::move(*root_info), parent, name);
   if (status != ZX_OK) {
     zxlogf(ERROR, "failed to add pciroot device for '%s': %d", name, status);
   } else {

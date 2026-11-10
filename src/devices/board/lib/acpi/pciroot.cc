@@ -7,9 +7,10 @@
 #include <inttypes.h>
 #include <lib/ddk/debug.h>
 #include <lib/pci/constants.h>
-#include <lib/pci/pciroot.h>
 #include <lib/pci/pio.h>
+#include <lib/zx/msi.h>
 #include <zircon/compiler.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/syscalls/resource.h>
 #include <zircon/types.h>
 
@@ -24,8 +25,8 @@
 #include "src/devices/board/lib/acpi/pci-internal.h"
 #include "src/devices/lib/iommu/iommu.h"
 
-AcpiPciroot::AcpiPciroot(PciRootHost* root_host, acpi::PciRootInfo info, zx_device_t* parent)
-    : AcpiPcirootType(parent), PcirootBase(root_host), info_(std::move(info)) {
+AcpiPciroot::AcpiPciroot(acpi::PciRootInfo info, zx_device_t* parent)
+    : AcpiPcirootType(parent), info_(std::move(info)) {
   banjo_legacy_irqs_.reserve(info_.legacy_irqs.size());
   for (const auto& [vector, interrupt] : info_.legacy_irqs) {
     banjo_legacy_irqs_.push_back({.interrupt = interrupt.get(), .vector = vector});
@@ -106,6 +107,10 @@ bool PioOffsetInRange(uint16_t offset, size_t width) {
 
 }  // namespace
 
+// The bus driver can map the ECAM itself when there is one. Otherwise it has to go through the
+// config accessors below.
+bool AcpiPciroot::PcirootDriverShouldProxyConfig() { return !info_.ecam.has_value(); }
+
 // Config access over PIO only reaches the standard 256 byte configuration header.
 zx_status_t AcpiPciroot::PcirootReadConfig8(const pci_bdf_t* address, uint16_t offset,
                                             uint8_t* value) {
@@ -155,10 +160,48 @@ zx_status_t AcpiPciroot::PcirootWriteConfig32(const pci_bdf_t* address, uint16_t
   return pci_pio_write32(*address, static_cast<uint8_t>(offset), value);
 }
 
-zx_status_t AcpiPciroot::Create(PciRootHost* root_host, acpi::PciRootInfo info, zx_device_t* parent,
-                                const char* name) {
-  auto pciroot = new AcpiPciroot(root_host, std::move(info), parent);
-  return pciroot->DdkAdd(ddk::DeviceAddArgs(name)
-                             .set_proto_id(ZX_PROTOCOL_PCIROOT)
-                             .set_inspect_vmo(pciroot->inspect().DuplicateVmo()));
+zx_status_t AcpiPciroot::PcirootAllocateMsi(uint32_t msi_count, bool can_target_64bit,
+                                            zx::msi* allocation, msi_allocation_info_t* out_info) {
+  zx_status_t status = zx::msi::allocate(*info_.msi_resource, msi_count, allocation);
+  if (status != ZX_OK) {
+    return status;
+  }
+  zx_info_msi_t msi_info;
+  status = allocation->get_info(ZX_INFO_MSI, &msi_info, sizeof(msi_info), nullptr, nullptr);
+  if (status != ZX_OK) {
+    return status;
+  }
+  *out_info = {};
+  out_info->target_addr = msi_info.target_addr;
+  out_info->target_data = msi_info.target_data;
+  out_info->irq_count = msi_info.num_irq;
+  return ZX_OK;
+}
+
+zx_status_t AcpiPciroot::PcirootGetMsiHandle(zx::msi allocation, uint32_t options, uint16_t msi_id,
+                                             zx::vmo cfg_vmo, uint64_t cfg_offset,
+                                             zx::interrupt* out_interrupt) {
+  return zx::msi::create(allocation, options, msi_id, cfg_vmo, cfg_offset, out_interrupt);
+}
+
+zx_status_t AcpiPciroot::PcirootGetAddressSpace(zx_paddr_t in_base, size_t size,
+                                                pci_address_space_t type, bool low,
+                                                uint64_t* out_base, zx::resource* out_resource,
+                                                zx::eventpair* out_token) {
+  const acpi::PciRootWindows::Space space = (type == PCI_ADDRESS_SPACE_IO)
+                                                ? acpi::PciRootWindows::Space::kIo
+                                                : acpi::PciRootWindows::Space::kMemory;
+  zx::result allocation = info_.windows->Allocate(space, in_base, size, low);
+  if (allocation.is_error()) {
+    return allocation.status_value();
+  }
+  *out_base = allocation->base;
+  *out_resource = std::move(allocation->resource);
+  *out_token = std::move(allocation->token);
+  return ZX_OK;
+}
+
+zx_status_t AcpiPciroot::Create(acpi::PciRootInfo info, zx_device_t* parent, const char* name) {
+  auto pciroot = new AcpiPciroot(std::move(info), parent);
+  return pciroot->DdkAdd(ddk::DeviceAddArgs(name).set_proto_id(ZX_PROTOCOL_PCIROOT));
 }

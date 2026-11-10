@@ -10,7 +10,6 @@
 #include <fuchsia/hardware/pciroot/cpp/banjo.h>
 #include <lib/ddk/device.h>
 #include <lib/ddk/driver.h>
-#include <lib/pci/pciroot.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/vmo.h>
@@ -18,6 +17,7 @@
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
 
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +27,7 @@
 #include <ddktl/device.h>
 
 #include "src/devices/board/lib/acpi/acpi.h"
+#include "src/devices/board/lib/acpi/pci-root-windows.h"
 #include "src/devices/board/lib/acpi/pci.h"
 
 // A structure derived from ACPI _PRTs that represents a zx::interrupt to create and
@@ -58,28 +59,35 @@ struct PciRootInfo {
   std::vector<zx::resource> irq_resources;
   std::vector<fuchsia_hardware_pci_root::wire::IrqRoutingEntry> routing;
   std::vector<fuchsia_hardware_pci::wire::Bdf> acpi_bdfs;
+  // The address space this root produces, and the allocations made from it.
+  std::unique_ptr<acpi::PciRootWindows> windows;
+  zx::unowned_resource msi_resource;
 };
 
 }  // namespace acpi
 
 class AcpiPciroot;
 using AcpiPcirootType = ddk::Device<AcpiPciroot, ddk::GetProtocolable>;
-class AcpiPciroot : ddk::PcirootProtocol<AcpiPciroot>, public AcpiPcirootType, public PcirootBase {
+class AcpiPciroot : ddk::PcirootProtocol<AcpiPciroot>, public AcpiPcirootType {
  public:
-  static zx_status_t Create(PciRootHost* root_host, acpi::PciRootInfo info, zx_device_t* parent,
-                            const char* name);
-  using PcirootBase::PcirootAllocateMsi;
-  using PcirootBase::PcirootDriverShouldProxyConfig;
-  using PcirootBase::PcirootGetAddressSpace;
-  using PcirootBase::PcirootGetMsiHandle;
+  static zx_status_t Create(acpi::PciRootInfo info, zx_device_t* parent, const char* name);
   zx_status_t PcirootGetBti(uint32_t bdf, uint32_t index, zx::bti* bti);
   zx_status_t PcirootGetPciPlatformInfo(pci_platform_info_t* info);
-  zx_status_t PcirootReadConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t* value) final;
-  zx_status_t PcirootReadConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t* value) final;
-  zx_status_t PcirootReadConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t* value) final;
-  zx_status_t PcirootWriteConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t value) final;
-  zx_status_t PcirootWriteConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t value) final;
-  zx_status_t PcirootWriteConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t value) final;
+  bool PcirootDriverShouldProxyConfig();
+  zx_status_t PcirootReadConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t* value);
+  zx_status_t PcirootReadConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t* value);
+  zx_status_t PcirootReadConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t* value);
+  zx_status_t PcirootWriteConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t value);
+  zx_status_t PcirootWriteConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t value);
+  zx_status_t PcirootWriteConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t value);
+  zx_status_t PcirootAllocateMsi(uint32_t msi_count, bool can_target_64bit, zx::msi* allocation,
+                                 msi_allocation_info_t* out_info);
+  zx_status_t PcirootGetMsiHandle(zx::msi allocation, uint32_t options, uint16_t msi_id,
+                                  zx::vmo cfg_vmo, uint64_t cfg_offset,
+                                  zx::interrupt* out_interrupt);
+  zx_status_t PcirootGetAddressSpace(zx_paddr_t in_base, size_t size, pci_address_space_t type,
+                                     bool low, uint64_t* out_base, zx::resource* out_resource,
+                                     zx::eventpair* out_token);
 
   void DdkRelease() { delete this; }
   zx_status_t DdkGetProtocol(uint32_t proto_id, void* out) {
@@ -94,7 +102,7 @@ class AcpiPciroot : ddk::PcirootProtocol<AcpiPciroot>, public AcpiPcirootType, p
   }
 
  private:
-  AcpiPciroot(PciRootHost* root_host, acpi::PciRootInfo info, zx_device_t* parent);
+  AcpiPciroot(acpi::PciRootInfo info, zx_device_t* parent);
   virtual ~AcpiPciroot() = default;
 
   acpi::PciRootInfo info_;
