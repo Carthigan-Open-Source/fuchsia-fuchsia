@@ -1605,8 +1605,7 @@ TEST_F(ProcfsTest, ProcSysKernelTaintedWriteRequiresSysAdmin) {
 class ProcSelfFdTest : public ProcTestBase {
  protected:
   std::string read_fd_link(int fd) {
-    constexpr char kProcSelfFdFormat[] = "/proc/self/fd/%d";
-    std::string path = fxl::StringPrintf(kProcSelfFdFormat, fd);
+    std::string path = fxl::StringPrintf(kProcSelfFdPath, fd);
 
     std::string links_to(PATH_MAX, 0);
     ssize_t result = SAFE_SYSCALL(readlink(path.c_str(), links_to.data(), links_to.capacity()));
@@ -1814,6 +1813,159 @@ TEST_F(ProcSelfFdTest, PerfEventFdName) {
 
   EXPECT_EQ(read_fd_link(perf_event_fd.get()), "anon_inode:[perf_event]");
 }
+
+struct ProcSelfFdEntryParam {
+  const char* name;
+  // The task directory that holds `fd` and `fdinfo`.
+  const char* task_dir;
+};
+
+// Tests for the fd/<N> and fdinfo/<N> entries of the calling task, reached through /proc/self
+// (thread group) or /proc/thread-self (which resolves to /proc/<pid>/task/<tid>).
+//
+// Each test looks an entry up before it changes the descriptor, so that the later lookup finds an
+// entry that already exists rather than a new one.
+class ProcSelfFdEntryTest : public ProcTestBase,
+                            public ::testing::WithParamInterface<ProcSelfFdEntryParam> {
+ protected:
+  static std::string fd_path(int fd) {
+    return fxl::StringPrintf("%s/fd/%d", GetParam().task_dir, fd);
+  }
+
+  static std::string fdinfo_path(int fd) {
+    return fxl::StringPrintf("%s/fdinfo/%d", GetParam().task_dir, fd);
+  }
+
+  static std::string read_fd_entry_link(int fd) {
+    std::string links_to(PATH_MAX, 0);
+    ssize_t result = readlink(fd_path(fd).c_str(), links_to.data(), links_to.size());
+    if (result < 0) {
+      return fxl::StringPrintf("readlink() failed: %s", strerror(errno));
+    }
+    links_to.resize(result);
+    return links_to;
+  }
+
+  // Returns the `flags:` field of fdinfo/<N>, without masking.
+  static std::optional<int> read_fdinfo_flags(int fd) {
+    std::string contents;
+    if (!files::ReadFileToString(fdinfo_path(fd), &contents)) {
+      return std::nullopt;
+    }
+    std::istringstream stream(contents);
+    std::string line;
+    while (std::getline(stream, line)) {
+      unsigned int flags = 0;
+      if (sscanf(line.c_str(), "flags:\t%o", &flags) == 1) {
+        return static_cast<int>(flags);
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Checks that fd/<N> and fdinfo/<N> describe a descriptor for `target` opened with `open_flags`.
+  static void ExpectFdEntriesMatch(int fd, const std::string& target, int open_flags,
+                                   mode_t expected_mode) {
+    struct stat st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, fd_path(fd).c_str(), &st, AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_mode, expected_mode);
+    EXPECT_EQ(read_fd_entry_link(fd), target);
+
+    std::optional<int> flags = read_fdinfo_flags(fd);
+    ASSERT_TRUE(flags.has_value());
+    EXPECT_EQ(*flags & O_ACCMODE, open_flags & O_ACCMODE);
+    EXPECT_EQ(*flags & O_PATH, open_flags & O_PATH);
+  }
+};
+
+// Validate that fd/<N> and fdinfo/<N> report the new mode, target and flags each time dup2()
+// replaces the descriptor in slot N. Each step re-reads entries that the previous step read.
+TEST_P(ProcSelfFdEntryTest, UpdatedAfterDup2) {
+  test_helper::ScopedTempFD file_a;
+  test_helper::ScopedTempFD file_b;
+  ASSERT_TRUE(file_a);
+  ASSERT_TRUE(file_b);
+
+  fbl::unique_fd slot_fd(open(file_a.name().c_str(), O_RDONLY));
+  ASSERT_TRUE(slot_fd.is_valid()) << strerror(errno);
+  {
+    SCOPED_TRACE("before dup2()");
+    ExpectFdEntriesMatch(slot_fd.get(), file_a.name(), O_RDONLY, S_IFLNK | 0500);
+  }
+
+  const struct {
+    std::string target;
+    int open_flags;
+    mode_t expected_mode;
+  } steps[] = {
+      {.target = file_b.name(), .open_flags = O_WRONLY, .expected_mode = S_IFLNK | 0300},
+      {.target = file_b.name(), .open_flags = O_RDWR, .expected_mode = S_IFLNK | 0700},
+      {.target = file_a.name(), .open_flags = O_PATH, .expected_mode = S_IFLNK | 0000},
+  };
+  for (const auto& [target, open_flags, expected_mode] : steps) {
+    SCOPED_TRACE(fxl::StringPrintf("dup2() of open_flags=0%o", open_flags));
+    fbl::unique_fd new_fd(open(target.c_str(), open_flags));
+    ASSERT_TRUE(new_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(dup2(new_fd.get(), slot_fd.get()), SyscallSucceeds());
+    ExpectFdEntriesMatch(slot_fd.get(), target, open_flags, expected_mode);
+  }
+}
+
+// Validate that fd/<N> and fdinfo/<N> are gone once N is closed.
+TEST_P(ProcSelfFdEntryTest, RemovedAfterClose) {
+  test_helper::ScopedTempFD file;
+  ASSERT_TRUE(file);
+
+  fbl::unique_fd fd(open(file.name().c_str(), O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  const int raw_fd = fd.get();
+  ASSERT_NO_FATAL_FAILURE(ExpectFdEntriesMatch(raw_fd, file.name(), O_RDONLY, S_IFLNK | 0500));
+
+  ASSERT_THAT(close(fd.release()), SyscallSucceeds());
+
+  struct stat st{};
+  EXPECT_THAT(fstatat(AT_FDCWD, fd_path(raw_fd).c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(ENOENT));
+  char buf[PATH_MAX];
+  EXPECT_THAT(readlink(fd_path(raw_fd).c_str(), buf, sizeof(buf)), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(fbl::unique_fd(open(fdinfo_path(raw_fd).c_str(), O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+// Validate that fd/<N> and fdinfo/<N> describe the new descriptor after N is closed and reused.
+// Unlike RemovedAfterClose, nothing looks N up between close() and the reopen.
+TEST_P(ProcSelfFdEntryTest, UpdatedAfterSlotReuse) {
+  test_helper::ScopedTempFD file_a;
+  test_helper::ScopedTempFD file_b;
+  ASSERT_TRUE(file_a);
+  ASSERT_TRUE(file_b);
+
+  fbl::unique_fd slot_fd(open(file_a.name().c_str(), O_RDONLY));
+  ASSERT_TRUE(slot_fd.is_valid()) << strerror(errno);
+  const int raw_slot_fd = slot_fd.get();
+  {
+    SCOPED_TRACE("before close()");
+    ExpectFdEntriesMatch(raw_slot_fd, file_a.name(), O_RDONLY, S_IFLNK | 0500);
+  }
+
+  ASSERT_THAT(close(slot_fd.release()), SyscallSucceeds());
+
+  // open() returns the lowest free descriptor, which is the slot we just closed.
+  slot_fd.reset(open(file_b.name().c_str(), O_RDWR));
+  ASSERT_TRUE(slot_fd.is_valid()) << strerror(errno);
+  ASSERT_EQ(slot_fd.get(), raw_slot_fd);
+  {
+    SCOPED_TRACE("after reopen");
+    ExpectFdEntriesMatch(raw_slot_fd, file_b.name(), O_RDWR, S_IFLNK | 0700);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProcSelfFdEntryTest, ProcSelfFdEntryTest,
+    ::testing::Values(ProcSelfFdEntryParam{.name = "Self", .task_dir = "/proc/self"},
+                      ProcSelfFdEntryParam{.name = "ThreadSelf", .task_dir = "/proc/thread-self"}),
+    [](const auto& info) { return info.param.name; });
 
 class ProcMmTest : public ProcTestBase, public ::testing::WithParamInterface<const char*> {};
 
