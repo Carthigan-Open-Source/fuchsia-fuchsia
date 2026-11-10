@@ -16,6 +16,7 @@
 #include <lib/zx/iommu.h>
 #include <lib/zx/pager.h>
 #include <lib/zx/port.h>
+#include <lib/zx/stream.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
@@ -1525,6 +1526,7 @@ class MultiVmoTestInstance : public TestInstance {
     auto rng = RngGen();
 
     zx::pmt pmt;
+    zx::stream stream;
     zx::vmar sub_vmar;
     uintptr_t sub_vmar_addr = 0;
     const size_t sub_vmar_size = kMaxVmoSize * 4;
@@ -1578,7 +1580,7 @@ class MultiVmoTestInstance : public TestInstance {
       // Produce a random offset and size up front since many ops will need it.
       uint64_t op_off, op_size;
       random_off_size(rng, vmo_size, &op_off, &op_size);
-      switch (uniform_rand(171, rng)) {
+      switch (uniform_rand(181, rng)) {
         case 0:  // give up early
           Printf("G");
           return;
@@ -2049,6 +2051,91 @@ class MultiVmoTestInstance : public TestInstance {
           }
           break;
         }
+        case 171 ... 180: {  // zx::stream operations
+          Printf("x");
+          if (!stream.is_valid() || uniform_rand(4, rng) == 0) {
+            static const uint32_t kStreamModes[] = {
+                ZX_STREAM_MODE_READ,
+                ZX_STREAM_MODE_WRITE,
+                ZX_STREAM_MODE_READ | ZX_STREAM_MODE_WRITE,
+                ZX_STREAM_MODE_READ | ZX_STREAM_MODE_WRITE | ZX_STREAM_MODE_APPEND,
+            };
+            const uint32_t stream_options =
+                kStreamModes[uniform_rand(std::size(kStreamModes), rng)];
+            const zx_off_t seek_off = uniform_rand(kMaxVmoSize, rng);
+            zx::stream new_stream;
+            if (zx::stream::create(stream_options, vmo, seek_off, &new_stream) == ZX_OK) {
+              stream = std::move(new_stream);
+            }
+          }
+          if (stream.is_valid()) {
+            const size_t stream_op_size = std::min<uint64_t>(op_size, kMaxVmoSize);
+            const zx_off_t stream_op_off = std::min<uint64_t>(op_off, kMaxVmoSize);
+            std::vector<uint8_t> buffer(std::max<size_t>(1, stream_op_size), 42);
+            const size_t split = uniform_rand(stream_op_size, rng);
+            zx_iovec_t iov[2] = {
+                {.buffer = buffer.data(), .capacity = split},
+                {.buffer = buffer.data() + split, .capacity = stream_op_size - split},
+            };
+            const size_t iov_count = (uniform_rand(2, rng) == 0) ? 1 : 2;
+            size_t actual = 0;
+
+            switch (uniform_rand(6, rng)) {
+              case 0:
+                stream.readv(0, iov, iov_count, &actual);
+                break;
+              case 1:
+                stream.readv_at(0, stream_op_off, iov, iov_count, &actual);
+                break;
+              case 2: {
+                zx_info_stream_t stream_info{};
+                if (stream.get_info(ZX_INFO_STREAM, &stream_info, sizeof(stream_info), nullptr,
+                                    nullptr) == ZX_OK &&
+                    stream_info.seek >= kMaxVmoSize) {
+                  zx_off_t new_seek = 0;
+                  stream.seek(ZX_STREAM_SEEK_ORIGIN_START,
+                              static_cast<int64_t>(uniform_rand(kMaxVmoSize, rng)), &new_seek);
+                }
+                const uint32_t write_opts = (uniform_rand(2, rng) == 0) ? 0 : ZX_STREAM_APPEND;
+                stream.writev(write_opts, iov, iov_count, &actual);
+                break;
+              }
+              case 3:
+                stream.writev_at(0, stream_op_off, iov, iov_count, &actual);
+                break;
+              case 4: {
+                static const zx_stream_seek_origin_t kOrigins[] = {
+                    ZX_STREAM_SEEK_ORIGIN_START,
+                    ZX_STREAM_SEEK_ORIGIN_CURRENT,
+                    ZX_STREAM_SEEK_ORIGIN_END,
+                };
+                const zx_stream_seek_origin_t origin =
+                    kOrigins[uniform_rand(std::size(kOrigins), rng)];
+                int64_t offset = static_cast<int64_t>(uniform_rand(kMaxVmoSize, rng));
+                if (origin != ZX_STREAM_SEEK_ORIGIN_START && uniform_rand(2, rng) == 0) {
+                  offset = -offset;
+                }
+                zx_off_t new_seek = 0;
+                stream.seek(origin, offset, &new_seek);
+                break;
+              }
+              case 5: {
+                stream.set_prop_mode_append(static_cast<uint8_t>(uniform_rand(2, rng)));
+                uint8_t mode_append = 0;
+                stream.get_prop_mode_append(&mode_append);
+                zx_info_stream_t stream_info{};
+                stream.get_info(ZX_INFO_STREAM, &stream_info, sizeof(stream_info), nullptr,
+                                nullptr);
+                break;
+              }
+              default:
+                break;
+            }
+          }
+          break;
+        }
+        default:
+          break;
       }
     }
     if (!shutdown_) {
