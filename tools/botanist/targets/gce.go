@@ -381,6 +381,55 @@ func logErrors(ctx context.Context, functionName string, errs <-chan error) {
 	}
 }
 
+// serialTimeouts returns the effective serial console boot timeout, per-read IO
+// timeout, and retry delay, falling back to connectionTimeout or the package
+// defaults when unset on g.
+func (g *GCE) serialTimeouts() (bootTimeout, readTimeout, retryDelay time.Duration) {
+	bootTimeout = g.serialBootTimeout
+	if bootTimeout <= 0 {
+		if g.connectionTimeout > 0 {
+			bootTimeout = g.connectionTimeout
+		} else {
+			bootTimeout = defaultSerialBootTimeout
+		}
+	}
+	readTimeout = g.serialReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultSerialReadTimeout
+	}
+	retryDelay = g.serialRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultSerialRetryDelay
+	}
+	return bootTimeout, readTimeout, retryDelay
+}
+
+// waitForSerialReady starts the local serial server (if not already started)
+// and waits up to bootTimeout for the GCE serial console to emit a shell
+// cursor ("$ "), returning the connected SerialSocket.
+func (g *GCE) waitForSerialReady(ctx context.Context, bootTimeout, readTimeout, retryDelay time.Duration) (*serial.SerialSocket, error) {
+	if g.serial == nil {
+		return nil, fmt.Errorf("serial is not connected")
+	}
+	if err := g.StartSerialServer(); err != nil {
+		return nil, err
+	}
+
+	logger.Infof(g.loggerCtx, "waiting for GCE serial console to be ready")
+	bootCtx, cancel := context.WithTimeout(ctx, bootTimeout)
+	defer cancel()
+	var socket *serial.SerialSocket
+	bootBackoff := retry.WithMaxDuration(retry.NewConstantBackoff(retryDelay), bootTimeout)
+	if err := retry.Retry(bootCtx, bootBackoff, func() error {
+		var err error
+		socket, err = serial.NewSocketWithIOTimeout(bootCtx, g.SerialSocketPath(), readTimeout, true)
+		return err
+	}, nil); err != nil {
+		return nil, err
+	}
+	return socket, nil
+}
+
 // Provisions an SSH key over the serial connection.
 func (g *GCE) provisionSSHKey(ctx context.Context) error {
 	if g.serial == nil {
@@ -401,31 +450,9 @@ func (g *GCE) provisionSSHKey(ctx context.Context) error {
 	}
 	pubkey = fmt.Sprintf("%s %s", pubkey, g.currentUser)
 
-	bootTimeout := g.serialBootTimeout
-	if bootTimeout <= 0 {
-		if g.connectionTimeout > 0 {
-			bootTimeout = g.connectionTimeout
-		} else {
-			bootTimeout = defaultSerialBootTimeout
-		}
-	}
-	readTimeout := g.serialReadTimeout
-	if readTimeout <= 0 {
-		readTimeout = defaultSerialReadTimeout
-	}
-	retryDelay := g.serialRetryDelay
-	if retryDelay <= 0 {
-		retryDelay = defaultSerialRetryDelay
-	}
-
-	logger.Infof(g.loggerCtx, "waiting for GCE serial console to be ready")
-	var socket *serial.SerialSocket
-	bootBackoff := retry.WithMaxDuration(retry.NewConstantBackoff(retryDelay), bootTimeout)
-	if err := retry.Retry(ctx, bootBackoff, func() error {
-		var err error
-		socket, err = serial.NewSocketWithIOTimeout(ctx, g.SerialSocketPath(), readTimeout, true)
-		return err
-	}, nil); err != nil {
+	bootTimeout, readTimeout, retryDelay := g.serialTimeouts()
+	socket, err := g.waitForSerialReady(ctx, bootTimeout, readTimeout, retryDelay)
+	if err != nil {
 		return err
 	}
 	defer func() {
@@ -649,7 +676,12 @@ func (g *GCE) Start(ctx context.Context, _ []string, _ string, _ bool) error {
 	if g.opts.ExpectsSSH {
 		return g.provisionSSHKey(ctx)
 	}
-	return nil
+	bootTimeout, readTimeout, retryDelay := g.serialTimeouts()
+	socket, err := g.waitForSerialReady(ctx, bootTimeout, readTimeout, retryDelay)
+	if socket != nil {
+		_ = socket.Close()
+	}
+	return err
 }
 
 func (g *GCE) Stop() error {

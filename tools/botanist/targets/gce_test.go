@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
+	"go.fuchsia.dev/fuchsia/tools/lib/serial"
+	serialconstants "go.fuchsia.dev/fuchsia/tools/lib/serial/constants"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -242,6 +244,146 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 	}
 	if !strings.Contains(logStr, "SSH_KEY_PROVISIONED_2") {
 		t.Errorf("serial_log.txt missing retry provisioning marker SSH_KEY_PROVISIONED_2; got:\n%s", logStr)
+	}
+}
+
+func TestGCEStartBringupWaitsForSerialReady(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	targetOutR, targetOutW := io.Pipe()
+	hostInR, hostInW := io.Pipe()
+	fakeSerial := &fakePipeSerial{
+		r:  targetOutR,
+		w:  hostInW,
+		in: targetOutW,
+	}
+
+	// Simulate Gigaboot loading zircon_a for longer than serialReadTimeout
+	// before the serial shell cursor ("$ ") appears. Keep targetOutW open
+	// until hostInR closes on g.Stop() so serial.Server does not exit early.
+	go func() {
+		defer targetOutW.Close()
+		_, _ = io.WriteString(targetOutW, "zircon_boot: ABR: loading kernel from zircon_a...\n")
+		time.Sleep(250 * time.Millisecond)
+		_, _ = io.WriteString(targetOutW, "[00001.234] Console.shell: enabled\n$ ")
+		_, _ = io.Copy(io.Discard, hostInR)
+	}()
+
+	cfg := GCEConfig{
+		InstanceName: "fuchsia-gce-bringup-node",
+		Zone:         "us-east1-b",
+		CloudProject: "fuchsia-infra",
+	}
+	opts := Options{
+		ExpectsSSH: false,
+	}
+	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", nil, fakeSerial)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g := &GCE{
+		genericFuchsiaTarget: base,
+		config:               cfg,
+		currentUser:          "swarming",
+		loggerCtx:            ctx,
+		opts:                 opts,
+		serial:               fakeSerial,
+		serialBootTimeout:    5 * time.Second,
+		serialReadTimeout:    150 * time.Millisecond,
+		serialRetryDelay:     30 * time.Millisecond,
+	}
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	if err := g.Start(ctx, nil, "", false); err != nil {
+		t.Fatalf("g.Start() failed for bringup target: %s", err)
+	}
+
+	// Verify that a subsequent serial socket connection (as opened by
+	// testrunner's NewFuchsiaSerialTester) immediately sees "$ " from the
+	// serial server's AuxiliaryOutput buffer without waiting again.
+	testerSocket, err := serial.NewSocketWithIOTimeout(ctx, g.SerialSocketPath(), 200*time.Millisecond, true)
+	if err != nil {
+		t.Fatalf("serial.NewSocketWithIOTimeout() after Start() failed: %s", err)
+	}
+	_ = testerSocket.Close()
+}
+
+func TestGCEStartBringupBoundsBootTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	targetOutR, targetOutW := io.Pipe()
+	hostInR, hostInW := io.Pipe()
+	fakeSerial := &fakePipeSerial{
+		r:  targetOutR,
+		w:  hostInW,
+		in: targetOutW,
+	}
+
+	go func() {
+		_, _ = io.Copy(io.Discard, hostInR)
+	}()
+
+	// Trickle boot logs faster than serialReadTimeout without ever printing "$ ",
+	// verifying that serialBootTimeout still bounds the overall wait instead of
+	// stalling on NewSocketWithIOTimeout's internal 45s timeout.
+	go func() {
+		defer targetOutW.Close()
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := io.WriteString(targetOutW, "still booting without cursor...\n"); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	cfg := GCEConfig{
+		InstanceName: "fuchsia-gce-bringup-stalled",
+		Zone:         "us-east1-b",
+		CloudProject: "fuchsia-infra",
+	}
+	opts := Options{
+		ExpectsSSH: false,
+	}
+	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", nil, fakeSerial)
+	if err != nil {
+		t.Fatalf("newGenericFuchsia() failed: %s", err)
+	}
+	g := &GCE{
+		genericFuchsiaTarget: base,
+		config:               cfg,
+		currentUser:          "swarming",
+		loggerCtx:            ctx,
+		opts:                 opts,
+		serial:               fakeSerial,
+		serialBootTimeout:    250 * time.Millisecond,
+		serialReadTimeout:    200 * time.Millisecond,
+		serialRetryDelay:     30 * time.Millisecond,
+	}
+	defer func() {
+		_ = g.Stop()
+	}()
+
+	start := time.Now()
+	err = g.Start(ctx, nil, "", false)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("g.Start() succeeded, want timeout error when serial cursor never appears")
+	}
+	if !strings.Contains(err.Error(), serialconstants.FailedToFindCursorMsg) {
+		t.Errorf("g.Start() error = %q, want substring %q", err.Error(), serialconstants.FailedToFindCursorMsg)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("g.Start() took %s, want bounded by serialBootTimeout (<< 45s)", elapsed)
 	}
 }
 
