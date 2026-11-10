@@ -18,6 +18,7 @@ test_suite(
 test_suite(
     name = "developer_target_tests",
     tests = [
+        "//src/developer/console/test:tests",
         "//src/developer/hw_info:tests",
         "//src/developer/remote-control/identify-host:tests",
     ],
