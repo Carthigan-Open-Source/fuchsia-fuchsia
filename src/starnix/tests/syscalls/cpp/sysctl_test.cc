@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -285,6 +286,66 @@ TEST_F(SysctlTest, Swappiness) {
   EXPECT_TRUE(files::WriteFile(kSwappiness, original)) << strerror(errno);
 }
 
+TEST_F(SysctlTest, NetCoreMemMaxRejectsInvalidAndOutOfRange) {
+  if (!test_helper::HasCapability(CAP_NET_ADMIN)) {
+    GTEST_SKIP() << "Need CAP_NET_ADMIN to run NetCoreMemMaxRejectsInvalidAndOutOfRange";
+  }
+  constexpr const char *kRmemMax = "/proc/sys/net/core/rmem_max";
+  constexpr const char *kWmemMax = "/proc/sys/net/core/wmem_max";
+  constexpr const char *kTcpRmem = "/proc/sys/net/ipv4/tcp_rmem";
+  constexpr const char *kTcpWmem = "/proc/sys/net/ipv4/tcp_wmem";
+
+  std::string orig_rmem;
+  std::string orig_wmem;
+  std::string orig_tcp_rmem;
+  std::string orig_tcp_wmem;
+  ASSERT_TRUE(files::ReadFileToString(kRmemMax, &orig_rmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kWmemMax, &orig_wmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kTcpRmem, &orig_tcp_rmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kTcpWmem, &orig_tcp_wmem)) << strerror(errno);
+  auto restore = fit::defer([&]() {
+    EXPECT_TRUE(files::WriteFile(kRmemMax, orig_rmem)) << strerror(errno);
+    EXPECT_TRUE(files::WriteFile(kWmemMax, orig_wmem)) << strerror(errno);
+    EXPECT_TRUE(files::WriteFile(kTcpRmem, orig_tcp_rmem)) << strerror(errno);
+    EXPECT_TRUE(files::WriteFile(kTcpWmem, orig_tcp_wmem)) << strerror(errno);
+  });
+
+  // Explicitly set TCP buffer ranges so TCP's send `min` is 2048 (below 3000) and `default` is
+  // 264096 regardless of prior test execution order.
+  ASSERT_TRUE(files::WriteFile(kTcpRmem, "256\t264096\t4194304\n")) << strerror(errno);
+  ASSERT_TRUE(files::WriteFile(kTcpWmem, "2048\t264096\t4194304\n")) << strerror(errno);
+
+  std::string expected_rmem;
+  std::string expected_wmem;
+  ASSERT_TRUE(files::ReadFileToString(kRmemMax, &expected_rmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kWmemMax, &expected_wmem)) << strerror(errno);
+
+  for (const char *path : {kRmemMax, kWmemMax}) {
+    for (const char *value : {"-1", "invalid", "0"}) {
+      EXPECT_FALSE(files::WriteFile(path, value)) << path << ": " << value;
+      EXPECT_EQ(errno, EINVAL) << path << ": " << value;
+    }
+  }
+
+  // 100 is below the minimum receive buffer size on both Linux (SOCK_MIN_RCVBUF) and Starnix
+  // (TCP/UDP/ICMP minimum 256).
+  EXPECT_FALSE(files::WriteFile(kRmemMax, "100"));
+  EXPECT_EQ(errno, EINVAL);
+
+  // 3000 is below SOCK_MIN_SNDBUF on Linux and between TCP SNDBUF_MIN (2048) and UDP/ICMP
+  // DEFAULT_DATAGRAM_MIN_SNDBUF (4096) on Starnix; it must be rejected with EINVAL without
+  // partially updating TCP's max send buffer size.
+  EXPECT_FALSE(files::WriteFile(kWmemMax, "3000"));
+  EXPECT_EQ(errno, EINVAL);
+
+  std::string after_rmem;
+  std::string after_wmem;
+  ASSERT_TRUE(files::ReadFileToString(kRmemMax, &after_rmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kWmemMax, &after_wmem)) << strerror(errno);
+  EXPECT_EQ(after_rmem, expected_rmem);
+  EXPECT_EQ(after_wmem, expected_wmem);
+}
+
 struct SysctlTestReadBackParam {
   std::string path;
   const char *value;
@@ -297,7 +358,27 @@ TEST_P(SysctlTestReadBack, ReadBack) {
   if (!test_helper::HasCapability(CAP_NET_ADMIN)) {
     GTEST_SKIP() << "Need CAP_NET_ADMIN to run SysctlTestReadBack";
   }
+  constexpr const char *kTcpRmem = "/proc/sys/net/ipv4/tcp_rmem";
+  constexpr const char *kTcpWmem = "/proc/sys/net/ipv4/tcp_wmem";
   const auto &[path, value] = GetParam();
+
+  std::string orig_value;
+  std::string orig_tcp_rmem;
+  std::string orig_tcp_wmem;
+  ASSERT_TRUE(files::ReadFileToString(path, &orig_value)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kTcpRmem, &orig_tcp_rmem)) << strerror(errno);
+  ASSERT_TRUE(files::ReadFileToString(kTcpWmem, &orig_tcp_wmem)) << strerror(errno);
+  auto restore = fit::defer([&]() {
+    EXPECT_TRUE(files::WriteFile(path, orig_value)) << strerror(errno);
+    EXPECT_TRUE(files::WriteFile(kTcpRmem, orig_tcp_rmem)) << strerror(errno);
+    EXPECT_TRUE(files::WriteFile(kTcpWmem, orig_tcp_wmem)) << strerror(errno);
+  });
+
+  if (path == "/proc/sys/net/core/rmem_max" || path == "/proc/sys/net/core/wmem_max") {
+    ASSERT_TRUE(files::WriteFile(kTcpRmem, "256\t264096\t4194304\n")) << strerror(errno);
+    ASSERT_TRUE(files::WriteFile(kTcpWmem, "2048\t264096\t4194304\n")) << strerror(errno);
+  }
+
   std::string to_write = std::format("{}\n", value);
   ASSERT_TRUE(files::WriteFile(path, to_write)) << strerror(errno);
   std::string to_read;
@@ -321,7 +402,9 @@ INSTANTIATE_TEST_SUITE_P(
         SysctlTestReadBackParam{"/proc/sys/net/ipv6/conf/default/use_tempaddr", "2"},
         SysctlTestReadBackParam{"/proc/sys/net/ipv6/conf/default/accept_ra_defrtr", "0"},
         SysctlTestReadBackParam{"/proc/sys/net/ipv6/conf/default/accept_ra_defrtr", "1"},
+        SysctlTestReadBackParam{"/proc/sys/net/core/rmem_max", "262144"},
         SysctlTestReadBackParam{"/proc/sys/net/core/rmem_max", "6291456"},
+        SysctlTestReadBackParam{"/proc/sys/net/core/wmem_max", "262144"},
         SysctlTestReadBackParam{"/proc/sys/net/core/wmem_max", "6291456"},
         SysctlTestReadBackParam{"/proc/sys/net/ipv4/tcp_rmem", "4096\t87380\t6291456"},
         SysctlTestReadBackParam{"/proc/sys/net/ipv4/tcp_wmem", "4096\t16384\t4194304"}),

@@ -30,6 +30,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{errno, error, uapi};
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 const FILE_MODE: FileMode = mode!(IFREG, 0o644);
 
@@ -1295,111 +1296,158 @@ fn map_update_error(err: fnet_settings::UpdateError) -> Errno {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BufferDirection {
+    Receive,
+    Send,
+}
+
+impl BufferDirection {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Receive => "receive",
+            Self::Send => "send",
+        }
+    }
+
+    fn extract(
+        self,
+        sizes: Option<fnet_settings::SocketBufferSizes>,
+    ) -> Option<fnet_settings::SocketBufferSizeRange> {
+        let sizes = sizes?;
+        match self {
+            Self::Receive => sizes.receive,
+            Self::Send => sizes.send,
+        }
+    }
+
+    fn into_sizes(
+        self,
+        range: fnet_settings::SocketBufferSizeRange,
+    ) -> fnet_settings::SocketBufferSizes {
+        match self {
+            Self::Receive => {
+                fnet_settings::SocketBufferSizes { receive: Some(range), ..Default::default() }
+            }
+            Self::Send => {
+                fnet_settings::SocketBufferSizes { send: Some(range), ..Default::default() }
+            }
+        }
+    }
+}
+
+fn check_fidl<T, E: std::fmt::Debug>(
+    res: Result<T, E>,
+    context: impl std::fmt::Display,
+) -> Result<T, Errno> {
+    res.map_err(|err| {
+        log_error!("failed to {context}: {err:?}");
+        errno!(EIO)
+    })
+}
+
+fn connect_to_protocol<P: fidl::endpoints::DiscoverableProtocolMarker>()
+-> Result<P::SynchronousProxy, Errno> {
+    check_fidl(connect_to_protocol_sync::<P>(), format_args!("connect to {}", P::PROTOCOL_NAME))
+}
+
+fn parse_max_buffer_size(data: &[u8]) -> Result<NonZeroU32, Errno> {
+    std::str::from_utf8(data)
+        .map_err(|_| errno!(EINVAL))?
+        .trim_ascii()
+        .parse::<NonZeroU32>()
+        .map_err(|_| errno!(EINVAL))
+}
+
+fn max_buffer_size_range(
+    current: Option<fnet_settings::SocketBufferSizeRange>,
+    max: NonZeroU32,
+) -> Result<fnet_settings::SocketBufferSizeRange, Errno> {
+    let max = max.get();
+    if let Some(min) = current.as_ref().and_then(|r| r.min) {
+        if max < min {
+            return error!(EINVAL);
+        }
+    }
+    // Netstack3 requires `min <= default <= max` on every `SocketBufferSizeRange` update and
+    // initializes TCP `default` to `ZIRCON_SOCKET_BUFFER_SIZE` (264,096 bytes). When userspace
+    // lowers `rmem_max` or `wmem_max` below the current `default` (for example, Android init
+    // writing 262,144), clamp `default` down to `max` so the update succeeds.
+    let default = current.and_then(|r| r.default).and_then(|d| (d > max).then_some(max));
+    Ok(fnet_settings::SocketBufferSizeRange { max: Some(max), default, ..Default::default() })
+}
+
+fn update_max_buffer_sizes(
+    state: &fnet_settings::StateSynchronousProxy,
+    control: &fnet_settings::ControlSynchronousProxy,
+    dir: BufferDirection,
+    max: NonZeroU32,
+) -> Result<(), Errno> {
+    let tcp = check_fidl(state.get_tcp(zx::MonotonicInstant::INFINITE), "get tcp settings")?;
+    let udp = check_fidl(state.get_udp(zx::MonotonicInstant::INFINITE), "get udp settings")?;
+    let icmp = check_fidl(state.get_icmp(zx::MonotonicInstant::INFINITE), "get icmp settings")?;
+
+    // Validate `max` against all protocols' minimum buffer sizes before applying any updates so a
+    // value between TCP's min (2048) and UDP/ICMP's min (4096) does not partially mutate TCP.
+    let tcp_range = max_buffer_size_range(dir.extract(tcp.buffer_sizes), max)?;
+    let udp_range = max_buffer_size_range(dir.extract(udp.buffer_sizes), max)?;
+    let icmp_range = max_buffer_size_range(dir.extract(icmp.echo_buffer_sizes), max)?;
+
+    let tcp_settings =
+        fnet_settings::Tcp { buffer_sizes: Some(dir.into_sizes(tcp_range)), ..Default::default() };
+    check_fidl(
+        control.update_tcp(&tcp_settings, zx::MonotonicInstant::INFINITE),
+        "update tcp settings",
+    )?
+    .map_err(map_update_error)?;
+
+    let udp_settings =
+        fnet_settings::Udp { buffer_sizes: Some(dir.into_sizes(udp_range)), ..Default::default() };
+    check_fidl(
+        control.update_udp(&udp_settings, zx::MonotonicInstant::INFINITE),
+        "update udp settings",
+    )?
+    .map_err(map_update_error)?;
+
+    let icmp_settings = fnet_settings::Icmp {
+        echo_buffer_sizes: Some(dir.into_sizes(icmp_range)),
+        ..Default::default()
+    };
+    check_fidl(
+        control.update_icmp(&icmp_settings, zx::MonotonicInstant::INFINITE),
+        "update icmp settings",
+    )?
+    .map_err(map_update_error)?;
+
+    Ok(())
+}
+
+fn write_max_buffer_sizes(data: &[u8], dir: BufferDirection) -> Result<(), Errno> {
+    let max = parse_max_buffer_size(data)?;
+    let state = connect_to_protocol::<fnet_settings::StateMarker>()?;
+    let control = connect_to_protocol::<fnet_settings::ControlMarker>()?;
+    update_max_buffer_sizes(&state, &control, dir, max)
+}
+
+fn read_max_buffer_size(dir: BufferDirection) -> Result<Cow<'static, [u8]>, Errno> {
+    let state = connect_to_protocol::<fnet_settings::StateMarker>()?;
+    // Note: The three max values may have changed and not agree with each other.
+    // Currently this is good enough to only get one of the max values.
+    let tcp = check_fidl(state.get_tcp(zx::MonotonicInstant::INFINITE), "get tcp settings")?;
+    let max = dir.extract(tcp.buffer_sizes).and_then(|sizes| sizes.max).ok_or_else(|| {
+        log_error!("tcp settings missing {} buffer sizes", dir.name());
+        errno!(EIO)
+    })?;
+    Ok(format!("{max}\n").into_bytes().into())
+}
+
 impl BytesFileOps for RmemMaxFile {
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let max = std::str::from_utf8(&data)
-            .map_err(|_| errno!(EINVAL))?
-            .trim_ascii()
-            .parse::<u32>()
-            .map_err(|_| errno!(EINVAL))?;
-
-        let control =
-            connect_to_protocol_sync::<fnet_settings::ControlMarker>().map_err(|err| {
-                log_error!(
-                    "failed to connect to {}: {:?}",
-                    fnet_settings::ControlMarker::PROTOCOL_NAME,
-                    err
-                );
-                errno!(EIO)
-            })?;
-
-        let tcp_settings = fnet_settings::Tcp {
-            buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                receive: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_tcp(&tcp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update tcp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        let udp_settings = fnet_settings::Udp {
-            buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                receive: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_udp(&udp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update udp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        let icmp_settings = fnet_settings::Icmp {
-            echo_buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                receive: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_icmp(&icmp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update icmp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        Ok(())
+        write_max_buffer_sizes(&data, BufferDirection::Receive)
     }
 
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        let state = connect_to_protocol_sync::<fnet_settings::StateMarker>().map_err(|err| {
-            log_error!(
-                "failed to connect to {}: {:?}",
-                fnet_settings::StateMarker::PROTOCOL_NAME,
-                err
-            );
-            errno!(EIO)
-        })?;
-
-        // Note: The three max values may have changed and not agree with each other.
-        // Currently this is good enough to only get one of the max values.
-        let tcp_settings = state.get_tcp(zx::MonotonicInstant::INFINITE).map_err(|err| {
-            log_error!("failed to get tcp settings: {:?}", err);
-            errno!(EIO)
-        })?;
-
-        let max = tcp_settings
-            .buffer_sizes
-            .and_then(|sizes| sizes.receive)
-            .and_then(|sizes| sizes.max)
-            .ok_or_else(|| {
-                log_error!("tcp settings missing receive buffer sizes");
-                errno!(EIO)
-            })?;
-
-        Ok(format!("{}\n", max).into_bytes().into())
+        read_max_buffer_size(BufferDirection::Receive)
     }
 }
 
@@ -1413,108 +1461,245 @@ impl WmemMaxFile {
 
 impl BytesFileOps for WmemMaxFile {
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let max = std::str::from_utf8(&data)
-            .map_err(|_| errno!(EINVAL))?
-            .trim_ascii()
-            .parse::<u32>()
-            .map_err(|_| errno!(EINVAL))?;
-
-        let control =
-            connect_to_protocol_sync::<fnet_settings::ControlMarker>().map_err(|err| {
-                log_error!(
-                    "failed to connect to {}: {:?}",
-                    fnet_settings::ControlMarker::PROTOCOL_NAME,
-                    err
-                );
-                errno!(EIO)
-            })?;
-
-        let tcp_settings = fnet_settings::Tcp {
-            buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                send: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_tcp(&tcp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update tcp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        let udp_settings = fnet_settings::Udp {
-            buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                send: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_udp(&udp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update udp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        let icmp_settings = fnet_settings::Icmp {
-            echo_buffer_sizes: Some(fnet_settings::SocketBufferSizes {
-                send: Some(fnet_settings::SocketBufferSizeRange {
-                    max: Some(max),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        control
-            .update_icmp(&icmp_settings, zx::MonotonicInstant::INFINITE)
-            .map_err(|err| {
-                log_error!("failed to update icmp settings: {:?}", err);
-                errno!(EIO)
-            })?
-            .map_err(map_update_error)?;
-
-        Ok(())
+        write_max_buffer_sizes(&data, BufferDirection::Send)
     }
 
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        let state = connect_to_protocol_sync::<fnet_settings::StateMarker>().map_err(|err| {
-            log_error!(
-                "failed to connect to {}: {:?}",
-                fnet_settings::StateMarker::PROTOCOL_NAME,
-                err
-            );
-            errno!(EIO)
-        })?;
+        read_max_buffer_size(BufferDirection::Send)
+    }
+}
 
-        // Note: The three max values may have changed and not agree with each other.
-        // Currently this is good enough to only get one of the max values.
-        let tcp_settings = state.get_tcp(zx::MonotonicInstant::INFINITE).map_err(|err| {
-            log_error!("failed to get tcp settings: {:?}", err);
-            errno!(EIO)
-        })?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
 
-        let max = tcp_settings
-            .buffer_sizes
-            .and_then(|sizes| sizes.send)
-            .and_then(|sizes| sizes.max)
-            .ok_or_else(|| {
-                log_error!("tcp settings missing send buffer sizes");
-                errno!(EIO)
-            })?;
+    #[::fuchsia::test]
+    fn test_max_buffer_size_range() {
+        assert_eq!(parse_max_buffer_size(b"262144\n"), Ok(NonZeroU32::new(262_144).unwrap()));
+        assert_eq!(parse_max_buffer_size(b"0\n"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b"invalid"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b"\xff"), error!(EINVAL));
+        assert_eq!(BufferDirection::Receive.name(), "receive");
+        assert_eq!(BufferDirection::Send.name(), "send");
+        assert_eq!(BufferDirection::Receive.extract(None), None);
+        assert_eq!(BufferDirection::Send.extract(None), None);
 
-        Ok(format!("{}\n", max).into_bytes().into())
+        // Missing current settings still sets `max` while leaving `default` unset.
+        assert_eq!(
+            max_buffer_size_range(None, NonZeroU32::new(262_144).unwrap()),
+            Ok(fnet_settings::SocketBufferSizeRange {
+                max: Some(262_144),
+                default: None,
+                min: None,
+                ..Default::default()
+            })
+        );
+
+        let initial = Some(fnet_settings::SocketBufferSizeRange {
+            min: Some(2048),
+            default: Some(264_096),
+            max: Some(4 * 1024 * 1024),
+            ..Default::default()
+        });
+
+        // Values below `min` are rejected before sending FIDL updates.
+        assert_eq!(
+            max_buffer_size_range(initial.clone(), NonZeroU32::new(1024).unwrap()),
+            error!(EINVAL)
+        );
+
+        // Lowering `max` below `default` clamps `default` down to `max`.
+        assert_eq!(
+            max_buffer_size_range(initial.clone(), NonZeroU32::new(262_144).unwrap()),
+            Ok(fnet_settings::SocketBufferSizeRange {
+                max: Some(262_144),
+                default: Some(262_144),
+                min: None,
+                ..Default::default()
+            })
+        );
+
+        // Setting `max` at or above `default` leaves `default` untouched (`None`).
+        assert_eq!(
+            max_buffer_size_range(initial.clone(), NonZeroU32::new(264_096).unwrap()),
+            Ok(fnet_settings::SocketBufferSizeRange {
+                max: Some(264_096),
+                default: None,
+                min: None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            max_buffer_size_range(initial, NonZeroU32::new(6_291_456).unwrap()),
+            Ok(fnet_settings::SocketBufferSizeRange {
+                max: Some(6_291_456),
+                default: None,
+                min: None,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[::fuchsia::test]
+    fn test_update_max_buffer_sizes() {
+        let range = |min, default, max| {
+            Some(fnet_settings::SocketBufferSizeRange {
+                min: Some(min),
+                default: Some(default),
+                max: Some(max),
+                ..Default::default()
+            })
+        };
+        let tcp = fnet_settings::Tcp {
+            buffer_sizes: Some(fnet_settings::SocketBufferSizes {
+                receive: range(256, 264_096, 4_194_304),
+                send: range(2048, 264_096, 4_194_304),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let dgram_sizes = Some(fnet_settings::SocketBufferSizes {
+            receive: range(256, 212_992, 4_194_304),
+            send: range(4096, 212_992, 4_194_304),
+            ..Default::default()
+        });
+        let udp = fnet_settings::Udp { buffer_sizes: dgram_sizes.clone(), ..Default::default() };
+        let icmp = fnet_settings::Icmp { echo_buffer_sizes: dgram_sizes, ..Default::default() };
+
+        let (state, state_server) =
+            fidl::endpoints::create_sync_proxy::<fnet_settings::StateMarker>();
+        let (control, control_server) =
+            fidl::endpoints::create_sync_proxy::<fnet_settings::ControlMarker>();
+
+        let server = std::thread::spawn(move || {
+            let mut exec = fuchsia_async::LocalExecutor::default();
+            exec.run_singlethreaded(async move {
+                let mut state_stream = state_server.into_stream();
+                let mut control_stream = control_server.into_stream();
+                let mut tcp_updates = Vec::new();
+                let mut udp_updates = Vec::new();
+                let mut icmp_updates = Vec::new();
+
+                let state_fut = async {
+                    while let Some(Ok(req)) = state_stream.next().await {
+                        match req {
+                            fnet_settings::StateRequest::GetTcp { responder } => {
+                                responder.send(&tcp).unwrap();
+                            }
+                            fnet_settings::StateRequest::GetUdp { responder } => {
+                                responder.send(&udp).unwrap();
+                            }
+                            fnet_settings::StateRequest::GetIcmp { responder } => {
+                                responder.send(&icmp).unwrap();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                let control_fut = async {
+                    while let Some(Ok(req)) = control_stream.next().await {
+                        match req {
+                            fnet_settings::ControlRequest::UpdateTcp { payload, responder } => {
+                                tcp_updates.push(payload);
+                                responder.send(Ok(&fnet_settings::Tcp::default())).unwrap();
+                            }
+                            fnet_settings::ControlRequest::UpdateUdp { payload, responder } => {
+                                udp_updates.push(payload);
+                                responder.send(Ok(&fnet_settings::Udp::default())).unwrap();
+                            }
+                            fnet_settings::ControlRequest::UpdateIcmp { payload, responder } => {
+                                icmp_updates.push(payload);
+                                responder.send(Ok(&fnet_settings::Icmp::default())).unwrap();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                futures::future::join(state_fut, control_fut).await;
+                (tcp_updates, udp_updates, icmp_updates)
+            })
+        });
+
+        assert_eq!(
+            update_max_buffer_sizes(
+                &state,
+                &control,
+                BufferDirection::Receive,
+                NonZeroU32::new(262_144).unwrap(),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            update_max_buffer_sizes(
+                &state,
+                &control,
+                BufferDirection::Send,
+                NonZeroU32::new(262_144).unwrap(),
+            ),
+            Ok(())
+        );
+        // 3000 is >= TCP SNDBUF_MIN (2048) but < UDP/ICMP DEFAULT_DATAGRAM_MIN_SNDBUF (4096);
+        // pre-validation must reject it with EINVAL without sending UpdateTcp.
+        assert_eq!(
+            update_max_buffer_sizes(
+                &state,
+                &control,
+                BufferDirection::Send,
+                NonZeroU32::new(3000).unwrap(),
+            ),
+            error!(EINVAL)
+        );
+
+        drop(state);
+        drop(control);
+        let (tcp_updates, udp_updates, icmp_updates) = server.join().unwrap();
+        assert_eq!(tcp_updates.len(), 2);
+        assert_eq!(udp_updates.len(), 2);
+        assert_eq!(icmp_updates.len(), 2);
+
+        // TCP default (264,096) was > 262,144 so it was clamped to 262,144; UDP/ICMP default
+        // (212,992) was <= 262,144 so it was left as None. Opposite directions remain None.
+        let clamped_range = Some(fnet_settings::SocketBufferSizeRange {
+            max: Some(262_144),
+            default: Some(262_144),
+            ..Default::default()
+        });
+        let unclamped_range = Some(fnet_settings::SocketBufferSizeRange {
+            max: Some(262_144),
+            default: None,
+            ..Default::default()
+        });
+        assert_eq!(
+            tcp_updates[0].buffer_sizes,
+            Some(fnet_settings::SocketBufferSizes {
+                receive: clamped_range.clone(),
+                send: None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            tcp_updates[1].buffer_sizes,
+            Some(fnet_settings::SocketBufferSizes {
+                receive: None,
+                send: clamped_range,
+                ..Default::default()
+            })
+        );
+        let expected_dgram_receive = Some(fnet_settings::SocketBufferSizes {
+            receive: unclamped_range.clone(),
+            send: None,
+            ..Default::default()
+        });
+        let expected_dgram_send = Some(fnet_settings::SocketBufferSizes {
+            receive: None,
+            send: unclamped_range,
+            ..Default::default()
+        });
+        assert_eq!(udp_updates[0].buffer_sizes, expected_dgram_receive);
+        assert_eq!(udp_updates[1].buffer_sizes, expected_dgram_send);
+        assert_eq!(icmp_updates[0].echo_buffer_sizes, expected_dgram_receive);
+        assert_eq!(icmp_updates[1].echo_buffer_sizes, expected_dgram_send);
     }
 }
