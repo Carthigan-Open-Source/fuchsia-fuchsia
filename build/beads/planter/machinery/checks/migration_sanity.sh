@@ -5722,12 +5722,6 @@ for pkg_dir in sorted(candidate_dirs):
                         return True
                 return False
 
-            try:
-                with open(os.path.join(workdir, "build/BUILD.gn"), encoding="utf-8", errors="replace") as _bf:
-                    _build_gn_text = _bf.read()
-            except OSError:
-                _build_gn_text = ""
-
             gn_pkg_TMPLS = ("fuchsia_package", "fuchsia_package_with_single_component", "fuchsia_component")
             cand_dup_gn_pkg_names = set()
             for gname, (gtmpl, gline, gbody) in gn_info["pre_targets"].items():
@@ -5882,6 +5876,91 @@ for pkg_dir in sorted(candidate_dirs):
                     f"and (4) ensure `visibility = [\"//bundles/assembly:__subpackages__\"]` is set on `{fx_pkg_name}` in `{bazel_rel}`."
                 ))
 
+        # Flag unnecessary `group("non_hermetic_deps")` visibility entries in
+        # `build/BUILD.gn` for Bazel-compiled packages (`fx_package` / `bazel_fuchsia_package`).
+        def check_unnecessary_non_hermetic_deps_entries(p_dir, f_pkgs, g_info):
+            bfp_gni = os.path.join(workdir, "build/bazel/bazel_fuchsia_package.gni")
+            try:
+                if os.path.isfile(bfp_gni) and "prebuilt_package(" in open(
+                    bfp_gni, encoding="utf-8"
+                ).read():
+                    return
+            except OSError:
+                return
+            if g_info and any(
+                gt == "prebuilt_package" for gt, _, _ in g_info["pre_targets"].values()
+            ):
+                return
+            build_gn_rel = "build/BUILD.gn"
+            build_gn_abs = os.path.join(workdir, build_gn_rel)
+            if not os.path.isfile(build_gn_abs):
+                return
+            try:
+                build_gn_lines = (
+                    open(build_gn_abs, encoding="utf-8").read().splitlines()
+                )
+            except OSError:
+                return
+            pkg_names = {fp["name"] for fp in f_pkgs}
+            if g_info:
+                for gn_n, (gn_t, _, _) in g_info["pre_targets"].items():
+                    if gn_t in (
+                        "bazel_fuchsia_package",
+                        "bazel_fuchsia_test_package",
+                        "bazel_driver_package",
+                    ):
+                        pkg_names.add(gn_n)
+            if not pkg_names:
+                return
+            name_alt = "|".join(re.escape(n) for n in sorted(pkg_names))
+            pat = re.compile(
+                r'"//'
+                + re.escape(p_dir)
+                + r"(?::(?:"
+                + name_alt
+                + r")(?:\.(?:package|bazel_build))?)?\""
+            )
+            matched = []
+            in_non_hermetic = False
+            brace_depth = 0
+            for idx, raw_line in enumerate(build_gn_lines, start=1):
+                clean_line = raw_line.split("#", 1)[0]
+                if not in_non_hermetic:
+                    if re.search(r'\bgroup\(\s*"non_hermetic_deps"\s*\)', clean_line):
+                        in_non_hermetic = True
+                        brace_depth = clean_line.count("{") - clean_line.count("}")
+                    continue
+                for m in pat.finditer(clean_line):
+                    matched.append((idx, m.group(0)))
+                brace_depth += clean_line.count("{") - clean_line.count("}")
+                if brace_depth <= 0:
+                    in_non_hermetic = False
+            if not matched:
+                return
+            first_line = matched[0][0]
+            labels_str = ", ".join(lbl for _, lbl in matched)
+            msg = (
+                f"`group(\"non_hermetic_deps\")` in '{build_gn_rel}' lists "
+                f"{labels_str} for Bazel-compiled package(s) in `//{p_dir}`. "
+                "`bazel_fuchsia_package()` extracts the package archive directly "
+                "via `bazel_build_action()` rather than `prebuilt_package()`, so "
+                "`//build:non_hermetic_deps` visibility entries are no longer needed."
+            )
+            rem = (
+                f"Remove {labels_str} from `group(\"non_hermetic_deps\")` in "
+                f"'{build_gn_rel}'."
+            )
+            _emit(
+                findings,
+                "unnecessary_non_hermetic_deps_entry",
+                "error",
+                build_gn_rel,
+                first_line,
+                msg,
+                rem,
+            )
+
+        check_unnecessary_non_hermetic_deps_entries(pkg_dir, fx_pkgs, gn_info)
         parent_dir = os.path.dirname(pkg_dir).strip("/")
         child_name = os.path.basename(pkg_dir)
         parent_gn_rel = f"{parent_dir}/BUILD.gn" if parent_dir else ""

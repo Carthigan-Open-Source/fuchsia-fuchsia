@@ -735,6 +735,17 @@ GN_TEMPLATE_GENERATED_COMMENT_RE = re.compile(
     re.I,
 )
 
+PRE_MIGRATION_HISTORY_COMMENT_RE = re.compile(
+    r"(?:"
+    r"\bpre-migration\b"
+    r"|\b(?:before|prior\s+to)\s+(?:the\s+)?(?:bazel\s+)?migration\b"
+    r"|\b(?:original|previous|former|old)\s+(?:BUILD\.gn|gn\s+(?:target|visibility|file|build))\b"
+    r"|\bBUILD\.gn\s+(?:previously|originally|listed|had|used)\b"
+    r"|\b(?:enforced|added|injected)\s+by\s+bazel2gn\b"
+    r")",
+    re.I,
+)
+
 
 # Return significant prose tokens for a comment block, or empty set for boilerplate.
 def _substantive_comment_tokens(raw_lines, require_multiline=True):
@@ -756,7 +767,11 @@ def _substantive_comment_tokens(raw_lines, require_multiline=True):
         or "license file" in low
     ):
         return set()
-    if GN_RETENTION_COMMENT_RE.search(joined) or GN_TEMPLATE_GENERATED_COMMENT_RE.search(joined):
+    if (
+        GN_RETENTION_COMMENT_RE.search(joined)
+        or GN_TEMPLATE_GENERATED_COMMENT_RE.search(joined)
+        or PRE_MIGRATION_HISTORY_COMMENT_RE.search(joined)
+    ):
         return set()
     if any(
         marker in joined
@@ -1469,6 +1484,60 @@ def check_untranslated_gn_commented_attrs(d, rel, text):
             )
 
 
+# Check for newly added migration-history comments in BUILD.bazel that narrate
+# pre-migration BUILD.gn state or standard bazel2gn visibility behavior without
+# documenting any # @bazel2gn: directive.
+def check_pre_migration_history_comments(d, rel, text):
+    base_src = base_text(rel)
+    base_gn_src = base_text(os.path.join(d, "BUILD.gn"))
+    base_blocks = {
+        "\n".join(ln.strip() for ln in blk[3])
+        for src in (base_src, base_gn_src)
+        for blk in _extract_comment_blocks(src)
+    }
+    for start, end, _, raw, next_idx, next_line in _extract_comment_blocks(text):
+        norm_blk = "\n".join(ln.strip() for ln in raw)
+        if norm_blk in base_blocks or next_idx is None:
+            continue
+        if any(DIRECTIVE_RE.search(ln) for ln in raw) or DIRECTIVE_RE.search(next_line):
+            continue
+        if (
+            "LINT.IfChange" in norm_blk
+            or "LINT.ThenChange" in norm_blk
+            or "TODO(" in norm_blk
+        ):
+            continue
+        if re.match(r"^\s*(?:gn_)?output_name\s*=", next_line):
+            continue
+        hit_line = None
+        for offset, ln in enumerate(raw):
+            if PRE_MIGRATION_HISTORY_COMMENT_RE.search(ln):
+                hit_line = start + offset + 1
+                break
+        if hit_line is None:
+            continue
+        msg = (
+            f"Comment in `{rel}` (lines {start + 1}-{end + 1}) narrates "
+            "pre-migration `BUILD.gn` history or standard `bazel2gn` translation "
+            "mechanics on a target/attribute without a `# @bazel2gn:` directive."
+        )
+        rem = (
+            f"Remove the migration-history comment block from `{rel}` "
+            f"(lines {start + 1}-{end + 1}); keep explanations of how `BUILD.bazel` "
+            "changed from the pre-migration `BUILD.gn` in the commit message body "
+            "rather than as in-file commentary."
+        )
+        _emit(
+            findings,
+            "pre_migration_history_comment_in_bazel",
+            "ERROR",
+            rel,
+            hit_line,
+            msg,
+            rem,
+        )
+
+
 BUILTIN_LABEL_MAP = load_builtin_label_map()
 
 SHARED_DOCUMENTED_DIRECTIVE_KEYS = set()
@@ -1496,6 +1565,7 @@ for d, rel, text in _LOADED_BAZEL_TEXTS:
     check_gn_template_generated_comments(d, rel, text)
     check_orphaned_library_test_env_todo(d, rel, text)
     check_untranslated_gn_commented_attrs(d, rel, text)
+    check_pre_migration_history_comments(d, rel, text)
 
 print(json.dumps(findings, indent=2))
 PYEOF

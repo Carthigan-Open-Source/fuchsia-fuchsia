@@ -2296,6 +2296,96 @@ NINJA_MISSING_RULE = re.compile(
 NINJA_MISSING_PREBUILT = re.compile(
     r"(?:\.\./)+(prebuilt/[A-Za-z0-9_./+-]+):\s*No such file or directory"
 )
+NINJA_SRC_INCLUDE_DIR = re.compile(
+    r"(?:^|\s)(?:-I|-isystem\s*)(?:\.\./){2,}([A-Za-z0-9_./+-]+)"
+)
+NINJA_HEADER_NOT_FOUND = re.compile(
+    r"['\"<]([^'\">]+)['\">]\s*file not found"
+)
+
+
+# Check whether a missing header path belongs to any of the task's changed directories.
+def _header_belongs_to_changed_dirs(hdr):
+    clean_hdr = (hdr or "").strip().strip("/")
+    if not clean_hdr:
+        return False
+    for d in dirs:
+        base_d = os.path.basename(d)
+        if clean_hdr == d or clean_hdr.startswith(d + "/"):
+            return True
+        if base_d and clean_hdr.startswith(base_d + "/"):
+            return True
+        for rel_cand in (f"{d}/{clean_hdr}", f"{d}/include/{clean_hdr}"):
+            if os.path.exists(os.path.join(workdir, rel_cand)) or _existed_at_change_base(
+                rel_cand
+            ):
+                return True
+    return False
+
+
+# Check whether failed Ninja compile steps failed solely on missing header file(s) when
+# their command line passes `-I../../<dir>` for an unpopulated submodule/subrepository
+# directory that does not exist on disk in the checkout.
+def unrelated_ninja_missing_include_dir(lines):
+    failed_indices = [i for i, l in enumerate(lines) if l.startswith("FAILED:")]
+    if not failed_indices:
+        return None
+    missing_inc_dirs = []
+    for idx in failed_indices:
+        end_idx = len(lines)
+        for j in range(idx + 1, len(lines)):
+            if (
+                lines[j].startswith(("FAILED:", "ninja:"))
+                or re.match(r"^\[\d+/\d+\]", lines[j])
+            ):
+                end_idx = j
+                break
+        cmd_line = lines[idx + 1] if idx + 1 < end_idx else ""
+        step_missing = []
+        for raw_inc in NINJA_SRC_INCLUDE_DIR.findall(cmd_line):
+            rel_dir = os.path.normpath(raw_inc).strip("/")
+            if not rel_dir or rel_dir == "." or rel_dir.startswith(("out/", "../")):
+                continue
+            if os.path.exists(os.path.join(workdir, rel_dir)):
+                continue
+            if any(
+                rel_dir == d
+                or rel_dir.startswith(d + "/")
+                or d.startswith(rel_dir + "/")
+                for d in dirs
+            ):
+                return None
+            if git_lines(["diff", "--name-only", change_base, "--", rel_dir]):
+                return None
+            if rel_dir not in step_missing:
+                step_missing.append(rel_dir)
+        if not step_missing:
+            return None
+        diag_lines = [
+            l
+            for l in lines[idx + 2 : end_idx]
+            if ": error:" in l or ": fatal error:" in l
+        ]
+        if not diag_lines:
+            return None
+        for dl in diag_lines:
+            m_hdr = NINJA_HEADER_NOT_FOUND.search(dl)
+            if not m_hdr or _header_belongs_to_changed_dirs(m_hdr.group(1)):
+                return None
+        for rel_dir in step_missing:
+            if rel_dir not in missing_inc_dirs:
+                missing_inc_dirs.append(rel_dir)
+    if not missing_inc_dirs:
+        return None
+    shown_dirs = " ".join(missing_inc_dirs)
+    return (
+        f"Ninja compile failed on missing include directory ({shown_dirs}) from an "
+        "unpopulated or out-of-sync submodule/subrepository in the checkout. Do not edit "
+        "unrelated packages or report this pre-existing failure in `disputed_findings` "
+        "(set `disputed_findings` to `[]` in `CoderReport` and list only exit-0 commands "
+        "such as `fx bazel build` in `Test:` footers); the changed packages are still "
+        "verified by `shac_check` and the Bazel build steps."
+    )
 
 
 # Check whether Ninja failed because a CIPD prebuilt tool under `prebuilt/` is missing on disk
@@ -2506,6 +2596,9 @@ def unrelated_gn_ninja_failure(output):
     missing_prebuilt_note = unrelated_ninja_missing_prebuilt(lines)
     if missing_prebuilt_note:
         return missing_prebuilt_note
+    missing_inc_note = unrelated_ninja_missing_include_dir(lines)
+    if missing_inc_note:
+        return missing_inc_note
     build_dir = (read(".fx-build-dir") or "").strip()
     failed_targets = []
     for i, l in enumerate(lines):
@@ -4180,11 +4273,15 @@ for name, cmd in steps:
                 ),
             })
             continue
-    if name == "gn_build_dependents" and code != "timeout":
+    if (
+        name == "gn_build_dependents" or (name == "gn_build" and gn_build_scoped)
+    ) and code != "timeout":
+        own_prereqs = fuchsia_platform_gn_prereqs() if name == "gn_build" else []
         own_only = [
             lbl
             for lbl in labels
-            if any(
+            if lbl in own_prereqs
+            or any(
                 lbl.split("(", 1)[0].split(":", 1)[0] == f"//{d}"
                 for d in dirs
             )
@@ -4201,7 +4298,10 @@ for name, cmd in steps:
                     timeout=timeout,
                 )
                 if own_proc.returncode == 0:
-                    continue
+                    if name == "gn_build_dependents":
+                        continue
+                else:
+                    cmd, code, output = own_cmd, own_proc.returncode, own_proc.stdout
             except subprocess.TimeoutExpired:
                 pass
     if name in ("bazel_build_fuchsia", "bazel_build_host"):

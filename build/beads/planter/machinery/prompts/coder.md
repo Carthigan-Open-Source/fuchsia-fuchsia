@@ -78,11 +78,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 ### 1. C/C++ (`fx_cc_*`, `idk_cc_*`)
 - Load `fx_cc_library` (`//build/bazel/rules/cc:fx_cc_library.bzl`), `fx_cc_binary`
   (`:fx_cc_binary.bzl`), or `fx_cc_test_binary` (`:fx_cc_test_binary.bzl`); never use raw `@rules_cc` rules.
-- Set `alwayslink = True` on `fx_cc_library` iff the GN target was `source_set()` (omit for
-  `static_library()`), and `gn_output_name = "<out>"` on `fx_cc_binary`/`fx_cc_test_binary` when GN
-  `output_name != name` and `BUILD.gn` keeps the target (never
-  `# @bazel2gn:raw_attribute:output_name`; omit in Case 1, where `fx_packaged_binary(binary_name)`
-  names it). Add `"//sdk/lib/fdio"` to `fx_cc_binary` `deps` (automatic in `rustc_*`).
+- Set `alwayslink = True` on `fx_cc_library` iff the GN target was a non-header-only `source_set()`
+  (omit for `static_library()` and header-only targets), and `gn_output_name = "<out>"` on
+  `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
+  Case 1, where `fx_packaged_binary(binary_name)` names it). Add `"//sdk/lib/fdio"` to
+  `fx_cc_binary` `deps`.
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`**: In-tree C/C++ is built

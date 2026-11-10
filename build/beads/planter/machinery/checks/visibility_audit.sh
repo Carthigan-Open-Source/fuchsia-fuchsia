@@ -951,6 +951,264 @@ def _load_dep_pkg_explicit_vis(dep_pkg):
     return vis_map
 
 
+# Parse LINT.IfChange / LINT.ThenChange blocks from a build file.
+def parse_ifttt_blocks(src_text):
+    if not src_text:
+        return []
+    lines = src_text.splitlines()
+    if_re = re.compile(r"^\s*#\s*LINT\.IfChange(?:\(\s*([^)]*?)\s*\))?\s*$")
+    then_re = re.compile(r"^\s*#\s*LINT\.ThenChange\((.*)$")
+    blocks = []
+    i = 0
+    while i < len(lines):
+        m_if = if_re.match(lines[i])
+        if not m_if:
+            i += 1
+            continue
+        if_label = (m_if.group(1) or "").strip()
+        start_line = i + 1
+        body_lines = []
+        i += 1
+        while i < len(lines):
+            m_then = then_re.match(lines[i])
+            if m_then:
+                then_chunks = [m_then.group(1)]
+                while i < len(lines) and ")" not in then_chunks[-1]:
+                    i += 1
+                    if i < len(lines):
+                        then_chunks.append( re.sub(r"^\s*#\s*", "", lines[i]) )
+                end_line = min(i + 1, len(lines))
+                raw_inside = " ".join(then_chunks).split(")", 1)[0]
+                then_targets = [
+                    tok.strip().strip("\"'")
+                    for tok in re.split(r"[\s,]+", raw_inside)
+                    if tok.strip().strip("\"'")
+                ]
+                blocks.append({
+                    "label": if_label,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "body": "\n".join(body_lines),
+                    "then_targets": then_targets,
+                })
+                break
+            body_lines.append(lines[i])
+            i += 1
+        i += 1
+    return blocks
+
+
+# Resolve the base revision and base text for a modified BUILD.bazel file.
+def _resolve_base_for_changed_bazel(rel_bz, cur_bz_src):
+    base_ref = change_base
+    base_bz_src = pcl._git_out(workdir, ["show", f"{base_ref}:{rel_bz}"])
+    if base_bz_src == cur_bz_src:
+        alt_bz_src = pcl._git_out(workdir, ["show", f"HEAD~1:{rel_bz}"])
+        if alt_bz_src and alt_bz_src != cur_bz_src:
+            base_ref = "HEAD~1"
+            base_bz_src = alt_bz_src
+    return base_ref, base_bz_src
+
+
+# Convert Bazel visibility entries on a target to equivalent GN visibility patterns.
+def bazel_vis_to_gn_vis(vis_vals, pkg_dir, gn_src, target_name):
+    gn_entries = []
+    covered_self = False
+    for val in vis_vals:
+        if val == "//visibility:public":
+            return []
+        if val in (":__pkg__", f"//{pkg_dir}:__pkg__", "//visibility:private"):
+            gn_entries.append(":*")
+            covered_self = True
+            continue
+        m_sc = re.match(r"^//([^:]*):__(pkg|subpackages)__$", val)
+        if not m_sc:
+            continue
+        scope = m_sc.group(1).strip("/")
+        kind = m_sc.group(2)
+        if kind == "pkg":
+            if scope == pkg_dir:
+                gn_entries.append(":*")
+                covered_self = True
+            else:
+                gn_entries.append(f"//{scope}:*")
+        else:
+            gn_entries.append("//*" if not scope else f"//{scope}/*")
+            if not scope or pkg_dir == scope or pkg_dir.startswith(scope + "/"):
+                covered_self = True
+    self_ref_re = re.compile(
+        r'"(?::'
+        + re.escape(target_name)
+        + r"|//"
+        + re.escape(pkg_dir)
+        + r":"
+        + re.escape(target_name)
+        + r')"'
+    )
+    if not covered_self and self_ref_re.search(pcl.strip_comments(gn_src)):
+        gn_entries.append(":*")
+    return sorted(set(gn_entries))
+
+
+# Find a rule call's (name, vis_vals) inside [start_line, end_line] of a BUILD.bazel AST.
+def _find_block_target_vis(bz_tree, var_table, start_line, end_line):
+    for node in ast.walk(bz_tree):
+        if not isinstance(node, ast.Call):
+            continue
+        lineno = getattr(node, "lineno", 0)
+        if not (start_line <= lineno <= end_line):
+            continue
+        tname = None
+        vis_vals = None
+        for kw in node.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                tname = kw.value.value
+            elif kw.arg == "visibility":
+                entries = rl.extract_list_entries(kw.value, var_table, kw.lineno)
+                if entries is not None:
+                    vis_vals = [v for (v, _) in entries]
+        if tname and vis_vals is not None:
+            return tname, vis_vals
+    return None, None
+
+
+# Check that modified LINT.IfChange blocks in BUILD.bazel sync paired BUILD.gn blocks.
+def check_ifttt_paired_gn_blocks(changed_paths):
+    for rel_bz in sorted(changed_paths):
+        if not rel_bz.endswith("BUILD.bazel") or rel_bz.startswith(
+            "third_party/rust_crates/"
+        ):
+            continue
+        full_bz = os.path.join(workdir, rel_bz)
+        if not os.path.isfile(full_bz):
+            continue
+        try:
+            with open(full_bz, "r", encoding="utf-8") as fh:
+                cur_bz_src = fh.read()
+            bz_tree = ast.parse(cur_bz_src, filename=rel_bz)
+        except Exception:
+            continue
+        cur_blocks = parse_ifttt_blocks(cur_bz_src)
+        if not cur_blocks:
+            continue
+        base_ref, base_bz_src = _resolve_base_for_changed_bazel(rel_bz, cur_bz_src)
+        base_blocks = parse_ifttt_blocks(base_bz_src)
+        if not base_blocks:
+            continue
+        pkg_dir = os.path.dirname(rel_bz).strip("/")
+        var_table = rl.extract_bazel_var_table(bz_tree)
+        for blk in cur_blocks:
+            lbl = blk["label"]
+            base_blk = next(
+                (
+                    b
+                    for b in base_blocks
+                    if (lbl and b["label"] == lbl)
+                    or (not lbl and b["then_targets"] == blk["then_targets"])
+                ),
+                None,
+            )
+            if base_blk is None or blk["body"] == base_blk["body"]:
+                continue
+            for raw_spec in blk["then_targets"]:
+                if ":" in raw_spec:
+                    spec_path, spec_lbl = raw_spec.split(":", 1)
+                else:
+                    spec_path, spec_lbl = raw_spec, lbl
+                if spec_path.startswith("//"):
+                    gn_rel = spec_path[2:].strip("/")
+                else:
+                    gn_rel = (
+                        os.path.normpath(os.path.join(pkg_dir, spec_path))
+                        .replace(os.sep, "/")
+                        .strip("/")
+                    )
+                if not gn_rel.endswith(".gn"):
+                    continue
+                full_gn = os.path.join(workdir, gn_rel)
+                if not os.path.isfile(full_gn):
+                    continue
+                try:
+                    with open(full_gn, "r", encoding="utf-8") as gfh:
+                        cur_gn_src = gfh.read()
+                except Exception:
+                    continue
+                cur_gn_blocks = parse_ifttt_blocks(cur_gn_src)
+                base_gn_blocks = parse_ifttt_blocks(
+                    pcl._git_out(workdir, ["show", f"{base_ref}:{gn_rel}"])
+                )
+                gn_blk = next(
+                    (
+                        gb
+                        for gb in cur_gn_blocks
+                        if (spec_lbl and gb["label"] == spec_lbl)
+                        or any("BUILD.bazel" in t for t in gb["then_targets"])
+                    ),
+                    None,
+                )
+                base_gn_blk = next(
+                    (
+                        gb
+                        for gb in base_gn_blocks
+                        if (spec_lbl and gb["label"] == spec_lbl)
+                        or any("BUILD.bazel" in t for t in gb["then_targets"])
+                    ),
+                    None,
+                )
+                if gn_blk is None or base_gn_blk is None:
+                    continue
+                if gn_blk["body"] != base_gn_blk["body"]:
+                    continue
+                tname, vis_vals = _find_block_target_vis(
+                    bz_tree, var_table, blk["start_line"], blk["end_line"]
+                )
+                blk_tag = f"LINT.IfChange({lbl})" if lbl else "LINT.IfChange"
+                gn_tag = (
+                    f"LINT.IfChange({spec_lbl})" if spec_lbl else "LINT.IfChange"
+                )
+                msg = (
+                    f"Block `{blk_tag}` in `{rel_bz}` (lines "
+                    f"{blk['start_line']}-{blk['end_line']}) was modified, "
+                    f"but the paired `{gn_tag}` block in `{gn_rel}` (lines "
+                    f"{gn_blk['start_line']}-{gn_blk['end_line']}) was not "
+                    "updated, triggering a Gerrit `If This Then That` (IFTTT) "
+                    "error."
+                )
+                if tname and vis_vals:
+                    gn_vis = bazel_vis_to_gn_vis(
+                        vis_vals, pkg_dir, cur_gn_src, tname
+                    )
+                    rem = (
+                        f"Update the paired `{gn_tag}` block in `{gn_rel}` "
+                        f"(lines {gn_blk['start_line']}-{gn_blk['end_line']}) "
+                        f"so its GN `visibility` matches `{rel_bz}`, setting "
+                        f"`visibility = {json.dumps(gn_vis)}` inside "
+                        f'`config("{tname}")` (or the paired `{tname}` target) '
+                        f"in `{gn_rel}`. Never add a `NO_IFTTT=` line to the "
+                        "commit message."
+                    )
+                else:
+                    rem = (
+                        f"Reflect the change in the paired `{gn_tag}` block in "
+                        f"`{gn_rel}` (lines {gn_blk['start_line']}-"
+                        f"{gn_blk['end_line']}) so `BUILD.bazel` and `BUILD.gn` "
+                        "stay in sync. Never add a `NO_IFTTT=` line to the "
+                        "commit message."
+                    )
+                emit_finding(
+                    "unsynced_ifttt_gn_block",
+                    "error",
+                    rel_bz,
+                    blk["end_line"],
+                    msg,
+                    rem,
+                )
+
+
 # Emit inaccessible_cross_package_dep when a cross-package label is not visible to pkg_path.
 def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
     checked_pairs = set()
@@ -982,6 +1240,29 @@ def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
             vis_lineno, vis_vals, decl_kind = dep_vis_info
             if not _caller_covered_by_vis_entries(pkg_path, dep_pkg, vis_vals):
                 ref_line = getattr(sub, "lineno", node.lineno)
+                ifttt_note = ""
+                try:
+                    with open(
+                        os.path.join(workdir, dep_pkg, "BUILD.bazel"),
+                        "r",
+                        encoding="utf-8",
+                    ) as dfh:
+                        dep_blocks = parse_ifttt_blocks(dfh.read())
+                    for dblk in dep_blocks:
+                        if dblk["start_line"] <= vis_lineno <= dblk["end_line"] and any(
+                            "BUILD.gn" in t for t in dblk["then_targets"]
+                        ):
+                            ifttt_note = (
+                                f" Because '{dep_target}' in '{dep_pkg}/BUILD.bazel' "
+                                "is guarded by `LINT.IfChange`/`LINT.ThenChange`, "
+                                "also sync the corresponding GN `visibility` list "
+                                f"(adding '\"//{pkg_path}:*\"') in the paired "
+                                f"`LINT.IfChange` block in '{dep_pkg}/BUILD.gn' "
+                                "(never add `NO_IFTTT=` to the commit message)."
+                            )
+                            break
+                except Exception:
+                    pass
                 emit_finding(
                     "inaccessible_cross_package_dep",
                     "error",
@@ -996,9 +1277,12 @@ def check_cross_package_dep_visibility(node, target_name, rel_path, pkg_path):
                         f"Add '\"//{pkg_path}:__pkg__\"' (in sorted order) to the "
                         f"'visibility' list for '{dep_target}' in '{dep_pkg}/BUILD.bazel' "
                         f"(around line {vis_lineno}), leaving unrelated targets untouched."
+                        f"{ifttt_note}"
                     ),
                 )
 
+
+check_ifttt_paired_gn_blocks(changed_set)
 
 for rel_path in sorted(candidate_files):
     full_path = os.path.join(workdir, rel_path)

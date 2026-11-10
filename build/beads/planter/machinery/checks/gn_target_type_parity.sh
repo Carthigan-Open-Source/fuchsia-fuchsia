@@ -19,8 +19,11 @@ set -euo pipefail
 #   hand), its GN type must not change. bazel2gn emits a cc_library or
 #   fx_cc_library as `static_library()` unless it sets `alwayslink = True`,
 #   which makes it a `source_set()`.
-#   1. source_set_became_static_library (error): add `alwayslink = True`.
+#   1. source_set_became_static_library (error): add `alwayslink = True`
+#      (unless the library is header-only with no compiled sources).
 #   2. static_library_became_source_set (error): remove `alwayslink = True`.
+#   2b. header_only_library_with_alwayslink (error): remove `alwayslink = True`
+#      from a header-only `cc_library` or `fx_cc_library`.
 #   3. gn_target_type_changed (error): any other type change (e.g. an
 #      sdk_source_set, or a GN-only wrapper template replaced by the rules it
 #      generates). Dispute it in the CoderReport if the new type is equivalent.
@@ -74,17 +77,37 @@ set -euo pipefail
 
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-python3 - "$WORKDIR" "$TARGET_DIR" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIR" "$SCRIPT_DIR" <<'PYEOF'
 import json
 import os
 import re
 import subprocess
 import sys
 
+sys.path.insert(0, sys.argv[3])
+try:
+    import planter_check_lib as pcl
+except ImportError:
+    pcl = None
+
 workdir = os.path.abspath(sys.argv[1])
 target_dir = sys.argv[2].strip().strip("/")
-change_base = (os.environ.get("PLANTER_RESOLVED_CHANGE_BASE") or os.environ.get("PLANTER_CHANGE_BASE") or "HEAD").strip()
+# Resolve change_base via planter_check_lib so rebased commits and committed
+# migration patchsets compare against the pre-migration base revision.
+change_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+    or (
+        pcl.resolve_change_base(
+            workdir, target_dirs=[target_dir] if target_dir else None
+        )
+        if pcl is not None
+        else ""
+    )
+    or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+    or "HEAD"
+)
 
 
 def _emit(findings, category, severity, file, line, message, remediation=""):
@@ -564,6 +587,53 @@ def bazel_cc_libraries(text):
     return out
 
 
+HEADER_EXTS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".ipp", ".inl", ".h++")
+COMPILED_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".c++", ".S", ".s", ".asm", ".m", ".mm")
+
+
+# Check whether a C/C++ library in GN and Bazel is header-only (declares headers
+# and has no compiled C/C++/assembly sources), so `alwayslink = True` is unnecessary
+# and bazel2gn's default `static_library()` output is equivalent to `source_set()`.
+def is_header_only_cc_library(before_gn, orig_name, bazel_text, name):
+    if not bazel_text:
+        return False
+    code = blank_comments(bazel_text)
+    bazel_body = None
+    for m in CC_RULE.finditer(code):
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        nm = BAZEL_NAME.search(body)
+        if nm and nm.group(1) == name:
+            bazel_body = body
+            break
+    if not bazel_body:
+        return False
+    has_header_srcs = False
+    for sm in re.finditer(r"(?<![\w.])srcs\s*=\s*(\[[^\]]*\]|[A-Za-z_]\w*)", bazel_body):
+        rhs = sm.group(1).strip()
+        if not rhs.startswith("["):
+            return False
+        items = re.findall(r'"([^"]+)"', rhs)
+        if any(not it.endswith(HEADER_EXTS) for it in items):
+            return False
+        if items:
+            has_header_srcs = True
+    if re.search(r"(?<![\w.])srcs\s*=\s*select\s*\(", bazel_body):
+        return False
+    has_bazel_hdrs = has_header_srcs or bool(re.search(r"(?<![\w.])hdrs\s*=", bazel_body))
+    if before_gn and orig_name:
+        gn_code = blank_comments(before_gn)
+        pat = re.compile(r'\b[A-Za-z_]\w*\(\s*"' + re.escape(orig_name) + r'"\s*\)\s*\{')
+        for gm in pat.finditer(gn_code):
+            gbody = gn_code[gm.end() - 1 : call_end(gn_code, gm.end() - 1)]
+            for s_match in re.finditer(
+                r"(?<![\w.])(?:sources|public)\s*\+?=\s*\[([^\]]*)\]", gbody
+            ):
+                for src in re.findall(r'"([^"]+)"', s_match.group(1)):
+                    if src.endswith(COMPILED_SRC_EXTS) or not src.endswith(HEADER_EXTS):
+                        return False
+    return has_bazel_hdrs
+
+
 def type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types):
     was, now = "/".join(sorted(old_types)), "/".join(sorted(new_types))
     f = {"source": "gn_target_type_parity", "severity": "ERROR", "file": gn_rel, "line": line}
@@ -895,8 +965,10 @@ for pkg in sorted(candidate_dirs):
     old = gn_types(before)
     new = gn_types(after) if after is not None else {}
     bazel_text = new_text(bazel_rel)
+    old_bazel_text = old_text(bazel_rel)
     bazel_names = set(BAZEL_NAME.findall(blank_comments(bazel_text))) if bazel_text else set()
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
+    old_cc_libs = bazel_cc_libraries(old_bazel_text) if old_bazel_text else {}
     has_bazel_host_tool = any(
         bool(t & {"bazel_host_tool", "bazel_ffx_tool"}) for t, _ in new.values()
     )
@@ -914,6 +986,27 @@ for pkg in sorted(candidate_dirs):
         if name in folded_from_group:
             old_types = old[orig_name][0]
         label = f"//{pkg}:{name}"
+        is_header_only_cc = (
+            name in cc_libs
+            and is_header_only_cc_library(before, orig_name, bazel_text, name)
+        )
+        if is_header_only_cc and cc_libs[name][1] and not old_cc_libs.get(name, (None, False, 0))[1]:
+            rule, _, al_line = cc_libs[name]
+            _emit(
+                findings,
+                "header_only_library_with_alwayslink",
+                "ERROR",
+                bazel_rel,
+                al_line,
+                f"`{label}` is a header-only library with no compiled sources, so "
+                f"`alwayslink = True` on `{rule}` is unnecessary.",
+                f"Remove `alwayslink = True` from `{name}` in `{bazel_rel}`"
+                + (
+                    f" and run `fx bazel2gn -d {pkg}`."
+                    if after and "BAZEL2GN SENTINEL" in after
+                    else "."
+                ),
+            )
         if name in new:
             new_types, line = new[name]
             # Flag `bazel_input_*` targets whose generator moved to Bazel without remaining
@@ -1132,6 +1225,15 @@ for pkg in sorted(candidate_dirs):
             equiv_test_comp = equivalent_test_component_templates(
                 before, after, orig_name, name, old_types, new_types
             )
+            # A header-only GN `source_set()` (no compiled C/C++/asm sources) may become
+            # the `static_library()` that bazel2gn emits when `alwayslink = True` is
+            # omitted on the header-only `cc_library`/`fx_cc_library`: with no object
+            # files, GN and Bazel link semantics are identical.
+            is_header_only_source_set = (
+                is_header_only_cc
+                and old_types == {"source_set"}
+                and new_types == {"static_library"}
+            )
             if new_types != old_types and not (
                 is_cc_test_executable_conversion
                 or is_test_to_cc_test_executable
@@ -1144,15 +1246,17 @@ for pkg in sorted(candidate_dirs):
                 or is_unittest_package_unwrap
                 or is_unittest_component_unwrap
                 or equiv_test_comp
+                or is_header_only_source_set
             ):
                 findings.append(
                     type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types)
                 )
         elif name in cc_libs:
             rule, alwayslink, line = cc_libs[name]
-            f = alwayslink_finding(label, name, pkg, bazel_rel, rule, alwayslink, line, old_types)
-            if f:
-                findings.append(f)
+            if not is_header_only_cc:
+                f = alwayslink_finding(label, name, pkg, bazel_rel, rule, alwayslink, line, old_types)
+                if f:
+                    findings.append(f)
         elif (
             bazel_text
             and name not in bazel_names
