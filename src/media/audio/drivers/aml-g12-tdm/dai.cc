@@ -91,13 +91,6 @@ void AmlG12TdmDai::Connect(ConnectRequestView request, ConnectCompleter::Sync& c
   });
 }
 
-zx_status_t AmlG12TdmDai::DaiConnect(zx::channel channel) {
-  async::PostTask(loop_.dispatcher(), [this, channel = std::move(channel)]() mutable {
-    dai_binding_.emplace(this, std::move(channel), loop_.dispatcher());
-  });
-  return ZX_OK;
-}
-
 void AmlG12TdmDai::Reset(ResetCallback callback) {
   auto status =
       aml_audio_->InitHW(metadata_, dai_format_.channels_to_use_bitmask, dai_format_.frame_rate);

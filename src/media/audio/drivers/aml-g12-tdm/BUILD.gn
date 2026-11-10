@@ -144,7 +144,6 @@ source_set("aml-g12-tdm-dai-source") {
   ]
   public_deps = [
     ":aml-tdm-config-device",
-    "//sdk/banjo/fuchsia.hardware.audio:fuchsia.hardware.audio_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
     "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
     "//sdk/lib/async-loop:async-loop-cpp",
