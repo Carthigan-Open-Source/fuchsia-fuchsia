@@ -613,6 +613,20 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//zircon/vdso/vdso.gni:exclude_testonly_syscalls)
+
+  # LINT.IfChange(enable_assembly_heapdump)
+  declaration = "//src/lib/assembly/platform_configuration/build/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "enable_assembly_heapdump"
+      value = enable_assembly_heapdump
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/lib/assembly/platform_configuration/build/args.gni)
 }
 
 if (current_toolchain == default_toolchain) {

@@ -34,6 +34,7 @@ test_suite(
         "//src/lib/assembly/package_list:package_list_test",
         "//src/lib/assembly/package_utils:package_utils_test",
         "//src/lib/assembly/partitions_config:partitions_config_test",
+        "//src/lib/assembly/platform_configuration:host_tests",
         "//src/lib/assembly/product_input_bundle:product_input_bundle_test",
         "//src/lib/assembly/sdk:sdk_test",
         "//src/lib/assembly/shell_commands:shell_commands_test",
