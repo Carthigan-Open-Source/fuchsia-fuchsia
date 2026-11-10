@@ -229,8 +229,6 @@ template("escher_library") {
       "resources/resource_recycler.cc",
       "resources/resource_recycler.h",
       "resources/resource_type_info.h",
-      "shape/mesh_spec.cc",
-      "shape/mesh_spec.h",
       "third_party/granite/vk/command_buffer.cc",
       "third_party/granite/vk/command_buffer.h",
       "third_party/granite/vk/command_buffer_pipeline_state.cc",
