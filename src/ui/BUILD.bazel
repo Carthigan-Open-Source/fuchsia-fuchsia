@@ -26,6 +26,7 @@ test_suite(
         "//src/ui/lib/diagnostic_overlay:tests",
         "//src/ui/lib/focus_chain_provider:tests",
         "//src/ui/lib/input_pipeline:tests",
+        "//src/ui/testing/input_helper:tests",
         "//src/ui/tools/print-input-report:tests",
     ],
 )
