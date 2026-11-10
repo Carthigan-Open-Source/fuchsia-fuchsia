@@ -2498,22 +2498,29 @@ mod tests {
             msg.pop().expect("pop");
         }
 
-        // Now push 6 items (vals 10..16). When Worker 1 claims val 10 (`remaining == 5 >= 4`) and
-        // val 11 (`remaining == 4 >= 4`), `pending_wakes` must deduplicate the wake packet so only
-        // 1 `PORT_KEY_WAKE` packet is queued for Worker 2.
+        // Now push 6 items (vals 10..16). When Worker 1 claims val 10 (`remaining == 5 >= 4`),
+        // Worker 2 is woken. Worker 1 then claims again (`remaining == 4 >= 4` if Worker 2 has not
+        // claimed yet); `pending_wakes` must deduplicate the wake packet so at most 1
+        // `PORT_KEY_WAKE` packet is ever queued for the single sleeping Worker 2.
         for val in 10..16 {
             sender.push(TestMessage { val }).expect("push burst");
         }
+        // The wake is only issued while claiming val 10 (under the state lock), so Worker 1 always
+        // gets val 10.
         let msg10 = receiver.claim().expect("claim 10");
         assert_eq!(msg10.val, 10);
-        let msg11 = receiver.claim().expect("claim 11");
-        assert_eq!(msg11.val, 11);
+        // Worker 2 runs concurrently once woken and may claim val 11 before Worker 1's next claim,
+        // so Worker 1 gets either val 11 or val 12.
+        let msg_next = receiver.claim().expect("claim next");
 
         let worker2_val = worker2.join().expect("worker 2 panicked");
-        assert_eq!(worker2_val, 12);
+        let mut claimed = [msg10.val, msg_next.val, worker2_val];
+        claimed.sort_unstable();
+        assert_eq!(claimed, [10, 11, 12]);
+        // No stale wake packet may remain queued once Worker 2 has consumed its wake.
         assert_eq!(receiver.state.lock().pending_wakes, 0);
         msg10.pop().expect("pop 10");
-        msg11.pop().expect("pop 11");
+        msg_next.pop().expect("pop next");
 
         for expected in 13..16 {
             let msg = receiver.claim().expect("claim rest");
