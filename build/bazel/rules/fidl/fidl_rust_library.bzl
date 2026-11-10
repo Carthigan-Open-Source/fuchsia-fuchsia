@@ -158,7 +158,7 @@ def _fidl_rust_library_flex(flavor, name, fidl_library_name, testonly, visibilit
     native.genrule(
         name = flex_generate_label,
         outs = [flex_file_name],
-        cmd = "echo 'pub use %s::*;' > $@" % original_crate_name,
+        cmd = "echo '#![allow(unused_imports)] pub use %s::*;' > $@" % original_crate_name,
         testonly = testonly,
         visibility = ["//visibility:private"],
     )
