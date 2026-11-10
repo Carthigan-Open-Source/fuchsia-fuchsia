@@ -101,8 +101,12 @@
             availability: "optional",
         },
         {
+            // `BlobReader` is used when backed by blobfs; `Mapper`, `MappingProvider`, and
+            // `RoleManager` (`fuchsia.storage.blob.delivery` thread role) are used by
+            // `blob_pager_and_verifier` when driver-assisted blob paging is enabled.
             protocol: [
                 "fuchsia.fxfs.BlobReader",
+                "fuchsia.scheduler.RoleManager",
                 "fuchsia.storage.block.Mapper",
                 "fuchsia.storage.mapping.MappingProvider",
             ],
