@@ -112,6 +112,7 @@ test_suite(
         "//src/lib/testing/predicates:tests",
         "//src/lib/ui/carnelian:carnelian-tests",
         "//src/lib/utf_conversion:tests",
+        "//src/lib/vmo_store:tests",
         "//src/lib/watch_handler:watch-handler-tests",
         "//src/lib/zxc/tests:zxc-tests",
     ],

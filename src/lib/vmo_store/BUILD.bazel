@@ -2,16 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# vmo_store library that can be shared across drivers
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+package(default_applicable_licenses = ["//:license"])
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+test_suite(
+    name = "tests",
+    tests = [":vmo-store-test"],
+    visibility = ["//src/lib:__pkg__"],
 )
 
-cc_library(
+# vmo_store library that can be shared across drivers
+fx_cc_library(
     name = "vmo_store",
     hdrs = [
         "growable_slab.h",
@@ -20,11 +26,61 @@ cc_library(
         "stored_vmo.h",
         "vmo_store.h",
     ],
+    # Uses Fuchsia-only Zircon VMO, VMAR, and BTI headers (zx, fzl).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers:__subpackages__",
+        "//src/connectivity/network/drivers/network-device/device:__pkg__",
+        "//src/connectivity/network/tun/network-tun:__pkg__",
+        "//src/devices/block/drivers:__subpackages__",
+        "//src/devices/radar/lib/vmo-manager:__pkg__",
+        "//src/devices/spi/drivers/aml-spi:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/stdcompat",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "test_bin",
+    srcs = [
+        "growable_slab_test.cc",
+        "map_pin_test.cc",
+        "owned_vmo_store_test.cc",
+        "typed_store_test.cc",
+    ],
+    gn_output_name = "vmo-store-test",
+    # Links Fuchsia-only vmo_store and fake-bti libraries.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//zircon/system/ulib/fzl",
-        "@fuchsia_sdk//pkg/fit-promise",
-        "@fuchsia_sdk//pkg/stdcompat",
-        "@fuchsia_sdk//pkg/zx",
+        ":vmo_store",
+        "//src/devices/testing/fake-bti",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
     ],
+)
+
+fx_unittest_component(
+    name = "vmo-store-test-component",
+    binary = ":test_bin",
+    component_name = "vmo-store-test",
+)
+
+fx_package(
+    name = "vmo-store-test-package",
+    package_name = "vmo-store-test",
+    test_components = [":vmo-store-test-component"],
+)
+
+fx_test(
+    name = "vmo-store-test",
+    environments = ["//build/testing/environments:emu_env"],
+    package = ":vmo-store-test-package",
 )
