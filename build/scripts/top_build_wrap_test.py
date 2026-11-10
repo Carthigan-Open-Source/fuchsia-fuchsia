@@ -33,6 +33,9 @@ class TopBuildWrapTest(unittest.TestCase):
         self.profile_wrapper = str(
             self.tmp_path / top_build_wrap._PROFILE_WRAPPER
         )
+        self.profile_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._PROFILE_WRAPPER
+        )
         self.reproxy_wrapper = str(
             self.tmp_path / top_build_wrap._REPROXY_WRAPPER
         )
@@ -307,8 +310,8 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertEqual(expected_hw_log.name, "hardware_profile.json")
         self.assertEqual(
             layer.prefix,
-            [
-                self.profile_wrapper,
+            self.profile_cmd
+            + [
                 "--system-log",
                 str(expected_sys_log),
                 "--",

@@ -13,6 +13,7 @@ group("tests") {
     ":bazel_tests",
     ":hardware_profiler_test($host_toolchain)",
     ":procfs_test($host_toolchain)",
+    ":profile_wrap_test($host_toolchain)",
     ":system_profiler_test($host_toolchain)",
   ]
 }
@@ -47,6 +48,19 @@ if (is_host) {
       ":hardware_profiler",
       ":procfs",
     ]
+  }
+
+  python_library("profile_wrap") {
+    sources = [ "profile_wrap.py" ]
+    library_deps = [
+      ":system_profiler",
+      "//build/scripts:signal_utils_lib",
+    ]
+  }
+
+  python_build_time_tests("profile_wrap_test") {
+    tests = [ "profile_wrap_test.py" ]
+    deps = [ ":profile_wrap" ]
   }
 }
 

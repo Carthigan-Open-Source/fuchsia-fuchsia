@@ -24,6 +24,7 @@ BT_FILE_DEPS=(
     "build/tui/build_tui_wrap.py"
     "build/resultstore/rsproxy_wrap.py"
     "build/rbe/reproxy_wrap.py"
+    "build/profile/profile_wrap.py"
     "build/rbe/profiles/default.json"
     "build/resultstore/profiles/default.json"
 

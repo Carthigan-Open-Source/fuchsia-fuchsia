@@ -22,6 +22,7 @@ import tempfile
 import time
 from typing import Mapping, Sequence, TextIO
 
+from build.profile import profile_wrap
 from build.rbe import reproxy_wrap
 from build.resultstore import rsproxy_wrap
 from build.scripts import python_subprocess
@@ -30,7 +31,7 @@ from build.tui import build_tui_wrap
 _SCRIPT: pathlib.Path = pathlib.Path(__file__)
 _SOURCE_DIR: pathlib.Path = _SCRIPT.resolve().parent.parent.parent
 
-_PROFILE_WRAPPER: pathlib.Path = pathlib.Path("build/profile/profile_wrap.sh")
+_PROFILE_WRAPPER: pathlib.Path = pathlib.Path("build/profile/profile_wrap.py")
 _HARDWARE_PROFILER: pathlib.Path = pathlib.Path(
     "build/profile/hardware_profiler.py"
 )
@@ -54,10 +55,12 @@ FAILURE_SUMMARY_RELPATH: pathlib.Path = (
     pathlib.Path(_TUI_LOGS_DIR) / _FAILURE_SUMMARY_TXT
 )
 
-_BUILD_PROFILE_DIR: str = "build_profile"
-_SYSTEM_PROFILE_JSON: str = "system_profile.json"
-_HARDWARE_PROFILE_JSON: str = "hardware_profile.json"
-_HARDWARE_PROFILE_CACHE_JSON: str = "hardware_profile.cache.json"
+_BUILD_PROFILE_DIR: str = profile_wrap.LOGS_SUBDIR
+_SYSTEM_PROFILE_JSON: str = profile_wrap.SYSTEM_PROFILE_JSON_NAME
+_HARDWARE_PROFILE_JSON: str = profile_wrap.HARDWARE_PROFILE_JSON_NAME
+_HARDWARE_PROFILE_CACHE_JSON: str = (
+    profile_wrap.HARDWARE_PROFILE_CACHE_JSON_NAME
+)
 
 _REPROXY_LOGS_DIR: str = reproxy_wrap.LOGS_SUBDIR
 _REPROXY_TMPDIRS_DIR: str = reproxy_wrap.TMPDIRS_SUBDIR
@@ -279,11 +282,12 @@ class WrapContext:
         system_profile_log = profile_log_dir / _SYSTEM_PROFILE_JSON
         hardware_profile_log = profile_log_dir / _HARDWARE_PROFILE_JSON
 
-        cmd = [
-            str(self.source_dir / _PROFILE_WRAPPER),
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _PROFILE_WRAPPER,
             "--system-log",
             str(system_profile_log),
-        ]
+        )
         if self.config.verbose:
             cmd.append("--verbose")
         cmd.append("--")
@@ -293,10 +297,7 @@ class WrapContext:
             name="profile",
             prefix=cmd,
             log_dir=profile_log_dir,
-            artifacts={
-                "system_profile": system_profile_log,
-                "hardware_profile": hardware_profile_log,
-            },
+            artifacts=profile_wrap.profile_artifacts(profile_log_dir),
             post_build_uploads=uploads,
         )
 

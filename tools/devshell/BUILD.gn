@@ -177,6 +177,7 @@ host_script_test_data("fx_bash_tests") {
         "//build/force_clean/force_clean_if_needed.py",
         "//build/profile/hardware_profiler.py",
         "//build/profile/profile_wrap.sh",
+        "//build/profile/profile_wrap.py",
         "//build/python/modules/serialization/serialization.py",
         "//build/rbe/fuchsia-reproxy-wrap.sh",
         "//build/rbe/reproxy_wrap.py",
