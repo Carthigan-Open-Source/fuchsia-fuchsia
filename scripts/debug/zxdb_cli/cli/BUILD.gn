@@ -6,10 +6,13 @@ import("//build/python/host.gni")
 import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
 
-group("tests") {
-  testonly = true
-  deps = [ ":cli_test($host_toolchain)" ]
-}
+_cli_tests = [
+  "tests/test_cli.py",
+  "commands/tests/test_lifecycle_commands.py",
+  "commands/tests/test_execution_commands.py",
+  "commands/tests/test_inspection_commands.py",
+  "commands/tests/test_breakpoint_commands.py",
+]
 
 if (is_host) {
   python_library("cli_lib") {
@@ -55,9 +58,40 @@ if (is_host) {
     ]
   }
 
-  python_host_test("cli_test") {
-    main_source = "tests/test_cli.py"
-    libraries = [ ":cli_lib" ]
-    test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
+  python_library("test_helpers") {
+    testonly = true
+    library_name = "cli"
+    sources = [
+      "tests/__init__.py",
+      "tests/helpers.py",
+    ]
+    deps = [ ":cli_lib" ]
+  }
+
+  foreach(test_source, _cli_tests) {
+    _test_name = get_path_info(test_source, "name")
+
+    python_host_test(_test_name) {
+      main_source = test_source
+      libraries = [
+        ":cli_lib",
+        ":test_helpers",
+      ]
+      test_data_deps = [ "//prebuilt/third_party/pydantic-core:test_data" ]
+    }
+  }
+
+  group("tests") {
+    testonly = true
+    deps = []
+    foreach(test_source, _cli_tests) {
+      _test_name = get_path_info(test_source, "name")
+      deps += [ ":$_test_name" ]
+    }
+  }
+} else {
+  group("tests") {
+    testonly = true
+    deps = [ ":tests($host_toolchain)" ]
   }
 }
