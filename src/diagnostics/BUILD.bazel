@@ -27,6 +27,7 @@ test_suite(
         "//src/diagnostics/lib/log-command:log-command-test",
         "//src/diagnostics/lib/ring-buffer:ring-buffer-tests",
         "//src/diagnostics/lib/sampler-config:sampler-config-tests",
+        "//src/diagnostics/log_listener:tests",
         "//src/diagnostics/tests/inspect-system:tests",
     ],
 )
