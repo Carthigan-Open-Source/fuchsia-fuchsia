@@ -114,7 +114,12 @@ pub fn sys_io_uring_register(
     let io_uring = file.downcast_file::<IoUringFileObject>().ok_or_else(|| errno!(EOPNOTSUPP))?;
     match opcode {
         IORING_REGISTER_BUFFERS => {
-            // TODO(https://fxbug.dev/297431387): Check nr_args for zero and return EINVAL here.
+            if arg.is_null() {
+                return error!(EFAULT);
+            }
+            if nr_args.raw() == 0 {
+                return error!(EINVAL);
+            }
             let iovec = IOVecPtr::new(current_task, arg);
             let buffers = current_task.read_iovec(iovec, nr_args)?;
             io_uring.register_buffers(buffers);

@@ -18,6 +18,7 @@
 namespace {
 
 using io_uring_helper::io_uring_enter;
+using io_uring_helper::io_uring_register;
 using io_uring_helper::io_uring_setup;
 
 // TODO(b/444216805): Re-enable once debian 12 fix is implemented.
@@ -118,6 +119,21 @@ TEST(IoUringTest, IoUringSetupDeferTaskrun) {
   params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
   fd = fbl::unique_fd(io_uring_setup(1, &params));
   ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+}
+
+TEST(IoUringTest, RegisterBuffersEmptyError) {
+  struct io_uring_params params = {};
+  fbl::unique_fd ring_fd(io_uring_setup(1, &params));
+  ASSERT_TRUE(ring_fd.is_valid()) << "io_uring_setup failed: " << strerror(errno);
+
+  int ret = io_uring_register(ring_fd.get(), IORING_REGISTER_BUFFERS, nullptr, 0);
+  EXPECT_EQ(ret, -1);
+  EXPECT_EQ(errno, EFAULT);
+
+  struct iovec iov = {};
+  ret = io_uring_register(ring_fd.get(), IORING_REGISTER_BUFFERS, &iov, 0);
+  EXPECT_EQ(ret, -1);
+  EXPECT_EQ(errno, EINVAL);
 }
 
 }  // namespace
