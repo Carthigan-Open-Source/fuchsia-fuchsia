@@ -464,7 +464,12 @@ pub(crate) fn do_in_tree_check(
     link_to_check: &str,
     in_tree_path: &Path,
 ) -> Result<PathBuf, DocCheckError> {
-    let rel_path = in_tree_path.strip_prefix("/").unwrap_or(in_tree_path);
+    // Resolve `.` and `..` before touching the filesystem so a path that escapes the root is
+    // rejected without probing the host or echoing `root_dir` in the error.
+    let normalized = normalize_path(in_tree_path).map_err(|e| {
+        DocCheckError::new_error(doc_line.line_num, doc_line.file_name.clone(), &e.to_string())
+    })?;
+    let rel_path = normalized.strip_prefix("/").unwrap_or(normalized.as_path());
     let filepath = root_dir.join(rel_path);
     if !path_helper::exists(&filepath) {
         // Look for missing the file extension.
@@ -524,18 +529,6 @@ pub(crate) fn do_in_tree_check(
             &format!("Error normalizing path: {:?}: {}", target_file, e),
         )
     })?;
-
-    let normalized_root = normalize_path(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-    if !normalized_target.starts_with(&normalized_root) {
-        return Err(DocCheckError::new_error(
-            doc_line.line_num,
-            doc_line.file_name.clone(),
-            &format!(
-                "relative path {:?} points outside root directory {:?}",
-                in_tree_path, root_dir
-            ),
-        ));
-    }
 
     Ok(normalized_target)
 }
@@ -605,33 +598,39 @@ pub(crate) fn is_intree_link(
             Err(e) => bail!("Invalid Url {}: {:?}", link_to_check, e),
         };
         let parts = uri.path().split('/').collect::<Vec<&str>>();
-        if parts.len() <= 3 {
-            let p = parts.join("/");
-            if p == format!("/{}/", project) || p == format!("/{}", project) {
-                return Ok(None);
-            }
+        // `parts[0]` is empty; `parts[1]` must be exactly the project, since the prefix check
+        // above also matches sibling repositories such as `fuchsia-infra`.
+        if parts.get(1) != Some(&project) {
+            return Ok(None);
         }
-        // skip over any branch spec. The first part is empty. It is +, or +show, or +log, etc.
-        // Short URLs such as .../+/HEAD, .../+/refs/heads or .../+/refs/heads/main have no file
-        // path; they are not in-tree links and must not index past the end of `parts`.
-        if parts.len() > 3 && parts[2].starts_with('+') {
+        // Without a segment after the project (`.../fuchsia`, `.../fuchsia/`) the link is the
+        // repository landing page.
+        let Some(first) = parts.get(2).filter(|segment| !segment.is_empty()) else {
+            return Ok(None);
+        };
+        // skip over any branch spec. It is +, or +show, or +log, etc.
+        // Short URLs such as .../+, .../+/HEAD, .../+/refs/heads or .../+/refs/heads/main have no
+        // file path; they are not in-tree links and must not index past the end of `parts`.
+        if first.starts_with('+') {
             let filepath = PathBuf::from("/");
             // Include all refs/heads except for "releases", which should be directly linked.
-            if parts[3] == "refs"
+            if parts.get(3) == Some(&"refs")
                 && parts.get(4) == Some(&"heads")
                 && parts.get(5).is_some_and(|branch| *branch != "releases")
                 && parts.get(6).is_some_and(|segment| !segment.is_empty())
             {
-                return Ok(Some(filepath.join(parts[6..].join("/"))));
-            } else if parts[3] == "HEAD"
+                return normalize_path(&filepath.join(parts[6..].join("/"))).map(Some);
+            } else if parts.get(3) == Some(&"HEAD")
                 && parts.get(4).is_some_and(|folder| *folder == docs_folder.to_string_lossy())
             {
-                return Ok(Some(filepath.join(parts[4..].join("/"))));
+                return normalize_path(&filepath.join(parts[4..].join("/"))).map(Some);
             } else {
                 return Ok(None);
             }
         } else {
-            return Ok(Some(PathBuf::from(parts.join("/"))));
+            // Drop the leading empty segment and the project so the path is rooted at the
+            // repository root, like the branch-spec arms above.
+            return normalize_path(&Path::new("/").join(parts[2..].join("/"))).map(Some);
         }
     } else if link_to_check.starts_with('/') {
         return normalize_path(Path::new(filepath)).map(Some);
@@ -1124,7 +1123,7 @@ mod tests {
             ("https://fuchsia.googlesource.com/fuchsia/+/HEAD/sdk/lib/fdio", None),
             (
                 "https://fuchsia.googlesource.com/fuchsia/docs/README.md",
-                Some(PathBuf::from("/fuchsia/docs/README.md")),
+                Some(PathBuf::from("/docs/README.md")),
             ),
             (
                 "https://fuchsia.googlesource.com/fuchsia/+/7461d8882167e7a9d1b494e3b1734d2c063830fc/build/package.gni#604",
@@ -1155,10 +1154,39 @@ mod tests {
                 "/some/root/dir_sibling/docs/README.md",
                 Some(PathBuf::from("/some/root/dir_sibling/docs/README.md")),
             ),
+            // Gerrit URL paths are normalized like the root_dir and leading-slash forms.
+            (
+                "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../src/main.cc",
+                Some(PathBuf::from("/src/main.cc")),
+            ),
+            (
+                "https://fuchsia.googlesource.com/fuchsia/+show/HEAD/docs/../src/main.cc",
+                Some(PathBuf::from("/src/main.cc")),
+            ),
+            (
+                "https://fuchsia.googlesource.com/fuchsia/docs/../src/main.cc",
+                Some(PathBuf::from("/src/main.cc")),
+            ),
+            // A query string is split off before normalization.
+            (
+                "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../src/main.cc?format=TEXT",
+                Some(PathBuf::from("/src/main.cc")),
+            ),
         ];
         for (link_to_check, expected) in test_cases {
             let result = is_intree_link(project, root_dir, &docs_folder, link_to_check)?;
             assert_eq!(result, expected, "link: {link_to_check}");
+        }
+        // Gerrit URL paths that climb past the repository root are rejected before any caller
+        // can join them onto root_dir.
+        for escaping_url in [
+            "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../../../../etc/passwd",
+            "https://fuchsia.googlesource.com/fuchsia/+show/HEAD/docs/../../etc/passwd",
+            "https://fuchsia.googlesource.com/fuchsia/docs/../../etc/passwd",
+        ] {
+            let err = is_intree_link(project, root_dir, &docs_folder, escaping_url)
+                .expect_err(&format!("expected beyond-root error: {escaping_url}"));
+            assert!(err.to_string().contains("references parent beyond root"), "{err}");
         }
         // An empty root_dir never matches as a prefix.
         assert_eq!(
@@ -1169,11 +1197,17 @@ mod tests {
         // Gerrit URLs with a branch spec but no file path are not in-tree links and must not
         // index past the end of the path segments or resolve to the repository root.
         for short_url in [
+            "https://fuchsia.googlesource.com/fuchsia/+",
+            "https://fuchsia.googlesource.com/fuchsia/+show",
             "https://fuchsia.googlesource.com/fuchsia/+/HEAD",
             "https://fuchsia.googlesource.com/fuchsia/+/refs",
             "https://fuchsia.googlesource.com/fuchsia/+/refs/heads",
             "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main",
             "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/",
+            // A repository whose name only shares the project's prefix is not this tree.
+            "https://fuchsia.googlesource.com/fuchsia-infra",
+            "https://fuchsia.googlesource.com/fuchsia-infra/docs/README.md",
+            "https://fuchsia.googlesource.com/fuchsia-infra/+/refs/heads/main/docs/README.md",
         ] {
             assert_eq!(
                 is_intree_link(project, root_dir, &docs_folder, short_url)?,
@@ -1385,6 +1419,35 @@ mod tests {
                     PathBuf::from("some/file.md"),
                     "in-tree link to /docs/no-extension could not be found at \"/path/to/fuchsia/docs/no-extension\"",
                     "\"no-extension.md\"",
+                )),
+            ),
+            // Paths that climb past the root are rejected before any filesystem probe, with the
+            // same message whether or not the host path exists, and without naming root_dir.
+            (
+                "/docs/../../../../etc/passwd",
+                "/docs/../../../../etc/passwd",
+                Some(DocCheckError::new_error(
+                    1,
+                    PathBuf::from("some/file.md"),
+                    "Cannot normalize /docs/../../../../etc/passwd, references parent beyond root.",
+                )),
+            ),
+            (
+                "/docs/../../../../etc/missing.md",
+                "/docs/../../../../etc/missing.md",
+                Some(DocCheckError::new_error(
+                    1,
+                    PathBuf::from("some/file.md"),
+                    "Cannot normalize /docs/../../../../etc/missing.md, references parent beyond root.",
+                )),
+            ),
+            (
+                "../etc/passwd",
+                "../etc/passwd",
+                Some(DocCheckError::new_error(
+                    1,
+                    PathBuf::from("some/file.md"),
+                    "Cannot normalize ../etc/passwd, references parent beyond root.",
                 )),
             ),
         ];

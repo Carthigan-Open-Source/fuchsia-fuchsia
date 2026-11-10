@@ -2835,6 +2835,53 @@ redirects:
     }
 
     #[test]
+    fn test_check_redirects_rejects_parent_traversal_targets() -> Result<()> {
+        // An absolute root so the assertions below can prove it is never echoed.
+        let root_dir = PathBuf::from("/path/to/fuchsia");
+        let docs_folder = PathBuf::from("docs");
+        let project = "fuchsia";
+        let filename = PathBuf::from("_redirects.yaml");
+
+        // `..` in a Gerrit-style or root-relative target, wildcard or not, is rejected by path
+        // normalization before the target is joined onto root_dir and probed on disk.
+        let yaml_value: Value = serde_yaml::from_str(
+            r#"
+redirects:
+- from: /docs/old_escape_gerrit/...
+  to: https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../../../../etc/passwd...
+- from: /docs/old_escape_docs_main/...
+  to: https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../src/...
+- from: /docs/old_escape_slash/...
+  to: /docs/../../../../etc/passwd...
+- from: /docs/old_file_escape.md
+  to: https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../../../../etc/passwd
+            "#,
+        )?;
+
+        let errors =
+            check_redirects(&root_dir, &docs_folder, project, &filename, &yaml_value, false)
+                .expect("Expected traversal targets to be rejected");
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+
+        assert_eq!(
+            messages,
+            vec![
+                "Error checking path https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../../../../etc/passwd...: Cannot normalize /docs/../../../../etc/passwd, references parent beyond root.",
+                "in-tree link to https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../src/... must be in '/docs' or '/reference' directory",
+                "Error checking path /docs/../../../../etc/passwd...: Cannot normalize /docs/../../../../etc/passwd, references parent beyond root.",
+                "Error checking path https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/docs/../../../../etc/passwd: Cannot normalize /docs/../../../../etc/passwd, references parent beyond root.",
+            ]
+        );
+        // No message reveals whether the host path exists or where the checkout lives.
+        assert!(
+            messages.iter().all(|m| !m.contains("Directory:") && !m.contains("/path/to/fuchsia")),
+            "{messages:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn test_check_deprecated_docs() -> Result<()> {
         let checker = YamlChecker {
             root_dir: PathBuf::from("."),
