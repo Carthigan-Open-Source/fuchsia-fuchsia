@@ -156,9 +156,12 @@ fuchsia_unittest_package("usb-cdc-ecm-integration-test") {
   deps = [
     ":usb-cdc-ecm",
     ":usb-cdc-ecm-integration",
-    "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration",
     "//src/connectivity/ethernet/drivers/usb-cdc-function",
-    "//src/connectivity/network/drivers/network-device",
+
+    # TODO(https://fxbug.dev/317149053): Re-add netdevice-migration and
+    # network-device once DriverBase2 no longer clears the per-DSO global
+    # fdf::Logger when one of multiple colocated network-device instances in
+    # driver-host-root tears down, and re-enable DISABLED_TransmitReceive.
     "//src/devices/board/drivers/integration-test",
     "//src/devices/bus/drivers/platform",
     "//src/devices/usb/drivers/usb-bus",
@@ -166,6 +169,15 @@ fuchsia_unittest_package("usb-cdc-ecm-integration-test") {
     "//src/devices/usb/drivers/usb-peripheral",
     "//src/devices/usb/drivers/usb-virtual-bus",
   ]
+
+  # usb-virtual-bus-launcher's EventWatcher closes the FunctionRegistered event
+  # channel with ZX_ERR_CANCELED once registration completes, which causes
+  # usb-peripheral to log at ERROR severity.
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 group("tests") {

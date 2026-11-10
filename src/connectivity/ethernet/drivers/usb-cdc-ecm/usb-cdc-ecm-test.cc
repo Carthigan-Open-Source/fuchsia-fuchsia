@@ -25,9 +25,12 @@
 #include <zircon/syscalls.h>
 
 #include <algorithm>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <fbl/string.h>
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <src/devices/lib/client/device_topology.h>
 #include <usb/cdc.h>
@@ -334,6 +337,96 @@ void TransmitAndReceive(NetworkDeviceInterface& a, NetworkDeviceInterface& b,
       ASSERT_EQ(b, read_data++);
     }
   }
+}
+
+// Waits for each path segment in |path| to appear in |dir_fd|, opening intermediate segments as
+// directories without connecting to any devfs protocol, controller, or device_topology service
+// (connecting to device_topology on classless nodes triggers a devfs allowlist debug assertion).
+zx_status_t WaitForTopologicalNode(int dir_fd, std::string_view path) {
+  fbl::unique_fd owned_dir;
+  int current_fd = dir_fd;
+  while (!path.empty()) {
+    const size_t slash = path.find('/');
+    const std::string_view segment =
+        (slash == std::string_view::npos) ? path : path.substr(0, slash);
+    if (segment.empty()) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    std::string target(segment);
+    zx_status_t watch_status = fdio_watch_directory(
+        current_fd,
+        [](int, int event, const char* fn, void* cookie) {
+          if (event != WATCH_EVENT_ADD_FILE) {
+            return ZX_OK;
+          }
+          const auto* expected = static_cast<const std::string*>(cookie);
+          return (*expected == fn) ? ZX_ERR_STOP : ZX_OK;
+        },
+        ZX_TIME_INFINITE, &target);
+    if (watch_status != ZX_ERR_STOP) {
+      return watch_status;
+    }
+    if (slash == std::string_view::npos) {
+      return ZX_OK;
+    }
+    fbl::unique_fd next_dir;
+    if (zx_status_t status = fdio_open3_fd_at(
+            current_fd, target.c_str(),
+            uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
+            next_dir.reset_and_get_address());
+        status != ZX_OK) {
+      return status;
+    }
+    owned_dir = std::move(next_dir);
+    current_fd = owned_dir.get();
+    path.remove_prefix(slash + 1);
+  }
+  return ZX_ERR_INVALID_ARGS;
+}
+
+// Binds the driver over the virtual bus, then unbinds it with the interrupt transfer queued.
+// Uses a single USB configuration (without loading network-device) so at most one instance of each
+// DriverBase2 DSO runs in driver-host-root during teardown (see https://fxbug.dev/317149053).
+TEST(UsbCdcEcmBindTest, BindThenUnbind) {
+  zx::result bus = BusLauncher::Create();
+  ASSERT_OK(bus.status_value());
+
+  namespace usb_peripheral = fuchsia_hardware_usb_peripheral;
+  using ConfigurationDescriptor =
+      ::fidl::VectorView<fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor>;
+
+  usb_peripheral::wire::DeviceDescriptor device_desc = {};
+  device_desc.bcd_usb = htole16(0x0200);
+  device_desc.b_max_packet_size0 = 64;
+  device_desc.bcd_device = htole16(0x0100);
+  device_desc.b_num_configurations = 1;
+  device_desc.manufacturer = fidl::StringView(kManufacturer);
+  device_desc.product = fidl::StringView(kProduct);
+  device_desc.serial = fidl::StringView(kSerial);
+  device_desc.id_vendor = htole16(0x18D1);
+  device_desc.id_product = htole16(0xA020);
+
+  usb_peripheral::wire::FunctionDescriptor usb_cdc_ecm_function_desc = {
+      .interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
+      .interface_subclass = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
+      .interface_protocol = 0,
+  };
+  std::vector<usb_peripheral::wire::FunctionDescriptor> function_descs = {
+      usb_cdc_ecm_function_desc,
+  };
+  std::vector<ConfigurationDescriptor> config_descs = {
+      ConfigurationDescriptor::FromExternal(function_descs),
+  };
+
+  ASSERT_OK(bus->SetupPeripheralDevice(std::move(device_desc), std::move(config_descs)));
+
+  ASSERT_OK(WaitForTopologicalNode(bus->GetRootFd(),
+                                   "usb-virtual-host/usb-bus/000/000/asc-000/usb-cdc-ecm"));
+  ASSERT_OK(WaitForTopologicalNode(
+      bus->GetRootFd(), "usb-virtual-device/usb-peripheral/function-000/usb-cdc-netdev"));
+
+  ASSERT_OK(bus->ClearPeripheralDeviceFunctions());
+  ASSERT_OK(bus->Disable());
 }
 
 // TODO(b/316176095): Re-enable test after ensuring it works with DFv2.

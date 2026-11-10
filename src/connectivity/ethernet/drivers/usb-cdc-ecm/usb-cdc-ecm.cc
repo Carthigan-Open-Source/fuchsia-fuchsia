@@ -17,6 +17,7 @@
 #include <zircon/status.h>
 
 #include <cinttypes>
+#include <tuple>
 
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
@@ -50,16 +51,66 @@ static bool WantInterface(usb_interface_descriptor_t* intf, void* arg) {
   return intf->b_interface_class == fidl::ToUnderlying(fdescriptor::UsbClass::kCdc);
 }
 
+static bool HasCdcDataInterface(usb::UsbDevice& usb) {
+  std::optional<usb::InterfaceList> interfaces;
+  if (usb::InterfaceList::Create(usb, /*skip_alt=*/true, &interfaces) != ZX_OK) {
+    return false;
+  }
+  for (const usb::Interface& interface : *interfaces) {
+    if (interface.descriptor()->b_interface_class ==
+        fidl::ToUnderlying(fdescriptor::UsbClass::kCdc)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void UsbCdcEcm::Stop(fdf::StopCompleter completer) {
   int_wait_.Cancel();
 
-  // TODO: Instead of taking the lock here and holding up the whole driver host, offload to the
-  // worker thread and take ownership of the completer.
   {
     fbl::AutoLock tx_lock(&mutex_);
     unbound_ = true;
+    while (rx_requeues_in_progress_ > 0) {
+      rx_requeues_done_.Wait(&mutex_);
+    }
+    // EthernetImplStop() returns the client's netbufs. Anything still queued belongs to a client
+    // that is already gone, so release it without calling its completion callback.
+    while (auto op = pending_tx_queue_.pop()) {
+      std::ignore = op->take();
+    }
+  }
+
+  // Cancel all pending USB transfers outside mutex_ so completions can acquire mutex_.
+  auto cancel_all = [this](const std::optional<EcmEndpoint>& endpoint) {
+    if (!endpoint.has_value()) {
+      return;
+    }
+    if (zx_status_t status = usb_.CancelAll(endpoint->addr); status != ZX_OK) {
+      fdf::warn("Failed to cancel transfers on endpoint 0x{:02x}: {}", endpoint->addr,
+                zx_status_get_string(status));
+    }
+  };
+  cancel_all(int_endpoint_);
+  cancel_all(rx_endpoint_);
+  cancel_all(tx_endpoint_);
+
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (in_flight_requests_ > 0) {
+      stop_completer_.emplace(std::move(completer));
+      return;
+    }
   }
   completer(zx::ok());
+}
+
+std::optional<fdf::StopCompleter> UsbCdcEcm::TakeStopCompleterOnLastRequestLocked() {
+  ZX_DEBUG_ASSERT(in_flight_requests_ > 0);
+  if (--in_flight_requests_ == 0 && stop_completer_.has_value()) {
+    return std::exchange(stop_completer_, std::nullopt);
+  }
+  return std::nullopt;
 }
 
 void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
@@ -84,6 +135,7 @@ void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
     std::optional<usb::Request<>> request;
     size_t request_size = usb::Request<>::RequestSize(parent_req_size_);
     while ((request = rx_request_pool_.Get(request_size))) {
+      in_flight_requests_++;
       usb_.RequestQueue(request->take(), &callback);
     }
 
@@ -119,9 +171,15 @@ zx_status_t UsbCdcEcm::EthernetImplQuery(uint32_t options, ethernet_info_t* info
 }
 
 void UsbCdcEcm::EthernetImplStop() {
-  fbl::AutoLock tx_lock(&mutex_);
-  fbl::AutoLock ethernet_lock(&ethernet_mutex_);
-  ethernet_ifc_.ops = nullptr;
+  eth::BorrowedOperationQueue<> pending_tx;
+  {
+    fbl::AutoLock tx_lock(&mutex_);
+    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+    ethernet_ifc_.ops = nullptr;
+    pending_tx = std::move(pending_tx_queue_);
+  }
+  // Return queued netbufs while the client that owns their completion callbacks is alive.
+  pending_tx.CompleteAll(ZX_ERR_UNAVAILABLE);
 }
 
 zx_status_t UsbCdcEcm::EthernetImplStart(const ethernet_ifc_protocol_t* ifc) {
@@ -265,6 +323,21 @@ void UsbCdcEcm::HandleInterrupt(usb::Request<void>& request) {
   }
 }
 
+void UsbCdcEcm::InterruptComplete(usb_request_t* request) {
+  int_event_.signal(0, ZX_USER_SIGNAL_0);
+
+  std::optional<fdf::StopCompleter> completer;
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+      completer.emplace(std::move(*c));
+    }
+  }
+  if (completer.has_value()) {
+    (*completer)(zx::ok());
+  }
+}
+
 void UsbCdcEcm::ScheduleInterruptTask(async_dispatcher_t* dispatcher) {
   usb_request_complete_callback_t complete = {
       .callback = [](void* ctx, usb_request_t* request) -> void {
@@ -274,6 +347,11 @@ void UsbCdcEcm::ScheduleInterruptTask(async_dispatcher_t* dispatcher) {
   };
 
   int_event_.signal(ZX_USER_SIGNAL_0, 0);  // clear signal.
+  fbl::AutoLock lock(&mutex_);
+  if (unbound_) {
+    return;
+  }
+  in_flight_requests_++;
   usb_.RequestQueue(interrupt_request_->request(), &complete);
   int_wait_.Begin(dispatcher);
 }
@@ -287,7 +365,8 @@ void UsbCdcEcm::TaskHandler(async_dispatcher_t* dispatcher, async::WaitBase* wai
   zx_status_t request_status = interrupt_request_->request()->response.status;
   if (request_status == ZX_OK) {
     HandleInterrupt(interrupt_request_.value());
-  } else if (request_status == ZX_ERR_PEER_CLOSED || request_status == ZX_ERR_IO_NOT_PRESENT) {
+  } else if (request_status == ZX_ERR_PEER_CLOSED || request_status == ZX_ERR_IO_NOT_PRESENT ||
+             request_status == ZX_ERR_CANCELED) {
     fdf::debug("Terminating interrupt handling thread");
     return;
   } else if (request_status == ZX_ERR_IO_REFUSED || request_status == ZX_ERR_IO_INVALID) {
@@ -395,9 +474,6 @@ zx_status_t UsbCdcEcm::Init() {
     rx_buf_remain -= rx_buf_sz;
   }
 
-  // Kick off the interrupt handler
-  ScheduleInterruptTask(dispatcher());
-
   return ZX_OK;
 }
 
@@ -420,19 +496,26 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
     return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
   }
 
-  zx::result<ddk::UsbCompositeProtocolClient> usb_composite_client =
-      compat::ConnectBanjo<ddk::UsbCompositeProtocolClient>(incoming);
-  if (usb_composite_client.is_error()) {
-    fdf::error("Failed to connect to USB composite banjo protocol: {}", usb_composite_client);
-    return usb_composite_client.take_error();
-  }
-  usb_composite_protocol_t usb_composite;
-  usb_composite_client->GetProto(&usb_composite);
+  // When bound to an Interface Association Descriptor (BIND_PROTOCOL.INTERFACE_ASSOCIATION),
+  // usb-composite already includes both the communications and CDC data interfaces in usb_'s
+  // descriptor list. Only claim additional interfaces when bound to the standalone communications
+  // interface (BIND_PROTOCOL.INTERFACE).
+  if (!HasCdcDataInterface(usb_)) {
+    zx::result<ddk::UsbCompositeProtocolClient> usb_composite_client =
+        compat::ConnectBanjo<ddk::UsbCompositeProtocolClient>(incoming);
+    if (usb_composite_client.is_error()) {
+      fdf::error("Failed to connect to USB composite banjo protocol: {}", usb_composite_client);
+      return usb_composite_client.take_error();
+    }
+    usb_composite_protocol_t usb_composite;
+    usb_composite_client->GetProto(&usb_composite);
 
-  if (zx_status_t status = usb_claim_additional_interfaces(&usb_composite, WantInterface, nullptr);
-      status != ZX_OK) {
-    fdf::error("Failed to claim additional interfaces: {}", zx::make_result(status));
-    return zx::error(status);
+    if (zx_status_t status =
+            usb_claim_additional_interfaces(&usb_composite, WantInterface, nullptr);
+        status != ZX_OK) {
+      fdf::error("Failed to claim additional interfaces: {}", zx::make_result(status));
+      return zx::error(status);
+    }
   }
 
   zx_status_t status = zx::event::create(0, &int_event_);
@@ -440,6 +523,8 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
     fdf::error("Failed to create interrupt event ({})", zx_status_get_string(status));
     return zx::error(status);
   }
+  int_wait_.set_object(int_event_.get());
+  int_wait_.set_trigger(ZX_USER_SIGNAL_0);
 
   if (zx_status_t status = Init(); status != ZX_OK) {
     fdf::error("Failed to initialize device: {}", zx::make_result(status));
@@ -467,6 +552,7 @@ zx::result<> UsbCdcEcm::Start(fdf::DriverContext context) {
   }
   child_ = std::move(child.value());
 
+  ScheduleInterruptTask(dispatcher());
   return zx::ok();
 }
 
@@ -504,37 +590,63 @@ zx_status_t UsbCdcEcm::SendLocked(const eth::BorrowedOperation<void>& op) {
           },
       .ctx = this,
   };
+  in_flight_requests_++;
   usb_.RequestQueue(request->take(), &complete);
   return ZX_OK;
 }
 
 void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
   usb::Request<> request(usb_request, parent_req_size_);
+  const zx_status_t response_status = request.request()->response.status;
 
-  if (request.request()->response.status != ZX_OK) {
-    fdf::debug("UsbReadComplete called with status {}",
-               zx_status_get_string(request.request()->response.status));
+  if (response_status != ZX_OK) {
+    fdf::debug("UsbReadComplete called with status {}", zx_status_get_string(response_status));
   }
 
-  if (request.request()->response.status == ZX_ERR_IO_NOT_PRESENT) {
+  auto request_cleanup = fit::defer([this, &request, response_status]() {
+    std::optional<fdf::StopCompleter> completer;
+    bool requeue = false;
+    {
+      fbl::AutoLock lock(&mutex_);
+      if (unbound_ || response_status == ZX_ERR_IO_NOT_PRESENT ||
+          response_status == ZX_ERR_CANCELED || response_status == ZX_ERR_PEER_CLOSED) {
+        rx_request_pool_.Add(std::move(request));
+        if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+          completer.emplace(std::move(*c));
+        }
+      } else {
+        // Stop() waits for in-progress requeues before it cancels the rx endpoint.
+        rx_requeues_in_progress_++;
+        requeue = true;
+      }
+    }
+    if (requeue) {
+      usb_request_complete_callback_t complete = {
+          .callback =
+              [](void* ctx, usb_request_t* request) {
+                static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
+              },
+          .ctx = this,
+      };
+      // Queued without mutex_ held: the HCI may complete the request inline, re-entering here.
+      usb_.RequestQueue(request.take(), &complete);
+      fbl::AutoLock lock(&mutex_);
+      if (--rx_requeues_in_progress_ == 0) {
+        rx_requeues_done_.Broadcast();
+      }
+    }
+    if (completer.has_value()) {
+      (*completer)(zx::ok());
+    }
+  });
+
+  if (response_status == ZX_ERR_IO_NOT_PRESENT) {
     fdf::warn("USB device not present");
-    // The device has gone away, instead of requeueing the request - add it back to the pool. If the
-    // device comes back online it will be queued then.
-    fbl::AutoLock lock(&mutex_);
-    rx_request_pool_.Add(std::move(request));
     return;
   }
-
-  auto request_cleanup = fit::defer([this, &request]() {
-    usb_request_complete_callback_t complete = {
-        .callback =
-            [](void* ctx, usb_request_t* request) {
-              static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
-            },
-        .ctx = this,
-    };
-    usb_.RequestQueue(request.take(), &complete);
-  });
+  if (response_status == ZX_ERR_CANCELED || response_status == ZX_ERR_PEER_CLOSED) {
+    return;
+  }
 
   if (request.request()->response.status == ZX_ERR_IO_REFUSED) {
     fdf::debug("Resetting receive endpoint");
@@ -591,17 +703,26 @@ void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
   }
 
   // Return transmission buffer to pool
-  fbl::AutoLock tx_lock(&mutex_);
-  tx_request_pool_.Add(std::move(request));
-
-  while (!pending_tx_queue_.is_empty()) {
-    auto op = pending_tx_queue_.pop().value();
-    zx_status_t status = SendLocked(op);
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      pending_tx_queue_.push_next(std::move(op));
-      break;
+  std::optional<fdf::StopCompleter> completer;
+  {
+    fbl::AutoLock tx_lock(&mutex_);
+    tx_request_pool_.Add(std::move(request));
+    if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+      completer.emplace(std::move(*c));
     }
-    op.Complete(status);
+
+    while (!pending_tx_queue_.is_empty()) {
+      auto op = pending_tx_queue_.pop().value();
+      zx_status_t status = SendLocked(op);
+      if (status == ZX_ERR_SHOULD_WAIT) {
+        pending_tx_queue_.push_next(std::move(op));
+        break;
+      }
+      op.Complete(status);
+    }
+  }
+  if (completer.has_value()) {
+    (*completer)(zx::ok());
   }
 }
 
