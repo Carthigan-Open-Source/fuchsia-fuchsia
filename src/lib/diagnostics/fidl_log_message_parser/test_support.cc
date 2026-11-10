@@ -369,19 +369,20 @@ std::vector<zx::vmo> EncodeJsonBatchToFxtVmos(const std::vector<std::string>& js
 
 fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
                  std::string>
-ConvertFormattedContentForTest(fuchsia::diagnostics::FormattedContent content) {
-  if (content.is_fxt()) {
+ConvertFormattedContentForTest(fuchsia_diagnostics::FormattedContent content) {
+  if (content.fxt().has_value()) {
     return fidl_log_message_parser::ConvertFormattedContentToLogMessages(std::move(content));
   }
-  if (!content.is_json()) {
+  if (!content.json().has_value()) {
     return fpromise::error("Expected json or FXT content");
   }
 
+  fsl::SizedVmo sized_vmo(std::move(content.json()->vmo()), content.json()->size());
   std::string data;
-  if (!fsl::StringFromVmo(content.json(), &data)) {
+  if (!fsl::StringFromVmo(sized_vmo, &data)) {
     return fpromise::error("Failed to read string from VMO");
   }
-  content.json().vmo.reset();
+  sized_vmo.vmo().reset();
 
   rapidjson::Document d;
   d.Parse(std::move(data));
@@ -421,10 +422,8 @@ ConvertFormattedContentForTest(fuchsia::diagnostics::FormattedContent content) {
       output.emplace_back(fpromise::error("Failed to set content size on FXT VMO"));
       continue;
     }
-    fuchsia::diagnostics::FormattedContent fxt_content;
-    fxt_content.set_fxt(std::move(vmo));
-    auto decoded_results =
-        fidl_log_message_parser::ConvertFormattedContentToLogMessages(std::move(fxt_content));
+    auto decoded_results = fidl_log_message_parser::ConvertFormattedContentToLogMessages(
+        fuchsia_diagnostics::FormattedContent::WithFxt(std::move(vmo)));
     if (decoded_results.is_error()) {
       output.emplace_back(fpromise::error(decoded_results.error()));
     } else if (decoded_results.value().empty()) {

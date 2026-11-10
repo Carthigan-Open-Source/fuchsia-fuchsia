@@ -467,10 +467,9 @@ class ZirconComponentManager::TestLauncher : public fxl::RefCountedThreadSafe<Te
         auto& artifact = event.details()->suite_artifact_generated()->artifact().value();
         if (artifact.log()) {
           FX_CHECK(artifact.log()->batch());
-          fuchsia::diagnostics::BatchIteratorPtr log_listener;
-          log_listener.Bind(artifact.log()->batch()->TakeChannel());
           log_listener_ = std::make_unique<diagnostics::fidl_log_message_parser::LogBatchIterator>(
-              std::move(log_listener), fuchsia::diagnostics::Format::FXT);
+              std::move(artifact.log()->batch().value()), fuchsia_diagnostics::Format::kFxt,
+              async_get_default_dispatcher());
           log_listener_->GetNext(
               [self = fxl::RefPtr<TestLauncher>(this)](auto res) { self->OnLog(std::move(res)); });
         }

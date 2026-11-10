@@ -50,7 +50,7 @@ source_set("src") {
   public_deps = [
     "encoding:encoder",
     "fidl:fuchsia.feedback.internal_cpp",
-    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
     "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
     "//sdk/lib/async_patterns/cpp",
     "//sdk/lib/fit",

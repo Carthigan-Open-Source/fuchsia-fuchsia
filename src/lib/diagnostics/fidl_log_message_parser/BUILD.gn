@@ -9,17 +9,15 @@ source_set("fidl_log_message_parser") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+    "//sdk/lib/async",
+    "//sdk/lib/fit",
     "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",
     "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:log_decoder_api",
   ]
-  deps = [
-    "//sdk/lib/async",
-    "//sdk/lib/async-default",
-    "//zircon/system/ulib/zx",
-  ]
+  deps = [ "//zircon/system/ulib/zx" ]
 }
 
 source_set("test_support") {
@@ -30,7 +28,7 @@ source_set("test_support") {
   ]
 
   public_deps = [
-    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",

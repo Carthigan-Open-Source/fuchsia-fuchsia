@@ -2,16 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/diagnostics/cpp/fidl.h>
+#include <fidl/fuchsia.diagnostics/cpp/fidl.h>
 #include <fuchsia/logger/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/fidl/cpp/binding.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/syslog/cpp/log_message_impl.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <cinttypes>
 #include <optional>
+#include <string_view>
 
 #include <gtest/gtest.h>
 #include <src/lib/diagnostics/fidl_log_message_parser/log_message.h>
@@ -22,9 +23,16 @@
 #include "src/lib/diagnostics/fidl_log_message_parser/test_support.h"
 #include "src/lib/fxl/strings/join_strings.h"
 
-using fuchsia::diagnostics::FormattedContent;
+using fuchsia_diagnostics::FormattedContent;
 
 namespace {
+
+FormattedContent JsonFormattedContent(std::string_view json) {
+  fsl::SizedVmo vmo;
+  FX_CHECK(fsl::VmoFromString(json, &vmo));
+  return FormattedContent::WithJson(
+      fuchsia_mem::Buffer{{.vmo = std::move(vmo.vmo()), .size = vmo.size()}});
+}
 
 // Test compatibility shim: routes ConvertFormattedContentToLogMessages through
 // ConvertFormattedContentForTest which transcodes JSON payloads to FXT and decodes
@@ -36,66 +44,69 @@ ConvertFormattedContentToLogMessages(FormattedContent content) {
       std::move(content));
 }
 
-class FakeBatchIterator : public fuchsia::diagnostics::BatchIterator {
+class FakeBatchIterator : public fidl::Server<fuchsia_diagnostics::BatchIterator> {
  public:
-  void GetNext(GetNextCallback callback) override {
-    if (should_error_) {
-      fuchsia::diagnostics::BatchIterator_GetNext_Result result;
-      result.set_err(error_to_return_);
-      callback(std::move(result));
+  FakeBatchIterator()
+      : should_error_(false),
+        error_to_return_(fuchsia_diagnostics::ReaderError::kIo),
+        hold_completer_(false) {}
+
+  void GetNext(GetNextCompleter::Sync& completer) override {
+    if (hold_completer_) {
+      held_completers_.push_back(completer.ToAsync());
       return;
     }
 
-    fuchsia::diagnostics::BatchIterator_GetNext_Result result;
-    fuchsia::diagnostics::BatchIterator_GetNext_Response response;
-    response.batch = std::move(batch_);
-    result.set_response(std::move(response));
-    callback(std::move(result));
+    if (should_error_) {
+      completer.Reply(fit::error(error_to_return_));
+      return;
+    }
+
+    completer.Reply(
+        fit::ok(fuchsia_diagnostics::BatchIteratorGetNextResponse{{.batch = std::move(batch_)}}));
   }
 
-  void WaitForReady(WaitForReadyCallback callback) override {
-    fuchsia::diagnostics::BatchIterator_WaitForReady_Result result;
-    fuchsia::diagnostics::BatchIterator_WaitForReady_Response response;
-    result.set_response(std::move(response));
-    callback(std::move(result));
-  }
+  void WaitForReady(WaitForReadyCompleter::Sync& completer) override { completer.Reply(); }
 
-  void handle_unknown_method(uint64_t ordinal, bool method_has_response) override {
-    // No-op
-  }
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_diagnostics::BatchIterator> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {}
 
-  void SetBatch(std::vector<fuchsia::diagnostics::FormattedContent> batch) {
+  void SetBatch(std::vector<FormattedContent> batch) {
     batch_ = std::move(batch);
     should_error_ = false;
   }
 
-  void SetError(fuchsia::diagnostics::ReaderError error) {
+  void SetError(fuchsia_diagnostics::ReaderError error) {
     error_to_return_ = error;
     should_error_ = true;
   }
 
+  void HoldCompleter(bool hold) { hold_completer_ = hold; }
+
+  void ClearHeld() { held_completers_.clear(); }
+
  private:
-  std::vector<fuchsia::diagnostics::FormattedContent> batch_;
-  bool should_error_ = false;
-  fuchsia::diagnostics::ReaderError error_to_return_;
+  std::vector<FormattedContent> batch_;
+  bool should_error_;
+  fuchsia_diagnostics::ReaderError error_to_return_;
+  bool hold_completer_;
+  std::vector<GetNextCompleter::Async> held_completers_;
 };
 
 class LogBatchIteratorTestHelper {
  public:
-  LogBatchIteratorTestHelper()
-      : loop_(&kAsyncLoopConfigNoAttachToCurrentThread), binding_(&fake_iterator_) {
-    fuchsia::diagnostics::BatchIteratorPtr ptr;
-    auto request = ptr.NewRequest(loop_.dispatcher());
-    binding_.Bind(std::move(request), loop_.dispatcher());
+  LogBatchIteratorTestHelper() : loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_diagnostics::BatchIterator>::Create();
+    binding_.emplace(loop_.dispatcher(), std::move(server_end), &fake_iterator_,
+                     fidl::kIgnoreBindingClosure);
     iterator_ = std::make_unique<diagnostics::fidl_log_message_parser::LogBatchIterator>(
-        std::move(ptr), fuchsia::diagnostics::Format::FXT);
+        std::move(client_end), fuchsia_diagnostics::Format::kFxt, loop_.dispatcher());
   }
 
-  void SetBatch(std::vector<fuchsia::diagnostics::FormattedContent> batch) {
-    fake_iterator_.SetBatch(std::move(batch));
-  }
+  void SetBatch(std::vector<FormattedContent> batch) { fake_iterator_.SetBatch(std::move(batch)); }
 
-  void SetError(fuchsia::diagnostics::ReaderError error) { fake_iterator_.SetError(error); }
+  void SetError(fuchsia_diagnostics::ReaderError error) { fake_iterator_.SetError(error); }
 
   fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
                    std::string>
@@ -118,7 +129,7 @@ class LogBatchIteratorTestHelper {
  private:
   async::Loop loop_;
   FakeBatchIterator fake_iterator_;
-  fidl::Binding<fuchsia::diagnostics::BatchIterator> binding_;
+  std::optional<fidl::ServerBinding<fuchsia_diagnostics::BatchIterator>> binding_;
   std::unique_ptr<diagnostics::fidl_log_message_parser::LogBatchIterator> iterator_;
 };
 
@@ -131,7 +142,7 @@ class FxtToLogMessageTranscoderForTest {
   fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
                    std::string>
   Transcode(FormattedContent content) {
-    if (content.Which() == FormattedContent::Tag::Invalid) {
+    if (content.IsUnknown()) {
       return fpromise::error("Expected json or FXT content");
     }
     LogBatchIteratorTestHelper* helper = helper_ ? helper_ : owned_helper_.get();
@@ -173,15 +184,14 @@ TEST(LogMessage, StatePersistence) {
 
   // 4. Send Manifest
   {
-    FormattedContent content;
     zx::vmo vmo;
     zx::vmo::create(manifest_raw.size(), 0, &vmo);
     vmo.write(manifest_raw.data(), 0, manifest_raw.size());
     uint64_t size = manifest_raw.size();
     vmo.set_property(ZX_PROP_VMO_CONTENT_SIZE, &size, sizeof(size));
-    content.set_fxt(std::move(vmo));
 
-    auto results = FxtToLogMessageTranscoderForTest(&helper).Transcode(std::move(content));
+    auto results = FxtToLogMessageTranscoderForTest(&helper).Transcode(
+        FormattedContent::WithFxt(std::move(vmo)));
     ASSERT_TRUE(results.is_ok());
     // Manifest records don't produce log messages, they just update state.
     EXPECT_EQ(0u, results.value().size());
@@ -189,15 +199,14 @@ TEST(LogMessage, StatePersistence) {
 
   // 5. Send Log Message (it should use the persisted state)
   {
-    FormattedContent content;
     zx::vmo vmo;
     zx::vmo::create(log_span.size(), 0, &vmo);
     vmo.write(log_span.data(), 0, log_span.size());
     uint64_t size = log_span.size();
     vmo.set_property(ZX_PROP_VMO_CONTENT_SIZE, &size, sizeof(size));
-    content.set_fxt(std::move(vmo));
 
-    auto results = FxtToLogMessageTranscoderForTest(&helper).Transcode(std::move(content));
+    auto results = FxtToLogMessageTranscoderForTest(&helper).Transcode(
+        FormattedContent::WithFxt(std::move(vmo)));
     ASSERT_TRUE(results.is_ok());
     ASSERT_EQ(1u, results.value().size());
     ASSERT_TRUE(results.value()[0].is_ok());
@@ -209,19 +218,16 @@ TEST(LogMessage, StatePersistence) {
 }
 
 TEST(LogMessage, Empty) {
-  FormattedContent content;
-
-  ASSERT_TRUE(fsl::VmoFromString("[]", &content.json()));
-
-  auto messages = ConvertFormattedContentToLogMessages(std::move(content));
+  auto messages = ConvertFormattedContentToLogMessages(JsonFormattedContent("[]"));
   ASSERT_TRUE(messages.is_ok());
   EXPECT_EQ(0u, messages.value().size());
 }
 
 TEST(LogMessage, WrongType) {
-  FormattedContent content;
-
-  EXPECT_TRUE(ConvertFormattedContentToLogMessages(std::move(content)).is_error());
+  zx::vmo vmo;
+  ASSERT_EQ(ZX_OK, zx::vmo::create(0, 0, &vmo));
+  EXPECT_TRUE(
+      ConvertFormattedContentToLogMessages(FormattedContent::WithCbor(std::move(vmo))).is_error());
 }
 
 std::string SeverityToString(const int32_t severity) {
@@ -276,14 +282,8 @@ TEST(LogMessage, MonikerStringification) {
         "version": 1
       }
     ])JSON";
-  fsl::SizedVmo vmo;
-  fsl::VmoFromString(kSampleLogPayload, &vmo);
-  fuchsia::diagnostics::FormattedContent content;
-  fuchsia::mem::Buffer buffer;
-  buffer.vmo = std::move(vmo.vmo());
-  buffer.size = sizeof(kSampleLogPayload);
-  content.set_json(std::move(buffer));
-  auto messages = ConvertFormattedContentToLogMessages(std::move(content)).take_value();
+  auto messages =
+      ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleLogPayload)).take_value();
   auto message = messages[0].value();
   auto encoded_message =
       fxl::StringPrintf("[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
@@ -332,14 +332,8 @@ TEST(LogMessage, LegacyHostEncoding) {
         "version": 1
       }
     ])JSON";
-  fsl::SizedVmo vmo;
-  fsl::VmoFromString(kSampleLogPayload, &vmo);
-  fuchsia::diagnostics::FormattedContent content;
-  fuchsia::mem::Buffer buffer;
-  buffer.vmo = std::move(vmo.vmo());
-  buffer.size = sizeof(kSampleLogPayload);
-  content.set_json(std::move(buffer));
-  auto messages = ConvertFormattedContentToLogMessages(std::move(content)).take_value();
+  auto messages =
+      ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleLogPayload)).take_value();
   auto message = messages[0].value();
   auto encoded_message =
       fxl::StringPrintf("[%05d.%03d][%05" PRIu64 "][%05" PRIu64 "][%s] %s: %s\n",
@@ -377,10 +371,7 @@ struct ValidationTestCase {
 
 void RunValidationCases(std::vector<ValidationTestCase> cases) {
   for (const auto& test_case : cases) {
-    FormattedContent content;
-
-    ASSERT_TRUE(fsl::VmoFromString(test_case.input, &content.json()));
-    auto results = ConvertFormattedContentToLogMessages(std::move(content));
+    auto results = ConvertFormattedContentToLogMessages(JsonFormattedContent(test_case.input));
     EXPECT_EQ(!test_case.expected_overall_error.has_value(), results.is_ok()) << test_case.input;
     if (test_case.expected_overall_error.has_value()) {
       ASSERT_TRUE(results.is_error());
@@ -513,14 +504,11 @@ const char TWO_FLAT_VALID_INFO_MESSAGES[] = R"JSON(
 
 TEST(LogMessage, Valid) {
   // Ensure that both flat and nested (under "root") messages work.
-  FormattedContent content;
-  ASSERT_TRUE(
-      fsl::VmoFromString(fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "INFO"), &content.json()));
-  auto one_message_result = ConvertFormattedContentToLogMessages(std::move(content));
+  auto one_message_result = ConvertFormattedContentToLogMessages(
+      JsonFormattedContent(fxl::StringPrintf(VALID_MESSAGE_FOR_SEVERITY, "INFO")));
 
-  content = {};
-  ASSERT_TRUE(fsl::VmoFromString(TWO_FLAT_VALID_INFO_MESSAGES, &content.json()));
-  auto two_message_result = ConvertFormattedContentToLogMessages(std::move(content));
+  auto two_message_result =
+      ConvertFormattedContentToLogMessages(JsonFormattedContent(TWO_FLAT_VALID_INFO_MESSAGES));
 
   ASSERT_TRUE(one_message_result.is_ok());
   ASSERT_TRUE(two_message_result.is_ok());
@@ -589,10 +577,7 @@ TEST(LogMessage, ValidSeverityTests) {
   });
 
   for (const auto& test_case : cases) {
-    FormattedContent content;
-
-    ASSERT_TRUE(fsl::VmoFromString(test_case.input, &content.json()));
-    auto messages = ConvertFormattedContentToLogMessages(std::move(content));
+    auto messages = ConvertFormattedContentToLogMessages(JsonFormattedContent(test_case.input));
     ASSERT_TRUE(messages.is_ok());
     ASSERT_EQ(1u, messages.value().size());
     ASSERT_TRUE(messages.value()[0].is_ok());
@@ -1060,9 +1045,7 @@ TEST(LogMessage, MissingRootMemberOutOfBoundsRead) {
     }
   ])JSON";
 
-  FormattedContent content;
-  ASSERT_TRUE(fsl::VmoFromString(kSampleJson, &content.json()));
-  auto results = ConvertFormattedContentToLogMessages(std::move(content));
+  auto results = ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleJson));
   ASSERT_TRUE(results.is_ok());
   ASSERT_EQ(1u, results.value().size());
   ASSERT_TRUE(results.value()[0].is_error());
@@ -1084,34 +1067,112 @@ TEST(LogMessage, MissingMessageMemberOutOfBoundsRead) {
     }
   ])JSON";
 
-  FormattedContent content;
-  ASSERT_TRUE(fsl::VmoFromString(kSampleJson, &content.json()));
-  auto results = ConvertFormattedContentToLogMessages(std::move(content));
+  auto results = ConvertFormattedContentToLogMessages(JsonFormattedContent(kSampleJson));
   ASSERT_TRUE(results.is_ok());
   ASSERT_EQ(1u, results.value().size());
   ASSERT_TRUE(results.value()[0].is_error());
   EXPECT_EQ("Expected payload.root.message to be an object if present", results.value()[0].error());
 }
 
+class TestBatchIteratorEventHandler
+    : public fidl::AsyncEventHandler<fuchsia_diagnostics::BatchIterator> {
+ public:
+  TestBatchIteratorEventHandler() : status_(ZX_OK) {}
+
+  void on_fidl_error(fidl::UnbindInfo error) override { status_ = error.status(); }
+
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_diagnostics::BatchIterator> metadata) override {}
+
+  zx_status_t status() const { return status_; }
+
+ private:
+  zx_status_t status_;
+};
+
 TEST(LogMessage, MoveConstructAndAssignLogBatchIterator) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
   FakeBatchIterator fake_iterator;
-  fidl::Binding<fuchsia::diagnostics::BatchIterator> binding(&fake_iterator);
-  fuchsia::diagnostics::BatchIteratorPtr ptr;
-  binding.Bind(ptr.NewRequest());
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_diagnostics::BatchIterator>::Create();
+  fidl::ServerBinding<fuchsia_diagnostics::BatchIterator> binding(
+      loop.dispatcher(), std::move(server_end), &fake_iterator, fidl::kIgnoreBindingClosure);
 
   auto iterator1 = std::make_unique<diagnostics::fidl_log_message_parser::LogBatchIterator>(
-      std::move(ptr), fuchsia::diagnostics::Format::FXT);
+      std::move(client_end), fuchsia_diagnostics::Format::kFxt, loop.dispatcher());
 
   // Move-construct
   diagnostics::fidl_log_message_parser::LogBatchIterator iterator2 = std::move(*iterator1);
   iterator1.reset();
 
   // Move-assign
-  fuchsia::diagnostics::BatchIteratorPtr ptr2;
   diagnostics::fidl_log_message_parser::LogBatchIterator iterator3(
-      std::move(ptr2), fuchsia::diagnostics::Format::FXT);
+      fidl::ClientEnd<fuchsia_diagnostics::BatchIterator>{}, fuchsia_diagnostics::Format::kFxt,
+      loop.dispatcher());
   iterator3 = std::move(iterator2);
+}
+
+TEST(LogMessage, GetNextDomainError) {
+  LogBatchIteratorTestHelper helper;
+  helper.SetError(fuchsia_diagnostics::ReaderError::kIo);
+
+  auto result = helper.GetNext();
+  EXPECT_TRUE(result.is_error());
+}
+
+TEST(LogMessage, ChannelClosureInvokesEventHandler) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  FakeBatchIterator fake_iterator;
+  TestBatchIteratorEventHandler event_handler;
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_diagnostics::BatchIterator>::Create();
+  std::optional<fidl::ServerBinding<fuchsia_diagnostics::BatchIterator>> binding(
+      std::in_place, loop.dispatcher(), std::move(server_end), &fake_iterator,
+      fidl::kIgnoreBindingClosure);
+
+  diagnostics::fidl_log_message_parser::LogBatchIterator iterator(
+      std::move(client_end), fuchsia_diagnostics::Format::kFxt, loop.dispatcher(), &event_handler);
+
+  binding.reset();
+  bool callback_called = false;
+  iterator.GetNext([&](auto result) { callback_called = true; });
+  loop.RunUntilIdle();
+
+  // The error is reported to the event handler, not the GetNext callback.
+  EXPECT_FALSE(callback_called);
+  EXPECT_EQ(ZX_ERR_PEER_CLOSED, event_handler.status());
+}
+
+TEST(LogMessage, DestroyFromCallbackOnTeardown) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  FakeBatchIterator fake_iterator;
+  fake_iterator.HoldCompleter(true);
+
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_diagnostics::BatchIterator>::Create();
+  std::optional<fidl::ServerBinding<fuchsia_diagnostics::BatchIterator>> binding(
+      std::in_place, loop.dispatcher(), std::move(server_end), &fake_iterator,
+      fidl::kIgnoreBindingClosure);
+
+  auto iterator = std::make_shared<diagnostics::fidl_log_message_parser::LogBatchIterator>(
+      std::move(client_end), fuchsia_diagnostics::Format::kFxt, loop.dispatcher());
+  std::weak_ptr<diagnostics::fidl_log_message_parser::LogBatchIterator> weak_iterator = iterator;
+
+  // Issue a pending GetNext whose callback holds the last strong reference to the
+  // LogBatchIterator (with no event_handler, matching debug_agent's TestLauncher), then close the
+  // server channel so releasing the callback destroys the LogBatchIterator during FIDL teardown.
+  bool callback_called = false;
+  iterator->GetNext([keep_alive = iterator, &callback_called](auto) { callback_called = true; });
+  iterator.reset();
+  loop.RunUntilIdle();
+  EXPECT_FALSE(weak_iterator.expired());
+
+  // Close binding before dropping held completers so the server sends PEER_CLOSED cleanly.
+  binding.reset();
+  fake_iterator.ClearHeld();
+  loop.RunUntilIdle();
+
+  // The LogBatchIterator was destroyed during teardown without the callback being called (or
+  // crashing on a use-after-free).
+  EXPECT_FALSE(callback_called);
+  EXPECT_TRUE(weak_iterator.expired());
 }
 
 TEST(LogMessage, DecodeFxtVmo) {
@@ -1121,10 +1182,7 @@ TEST(LogMessage, DecodeFxtVmo) {
       456, {"tag1", "tag2"});
   ASSERT_TRUE(vmo.is_valid());
 
-  FormattedContent content;
-  content.set_fxt(std::move(vmo));
-
-  auto messages = ConvertFormattedContentToLogMessages(std::move(content));
+  auto messages = ConvertFormattedContentToLogMessages(FormattedContent::WithFxt(std::move(vmo)));
   ASSERT_TRUE(messages.is_ok());
   ASSERT_EQ(1u, messages.value().size());
   ASSERT_TRUE(messages.value()[0].is_ok());

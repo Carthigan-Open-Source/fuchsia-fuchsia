@@ -5,7 +5,7 @@
 #ifndef SRC_LIB_DIAGNOSTICS_FIDL_LOG_MESSAGE_PARSER_TEST_SUPPORT_H_
 #define SRC_LIB_DIAGNOSTICS_FIDL_LOG_MESSAGE_PARSER_TEST_SUPPORT_H_
 
-#include <fuchsia/diagnostics/cpp/fidl.h>
+#include <fidl/fuchsia.diagnostics/cpp/fidl.h>
 #include <fuchsia/logger/cpp/fidl.h>
 #include <lib/fpromise/result.h>
 #include <lib/syslog/structured_backend/cpp/log_buffer.h>
@@ -43,7 +43,7 @@ std::vector<zx::vmo> EncodeJsonBatchToFxtVmos(const std::vector<std::string>& js
 // ConvertFormattedContentToLogMessages. Forwards FXT FormattedContent directly.
 fpromise::result<std::vector<fpromise::result<fuchsia::logger::LogMessage, std::string>>,
                  std::string>
-ConvertFormattedContentForTest(fuchsia::diagnostics::FormattedContent content);
+ConvertFormattedContentForTest(fuchsia_diagnostics::FormattedContent content);
 
 }  // namespace diagnostics::fidl_log_message_parser::testing
 
