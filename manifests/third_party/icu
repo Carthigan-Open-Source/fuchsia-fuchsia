@@ -12,6 +12,6 @@
              path="third_party/icu/latest"
              remote="https://chromium.googlesource.com/chromium/deps/icu"
              gerrithost="https://chromium-review.googlesource.com"
-             revision="a0ea93436c528ca316a6e698e483e258839101a5"/>
+             revision="b09986242cfb165b9111ade98be6b042ef973b86"/>
   </projects>
 </manifest>
