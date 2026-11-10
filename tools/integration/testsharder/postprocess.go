@@ -51,7 +51,7 @@ const (
 	HermeticShardPrefix = "hermetic:"
 
 	// The prefix added to the names of shards that run multiplied tests.
-	MultipliedShardPrefix = "multiplied:"
+	MultipliedShardPrefix = runtests.MultipliedShardPrefix
 
 	// The name of the key of the expected duration test tag.
 	expectedDurationTagKey = "expected_duration_milliseconds"

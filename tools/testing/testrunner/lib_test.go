@@ -385,7 +385,7 @@ func TestFilterTests(t *testing.T) {
 }
 
 func multipliedRun(details runtests.TestDetails) runtests.TestDetails {
-	details.Tags = []build.TestTag{{Key: "is_multiplied_run", Value: "true"}}
+	details.Tags = []build.TestTag{{Key: runtests.MultipliedRunTagKey, Value: "true"}}
 	return details
 }
 
@@ -634,7 +634,7 @@ func TestRunAndOutputTests(t *testing.T) {
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
 				multipliedRun(succeededTest("foo", 3, defaultDuration)),
 				multipliedRun(succeededTest("foo", 4, defaultDuration)),
-				failedTest("foo", 5, defaultDuration),
+				multipliedRun(failedTest("foo", 5, defaultDuration)),
 			},
 		},
 		{
@@ -697,7 +697,7 @@ func TestRunAndOutputTests(t *testing.T) {
 				failedTest("foo", 0, defaultDuration),
 				succeededTest("foo", 1, defaultDuration),
 				multipliedRun(succeededTest("foo", 2, defaultDuration)),
-				failedTest("foo", 3, defaultDuration),
+				multipliedRun(failedTest("foo", 3, defaultDuration)),
 				multipliedRun(succeededTest("foo", 4, defaultDuration)),
 			},
 		},
@@ -840,7 +840,7 @@ func TestRunAndOutputTests(t *testing.T) {
 			},
 			expectedResults: []runtests.TestDetails{
 				succeededTest("foo", 0, defaultDuration),
-				failedTest("foo", 1, defaultDuration),
+				multipliedRun(failedTest("foo", 1, defaultDuration)),
 			},
 		},
 		{

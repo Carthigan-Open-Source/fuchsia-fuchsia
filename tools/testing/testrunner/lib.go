@@ -738,6 +738,7 @@ func runTestOnce(
 	logger.Debugf(ctx, "test timeout: %v, orig timeout: %v\n", test.Timeout, origTest.Timeout)
 
 	startTime := clock.Now(ctx)
+	multipliedTag := build.TestTag{Key: runtests.MultipliedRunTagKey, Value: "true"}
 
 	if err := t.SetupTest(ctx, test); err != nil {
 		result := BaseTestResultFromTest(test)
@@ -747,6 +748,9 @@ func runTestOnce(
 		result.StartTime = startTime
 		result.EndTime = clock.Now(ctx)
 		result.Affected = test.Affected
+		if !collectOutputsOnPass {
+			result.Tags = append(result.Tags, multipliedTag)
+		}
 		return result, nil
 	}
 
@@ -841,7 +845,6 @@ func runTestOnce(
 		}
 		result.OutputFiles = []string{}
 		result.OutputDir = ""
-		multipliedTag := build.TestTag{Key: "is_multiplied_run", Value: "true"}
 		result.Tags = append(result.Tags, multipliedTag)
 		for i, tc := range result.Cases {
 			tc.OutputFiles = []string{}
@@ -921,6 +924,12 @@ func runTestOnce(
 		}
 		if len(result.OutputFiles) > 0 {
 			result.OutputDir = outDir
+		}
+	}
+	if !result.Passed() && !collectOutputsOnPass {
+		result.Tags = append(result.Tags, multipliedTag)
+		for i := range result.Cases {
+			result.Cases[i].Tags = append(result.Cases[i].Tags, multipliedTag)
 		}
 	}
 

@@ -24,6 +24,14 @@ const (
 
 	// TestOutputFilename is the default output file name for a test.
 	TestOutputFilename = "stdout-and-stderr.txt"
+
+	// MultipliedShardPrefix is the prefix added to the names of shards that
+	// run multiplied tests.
+	MultipliedShardPrefix = "multiplied:"
+
+	// MultipliedRunTagKey is the test tag key attached by testrunner to
+	// multiplied test runs.
+	MultipliedRunTagKey = "is_multiplied_run"
 )
 
 // TestStatus is the exit status of a test.
