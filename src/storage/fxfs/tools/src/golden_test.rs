@@ -439,7 +439,6 @@ async fn check_blob_volume(
     vol_and_dir: FxVolumeAndRoot,
     blob_list: Vec<[u8; 32]>,
 ) -> Result<(), Error> {
-    vol_and_dir.volume().set_use_driver_blob_paging(true);
     let dir = vol_and_dir.root().clone().into_any().downcast::<BlobDirectory>().unwrap();
     let provider = Arc::new(BlobMappingProvider::new(dir)?);
     let (mapping_provider, provider_server_end) = create_proxy::<fmapping::MappingProviderMarker>();

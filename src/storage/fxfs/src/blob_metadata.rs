@@ -5,7 +5,7 @@
 use crate::object_store::{AttributeId, DataObjectHandle, HandleOwner, StoreObjectHandle};
 use crate::serialized_types::{Versioned, VersionedLatest};
 use anyhow::{Context, Error};
-use fuchsia_merkle::{Hash, LeafHashCollector, MerkleVerifier};
+use fuchsia_merkle::{Hash, LeafHashCollector};
 
 pub use blob_metadata::{BlobFormat, BlobMetadata, MerkleLeaves};
 pub(crate) use blob_metadata::{BlobMetadataV53, BlobMetadataV64};
@@ -27,9 +27,6 @@ pub trait FxfsBlobMetadataExt: Sized {
     /// Returns the size of the serialized metadata. If the metadata is equal to
     /// `BlobMetadata::empty()` then the metadata won't get written, so 0 is returned.
     fn serialized_size(&self) -> Result<usize, Error>;
-
-    /// Consumes the metadata and turns it into a `MerkleVerifier`.
-    fn into_merkle_verifier(self, root: Hash) -> Result<MerkleVerifier, Error>;
 }
 
 impl FxfsBlobMetadataExt for BlobMetadata {
@@ -81,10 +78,6 @@ impl FxfsBlobMetadataExt for BlobMetadata {
         let mut writer = CountingWriter(0);
         self.serialize_with_version(&mut writer)?;
         Ok(writer.0)
-    }
-
-    fn into_merkle_verifier(self, root: Hash) -> Result<MerkleVerifier, Error> {
-        BlobMetadata::into_merkle_verifier(self, root)
     }
 }
 
@@ -330,28 +323,6 @@ mod tests {
         let (_root, leaves) =
             MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
         assert_eq!(leaves.len(), 2);
-    }
-
-    #[fuchsia::test]
-    fn test_into_merkle_verifier_with_only_root() {
-        let data = vec![3; 4096];
-        let (root, leaves) =
-            MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
-        let metadata = BlobMetadata { merkle_leaves: leaves, format: BlobFormat::Uncompressed };
-        let verifier =
-            metadata.into_merkle_verifier(root).expect("failed to create merkle verifier");
-        verifier.verify(0, &data).expect("failed to verify data");
-    }
-
-    #[fuchsia::test]
-    fn test_into_merkle_verifier_with_leaves() {
-        let data = vec![3; 12 * 1024];
-        let (root, leaves) =
-            MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
-        let metadata = BlobMetadata { merkle_leaves: leaves, format: BlobFormat::Uncompressed };
-        let verifier =
-            metadata.into_merkle_verifier(root).expect("failed to create merkle verifier");
-        verifier.verify(0, &data).expect("failed to verify data");
     }
 
     #[fuchsia::test]

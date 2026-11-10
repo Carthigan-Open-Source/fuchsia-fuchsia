@@ -99,13 +99,11 @@ impl BlobMappingSession {
     /// Retrieves the extent mappings for the blob and registers the blob in the mapping session.
     /// Returns the uncompressed byte size of the blob.
     async fn open_blob(&mut self, key: u64, hash: Hash) -> Result<u64, Error> {
-        let node = self.blob_directory.open_blob(&hash.into()).await?.ok_or(FxfsError::NotFound)?;
+        let node = self.blob_directory.open_blob(hash).await?.ok_or(FxfsError::NotFound)?;
 
-        let extents = node.get_mapping_extents().await?;
-        let size = node.as_ref().byte_size();
-        let stored_size = node.as_ref().stored_size().await?;
-        let data_extents = Extents::try_new(&extents.data, 0)?;
-        let merkle_extents = Extents::try_new(&extents.merkle, 0)?;
+        let info = node.get_mapping_info(hash).await?;
+        let data_extents = Extents::try_new(&info.data, 0)?;
+        let merkle_extents = Extents::try_new(&info.merkle, 0)?;
         let extent_count = data_extents.len() as u32;
         let metadata_count = merkle_extents.len() as u32;
 
@@ -125,7 +123,7 @@ impl BlobMappingSession {
             let command = MappingCommand::Mappings {
                 key,
                 offset: offset_in_vmo as u32,
-                stored_size,
+                stored_size: info.stored_size,
                 device_offset: 0,
                 metadata_count,
                 extent_count,
@@ -137,7 +135,7 @@ impl BlobMappingSession {
 
         self.opened_blobs.insert(key, node);
 
-        Ok(size)
+        Ok(info.uncompressed_size)
     }
 
     /// Unregisters the blob mapping and signals the block driver to terminate tracking.
@@ -260,13 +258,13 @@ mod tests {
             .expect("Failed to downcast root directory to BlobDirectory");
 
         let node = blob_dir
-            .open_blob(&hash.into())
+            .open_blob(hash)
             .await
             .expect("Failed to open blob in Fxfs")
             .expect("open_blob returned None instead of node");
-        let extents = node.get_mapping_extents().await.expect("Failed to retrieve extents");
-        let data_extents = extents.data;
-        let merkle_extents = extents.merkle;
+        let info = node.get_mapping_info(hash).await.expect("Failed to retrieve mapping info");
+        let data_extents = info.data;
+        let merkle_extents = info.merkle;
 
         // Un-dropped nodes pin the Blob as actively opened. The unmount routine in fixture.close()
         // will wait forever for this blob to be fully closed, causing a test timeout.
@@ -853,15 +851,15 @@ mod tests {
             .expect("Failed to downcast root directory to BlobDirectory");
 
         let node = blob_dir
-            .open_blob(&hash.into())
+            .open_blob(hash)
             .await
             .expect("Failed to open blob in Fxfs")
             .expect("open_blob returned None instead of node");
         let object_id = node.object_id();
-        let original_extents =
-            node.get_mapping_extents().await.expect("Failed to retrieve extents");
-        assert_eq!(original_extents.data.len(), 1);
-        let start_dev = original_extents.data[0].device_offset().unwrap();
+        let original_info =
+            node.get_mapping_info(hash).await.expect("Failed to retrieve mapping info");
+        assert_eq!(original_info.data.len(), 1);
+        let start_dev = original_info.data[0].device_offset().unwrap();
         drop(node);
 
         // Replace the blob's single 8 KiB data extent in the in-memory LSM tree with a single
@@ -881,7 +879,7 @@ mod tests {
             AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
         let mut session = BlobMappingSession::new(blob_dir, sender);
 
-        let merkle_extents = original_extents.merkle;
+        let merkle_extents = original_info.merkle;
         let receiver_task = fasync::unblock(move || {
             let mut receiver = Receiver::<RawMappingCommand>::new(client_mapping, 256)
                 .expect("Failed to create the Receiver wrapper");

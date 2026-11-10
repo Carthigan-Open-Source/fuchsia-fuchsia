@@ -7,8 +7,7 @@
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::BlobDirectory;
-use crate::fuchsia::fxblob::blob::FxBlob;
-use crate::fuchsia::node::{FxNode, GetResult};
+use crate::fuchsia::node::FxNode;
 use crate::fuchsia::volume::FxVolume;
 use anyhow::{Context as _, Error};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -74,11 +73,9 @@ enum Stage {
 }
 
 impl Stage {
-    fn complete(&mut self) -> DataObjectHandle<FxVolume> {
-        let old = std::mem::replace(self, Stage::Complete);
-        match old {
-            Stage::Writing(handle) => handle,
-            Stage::Complete => panic!("Called complete twice!"),
+    fn complete(&mut self) {
+        if matches!(std::mem::replace(self, Stage::Complete), Stage::Complete) {
+            panic!("Called complete twice!");
         }
     }
 
@@ -485,40 +482,23 @@ impl DeliveryBlobWriter {
         .context("Replacing child failed.")?
         {
             ReplacedChild::None => None,
-            ReplacedChild::Object(old) => {
-                let pager_info = if volume.use_driver_blob_paging() {
-                    None
-                } else {
-                    let compressed_size = self.payload_persisted;
-                    let compression_info = metadata.format.compression_info(compressed_size)?;
-                    let merkle_verifier = metadata.into_merkle_verifier(root)?;
-                    Some((merkle_verifier, compression_info))
-                };
-                let reservation = match volume.cache().get_or_reserve(object_id).await {
-                    GetResult::Placeholder(p) => p,
-                    _ => unreachable!(),
-                };
-                Some((old, reservation, pager_info))
-            }
+            ReplacedChild::Object(old) => Some(old),
             _ => return Err(FxfsError::Inconsistent.into()),
         };
 
         transaction
             .commit_with_callback(|_| {
-                let handle = self.stage.complete();
+                self.stage.complete();
                 if replacing.is_some() {
                     self.parent.did_remove(&name);
                 }
                 self.parent.did_add(&name, None);
-                if let Some((old_id, reservation, pager_info)) = replacing {
-                    // If the blob is in the cache, then we need to swap it.
+                if let Some(old_id) = replacing {
                     let cache = self.parent.volume().cache();
                     match cache.get(old_id) {
                         Some(old_blob) => {
-                            let old_blob = old_blob.into_any().downcast::<FxBlob>().unwrap();
-                            let new_blob = old_blob.overwrite_me(handle, pager_info);
+                            cache.remove(old_blob.as_ref());
                             old_blob.mark_to_be_purged();
-                            reservation.commit(&(new_blob as Arc<dyn FxNode>));
                         }
                         None => {
                             // If it isn't open now, it is no longer reachable to be opened, so just
@@ -1702,10 +1682,8 @@ mod tests {
             blob_dir.directory().directory().lookup(&hash_string).await.unwrap().expect("");
         // The `read_blob` call above gets a VMO for the blob. Even though the VMO is dropped, the
         // blob receives the ON_ZERO_CHILDREN signal asynchronously meaning that the blob may still
-        // be open here. The dirent cache also keeps the blob open so it needs to be cleared.
-        // Waiting for the blob to be removed from the node cache is the best guarantee that the
-        // blob is actually closed.
-        fixture.volume().volume().dirent_cache().clear();
+        // be open here. Waiting for the blob to be removed from the node cache is the best
+        // guarantee that the blob is actually closed.
         async {
             while fixture.volume().volume().cache().get(old_id).is_some() {
                 fuchsia_async::Timer::new(std::time::Duration::from_millis(5)).await;
