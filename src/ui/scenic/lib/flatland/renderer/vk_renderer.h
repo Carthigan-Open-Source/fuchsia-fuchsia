@@ -109,6 +109,7 @@ class VkRenderer final : public Renderer {
   // Creates a vk::BufferCollectionFUCHSIA with the proper constraints set.
   // Returns std::nullopt on failure.
   std::optional<vk::BufferCollectionFUCHSIA> SetConstraintsAndCreateVulkanBufferCollection(
+      GlobalBufferCollectionId collection_id,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
       std::optional<fuchsia_math::SizeU> size);
 
@@ -148,11 +149,18 @@ class VkRenderer final : public Renderer {
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData>& GetBufferCollectionsFor(
       BufferCollectionUsage usage) FXL_EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
+  // Destroys `vk_collection` under a traced `vkDestroyBufferCollectionFUCHSIA` slice.
+  void DestroyVulkanBufferCollection(GlobalBufferCollectionId collection_id,
+                                     vk::BufferCollectionFUCHSIA vk_collection) const;
+
   // Return a lazily-initialized |DebugFont|.
   escher::DebugFont* GetDebugFont();
 
   // Escher is how we access Vulkan.
   escher::EscherWeakPtr escher_;
+
+  // Queried once at construction so per-image imports avoid redundant driver calls.
+  const vk::PhysicalDeviceMemoryProperties vk_physical_device_memory_properties_;
 
   // Vulkan rendering component.
   escher::RectangleCompositor compositor_;

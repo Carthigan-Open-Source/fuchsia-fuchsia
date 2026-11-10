@@ -33,6 +33,7 @@ group("tests") {
     ":focus_unittests",
     ":fuzzers",
     ":geometry_provider_unittests",
+    ":health_inspector_unittests",
     ":input_unittests",
     ":scenic_shutdown_unittests",
     ":scenic_types_unittests",
@@ -238,6 +239,10 @@ fuchsia_unittest_package("flatland_renderer_display_unittests") {
 
 fuchsia_unittest_package("focus_unittests") {
   deps = [ "lib/focus/tests:unittests" ]
+}
+
+fuchsia_unittest_package("health_inspector_unittests") {
+  deps = [ "bin/tests:unittests" ]
 }
 
 fuchsia_unittest_package("input_unittests") {

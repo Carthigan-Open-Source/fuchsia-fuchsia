@@ -234,7 +234,10 @@ App::App(async_dispatcher_t* flatland_dispatcher, async_dispatcher_t* input_disp
             return flatland_compositor_->SetMinimumRgb(minimum_rgb);
           })),
       input_manager_(input_dispatcher_),
-      health_inspector_(display_manager_, display_power_manager_, root_node) {
+      // TODO(https://fxbug.dev/580156981): Pass `DisplayCompositor`'s `OmittedLayerTracker` once
+      // exposed.
+      health_inspector_(display_manager_, display_power_manager_, root_node,
+                        /*get_omitted_layer_tracker=*/{}) {
   LogConfig(config_values_);
   pkg_dir_.Bind(std::move(pkg_dir));
   fpromise::bridge<escher::EscherUniquePtr> escher_bridge;

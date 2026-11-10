@@ -42,6 +42,7 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
     sources = [
       "flatland/rectangle_compositor_unittest.cc",
       "fs/hack_filesystem_unittest.cc",
+      "impl/naive_image_unittest.cc",
       "renderer/batch_gpu_downloader_unittest.cc",
       "renderer/buffer_cache_unittest.cc",
       "renderer/sampler_cache_unittest.cc",

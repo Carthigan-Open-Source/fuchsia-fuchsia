@@ -6,6 +6,7 @@
 
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/util/image_utils.h"
+#include "src/ui/lib/escher/util/trace_macros.h"
 
 #include <vulkan/vulkan.hpp>
 
@@ -66,7 +67,16 @@ class VmaImage : public escher::Image {
         allocator_(allocator),
         allocation_(allocation) {}
 
-  ~VmaImage() { vmaDestroyImage(allocator_, vk(), allocation_); }
+  ~VmaImage() override {
+    // The inner `vkDestroyImage` slice keeps VMA image teardown visible to searches for that name,
+    // as in `NaiveImage`; it also covers the memory free inside `vmaDestroyImage()`, so it is
+    // nearly as long as the outer slice.
+    TRACE_DURATION("gfx", "vmaDestroyImage");
+    {
+      TRACE_DURATION("gfx", "vkDestroyImage");
+      vmaDestroyImage(allocator_, vk(), allocation_);
+    }
+  }
 
   // |Image|
   vk::DeviceSize GetDeviceMemoryCommitment() override {

@@ -224,6 +224,10 @@ bool IsValidImage(const allocation::ImageMetadata& metadata) {
 
 VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
     : escher_(std::move(escher)),
+      vk_physical_device_memory_properties_([this] {
+        TRACE_DURATION("gfx", "vkGetPhysicalDeviceMemoryProperties");
+        return escher_->vk_physical_device().getMemoryProperties();
+      }()),
       compositor_(escher::RectangleCompositor(escher_)),
       texture_collections_(16, &pool_resource_),
       render_target_collections_(4, &pool_resource_),
@@ -249,21 +253,25 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
 VkRenderer::~VkRenderer() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
+  for (const auto* collections :
+       {&texture_collections_, &render_target_collections_, &readback_collections_}) {
+    for (const auto& [collection_id, collection] : *collections) {
+      DestroyVulkanBufferCollection(collection_id, collection.vk_collection);
+    }
+  }
+}
+
+void VkRenderer::DestroyVulkanBufferCollection(GlobalBufferCollectionId collection_id,
+                                               vk::BufferCollectionFUCHSIA vk_collection) const {
   auto vk_device = escher_->vk_device();
   auto vk_loader = escher_->device()->dispatch_loader();
-  for (auto& [_, collection] : texture_collections_) {
-    vk_device.destroyBufferCollectionFUCHSIA(collection.vk_collection, nullptr, vk_loader);
-  }
-  for (auto& [_, collection] : render_target_collections_) {
-    vk_device.destroyBufferCollectionFUCHSIA(collection.vk_collection, nullptr, vk_loader);
-  }
-  for (auto& [_, collection] : readback_collections_) {
-    vk_device.destroyBufferCollectionFUCHSIA(collection.vk_collection, nullptr, vk_loader);
-  }
+  TRACE_DURATION("gfx", "vkDestroyBufferCollectionFUCHSIA", "collection_id", collection_id);
+  vk_device.destroyBufferCollectionFUCHSIA(vk_collection, nullptr, vk_loader);
 }
 
 std::optional<vk::BufferCollectionFUCHSIA>
 VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
+    const GlobalBufferCollectionId collection_id,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
     const BufferCollectionUsage usage, const std::optional<fuchsia_math::SizeU> size) {
   auto vk_device = escher_->vk_device();
@@ -272,18 +280,17 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
 
   vk::BufferCollectionCreateInfoFUCHSIA bc_create_info;
   bc_create_info.collectionToken = token.TakeChannel().release();
-  vk::BufferCollectionFUCHSIA vk_collection;
-  {
-    const auto vk_result =
-        vk_device.createBufferCollectionFUCHSIA(bc_create_info, nullptr, vk_loader);
-    if (vk_result.result != vk::Result::eSuccess) {
-      FX_LOGS(ERROR) << "Cannot create vulkan buffer collection: "
-                     << vk::to_string(vk_result.result)
-                     << "; The client may have invalidated the token.";
-      return std::nullopt;
-    }
-    vk_collection = vk_result.value;
+  const auto create_collection_result = [&] {
+    TRACE_DURATION("gfx", "vkCreateBufferCollectionFUCHSIA", "collection_id", collection_id);
+    return vk_device.createBufferCollectionFUCHSIA(bc_create_info, nullptr, vk_loader);
+  }();
+  if (create_collection_result.result != vk::Result::eSuccess) {
+    FX_LOGS(ERROR) << "Cannot create vulkan buffer collection: "
+                   << vk::to_string(create_collection_result.result)
+                   << "; The client may have invalidated the token.";
+    return std::nullopt;
   }
+  const vk::BufferCollectionFUCHSIA vk_collection = create_collection_result.value;
 
   vk::ImageConstraintsInfoFUCHSIA vk_image_constraints;
   const auto image_format_constraints = GetVulkanImageFormatConstraints(usage, size);
@@ -294,12 +301,16 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
       .setBufferCollectionConstraints(
           vk::BufferCollectionConstraintsInfoFUCHSIA().setMinBufferCount(1u));
 
-  if (const auto vk_result = vk_device.setBufferCollectionImageConstraintsFUCHSIA(
-          vk_collection, vk_image_constraints, vk_loader);
-      vk_result != vk::Result::eSuccess) {
-    FX_LOGS(ERROR) << "Cannot set vulkan constraints: " << vk::to_string(vk_result)
+  const vk::Result set_constraints_result = [&] {
+    TRACE_DURATION("gfx", "vkSetBufferCollectionImageConstraintsFUCHSIA", "collection_id",
+                   collection_id);
+    return vk_device.setBufferCollectionImageConstraintsFUCHSIA(vk_collection, vk_image_constraints,
+                                                                vk_loader);
+  }();
+  if (set_constraints_result != vk::Result::eSuccess) {
+    FX_LOGS(ERROR) << "Cannot set vulkan constraints: " << vk::to_string(set_constraints_result)
                    << "; The client may have invalidated the token.";
-    vk_device.destroyBufferCollectionFUCHSIA(vk_collection, nullptr, vk_loader);
+    DestroyVulkanBufferCollection(collection_id, vk_collection);
     return std::nullopt;
   }
 
@@ -453,8 +464,8 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
           return;
         }
 
-        auto vk_collection =
-            SetConstraintsAndCreateVulkanBufferCollection(std::move(vulkan_token), usage, size);
+        auto vk_collection = SetConstraintsAndCreateVulkanBufferCollection(
+            collection_id, std::move(vulkan_token), usage, size);
         if (!vk_collection) {
           FX_LOGS(ERROR) << "ImportBufferCollection failed to create vulkan buffer collection.";
           completer.complete_error();
@@ -473,9 +484,7 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
           FX_LOGS(WARNING) << "ImportBufferCollection failed to store buffer collection, "
                               "because an entry already existed for "
                            << collection_id;
-          auto vk_device = escher_->vk_device();
-          auto vk_loader = escher_->device()->dispatch_loader();
-          vk_device.destroyBufferCollectionFUCHSIA(*vk_collection, nullptr, vk_loader);
+          DestroyVulkanBufferCollection(collection_id, *vk_collection);
           completer.complete_error();
           return;
         }
@@ -502,10 +511,7 @@ void VkRenderer::ReleaseBufferCollection(GlobalBufferCollectionId collection_id,
     return;
   }
 
-  auto vk_device = escher_->vk_device();
-  auto vk_loader = escher_->device()->dispatch_loader();
-  vk_device.destroyBufferCollectionFUCHSIA(collection_itr->second.vk_collection, nullptr,
-                                           vk_loader);
+  DestroyVulkanBufferCollection(collection_id, collection_itr->second.vk_collection);
 
   fidl::OneWayStatus result = collection_itr->second.collection->Release();
   // AttachToken failure causes ZX_ERR_PEER_CLOSED.
@@ -675,20 +681,21 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   TRACE_DURATION("gfx", "VkRenderer::ExtractImage");
   auto vk_device = escher_->vk_device();
   auto vk_loader = escher_->device()->dispatch_loader();
+  const uint64_t image_id = metadata.identifier.value();
 
   // Grab the collection Properties from Vulkan.
   // TODO(https://fxbug.dev/42053219): Add unittests to cover the case where sysmem client
   // token gets invalidated when importing images.
-  vk::BufferCollectionPropertiesFUCHSIA properties;
-  if (const auto properties_results =
-          vk_device.getBufferCollectionPropertiesFUCHSIA(collection, vk_loader);
-      properties_results.result == vk::Result::eSuccess) {
-    properties = properties_results.value;
-  } else {
+  const auto properties_results = [&] {
+    TRACE_DURATION("gfx", "vkGetBufferCollectionPropertiesFUCHSIA", "image_id", image_id);
+    return vk_device.getBufferCollectionPropertiesFUCHSIA(collection, vk_loader);
+  }();
+  if (properties_results.result != vk::Result::eSuccess) {
     FX_LOGS(WARNING) << "Could not get buffer collection properties: "
                      << vk::to_string(properties_results.result);
     return nullptr;
   }
+  const vk::BufferCollectionPropertiesFUCHSIA properties = properties_results.value;
 
   // Check the provided index against actually allocated number of buffers.
   if (properties.bufferCount <= metadata.vmo_index) {
@@ -698,8 +705,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
 
   // Check if allocated buffers are backed by protected memory.
   const bool is_protected =
-      (escher_->vk_physical_device()
-           .getMemoryProperties()
+      (vk_physical_device_memory_properties_
            .memoryTypes[escher::CountTrailingZeros(properties.memoryTypeBits)]
            .propertyFlags &
        vk::MemoryPropertyFlagBits::eProtected) == vk::MemoryPropertyFlagBits::eProtected;
@@ -725,18 +731,22 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   }
 
   // Create the VK Image, return nullptr if this fails.
-  vk::Image image;
-  if (const auto image_result = vk_device.createImage(create_info);
-      image_result.result == vk::Result::eSuccess) {
-    image = image_result.value;
-  } else {
+  const auto image_result = [&] {
+    TRACE_DURATION("gfx", "vkCreateImage", "image_id", image_id);
+    return vk_device.createImage(create_info);
+  }();
+  if (image_result.result != vk::Result::eSuccess) {
     FX_LOGS(ERROR) << "VkCreateImage failed: " << vk::to_string(image_result.result);
     return nullptr;
   }
+  const vk::Image image = image_result.value;
 
   // Now we have to allocate VK memory for the image. This memory is going to come from
   // the imported buffer collection's vmo.
-  const auto memory_requirements = vk_device.getImageMemoryRequirements(image);
+  const auto memory_requirements = [&] {
+    TRACE_DURATION("gfx", "vkGetImageMemoryRequirements", "image_id", image_id);
+    return vk_device.getImageMemoryRequirements(image);
+  }();
   const uint32_t memory_type_index =
       escher::CountTrailingZeros(memory_requirements.memoryTypeBits & properties.memoryTypeBits);
   const vk::StructureChain<vk::MemoryAllocateInfo, vk::ImportMemoryBufferCollectionFUCHSIA,
@@ -749,28 +759,24 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
                      .setIndex(metadata.vmo_index),
                  vk::MemoryDedicatedAllocateInfoKHR().setImage(image));
   vk::DeviceMemory memory = nullptr;
-  if (const vk::Result err =
-          vk_device.allocateMemory(&alloc_info.get<vk::MemoryAllocateInfo>(), nullptr, &memory);
-      err != vk::Result::eSuccess) {
+  const vk::Result err = [&] {
+    TRACE_DURATION("gfx", "vkAllocateMemory", "image_id", image_id);
+    return vk_device.allocateMemory(&alloc_info.get<vk::MemoryAllocateInfo>(), nullptr, &memory);
+  }();
+  if (err != vk::Result::eSuccess) {
     FX_LOGS(ERROR) << "Could not successfully allocate memory: " << vk::to_string(err);
-    vk_device.destroyImage(image, nullptr);
+    {
+      TRACE_DURATION("gfx", "vkDestroyImage", "image_id", image_id);
+      vk_device.destroyImage(image, nullptr);
+    }
     return nullptr;
   }
 
-  // Have escher manager the memory since this is the required format for creating
-  // an Escher image. Also we can now check if the total memory size is great enough
-  // for the image memory requirements. If it's not big enough, the client likely
-  // requested an image size that is larger than the maximum image size allowed by
-  // the sysmem collection constraints.
+  // `AdoptVkMemory()` hands ownership of the `vk::DeviceMemory` to Escher, as
+  // Escher image creation requires.
   const auto gpu_mem =
       escher::GpuMem::AdoptVkMemory(vk_device, vk::DeviceMemory(memory), memory_requirements.size,
                                     /*needs_mapped_ptr*/ false);
-  if (memory_requirements.size > gpu_mem->size()) {
-    FX_LOGS(ERROR) << "Memory requirements for image exceed available memory: "
-                   << memory_requirements.size << " " << gpu_mem->size();
-    vk_device.destroyImage(image, nullptr);
-    return nullptr;
-  }
 
   // Create and return an escher image.
   escher::ImageInfo escher_image_info;
@@ -786,6 +792,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   escher_image_info.is_external = true;
   escher_image_info.color_space = escher::FromSysmemColorSpace(
       static_cast<fuchsia::sysmem::ColorSpaceType>(properties.sysmemColorSpaceIndex.colorSpace));
+  // TODO(https://fxbug.dev/580156981): Bind memory directly and adopt via AdoptBoundVkImage().
   return escher::impl::NaiveImage::AdoptVkImage(escher_->resource_recycler(), escher_image_info,
                                                 image, std::move(gpu_mem),
                                                 create_info.initialLayout);
