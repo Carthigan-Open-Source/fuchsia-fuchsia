@@ -148,6 +148,10 @@ userspace_policy("pipe_policy") {
   sources = [ "pipe_policy.conf" ]
 }
 
+userspace_policy("procfs_policy") {
+  sources = [ "procfs_policy.conf" ]
+}
+
 userspace_policy("ptrace_policy") {
   sources = [ "ptrace_policy.conf" ]
 }
@@ -226,6 +230,7 @@ group("policies") {
     ":perf_event_policy",
     ":pidfd_policy",
     ":pipe_policy",
+    ":procfs_policy",
     ":ptrace_policy",
     ":sched_policy",
     ":selinuxfs_policy",

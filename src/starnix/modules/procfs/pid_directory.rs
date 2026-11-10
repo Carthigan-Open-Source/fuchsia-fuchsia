@@ -382,8 +382,14 @@ pub fn pid_directory(
 }
 
 /// Creates an [`FsNode`] that represents the `/proc/<pid>/task/<tid>` directory for `task`.
-fn tid_directory(fs: &FileSystemHandle, task: &Arc<Task>) -> FsNodeHandle {
-    TaskDirectory::new(fs, task, TaskContainer::from_task(task))
+fn tid_directory(
+    current_task: &CurrentTask,
+    fs: &FileSystemHandle,
+    task: &Arc<Task>,
+) -> FsNodeHandle {
+    let fs_node = TaskDirectory::new(fs, task, TaskContainer::from_task(task));
+    security::task_to_fs_node(current_task, task, &fs_node);
+    fs_node
 }
 
 /// `FdDirectory` implements the directory listing operations for a `proc/<pid>/fd` directory.
@@ -1112,7 +1118,7 @@ impl FsNodeOps for TaskListDirectory {
             }
         }
 
-        Ok(tid_directory(&entry.node.fs(), &task))
+        Ok(tid_directory(current_task, &entry.node.fs(), &task))
     }
 }
 

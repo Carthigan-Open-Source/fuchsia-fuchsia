@@ -2130,6 +2130,24 @@
             ]
         },
         {
+            "name": "ProcFs/ProcTaskTransitionTest.UpdatesAndRetainsLabelsAcrossLifecycle/Dynamic",
+            "audit_expectations": [
+                "avc:  denied  { read } for path=\"/proc/status\" dev=\"proc\" ino=1 scontext=test_u:test_r:test_procfs_initial_t:s0 tcontext=test_u:test_r:test_procfs_dyntransition_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ProcFs/ProcTaskTransitionTest.UpdatesAndRetainsLabelsAcrossLifecycle/Exec",
+            "audit_expectations": [
+                "avc:  denied  { read } for path=\"/proc/status\" dev=\"proc\" ino=1 scontext=test_u:test_r:test_procfs_initial_t:s0 tcontext=test_u:test_r:test_procfs_exec_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ProcFsTest.ProcTaskTidNodesReflectBoundedThreadLabel",
+            "audit_expectations": [
+                "avc:  denied  { read } for path=\"/proc/status\" dev=\"proc\" ino=1 scontext=test_u:test_r:test_procfs_unbounded_t:s0 tcontext=test_u:test_r:test_procfs_bounded_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "PtraceTest.PtraceAttachAllowed",
             "audit_expectations": [
                 "avc:  denied  { rlimitinh } for scontext=test_u:test_r:test_ptrace_parent_allow_t:s0 tcontext=test_u:test_r:test_ptrace_child_t:s0 tclass=process permissive=0",
