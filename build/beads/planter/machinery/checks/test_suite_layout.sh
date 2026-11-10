@@ -27,6 +27,8 @@ set -euo pipefail
 #    `expanded_empty_test_suite` requiring a human-review dispute so a human
 #    verifies all relevant tests were included (agents must not resolve that
 #    comment).
+# 5. upward_bazel_test_suite_ref: a descendant BUILD.gn newly depends on an
+#    ancestor package's bazel_test_suite() instead of bubbling tests up.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
@@ -1133,6 +1135,60 @@ def check_implicit_test_suite(bz_rel):
                 })
 
 
+# --- Check 5: upward_bazel_test_suite_ref ---
+# Test aggregation flows upward only: an ancestor area's group("tests") reaches
+# its own bazel_test_suite(). A descendant BUILD.gn that newly depends on an
+# ancestor package's bazel_test_suite() inverts that flow.
+
+GN_LABEL_RE = re.compile(r'"(//[^":]*:[^"]+)"')
+
+
+def added_gn_labels(gn_rel):
+    base_labels = set(GN_LABEL_RE.findall(gn_code(read_base_file(gn_rel))))
+    code = gn_code(read_worktree_file(gn_rel))
+    for m in GN_LABEL_RE.finditer(code):
+        if m.group(1) not in base_labels:
+            yield m.group(1), code.count("\n", 0, m.start()) + 1
+
+
+def check_upward_bazel_test_suite_ref(gn_rel):
+    pkg_dir = os.path.dirname(gn_rel)
+    for lbl, lineno in added_gn_labels(gn_rel):
+        sp = split_label(lbl, pkg_dir)
+        if not sp:
+            continue
+        anc_pkg, s_name = sp
+        if not pkg_dir.startswith(anc_pkg + "/") and anc_pkg != "":
+            continue
+        anc_gn = read_worktree_file(os.path.join(anc_pkg, "BUILD.gn"))
+        if s_name not in parse_gn_bazel_test_suites(anc_gn):
+            continue
+        msg = (
+            f"'{gn_rel}' adds a dep on `{lbl}`, a `bazel_test_suite()` in ancestor "
+            f"package `{anc_pkg}`. Tests must bubble up to an area aggregation, "
+            f"not be pulled back down by a descendant `group(\"tests\")`."
+        )
+        rem = (
+            f"Remove `{lbl}` from '{gn_rel}'; the ancestor's own `group(\"tests\")` "
+            f"already reaches it. Add each migrated package's `test_suite()` to the "
+            f"nearest area aggregation `test_suite()` (the closest ancestor "
+            f"`BUILD.bazel` within the same library/subsystem, exposed by a "
+            f"`bazel_test_suite()` in that directory's `BUILD.gn`), not a distant "
+            f"umbrella suite. If no area aggregation exists yet, do not invent one: "
+            f"ask the reviewer via `CoderReport.disputed_findings` whether to add "
+            f"one in the subsystem root or use the existing umbrella suite."
+        )
+        findings.append({
+            "source": "test_suite_layout",
+            "category": "upward_bazel_test_suite_ref",
+            "severity": "error",
+            "file": gn_rel,
+            "line": lineno,
+            "message": msg,
+            "remediation": rem,
+        })
+
+
 # --- Main execution over changed BUILD.gn and BUILD.bazel files ---
 
 
@@ -1162,6 +1218,7 @@ for gn_rel in changed_gn:
     check_per_package_bazel_test_suite(gn_rel)
     check_bazel_test_suite_only_build_gn(gn_rel)
     check_nested_test_suite_in_gn(gn_rel)
+    check_upward_bazel_test_suite_ref(gn_rel)
 
 for bz_rel in changed_bz:
     check_nested_test_suite_in_bazel(bz_rel)
