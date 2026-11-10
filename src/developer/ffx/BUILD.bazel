@@ -239,6 +239,10 @@ test_suite(
         "//src/developer/ffx/tools/uart_driver:host_tests",
         "//src/developer/ffx/tools/uart_driver/impl:host_tests",
         "//src/developer/ffx/tools/usb:lib_test",
+        "//src/developer/ffx/tools/wm/cycle:ffx_wm_cycle_test",
+        "//src/developer/ffx/tools/wm/focus:ffx_wm_focus_test",
+        "//src/developer/ffx/tools/wm/list:ffx_wm_list_test",
+        "//src/developer/ffx/tools/wm/set-order:ffx_wm_setorder_test",
     ],
 )
 
