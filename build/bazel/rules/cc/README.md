@@ -39,6 +39,8 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`shared_library.bzl`](./shared_library.bzl): Defines rules and macros for
   shared library ABI verification (`verify_public_symbols()`) and `.ifs` link
   stub generation (`link_stub_from_ifs_file()`, `cc_link_stub_from_ifs_file()`).
+* [`zx_library_utils.bzl`](./zx_library_utils.bzl): Defines internal helper
+  functions and attributes for Zircon C++ library macros.
 
 ## Adding a New Wrapper Macro or Rule
 

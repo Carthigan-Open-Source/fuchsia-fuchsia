@@ -9,7 +9,6 @@ load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:defs.bzl", "cc_import", "cc_shared_library")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("//build/bazel/rules:zx_library.bzl", "apply_common_zx_library_modifications")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
@@ -17,6 +16,7 @@ load(
     "get_library_info_for_static_library",
     "verify_public_symbols",
 )
+load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_modifications")
 load(
     ":cc_verification.bzl",
     "create_verify_no_duplicate_files_target",
