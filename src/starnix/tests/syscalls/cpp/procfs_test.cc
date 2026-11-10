@@ -360,6 +360,173 @@ TEST_F(ProcTaskDirTest, PidDirSetFsuidDoesntChangeOwnership) {
   });
 }
 
+class ProcPidOwnerTest : public ProcTestBase {
+ protected:
+  static constexpr uid_t kRealUid = 1000;
+  static constexpr gid_t kRealGid = 1001;
+  static constexpr uid_t kEffectiveUid = 2000;
+  static constexpr gid_t kEffectiveGid = 2001;
+  static constexpr uid_t kFsUid = 3000;
+  static constexpr gid_t kFsGid = 3001;
+
+  void SetUp() override {
+    ProcTestBase::SetUp();
+    if (!CanSetDistinctCreds()) {
+      GTEST_SKIP() << "Requires root with CAP_SETUID, CAP_SETGID, CAP_DAC_OVERRIDE, and "
+                      "CAP_DAC_READ_SEARCH";
+    }
+  }
+
+  static bool CanSetDistinctCreds() {
+    return geteuid() == 0 && getegid() == 0 && test_helper::HasCapability(CAP_SETUID) &&
+           test_helper::HasCapability(CAP_SETGID) && test_helper::HasCapability(CAP_DAC_OVERRIDE) &&
+           test_helper::HasCapability(CAP_DAC_READ_SEARCH);
+  }
+
+  // Gives the calling process distinct real (1000:1001), effective (2000:2001), and filesystem
+  // (3000:3001) IDs so tests can tell which IDs own /proc/<pid> entries. Retains
+  // CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH so filesystem ID 3000 can still traverse 0500 fd
+  // and fdinfo directories owned by effective ID 2000, and marks the process dumpable so proc(5)
+  // keeps its /proc/<pid> entries owned by the effective IDs rather than root:root.
+  static void SetDistinctCreds() {
+    ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallSucceeds());
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    // setresgid/setresuid set real, effective, and saved IDs, and always reset fsgid/fsuid to
+    // egid/euid. Pass kFsGid/kFsUid as the saved IDs so the unprivileged setfsgid/setfsuid calls
+    // below are allowed; setfsgid/setfsuid are the only syscalls that can make fsgid != egid and
+    // fsuid != euid.
+    ASSERT_THAT(setresgid(kRealGid, kEffectiveGid, kFsGid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kRealUid, kEffectiveUid, kFsUid), SyscallSucceeds());
+    ASSERT_EQ(setfsgid(kFsGid), static_cast<int>(kEffectiveGid));
+    ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+    ASSERT_EQ(setfsuid(kFsUid), static_cast<int>(kEffectiveUid));
+    ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+    test_helper::SetCapabilityEffective(CAP_DAC_OVERRIDE);
+    test_helper::SetCapabilityEffective(CAP_DAC_READ_SEARCH);
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+  }
+
+  test_helper::ForkHelper fork_helper_;
+};
+
+TEST_F(ProcPidOwnerTest, TaskListDirOwnerRefreshesOnStat) {
+  fork_helper_.RunInForkedProcess([] {
+    fbl::unique_fd task_dir(open("/proc/self/task", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(task_dir.get(), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    // Keep `task_dir` open so `/proc/self/task` resolves to the existing directory entry rather
+    // than creating a new one, and use path-based `stat` because `fstat(task_dir.get(), ...)` does
+    // not refresh `/proc/<pid>/task`'s owner on Linux.
+    struct stat st{};
+    ASSERT_THAT(stat("/proc/self/task", &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, TidDirOwnerRefreshesOnStat) {
+  fork_helper_.RunInForkedProcess([] {
+    long tid = syscall(SYS_gettid);
+    ASSERT_THAT(tid, SyscallSucceeds());
+    std::string tid_path = fxl::StringPrintf("/proc/self/task/%ld", tid);
+    fbl::unique_fd tid_dir(open(tid_path.c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(tid_dir.get(), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    struct stat st{};
+    ASSERT_THAT(fstat(tid_dir.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, TidDirChildOwnedByCurrentEuid) {
+  fork_helper_.RunInForkedProcess([] {
+    long tid = syscall(SYS_gettid);
+    ASSERT_THAT(tid, SyscallSucceeds());
+    std::string tid_path = fxl::StringPrintf("/proc/self/task/%ld", tid);
+    fbl::unique_fd tid_dir(open(tid_path.c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(tid_dir.get(), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    // Stat the child relative to `tid_dir` without statting `tid_dir` itself first.
+    struct stat st{};
+    ASSERT_THAT(fstatat(tid_dir.get(), "stat", &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, PidDirOpenNoAtimeFollowsSetuidWithoutStat) {
+  fork_helper_.RunInForkedProcess([] {
+    struct stat st{};
+    ASSERT_THAT(stat("/proc/self", &st), SyscallSucceeds());
+
+    // Drop privileges without PR_SET_KEEPCAPS so CAP_FOWNER is cleared, then open /proc/self
+    // with O_NOATIME without statting it first.
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setgid(kEffectiveGid), SyscallSucceeds());
+    ASSERT_THAT(setuid(kEffectiveUid), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+    ASSERT_FALSE(test_helper::HasCapability(CAP_FOWNER));
+
+    fbl::unique_fd fd(open("/proc/self", O_RDONLY | O_DIRECTORY | O_NOATIME));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  });
+}
+
+TEST_F(ProcPidOwnerTest, FdLinkOwnedByEuid) {
+  fork_helper_.RunInForkedProcess([] {
+    test_helper::ScopedPipe pipe;
+    ASSERT_TRUE(pipe.ReadSide().is_valid());
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    std::string path = fxl::StringPrintf("/proc/self/fd/%d", pipe.ReadSide().get());
+    struct stat st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, FdInfoOwnedByEuid) {
+  fork_helper_.RunInForkedProcess([] {
+    test_helper::ScopedPipe pipe;
+    ASSERT_TRUE(pipe.ReadSide().is_valid());
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    std::string path = fxl::StringPrintf("/proc/self/fdinfo/%d", pipe.ReadSide().get());
+    struct stat st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, NsLinkOwnedByEuid) {
+  fork_helper_.RunInForkedProcess([] {
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    struct stat st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, "/proc/self/ns/mnt", &st, AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kEffectiveUid);
+    EXPECT_EQ(st.st_gid, kEffectiveGid);
+  });
+}
+
+TEST_F(ProcPidOwnerTest, NsTargetOwnedByRoot) {
+  fork_helper_.RunInForkedProcess([] {
+    ASSERT_NO_FATAL_FAILURE(SetDistinctCreds());
+
+    struct stat st{};
+    ASSERT_THAT(stat("/proc/self/ns/mnt", &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+  });
+}
+
 TEST_F(ProcTaskDirTest, PidDirCorrectIno) {
   const char kProcPath[] = "/proc/self/status";
   int fd;

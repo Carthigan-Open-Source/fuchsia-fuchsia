@@ -1548,7 +1548,7 @@ mod tests {
                     root_node,
                     current_task,
                     FileMode::IFREG,
-                    current_task.real_fscred(),
+                    current_task.current_fscred(),
                 )
                 .expect("create_tmpfile");
             let uninitialized_node = NonPrivateFsNode::new(&uninitialized_handle).unwrap();

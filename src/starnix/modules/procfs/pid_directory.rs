@@ -35,7 +35,7 @@ use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
 use starnix_task_command::TaskCommand;
 use starnix_types::time::duration_to_scheduler_clock;
 use starnix_uapi::auth::{
-    CAP_SYS_NICE, CAP_SYS_RESOURCE, PTRACE_MODE_ATTACH_FSCREDS, PTRACE_MODE_NOAUDIT,
+    CAP_SYS_NICE, CAP_SYS_RESOURCE, FsCred, PTRACE_MODE_ATTACH_FSCREDS, PTRACE_MODE_NOAUDIT,
     PTRACE_MODE_READ_FSCREDS, PtraceAccessMode,
 };
 use starnix_uapi::errors::Errno;
@@ -104,7 +104,10 @@ fn task_entries(scope: TaskEntryScope) -> &'static [(&'static [u8], FileMode)] {
 ///
 /// It pre-allocates a range of inode numbers (`inode_range`) for all its child entries to mark
 /// them as unchanged when re-accessed.
-/// The `creds` stored within is applied to the directory node itself and child entries.
+///
+/// Child entries are owned by the task's effective uid/gid at the time they are looked up. The
+/// directory node itself also refreshes its owner on stat, so it reflects credential changes made
+/// after it was created.
 pub struct TaskDirectory {
     target: TaskContainer,
     inode_range: Range<ino_t>,
@@ -123,6 +126,24 @@ impl Deref for TaskDirectoryNode {
 
     fn deref(&self) -> &Self::Target {
         &self.task_directory
+    }
+}
+
+/// Refreshes `node`'s `uid`/`gid` to `task`'s effective uid and gid.
+fn update_task_node_info(node: &FsNode, task: &Task) {
+    let need_update = {
+        let creds = task.real_creds().euid_as_fscred();
+        let info = node.info();
+        info.uid != creds.uid || info.gid != creds.gid
+    };
+    if need_update {
+        node.update_info(|info| {
+            // Read the creds again under the lock. Otherwise a refresh that read them before a
+            // concurrent credential change could overwrite the new owner with the old one.
+            let creds = task.real_creds().euid_as_fscred();
+            info.uid = creds.uid;
+            info.gid = creds.gid;
+        });
     }
 }
 
@@ -198,12 +219,14 @@ macro_rules! task_dir_impl_readonly {
             info: &'a DynamicLockDepRwLock<FsNodeInfo>,
             _flags: StatxFlags,
         ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-            if let (Some(proc_fs), Ok(target_task)) =
-                (node.fs().downcast_ops::<ProcFs>(), self.target.get_task())
-            {
-                if !proc_fs.has_pid_permissions(current_task, &target_task, HidePid::Invisible) {
-                    return error!(ENOENT);
+            if let Ok(target_task) = self.target.get_task() {
+                if let Some(proc_fs) = node.fs().downcast_ops::<ProcFs>() {
+                    if !proc_fs.has_pid_permissions(current_task, &target_task, HidePid::Invisible)
+                    {
+                        return error!(ENOENT);
+                    }
                 }
+                update_task_node_info(node, &target_task);
             }
             Ok(info.read())
         }
@@ -230,9 +253,9 @@ impl FsNodeOps for TaskDirectoryNode {
         _current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let _task = self.target.get_task()?;
+        let task = self.target.get_task()?;
         let target = self.target.clone();
-        let creds = entry.node.info().cred();
+        let creds = task.real_creds().euid_as_fscred();
         let fs = entry.node.fs();
         let (mode, ino) = task_entries(self.target.scope)
             .iter()
@@ -447,7 +470,7 @@ impl FsNodeOps for FdDirectory {
                 let file = task.files()?.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
                 Ok(SymlinkTarget::Node(file.name.to_passive()))
             }),
-            FsNodeInfo::new(mode, task.real_fscred()),
+            FsNodeInfo::new(mode, task.real_creds().euid_as_fscred()),
         ))
     }
 }
@@ -865,13 +888,15 @@ impl FsNodeOps for NsDirectory {
         let Some(id) = id else {
             return Ok(entry.node.fs().create_node_and_allocate_node_id(
                 NsSymlinkNode { target: self.target.clone(), ns_type },
-                FsNodeInfo::new(mode!(IFLNK, 0o777), task.real_fscred()),
+                FsNodeInfo::new(mode!(IFLNK, 0o777), task.real_creds().euid_as_fscred()),
             ));
         };
 
         // See `NsDirEntryOps::revalidate`.
         check_ns_ptrace_access(current_task, &task)?;
-        let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), task.real_fscred());
+        // Unlike the `/proc/<pid>/ns/<name>` link, the namespace file it resolves to is owned by
+        // root, whichever task it was reached through, as on Linux.
+        let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root());
         // The ID must be the target's current one, so a stale name (e.g. after the target
         // unshares) is not resolved and cached as if it were current.
         match ns_type {
@@ -949,7 +974,7 @@ impl FsNodeOps for FdInfoDirectory {
         task.files()?.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
         Ok(entry.node.fs().create_node_and_allocate_node_id(
             FdInfoFile::new_node(self.target.clone(), fd),
-            FsNodeInfo::new(mode!(IFREG, 0o444), task.real_fscred()),
+            FsNodeInfo::new(mode!(IFREG, 0o444), task.real_creds().euid_as_fscred()),
         ))
     }
 }

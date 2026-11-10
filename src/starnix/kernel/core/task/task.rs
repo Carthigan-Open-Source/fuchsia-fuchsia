@@ -28,7 +28,7 @@ use starnix_sync::{
 use starnix_task_command::TaskCommand;
 use starnix_types::arch::ArchWidth;
 use starnix_types::stats::TaskTimeStats;
-use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials, FsCred};
+use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::{SIGCHLD, SIGKILL, SigSet, Signal, sigaltstack_contains_pointer};
 use starnix_uapi::user_address::{
@@ -975,19 +975,24 @@ pub struct CurrentTaskCredentialsWriteGuard {
 
 impl CurrentTaskCredentialsWriteGuard {
     pub fn update(self, current_task: &CurrentTask, creds: Arc<Credentials>) {
+        let fscred = creds.euid_as_fscred();
         self.persistent_info.creds.write(&self.lock).update(creds.clone());
         *current_task.current_creds.borrow_mut() = CurrentCreds::Cached(creds);
 
         // The /proc/pid directory's ownership is updated when the task's euid
         // or egid changes. See proc(5).
+        //
+        // procfs also refreshes the owner of /proc/pid nodes when they are stat'ed, but some
+        // ownership checks read the node's owner directly without refreshing it first, such as
+        // the O_NOATIME check on open(). Updating the cached node here keeps those checks
+        // correct for /proc/self after a task changes its own credentials.
         let maybe_node = current_task.running_state().proc_pid_directory_cache.get();
         if let Some(node) = maybe_node {
-            let creds = current_task.real_creds().euid_as_fscred();
             // SAFETY: The /proc/pid directory held by `proc_pid_directory_cache` represents the
-            // current task. It's owner and group are supposed to track the current task's euid and
+            // current task. Its owner and group are supposed to track the current task's euid and
             // egid.
             unsafe {
-                node.force_chown(creds);
+                node.force_chown(fscred);
             }
         }
     }
@@ -1561,10 +1566,6 @@ impl Task {
             .ok_or_else(|| errno!(EINVAL))?
             .get_runtime_info()
             .map_err(|status| from_status_like_fdio!(status))
-    }
-
-    pub fn real_fscred(&self) -> FsCred {
-        self.real_creds().as_fscred()
     }
 
     /// Interrupts the current task.
