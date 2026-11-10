@@ -332,7 +332,7 @@ def _idk_cc_prebuilt_library_impl(
         filtered_public_deps_target_name = name + "_filtered_public_deps"
         _shared_library_filtered_public_deps(
             name = filtered_public_deps_target_name,
-            deps = deps_for_bazel_library,
+            deps = deps_for_bazel_library + runtime_deps,
             testonly = testonly,
             visibility = ["//visibility:private"],
         )
