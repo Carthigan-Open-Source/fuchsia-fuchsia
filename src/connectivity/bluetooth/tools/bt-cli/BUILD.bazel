@@ -27,6 +27,7 @@ rustc_binary(
     deps = [
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
         "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_rust",
+        "//src/connectivity/bluetooth/lib/bt-repl",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/connectivity/bluetooth/tools/lib/pairing-delegate",
         "//src/lib/fidl/rust/fidl",
@@ -40,7 +41,6 @@ rustc_binary(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:regex",
-        "//third_party/rust_crates/vendor:rustyline",
     ],
 )
 
