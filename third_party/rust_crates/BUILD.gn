@@ -8403,7 +8403,7 @@ rustc_library("ecdsa-v0_17_0") {
   deps += [ ":zeroize-v1_9_0" ]
   deps += [ ":der-v0_8_3" ]
   deps += [ ":digest-v0_11_3" ]
-  deps += [ ":elliptic-curve-v0_14_1" ]
+  deps += [ ":elliptic-curve-v0_14_3" ]
   deps += [ ":rfc6979-v0_6_0" ]
   deps += [ ":serdect-v0_4_3" ]
   deps += [ ":signature-v3_0_0" ]
@@ -8467,19 +8467,19 @@ rustc_library("either-v1_19_0") {
   applicable_licenses = [ ":either-v1_19_0.license" ]
 }
 
-license("elliptic-curve-v0_14_1.license") {
+license("elliptic-curve-v0_14_3.license") {
   public_package_name = "elliptic_curve"
   license_files = [
-    "//third_party/rust_crates/vendor/elliptic-curve-0.14.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/elliptic-curve-0.14.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/elliptic-curve-0.14.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/elliptic-curve-0.14.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("elliptic-curve-v0_14_1") {
+rustc_library("elliptic-curve-v0_14_3") {
   crate_name = "elliptic_curve"
   source_root =
-      "//third_party/rust_crates/vendor/elliptic-curve-0.14.1/src/lib.rs"
-  output_name = "elliptic_curve-a8479bf5eb77877d"
+      "//third_party/rust_crates/vendor/elliptic-curve-0.14.3/src/lib.rs"
+  output_name = "elliptic_curve-4b6b0aeffac32155"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -8506,8 +8506,8 @@ rustc_library("elliptic-curve-v0_14_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a8479bf5eb77877d",
-    "-Cextra-filename=-a8479bf5eb77877d",
+    "-Cmetadata=4b6b0aeffac32155",
+    "-Cextra-filename=-4b6b0aeffac32155",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"arithmetic\"",
     "--cfg=feature=\"default\"",
@@ -8530,7 +8530,7 @@ rustc_library("elliptic-curve-v0_14_1") {
   }
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":elliptic-curve-v0_14_1.license" ]
+  applicable_licenses = [ ":elliptic-curve-v0_14_3.license" ]
 }
 
 group("emboss_runtime-v0_1_0") {
@@ -14894,7 +14894,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":bytes-v1_12_1" ]
   deps += [ ":chrono-v0_4_45" ]
   deps += [ ":ecdsa-v0_17_0" ]
-  deps += [ ":elliptic-curve-v0_14_1" ]
+  deps += [ ":elliptic-curve-v0_14_3" ]
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-util-v0_1_5" ]
@@ -15208,7 +15208,7 @@ rustc_library("p256-v0_14_0") {
 
   deps = []
   deps += [ ":ecdsa-v0_17_0" ]
-  deps += [ ":elliptic-curve-v0_14_1" ]
+  deps += [ ":elliptic-curve-v0_14_3" ]
   deps += [ ":primefield-v0_14_0" ]
   deps += [ ":primeorder-v0_14_0" ]
   deps += [ ":serdect-v0_4_3" ]
@@ -16946,7 +16946,7 @@ rustc_library("primeorder-v0_14_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":elliptic-curve-v0_14_1" ]
+  deps += [ ":elliptic-curve-v0_14_3" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":primefield-v0_14_0" ]
   deps += [ ":serdect-v0_4_3" ]
