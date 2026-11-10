@@ -10,13 +10,21 @@
 //! timers, ...).
 
 use anyhow::{Error, anyhow};
+use async_trait::async_trait;
 use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
+use fxfs::errors::FxfsError;
+use fxfs::filesystem::{self, Filesystem, SyncOptions, TruncateGuard};
+use fxfs::object_store::allocator::Reservation;
+use fxfs::object_store::transaction::{
+    self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
+};
 use fxfs_platform::fuchsia::directory::FxDirectory;
 use fxfs_platform::fuchsia::node::FxNode as _;
 use fxfs_platform::fuchsia::volume::FxVolumeAndRoot;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use storage_units::BlockSize;
 use sync_io_client::{
     AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
 };
@@ -30,6 +38,7 @@ mod testing;
 // Fxfs instance that created the `FxVolumeAndRoot` does. Unmount/shutdown will come with
 // `MountRemote`.
 pub struct Volume {
+    filesystem: Arc<RemoteFilesystem>,
     root: Arc<FxDirectory>,
 }
 
@@ -43,13 +52,15 @@ impl Volume {
     // `fuchsia.fs.startup.Volume/MountRemote` (client-side ObjectStore backed by layer VMOs)
     // instead of a local volume handle.
     pub fn new(volume_and_root: FxVolumeAndRoot) -> Result<Self, Error> {
+        let block_size = volume_and_root.volume().store().block_size();
         let root = volume_and_root
             .root()
             .clone()
             .into_any()
             .downcast::<FxDirectory>()
             .map_err(|_| anyhow!("volume root is not an FxDirectory"))?;
-        Ok(Self { root })
+        let filesystem = RemoteFilesystem::new(block_size);
+        Ok(Self { filesystem, root })
     }
 
     /// Returns a `SyncIo` handle to the root directory.
@@ -63,7 +74,120 @@ impl std::fmt::Debug for Volume {
         f.debug_struct("Volume")
             .field("name", &self.root.volume().name())
             .field("root_object_id", &self.root.object_id())
+            .field("filesystem", &self.filesystem)
             .finish()
+    }
+}
+
+/// Client-side [`Filesystem`] implementation for a remotely mounted volume.
+struct RemoteFilesystem {
+    block_size: BlockSize,
+    options: filesystem::Options,
+    lock_manager: LockManager,
+}
+
+impl RemoteFilesystem {
+    fn new(block_size: BlockSize) -> Arc<Self> {
+        Arc::new(Self {
+            block_size,
+            options: filesystem::Options::default(),
+            lock_manager: LockManager::default(),
+        })
+    }
+}
+
+impl std::fmt::Debug for RemoteFilesystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteFilesystem").field("block_size", &self.block_size).finish()
+    }
+}
+
+#[async_trait]
+impl TransactionSink for RemoteFilesystem {
+    async fn new_transaction<'a>(
+        self: Arc<Self>,
+        _txn_locks: LockKeys,
+        _options: transaction::Options<'a>,
+    ) -> Result<Transaction<'a>, Error> {
+        // TODO(https://fxbug.dev/570053552): Implement new_transaction.
+        Err(FxfsError::NotSupported.into())
+    }
+
+    async fn check_space(&self) -> Result<(), Error> {
+        // TODO(https://fxbug.dev/570053552): Implement check_space.
+        Err(FxfsError::NotSupported.into())
+    }
+
+    fn reserve(&self, _owner_object_id: Option<u64>, _amount: u64) -> Option<Reservation> {
+        // TODO(https://fxbug.dev/570053552): Implement reserve.
+        None
+    }
+
+    async fn commit(&self, _transaction: &mut Transaction<'_>) -> Result<u64, Error> {
+        // TODO(https://fxbug.dev/570053552): Implement commit.
+        Err(FxfsError::NotSupported.into())
+    }
+
+    async fn commit_with_callback<'a>(
+        &self,
+        _transaction: &mut Transaction<'_>,
+        _callback: Box<dyn FnOnce(u64) + Send + 'a>,
+    ) -> Result<u64, Error> {
+        // TODO(https://fxbug.dev/570053552): Implement commit_with_callback.
+        Err(FxfsError::NotSupported.into())
+    }
+
+    fn downgrade_locks(&self, lock_keys: &LockKeys) {
+        self.lock_manager.downgrade_locks(lock_keys);
+    }
+
+    fn drop_transaction(&self, transaction: &mut Transaction<'_>) {
+        self.lock_manager.drop_transaction(transaction);
+    }
+
+    fn lock_manager(&self) -> &LockManager {
+        &self.lock_manager
+    }
+
+    fn transaction_limiter(&self) -> &TransactionConcurrencyLimiter {
+        // TODO(https://fxbug.dev/570053552): Implement transaction_limiter.
+        todo!("https://fxbug.dev/570053552: Implement transaction_limiter")
+    }
+}
+
+#[async_trait]
+impl Filesystem for RemoteFilesystem {
+    fn queue_tombstone_object(&self, _store_object_id: u64, _object_id: u64) {
+        // TODO(https://fxbug.dev/570053552): Implement queue_tombstone_object.
+        todo!("https://fxbug.dev/570053552: Implement queue_tombstone_object")
+    }
+
+    async fn tombstone_object(
+        &self,
+        _store_object_id: u64,
+        _object_id: u64,
+        _truncate_guard: Option<&TruncateGuard<'_>>,
+    ) -> Result<(), Error> {
+        // TODO(https://fxbug.dev/570053552): Implement tombstone_object.
+        Err(FxfsError::NotSupported.into())
+    }
+
+    fn options(&self) -> &filesystem::Options {
+        &self.options
+    }
+
+    fn block_size(&self) -> BlockSize {
+        self.block_size
+    }
+
+    fn get_info(&self) -> filesystem::Info {
+        // TODO(https://fxbug.dev/570053552): Implement get_info.
+        todo!("https://fxbug.dev/570053552: Implement get_info")
+    }
+
+    async fn sync(&self, _options: SyncOptions<'_>) -> Result<(), Error> {
+        // TODO(https://fxbug.dev/570053552): Implement sync.
+        Err(FxfsError::NotSupported.into())
     }
 }
 
@@ -281,12 +405,46 @@ impl SyncIoDirectory for LocalFxIoDirectory {
 mod tests {
     use crate::testing::TestVolume;
     use fidl_fuchsia_io as fio;
+    use futures::executor::block_on;
+    use fxfs::errors::FxfsError;
+    use fxfs::filesystem::{Filesystem, SyncOptions};
+    use fxfs::object_store::transaction::{self, LockKeys, TransactionSink};
     use sync_io_client::SyncIo;
 
     #[fuchsia::test]
     fn create_and_teardown() {
         let test_volume = TestVolume::new();
         let _root = test_volume.volume().root();
+    }
+
+    #[fuchsia::test]
+    fn remote_filesystem() {
+        let test_volume = TestVolume::new();
+        let fs = &test_volume.volume().filesystem;
+        assert!(fs.is_remote());
+        assert_ne!(fs.block_size().get(), 0);
+        assert!(fs.layer_pager().is_none());
+        assert!(!fs.options().read_only);
+        assert!(!fs.image_builder_mode());
+        assert!(fs.metadata_reservation().is_none());
+        assert!(!fs.is_system_store(1));
+        assert!(fs.reserve(None, 0).is_none());
+
+        let err = block_on(
+            fs.clone().new_transaction(LockKeys::default(), transaction::Options::default()),
+        )
+        .expect_err("new_transaction should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
+
+        let err = block_on(fs.check_space()).expect_err("check_space should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
+
+        let err =
+            block_on(fs.tombstone_object(1, 2, None)).expect_err("tombstone_object should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
+
+        let err = block_on(fs.sync(SyncOptions::default())).expect_err("sync should fail");
+        assert!(FxfsError::NotSupported.matches(&err));
     }
 
     #[fuchsia::test]

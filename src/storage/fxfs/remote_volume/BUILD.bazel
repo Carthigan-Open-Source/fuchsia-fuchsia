@@ -23,6 +23,9 @@ rustc_library(
         "src/testing.rs",
     ],
     edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
     visibility = [
         "//src/starnix/kernel:__subpackages__",
         "//src/storage/fxfs:__subpackages__",
@@ -30,8 +33,10 @@ rustc_library(
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/rust/zx",
+        "//src/storage/fxfs:lib",
         "//src/storage/fxfs/platform",
         "//src/storage/lib/sync_io_client",
+        "//src/storage/lib/units",
         "//src/storage/lib/vfs/rust:vfs_static",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
@@ -47,7 +52,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/performance/memory/attribution/refaults_vmo",
-        "//src/storage/fxfs:lib",
         "//src/storage/lib/storage_device",
     ],
 )
