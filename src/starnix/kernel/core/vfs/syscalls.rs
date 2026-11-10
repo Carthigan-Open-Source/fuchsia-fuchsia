@@ -32,7 +32,7 @@ use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::arc_key::PtrKey;
 use starnix_uapi::auth::{
     CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, CAP_SYS_ADMIN, CAP_WAKE_ALARM, Capabilities,
-    Credentials, PTRACE_MODE_ATTACH_REALCREDS,
+    Credentials, PTRACE_MODE_ATTACH_REALCREDS, SecureBits,
 };
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{
@@ -859,6 +859,34 @@ pub fn sys_faccessat(
     sys_faccessat2(current_task, dir_fd, user_path, mode, 0)
 }
 
+/// Returns the credentials with which `access(2)`, and `faccessat(2)` without `AT_EACCESS`, look up
+/// the path and check access, or `None` if they are equal to `creds` and need not be installed.
+///
+/// From <https://man7.org/linux/man-pages/man2/access.2.html>:
+///
+///   The check is done using the calling process's real UID and GID, rather than the effective
+///   IDs as is done when actually attempting an operation (e.g., open(2)) on the file.
+///   Similarly, for the root user, the check uses the set of permitted capabilities rather than
+///   the set of effective capabilities; and for non-root users, the check uses an empty set of
+///   capabilities.
+///
+/// As on Linux, the capabilities are left unchanged if `SECBIT_NO_SETUID_FIXUP` is set. Credentials
+/// that already have these values are detected without cloning them.
+fn access_check_creds(creds: &Credentials) -> Option<Credentials> {
+    let (fsuid, fsgid) = (creds.uid, creds.gid);
+    let cap_effective = if creds.securebits.contains(SecureBits::NO_SETUID_FIXUP) {
+        creds.cap_effective
+    } else if creds.uid == 0 {
+        creds.cap_permitted
+    } else {
+        Capabilities::empty()
+    };
+    if (creds.fsuid, creds.fsgid, creds.cap_effective) == (fsuid, fsgid, cap_effective) {
+        return None;
+    }
+    Some(Credentials { fsuid, fsgid, cap_effective, ..creds.clone() })
+}
+
 pub fn sys_faccessat2(
     current_task: &CurrentTask,
     dir_fd: FdNumber,
@@ -872,23 +900,16 @@ pub fn sys_faccessat2(
         let name = lookup_at(current_task, dir_fd, user_path, lookup_flags)?;
         name.check_access(current_task, AccessCheck::for_access(mode))
     };
-    // Unless `AT_ACCESS` is set, perform lookup & access-checking using real UID & GID.
-    if flags & AT_EACCESS == 0 {
-        let mut temporary_creds = Credentials::clone(&current_task.current_creds());
-        temporary_creds.fsuid = temporary_creds.uid;
-        temporary_creds.fsgid = temporary_creds.gid;
-
-        // access() for root users should use permitted capabilities instead of effective capabilities.
-        // access() for non-root users should use an empty set of capabilities.
-        if temporary_creds.uid == 0 {
-            temporary_creds.cap_effective = temporary_creds.cap_permitted;
-        } else {
-            temporary_creds.cap_effective = Capabilities::empty();
-        }
-
-        current_task.override_creds(temporary_creds.into(), access_check)
+    // Unless `AT_EACCESS` is set, look up and check access with the real UID & GID; see
+    // `access_check_creds()`.
+    let override_creds = if flags & AT_EACCESS == 0 {
+        access_check_creds(&current_task.current_creds())
     } else {
-        access_check()
+        None
+    };
+    match override_creds {
+        Some(creds) => current_task.override_creds(creds.into(), access_check),
+        None => access_check(),
     }
 }
 
@@ -3625,6 +3646,7 @@ mod tests {
     use crate::task::KernelFeatures;
     use crate::testing::*;
     use starnix_types::vfs::default_statfs;
+    use starnix_uapi::auth::CAP_DAC_OVERRIDE;
     use starnix_uapi::{O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET};
     use zerocopy::IntoBytes;
 
@@ -3890,6 +3912,114 @@ mod tests {
             assert_eq!(error, errno!(EEXIST));
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_access_check_creds_skips_noop_override() {
+        // A non-root task whose filesystem IDs are its real IDs needs no override if it has no
+        // effective capabilities, even if it has permitted ones. Neither does root whose effective
+        // capabilities are its permitted capabilities, even if those are reduced.
+        assert!(access_check_creds(&Credentials::with_ids(1000, 1001)).is_none());
+        let creds =
+            Credentials { cap_permitted: CAP_DAC_OVERRIDE, ..Credentials::with_ids(1000, 1001) };
+        assert!(access_check_creds(&creds).is_none());
+        assert!(access_check_creds(&Credentials::with_ids(0, 0)).is_none());
+        let creds = Credentials {
+            cap_permitted: CAP_DAC_OVERRIDE,
+            cap_effective: CAP_DAC_OVERRIDE,
+            ..Credentials::with_ids(0, 0)
+        };
+        assert!(access_check_creds(&creds).is_none());
+    }
+
+    #[::fuchsia::test]
+    fn test_access_check_creds_uses_real_ids() {
+        // Other filesystem IDs are replaced with the real IDs, also if only one of them differs.
+        let creds = Credentials { fsuid: 2000, fsgid: 2001, ..Credentials::with_ids(1000, 1001) };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.uid, access_creds.gid), (1000, 1001));
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+        assert_eq!(access_creds.cap_effective, Capabilities::empty());
+        let creds = Credentials { fsuid: 2000, ..Credentials::with_ids(1000, 1001) };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+        let creds = Credentials { fsgid: 2001, ..Credentials::with_ids(1000, 1001) };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+    }
+
+    #[::fuchsia::test]
+    fn test_access_check_creds_adjusts_capabilities() {
+        // A non-root task checks access without its effective capabilities.
+        let creds = Credentials {
+            cap_permitted: CAP_DAC_OVERRIDE,
+            cap_effective: CAP_DAC_OVERRIDE,
+            ..Credentials::with_ids(1000, 1001)
+        };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+        assert_eq!(access_creds.cap_effective, Capabilities::empty());
+        assert_eq!(access_creds.cap_permitted, CAP_DAC_OVERRIDE);
+
+        // Root checks access with its permitted capabilities.
+        let creds =
+            Credentials { cap_effective: Capabilities::empty(), ..Credentials::with_ids(0, 0) };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!(access_creds.cap_effective, creds.cap_permitted);
+    }
+
+    #[::fuchsia::test]
+    fn test_access_check_creds_keeps_capabilities_with_no_setuid_fixup() {
+        // With `SECBIT_NO_SETUID_FIXUP`, the effective capabilities are kept, so a non-root task
+        // with effective capabilities and root without them need no override...
+        let creds = Credentials {
+            cap_permitted: CAP_DAC_OVERRIDE,
+            cap_effective: CAP_DAC_OVERRIDE,
+            securebits: SecureBits::NO_SETUID_FIXUP,
+            ..Credentials::with_ids(1000, 1001)
+        };
+        assert!(access_check_creds(&creds).is_none());
+        let creds = Credentials {
+            cap_effective: Capabilities::empty(),
+            securebits: SecureBits::NO_SETUID_FIXUP,
+            ..Credentials::with_ids(0, 0)
+        };
+        assert!(access_check_creds(&creds).is_none());
+
+        // ... and only the filesystem IDs are replaced.
+        let creds = Credentials {
+            fsuid: 2000,
+            cap_permitted: CAP_DAC_OVERRIDE,
+            cap_effective: CAP_DAC_OVERRIDE,
+            securebits: SecureBits::NO_SETUID_FIXUP,
+            ..Credentials::with_ids(1000, 1001)
+        };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+        assert_eq!(access_creds.cap_effective, CAP_DAC_OVERRIDE);
+    }
+
+    #[::fuchsia::test]
+    fn test_access_check_creds_setuid_root_program() {
+        // A set-user-ID-root program checks access as its real user, without capabilities. Its
+        // other IDs, capability sets and supplementary groups are kept.
+        let creds = Credentials {
+            euid: 0,
+            saved_uid: 0,
+            fsuid: 0,
+            cap_permitted: Capabilities::all(),
+            cap_effective: Capabilities::all(),
+            groups: vec![3003],
+            ..Credentials::with_ids(1000, 1001)
+        };
+        let access_creds = access_check_creds(&creds).expect("override needed");
+        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
+        assert_eq!(access_creds.cap_effective, Capabilities::empty());
+        assert_eq!((access_creds.uid, access_creds.gid), (1000, 1001));
+        assert_eq!((access_creds.euid, access_creds.egid), (0, 1001));
+        assert_eq!((access_creds.saved_uid, access_creds.saved_gid), (0, 1001));
+        assert_eq!(access_creds.cap_permitted, Capabilities::all());
+        assert_eq!(access_creds.groups, vec![3003]);
     }
 
     #[::fuchsia::test]
