@@ -13,7 +13,7 @@ rustc_binary("bin") {
   deps = [
     "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
     "//sdk/fidl/fuchsia.bluetooth.map:fuchsia.bluetooth.map_rust",
-    "//src/lib/async-utils",
+    "//src/connectivity/bluetooth/lib/bt-repl",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
@@ -22,7 +22,6 @@ rustc_binary("bin") {
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
-    "//third_party/rust_crates:rustyline",
     "//third_party/rust_crates:simplelog",
   ]
 
