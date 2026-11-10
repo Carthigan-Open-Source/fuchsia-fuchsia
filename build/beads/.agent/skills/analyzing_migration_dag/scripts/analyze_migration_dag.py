@@ -50,6 +50,15 @@ IGNORED_GN_SUBSTRINGS = ("_e2e_test",)
 
 # Known custom GN templates that lack 1:1 Bazel migration macros or require special handling
 CUSTOM_BLOCKER_GNI = {
+    # TODO(https://fxbug.dev/583972572): Remove once support is implemented.
+    "fuchsia_cc_driver": (
+        "//build/drivers/fuchsia_driver.gni "
+        "(fuchsia_cc_driver targets are not supported for migration to Bazel)"
+    ),
+    "fuchsia_rust_driver": (
+        "//build/drivers/fuchsia_driver.gni "
+        "(fuchsia_rust_driver targets are not supported for migration to Bazel)"
+    ),
     "third_party_icu_headers": (
         "//build/icu/third_party_icu_headers.gni "
         "(generates header via gn write_file; depends on //src/lib/icu:lib & //src/lib/icu:data)"
