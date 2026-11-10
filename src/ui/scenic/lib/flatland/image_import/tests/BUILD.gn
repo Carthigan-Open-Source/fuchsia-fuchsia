@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/testing/cc_test_executable.gni")
+
+group("tests") {
+  testonly = true
+  public_deps = [ ":unittests" ]
+}
+
+cc_test_executable("unittests") {
+  output_name = "image_import_unittests"
+  testonly = true
+  sources = [ "imported_image_unittest.cc" ]
+
+  deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/ui/scenic/lib/flatland/image_import",
+    "//src/ui/scenic/lib/flatland/image_import:testing",
+    "//src/ui/scenic/lib/utils",
+    "//third_party/googletest:gtest",
+  ]
+}

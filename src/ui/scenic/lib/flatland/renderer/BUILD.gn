@@ -23,11 +23,13 @@ source_set("renderer") {
   ]
 
   public_deps = [
+    ":omitted_layer_tracker",
     "//src/lib/fidl/contrib/fpromise",
     "//src/ui/lib/escher/geometry:escher_geometry",
     "//src/ui/scenic/lib/flatland:flatland_types",
     "//src/ui/scenic/lib/flatland:image_formats",
     "//src/ui/scenic/lib/flatland/buffers",
+    "//src/ui/scenic/lib/flatland/image_import",
     "//third_party/glm",
   ]
 

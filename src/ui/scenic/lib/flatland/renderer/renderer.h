@@ -7,13 +7,19 @@
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.math/cpp/fidl.h>
+#include <lib/fit/result.h>
 #include <lib/zx/event.h>
 
+#include <memory>
 #include <optional>
 
 #include "src/ui/lib/escher/geometry/types.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
+#include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
+#include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
+#include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
+#include "src/ui/scenic/lib/flatland/renderer/omitted_layer_tracker.h"
 
 #include <glm/glm.hpp>
 #include <glm/mat3x3.hpp>
@@ -30,7 +36,42 @@ using Rectangle2D = escher::Rectangle2D;
 // interface, whose concrete implementation is to be injected into Flatland.
 class Renderer : public allocation::BufferCollectionImporter {
  public:
+  using GpuImage = ImportedImage::GpuImage;
+  using GpuCollection = ImportedCollection::GpuCollection;
+
   ~Renderer() override = default;
+
+  // Main thread only. Binds `token` to a renderer buffer collection and sets
+  // client-image constraints; destroying the returned slot on the main thread
+  // destroys the underlying collection (image_import/DESIGN.md#renderer-contract).
+  // Returns `ImportImageError::kCollectionFailed` when `collection_id` is
+  // invalid, `token` is invalid, or binding or constraint setting fails.
+  virtual fit::result<ImportImageError, std::unique_ptr<GpuCollection>> CreateGpuCollection(
+      allocation::GlobalBufferCollectionId collection_id,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) = 0;
+
+  // Safe from any thread. Creates and memory-binds a client GPU image without
+  // touching main-thread Escher state, rejecting images whose Vulkan memory
+  // requirements exceed `per_buffer_bytes` before allocation.
+  //
+  // Preconditions: `collection` must come from this `Renderer`, sysmem
+  // allocation for `collection` must be complete, `metadata.collection_id` must
+  // equal `collection`'s ID when `metadata.collection_id != allocation::kInvalidId`,
+  // and `collection` must outlive the `CreateGpuImage()` call (the returned
+  // `GpuImage` does not reference `collection` after the call; the importer
+  // keeps `collection` alive while any of its images is live
+  // (image_import/DESIGN.md#ownership)). Destroying a returned slot with
+  // `WasSampled() == true` runs on the main thread only, while a slot with
+  // `WasSampled() == false` may be destroyed on any thread
+  // (image_import/DESIGN.md#renderer-contract).
+  //
+  // Failure codes: `kInvalidVmoIndex` when `metadata.vmo_index` is out of
+  // bounds, `kImageTooLarge` when `per_buffer_bytes == 0` or the image's memory
+  // requirements exceed `per_buffer_bytes`, and `kGpuImportFailed` for invalid
+  // metadata or any other Vulkan or driver import failure.
+  virtual fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
+      const allocation::ImageMetadata& metadata, GpuCollection& collection,
+      uint64_t per_buffer_bytes) = 0;
 
   // Optional arguments passed to Renderer::Render().
   struct RenderArgs {
@@ -44,6 +85,11 @@ class Renderer : public allocation::BufferCollectionImporter {
 
     // If present, the renderer should render the frame number above the other content.
     std::optional<uint64_t> display_frame_number;
+
+    // When non-null, `Render()` increments per-reason counts for scene-graph
+    // layers skipped due to import failure (such as a GPU `kFailed` image);
+    // layers skipped because `released` is set or `kReleased` are not counted.
+    OmittedLayerTracker::ReasonCounts* omitted_layer_counts = nullptr;
   };
 
   // This function is responsible for rendering a single batch of Flatland rectangles into a
@@ -63,6 +109,12 @@ class Renderer : public allocation::BufferCollectionImporter {
   //
   // If any of the |images| use protected memory but the |render_target| is not using protected
   // memory, the renderer replaces protected content with black solid color.
+  //
+  // Every non-null `ResolvedLayer::ImageContent::image` must already have
+  // `released` set, or GPU state `kReady`, `kFailed`, or `kReleased`
+  // (`EngineImageImporter::PrepareForGpuComposition()` must run first), and any
+  // `kReady` `ImportedImage` in `layers` must hold a `GpuImage` created by this
+  // `Renderer`.
   virtual void Render(const allocation::ImageMetadata& render_target,
                       std::span<const ResolvedLayer> layers, const RenderArgs& render_args) = 0;
 
@@ -81,7 +133,11 @@ class Renderer : public allocation::BufferCollectionImporter {
 
   // Returns true if the renderer has to switch to protected mode to render the given |images|. If
   // true, the caller is responsible for providing a render target using the protected memory when
-  // calling Render().
+  // calling Render(). Every non-null `ResolvedLayer::ImageContent::image` must
+  // already have `released` set, or GPU state `kReady`, `kFailed`, or
+  // `kReleased` (`EngineImageImporter::PrepareForGpuComposition()` must run
+  // first), and any `kReady` `ImportedImage` in `layers` must hold a `GpuImage`
+  // created by this `Renderer`.
   // TODO(https://fxbug.dev/42062402): The caller should be able to figure out if the images are
   // protected. Remove this after moving to prunable tokens in the callers.
   virtual bool RequiresRenderInProtected(std::span<const ResolvedLayer> layers) const = 0;

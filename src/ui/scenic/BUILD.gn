@@ -34,6 +34,7 @@ group("tests") {
     ":fuzzers",
     ":geometry_provider_unittests",
     ":health_inspector_unittests",
+    ":image_import_unittests",
     ":input_unittests",
     ":scenic_shutdown_unittests",
     ":scenic_types_unittests",
@@ -243,6 +244,17 @@ fuchsia_unittest_package("focus_unittests") {
 
 fuchsia_unittest_package("health_inspector_unittests") {
   deps = [ "bin/tests:unittests" ]
+}
+
+fuchsia_unittest_package("image_import_unittests") {
+  manifest = "meta/image_import_unittests.cml"
+  deps = [ "lib/flatland/image_import/tests:unittests" ]
+  test_specs = {
+    log_settings = {
+      # Allows EXPECT_DEATH to work as intended.
+      max_severity = "FATAL"
+    }
+  }
 }
 
 fuchsia_unittest_package("input_unittests") {
