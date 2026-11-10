@@ -202,7 +202,8 @@ TEST_F(GenericReporterTest, Succeed_SpontaneousDuringShutdown) {
       "ZIRCON REBOOT REASON (UNKNOWN)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920";
   WriteZirconRebootLogContents(zircon_reboot_log);
   WriteGracefulShutdownInfoContents(ToJson(GracefulShutdownAction::kRebootToBootloader,
-                                           {GracefulShutdownReason::kDeveloperRequest}));
+                                           {GracefulShutdownReason::kDeveloperRequest},
+                                           zx::msec(65487494), zx::msec(64208920)));
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-spontaneous-reboot-during-shutdown",
@@ -534,17 +535,20 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(std::vector<GracefulShutdownTestParam>({
         {
             "UserRequest",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kUserRequest}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kUserRequest},
+                   zx::msec(65487494), zx::msec(64208920)),
             cobalt::LastRebootReason::kUserRequest,
         },
         {
             "SystemUpdate",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSystemUpdate}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSystemUpdate},
+                   zx::msec(65487494), zx::msec(64208920)),
             cobalt::LastRebootReason::kSystemUpdate,
         },
         {
             "ZbiSwap",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kZbiSwap}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kZbiSwap},
+                   zx::msec(65487494), zx::msec(64208920)),
             cobalt::LastRebootReason::kZbiSwap,
         },
     })),
@@ -598,7 +602,8 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(std::vector<GracefulShutdownWithCrashTestParam>({
         {
             "SessionFailure",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSessionFailure}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSessionFailure},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kSessionFailure},
             "FINAL REBOOT REASON (SESSION FAILURE)",
             "fuchsia-session-failure",
@@ -609,7 +614,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "OOM",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kOutOfMemory}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kOutOfMemory},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kOutOfMemory},
             "FINAL REBOOT REASON (OOM)",
             "fuchsia-oom",
@@ -620,7 +626,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "SysmgrFailure",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSysmgrFailure}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kSysmgrFailure},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kSysmgrFailure},
             "FINAL REBOOT REASON (SYSMGR FAILURE)",
             "fuchsia-sysmgr-failure",
@@ -632,7 +639,8 @@ INSTANTIATE_TEST_SUITE_P(
         {
             "CriticalComponentFailure",
             ToJson(GracefulShutdownAction::kReboot,
-                   {GracefulShutdownReason::kCriticalComponentFailure}),
+                   {GracefulShutdownReason::kCriticalComponentFailure}, zx::msec(65487494),
+                   zx::msec(64208920)),
             {GracefulShutdownReason::kCriticalComponentFailure},
             "FINAL REBOOT REASON (CRITICAL COMPONENT FAILURE)",
             "fuchsia-critical-component-failure",
@@ -644,7 +652,8 @@ INSTANTIATE_TEST_SUITE_P(
         {
             "CriticalDriverFailure",
             ToJson(GracefulShutdownAction::kReboot,
-                   {GracefulShutdownReason::kCriticalDriverFailure}),
+                   {GracefulShutdownReason::kCriticalDriverFailure}, zx::msec(65487494),
+                   zx::msec(64208920)),
             {GracefulShutdownReason::kCriticalDriverFailure},
             "FINAL REBOOT REASON (CRITICAL DRIVER FAILURE)",
             "fuchsia-critical-driver-failure",
@@ -655,7 +664,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "RetrySystemUpdate",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kRetrySystemUpdate}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kRetrySystemUpdate},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kRetrySystemUpdate},
             "FINAL REBOOT REASON (RETRY SYSTEM UPDATE)",
             "fuchsia-retry-system-update",
@@ -666,7 +676,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "HighTemperature",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kHighTemperature}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kHighTemperature},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kHighTemperature},
             "FINAL REBOOT REASON (HIGH TEMPERATURE)",
             "fuchsia-shutdown-high-temperature",
@@ -677,7 +688,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "NotSupported",
-            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kNotSupported}),
+            ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kNotSupported},
+                   zx::msec(65487494), zx::msec(64208920)),
             {GracefulShutdownReason::kNotSupported},
             "FINAL REBOOT REASON (GENERIC GRACEFUL)",
             "fuchsia-shutdown-undetermined-userspace-reason",
@@ -699,7 +711,8 @@ INSTANTIATE_TEST_SUITE_P(
         },
         {
             "None",
-            ToJson(GracefulShutdownAction::kReboot, {}),
+            ToJson(GracefulShutdownAction::kReboot, /*reasons=*/{}, zx::msec(65487494),
+                   zx::msec(64208920)),
             {},
             "FINAL REBOOT REASON (GENERIC GRACEFUL)",
             "fuchsia-shutdown-undetermined-userspace-reason",

@@ -128,7 +128,9 @@ MainService::MainService(async_dispatcher_t* dispatcher,
             FX_LOGS(INFO) << std::format("Received shutdown action '{}' with reasons '{}'",
                                          ToString(action), ToRawStrings(reasons));
 
-            WriteGracefulShutdownInfo(action, reasons, path);
+            const zx::duration runtime = zx::duration(clock_->MonotonicNow().to_timespec());
+            const zx::duration uptime = zx::duration(clock_->BootNow().to_timespec());
+            WriteGracefulShutdownInfo(action, reasons, uptime, runtime, path);
             system_time_tracker_.RecordSystemShutdownSignal();
             signal.Respond();
           })

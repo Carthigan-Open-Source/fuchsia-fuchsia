@@ -64,6 +64,8 @@ constexpr char kNoReasons[] = "NONE";
 
 constexpr char kActionKey[] = "action";
 constexpr char kReasonsKey[] = "reasons";
+constexpr char kUptimeKey[] = "uptime_ms";
+constexpr char kRuntimeKey[] = "runtime_ms";
 
 // This schema cannot become more strict over time because future versions of Fuchsia may read json
 // written by a previous version. For example, we cannot add any more required fields because
@@ -87,6 +89,12 @@ constexpr char kJsonSchema[] = R"({
       "items": {
         "type": "string"
       }
+    },
+    "uptime_ms": {
+      "type": "integer"
+    },
+    "runtime_ms": {
+      "type": "integer"
     }
   },
   "required": [
@@ -213,6 +221,25 @@ GracefulShutdownReason FromReason(
     default:
       return GracefulShutdownReason::kNotSupported;
   }
+}
+
+std::optional<zx::duration> ExtractDuration(const rapidjson::Document& json, const char* key) {
+  if (!json.HasMember(key)) {
+    return std::nullopt;
+  }
+
+  if (!json[key].IsInt64()) {
+    FX_LOGS(ERROR) << "'" << key << "' is not an int64";
+    return std::nullopt;
+  }
+
+  const int64_t val = json[key].GetInt64();
+  if (val < 0) {
+    FX_LOGS(ERROR) << "'" << key << "' is " << val << ", but durations can't be negative";
+    return std::nullopt;
+  }
+
+  return zx::msec(val);
 }
 
 }  // namespace
@@ -375,7 +402,8 @@ std::vector<std::string> ToReasonStrings(const std::vector<GracefulShutdownReaso
 }
 
 std::string ToJson(const GracefulShutdownAction action,
-                   const std::vector<GracefulShutdownReason>& reasons) {
+                   const std::vector<GracefulShutdownReason>& reasons, const zx::duration uptime,
+                   const zx::duration runtime) {
   rapidjson::Document json;
   json.SetObject();
   auto& allocator = json.GetAllocator();
@@ -389,6 +417,8 @@ std::string ToJson(const GracefulShutdownAction action,
     json_reasons.PushBack(rapidjson::Value(reason, allocator), allocator);
   }
   json.AddMember(kReasonsKey, json_reasons, allocator);
+  json.AddMember(kUptimeKey, uptime.to_msecs(), allocator);
+  json.AddMember(kRuntimeKey, runtime.to_msecs(), allocator);
 
   if (!IsSchemaValid(json)) {
     FX_LOGS(ERROR) << "Failed to create json matching the schema.";
@@ -494,6 +524,9 @@ GracefulShutdownInfo FromJson(const std::string& content) {
     shutdown_info.reasons.push_back(GracefulShutdownReasonFromString(k.GetString()));
   }
 
+  shutdown_info.uptime = ExtractDuration(json, kUptimeKey);
+  shutdown_info.runtime = ExtractDuration(json, kRuntimeKey);
+
   return shutdown_info;
 }
 
@@ -533,6 +566,7 @@ std::vector<GracefulShutdownReason> ToGracefulShutdownReasons(
 
 void WriteGracefulShutdownInfo(const GracefulShutdownAction action,
                                const std::vector<GracefulShutdownReason>& reasons,
+                               const zx::duration uptime, const zx::duration runtime,
                                const std::string& path) {
   fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, S_IRUSR | S_IWUSR));
   if (!fd.is_valid()) {
@@ -540,7 +574,7 @@ void WriteGracefulShutdownInfo(const GracefulShutdownAction action,
     return;
   }
 
-  if (const std::string content = ToJson(action, reasons);
+  if (const std::string content = ToJson(action, reasons, uptime, runtime);
       !fxl::WriteFileDescriptor(fd.get(), content.data(), content.size())) {
     FX_LOGS(ERROR) << "Failed to write shutdown info to: " << path;
   }

@@ -31,6 +31,9 @@ using fuchsia::hardware::power::statecontrol::ShutdownReason;
 
 using ::testing::HasSubstr;
 
+constexpr zx::duration kDefaultGracefulUptime = zx::msec(6543);
+constexpr zx::duration kDefaultGracefulRuntime = zx::msec(5432);
+
 class SimpleRedactor : public RedactorBase {
  public:
   SimpleRedactor() : RedactorBase(inspect::BoolProperty()) {}
@@ -107,7 +110,8 @@ class RebootLogTest : public UnitTestFixture {
 
     FX_CHECK(files::WriteFile(
         graceful_shutdown_info_path_,
-        ToJson(ToGracefulShutdownAction(options), ToGracefulShutdownReasons(options))));
+        ToJson(ToGracefulShutdownAction(options), ToGracefulShutdownReasons(options),
+               kDefaultGracefulUptime, kDefaultGracefulRuntime)));
   }
 
   void WritePreviousSystemTimeContents(const std::string& contents) {
