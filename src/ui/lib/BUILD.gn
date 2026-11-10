@@ -6,7 +6,6 @@ group("tests") {
   testonly = true
 
   deps = [
-    "debug_telemetry:tests",
     "escher:tests",
     "input-device-constants:tests",
     "input_pipeline:tests",
