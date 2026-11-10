@@ -46,6 +46,7 @@ exports_files(
         "//src/diagnostics/lib/sampler-config:__pkg__",
         "//src/diagnostics/log_listener:__pkg__",
         "//src/lib/files:__pkg__",
+        "//src/lib/fxl:__pkg__",
         "//src/media/audio/lib/wav:__pkg__",
         "//src/media/audio/services/ffxdaemon:__pkg__",
         "//src/settings/storage:__pkg__",
