@@ -2722,11 +2722,11 @@ group("utf8parse-0.2.2") {
 }
 
 group("uuid") {
-  public_deps = [ ":uuid-v1_28_0" ]
+  public_deps = [ ":uuid-v1_29_0" ]
 }
 
-group("uuid-1.28.0") {
-  public_deps = [ ":uuid-v1_28_0" ]
+group("uuid-1.29.0") {
+  public_deps = [ ":uuid-v1_29_0" ]
 }
 
 group("valico") {
@@ -5181,7 +5181,7 @@ rustc_library("bt-common-v0_0_1") {
   deps = []
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = []
 
@@ -10590,7 +10590,7 @@ rustc_library("gpt-v4_1_0") {
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":crc-v3_4_0" ]
   deps += [ ":simple-bytes-v0_2_14" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = []
 
@@ -13938,7 +13938,7 @@ rustc_library("moka-v0_12_16") {
   deps += [ ":parking_lot-v0_12_5" ]
   deps += [ ":smallvec-v1_16_4" ]
   deps += [ ":tagptr-v0_2_0" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = []
 
@@ -14916,7 +14916,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":signature-v3_0_0" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":typed-builder-v0_23_2" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = []
 
@@ -18689,7 +18689,7 @@ rustc_library("rkyv-v0_8_18") {
   deps += [ ":rend-v0_5_4" ]
   deps += [ ":rkyv_derive-v0_8_18($host_toolchain)" ]
   deps += [ ":tinyvec-v1_13_3" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = []
 
@@ -18710,7 +18710,7 @@ rustc_library("rkyv-v0_8_18") {
     bytes_1 = ":bytes-v1_12_1.actual"
     indexmap_2 = ":indexmap-v2_14_2.actual"
     tinyvec_1 = ":tinyvec-v1_13_3.actual"
-    uuid_1 = ":uuid-v1_28_0.actual"
+    uuid_1 = ":uuid-v1_29_0.actual"
   }
   visibility = [ ":*" ]
 
@@ -25234,16 +25234,16 @@ rustc_library("utf8parse-v0_2_2") {
   applicable_licenses = [ ":utf8parse-v0_2_2.license" ]
 }
 
-license("uuid-v1_28_0.license") {
+license("uuid-v1_29_0.license") {
   public_package_name = "uuid"
   license_files =
-      [ "//third_party/rust_crates/vendor/uuid-1.28.0/LICENSE-APACHE" ]
+      [ "//third_party/rust_crates/vendor/uuid-1.29.0/LICENSE-APACHE" ]
 }
 
-rustc_library("uuid-v1_28_0") {
+rustc_library("uuid-v1_29_0") {
   crate_name = "uuid"
-  source_root = "//third_party/rust_crates/vendor/uuid-1.28.0/src/lib.rs"
-  output_name = "uuid-a4eaa5faf669a09a"
+  source_root = "//third_party/rust_crates/vendor/uuid-1.29.0/src/lib.rs"
+  output_name = "uuid-35b4cbb3cb112a2d"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -25265,8 +25265,8 @@ rustc_library("uuid-v1_28_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a4eaa5faf669a09a",
-    "-Cextra-filename=-a4eaa5faf669a09a",
+    "-Cmetadata=35b4cbb3cb112a2d",
+    "-Cextra-filename=-35b4cbb3cb112a2d",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"rng\"",
     "--cfg=feature=\"serde\"",
@@ -25276,7 +25276,7 @@ rustc_library("uuid-v1_28_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":uuid-v1_28_0.license" ]
+  applicable_licenses = [ ":uuid-v1_29_0.license" ]
 }
 
 license("valico-v4_0_0.license") {
@@ -25311,7 +25311,7 @@ rustc_library("valico-v4_0_0") {
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":uritemplate-next-v0_2_0" ]
   deps += [ ":url-v2_5_8" ]
-  deps += [ ":uuid-v1_28_0" ]
+  deps += [ ":uuid-v1_29_0" ]
 
   rustenv = [ "OUT_DIR=../../../../compat/valico" ]
 
