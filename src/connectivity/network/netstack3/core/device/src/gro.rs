@@ -1057,11 +1057,11 @@ pub struct GroCounters<C = Counter> {
     /// `input_frames - output_frames` is the number of frames that were merged
     /// into another frame.
     output_frames: C,
-    /// The number of times the active flow was flushed early because a frame
-    /// belonging to a different flow arrived and replaced it.
+    /// The number of times an active flow was flushed early because a frame
+    /// belonging to a different flow arrived when the flow cache was full.
     ///
-    /// This indicates that flows were interleaved within a batch, costing
-    /// coalescing opportunities.
+    /// This indicates that more than [`MAX_ACTIVE_FLOWS`] flows were
+    /// interleaved within a batch, costing coalescing opportunities.
     flow_evictions: C,
 }
 
@@ -1075,15 +1075,65 @@ impl Inspectable for GroCounters {
     }
 }
 
-/// Persistent reusable buffer storage for GRO to save on per-batch allocations.
+/// The maximum number of concurrent flows tracked by GRO, matching Linux's
+/// `MAX_GRO_SKBS`.
+const MAX_ACTIVE_FLOWS: usize = 8;
+
+/// Persistent reusable buffer storage for a single GRO flow.
 #[derive(Debug, Derivative)]
 #[derivative(Default(bound = ""))]
-pub struct GroBufferStorage<B> {
+struct FlowBufferStorage<B> {
     /// Buffer for GRO coalescing.
     coalescing_vec: Vec<u8>,
     /// Holds onto the original buffers while building a coalesced frame before
     /// it's passed to the stack.
     coalesced_buffers: Vec<B>,
+}
+
+impl<B> FlowBufferStorage<B> {
+    fn clear(&mut self) {
+        let Self { coalescing_vec, coalesced_buffers } = self;
+        coalescing_vec.clear();
+        coalesced_buffers.clear();
+    }
+}
+
+impl<B: MaybeContiguousBuffer> FlowBufferStorage<B> {
+    fn build_output<'a, T: Eq>(
+        &'a mut self,
+        ActiveFlow { seq: _, flow, buffers }: ActiveFlow<B, T>,
+    ) -> GroOutputItem<'a, B, T, alloc::vec::Drain<'a, B>> {
+        match buffers {
+            // Nothing was ever merged into this flow, so its buffer was never
+            // copied into the coalescing buffer; hand it back untouched.
+            ActiveFlowBuffers::Single { buffer, payload_end: _ } => GroOutputItem {
+                target: flow.target,
+                checksum_offload: flow.checksum_offload,
+                gso_info: None,
+                buffers: GroOutputBuffers::Contiguous(buffer),
+            },
+            ActiveFlowBuffers::Coalesced => {
+                let Self { coalescing_vec, coalesced_buffers } = self;
+
+                let gso_info = flow.finalize(&mut coalescing_vec[..]);
+
+                let GroFlow { target, checksum_offload, num_coalesced, .. } = flow;
+                let buffers = GroOutputBuffers::Coalesced {
+                    slice: &mut coalescing_vec[..],
+                    buffers: coalesced_buffers.drain(..num_coalesced),
+                };
+                GroOutputItem { target, checksum_offload, gso_info, buffers }
+            }
+        }
+    }
+}
+
+/// Persistent reusable buffer storage for GRO to save on per-batch allocations.
+#[derive(Debug, Derivative)]
+#[derivative(Default(bound = ""))]
+pub struct GroBufferStorage<B> {
+    /// Per-flow buffers for GRO coalescing.
+    flow_buffers: [FlowBufferStorage<B>; MAX_ACTIVE_FLOWS],
     /// Buffer for linearization of fragmented buffers.
     linearization_vec: Vec<u8>,
 }
@@ -1095,9 +1145,11 @@ impl<B> GroBufferStorage<B> {
     }
 
     fn clear(&mut self) {
-        self.coalescing_vec.clear();
-        self.linearization_vec.clear();
-        self.coalesced_buffers.clear();
+        let Self { flow_buffers, linearization_vec } = self;
+        for flow_buffer in flow_buffers {
+            flow_buffer.clear();
+        }
+        linearization_vec.clear();
     }
 }
 
@@ -1119,34 +1171,6 @@ impl<B: MaybeContiguousBuffer> GroBufferStorage<B> {
         };
         GroIter::new(iter, self, counters, enable_tcp_gro)
     }
-
-    fn build_output<'a, T: Eq>(
-        &'a mut self,
-        ActiveFlow { flow, buffers }: ActiveFlow<B, T>,
-    ) -> GroOutputItem<'a, B, T, alloc::vec::Drain<'a, B>> {
-        match buffers {
-            // Nothing was ever merged into this flow, so its buffer was never
-            // copied into the coalescing buffer; hand it back untouched.
-            ActiveFlowBuffers::Single { buffer, payload_end: _ } => GroOutputItem {
-                target: flow.target,
-                checksum_offload: flow.checksum_offload,
-                gso_info: None,
-                buffers: GroOutputBuffers::Contiguous(buffer),
-            },
-            ActiveFlowBuffers::Coalesced => {
-                let GroBufferStorage { coalescing_vec, coalesced_buffers, .. } = self;
-
-                let gso_info = flow.finalize(&mut coalescing_vec[..]);
-
-                let GroFlow { target, checksum_offload, num_coalesced, .. } = flow;
-                let buffers = GroOutputBuffers::Coalesced {
-                    slice: &mut coalescing_vec[..],
-                    buffers: coalesced_buffers.drain(..num_coalesced),
-                };
-                GroOutputItem { target, checksum_offload, gso_info, buffers }
-            }
-        }
-    }
 }
 
 /// The buffers held by an [`ActiveFlow`].
@@ -1160,13 +1184,16 @@ enum ActiveFlowBuffers<B> {
         /// bytes would be stranded in the middle of the coalesced payload.
         payload_end: usize,
     },
-    /// The flow's frame lives in the coalescing buffer and the buffers that
-    /// formed it are held by [`GroBufferStorage`].
+    /// The flow's frame and the buffers that formed it are held by its slot's
+    /// [`FlowBufferStorage`].
     Coalesced,
 }
 
 /// A [`GroFlow`] along with the buffers it currently holds.
 struct ActiveFlow<B, T> {
+    /// Monotonically increasing sequence number recording when this flow was
+    /// inserted, used to evict and flush flows in oldest-first order.
+    seq: usize,
     flow: GroFlow<T>,
     buffers: ActiveFlowBuffers<B>,
 }
@@ -1199,21 +1226,22 @@ impl<B: MaybeContiguousBuffer, T: Eq> ActiveFlow<B, T> {
         self.flow.can_coalesce(self.frame_len(coalescing_vec_len), parsed)
     }
 
-    /// Merges `parsed` into the flow's frame in `coalesce_into`.
+    /// Merges `parsed` into the flow's frame in `flow_storage`.
     ///
     /// If the flow is still holding its seed buffer verbatim, the seed is first
-    /// copied into `coalesce_into` and the buffer is moved into `hold_buffers`,
-    /// which must keep the buffers alive until the frame is handed to the
-    /// stack.
+    /// copied into `flow_storage.coalescing_vec` and the buffer is moved into
+    /// `flow_storage.coalesced_buffers`, which must keep the buffers alive
+    /// until the frame is handed to the stack.
     fn coalesce(
         &mut self,
         parsed: GroPacket<'_>,
-        coalesce_into: &mut Vec<u8>,
-        hold_buffers: &mut Vec<B>,
+        flow_storage: &mut FlowBufferStorage<B>,
     ) -> CoalesceResult {
+        let FlowBufferStorage { coalescing_vec, coalesced_buffers } = flow_storage;
         match core::mem::replace(&mut self.buffers, ActiveFlowBuffers::Coalesced) {
             ActiveFlowBuffers::Single { mut buffer, payload_end } => {
-                coalesce_into.clear();
+                coalescing_vec.clear();
+                coalesced_buffers.clear();
                 // Unwrapping is okay here because `ActiveFlowBuffers::Single`
                 // is only ever constructed for a buffer that was found to be
                 // contiguous; a fragmented buffer is linearized into the
@@ -1222,12 +1250,12 @@ impl<B: MaybeContiguousBuffer, T: Eq> ActiveFlow<B, T> {
                 //
                 // Any trailing bytes (e.g. link layer padding) are dropped;
                 // only the packet itself may be coalesced against.
-                coalesce_into.extend_from_slice(&buffer.unwrap_contiguous()[..payload_end]);
-                hold_buffers.push(buffer);
+                coalescing_vec.extend_from_slice(&buffer.unwrap_contiguous()[..payload_end]);
+                coalesced_buffers.push(buffer);
             }
             ActiveFlowBuffers::Coalesced => {}
         }
-        self.flow.coalesce(parsed, coalesce_into)
+        self.flow.coalesce(parsed, coalescing_vec)
     }
 }
 
@@ -1237,7 +1265,7 @@ enum BufferLinearization {
     Linearized,
 }
 
-/// The subsequent call to `GroIter::next()` must establish this as the active
+/// The subsequent call to `GroIter::next()` must establish this as an active
 /// flow.
 ///
 /// To avoid double-linearizing a fragmented buffer, `linearization` indicates
@@ -1275,8 +1303,12 @@ pub struct GroIter<'a, I, B, T> {
     iter: I,
     storage: &'a mut GroBufferStorage<B>,
     counters: &'a GroCounters,
-    /// The active GRO flow that GRO is attempting to match.
-    active_flow: Option<ActiveFlow<B, T>>,
+    /// The active GRO flows that GRO is attempting to match, indexed by slot in
+    /// `storage.flow_buffers`.
+    active_flows: [Option<ActiveFlow<B, T>>; MAX_ACTIVE_FLOWS],
+    /// Monotonically increasing sequence counter assigned to newly inserted
+    /// active flows to track insertion age.
+    next_flow_seq: usize,
     /// Item pending processing on next iteration.
     pending_item: Option<PendingItem<B, T>>,
     enable_tcp_gro: bool,
@@ -1293,7 +1325,63 @@ where
         enable_tcp_gro: bool,
     ) -> Self {
         counters.batches.increment();
-        Self { iter, storage, counters, active_flow: None, pending_item: None, enable_tcp_gro }
+        Self {
+            iter,
+            storage,
+            counters,
+            active_flows: core::array::from_fn(|_| None),
+            next_flow_seq: 0,
+            pending_item: None,
+            enable_tcp_gro,
+        }
+    }
+
+    fn insert_new_flow(
+        active_flows: &mut [Option<ActiveFlow<B, T>>; MAX_ACTIVE_FLOWS],
+        next_flow_seq: &mut usize,
+        storage: &mut GroBufferStorage<B>,
+        slot: usize,
+        PendingFlow { buffer, flow, seed_payload_end, linearization }: PendingFlow<B, T>,
+    ) {
+        let buffers = match linearization {
+            // The buffer is contiguous, so the flow can hold onto it
+            // verbatim and defer copying it into the coalescing buffer
+            // until something merges into the flow.
+            BufferLinearization::Contiguous => {
+                ActiveFlowBuffers::Single { buffer, payload_end: seed_payload_end }
+            }
+            BufferLinearization::Linearized => {
+                // The buffer is fragmented and its linearization is in the
+                // linearization buffer; move it into this slot's coalescing
+                // buffer.
+                //
+                // Drop any trailing bytes (e.g. link layer padding) from the
+                // seed frame; only the packet itself may be coalesced against.
+                let GroBufferStorage { flow_buffers, linearization_vec } = storage;
+                let FlowBufferStorage { coalescing_vec, coalesced_buffers } =
+                    &mut flow_buffers[slot];
+                coalescing_vec.clear();
+                coalescing_vec.extend_from_slice(&linearization_vec[..seed_payload_end]);
+                coalesced_buffers.clear();
+                coalesced_buffers.push(buffer);
+                ActiveFlowBuffers::Coalesced
+            }
+        };
+
+        let seq = *next_flow_seq;
+        *next_flow_seq += 1;
+        assert!(active_flows[slot].replace(ActiveFlow { seq, flow, buffers }).is_none());
+    }
+
+    fn take_oldest_flow(
+        active_flows: &mut [Option<ActiveFlow<B, T>>; MAX_ACTIVE_FLOWS],
+    ) -> Option<(usize, ActiveFlow<B, T>)> {
+        let oldest_slot = (0..MAX_ACTIVE_FLOWS)
+            .filter_map(|slot| active_flows[slot].as_ref().map(|flow| (slot, flow.seq)))
+            .min_by_key(|&(_slot, seq)| seq)
+            .map(|(slot, _seq)| slot)?;
+        let flow = active_flows[oldest_slot].take().expect("slot was just found to be occupied");
+        Some((oldest_slot, flow))
     }
 }
 
@@ -1340,8 +1428,8 @@ where
                     ProcessingResult::Return(out) => return Some(out),
                 };
             }
-            if let Some(f) = self.active_flow.take() {
-                return Some(self.storage.build_output(f));
+            if let Some((slot, f)) = Self::take_oldest_flow(&mut self.active_flows) {
+                return Some(self.storage.flow_buffers[slot].build_output(f));
             }
             return None;
         }
@@ -1351,39 +1439,14 @@ where
         &'b mut self,
         pending: PendingItem<B, T>,
     ) -> ProcessingResult<'b, B, T, alloc::vec::Drain<'b, B>> {
-        let Self { storage, active_flow, .. } = self;
+        let Self { storage, active_flows, next_flow_seq, .. } = self;
         match pending {
             PendingItem::NewFlow(pending) => {
-                let PendingFlow { buffer, flow, seed_payload_end, linearization } = pending;
-                let buffers = match linearization {
-                    // The buffer is contiguous, so the flow can hold onto it
-                    // verbatim and defer copying it into the coalescing buffer
-                    // until something merges into the flow.
-                    BufferLinearization::Contiguous => {
-                        ActiveFlowBuffers::Single { buffer, payload_end: seed_payload_end }
-                    }
-                    BufferLinearization::Linearized => {
-                        // The buffer is fragmented and its linearization is
-                        // already in the linearization buffer; move it into the
-                        // coalescing buffer, which the previous active flow has
-                        // now released.
-                        //
-                        // Drop any trailing bytes (e.g. link layer padding)
-                        // from the seed frame; only the packet itself may be
-                        // coalesced against.
-                        let GroBufferStorage {
-                            coalescing_vec,
-                            coalesced_buffers,
-                            linearization_vec,
-                        } = storage;
-                        coalescing_vec.clear();
-                        coalescing_vec.extend_from_slice(&linearization_vec[..seed_payload_end]);
-                        coalesced_buffers.push(buffer);
-                        ActiveFlowBuffers::Coalesced
-                    }
-                };
-
-                *active_flow = Some(ActiveFlow { flow, buffers });
+                let slot = active_flows
+                    .iter()
+                    .position(Option::is_none)
+                    .expect("a flow was just flushed to make room for the pending flow");
+                Self::insert_new_flow(active_flows, next_flow_seq, storage, slot, pending);
                 ProcessingResult::Continue
             }
             PendingItem::Flush(pending) => {
@@ -1412,7 +1475,15 @@ where
         &'b mut self,
         item: GroInputItem<B, T>,
     ) -> ProcessingResult<'b, B, T, alloc::vec::Drain<'b, B>> {
-        let Self { storage, counters, active_flow, pending_item, enable_tcp_gro, .. } = self;
+        let Self {
+            storage,
+            counters,
+            active_flows,
+            next_flow_seq,
+            pending_item,
+            enable_tcp_gro,
+            ..
+        } = self;
         let GroInputItem { mut buffer, target, checksum_offload } = item;
 
         counters.input_frames.increment();
@@ -1463,84 +1534,68 @@ where
         };
 
         let flush_if_not_merged = parsed.flush_if_not_merged(buffer_slice.as_slice().len());
-        let Some(mut active) = active_flow.take() else {
-            // There's no active flow, so the buffer was not merged. Establish
-            // it as the active flow unless it must be flushed immediately.
+        let matching_slot = active_flows.iter().position(|f| {
+            f.as_ref().is_some_and(|f| f.matches(&target, &parsed.flow_id, checksum_offload))
+        });
 
-            if flush_if_not_merged {
-                return_single_buffer!(checksum_offload);
-            }
-
-            let seed_payload_end = parsed.payload_end();
-            let flow = GroFlow::new(target, parsed, checksum_offload);
-            let buffers = match linearization {
-                // The buffer is contiguous, so the flow can hold onto it
-                // verbatim and defer copying it into the coalescing buffer
-                // until something merges into the flow.
-                BufferLinearization::Contiguous => {
-                    ActiveFlowBuffers::Single { buffer, payload_end: seed_payload_end }
-                }
-                BufferLinearization::Linearized => {
-                    storage.coalescing_vec.clear();
-                    // Drop any trailing bytes (e.g. link layer padding) from
-                    // the seed frame; only the packet itself may be coalesced
-                    // against.
-                    storage
-                        .coalescing_vec
-                        .extend_from_slice(&buffer_slice.as_slice()[..seed_payload_end]);
-                    storage.coalesced_buffers.push(buffer);
-                    ActiveFlowBuffers::Coalesced
-                }
-            };
-            *active_flow = Some(ActiveFlow { flow, buffers });
-            return ProcessingResult::Continue;
-        };
-
-        if !active.matches(&target, &parsed.flow_id, checksum_offload) {
-            // The buffer didn't match the active flow, so it was not merged and
-            // the active flow is not flushed. Replace the active flow with a
-            // new one unless the buffer must be flushed immediately, in which
-            // case we just keep the active flow as-is.
+        let Some(slot) = matching_slot else {
+            // The buffer didn't match any active flow, so it was not merged.
+            // Insert it as a new active flow (evicting the oldest flow if the
+            // cache is full) unless the buffer must be flushed immediately, in
+            // which case we just keep the active flows as-is.
             //
             // Note that while this may result in packet re-ordering across
             // separate flows, it will still preserve ordering within any given
-            // flow. This is consistent with Linux's implementation of GRO
-            // (albeit with a single tracked flow, where Linux tracks up to 8).
+            // flow. This is consistent with Linux's implementation of GRO.
 
             if flush_if_not_merged {
-                *active_flow = Some(active);
                 return_single_buffer!(checksum_offload);
             }
 
-            counters.flow_evictions.increment();
             let seed_payload_end = parsed.payload_end();
             let flow = GroFlow::new(target, parsed, checksum_offload);
-            let pending =
-                PendingItem::NewFlow(PendingFlow { buffer, flow, seed_payload_end, linearization });
-            *pending_item = Some(pending);
-            return ProcessingResult::Return(storage.build_output(active));
-        }
+            let pending_flow = PendingFlow { buffer, flow, seed_payload_end, linearization };
 
-        if active.can_coalesce(storage.coalescing_vec.len(), &parsed) {
-            let coalesce_result = active.coalesce(
-                parsed,
-                &mut storage.coalescing_vec,
-                &mut storage.coalesced_buffers,
+            if let Some(free_slot) = active_flows.iter().position(Option::is_none) {
+                Self::insert_new_flow(
+                    active_flows,
+                    next_flow_seq,
+                    storage,
+                    free_slot,
+                    pending_flow,
+                );
+                return ProcessingResult::Continue;
+            }
+
+            counters.flow_evictions.increment();
+            let (oldest_slot, evicted) =
+                Self::take_oldest_flow(active_flows).expect("all flow slots are occupied");
+            *pending_item = Some(PendingItem::NewFlow(pending_flow));
+            return ProcessingResult::Return(
+                storage.flow_buffers[oldest_slot].build_output(evicted),
             );
+        };
 
-            storage.coalesced_buffers.push(buffer);
+        let mut active = active_flows[slot].take().expect("matching slot is occupied");
+        let flow_storage = &mut storage.flow_buffers[slot];
+        if active.can_coalesce(flow_storage.coalescing_vec.len(), &parsed) {
+            let coalesce_result = active.coalesce(parsed, flow_storage);
+
+            flow_storage.coalesced_buffers.push(buffer);
 
             match coalesce_result {
-                CoalesceResult::Flush => ProcessingResult::Return(storage.build_output(active)),
+                CoalesceResult::Flush => {
+                    ProcessingResult::Return(flow_storage.build_output(active))
+                }
                 CoalesceResult::Continue => {
-                    *active_flow = Some(active);
+                    active_flows[slot] = Some(active);
                     ProcessingResult::Continue
                 }
             }
         } else {
-            // The buffer matched the active flow but could not be merged into
-            // it, so the active flow is flushed. The buffer is flushed as well
-            // if it must be; otherwise it becomes the new active flow.
+            // The buffer matched an active flow but could not be merged into
+            // it, so that active flow is flushed. The buffer is flushed as well
+            // if it must be; otherwise it becomes a new active flow.
 
             let pending = if flush_if_not_merged {
                 PendingItem::Flush(PendingFlush { buffer, target, linearization, checksum_offload })
@@ -1550,7 +1605,7 @@ where
                 PendingItem::NewFlow(PendingFlow { buffer, flow, seed_payload_end, linearization })
             };
             *pending_item = Some(pending);
-            ProcessingResult::Return(storage.build_output(active))
+            ProcessingResult::Return(flow_storage.build_output(active))
         }
     }
 }
@@ -1866,21 +1921,28 @@ mod tests {
 
     #[test]
     fn gro_counters() {
-        let frames = [
-            // Starts the active flow.
-            v4(100, b"a1"),
-            // Merged into the active flow.
-            v4(102, b"a2"),
-            // Evicts the active flow.
-            v6(200, b"b1"),
-            // Doesn't match the active flow but is flushed immediately since it
-            // carries no payload, so it doesn't evict the active flow.
-            v4(104, b""),
-            // Merged into the active flow.
-            v6(202, b"b2"),
-            // Evicts the active flow.
-            v4(104, b"a3"),
-        ];
+        let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8]| FrameSpec {
+            ip: IpSpec::V6 { flowlabel },
+            ..v6(seq, payload)
+        };
+        let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
+
+        // Fill all `MAX_ACTIVE_FLOWS` slots in the flow cache.
+        let mut frames: Vec<FrameSpec> = (0..max_flows).map(|i| flow_v6(i, 100, b"a1")).collect();
+        frames.extend([
+            // Merged into the oldest active flow (flow 0).
+            flow_v6(0, 102, b"a2"),
+            // Doesn't match any active flow, but is flushed immediately since
+            // it carries no payload, so it doesn't evict any active flow.
+            flow_v6(max_flows, 200, b""),
+            // Cache is full, so this evicts the oldest active flow (flow 0).
+            flow_v6(max_flows, 200, b"b1"),
+            // Merged into the newly inserted flow (`max_flows`).
+            flow_v6(max_flows, 202, b"b2"),
+            // Cache is full, so re-introducing flow 0 evicts the next oldest
+            // active flow (flow 1).
+            flow_v6(0, 104, b"a3"),
+        ]);
         let to_items = |frames: &[FrameSpec]| -> Vec<GroInputItem<TrackedBuffer, GroFrameType>> {
             frames
                 .iter()
@@ -1896,10 +1958,126 @@ mod tests {
             while let Some(_item) = gro.next() {}
         }
 
+        let max_flows_u64 = u64::from(max_flows);
         assert_eq!(
             counters.cast::<u64>(),
-            GroCounters { batches: 2, input_frames: 7, output_frames: 5, flow_evictions: 2 }
+            GroCounters {
+                batches: 2,
+                input_frames: max_flows_u64 + 6,
+                output_frames: max_flows_u64 + 4,
+                flow_evictions: 2,
+            }
         );
+    }
+
+    #[test]
+    fn gro_multiflow_cache_and_eviction() {
+        let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8], contiguous: bool| {
+            FrameSpec { ip: IpSpec::V6 { flowlabel }, contiguous, ..v6(seq, payload) }
+        };
+        let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
+
+        // Interleave two segments across `MAX_ACTIVE_FLOWS` concurrent flows,
+        // alternating contiguous and fragmented buffers. All flows should
+        // coalesce without any evictions.
+        let mut frames = Vec::new();
+        for i in 0..max_flows {
+            frames.push(flow_v6(i, 100, b"first ", i % 2 == 0));
+        }
+        for i in 0..max_flows {
+            frames.push(flow_v6(i, 106, b"second", i % 2 == 1));
+        }
+        // Now introduce a `(MAX_ACTIVE_FLOWS + 1)`-th flow, which must evict the
+        // oldest flow (flow 0) while leaving flows `1..max_flows` active.
+        frames.push(flow_v6(max_flows, 100, b"new ", true));
+        // Merge another segment into flow 1 (still active) and into `max_flows`.
+        frames.push(flow_v6(1, 112, b" third", true));
+        frames.push(flow_v6(max_flows, 104, b"flow", false));
+
+        let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = frames
+            .iter()
+            .map(|spec| input_item(TrackedBuffer::new(spec.build(), spec.contiguous)))
+            .collect();
+
+        let counters = GroCounters::default();
+        let mut storage = GroBufferStorage::new();
+        let mut output = Vec::new();
+        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        while let Some(mut item) = gro.next() {
+            let parsed = parse_frame(item.buffers.slice_mut());
+            let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
+                panic!("expected IPv6 packet");
+            };
+            let TransportPacket::Tcp(tcp) = parsed.transport;
+            output.push((flowlabel, tcp.body().to_vec()));
+        }
+        drop(gro);
+
+        assert_eq!(counters.flow_evictions.get(), 1);
+        assert_eq!(output.len(), MAX_ACTIVE_FLOWS + 1);
+        // Flow 0 was evicted first, followed by flows 1..=max_flows in
+        // oldest-first order at the end of the batch.
+        assert_eq!(output[0], (0, b"first second".to_vec()));
+        assert_eq!(output[1], (1, b"first second third".to_vec()));
+        for i in 2..max_flows {
+            assert_eq!(output[usize::try_from(i).unwrap()], (i, b"first second".to_vec()));
+        }
+        assert_eq!(output[MAX_ACTIVE_FLOWS], (max_flows, b"new flow".to_vec()));
+    }
+
+    #[test]
+    fn gro_single_flow_flush_frees_slot_without_evicting_others() {
+        let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8], psh: bool| FrameSpec {
+            ip: IpSpec::V6 { flowlabel },
+            psh,
+            ..v6(seq, payload)
+        };
+        let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
+
+        // Fill all `MAX_ACTIVE_FLOWS` slots.
+        let mut frames: Vec<FrameSpec> =
+            (0..max_flows).map(|i| flow_v6(i, 100, b"part1 ", false)).collect();
+        // Flush flow 3 immediately via PSH, freeing its slot in the cache.
+        frames.push(flow_v6(3, 106, b"part2.", true));
+        // Insert a new flow (`max_flows`); since flow 3's slot was freed, this
+        // must not evict any of the other active flows.
+        frames.push(flow_v6(max_flows, 100, b"new1 ", false));
+        frames.push(flow_v6(max_flows, 105, b"new2.", false));
+        // Merge second segments into all remaining original flows.
+        for i in (0..max_flows).filter(|&i| i != 3) {
+            frames.push(flow_v6(i, 106, b"part2.", false));
+        }
+
+        let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = frames
+            .iter()
+            .map(|spec| input_item(TrackedBuffer::new(spec.build(), spec.contiguous)))
+            .collect();
+
+        let counters = GroCounters::default();
+        let mut storage = GroBufferStorage::new();
+        let mut output = Vec::new();
+        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        while let Some(mut item) = gro.next() {
+            let parsed = parse_frame(item.buffers.slice_mut());
+            let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
+                panic!("expected IPv6 packet");
+            };
+            let TransportPacket::Tcp(tcp) = parsed.transport;
+            output.push((flowlabel, tcp.body().to_vec()));
+        }
+        drop(gro);
+
+        assert_eq!(counters.flow_evictions.get(), 0);
+        assert_eq!(output.len(), MAX_ACTIVE_FLOWS + 1);
+        // Flow 3 was flushed mid-batch when the PSH segment arrived.
+        assert_eq!(output[0], (3, b"part1 part2.".to_vec()));
+        // The remaining flows are flushed at the end of the batch in
+        // oldest-first order.
+        let expected_order: Vec<u32> = (0..max_flows).filter(|&i| i != 3).collect();
+        for (idx, flowlabel) in expected_order.into_iter().enumerate() {
+            assert_eq!(output[idx + 1], (flowlabel, b"part1 part2.".to_vec()));
+        }
+        assert_eq!(output[MAX_ACTIVE_FLOWS], (max_flows, b"new1 new2.".to_vec()));
     }
 
     /// Parses `frame` as a GRO packet, verifying its checksum.
@@ -1934,6 +2112,9 @@ mod tests {
     #[test_case(
         vec![v6(200, b"ipv6_1"), FrameSpec { psh: true, ..v6(206, b"ipv6_2") }],
         vec![b"ipv6_1ipv6_2"]; "coalesces_ipv6")]
+    #[test_case(
+        vec![v4(100, b"a1"), v6(200, b"b1"), v4(102, b"a2"), v6(202, b"b2")],
+        vec![b"a1a2", b"b1b2"]; "interleaved_flows_coalesce")]
     #[test_case(
         vec![
             FrameSpec { ack: 1000, ..v4(100, b"ack1000 ") },
