@@ -32,7 +32,7 @@ class FrameSchedulerTest : public ::gtest::TestLoopFixture {
     // Needs to be big enough so that `FrameScheduler` can always fit a latch point
     // in the frame.
     const auto vsync_interval = zx::msec(100);
-    vsync_timing_->AddVsyncInterval(vsync_interval);
+    vsync_timing_->set_vsync_interval(vsync_interval);
     vsync_timing_->set_last_vsync_time(zx::time(0));
 
     scheduler_.Initialize(
@@ -459,7 +459,7 @@ TEST_F(FrameSchedulerTest, LongRenderTime_ShouldTriggerAReschedule_WithALatePres
 
   // Guarantee the vsync interval here is what we expect.
   zx::duration interval = zx::msec(100);
-  vsync_timing_->AddVsyncInterval(interval);
+  vsync_timing_->set_vsync_interval(interval);
   EXPECT_EQ(0, Now().get());
 
   // Schedule a frame
@@ -966,6 +966,42 @@ TEST_F(FrameSchedulerTest, ScheduleAsapWithZeroTime_ShouldScheduleASAP) {
   RunLoopUntilIdle();
   EXPECT_EQ(update_sessions_call_count_, 1u);
   EXPECT_TRUE(frame_presented_callback_.has_value());
+}
+
+TEST_F(FrameSchedulerTest, VrrIdleGap_PreservesPeakTeGrid) {
+  constexpr SessionId kSessionId = 1;
+  constexpr zx::duration kPeakTePeriod = zx::nsec(8'489'396);
+  vsync_timing_->set_vsync_interval(kPeakTePeriod);
+  vsync_timing_->set_last_vsync_time(zx::time(0));
+
+  // Simulate a 60-period (~509ms) VRR self-refresh idle gap during which the display skipped
+  // intermediate VSync notifications while keeping its peak TE period unchanged.
+  const zx::time idle_exit_vsync = zx::time(0) + (kPeakTePeriod * 60);
+  RunLoopUntil(idle_exit_vsync);
+  vsync_timing_->set_last_vsync_time(idle_exit_vsync);
+  EXPECT_EQ(vsync_timing_->vsync_interval(), kPeakTePeriod);
+
+  zx::time scheduled_presentation_time{0};
+  DefaultFrameScheduler vrr_scheduler(std::make_unique<WindowedFramePredictor>(
+      /*min_predicted_frame_duration=*/zx::msec(0),
+      /*initial_render_duration_prediction=*/zx::msec(2),
+      /*initial_update_duration_prediction=*/zx::msec(1)));
+  vrr_scheduler.Initialize(
+      vsync_timing_,
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/
+      [&scheduled_presentation_time](auto, zx::time presentation_time, auto) {
+        scheduled_presentation_time = presentation_time;
+      });
+
+  vrr_scheduler.ScheduleUpdateForSession(idle_exit_vsync, {kSessionId, 1}, /*squashable=*/true,
+                                         /*schedule_asap=*/false);
+  RunLoopFor(kPeakTePeriod);
+
+  // Target presentation time must land cleanly on the next 120Hz TE boundary after the idle gap.
+  EXPECT_EQ(scheduled_presentation_time, idle_exit_vsync + kPeakTePeriod);
 }
 
 }  // namespace
