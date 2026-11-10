@@ -184,6 +184,8 @@ mod internet {
     const READ_TIMEOUT: Duration = Duration::from_secs(20);
     /// How long to wait for the guest to get an IPv4 address over DHCP.
     const NETWORK_READY_TIMEOUT: Duration = Duration::from_secs(180);
+    /// Maximum connection attempts to a proxy port on `ConnectionRefused`.
+    const PROXY_CONNECT_ATTEMPTS: usize = 8;
 
     /// Returns the domains of the wildcard (`*.domain`) entries in the
     /// allowlist.
@@ -289,10 +291,44 @@ mod internet {
         }
     }
 
+    /// Connects to `port` on `PROXY_IP`, retrying `ConnectionRefused` up to
+    /// `PROXY_CONNECT_ATTEMPTS` times.
+    ///
+    /// When the proxy closes a connection first, SLiRP enters `TCPS_TIME_WAIT`
+    /// (10s, `rcv_wnd` = 8192) while Netstack3 passively closes and immediately
+    /// returns the guest's ephemeral port to its random allocator. If a new
+    /// connection to the same proxy port picks that ephemeral port within ~33ms,
+    /// Netstack3's RFC 6528 ISN (`elapsed_micros / 4 + hash(4-tuple)`) lands
+    /// inside `[rcv_nxt, rcv_nxt + 8192]`. Legacy BSD SLiRP in AEMU only
+    /// recycles `TCPS_TIME_WAIT` on `SYN` when `ti_seq > rcv_nxt + rcv_wnd`; an
+    /// in-window `SYN` instead hits `tcp_drop` (deleting the `TCPS_TIME_WAIT`
+    /// entry) and replies with `RST|ACK` (`ConnectionRefused`).
+    ///
+    /// Because each `RST|ACK` deletes that `TCPS_TIME_WAIT` entry in SLiRP,
+    /// retrying immediately succeeds, whereas a genuinely closed port refuses
+    /// every attempt in milliseconds.
+    fn connect_to_proxy(port: u16) -> TcpStream {
+        let addr = SocketAddrV4::new(PROXY_IP, port);
+        let mut attempt = 1;
+        loop {
+            match connect(addr) {
+                Ok(stream) => return stream,
+                Err(e)
+                    if e.kind() == ErrorKind::ConnectionRefused
+                        && attempt < PROXY_CONNECT_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                Err(e) => panic!(
+                    "failed to connect to the proxy on port {port} (attempt {attempt}/{PROXY_CONNECT_ATTEMPTS}): {e}"
+                ),
+            }
+        }
+    }
+
     /// Sends `request` to the proxy on `port` and returns its response.
     fn proxy_exchange(port: u16, request: &[u8]) -> Vec<u8> {
-        let mut stream = connect(SocketAddrV4::new(PROXY_IP, port))
-            .unwrap_or_else(|e| panic!("failed to connect to the proxy on port {port}: {e}"));
+        let mut stream = connect_to_proxy(port);
         stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
         // The proxy may close a disallowed connection before reading all of
         // the request.
