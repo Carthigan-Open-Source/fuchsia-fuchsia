@@ -30,7 +30,7 @@ use futures::channel::oneshot;
 use futures::stream::{self, FusedStream, Stream};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use fxfs::errors::FxfsError;
-use fxfs::filesystem::{self, SyncOptions, TruncateGuard};
+use fxfs::filesystem::{self, SyncOptions};
 use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::*;
 use fxfs::object_handle::{ObjectHandle as _, ReadObjectHandle};
@@ -161,6 +161,17 @@ pub struct FxVolume {
     /// The number of dirty bytes in pager backed VMOs that belong to this volume. VolumesDirectory
     /// holds a count for all volumes. This count is only used for tracing.
     pager_dirty_byte_count: AtomicU64,
+}
+
+/// Indicates whether an unlinked object must be purged immediately by the caller or has open
+/// connections and will be purged when its last connection closes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub(super) enum PurgeAction {
+    /// No open connections exist in the node cache; the caller must purge the object now.
+    PurgeNow,
+    /// Open connections exist and the node has been marked to be purged when closed.
+    Defer,
 }
 
 #[fxfs_trace::trace]
@@ -630,23 +641,22 @@ impl FxVolume {
         }
     }
 
-    /// Removes resources associated with |object_id| (which ought to be a file), if there are no
-    /// open connections to that file.
+    /// If `object_id` is currently open in the node cache, marks it to be purged when its last open
+    /// connection closes; otherwise returns [`PurgeAction::PurgeNow`] so the caller purges it
+    /// immediately.
     ///
-    /// This must be called *after committing* a transaction which deletes the last reference to
-    /// |object_id|, since before that point, new connections could be established.
-    pub(super) async fn maybe_purge_file(
-        &self,
-        object_id: u64,
-        truncate_guard: Option<&TruncateGuard<'_>>,
-    ) -> Result<(), Error> {
+    /// This must be called inside the commit callback of a transaction that deletes the last
+    /// reference to `object_id` (after removing it from any `dirent_cache`), while transaction
+    /// locks are still held, so that a concurrent `link_into` on an open handle cannot observe
+    /// `to_be_purged() == false` after the last link has been removed.
+    #[must_use]
+    pub(super) fn mark_to_be_purged_if_open(&self, object_id: u64) -> PurgeAction {
         if let Some(node) = self.cache.get(object_id) {
-            node.clone().mark_to_be_purged();
-            return Ok(());
+            node.mark_to_be_purged();
+            PurgeAction::Defer
+        } else {
+            PurgeAction::PurgeNow
         }
-        // If this fails, the graveyard should clean it up on next mount.
-        self.store.purge(object_id, truncate_guard).await?;
-        Ok(())
     }
 
     /// Starts the background work task.  This task will periodically:

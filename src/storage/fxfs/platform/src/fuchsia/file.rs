@@ -943,7 +943,10 @@ impl GetVmo for FxFile {
 #[cfg(test)]
 mod tests {
     use super::FxFile;
+    use crate::fuchsia::directory::FxDirectory;
+    use crate::fuchsia::node::FxNode;
     use crate::fuchsia::paged_object_handle::BACKGROUND_FLUSH_THRESHOLD;
+    use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
         TestFixture, TestFixtureOptions, close_file_checked, open_dir_checked, open_file,
         open_file_checked,
@@ -953,18 +956,25 @@ mod tests {
     use fsverity_merkle::{FsVerityHasher, FsVerityHasherOptions};
     use fuchsia_async::{self as fasync, unblock};
     use fuchsia_fs::file;
-    use futures::join;
+    use futures::{FutureExt, join};
     use fxfs::fsck::fsck;
+    use fxfs::hooks::Hooks;
     use fxfs::object_handle::INVALID_OBJECT_ID;
     use fxfs::object_store::Timestamp;
+    use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
     use fxfs_crypto::WrappingKeyId;
     use rand::{RngExt as _, rng};
+    use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{self, AtomicBool};
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use storage_units::page_size;
+    use vfs::directory::entry_container::MutableDirectory;
+    use vfs::name::Name;
+    use vfs::node::Node;
+    use vfs::path::Path;
     use zx::Status;
 
     const WRAPPING_KEY_ID: WrappingKeyId = u128::to_le_bytes(123);
@@ -3336,11 +3346,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_concurrent_link_into_unnamed_temporary_file() {
-        use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
-        use std::pin::pin;
-        use vfs::name::Name;
-        use vfs::node::Node;
-
         let fixture = TestFixture::new().await;
         let root = fixture.root();
 
@@ -3430,20 +3435,33 @@ mod tests {
         fixture.close().await;
     }
 
-    #[fuchsia::test]
-    async fn test_link_into_races_with_unlink() {
-        use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
-        use std::pin::pin;
-        use vfs::directory::entry_container::MutableDirectory;
-        use vfs::name::Name;
-        use vfs::node::Node;
+    macro_rules! query_attributes {
+        ($proxy:expr, $query:expr) => {
+            $proxy
+                .get_attributes($query)
+                .await
+                .expect("FIDL call failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get_attributes failed")
+        };
+    }
 
-        let fixture = TestFixture::new().await;
-        let root = fixture.root();
+    fn cached_node<T: FxNode>(fixture: &TestFixture, object_id: u64) -> Arc<T> {
+        fixture
+            .volume()
+            .volume()
+            .cache()
+            .get(object_id)
+            .expect("node missing from cache")
+            .into_any()
+            .downcast::<T>()
+            .unwrap_or_else(|_| panic!("unexpected node type for object {object_id}"))
+    }
 
+    async fn open_rw_file_and_id(dir: &fio::DirectoryProxy, name: &str) -> (fio::FileProxy, u64) {
         let file = open_file_checked(
-            &root,
-            "foo",
+            dir,
+            name,
             fio::Flags::FLAG_MAYBE_CREATE
                 | fio::Flags::PROTOCOL_FILE
                 | fio::PERM_READABLE
@@ -3451,34 +3469,155 @@ mod tests {
             &fio::Options::default(),
         )
         .await;
-        let (_, immutable_attrs) = file
-            .get_attributes(fio::NodeAttributesQuery::ID)
+        let (_, immutable) = query_attributes!(file, fio::NodeAttributesQuery::ID);
+        (file, immutable.id.unwrap())
+    }
+
+    async fn open_unnamed_temp_file_and_id(dir: &fio::DirectoryProxy) -> (fio::FileProxy, u64) {
+        let file = open_file_checked(
+            dir,
+            ".",
+            fio::Flags::PROTOCOL_FILE
+                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+        let (_, immutable) = query_attributes!(file, fio::NodeAttributesQuery::ID);
+        (file, immutable.id.unwrap())
+    }
+
+    async fn create_symlink_and_id(
+        dir: &fio::DirectoryProxy,
+        name: &str,
+        target: &[u8],
+    ) -> (fio::SymlinkProxy, u64) {
+        let (symlink, server_end) = fidl::endpoints::create_proxy::<fio::SymlinkMarker>();
+        dir.create_symlink(name, target, Some(server_end))
             .await
             .expect("FIDL call failed")
             .map_err(zx::Status::err_from_raw)
-            .expect("get_attributes failed");
-        let file_id = immutable_attrs.id.unwrap();
+            .expect("create_symlink failed");
+        let (_, immutable) = query_attributes!(symlink, fio::NodeAttributesQuery::ID);
+        (symlink, immutable.id.unwrap())
+    }
 
-        let volume = fixture.volume().volume();
-        let file_node = volume
-            .cache()
-            .get(file_id)
-            .expect("file node missing")
-            .into_any()
-            .downcast::<FxFile>()
-            .unwrap();
-        let root_dir = volume
-            .cache()
-            .get(volume.store().root_directory_object_id())
-            .expect("root dir missing")
-            .into_any()
-            .downcast::<super::FxDirectory>()
-            .unwrap();
+    fn set_purge_post_commit_hook<'a>(
+        hooks: &mut Hooks<'a>,
+        hook_ran: &'a AtomicBool,
+        fixture: &TestFixture,
+        replaced_id: u64,
+        dst_name: &'static str,
+        is_to_be_purged: impl Fn() -> bool + Send + Sync + 'a,
+    ) {
+        let fs = fixture.fs().clone();
+        let volume = fixture.volume().volume().clone();
+        let store_id = volume.store().store_object_id();
+        let root_id = volume.store().root_directory_object_id();
+        hooks.set_post_commit(move || {
+            hook_ran.store(true, atomic::Ordering::Relaxed);
+            assert!(
+                is_to_be_purged(),
+                "object {replaced_id} must be marked to_be_purged before transaction locks drop"
+            );
+            assert!(
+                fs.lock_manager()
+                    .txn_lock(lock_keys![LockKey::object(store_id, replaced_id)])
+                    .now_or_never()
+                    .is_none(),
+                "object lock must still be held when post_commit runs"
+            );
+            assert!(
+                volume
+                    .dirent_cache()
+                    .lookup(&(root_id, dst_name, false))
+                    .is_none_or(|node| node.object_id() != replaced_id),
+                "dirent_cache must no longer map {dst_name:?} to replaced object {replaced_id}"
+            );
+        });
+    }
+
+    async fn backdate_change_time(fixture: &TestFixture, object_id: u64) {
+        let store = fixture.volume().volume().store();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), object_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        store
+            .update_attributes(&mut transaction, object_id, None, Some(Timestamp::from_nanos(1)))
+            .await
+            .expect("update_attributes failed");
+        transaction.commit().await.expect("commit failed");
+    }
+
+    async fn link_file_into(
+        file: &fio::FileProxy,
+        dir: &fio::DirectoryProxy,
+        name: &str,
+        replace: bool,
+    ) {
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        let options = if replace {
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            }
+        } else {
+            fio::LinkIntoOptions::default()
+        };
+        file.link_into(dst_token, name, &options)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("link_into failed");
+    }
+
+    async fn link_symlink_into(
+        symlink: &fio::SymlinkProxy,
+        dir: &fio::DirectoryProxy,
+        name: &str,
+        replace: bool,
+    ) {
+        let dst_token = dir.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        let options = if replace {
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            }
+        } else {
+            fio::LinkIntoOptions::default()
+        };
+        symlink
+            .link_into(dst_token, name, &options)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("symlink link_into failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_races_with_unlink() {
+        let hook_ran = AtomicBool::new(false);
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+
+        let (file, file_id) = open_rw_file_and_id(&root, "foo").await;
+        let store = fixture.volume().volume().store();
+        let file_node = cached_node::<FxFile>(&fixture, file_id);
+        let root_dir = cached_node::<FxDirectory>(&fixture, store.root_directory_object_id());
 
         // Hold the transaction lock on `file_id` and poll `unlink` first so `unlink` completes
         // its initial lookup on `root_dir` and blocks on `file_id` (while holding `root_dir`),
-        // and `link_into` queues behind `unlink`.
-        let store = volume.store();
+        // and both `link_into` calls queue behind `unlink` before checking `to_be_purged()`.
         let txn = store
             .new_transaction(
                 lock_keys![LockKey::object(store.store_object_id(), file_id)],
@@ -3497,14 +3636,442 @@ mod tests {
         ));
         assert!(futures::poll!(&mut link_fut).is_pending());
 
+        let mut replace_link_fut = pin!(file_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("baz".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut replace_link_fut).is_pending());
+
+        let node_for_hook = file_node.clone();
+        set_purge_post_commit_hook(&mut hooks, &hook_ran, &fixture, file_id, "foo", move || {
+            node_for_hook.load_state().to_be_purged()
+        });
+
         drop(txn);
         unlink_fut.await.expect("unlink failed");
+        drop(hooks);
+        assert!(hook_ran.load(atomic::Ordering::Relaxed));
 
         assert_eq!(link_fut.await, Err(zx::Status::NOT_FOUND));
+        assert_eq!(replace_link_fut.await, Err(zx::Status::NOT_FOUND));
+        let (_, immutable) = query_attributes!(file, fio::NodeAttributesQuery::LINK_COUNT);
+        assert_eq!(immutable.link_count, Some(0));
 
         drop(file_node);
         drop(root_dir);
         close_file_checked(file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_races_with_file_link_into_replace() {
+        let hook_ran = AtomicBool::new(false);
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+
+        let (replaced_file, replaced_id) = open_rw_file_and_id(&root, "foo").await;
+        let (replacer_file, replacer_id) = open_unnamed_temp_file_and_id(&root).await;
+
+        let store = fixture.volume().volume().store();
+        let replaced_node = cached_node::<FxFile>(&fixture, replaced_id);
+        let replacer_node = cached_node::<FxFile>(&fixture, replacer_id);
+        let root_dir = cached_node::<FxDirectory>(&fixture, store.root_directory_object_id());
+
+        // Hold the transaction lock on `replaced_id` so the replacing `link_into` blocks after
+        // looking up "foo", and concurrent `link_into` calls on `replaced_node` queue behind it.
+        let txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), replaced_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let mut replace_fut = pin!(replacer_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("foo".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut replace_fut).is_pending());
+
+        let mut link_fut = pin!(replaced_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("bar".to_string()).unwrap(),
+            fio::LinkIntoOptions::default(),
+        ));
+        assert!(futures::poll!(&mut link_fut).is_pending());
+
+        let mut replace_link_fut = pin!(replaced_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("baz".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut replace_link_fut).is_pending());
+
+        let node_for_hook = replaced_node.clone();
+        set_purge_post_commit_hook(
+            &mut hooks,
+            &hook_ran,
+            &fixture,
+            replaced_id,
+            "foo",
+            move || node_for_hook.load_state().to_be_purged(),
+        );
+
+        drop(txn);
+        replace_fut.await.expect("replace link_into failed");
+        drop(hooks);
+        assert!(hook_ran.load(atomic::Ordering::Relaxed));
+
+        assert_eq!(link_fut.await, Err(zx::Status::NOT_FOUND));
+        assert_eq!(replace_link_fut.await, Err(zx::Status::NOT_FOUND));
+        let (_, immutable) = query_attributes!(replaced_file, fio::NodeAttributesQuery::LINK_COUNT);
+        assert_eq!(immutable.link_count, Some(0));
+
+        drop(replaced_node);
+        drop(replacer_node);
+        drop(root_dir);
+        close_file_checked(replaced_file).await;
+        close_file_checked(replacer_file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_races_with_rename_replace() {
+        let hook_ran = AtomicBool::new(false);
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+
+        let (replaced_file, replaced_id) = open_rw_file_and_id(&root, "target").await;
+        let (src_file, _) = open_rw_file_and_id(&root, "src").await;
+        close_file_checked(src_file).await;
+
+        let store = fixture.volume().volume().store();
+        let replaced_node = cached_node::<FxFile>(&fixture, replaced_id);
+        let root_dir = cached_node::<FxDirectory>(&fixture, store.root_directory_object_id());
+
+        let txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), replaced_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let mut rename_fut = pin!(MutableDirectory::rename(
+            root_dir.clone(),
+            root_dir.clone(),
+            Path::validate_and_split("src").unwrap(),
+            Path::validate_and_split("target").unwrap(),
+        ));
+        assert!(futures::poll!(&mut rename_fut).is_pending());
+
+        let mut link_fut = pin!(replaced_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("target_link".to_string()).unwrap(),
+            fio::LinkIntoOptions::default(),
+        ));
+        assert!(futures::poll!(&mut link_fut).is_pending());
+
+        let node_for_hook = replaced_node.clone();
+        set_purge_post_commit_hook(
+            &mut hooks,
+            &hook_ran,
+            &fixture,
+            replaced_id,
+            "target",
+            move || node_for_hook.load_state().to_be_purged(),
+        );
+
+        drop(txn);
+        rename_fut.await.expect("rename failed");
+        drop(hooks);
+        assert!(hook_ran.load(atomic::Ordering::Relaxed));
+
+        assert_eq!(link_fut.await, Err(zx::Status::NOT_FOUND));
+        let (_, immutable) = query_attributes!(replaced_file, fio::NodeAttributesQuery::LINK_COUNT);
+        assert_eq!(immutable.link_count, Some(0));
+
+        drop(replaced_node);
+        drop(root_dir);
+        close_file_checked(replaced_file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_races_with_symlink_link_into_replace() {
+        let hook_ran = AtomicBool::new(false);
+        let (mut hooks, fs_hooks) = Hooks::new();
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
+        let root = fixture.root();
+
+        let (replaced_symlink, replaced_sym_id) =
+            create_symlink_and_id(&root, "sym_target", b"old_target").await;
+        let (_replacer_symlink, replacer_sym_id) =
+            create_symlink_and_id(&root, "sym_src", b"new_target").await;
+
+        let store = fixture.volume().volume().store();
+        let replaced_sym_node = cached_node::<FxSymlink>(&fixture, replaced_sym_id);
+        let replacer_sym_node = cached_node::<FxSymlink>(&fixture, replacer_sym_id);
+        let root_dir = cached_node::<FxDirectory>(&fixture, store.root_directory_object_id());
+
+        let txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), replaced_sym_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let mut sym_replace_fut = pin!(replacer_sym_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("sym_target".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut sym_replace_fut).is_pending());
+
+        let mut sym_link_fut = pin!(replaced_sym_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("sym_resurrected".to_string()).unwrap(),
+            fio::LinkIntoOptions::default(),
+        ));
+        assert!(futures::poll!(&mut sym_link_fut).is_pending());
+
+        let mut sym_replace_link_fut = pin!(replaced_sym_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("sym_resurrected_replace".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut sym_replace_link_fut).is_pending());
+
+        let node_for_hook = replaced_sym_node.clone();
+        set_purge_post_commit_hook(
+            &mut hooks,
+            &hook_ran,
+            &fixture,
+            replaced_sym_id,
+            "sym_target",
+            move || node_for_hook.to_be_purged(),
+        );
+
+        drop(txn);
+        sym_replace_fut.await.expect("replace symlink link_into failed");
+        drop(hooks);
+        assert!(hook_ran.load(atomic::Ordering::Relaxed));
+
+        assert_eq!(sym_link_fut.await, Err(zx::Status::NOT_FOUND));
+        assert_eq!(sym_replace_link_fut.await, Err(zx::Status::NOT_FOUND));
+        let (_, immutable) =
+            query_attributes!(replaced_symlink, fio::NodeAttributesQuery::LINK_COUNT);
+        assert_eq!(immutable.link_count, Some(0));
+
+        drop(replaced_sym_node);
+        drop(replacer_sym_node);
+        drop(root_dir);
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_link_into_before_replace_preserves_open_file() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+
+        let (replaced_file, replaced_id) = open_rw_file_and_id(&root, "foo").await;
+        file::write(&replaced_file, b"original").await.expect("write failed");
+        let (replacer_file, replacer_id) = open_unnamed_temp_file_and_id(&root).await;
+        file::write(&replacer_file, b"replacement").await.expect("write failed");
+
+        let store = fixture.volume().volume().store();
+        let replaced_node = cached_node::<FxFile>(&fixture, replaced_id);
+        let replacer_node = cached_node::<FxFile>(&fixture, replacer_id);
+        let root_dir = cached_node::<FxDirectory>(&fixture, store.root_directory_object_id());
+
+        // Queue `link_fut` ahead of `replace_fut` on `replaced_id` so the new link commits first
+        // and the subsequent replacement removes only one of two links instead of marking the open
+        // file to be purged.
+        let txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), replaced_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let mut link_fut = pin!(replaced_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("bar".to_string()).unwrap(),
+            fio::LinkIntoOptions::default(),
+        ));
+        assert!(futures::poll!(&mut link_fut).is_pending());
+
+        let mut replace_fut = pin!(replacer_node.clone().link_into(
+            root_dir.clone(),
+            Name::try_from("foo".to_string()).unwrap(),
+            fio::LinkIntoOptions {
+                flags: Some(fio::LinkIntoFlags::REPLACE_EXISTING),
+                ..Default::default()
+            },
+        ));
+        assert!(futures::poll!(&mut replace_fut).is_pending());
+
+        drop(txn);
+        let (link_res, replace_res) = join!(link_fut, replace_fut);
+        link_res.expect("link_into failed");
+        replace_res.expect("replace link_into failed");
+
+        assert!(!replaced_node.load_state().to_be_purged());
+        let (_, immutable) = query_attributes!(replaced_file, fio::NodeAttributesQuery::LINK_COUNT);
+        assert_eq!(immutable.link_count, Some(1));
+        assert_eq!(
+            fuchsia_fs::directory::read_file(&root, "bar").await.expect("read bar failed"),
+            b"original"
+        );
+        assert_eq!(
+            fuchsia_fs::directory::read_file(&root, "foo").await.expect("read foo failed"),
+            b"replacement"
+        );
+
+        drop(replaced_node);
+        drop(replacer_node);
+        drop(root_dir);
+        close_file_checked(replaced_file).await;
+        close_file_checked(replacer_file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_file_link_updates_change_time() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let time_query =
+            fio::NodeAttributesQuery::CHANGE_TIME | fio::NodeAttributesQuery::MODIFICATION_TIME;
+
+        let (file, file_id) = open_rw_file_and_id(&root, "foo").await;
+        let (mutable0, _) = query_attributes!(file, time_query);
+        let mtime0 = mutable0.modification_time.unwrap();
+
+        backdate_change_time(&fixture, file_id).await;
+        link_file_into(&file, &root, "bar", false).await;
+        let (file_mutable, file_immutable) = query_attributes!(file, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(file_immutable.change_time.unwrap() > 1);
+        assert_eq!(file_mutable.modification_time.unwrap(), mtime0);
+        assert_eq!(file_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(file_immutable.change_time, dir_mutable.modification_time);
+
+        let (target, _) = open_rw_file_and_id(&root, "baz").await;
+        close_file_checked(target).await;
+
+        backdate_change_time(&fixture, file_id).await;
+        link_file_into(&file, &root, "baz", true).await;
+        let (file_mutable, file_immutable) = query_attributes!(file, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(file_immutable.change_time.unwrap() > 1);
+        assert_eq!(file_mutable.modification_time.unwrap(), mtime0);
+        assert_eq!(file_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(file_immutable.change_time, dir_mutable.modification_time);
+
+        // Also verify `Directory::Link` (`link_object`) updates `change_time` to match the
+        // directory update timestamp.
+        backdate_change_time(&fixture, file_id).await;
+        let dst_token =
+            root.get_token().await.expect("FIDL call failed").expect("get_token failed");
+        let status = root.link("foo", dst_token.into(), "qux").await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("link failed");
+        let (file_mutable, file_immutable) = query_attributes!(file, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(file_immutable.change_time.unwrap() > 1);
+        assert_eq!(file_mutable.modification_time.unwrap(), mtime0);
+        assert_eq!(file_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(file_immutable.change_time, dir_mutable.modification_time);
+
+        // Also verify linking an unnamed temporary file updates its `change_time`.
+        let (tmpfile, tmp_id) = open_unnamed_temp_file_and_id(&root).await;
+        let (tmp_mutable0, _) = query_attributes!(tmpfile, time_query);
+        let tmp_mtime0 = tmp_mutable0.modification_time.unwrap();
+
+        backdate_change_time(&fixture, tmp_id).await;
+        link_file_into(&tmpfile, &root, "from_tmp", false).await;
+        let (tmp_mutable, tmp_immutable) = query_attributes!(tmpfile, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(tmp_immutable.change_time.unwrap() > 1);
+        assert_eq!(tmp_mutable.modification_time.unwrap(), tmp_mtime0);
+        assert_eq!(tmp_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(tmp_immutable.change_time, dir_mutable.modification_time);
+
+        close_file_checked(tmpfile).await;
+        close_file_checked(file).await;
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_symlink_link_into_updates_change_time() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let time_query =
+            fio::NodeAttributesQuery::CHANGE_TIME | fio::NodeAttributesQuery::MODIFICATION_TIME;
+
+        let (symlink, sym_id) = create_symlink_and_id(&root, "sym", b"target").await;
+        let (sym_mutable0, _) = query_attributes!(symlink, time_query);
+        let sym_mtime0 = sym_mutable0.modification_time.unwrap();
+
+        backdate_change_time(&fixture, sym_id).await;
+        link_symlink_into(&symlink, &root, "sym_link", false).await;
+        let (sym_mutable, sym_immutable) = query_attributes!(symlink, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(sym_immutable.change_time.unwrap() > 1);
+        assert_eq!(sym_mutable.modification_time.unwrap(), sym_mtime0);
+        assert_eq!(sym_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(sym_immutable.change_time, dir_mutable.modification_time);
+
+        let (target_file, _) = open_rw_file_and_id(&root, "existing").await;
+        close_file_checked(target_file).await;
+
+        backdate_change_time(&fixture, sym_id).await;
+        link_symlink_into(&symlink, &root, "existing", true).await;
+        let (sym_mutable, sym_immutable) = query_attributes!(symlink, time_query);
+        let (dir_mutable, dir_immutable) = query_attributes!(root, time_query);
+        assert!(sym_immutable.change_time.unwrap() > 1);
+        assert_eq!(sym_mutable.modification_time.unwrap(), sym_mtime0);
+        assert_eq!(sym_immutable.change_time, dir_immutable.change_time);
+        assert_eq!(sym_immutable.change_time, dir_mutable.modification_time);
+
         fsck(fixture.fs().clone()).await.expect("fsck failed");
         fixture.close().await;
     }
@@ -4117,7 +4684,7 @@ mod tests {
     )]
     #[fuchsia::test]
     async fn test_supported_wrapping_key_ids(key: fxfs_crypto::EncryptionKey) {
-        use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
+        use fxfs::object_store::transaction::Mutation;
         use fxfs::object_store::{FSCRYPT_KEY_ID, ObjectKey, ObjectValue};
 
         let fixture = TestFixture::new().await;

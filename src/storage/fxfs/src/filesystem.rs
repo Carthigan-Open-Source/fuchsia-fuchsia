@@ -838,6 +838,7 @@ impl FxFilesystem {
         // callers don't depend on this.
         let result = callback(journal_offset);
 
+        self.hooks().on_post_commit();
         if let Some(hook) = self.options.post_commit_hook.as_ref() {
             hook().await;
         }

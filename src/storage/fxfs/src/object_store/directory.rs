@@ -1201,6 +1201,21 @@ impl<S: HandleOwner> Directory<S> {
         object_id: u64,
         descriptor: ObjectDescriptor,
     ) -> Result<(), Error> {
+        self.insert_child_with_timestamp(transaction, name, object_id, descriptor, Timestamp::now())
+            .await
+    }
+
+    /// Inserts a child using `timestamp` for the directory's modification and change times.
+    ///
+    /// Requires transaction locks on |self|.
+    pub async fn insert_child_with_timestamp<'a>(
+        &self,
+        transaction: &mut Transaction<'a>,
+        name: &str,
+        object_id: u64,
+        descriptor: ObjectDescriptor,
+        timestamp: Timestamp,
+    ) -> Result<(), Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         let sub_dirs_delta = if descriptor == ObjectDescriptor::Directory { 1 } else { 0 };
         if self.dir_type().is_encrypted() {
@@ -1228,14 +1243,13 @@ impl<S: HandleOwner> Directory<S> {
                 ),
             );
         }
-        let now = Timestamp::now();
         self.update_dir_attributes_internal(
             transaction,
             self.object_id(),
             MutableAttributesInternal {
                 sub_dirs: sub_dirs_delta,
-                modification_time: Some(now.as_nanos()),
-                change_time: Some(now),
+                modification_time: Some(timestamp.as_nanos()),
+                change_time: Some(timestamp),
                 ..Default::default()
             },
         )

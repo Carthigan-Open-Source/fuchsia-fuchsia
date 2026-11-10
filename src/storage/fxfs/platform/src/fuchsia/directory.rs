@@ -8,7 +8,7 @@ use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::file::{FlushType, FxFile};
 use crate::fuchsia::node::{FxNode, GetResult, OpenedNode};
 use crate::fuchsia::symlink::FxSymlink;
-use crate::fuchsia::volume::{FxVolume, RootDir};
+use crate::fuchsia::volume::{FxVolume, PurgeAction, RootDir};
 use anyhow::{Error, bail};
 use either::{Left, Right};
 use fidl::endpoints::ServerEnd;
@@ -413,8 +413,9 @@ impl FxDirectory {
         if self.directory.lookup(&name).await.map_err(map_to_status)?.is_some() {
             return Err(zx::Status::ALREADY_EXISTS);
         }
+        let now = Timestamp::now();
         self.directory
-            .insert_child(&mut transaction, &name, source_id, kind.clone())
+            .insert_child_with_timestamp(&mut transaction, &name, source_id, kind.clone(), now)
             .await
             .map_err(map_to_status)?;
         if is_unnamed_temporary {
@@ -425,6 +426,10 @@ impl FxDirectory {
         } else {
             store.adjust_refs(&mut transaction, source_id, 1).await.map_err(map_to_status)?;
         }
+        store
+            .update_attributes(&mut transaction, source_id, None, Some(now))
+            .await
+            .map_err(map_to_status)?;
         transaction
             .commit_with_callback(|_| {
                 transaction_callback();
@@ -464,6 +469,7 @@ impl FxDirectory {
             }
         }
 
+        let now = Timestamp::now();
         let store = self.store();
         if is_unnamed_temporary {
             // Move object out from the graveyard and place into dir. Since we are moving the
@@ -473,6 +479,10 @@ impl FxDirectory {
         } else {
             store.adjust_refs(&mut transaction, source_id, 1).await.map_err(map_to_status)?;
         }
+        store
+            .update_attributes(&mut transaction, source_id, None, Some(now))
+            .await
+            .map_err(map_to_status)?;
 
         let replace_result = directory::replace_child_with_object(
             &mut transaction,
@@ -480,27 +490,34 @@ impl FxDirectory {
             (self.directory(), name),
             0,
             false,
-            Timestamp::now(),
+            now,
         )
         .await
         .map_err(map_to_status)?;
 
         let is_replacement = replace_context.dst_id_and_descriptor.is_some();
-        transaction
+        let purge_id = transaction
             .commit_with_callback(|_| {
                 transaction_callback();
                 if is_replacement {
                     self.did_remove(&actual_dst_name);
                 }
+                let purge_id = if let ReplacedChild::Object(id) = replace_result {
+                    match self.volume().mark_to_be_purged_if_open(id) {
+                        PurgeAction::PurgeNow => Some(id),
+                        PurgeAction::Defer => None,
+                    }
+                } else {
+                    None
+                };
                 self.did_add(name, None);
+                purge_id
             })
             .await
             .map_err(map_to_status)?;
 
-        if let ReplacedChild::Object(id) = replace_result {
-            if let Err(e) =
-                self.volume().maybe_purge_file(id, replace_context.truncate_guard.as_ref()).await
-            {
+        if let Some(id) = purge_id {
+            if let Err(e) = self.store().purge(id, replace_context.truncate_guard.as_ref()).await {
                 warn!(error:? = e; "Failed to purge replaced file during link_into");
             }
         }
@@ -745,35 +762,40 @@ impl FxDirectory {
         };
         let moved_node = moved_node.unwrap();
 
-        transaction
+        let purge_id = transaction
             .commit_with_callback(|_| {
                 moved_node.set_parent(self.clone());
                 src_dir.did_remove(&actual_src_name);
 
-                match replace_result {
-                    ReplacedChild::None => {}
-                    ReplacedChild::ObjectWithRemainingLinks(..)
-                    | ReplacedChild::Object(_)
-                    | ReplacedChild::Purged(_) => {
+                let purge_id = match replace_result {
+                    ReplacedChild::None => None,
+                    ReplacedChild::ObjectWithRemainingLinks(..) | ReplacedChild::Purged(_) => {
                         self.did_remove(&actual_dst_name);
+                        None
+                    }
+                    ReplacedChild::Object(id) => {
+                        self.did_remove(&actual_dst_name);
+                        match self.volume().mark_to_be_purged_if_open(id) {
+                            PurgeAction::PurgeNow => Some(id),
+                            PurgeAction::Defer => None,
+                        }
                     }
                     ReplacedChild::Directory(id) => {
                         let store = self.store();
                         store.filesystem().queue_tombstone_object(store.store_object_id(), id);
                         self.did_remove(&actual_dst_name);
                         self.volume().mark_directory_deleted(id);
+                        None
                     }
-                }
+                };
                 self.did_add(dst, Some(moved_node));
+                purge_id
             })
             .await
             .map_err(map_to_status)?;
 
-        if let ReplacedChild::Object(id) = replace_result {
-            self.volume()
-                .maybe_purge_file(id, truncate_guard.as_ref())
-                .await
-                .map_err(map_to_status)?;
+        if let Some(id) = purge_id {
+            self.store().purge(id, truncate_guard.as_ref()).await.map_err(map_to_status)?;
         }
         Ok(())
     }
@@ -882,15 +904,20 @@ impl MutableDirectory for FxDirectory {
                     .map_err(map_to_status)?;
             }
             ReplacedChild::Object(id) => {
-                transaction
-                    .commit_with_callback(|_| self.did_remove(&actual_dst_name))
+                let purge_action = transaction
+                    .commit_with_callback(|_| {
+                        self.did_remove(&actual_dst_name);
+                        self.volume().mark_to_be_purged_if_open(id)
+                    })
                     .await
                     .map_err(map_to_status)?;
 
                 // If purging fails, we should still return success, since the file will appear
                 // unlinked at this point anyways.  The file should be cleaned up on a later mount.
-                if let Err(e) = self.volume().maybe_purge_file(id, truncate_guard.as_ref()).await {
-                    warn!(error:? = e; "Failed to purge file");
+                if purge_action == PurgeAction::PurgeNow {
+                    if let Err(e) = self.store().purge(id, truncate_guard.as_ref()).await {
+                        warn!(error:? = e; "Failed to purge file");
+                    }
                 }
             }
             ReplacedChild::Directory(id) => {
