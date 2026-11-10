@@ -72,6 +72,7 @@ target_dirs = pcl.with_overlaid_target_dirs(
 
 TEST_RULES = {
     "rustc_test",
+    "fx_test",
     "cc_test",
     "fx_cc_test_binary",
     "go_test",
