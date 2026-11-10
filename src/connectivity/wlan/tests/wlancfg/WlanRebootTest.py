@@ -425,9 +425,11 @@ class WlanRebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
             await self.ping_dut_to_ap(band, IpVersionType.IPV4)
         if ip_version.ipv6():
+            # We only need to ping the AP, so a link-local addr is sufficient.
             await self.dut.netstack.wait_for_ipv6_addr(
                 wlan_interface.id_,
                 timeout=DUT_NETWORK_CONNECTION_TIMEOUT,
+                include_link_local=True,
             )
             await self.ping_dut_to_ap(band, IpVersionType.IPV6)
 
@@ -502,9 +504,11 @@ class WlanRebootTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 )
                 await self.ping_dut_to_ap(band, IpVersionType.IPV4)
             if ip_version.ipv6():
+                # We only need to ping the AP, so a link-local addr is sufficient.
                 await self.dut.netstack.wait_for_ipv6_addr(
                     wlan_interface.id_,
                     timeout=DUT_NETWORK_CONNECTION_TIMEOUT,
+                    include_link_local=True,
                 )
                 await self.ping_dut_to_ap(band, IpVersionType.IPV6)
 

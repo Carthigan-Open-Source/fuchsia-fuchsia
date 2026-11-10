@@ -350,15 +350,20 @@ class Netstack:
         self,
         interface_id: int,
         timeout: timedelta = timedelta(seconds=30),
+        *,
+        include_link_local: bool = False,
     ) -> IPv6Address:
         """Waits for an interface with the specified ID to have an IPv6 address.
 
         Args:
             interface_id: Interface ID to wait for.
             timeout: Max time to wait.
+            include_link_local: Whether to accept link-local (fe80::/10)
+                addresses. Defaults to False (waits for a non-link-local
+                address such as ULA or global unicast).
 
         Returns:
-            The first assigned IPv6Address on the interface.
+            The first assigned IPv6Address on the interface matching the filter.
 
         Raises:
             HoneydewNetstackError: If timeout occurs before an address is assigned.
@@ -367,11 +372,18 @@ class Netstack:
         while time.time() < end_time:
             interfaces = await self.list_interfaces()
             for iface in interfaces:
-                if iface.id_ == interface_id and iface.ipv6_addresses:
-                    return iface.ipv6_addresses[0]
+                if iface.id_ == interface_id:
+                    for addr in iface.ipv6_addresses:
+                        if include_link_local or not addr.is_link_local:
+                            return addr
             await asyncio.sleep(1)
+        addr_type_str = (
+            "an IPv6"
+            if include_link_local
+            else "a routable (non-link-local) IPv6"
+        )
         raise HoneydewNetstackError(
-            f"Timed out after {timeout.total_seconds():.0f} seconds waiting for an IPv6 address"
+            f"Timed out after {timeout.total_seconds():.0f} seconds waiting for {addr_type_str} address"
             f" on interface ID {interface_id}"
         )
 
