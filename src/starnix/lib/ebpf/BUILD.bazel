@@ -21,6 +21,22 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+exports_files(
+    [
+        "core/src/api.rs",
+        "core/src/converter.rs",
+        "core/src/error.rs",
+        "core/src/executor.rs",
+        "core/src/lib.rs",
+        "core/src/maps.rs",
+        "core/src/program.rs",
+        "core/src/scalar_value.rs",
+        "core/src/verifier.rs",
+        "core/src/visitor.rs",
+    ],
+    visibility = ["//src/starnix/lib/ebpf/verification:__pkg__"],
+)
+
 rustc_library(
     name = "ebpf_core",
     srcs = [

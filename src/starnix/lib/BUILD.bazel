@@ -33,6 +33,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/starnix/lib/ebpf/verification:ebpf_verification_test",
         "//src/starnix/lib/range_map:range_map_host_test",
         "//src/starnix/lib/split_enum_storage:split_enum_storage_host_test",
     ],
