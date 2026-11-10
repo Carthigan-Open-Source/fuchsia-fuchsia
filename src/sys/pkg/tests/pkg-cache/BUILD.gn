@@ -29,7 +29,6 @@ fuchsia_test_package("pkg-cache-integration-tests") {
   test_components = [ ":pkg-cache-integration-test" ]
   deps = [
     ":ca.cert-resource",
-    "//src/connectivity/policy/http-client:component",
     "//src/sys/pkg/bin/pkg-cache:component",
     "//src/sys/pkg/bin/system-update-committer:component",
 
@@ -39,6 +38,7 @@ fuchsia_test_package("pkg-cache-integration-tests") {
   subpackages = [
     "//src/connectivity/network/dns:package",
     "//src/connectivity/network/netstack3:package-for-tests",
+    "//src/connectivity/policy/http-client:package",
   ]
 }
 

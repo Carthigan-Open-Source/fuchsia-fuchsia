@@ -127,7 +127,7 @@ async fn run_without_connecting<F: Future<Output = ()>>(
         }
     });
 
-    const HTTP_CLIENT_URL: &str = "#meta/http-client.cm";
+    const HTTP_CLIENT_URL: &str = "http-client#meta/http-client.cm";
     let http_client = ScopedInstance::new(behavior.into(), HTTP_CLIENT_URL.into())
         .await
         .expect("failed to create http-client");

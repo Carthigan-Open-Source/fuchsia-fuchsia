@@ -168,7 +168,6 @@ fuchsia_test_package("pkg-resolver-integration-tests") {
     ":ca.cert-resource",
     ":empty-repo",
     ":pkg-resolver-component",
-    "//src/connectivity/policy/http-client:component",
     "//src/sys/pkg/bin/pkg-cache:production-component-and-config",
     "//src/sys/pkg/bin/system-update-committer:component",
 
@@ -180,6 +179,7 @@ fuchsia_test_package("pkg-resolver-integration-tests") {
 
     # Isolated, low-deps netstack.
     "//src/connectivity/network/netstack3:package-for-tests",
+    "//src/connectivity/policy/http-client:package",
   ]
   test_specs = {
     log_settings = {

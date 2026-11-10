@@ -62,7 +62,7 @@
         },
         {
             name: "http-client",
-            url: "#meta/http-client.cm",
+            url: "http-client#meta/http-client.cm",
         },
 
         // Production package delivery components.

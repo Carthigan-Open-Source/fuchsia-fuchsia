@@ -550,7 +550,7 @@ where
             .await
             .unwrap();
         let http_client = builder
-            .add_child("http_client", "#meta/http-client.cm", ChildOptions::new())
+            .add_child("http_client", "http-client#meta/http-client.cm", ChildOptions::new())
             .await
             .unwrap();
         let service_reflector = builder

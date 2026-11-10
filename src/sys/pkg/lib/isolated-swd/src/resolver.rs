@@ -88,7 +88,7 @@ pub(crate) mod for_tests {
                 .unwrap();
 
             let http_client = realm_builder
-                .add_child("http-client", "#meta/http-client.cm", ChildOptions::new())
+                .add_child("http-client", "http-client#meta/http-client.cm", ChildOptions::new())
                 .await
                 .unwrap();
             realm_builder

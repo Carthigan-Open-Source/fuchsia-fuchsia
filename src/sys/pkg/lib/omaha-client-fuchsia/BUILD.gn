@@ -10,7 +10,7 @@ import("//build/rust/rustc_test.gni")
 # because `:omaha-client-fuchsia-tests` uses GN-only targets
 # (`//src/connectivity/network/dns:package`,
 # `//src/connectivity/network/netstack3:package-for-tests`,
-# `//src/connectivity/policy/http-client:component`,
+# `//src/connectivity/policy/http-client:package`,
 # `//src/power/shutdown-shim/tests:shutdown_shim_component`, and
 # `//src/sys/stash:stash2_v2`).
 rustc_test("omaha-client-fuchsia_test") {
@@ -66,7 +66,6 @@ fuchsia_unittest_package("omaha-client-fuchsia-tests") {
 
   deps = [
     ":omaha-client-fuchsia-tests-test-driver",
-    "//src/connectivity/policy/http-client:component",
     "//src/power/shutdown-shim/tests:shutdown_shim_component",
     "//src/sys/pkg/bin/fake-channel-control",
     "//src/sys/pkg/testing:fake-ssl-certs",
@@ -75,6 +74,7 @@ fuchsia_unittest_package("omaha-client-fuchsia-tests") {
   subpackages = [
     "//src/connectivity/network/dns:package",
     "//src/connectivity/network/netstack3:package-for-tests",
+    "//src/connectivity/policy/http-client:package",
   ]
 }
 

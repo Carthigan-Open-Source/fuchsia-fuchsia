@@ -116,19 +116,19 @@ fx_component_manifest(
         "//src/lib/fuchsia-hyper:hyper.shard",
     ],
     manifest = "meta/http_client.cml",
+    visibility = [
+        # TODO(https://fxbug.dev/581840882): Remove once vendor/google is
+        # migrated to subpackages.
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 fx_component(
     name = "component",
     compiled_manifest = ":manifest",
-    # `//src/connectivity/policy/http-client/integration` depends on
-    # `../:component` in GN.
-    # @bazel2gn:skip
     visibility = [
-        "//src/lib/http-sse:__pkg__",
-        "//src/security/tests/pkg_test/tests/access_ota_blob_as_executable:__pkg__",
-        "//src/security/tests/pkg_test/tests/bad_signature_update:__pkg__",
-        "//src/sys/pkg:__subpackages__",
+        # TODO(https://fxbug.dev/581840882): Remove once vendor/google is
+        # migrated to subpackages.
         "//vendor/google:__subpackages__",
     ],
     deps = [":http_client_packaged_bin"],
@@ -144,11 +144,21 @@ fx_component_manifest(
         "//src/lib/fuchsia-hyper:hyper.shard",
     ],
     manifest = "meta/google_http_client.cml",
+    visibility = [
+        # TODO(https://fxbug.dev/581840882): Remove once vendor/google is
+        # migrated to subpackages.
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 fx_component(
     name = "google_component",
     compiled_manifest = ":google_manifest",
+    visibility = [
+        # TODO(https://fxbug.dev/581840882): Remove once vendor/google is
+        # migrated to subpackages.
+        "//vendor/google:__subpackages__",
+    ],
     deps = [":http_client_packaged_bin"],
 )
 
