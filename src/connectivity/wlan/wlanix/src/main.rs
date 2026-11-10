@@ -3432,8 +3432,11 @@ async fn handle_scheduled_scan_events(
                     .scan_multicast_proxies
                     .send_sched_scan_results(iface_id, wake_lease.as_ref());
             }
-            ScheduledScanEvent::Stopped { iface_id } => {
-                state.lock().scan_multicast_proxies.send_sched_scan_stopped(iface_id, None);
+            ScheduledScanEvent::Stopped { iface_id, wake_lease } => {
+                state
+                    .lock()
+                    .scan_multicast_proxies
+                    .send_sched_scan_stopped(iface_id, wake_lease.as_ref());
             }
         }
     }
@@ -6515,6 +6518,48 @@ mod tests {
         // the recipient reads and drops it.
         assert!(!power_manager.is_lease_dropped("test-lease"));
 
+        let mut next_mcast = mcast_stream.next();
+        let payload = assert_matches!(
+            exec.run_until_stalled(&mut next_mcast),
+            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. }))) => payload
+        );
+        assert!(payload.wake_lease.is_some());
+        drop(payload);
+        assert!(power_manager.is_lease_dropped("test-lease"));
+    }
+
+    // Verifies that `handle_scheduled_scan_events` forwards a duplicated wake lease token on the
+    // `Nl80211Multicast` message when `ScheduledScanEvent::Stopped` carries a wake lease, keeping
+    // the underlying lease active until the multicast receiver drops the token.
+    #[fuchsia::test]
+    fn test_handle_scheduled_scan_events_stopped() {
+        let mut exec = fasync::TestExecutor::new();
+        let state = Arc::new(Mutex::new(WifiState::default()));
+        let (mcast_proxy, mut mcast_stream) =
+            create_proxy_and_stream::<fidl_wlanix::Nl80211MulticastMarker>();
+        state.lock().scan_multicast_proxies.add_proxy(mcast_proxy);
+        let (sender, receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let wake_lease = exec.run_singlethreaded(power_manager.take_wake_lease("test-lease"));
+
+        let mut events_fut = pin!(handle_scheduled_scan_events(Arc::clone(&state), receiver));
+        assert_matches!(exec.run_until_stalled(&mut events_fut), Poll::Pending);
+
+        // Send a `Stopped` event carrying `wake_lease` into `handle_scheduled_scan_events`.
+        sender
+            .unbounded_send(scheduled_scans::ScheduledScanEvent::Stopped {
+                iface_id: 1,
+                wake_lease,
+            })
+            .expect("Failed to send scheduled scan event");
+
+        assert!(!power_manager.is_lease_dropped("test-lease"));
+        assert_matches!(exec.run_until_stalled(&mut events_fut), Poll::Pending);
+        // After `handle_scheduled_scan_events` processes the event and drops its own `WakeLease`,
+        // the duplicated token queued on `mcast_stream` keeps the lease active.
+        assert!(!power_manager.is_lease_dropped("test-lease"));
+
+        // Reading and dropping the multicast message payload releases the duplicated token.
         let mut next_mcast = mcast_stream.next();
         let payload = assert_matches!(
             exec.run_until_stalled(&mut next_mcast),
