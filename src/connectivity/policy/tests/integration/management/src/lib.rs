@@ -600,6 +600,7 @@ async fn test_oir_interface_name_conflict_uninstall_existing(name: &str) {
         [fhardware_network::FrameType::Ethernet],
         [fhardware_network::FrameType::Ethernet],
         mac(),
+        None,
     )
     .await;
 
@@ -659,6 +660,7 @@ async fn test_oir_interface_name_conflict_uninstall_existing(name: &str) {
         [fhardware_network::FrameType::Ethernet],
         [fhardware_network::FrameType::Ethernet],
         mac(),
+        None,
     )
     .await;
 
