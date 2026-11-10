@@ -73,8 +73,8 @@ pub mod tests {
         binder_fd_object, binder_freeze_info, binder_frozen_state_info, binder_frozen_status_info,
         binder_object_header, binder_transaction_data, binder_transaction_data__bindgen_ty_1,
         binder_transaction_data__bindgen_ty_2, binder_transaction_data__bindgen_ty_2__bindgen_ty_1,
-        binder_transaction_data_sg, binder_uintptr_t, errno, flat_binder_object,
-        transaction_flags_TF_ONE_WAY, uapi,
+        binder_transaction_data_sg, binder_uintptr_t, binder_write_read, errno, flat_binder_object,
+        transaction_flags_TF_DEFER_COMPLETE, transaction_flags_TF_ONE_WAY, uapi,
     };
     use static_assertions::const_assert;
     use std::cell::Cell;
@@ -4171,6 +4171,596 @@ pub mod tests {
                 sender.thread.lock().transactions.last(),
                 Some(TransactionRole::Sender(_))
             );
+        })
+        .await;
+    }
+
+    /// Sends a two-way transaction from `sender` to a binder object owned by `receiver`, which
+    /// reads it.
+    fn receive_two_way_transaction(
+        current_task: &CurrentTask,
+        device: &BinderDevice,
+        sender: &BinderProcessFixture,
+        receiver: &BinderProcessFixture,
+    ) {
+        send_two_way_transaction(current_task, device, sender, receiver);
+        let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        device
+            .handle_thread_read(
+                &receiver.context(current_task),
+                &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("read transaction");
+    }
+
+    /// Sends a two-way transaction from `sender` to a binder object owned by `receiver`, which
+    /// reads it and replies to it with `flags`. On return, `receiver`'s thread has the
+    /// BR_TRANSACTION_COMPLETE of the reply queued.
+    fn reply_to_two_way_transaction(
+        current_task: &CurrentTask,
+        device: &BinderDevice,
+        sender: &BinderProcessFixture,
+        receiver: &BinderProcessFixture,
+        flags: u32,
+    ) {
+        receive_two_way_transaction(current_task, device, sender, receiver);
+        let reply = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 42,
+                flags,
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+        device
+            .handle_reply(&receiver.context(current_task), &mut Vec::new(), reply)
+            .expect("handle_reply");
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_read_with_next_command() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            reply_to_two_way_transaction(
+                current_task,
+                &device,
+                &sender,
+                &receiver,
+                transaction_flags_TF_DEFER_COMPLETE,
+            );
+            assert_matches!(
+                receiver.thread.lock().command_queue.commands.front(),
+                Some(QueuedCommand { command: Command::DeferredTransactionComplete, .. })
+            );
+
+            // Queue the largest possible command for the receiving process.
+            receiver.proc.enqueue_command(largest_command(current_task, &sender).into());
+
+            // The buffer has exactly enough room for BR_TRANSACTION_COMPLETE followed by a command
+            // of `MAX_SIZE`, so both are returned by a single read.
+            let command_size = std::mem::size_of::<u32>();
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer {
+                        address: read_buffer_addr,
+                        length: command_size + Command::MAX_SIZE,
+                    },
+                )
+                .expect("handle_thread_read");
+            assert_eq!(bytes_read, command_size + Command::MAX_SIZE);
+            let commands = current_task
+                .read_objects_to_array::<u32, 2>(UserRef::new(read_buffer_addr))
+                .expect("read commands");
+            assert_eq!(commands[0], uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert_eq!(commands[1], uapi::binder_driver_return_protocol_BR_TRANSACTION_SEC_CTX);
+            assert!(receiver.thread.lock().command_queue.is_empty());
+            assert!(receiver.proc.lock().command_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_read_alone_if_wait_is_interrupted() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            reply_to_two_way_transaction(
+                current_task,
+                &device,
+                &sender,
+                &receiver,
+                transaction_flags_TF_DEFER_COMPLETE,
+            );
+
+            // No other command is queued, so the read waits for the next command after the
+            // BR_TRANSACTION_COMPLETE. As the wait is interrupted by a pending signal, the
+            // BR_TRANSACTION_COMPLETE is returned alone rather than lost.
+            send_standard_signal(&current_task.task, SignalInfo::kernel(SIGUSR1));
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read");
+            assert_eq!(bytes_read, std::mem::size_of::<u32>());
+            let command: u32 =
+                current_task.read_object(UserRef::new(read_buffer_addr)).expect("read command");
+            assert_eq!(command, uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert!(receiver.thread.lock().command_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_read_with_spawn_looper() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+
+            // The receiving thread is the main thread of a process that may have up to 2 auxiliary
+            // threads, and that has already requested one.
+            receiver.thread.lock().registration = RegistrationState::Main;
+            {
+                let mut receiver_proc = receiver.proc.lock();
+                receiver_proc.max_thread_count = 2;
+                receiver_proc.thread_requested = true;
+            }
+            reply_to_two_way_transaction(
+                current_task,
+                &device,
+                &sender,
+                &receiver,
+                transaction_flags_TF_DEFER_COMPLETE,
+            );
+
+            // Once the read waits for the next command after the BR_TRANSACTION_COMPLETE, the
+            // requested thread registers, so that the process may request another thread, and a
+            // oneway transaction wakes up the receiving thread.
+            let oneway = QueuedCommand::from(largest_command(current_task, &sender));
+            let thread = std::thread::spawn({
+                let task = current_task.weak_task();
+                let receiver_proc = WeakRef::<BinderProcess>::from(&receiver.proc);
+
+                move || {
+                    let task = task.upgrade().expect("task");
+                    while !task.read().is_blocked() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    let receiver_proc = receiver_proc.upgrade().expect("receiver_proc");
+                    {
+                        let mut receiver_proc_state = receiver_proc.lock();
+                        receiver_proc_state.thread_requested = false;
+                        receiver_proc_state.auxiliary_threads_count += 1;
+                    }
+                    receiver_proc.enqueue_command(oneway);
+                }
+            });
+
+            // As the read waits for work, like a read that has not written anything yet, it
+            // requests a thread: it returns the BR_TRANSACTION_COMPLETE followed by the
+            // BR_SPAWN_LOOPER (4 + 4 bytes).
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read 1");
+            thread.join().expect("join");
+            assert_eq!(bytes_read, 4 + 4);
+            let commands = current_task
+                .read_objects_to_array::<u32, 2>(UserRef::new(read_buffer_addr))
+                .expect("read commands");
+            assert_eq!(commands[0], uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert_eq!(commands[1], uapi::binder_driver_return_protocol_BR_SPAWN_LOOPER);
+
+            // The next read returns the transaction.
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read 2");
+            assert_eq!(bytes_read, Command::MAX_SIZE);
+            let command: u32 =
+                current_task.read_object(UserRef::new(read_buffer_addr)).expect("read command");
+            assert_eq!(command, uapi::binder_driver_return_protocol_BR_TRANSACTION_SEC_CTX);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_of_nested_reply_is_read_before_spawn_looper() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+
+            // The receiving thread is the main thread of a process that may have up to 2 auxiliary
+            // threads, and that has already requested one.
+            receiver.thread.lock().registration = RegistrationState::Main;
+            {
+                let mut receiver_proc = receiver.proc.lock();
+                receiver_proc.max_thread_count = 2;
+                receiver_proc.thread_requested = true;
+            }
+
+            // The receiving thread waits for the reply to its own transaction, and replies with
+            // TF_DEFER_COMPLETE to a nested transaction.
+            {
+                let mut receiver_thread = receiver.thread.lock();
+                receiver_thread.transactions.push(TransactionRole::Sender(TransactionSender {
+                    target_proc: sender.proc.identifier(),
+                    target_thread: None,
+                    is_alive: true,
+                    target_thread_handle: None,
+                    trace_id: fuchsia_trace::Id::new(),
+                }));
+                receiver_thread.transactions.push(TransactionRole::Receiver {
+                    peer: WeakBinderPeer::new(&sender.proc, &sender.thread),
+                    trace_id: fuchsia_trace::Id::new(),
+                });
+            }
+            let reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 42,
+                    flags: transaction_flags_TF_DEFER_COMPLETE,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_reply(&receiver.context(current_task), &mut Vec::new(), reply)
+                .expect("handle_reply");
+
+            // Once the read waits for the next command after the BR_TRANSACTION_COMPLETE, the
+            // requested thread registers, so that the process may request another thread, and
+            // the receiving thread's own transaction fails with a BR_DEAD_REPLY.
+            let thread = std::thread::spawn({
+                let task = current_task.weak_task();
+                let receiver_proc = WeakRef::<BinderProcess>::from(&receiver.proc);
+                let receiver_thread = WeakRef::<BinderThread>::from(&receiver.thread);
+                let sender_identifier = sender.proc.identifier();
+
+                move || {
+                    let task = task.upgrade().expect("task");
+                    while !task.read().is_blocked() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    {
+                        let receiver_proc = receiver_proc.upgrade().expect("receiver_proc");
+                        let mut receiver_proc_state = receiver_proc.lock();
+                        receiver_proc_state.thread_requested = false;
+                        receiver_proc_state.auxiliary_threads_count += 1;
+                    }
+                    let receiver_thread = receiver_thread.upgrade().expect("receiver_thread");
+                    generate_dead_replies_for_transactions(
+                        &mut receiver_thread.lock(),
+                        sender_identifier,
+                        None,
+                    );
+                }
+            });
+
+            // As the read waits for the outcome of the thread's own transaction rather than for
+            // work, it returns the BR_TRANSACTION_COMPLETE followed by the BR_DEAD_REPLY (4 + 4
+            // bytes), and does not request a thread in between.
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read 1");
+            thread.join().expect("join");
+            assert_eq!(bytes_read, 4 + 4);
+            let commands = current_task
+                .read_objects_to_array::<u32, 2>(UserRef::new(read_buffer_addr))
+                .expect("read commands");
+            assert_eq!(commands[0], uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert_eq!(commands[1], uapi::binder_driver_return_protocol_BR_DEAD_REPLY);
+            assert!(receiver.thread.lock().transactions.is_empty());
+
+            // The next read requests the thread (4 bytes).
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read 2");
+            assert_eq!(bytes_read, 4);
+            let command: u32 =
+                current_task.read_object(UserRef::new(read_buffer_addr)).expect("read command");
+            assert_eq!(command, uapi::binder_driver_return_protocol_BR_SPAWN_LOOPER);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_not_deferred_if_write_increments_refcount() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            receive_two_way_transaction(current_task, &device, &sender, &receiver);
+
+            // Give the receiver a handle to a binder object owned by the sender.
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x10);
+            let (_, guard) =
+                register_binder_object(&sender.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle: u32 = receiver
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released())
+                .into();
+
+            // Like libbinder, acquire a strong reference on the handle and reply with
+            // TF_DEFER_COMPLETE in a single write.
+            let mut write_data = vec![];
+            write_data.extend(uapi::binder_driver_command_protocol_BC_ACQUIRE.as_bytes());
+            write_data.extend(handle.as_bytes());
+            write_data.extend(uapi::binder_driver_command_protocol_BC_REPLY.as_bytes());
+            write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+                target.handle: 0,
+                cookie: 0,
+                code: 42,
+                flags: transaction_flags_TF_DEFER_COMPLETE,
+                sender_pid: 0,
+                sender_euid: 0,
+                data_size: 0,
+                offsets_size: 0,
+                data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+            }));
+            let write_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(write_buffer_addr, &write_data).expect("write commands");
+            let write_read_addr = map_object_anywhere(
+                current_task,
+                &binder_write_read {
+                    write_size: write_data.len() as u64,
+                    write_buffer: write_buffer_addr.ptr() as u64,
+                    ..binder_write_read::default()
+                },
+            );
+            device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_WRITE_READ,
+                    write_read_addr.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_WRITE_READ ioctl");
+
+            // The BR_TRANSACTION_COMPLETE is not deferred, so that the write is consumed without
+            // waiting for an unrelated command.
+            assert_matches!(
+                receiver.thread.lock().command_queue.commands.front(),
+                Some(QueuedCommand { command: Command::TransactionComplete, .. })
+            );
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read");
+            assert_eq!(bytes_read, std::mem::size_of::<u32>());
+            let command: u32 =
+                current_task.read_object(UserRef::new(read_buffer_addr)).expect("read command");
+            assert_eq!(command, uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert!(receiver.thread.lock().command_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_not_deferred_if_write_increments_refcount_and_fails()
+    {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            receive_two_way_transaction(current_task, &device, &sender, &receiver);
+
+            // Give the receiver a handle to a binder object owned by the sender.
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x10);
+            let (_, guard) =
+                register_binder_object(&sender.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle: u32 = receiver
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released())
+                .into();
+
+            // Acquire a strong reference on the handle and reply with TF_DEFER_COMPLETE in a single
+            // write, followed by an invalid command.
+            let mut write_data = vec![];
+            write_data.extend(uapi::binder_driver_command_protocol_BC_ACQUIRE.as_bytes());
+            write_data.extend(handle.as_bytes());
+            write_data.extend(uapi::binder_driver_command_protocol_BC_REPLY.as_bytes());
+            write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+                target.handle: 0,
+                cookie: 0,
+                code: 42,
+                flags: transaction_flags_TF_DEFER_COMPLETE,
+                sender_pid: 0,
+                sender_euid: 0,
+                data_size: 0,
+                offsets_size: 0,
+                data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+            }));
+            let consumed_size = write_data.len() as u64;
+            write_data.extend(0u32.as_bytes());
+            let write_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(write_buffer_addr, &write_data).expect("write commands");
+            let write_read_addr = map_object_anywhere(
+                current_task,
+                &binder_write_read {
+                    write_size: write_data.len() as u64,
+                    write_buffer: write_buffer_addr.ptr() as u64,
+                    ..binder_write_read::default()
+                },
+            );
+            let err = device
+                .ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_WRITE_READ,
+                    write_read_addr.into(),
+                    Vec::new(),
+                )
+                .expect_err("BINDER_WRITE_READ ioctl");
+            assert_eq!(err, errno!(EINVAL));
+
+            // The commands before the invalid one are reported as consumed, so the
+            // BR_TRANSACTION_COMPLETE is not deferred either.
+            let write_read = current_task
+                .read_object(UserRef::<binder_write_read>::new(write_read_addr))
+                .expect("read binder_write_read");
+            assert_eq!(write_read.write_consumed, consumed_size);
+            assert_matches!(
+                receiver.thread.lock().command_queue.commands.front(),
+                Some(QueuedCommand { command: Command::TransactionComplete, .. })
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_only_notifies_poll_waiters_once_undeferred() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            receive_two_way_transaction(current_task, &device, &sender, &receiver);
+
+            // The receiving thread polls the binder file.
+            let poll_waiter = Waiter::new();
+            let _poll_wait_canceler = receiver.thread.lock().command_queue.wait_async_fd_events(
+                &poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+
+            // A reply sent with TF_DEFER_COMPLETE does not make the binder readable, so the poller
+            // is not notified.
+            let reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 42,
+                    flags: transaction_flags_TF_DEFER_COMPLETE,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_reply(&receiver.context(current_task), &mut Vec::new(), reply)
+                .expect("handle_reply");
+            assert_eq!(
+                poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            // Once the BR_TRANSACTION_COMPLETE is not deferred anymore, the binder is readable, and
+            // the poller is notified.
+            receiver.thread.lock().command_queue.undefer_transaction_complete();
+            assert_eq!(poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_transaction_complete_is_read_before_spawn_looper() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+
+            // The receiving thread is the main thread of a process that may have up to 2 auxiliary
+            // threads, and that has requested one while the thread receives a transaction.
+            receiver.thread.lock().registration = RegistrationState::Main;
+            {
+                let mut receiver_proc = receiver.proc.lock();
+                receiver_proc.max_thread_count = 2;
+                receiver_proc.thread_requested = true;
+            }
+            reply_to_two_way_transaction(
+                current_task,
+                &device,
+                &sender,
+                &receiver,
+                transaction_flags_TF_DEFER_COMPLETE,
+            );
+
+            // The requested thread registers, so that the process may request another thread
+            // before the receiving thread reads.
+            {
+                let mut receiver_proc = receiver.proc.lock();
+                receiver_proc.thread_requested = false;
+                receiver_proc.auxiliary_threads_count += 1;
+            }
+
+            // The deferred BR_TRANSACTION_COMPLETE is read first, then the read requests the thread
+            // as it waits for work (4 + 4 bytes).
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &receiver.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read");
+            assert_eq!(bytes_read, 4 + 4);
+            let commands = current_task
+                .read_objects_to_array::<u32, 2>(UserRef::new(read_buffer_addr))
+                .expect("read commands");
+            assert_eq!(commands[0], uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert_eq!(commands[1], uapi::binder_driver_return_protocol_BR_SPAWN_LOOPER);
+            assert!(receiver.thread.lock().command_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn two_way_transaction_outcome_is_read_before_spawn_looper_requested_on_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new_current(current_task, &device);
+            reply_to_two_way_transaction(current_task, &device, &sender, &receiver, 0);
+
+            // The sending thread is the main thread of a process that may have up to 2 auxiliary
+            // threads, and that should request one.
+            sender.thread.lock().registration = RegistrationState::Main;
+            sender.proc.lock().max_thread_count = 2;
+            assert!(sender.proc.lock().should_request_thread(&sender.thread));
+
+            // As the read waits for the outcome of the transaction rather than for work, it
+            // returns the BR_TRANSACTION_COMPLETE followed by the BR_REPLY, and does not request a
+            // thread first.
+            let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let bytes_read = device
+                .handle_thread_read(
+                    &sender.context(current_task),
+                    &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+                )
+                .expect("handle_thread_read");
+            assert!(bytes_read > 4 + 4);
+            let commands = current_task
+                .read_objects_to_array::<u32, 2>(UserRef::new(read_buffer_addr))
+                .expect("read commands");
+            assert_eq!(commands[0], uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+            assert_eq!(commands[1], uapi::binder_driver_return_protocol_BR_REPLY);
+            assert!(sender.thread.lock().transactions.is_empty());
         })
         .await;
     }

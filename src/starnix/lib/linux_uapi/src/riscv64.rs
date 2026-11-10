@@ -24565,6 +24565,7 @@ pub struct remote_binder_wait_command {
 pub const REMOTE_BINDER_START: __u32 = 2148028929;
 pub const REMOTE_BINDER_WAIT: __u32 = 1073828354;
 pub const BINDER_CTL_ADD: __u32 = 3238552065;
+pub const transaction_flags_TF_DEFER_COMPLETE: __u32 = 128;
 pub const FIBMAP: __u32 = 1;
 pub const FIGETBSZ: __u32 = 2;
 pub const FICLONE: __u32 = 1074041865;
