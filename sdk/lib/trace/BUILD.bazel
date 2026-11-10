@@ -53,6 +53,7 @@ cml_shard(
         "//src/memory/pressure_signaler:__pkg__",
         "//src/power/testing/topology-test-daemon/power-element-runner:__pkg__",
         "//src/storage/fxfs:__pkg__",
+        "//src/storage/gpt/component:__pkg__",
         "//src/sys/test_runners/elf:__pkg__",
         "//src/sys/test_runners/gtest:__pkg__",
         "//src/sys/test_runners/rust:__pkg__",
