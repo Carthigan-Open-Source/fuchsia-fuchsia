@@ -107,6 +107,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_cc_shared_library":  "shared_library",
 	"fx_cc_test_binary":     "cc_test_executable",
 
+	// Link stubs of shared libraries that are not built from source.
+	ccLinkStubFromIfsFileRule: "ifs_shared_library",
+
 	// C++ Zircon
 	"cc_shared_library_zx": "zx_library", // With `sdk="shared"` and `sdk_publishable` not specified.
 	"cc_source_library_zx": "zx_library", // With `sdk="source"` and `sdk_publishable` not specified.
@@ -268,6 +271,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"fx_component_manifest_with_expectations": {"includes": true},
 	"fx_compiled_manifest":                    {"includes": true},
 	"fx_expectations":                         {"includes": true},
+	// `ccLinkStubFromIfsFileOutputName()` requires `system_provided = True`,
+	// which GN `ifs_shared_library()` implies, and converts `stub_name` to GN
+	// `output_name`.
+	ccLinkStubFromIfsFileRule: {"stub_name": true, "system_provided": true},
 	// `fx_cc_test_binary()` is always testonly, so `extraGnExpressionByRules`
 	// always sets `testonly = true` on the GN `cc_test_executable()` instead.
 	// (`callExprToGN()` rejects non-`True` values.)
@@ -311,6 +318,15 @@ var commonAttrMap = map[string]string{
 
 var aliasAttrMap = map[string]string{
 	"actual": "public_deps",
+}
+
+// ccLinkStubFromIfsFileAttrMap maps from attribute names in Bazel
+// `cc_link_stub_from_ifs_file()` to GN `ifs_shared_library()` parameter names.
+// Like in `cc_import()`, Bazel `deps` propagate to dependents, which GN
+// `public_deps` do. GN `deps` only list what the `.ifs` file is generated from.
+var ccLinkStubFromIfsFileAttrMap = map[string]string{
+	"deps":     "public_deps",
+	"ifs_file": "abi",
 }
 
 // ccCommonAttrMap maps from attribute names common in Bazel CC rules to GN parameter names.
@@ -548,6 +564,9 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Python
 	"py_binary": pythonBinAttrMap,
+
+	// Link stubs of shared libraries that are not built from source.
+	ccLinkStubFromIfsFileRule: ccLinkStubFromIfsFileAttrMap,
 
 	// C++
 	"cc_library":           ccLibAttrMap,

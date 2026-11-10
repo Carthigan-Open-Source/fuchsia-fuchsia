@@ -221,6 +221,22 @@ libraries (`fuchsia_cc_dso()` and `fuchsia_rust_dso()` from
     (`fuchsia_cc_dso()` builds in GN's `$shlib_toolchain`, so non-default
     `fx_packaged_binary` destinations on `fuchsia_cc_dso()` are rejected.)
 
+#### `cc_link_stub_from_ifs_file()`
+
+`cc_link_stub_from_ifs_file()` from `//build/bazel/rules/cc:shared_library.bzl`
+syncs to `ifs_shared_library()` from `//build/toolchain/ifs_shared_library.gni`.
+Both only build a link stub from an `.ifs` file, for a shared library that is
+provided at runtime by something else:
+
+*   `ifs_file` maps to GN `abi`, and `deps` to GN `public_deps`, because they
+    propagate to dependents like the `deps` of `cc_import()`.
+*   `system_provided = True` is required, because GN never ships the stub as the
+    runtime library.
+*   The stub is named `<stub_name>.so`, or after the `.ifs` file if `stub_name`
+    is not set, in Bazel, and `lib<output_name>.so` in GN. The name must start
+    with `lib`, and `bazel2gn` sets GN `output_name` to the rest of it when that
+    is not the target name.
+
 #### Components
 
 `cmc_merge()`, `fx_component_manifest()`, `fx_compiled_manifest()`, and

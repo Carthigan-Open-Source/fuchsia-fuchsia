@@ -323,7 +323,16 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 		}
 	}
 
+	var ifsOutputName string
 	switch bazelRule {
+	case ccLinkStubFromIfsFileRule:
+		if hasRawOutputNameAttr(rawAttrs) {
+			return nil, errRawOutputNameOnCcLinkStub
+		}
+		var err error
+		if ifsOutputName, err = ccLinkStubFromIfsFileOutputName(expr); err != nil {
+			return nil, err
+		}
 	case "cmc_merge":
 		if err := prepareCmcMerge(expr, rawAttrs); err != nil {
 			return nil, err
@@ -506,6 +515,9 @@ func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments) ([]strin
 	}
 
 	ret := []string{fmt.Sprintf("%s(%s) {", gnTemplateName, name)}
+	if ifsOutputName != "" {
+		ret = append(ret, indent([]string{fmt.Sprintf("output_name = %s", gnQuote(ifsOutputName))}, 1)...)
+	}
 	if isLinkShared {
 		// GN `loadable_module()` automatically appends `.so`, so strip a trailing
 		// `.so` from `name` into `output_name` to avoid `<name>.so.so`.
@@ -961,6 +973,12 @@ func attrAssignmentToGN(expr *syntax.BinaryExpr, bazelRule string, compiledActio
 		}
 	case "config_data":
 		if bazelRule == "ffx_plugin" {
+			transformers = append(transformers, bazelFilePathsToGN)
+		}
+	case "abi":
+		// `cc_link_stub_from_ifs_file()` takes an `.ifs` file label in Bazel,
+		// and `ifs_shared_library()` a file path in GN.
+		if bazelRule == ccLinkStubFromIfsFileRule {
 			transformers = append(transformers, bazelFilePathsToGN)
 		}
 	case "checked_in_source":
