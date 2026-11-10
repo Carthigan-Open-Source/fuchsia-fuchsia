@@ -214,6 +214,9 @@ filegroup(
 
         # FIDL microbenchmark packages.
         "//src/tests/benchmarks/fidl:build_only_tests",
+
+        # FIDL dangerous identifiers build-only tests.
+        "//src/tests/fidl/dangerous_identifiers:tests",
     ],
     # This target is only intended to be built in Fuchsia configurations.
     # Individual test groups can use a transition to build targets in host

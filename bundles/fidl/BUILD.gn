@@ -28,7 +28,6 @@ group("e2e_tests") {
   deps = [
     "//src/tests/benchmarks/fidl:tests",
     "//src/tests/fidl/compatibility",
-    "//src/tests/fidl/dangerous_identifiers:tests",
   ]
 }
 
