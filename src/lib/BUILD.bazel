@@ -65,6 +65,7 @@ test_suite(
         "//src/lib/fable:fable-lib-unit-tests",
         "//src/lib/fake-clock/named-timer:tests",
         "//src/lib/fake-clock/svc:tests",
+        "//src/lib/fdomain/client:tests",
         "//src/lib/fdomain/example:tests",
         "//src/lib/fdomain/example_next:tests",
         "//src/lib/fidl/c:tests",
