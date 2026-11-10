@@ -22,6 +22,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/build"
 	fintpb "go.fuchsia.dev/fuchsia/tools/integration/fint/proto"
 	"go.fuchsia.dev/fuchsia/tools/integration/testsharder"
+	"go.fuchsia.dev/fuchsia/tools/integration/testsharder/metadata"
 	"go.fuchsia.dev/fuchsia/tools/integration/testsharder/proto"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
@@ -55,6 +56,7 @@ type testCase struct {
 	modifiers     []testsharder.TestModifier
 	packageRepos  []build.PackageRepo
 	affectedTests []string
+	checkoutFiles map[string]string
 }
 
 // TestExecute runs golden tests for the execute() function.
@@ -622,6 +624,16 @@ func TestExecute(t *testing.T) {
 // runTestsharder sets up the test environment for a testCase, executes
 // testsharder, and returns the resulting shards and output file path.
 func runTestsharder(t *testing.T, tc testCase) ([]testsharder.Shard, string) {
+	t.Helper()
+	outputFile, err := executeTestCase(t, tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return readShards(t, outputFile), outputFile
+}
+
+func executeTestCase(t *testing.T, tc testCase) (string, error) {
+	t.Helper()
 	if tc.params == nil {
 		tc.params = &proto.Params{}
 	}
@@ -635,6 +647,16 @@ func runTestsharder(t *testing.T, tc testCase) ([]testsharder.Shard, string) {
 		tc.flags.outputFile = filepath.Join(tc.flags.checkoutDir, "output.json")
 	} else {
 		tc.flags.outputFile = filepath.Join(t.TempDir(), "output.json")
+	}
+
+	for rel, contents := range tc.checkoutFiles {
+		abs := filepath.Join(tc.flags.checkoutDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	tc.params.ProductBundleName = "core.x64"
@@ -686,10 +708,102 @@ func runTestsharder(t *testing.T, tc testCase) ([]testsharder.Shard, string) {
 		},
 	}
 	if err := execute(context.Background(), tc.flags, tc.params, m); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 
-	return readShards(t, tc.flags.outputFile), tc.flags.outputFile
+	return tc.flags.outputFile, nil
+}
+
+func TestOwnershipMetadataOnActiveAndSkippedShards(t *testing.T) {
+	withSourceLabel := func(spec build.TestSpec, label string) build.TestSpec {
+		spec.Test.SourceLabel = label
+		return spec
+	}
+	tc := testCase{
+		flags: testsharderFlags{
+			skipUnaffected: true,
+		},
+		testSpecs: []build.TestSpec{
+			withSourceLabel(fuchsiaTestSpec("affected_test"), "//src/something:affected_test"),
+			withSourceLabel(fuchsiaTestSpec("skipped_test"), "//src/something:skipped_test"),
+			withSourceLabel(hostTestSpec("host_test"), "//tools/other:host_test"),
+		},
+		testList: []build.TestListEntry{
+			testListEntry("affected_test", true),
+			testListEntry("skipped_test", true),
+		},
+		affectedTests: []string{packageURL("affected_test")},
+		checkoutFiles: map[string]string{
+			"OWNERS":                           "global@google.com\n",
+			"src/OWNERS":                       "ancestor@google.com\n",
+			"src/umbrella/OWNERS":              "umbrella@google.com\n",
+			"src/something/OWNERS":             "primary@google.com # inline comment\ninclude /src/umbrella/OWNERS\n",
+			"src/something/METADATA.textproto": "trackers: { issue_tracker: { component_id: 1478143 } }\n",
+			"tools/team/OWNERS":                "infra@google.com\n",
+			"tools/other/OWNERS":               "file: /tools/team/OWNERS\n",
+			"tools/other/METADATA.textproto":   "trackers: { issue_tracker: { component_id: 654321 } }\n",
+		},
+	}
+
+	shards, _ := runTestsharder(t, tc)
+
+	gotMetadata := make(map[string]metadata.TestMetadata)
+	gotSummaryIfSkipped := make(map[string]metadata.TestMetadata)
+	gotSkippedSummary := make(map[string]metadata.TestMetadata)
+	for i := range shards {
+		shard := &shards[i]
+		for _, test := range shard.Tests {
+			gotMetadata[test.Name] = test.Metadata
+		}
+		for _, result := range shard.SummaryIfSkipped.Tests {
+			gotSummaryIfSkipped[result.Name] = result.Metadata
+		}
+		for _, result := range shard.Summary.Tests {
+			gotSkippedSummary[result.Name] = result.Metadata
+		}
+	}
+
+	wantMetadata := map[string]metadata.TestMetadata{
+		packageURL("affected_test"): {
+			Owners:      []string{"primary@google.com"},
+			ComponentID: 1478143,
+		},
+		packageURL("skipped_test"): {
+			Owners:      []string{"primary@google.com"},
+			ComponentID: 1478143,
+		},
+		"host_x64/host_test": {
+			Owners:      []string{"infra@google.com"},
+			ComponentID: 654321,
+		},
+	}
+	if diff := cmp.Diff(wantMetadata, gotMetadata); diff != "" {
+		t.Errorf("execute() shard test metadata diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantMetadata, gotSummaryIfSkipped); diff != "" {
+		t.Errorf("execute() summary_if_skipped metadata diff (-want +got):\n%s", diff)
+	}
+
+	wantSkipped := map[string]metadata.TestMetadata{
+		packageURL("skipped_test"): {
+			Owners:      []string{"primary@google.com"},
+			ComponentID: 1478143,
+		},
+	}
+	if diff := cmp.Diff(wantSkipped, gotSkippedSummary); diff != "" {
+		t.Errorf("execute() skipped shard summary metadata diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecute_ErrorsOnMissingSourceLabel(t *testing.T) {
+	spec := fuchsiaTestSpec("test1")
+	spec.Test.SourceLabel = ""
+	tc := testCase{
+		testSpecs: []build.TestSpec{spec},
+	}
+	if _, err := executeTestCase(t, tc); err == nil {
+		t.Errorf("executeTestCase(empty SourceLabel) = nil error, want non-nil error")
+	}
 }
 
 func TestPreserveTestOrder(t *testing.T) {
