@@ -14,6 +14,7 @@ if (is_host) {
     visibility = [
       "//src/connectivity/network/testing/conformance/emulator:*",
       "//src/developer/ffx/tests/connection:*",
+      "//third_party/network-conformance/*",
     ]
     data_deps = [ ":ffx_target_tool_host_tool" ]
     sources = [
