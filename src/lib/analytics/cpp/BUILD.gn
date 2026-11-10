@@ -7,7 +7,7 @@ if (is_host) {
     testonly = true
     deps = [
       "google_analytics_4:unittests",
-      "metric_properties:unittests",
+      "metric_properties:tests",
     ]
   }
 }
