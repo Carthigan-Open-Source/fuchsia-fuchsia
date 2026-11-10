@@ -83,6 +83,7 @@ package_group(
     name = "regex_visibility",
     packages = [
         "//examples/fidl/new/key_value_store/add_read_item/rust/server",
+        "//src/connectivity/bluetooth/tools/bt-cli",
         "//src/connectivity/wlan/lib/ieee80211-testutils",
         "//src/connectivity/wlan/lib/sme",
         "//src/connectivity/wlan/wlancfg",
