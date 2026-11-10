@@ -784,11 +784,11 @@ group("glob-0.3.4") {
 }
 
 group("googletest") {
-  public_deps = [ ":googletest-v0_14_3" ]
+  public_deps = [ ":googletest-v0_14_4" ]
 }
 
-group("googletest-0.14.3") {
-  public_deps = [ ":googletest-v0_14_3" ]
+group("googletest-0.14.4") {
+  public_deps = [ ":googletest-v0_14_4" ]
 }
 
 group("gpt") {
@@ -10504,16 +10504,16 @@ rustc_library("glob-v0_3_4") {
   applicable_licenses = [ ":glob-v0_3_4.license" ]
 }
 
-license("googletest-v0_14_3.license") {
+license("googletest-v0_14_4.license") {
   public_package_name = "googletest"
   license_files =
-      [ "//third_party/rust_crates/vendor/googletest-0.14.3/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/googletest-0.14.4/LICENSE" ]
 }
 
-rustc_library("googletest-v0_14_3") {
+rustc_library("googletest-v0_14_4") {
   crate_name = "googletest"
-  source_root = "//third_party/rust_crates/vendor/googletest-0.14.3/src/lib.rs"
-  output_name = "googletest-5eff6514b97a586a"
+  source_root = "//third_party/rust_crates/vendor/googletest-0.14.4/src/lib.rs"
+  output_name = "googletest-7ba6879676b35afd"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -10521,7 +10521,7 @@ rustc_library("googletest-v0_14_3") {
 
   deps = []
   deps += [ ":rustversion-v1_0_22($host_toolchain)" ]
-  deps += [ ":googletest_macro-v0_14_3($host_toolchain)" ]
+  deps += [ ":googletest_macro-v0_14_4($host_toolchain)" ]
   deps += [ ":num-traits-v0_2_19" ]
   deps += [ ":regex-v1_13_1" ]
 
@@ -10529,26 +10529,26 @@ rustc_library("googletest-v0_14_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5eff6514b97a586a",
-    "-Cextra-filename=-5eff6514b97a586a",
+    "-Cmetadata=7ba6879676b35afd",
+    "-Cextra-filename=-7ba6879676b35afd",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":googletest-v0_14_3.license" ]
+  applicable_licenses = [ ":googletest-v0_14_4.license" ]
 }
 
-license("googletest_macro-v0_14_3.license") {
+license("googletest_macro-v0_14_4.license") {
   public_package_name = "googletest_macro"
   license_files =
-      [ "//third_party/rust_crates/vendor/googletest_macro-0.14.3/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/googletest_macro-0.14.4/LICENSE" ]
 }
 
-rustc_macro("googletest_macro-v0_14_3") {
+rustc_macro("googletest_macro-v0_14_4") {
   crate_name = "googletest_macro"
   source_root =
-      "//third_party/rust_crates/vendor/googletest_macro-0.14.3/src/lib.rs"
-  output_name = "googletest_macro-f2676cf83ddfaf41"
+      "//third_party/rust_crates/vendor/googletest_macro-0.14.4/src/lib.rs"
+  output_name = "googletest_macro-730b6d015e9c0414"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -10563,13 +10563,13 @@ rustc_macro("googletest_macro-v0_14_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=f2676cf83ddfaf41",
-    "-Cextra-filename=-f2676cf83ddfaf41",
+    "-Cmetadata=730b6d015e9c0414",
+    "-Cextra-filename=-730b6d015e9c0414",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":googletest_macro-v0_14_3.license" ]
+  applicable_licenses = [ ":googletest_macro-v0_14_4.license" ]
 }
 
 license("gpt-v4_1_0.license") {
