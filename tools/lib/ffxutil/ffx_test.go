@@ -885,3 +885,54 @@ exit 1
 		})
 	}
 }
+
+func TestBuildConfigs(t *testing.T) {
+	outputDir := "/tmp/ffx_outputs"
+	sshInfo := SSHInfo{SshPriv: "/tmp/priv", SshPub: "/tmp/pub"}
+
+	user, _ := buildConfigs(outputDir, "/tmp/tools/ffx", sshInfo, nil)
+	if got, want := user["shared_data"], filepath.Join(outputDir, "shared"); got != want {
+		t.Errorf("buildConfigs() user[\"shared_data\"] = %v, want %q", got, want)
+	}
+	if val, ok := user["emu.instance_dir"]; ok {
+		t.Errorf("buildConfigs() unexpectedly set emu.instance_dir = %v", val)
+	}
+
+	customEmuDir := "/tmp/custom_emu_instances"
+	userWithOverride, _ := buildConfigs(outputDir, "/tmp/tools/ffx", sshInfo, []ConfigSettings{
+		{
+			Level:    "user",
+			Settings: map[string]any{"emu.instance_dir": customEmuDir},
+		},
+	})
+	if got := userWithOverride["emu.instance_dir"]; got != customEmuDir {
+		t.Errorf("buildConfigs() override user[\"emu.instance_dir\"] = %v, want %q", got, customEmuDir)
+	}
+}
+
+func TestStrictFFXInstance_DefaultConfigs(t *testing.T) {
+	script := `#!/bin/bash
+if [[ "$*" == *"check-ssh-keys"* ]]; then
+  exit 0
+fi
+echo "$*"
+`
+	ffx, tmpDir := newStrictTestFFX(t, script, "")
+	var out bytes.Buffer
+	ffx.SetStdoutStderr(&out, &out)
+	if err := ffx.Run(t.Context(), "emu", "start"); err != nil {
+		t.Fatalf("ffx.Run() failed: %v", err)
+	}
+
+	wantSharedData := filepath.Join(tmpDir, "out", "shared")
+	if got := ffx.SharedData(); got != wantSharedData {
+		t.Errorf("SharedData() = %q, want %q", got, wantSharedData)
+	}
+	gotArgs := out.String()
+	if !strings.Contains(gotArgs, "-c shared_data="+wantSharedData) {
+		t.Errorf("ffx command args %q missing -c shared_data=%s", gotArgs, wantSharedData)
+	}
+	if strings.Contains(gotArgs, "emu.instance_dir") {
+		t.Errorf("ffx command args %q should not set emu.instance_dir", gotArgs)
+	}
+}

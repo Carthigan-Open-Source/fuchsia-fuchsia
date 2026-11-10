@@ -583,10 +583,12 @@ func buildConfigs(absOutputDir string, absFFXPath string, sshInfo SSHInfo, extra
 		"log.dir":                      filepath.Join(absOutputDir, "ffx_logs"),
 		"ffx.subtool-search-paths":     filepath.Dir(absFFXPath),
 		"test.experimental_json_input": true,
-		"emu.instance_dir":             filepath.Join(absOutputDir, "emu/instances"),
 		"ssh.priv":                     sshInfo.SshPriv,
 		"ssh.pub":                      sshInfo.SshPub,
-		"shared_data":                  filepath.Join(absOutputDir, "shared"),
+		// Keep ffx's shared state, including emulator instances under
+		// $SHARED_DATA/emu/instances, isolated inside absOutputDir. Callers can
+		// still override emu.instance_dir via extraConfigSettings.
+		"shared_data": filepath.Join(absOutputDir, "shared"),
 	}
 	for _, settings := range extraConfigSettings {
 		if settings.Level == "global" {
