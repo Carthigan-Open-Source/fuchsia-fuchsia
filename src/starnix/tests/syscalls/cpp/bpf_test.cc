@@ -108,6 +108,75 @@
 
 namespace {
 
+TEST(BpfTest, ProgRun) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+  }
+
+  struct bpf_insn prog[] = {
+      {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42},
+      {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+  };
+
+  union bpf_attr attr = {};
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insns = reinterpret_cast<uint64_t>(prog);
+  attr.insn_cnt = sizeof(prog) / sizeof(prog[0]);
+  attr.license = reinterpret_cast<uint64_t>("GPL");
+
+  int prog_fd = static_cast<int>(syscall(__NR_bpf, BPF_PROG_LOAD, &attr, sizeof(attr)));
+  ASSERT_GE(prog_fd, 0);
+
+  uint8_t data_in[128] = {0};
+  struct __sk_buff ctx_in = {};
+  uint8_t data_out[128] = {0};
+  struct __sk_buff ctx_out = {};
+
+  union bpf_attr run_attr = {};
+  run_attr.test.prog_fd = prog_fd;
+  run_attr.test.data_size_in = sizeof(data_in);
+  run_attr.test.data_in = reinterpret_cast<uint64_t>(data_in);
+  run_attr.test.ctx_size_in = sizeof(ctx_in);
+  run_attr.test.ctx_in = reinterpret_cast<uint64_t>(&ctx_in);
+  run_attr.test.data_size_out = sizeof(data_out);
+  run_attr.test.data_out = reinterpret_cast<uint64_t>(data_out);
+  run_attr.test.ctx_size_out = sizeof(ctx_out);
+  run_attr.test.ctx_out = reinterpret_cast<uint64_t>(&ctx_out);
+
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), 0l);
+  EXPECT_EQ(run_attr.test.retval, 42u);
+  EXPECT_EQ(run_attr.test.data_size_out, sizeof(data_in));
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that omitting ctx_in while providing ctx_out still populates ctx_out.
+  run_attr.test.ctx_size_in = 0;
+  run_attr.test.ctx_in = 0;
+  run_attr.test.ctx_size_out = sizeof(ctx_out);
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), 0l);
+  EXPECT_EQ(run_attr.test.retval, 42u);
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that an undersized ctx_out buffer returns ENOSPC and updates ctx_size_out.
+  run_attr.test.ctx_size_out = 64;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, ENOSPC);
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that an undersized data_out buffer returns ENOSPC and updates data_size_out.
+  run_attr.test.data_size_out = 64;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, ENOSPC);
+  EXPECT_EQ(run_attr.test.data_size_out, sizeof(data_in));
+
+  // Verify that mismatched pointer and size fields return EINVAL.
+  run_attr.test.ctx_in = reinterpret_cast<uint64_t>(&ctx_in);
+  run_attr.test.ctx_size_in = 0;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, EINVAL);
+
+  close(prog_fd);
+}
+
 int bpf(int cmd, union bpf_attr* attr) { return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr)); }
 
 void TestMapCreationFail(uint32_t type, uint32_t key_size, uint32_t value_size,

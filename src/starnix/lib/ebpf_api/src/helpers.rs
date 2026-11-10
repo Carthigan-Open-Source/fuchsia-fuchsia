@@ -816,6 +816,14 @@ pub trait SocketFilterProgramContext:
 }
 
 // Trait for `EbpfProgramContext` implementations that are used for
+// `BPF_PROG_TYPE_TRACEPOINT` programs.
+pub trait TracepointProgramContext: MapsProgramContext + CurrentTaskProgramContext {
+    fn get_helpers() -> HelperSet<Self> {
+        get_common_helpers().chain(get_current_task_helpers()).collect()
+    }
+}
+
+// Trait for `EbpfProgramContext` implementations that are used for
 // `BPF_PROG_TYPE_CGROUP_SKB` programs.
 pub trait CgroupSkbProgramContext:
     MapsProgramContext

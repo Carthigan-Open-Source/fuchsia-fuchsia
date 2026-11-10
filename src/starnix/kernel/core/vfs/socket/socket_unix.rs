@@ -1250,8 +1250,8 @@ pub fn resolve_unix_socket_address(
 // Packet buffer representation used for eBPF filters.
 #[repr(C)]
 #[derive(Default)]
-struct SkBuf {
-    sk_buff: __sk_buff,
+pub struct SkBuf {
+    pub sk_buff: __sk_buff,
 }
 
 impl Packet for &mut SkBuf {
@@ -1291,7 +1291,7 @@ impl SocketRef for &'_ mut SkBuf {
     }
 }
 
-struct UnixSocketEbpfContext {}
+pub struct UnixSocketEbpfContext {}
 impl BpfProgramContext for UnixSocketEbpfContext {
     type RunContext<'a> = EbpfRunContextImpl<'a>;
     type Packet<'a> = &'a mut SkBuf;
