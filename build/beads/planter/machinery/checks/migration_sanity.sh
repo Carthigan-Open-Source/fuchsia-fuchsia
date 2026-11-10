@@ -5697,29 +5697,91 @@ for pkg_dir in sorted(candidate_dirs):
             return cand_dups - kept
 
         if gn_info:
+            # Check whether any external BUILD.gn/.gni file (including ancestor BUILD.gn
+            # files using relative subpackage labels) depends on `//{pkg_d}:{target_n}`.
             def _gn_pkg_has_external_gn_callers(pkg_d, target_n):
                 try:
-                    hit_files = subprocess.check_output(
-                        ["git", "-C", workdir, "grep", "-Fl", f"//{pkg_d}", "--", "*.gn", "*.gni"],
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                    ).splitlines()
+                    hit_files = set(
+                        subprocess.check_output(
+                            [
+                                "git",
+                                "-C",
+                                workdir,
+                                "grep",
+                                "-Fl",
+                                f"//{pkg_d}",
+                                "--",
+                                "*.gn",
+                                "*.gni",
+                            ],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        ).splitlines()
+                    )
                 except Exception:
-                    hit_files = []
-                label_pats = [re.compile(r'"//' + re.escape(f"{pkg_d}:{target_n}") + r'(?:"|\()')]
-                if target_n == os.path.basename(pkg_d):
-                    label_pats.append(re.compile(r'"//' + re.escape(pkg_d) + r'(?:"|\()'))
-                for rel_f in hit_files:
+                    hit_files = set()
+                parts = pkg_d.split("/")
+                for i in range(1, len(parts)):
+                    anc_rel = "/".join(parts[:i]) + "/BUILD.gn"
+                    if os.path.isfile(os.path.join(workdir, anc_rel)):
+                        hit_files.add(anc_rel)
+                default_t = os.path.basename(pkg_d)
+                abs_pats = [
+                    re.compile(
+                        r'"//' + re.escape(f"{pkg_d}:{target_n}") + r'(?:"|\()'
+                    )
+                ]
+                if target_n == default_t:
+                    abs_pats.append(
+                        re.compile(r'"//' + re.escape(pkg_d) + r'(?:"|\()')
+                    )
+                vis_strip_re = re.compile(
+                    r"\bvisibility\s*\+?=\s*\[[^\]]*\]", re.DOTALL
+                )
+                for rel_f in sorted(hit_files):
                     rel_f = rel_f.strip()
-                    if not rel_f or rel_f == gn_rel or rel_f.startswith("bundles/assembly/bazel_inputs/"):
+                    if (
+                        not rel_f
+                        or rel_f == gn_rel
+                        or rel_f.startswith("bundles/assembly/bazel_inputs/")
+                        or os.path.basename(rel_f) == "visibility.gni"
+                    ):
                         continue
                     try:
-                        with open(os.path.join(workdir, rel_f), encoding="utf-8", errors="replace") as fh:
-                            content = "\n".join(line.split("#", 1)[0] for line in fh.read().splitlines())
+                        with open(
+                            os.path.join(workdir, rel_f),
+                            encoding="utf-8",
+                            errors="replace",
+                        ) as fh:
+                            no_comments = "\n".join(
+                                line.split("#", 1)[0]
+                                for line in fh.read().splitlines()
+                            )
+                            content = vis_strip_re.sub("", no_comments)
                     except OSError:
                         continue
-                    if any(p.search(content) for p in label_pats):
+                    if any(p.search(content) for p in abs_pats):
                         return True
+                    caller_pkg = os.path.dirname(rel_f).strip("/")
+                    if caller_pkg and pkg_d.startswith(caller_pkg + "/"):
+                        rel_sub = pkg_d[len(caller_pkg) + 1 :]
+                        rel_pats = [
+                            re.compile(
+                                r'"(?:\./)?'
+                                + re.escape(f"{rel_sub}:{target_n}")
+                                + r'(?:"|\()'
+                            )
+                        ]
+                        if target_n == default_t:
+                            rel_pats.append(
+                                re.compile(
+                                    r'"(?:\./)?'
+                                    + re.escape(rel_sub)
+                                    + r'(?:"|\()'
+                                )
+                            )
+                        if any(p.search(content) for p in rel_pats):
+                            return True
                 return False
 
             gn_pkg_TMPLS = ("fuchsia_package", "fuchsia_package_with_single_component", "fuchsia_component")
@@ -5754,6 +5816,39 @@ for pkg_dir in sorted(candidate_dirs):
                     and (gn_n in packaged_binaries or any(t["name"] == gn_n for t in bazel_targets))
                 )
             ]
+            # Check whether any post-sentinel target in BUILD.gn is still needed by a
+            # retained pre-sentinel target or an external GN caller once dup_gn_pkg_names
+            # are replaced with bazel_fuchsia_package() or deleted.
+            post_targets_have_gn_callers = False
+            if gn_info["has_sentinel"] and gn_info["post_targets"]:
+                for post_n in gn_info["post_targets"]:
+                    if _gn_pkg_has_external_gn_callers(pkg_dir, post_n):
+                        post_targets_have_gn_callers = True
+                        break
+                    post_ref_re = re.compile(
+                        r'"(?::|//'
+                        + re.escape(pkg_dir)
+                        + r":)"
+                        + re.escape(post_n)
+                        + r'(?:"|\()'
+                    )
+                    if any(
+                        pre_n not in dup_gn_pkg_names
+                        and pre_t
+                        not in (
+                            "bazel_fuchsia_package",
+                            "bazel_host_tool",
+                            "bazel_ffx_tool",
+                            "bazel_test_suite",
+                        )
+                        and post_ref_re.search(re.sub(r"#[^\n]*", "", pre_b))
+                        for pre_n, (pre_t, _, pre_b) in gn_info[
+                            "pre_targets"
+                        ].items()
+                    ):
+                        post_targets_have_gn_callers = True
+                        break
+
             for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
                 is_dup_pkg = gname in dup_gn_pkg_names
                 is_dup_bin = (
@@ -5778,10 +5873,20 @@ for pkg_dir in sorted(candidate_dirs):
                 )
                 if (is_dup_pkg or is_dup_bin) and not has_uncollected_dylib_fx_pkg:
                     if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_has_external_gn_callers(pkg_dir, gname):
+                        drop_sentinel_note = (
+                            f", delete the `## BAZEL2GN SENTINEL` section and generated targets "
+                            f"below it in '{gn_rel}' (nothing in GN uses them once "
+                            f"`bazel_fuchsia_package(\"{gname}\")` wraps the Bazel package), and "
+                            f"remove any `gn_output_name` or `# @bazel2gn:skip` from '{bazel_rel}'"
+                            if gn_info["has_sentinel"] and not post_targets_have_gn_callers
+                            else ""
+                        )
                         rem = (
                             f"Replace `{gtmpl}(\"{gname}\")` in '{gn_rel}' with "
-                            f"`bazel_fuchsia_package(\"{gname}\")` (`import(\"//build/bazel/bazel_fuchsia_package.gni\")`, "
-                            "setting `bazel_config = \"fuchsia_platform\"` and preserving `package_name` and `testonly`). "
+                            f"`bazel_fuchsia_package(\"{gname}\")` "
+                            "(`import(\"//build/bazel/bazel_fuchsia_package.gni\")`, "
+                            "setting `bazel_config = \"fuchsia_platform\"` and preserving "
+                            f"`package_name` and `testonly`){drop_sentinel_note}. "
                             "Do not edit `group(\"non_hermetic_deps\")` in 'build/BUILD.gn'."
                         )
                     elif not remaining_non_pkg and not gn_info["has_sentinel"]:
@@ -6040,18 +6145,25 @@ for pkg_dir in sorted(candidate_dirs):
             for f in findings
         ):
             return
-        if g_info and g_info["has_sentinel"] and not g_info["post_targets"]:
+        bridge_only_pre = bool(g_info) and all(
+            pt in ("bazel_fuchsia_package", "bazel_host_tool", "bazel_ffx_tool")
+            for pt, _, _ in g_info["pre_targets"].values()
+        )
+        if g_info and g_info["has_sentinel"] and (
+            not g_info["post_targets"] or bridge_only_pre
+        ):
             sentinel_ln = g_info.get("sentinel_line", 1)
             msg = (
                 f"'{g_rel}' has `## BAZEL2GN SENTINEL`, but none of the targets in "
-                f"'{b_rel}' are synced to GN below the sentinel."
+                f"'{b_rel}' need to be synced to GN below the sentinel."
             )
             rem = (
-                f"Remove `## BAZEL2GN SENTINEL` and "
-                f"`import(\"//build/tools/bazel2gn/bazel_migration.gni\")` from '{g_rel}', "
-                f"leaving only the hand-written GN/bridge targets in '{g_rel}' (or delete "
-                f"'{g_rel}' if no GN targets remain), and remove any `# @bazel2gn:skip` "
-                f"annotations from '{b_rel}'."
+                f"Remove `## BAZEL2GN SENTINEL`, "
+                f"`import(\"//build/tools/bazel2gn/bazel_migration.gni\")`, and any "
+                f"generated targets below the sentinel from '{g_rel}', leaving only the "
+                f"hand-written GN/bridge targets in '{g_rel}' (or delete '{g_rel}' if no "
+                f"GN targets remain), and remove any `# @bazel2gn:skip` annotations or "
+                f"`gn_output_name` attributes from '{b_rel}'."
             )
             _emit(
                 findings,

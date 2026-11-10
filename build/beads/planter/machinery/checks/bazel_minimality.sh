@@ -5108,14 +5108,17 @@ for rel_path, full_path in bazel_files:
     # host wildcard builds/tests skip incompatible targets cleanly and bazel2gn emits
     # `if (is_fuchsia)`.
     def check_fuchsia_only_rust_bin_and_test_attrs(tree_node, gn_text):
-        """Verify Fuchsia-only rustc_test targets set required constraints."""
+        """Verify Fuchsia-only binary and rustc_test targets set required constraints."""
         fuchsia_only_deps = {
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/fdio",
             "//sdk/rust/zx",
             "//src/lib/fdio/rust",
             "//src/lib/fuchsia",
             "//src/lib/fuchsia-component",
             "//src/lib/fuchsia-runtime",
             "//src/zircon/lib/zircon",
+            "//zircon/system/ulib/zx",
         }
         packaged_bins = set()
         host_wrapped_tests = set()
@@ -5172,7 +5175,14 @@ for rel_path, full_path in bazel_files:
                 continue
             c_node = stmt_n.value
             r_id = c_node.func.id
-            if r_id not in ("rustc_binary", "rust_binary", "rustc_test", "rust_test"):
+            if r_id not in (
+                "fx_cc_binary",
+                "cc_binary",
+                "rustc_binary",
+                "rust_binary",
+                "rustc_test",
+                "rust_test",
+            ):
                 continue
             seg = ast.get_source_segment(source, stmt_n) or ""
             if seg and re.sub(r"\s+", "", seg) in base_bazel_flat:
@@ -5215,6 +5225,36 @@ for rel_path, full_path in bazel_files:
                 continue
             eff_deps = own_deps | crate_deps.get(crate_ref, set())
             target_only_used = sorted(eff_deps & fuchsia_only_deps)
+            if r_id in ("fx_cc_binary", "cc_binary", "rustc_binary", "rust_binary"):
+                if (
+                    t_name in packaged_bins
+                    and target_only_used
+                    and not bool(tcw_vals & {"HOST_OS_CONSTRAINTS", "HOST_CONSTRAINTS"})
+                    and "@platforms//os:fuchsia" not in tcw_vals
+                    and "manual" not in tags_vals
+                ):
+                    dep_str = ", ".join(f"`{d}`" for d in target_only_used)
+                    msg = (
+                        f"Target '{t_name}' ({r_id}) in '{rel_path}' is a Fuchsia "
+                        f"device binary depending on Fuchsia-only libraries ({dep_str}) "
+                        "without `target_compatible_with = [\"@platforms//os:fuchsia\"]` "
+                        "or `tags = [\"manual\"]`."
+                    )
+                    rem = (
+                        "Add `target_compatible_with = [\"@platforms//os:fuchsia\"]` "
+                        f"to `{r_id}(name = \"{t_name}\")` in '{rel_path}' and re-run "
+                        f"`fx bazel2gn -d {pkg_dir}` if `{pkg_dir}/BUILD.gn` has a "
+                        "`## BAZEL2GN SENTINEL`."
+                    )
+                    _emit(
+                        findings,
+                        "missing_fuchsia_binary_constraints",
+                        "error",
+                        rel_path,
+                        getattr(c_node, "lineno", 1),
+                        msg,
+                        rem,
+                    )
             if r_id in ("rustc_test", "rust_test"):
                 if (
                     t_name in host_wrapped_tests
@@ -5843,6 +5883,19 @@ for rel_path, full_path in bazel_files:
             elif out_attr == "output_name" and rule_name in ("fx_cc_binary", "fx_cc_test_binary", "fx_cc_test"):
                 _emit(findings, "unsupported_cc_output_name_attribute", "error", rel_path, lineno, f"Target '{target_name}' ({rule_name}) specifies `output_name = \"{out_val}\"`, "
                         f"which is not a valid attribute on `{rule_name}`; use `gn_output_name = \"{out_val}\"` instead.", f"Replace `output_name = \"{out_val}\"` with `gn_output_name = \"{out_val}\"` on `{target_name}` in '{rel_path}' and re-run `fx bazel2gn`.")
+            elif out_attr == "gn_output_name" and package_eliminated_gn_or_sentinel(pkg_dir):
+                _emit(
+                    findings,
+                    "redundant_default_attribute",
+                    "error",
+                    rel_path,
+                    lineno,
+                    f"Target '{target_name}' ({rule_name}) specifies `gn_output_name = \"{out_val}\"`, "
+                    f"which is unused in Bazel and only affects `bazel2gn` output, while `{pkg_dir}/BUILD.gn` "
+                    "has no `## BAZEL2GN SENTINEL`.",
+                    f"Remove `gn_output_name = \"{out_val}\"` from `{target_name}` in '{rel_path}' "
+                    "(use `binary_name` on `fx_packaged_binary` when customizing the packaged binary path).",
+                )
 
         # 3c. Legacy host-tool macros (go_binary_host_tool, py_binary_host_tool) require
         #     caller package visibility on //build/bazel/versioning:is_api_level_PLATFORM.
