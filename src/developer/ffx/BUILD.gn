@@ -242,7 +242,6 @@ if (is_host) {
         "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/log:ffx_log_tool_test_data.bazel_input",
-        "//src/developer/ffx/plugins/repository:ffx_repository_tool_test_data.bazel_input",
       ]
     }
   } else {

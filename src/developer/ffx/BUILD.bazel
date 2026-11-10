@@ -12,7 +12,7 @@ package(default_applicable_licenses = ["//:license"])
 # lists in `config.gni`.
 # TODO(https://fxbug.dev/512659653): As remaining `ffx_plugin` targets migrate
 # to Bazel, replace
-# `//src/developer/ffx/plugins/{emulator,log,repository}:data/config.json` with
+# `//src/developer/ffx/plugins/{emulator,log}:data/config.json` with
 # `:<plugin>_config` subtargets.
 json_merge(
     name = "ffx-defaults.json",
@@ -23,7 +23,7 @@ json_merge(
         "//src/developer/ffx/plugins/emulator:data/config.json",
         "//src/developer/ffx/plugins/log:data/config.json",
         "//src/developer/ffx/plugins/product:data/config.json",
-        "//src/developer/ffx/plugins/repository:data/config.json",
+        "//src/developer/ffx/plugins/repository:ffx_repository_config",
         "//src/developer/ffx/plugins/test:ffx_test_config",
         "//src/developer/ffx/plugins/trace:ffx_trace_config",
     ],
