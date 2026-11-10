@@ -57,6 +57,7 @@ test_suite(
         "//src/lib/debug/test:backtrace-request-test-pkg",
         "//src/lib/digest/test:tests",
         "//src/lib/driver_symbols:driver-restricted-symbols-tests_test",
+        "//src/lib/elf-search/rust:tests",
         "//src/lib/error/clonable_error:clonable_error_tests",
         "//src/lib/fable:fable-lib-unit-tests",
         "//src/lib/fake-clock/named-timer:tests",
