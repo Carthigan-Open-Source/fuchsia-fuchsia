@@ -152,9 +152,8 @@ pub fn do_mmap(
     let rlimit_as = current_task
         .thread_group()
         .get_rlimit(starnix_uapi::resource_limits::Resource::AS) as usize;
-    let current_usage: usize = current_task.mm()?.get_total_usage();
-
-    if current_usage.saturating_add(length_aligned) > rlimit_as {
+    let mm = current_task.mm()?;
+    if rlimit_as != usize::MAX && mm.get_total_usage().saturating_add(length_aligned) > rlimit_as {
         return error!(ENOMEM);
     }
 
@@ -893,7 +892,8 @@ mod tests {
     use crate::mm::memory::MemoryObject;
     use crate::testing::*;
     use starnix_uapi::errors::EEXIST;
-    use starnix_uapi::{MREMAP_FIXED, MREMAP_MAYMOVE, PROT_READ};
+    use starnix_uapi::resource_limits::Resource;
+    use starnix_uapi::{MREMAP_FIXED, MREMAP_MAYMOVE, PROT_NONE, PROT_READ};
 
     #[::fuchsia::test]
     async fn test_mmap_with_colliding_hint() {
@@ -1622,6 +1622,59 @@ mod tests {
                 ),
                 error!(ESRCH)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_rlimit_as() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mmap_anonymous = |addr: UserAddress, length: usize, prot: u32, flags: u32| {
+                do_mmap(
+                    &current_task,
+                    addr,
+                    length,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS | flags,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+            };
+            let any_address = UserAddress::default();
+
+            // There is no limit by default.
+            assert_eq!(
+                current_task.thread_group().get_rlimit(Resource::AS),
+                uapi::RLIM_INFINITY as u64
+            );
+            assert!(mmap_anonymous(any_address, 64 * page_size, PROT_READ, 0).is_ok());
+
+            // Without a limit, mmap() doesn't lock the memory manager state to read the usage, so
+            // a call that fails after the RLIMIT_AS check doesn't lock it at all. When it did, this
+            // deadlocked (or tripped lockdep). `PROT_NONE` avoids the thread group lock that
+            // `PROT_READ` takes for `READ_IMPLIES_EXEC`.
+            {
+                let _state = current_task.mm().unwrap().state.write();
+                let unaligned_address = UserAddress::from((page_size + 1) as u64);
+                assert_eq!(
+                    mmap_anonymous(unaligned_address, page_size, PROT_NONE, MAP_FIXED),
+                    error!(EINVAL)
+                );
+            }
+
+            // With a limit, mappings that would make the address space exceed it fail.
+            let usage = current_task.mm().unwrap().get_total_usage();
+            current_task.thread_group().limits.lock().set(
+                Resource::AS,
+                uapi::rlimit {
+                    rlim_cur: (usage + 2 * page_size) as u64,
+                    rlim_max: uapi::RLIM_INFINITY as u64,
+                },
+            );
+            assert!(mmap_anonymous(any_address, page_size, PROT_READ, 0).is_ok());
+            assert_eq!(mmap_anonymous(any_address, 2 * page_size, PROT_READ, 0), error!(ENOMEM));
+            assert!(mmap_anonymous(any_address, page_size, PROT_READ, 0).is_ok());
         })
         .await;
     }
