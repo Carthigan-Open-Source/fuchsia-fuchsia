@@ -6,6 +6,7 @@
 
 #include <lib/async/cpp/irq.h>
 #include <lib/async/cpp/wait.h>
+#include <lib/async/receiver.h>
 #include <lib/async/sequence_id.h>
 #include <lib/async/task.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
@@ -4347,4 +4348,131 @@ TEST_F(DispatcherTest, ShutdownDriverWhileSuspendedCancelsSleepAndWakeQueues) {
 
   g_suspend_completion = nullptr;
   g_resume_requested = nullptr;
+}
+
+namespace {
+
+void VerifyWakeVectorExecutesBeforeNonWakeWaitOnResume(fdf_dispatcher_t* dispatcher,
+                                                       const void* fake_driver) {
+  async_dispatcher_t* async_dispatcher = fdf_dispatcher_get_async_dispatcher(dispatcher);
+  ASSERT_NOT_NULL(async_dispatcher);
+
+  zx::event wake_event;
+  ASSERT_OK(zx::event::create(0, &wake_event));
+  zx::event non_wake_event;
+  ASSERT_OK(zx::event::create(0, &non_wake_event));
+
+  ASSERT_OK(fdf_dispatcher_register_wake_vector(dispatcher, wake_event.get(), ZX_USER_SIGNAL_0));
+
+  struct ResumeRequester : public fdf_env_resume_requester_t {
+    libsync::Completion requested;
+  };
+  ResumeRequester requester{};
+  requester.handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
+    static_cast<ResumeRequester*>(r)->requested.Signal();
+    return ZX_OK;
+  };
+  fdf_env_register_resume_requester(fake_driver, &requester);
+  auto clear_requester =
+      fit::defer([fake_driver]() { fdf_env_register_resume_requester(fake_driver, nullptr); });
+
+  struct SuspendCompleter : public fdf_env_suspend_completer_t {
+    libsync::Completion completed;
+  };
+  SuspendCompleter completer{};
+  completer.handler = [](fdf_env_suspend_completer_t* c) {
+    static_cast<SuspendCompleter*>(c)->completed.Signal();
+  };
+  fdf_env_driver_suspend(fake_driver, &completer);
+  ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
+
+  fbl::Mutex order_lock;
+  std::vector<std::string_view> execution_order;
+  libsync::Completion wake_done;
+  libsync::Completion non_wake_done;
+
+  async::WaitOnce wake_wait(wake_event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(
+      wake_wait.Begin(async_dispatcher, [&](async_dispatcher_t* d, async::WaitOnce* w,
+                                            zx_status_t status, const zx_packet_signal_t* signal) {
+        ASSERT_OK(status);
+        {
+          fbl::AutoLock lock(&order_lock);
+          execution_order.push_back("wake");
+        }
+        wake_done.Signal();
+      }));
+
+  async::WaitOnce non_wake_wait(non_wake_event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(non_wake_wait.Begin(async_dispatcher,
+                                [&](async_dispatcher_t* d, async::WaitOnce* w, zx_status_t status,
+                                    const zx_packet_signal_t* signal) {
+                                  ASSERT_OK(status);
+                                  {
+                                    fbl::AutoLock lock(&order_lock);
+                                    execution_order.push_back("non_wake");
+                                  }
+                                  non_wake_done.Signal();
+                                }));
+
+  // Trigger the wake vector while suspended so its callback is queued in wake_queue_.
+  ASSERT_OK(wake_event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(requester.requested.Wait(zx::time::infinite()));
+
+  // Park the backing port loop thread so that a non-wake wait packet enters the kernel port ahead
+  // of the dispatch wakeup queued by fdf_env_driver_resume().
+  struct ParkReceiver : public async_receiver_t {
+    libsync::Completion entered;
+    libsync::Completion release;
+  };
+  ParkReceiver park_receiver{};
+  park_receiver.state = ASYNC_STATE_INIT;
+  park_receiver.handler = [](async_dispatcher_t* d, async_receiver_t* receiver, zx_status_t status,
+                             const zx_packet_user_t* data) {
+    auto* self = static_cast<ParkReceiver*>(receiver);
+    self->entered.Signal();
+    self->release.Wait();
+  };
+  ASSERT_OK(async_queue_packet(async_dispatcher, &park_receiver, nullptr));
+  ASSERT_OK(park_receiver.entered.Wait(zx::time::infinite()));
+
+  ASSERT_OK(non_wake_event.signal(0, ZX_USER_SIGNAL_0));
+  fdf_env_driver_resume(fake_driver);
+  park_receiver.release.Signal();
+
+  ASSERT_OK(wake_done.Wait(zx::time::infinite()));
+  ASSERT_OK(non_wake_done.Wait(zx::time::infinite()));
+
+  {
+    fbl::AutoLock lock(&order_lock);
+    ASSERT_EQ(execution_order.size(), 2u);
+    EXPECT_EQ(execution_order[0], "wake");
+    EXPECT_EQ(execution_order[1], "non_wake");
+  }
+
+  ASSERT_OK(fdf_dispatcher_unregister_wake_vector(dispatcher, wake_event.get(), ZX_USER_SIGNAL_0));
+}
+
+}  // namespace
+
+TEST_F(DispatcherTest, WakeVectorExecutesBeforeNonWakeWaitOnResumeAllowSyncCalls) {
+  const void* fake_driver = CreateFakeDriver();
+  fdf_dispatcher_t* dispatcher;
+  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, "",
+                                           fake_driver, &dispatcher));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyWakeVectorExecutesBeforeNonWakeWaitOnResume(dispatcher, fake_driver));
+}
+
+TEST_F(DispatcherTest, WakeVectorExecutesBeforeNonWakeWaitOnResumeNoThreadMigration) {
+  constexpr std::string_view kRole = "fuchsia.test.wake_order_no_sync";
+  ASSERT_OK(fdf_env_set_scheduler_role_opts(kRole.data(), kRole.size(),
+                                            FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+
+  const void* fake_driver = CreateFakeDriver();
+  fdf_dispatcher_t* dispatcher;
+  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_NO_THREAD_MIGRATION, __func__,
+                                           kRole, fake_driver, &dispatcher));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyWakeVectorExecutesBeforeNonWakeWaitOnResume(dispatcher, fake_driver));
 }
