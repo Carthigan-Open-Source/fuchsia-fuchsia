@@ -50,6 +50,7 @@ test_suite(
         "//tools/doc_checker:host_tests",
         "//tools/docsgen/tests:host_tests",
         "//tools/emulator:emulator_tests",
+        "//tools/fidl/fidlc/tests:host_tests",
         "//tools/fidl/fidlgen_rust/codegen:fidlgen_rust_lib_tests",
         "//tools/fidl/fidlgen_rust_next/examples/calculator:calculator_bin_host_test",
         "//tools/fidl/gidl-format:gidl_format_tests",
