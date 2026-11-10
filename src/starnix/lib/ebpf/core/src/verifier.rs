@@ -2842,7 +2842,7 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
     visited[context.pc] = true;
     verification_context.log_enabled = logger.is_enabled();
     verification_context.pending_log = None;
-    verification_context.pending_successors.clear();
+    verification_context.pending_successors = Vec::new();
     let inst = verification_context.code[context.pc];
     let visit_res = context.visit(verification_context, inst);
     if let Some((log_pc, opcode, log_ev)) =
@@ -2851,7 +2851,7 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
         logger.log_instruction(log_pc, opcode, log_ev);
     }
     if let Err(kind) = visit_res {
-        verification_context.pending_successors.clear();
+        verification_context.pending_successors = Vec::new();
         return error_and_log(logger, VerifierError { kind, pc: Some(context.pc) });
     }
 
@@ -2872,7 +2872,7 @@ fn verify_worklist_entry<L: CoreVerifierLogger>(
             }
             s_i += 1;
         }
-        verification_context.pending_successors.clear();
+        verification_context.pending_successors = Vec::new();
     } else if let Err(err) = terminate_context_chain(
         context,
         DataDependencies::default(),
@@ -3424,13 +3424,23 @@ impl Stack {
         }
         Ok(result)
     }
+
+    fn combine_slot_ordering(cur: Option<Ordering>, lhs: &Type, rhs: &Type) -> Option<Ordering> {
+        let Some(cur) = cur else {
+            return None;
+        };
+        let Some(ord) = lhs.partial_cmp(rhs) else {
+            return None;
+        };
+        associate_orderings(cur, ord)
+    }
 }
 
 /// Two types are ordered with `t1` > `t2` if a proof that a program in a state `t1` finish is also
 /// a proof that a program in a state `t2` finish.
 impl PartialOrd for Stack {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        let mut result = match ((self.mask & !other.mask) != 0, (!self.mask & other.mask) != 0) {
+        let result = match ((self.mask & !other.mask) != 0, (!self.mask & other.mask) != 0) {
             (true, true) => return None,
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
@@ -3441,34 +3451,28 @@ impl PartialOrd for Stack {
             return Some(result);
         }
         if self.mask == other.mask {
+            let mut opt_res = Some(result);
             let mut i = 0usize;
-            while i < self.data.len() {
-                let Some(ord) = self.data[i].partial_cmp(&other.data[i]) else {
-                    return None;
-                };
-                let Some(next_res) = associate_orderings(result, ord) else {
-                    return None;
-                };
-                result = next_res;
+            while i < self.data.len() && opt_res.is_some() {
+                opt_res = Self::combine_slot_ordering(opt_res, &self.data[i], &other.data[i]);
                 i += 1;
             }
-            return Some(result);
+            return opt_res;
         }
+        let mut opt_res = Some(result);
         let mut pos_self = 0usize;
         let mut pos_other = 0usize;
         let mut index = 0usize;
-        while index < 64 {
+        while index < 64 && opt_res.is_some() {
             let b = Self::bit(index);
             let in_self = (self.mask & b) != 0;
             let in_other = (other.mask & b) != 0;
             if in_self && in_other {
-                let Some(ord) = self.data[pos_self].partial_cmp(&other.data[pos_other]) else {
-                    return None;
-                };
-                let Some(next_res) = associate_orderings(result, ord) else {
-                    return None;
-                };
-                result = next_res;
+                opt_res = Self::combine_slot_ordering(
+                    opt_res,
+                    &self.data[pos_self],
+                    &other.data[pos_other],
+                );
             }
             if in_self {
                 pos_self += 1;
@@ -3478,7 +3482,7 @@ impl PartialOrd for Stack {
             }
             index += 1;
         }
-        Some(result)
+        opt_res
     }
 }
 
@@ -4375,14 +4379,14 @@ impl ComputationContext {
         cond_op: BranchCondOp,
     ) -> Result<Option<bool>, VerifierErrorKind> {
         let inner1 = match op1.inner(self) {
-            Ok(t) => t,
+            Ok(t) => t.clone(),
             Err(err) => return Err(err),
         };
         let inner2 = match op2.inner(self) {
-            Ok(t) => t,
+            Ok(t) => t.clone(),
             Err(err) => return Err(err),
         };
-        if let (Type::ScalarValue(data1), Type::ScalarValue(data2)) = (inner1, inner2) {
+        if let (Type::ScalarValue(data1), Type::ScalarValue(data2)) = (&inner1, &inner2) {
             return match cond_op.eval(*data1, *data2) {
                 Ok(v) => Ok(v),
                 Err(()) => Err(VerifierErrorKind::InvalidComparison),
@@ -4418,27 +4422,27 @@ impl ComputationContext {
                 Type::PtrToMemory { id: id1, offset: x, buffer_size: b1, .. },
                 Type::PtrToMemory { id: id2, offset: y, buffer_size: b2, .. },
             ) if id1 == id2 => {
-                let in_bounds = x.max() <= *b1 && y.max() <= *b2;
-                Self::eval_same_region_ptr(jump_type, cond_op, *x, *y, in_bounds)
+                let in_bounds = x.max() <= b1 && y.max() <= b2;
+                Self::eval_same_region_ptr(jump_type, cond_op, x, y, in_bounds)
             }
             (
                 JumpWidth::W64,
                 Type::PtrToStruct { id: id1, offset: x, .. },
                 Type::PtrToStruct { id: id2, offset: y, .. },
             ) if id1 == id2 => {
-                Self::eval_same_region_ptr(jump_type, cond_op, *x, *y, x.is_zero() && y.is_zero())
+                Self::eval_same_region_ptr(jump_type, cond_op, x, y, x.is_zero() && y.is_zero())
             }
             (
                 JumpWidth::W64,
                 Type::PtrToArray { id: id1, offset: x },
                 Type::PtrToArray { id: id2, offset: y },
             ) if id1 == id2 => {
-                let bound = self.array_bounds.get_or_zero(id1);
+                let bound = self.array_bounds.get_or_zero(&id1);
                 Self::eval_same_region_ptr(
                     jump_type,
                     cond_op,
-                    *x,
-                    *y,
+                    x,
+                    y,
                     x.max() <= bound && y.max() <= bound,
                 )
             }
@@ -4565,6 +4569,21 @@ impl ComputationContext {
             verification_context.push_successor(constrained);
         }
         Ok(())
+    }
+
+    fn match_call_arg(
+        &self,
+        context: &VerificationContext,
+        param_type: &Type,
+        arg_index: usize,
+        next: &mut Self,
+    ) -> Result<(), VerifierErrorKind> {
+        let reg = (arg_index + 1) as u8;
+        let arg_val = match self.reg(reg) {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        arg_val.match_parameter_type(context, self, param_type, arg_index, next)
     }
 }
 
@@ -4752,6 +4771,47 @@ impl DataDependencies {
 struct DependencyTracker {
     context: ComputationContext,
     deps: DataDependencies,
+}
+
+impl DependencyTracker {
+    fn track_call_arg(&mut self, arg_index: usize, arg: &Type) -> Result<(), VerifierErrorKind> {
+        let reg = match self.context.reg((arg_index + 1) as Register) {
+            Ok(r) => r,
+            Err(err) => return Err(err),
+        };
+        let reg_inner = match reg.inner(&self.context) {
+            Ok(i) => i,
+            Err(err) => return Err(err),
+        };
+        let Type::PtrToStack { offset } = *reg_inner else {
+            return Ok(());
+        };
+        let maybe_input_size = match arg.stack_input_size(&self.context) {
+            Ok(sz) => sz,
+            Err(err) => return Err(err),
+        };
+        let Some(input_size) = maybe_input_size else {
+            return Ok(());
+        };
+        if input_size == 0 {
+            return Ok(());
+        }
+        match offset.check_valid_offset() {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+        let end = offset.add_u64(input_size);
+        if input_size > (BPF_STACK_SIZE as u64) || !end.is_within_stack() {
+            return Err(VerifierErrorKind::StackAccessOutOfBounds);
+        }
+        let start_idx = offset.array_index();
+        let end_idx = end.array_index();
+        self.deps.add_stack_range(start_idx, end_idx);
+        if end.sub_index() != 0 {
+            self.deps.add_stack(end_idx);
+        }
+        Ok(())
+    }
 }
 
 impl BpfVisitor<VerificationContext> for DependencyTracker {
@@ -5008,42 +5068,20 @@ impl BpfVisitor<VerificationContext> for DependencyTracker {
         }
         // A helper reads the stack region each stack-input parameter argument
         // points at, so those stack slots are data dependencies, like load/store.
+        let mut loop_err: Option<VerifierErrorKind> = None;
         let mut arg_index = 0usize;
-        while arg_index < num_args {
-            let arg = &signature.args[arg_index];
-            let reg = match self.context.reg((arg_index + 1) as Register) {
-                Ok(r) => r,
-                Err(err) => return Err(err),
-            };
-            let reg_inner = match reg.inner(&self.context) {
-                Ok(i) => i,
-                Err(err) => return Err(err),
-            };
-            if let Type::PtrToStack { offset } = *reg_inner {
-                let maybe_input_size = match arg.stack_input_size(&self.context) {
-                    Ok(sz) => sz,
-                    Err(err) => return Err(err),
-                };
-                if let Some(input_size) = maybe_input_size {
-                    if input_size > 0 {
-                        match offset.check_valid_offset() {
-                            Ok(()) => {}
-                            Err(err) => return Err(err),
-                        }
-                        let end = offset.add_u64(input_size);
-                        if input_size > (BPF_STACK_SIZE as u64) || !end.is_within_stack() {
-                            return Err(VerifierErrorKind::StackAccessOutOfBounds);
-                        }
-                        let start_idx = offset.array_index();
-                        let end_idx = end.array_index();
-                        self.deps.add_stack_range(start_idx, end_idx);
-                        if end.sub_index() != 0 {
-                            self.deps.add_stack(end_idx);
-                        }
-                    }
+        while arg_index < num_args && loop_err.is_none() {
+            match self.track_call_arg(arg_index, &signature.args[arg_index]) {
+                Ok(()) => {
+                    arg_index += 1;
+                }
+                Err(err) => {
+                    loop_err = Some(err);
                 }
             }
-            arg_index += 1;
+        }
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         // 0 is overwritten and 1 to 5 are scratch registers
         self.deps.registers &= !0b0011_1111;
@@ -6439,24 +6477,20 @@ impl BpfVisitor<VerificationContext> for ComputationContext {
             Ok(n) => n,
             Err(err) => return Err(err),
         };
+        let mut loop_err: Option<VerifierErrorKind> = None;
         let mut arg_index = 0usize;
-        while arg_index < signature.args.len() {
-            let reg = (arg_index + 1) as u8;
-            let arg_val = match self.reg(reg) {
-                Ok(v) => v,
-                Err(err) => return Err(err),
-            };
-            match arg_val.match_parameter_type(
-                context,
-                self,
-                &signature.args[arg_index],
-                arg_index,
-                &mut next,
-            ) {
-                Ok(()) => {}
-                Err(err) => return Err(err),
+        while arg_index < signature.args.len() && loop_err.is_none() {
+            match self.match_call_arg(context, &signature.args[arg_index], arg_index, &mut next) {
+                Ok(()) => {
+                    arg_index += 1;
+                }
+                Err(err) => {
+                    loop_err = Some(err);
+                }
             }
-            arg_index += 1;
+        }
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         let return_value = signature.return_value.clone();
         let invalidate_array_bounds = signature.invalidate_array_bounds;
