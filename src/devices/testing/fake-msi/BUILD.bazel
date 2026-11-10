@@ -22,6 +22,7 @@ cc_static_library_zx(
     includes = ["include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//src/devices/board/lib/acpi:__pkg__",
         "//src/devices/pci/drivers/pci/test:__pkg__",
         "//src/devices/pci/drivers/pciroot-banjo-adapter:__pkg__",
         "//src/devices/pci/lib/pci:__pkg__",

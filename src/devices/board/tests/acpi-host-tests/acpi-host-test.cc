@@ -104,7 +104,7 @@ TEST_F(AcpiHostTest, DeviceIsChildOfScopeTest) {
 }
 }  // namespace acpi_host_test
 
-zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
+zx_status_t pci_init(zx_device_t* parent, async_dispatcher_t* dispatcher, ACPI_HANDLE object,
                      acpi::UniquePtr<ACPI_DEVICE_INFO> info, acpi::Manager* acpi,
                      std::vector<ACPI_PCI_ID> acpi_bdfs) {
   return ZX_OK;

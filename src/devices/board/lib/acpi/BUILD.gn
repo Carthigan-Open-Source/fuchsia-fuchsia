@@ -16,7 +16,6 @@ group("tests") {
 }
 
 shared_public_deps = [
-  "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
   "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
   "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
   "//src/devices/bind/fuchsia:fuchsia_cpp",
@@ -52,11 +51,11 @@ shared_deps = [
 ]
 
 shared_fuchsia_deps = [
-  "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
   "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
   "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
   "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
   "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+  "//sdk/lib/driver/outgoing/cpp",
   "//src/devices/lib/acpi",
   "//src/devices/pci/lib/cpp:headers",
   "//src/devices/pci/lib/pci",
@@ -155,6 +154,8 @@ test("acpi-test") {
     "manager.cc",
     "pci-root-windows-test.cc",
     "pci-root-windows.cc",
+    "pciroot-test.cc",
+    "pciroot.cc",
     "power-resource-test.cc",
     "power-resource.cc",
     "resources.cc",
@@ -168,6 +169,9 @@ test("acpi-test") {
          [
            "test:mock-acpi",
            "//sdk/lib/async-loop-testing/cpp",
+           "//sdk/lib/component/incoming/cpp",
+           "//sdk/lib/driver/incoming/cpp",
+           "//src/devices/testing/fake-msi",
            "//src/devices/testing/fake-resource",
            "//src/devices/testing/mock-ddk",
            "//zircon/system/ulib/zxtest",

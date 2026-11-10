@@ -5,18 +5,19 @@
 #ifndef SRC_DEVICES_BOARD_LIB_ACPI_PCI_INTERNAL_H_
 #define SRC_DEVICES_BOARD_LIB_ACPI_PCI_INTERNAL_H_
 
+#include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.pci/cpp/wire.h>
-#include <fuchsia/hardware/pciroot/cpp/banjo.h>
+#include <lib/async/dispatcher.h>
 #include <lib/ddk/device.h>
-#include <lib/ddk/driver.h>
+#include <lib/driver/outgoing/cpp/outgoing_directory.h>
+#include <lib/fdf/dispatcher.h>
 #include <lib/zx/interrupt.h>
+#include <lib/zx/iommu.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/vmo.h>
-#include <stdint.h>
-#include <zircon/compiler.h>
-#include <zircon/errors.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -28,7 +29,6 @@
 
 #include "src/devices/board/lib/acpi/acpi.h"
 #include "src/devices/board/lib/acpi/pci-root-windows.h"
-#include "src/devices/board/lib/acpi/pci.h"
 
 // A structure derived from ACPI _PRTs that represents a zx::interrupt to create and
 // provide to the PCI bus driver.
@@ -37,17 +37,13 @@ struct acpi_legacy_irq {
   uint32_t options;  // Configuration for zx_interrupt_create
 };
 
-namespace iommu {
-class IommuManagerInterface;
-}  // namespace iommu
-
 namespace acpi {
 
 // Everything a PCI root learns about itself from ACPI. The handles it holds are owned here and
 // stay valid for the life of the root.
 struct PciRootInfo {
   char name[ACPI_NAMESEG_SIZE + 1] = {};
-  iommu::IommuManagerInterface* iommu = nullptr;
+  zx::iommu iommu;
   uint8_t start_bus_num = 0;
   uint8_t end_bus_num = 0;
   uint16_t segment_group = 0;
@@ -66,51 +62,56 @@ struct PciRootInfo {
 
 }  // namespace acpi
 
-class AcpiPciroot;
-using AcpiPcirootType = ddk::Device<AcpiPciroot, ddk::GetProtocolable>;
-class AcpiPciroot : ddk::PcirootProtocol<AcpiPciroot>, public AcpiPcirootType {
+// Serves fuchsia.hardware.pci.root for a single ACPI PCI root. Config is served only on segment 0
+// when the root has no ECAM, since legacy PIO cannot address other segments.
+class AcpiPciRoot;
+using AcpiPciRootType = ddk::Device<AcpiPciRoot>;
+class AcpiPciRoot : public AcpiPciRootType,
+                    public fidl::WireServer<fuchsia_hardware_pci_root::Root>,
+                    public fdf::WireServer<fuchsia_hardware_pci_root::Config> {
  public:
-  static zx_status_t Create(acpi::PciRootInfo info, zx_device_t* parent, const char* name);
-  zx_status_t PcirootGetBti(uint32_t bdf, uint32_t index, zx::bti* bti);
-  zx_status_t PcirootGetPciPlatformInfo(pci_platform_info_t* info);
-  bool PcirootDriverShouldProxyConfig();
-  zx_status_t PcirootReadConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t* value);
-  zx_status_t PcirootReadConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t* value);
-  zx_status_t PcirootReadConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t* value);
-  zx_status_t PcirootWriteConfig8(const pci_bdf_t* address, uint16_t offset, uint8_t value);
-  zx_status_t PcirootWriteConfig16(const pci_bdf_t* address, uint16_t offset, uint16_t value);
-  zx_status_t PcirootWriteConfig32(const pci_bdf_t* address, uint16_t offset, uint32_t value);
-  zx_status_t PcirootAllocateMsi(uint32_t msi_count, bool can_target_64bit, zx::msi* allocation,
-                                 msi_allocation_info_t* out_info);
-  zx_status_t PcirootGetMsiHandle(zx::msi allocation, uint32_t options, uint16_t msi_id,
-                                  zx::vmo cfg_vmo, uint64_t cfg_offset,
-                                  zx::interrupt* out_interrupt);
-  zx_status_t PcirootGetAddressSpace(zx_paddr_t in_base, size_t size, pci_address_space_t type,
-                                     bool low, uint64_t* out_base, zx::resource* out_resource,
-                                     zx::eventpair* out_token);
+  // Publishes the root under |parent|, serving its protocols on |dispatcher|.
+  static zx_status_t Create(acpi::PciRootInfo info, zx_device_t* parent,
+                            async_dispatcher_t* dispatcher);
+
+  // fuchsia.hardware.pci.root/Root
+  void GetBti(GetBtiRequestView request, GetBtiCompleter::Sync& completer) override;
+  void GetPlatformInfo(GetPlatformInfoCompleter::Sync& completer) override;
+  void GetCam(GetCamCompleter::Sync& completer) override;
+  void GetLegacyInterrupt(GetLegacyInterruptRequestView request,
+                          GetLegacyInterruptCompleter::Sync& completer) override;
+  void GetAddressSpace(GetAddressSpaceRequestView request,
+                       GetAddressSpaceCompleter::Sync& completer) override;
+  void AllocateMsi(AllocateMsiRequestView request, AllocateMsiCompleter::Sync& completer) override;
+  void GetMsiHandle(GetMsiHandleRequestView request,
+                    GetMsiHandleCompleter::Sync& completer) override;
+
+  // fuchsia.hardware.pci.root/Config
+  void Read8(Read8RequestView request, fdf::Arena& arena, Read8Completer::Sync& completer) override;
+  void Read16(Read16RequestView request, fdf::Arena& arena,
+              Read16Completer::Sync& completer) override;
+  void Read32(Read32RequestView request, fdf::Arena& arena,
+              Read32Completer::Sync& completer) override;
+  void Write8(Write8RequestView request, fdf::Arena& arena,
+              Write8Completer::Sync& completer) override;
+  void Write16(Write16RequestView request, fdf::Arena& arena,
+               Write16Completer::Sync& completer) override;
+  void Write32(Write32RequestView request, fdf::Arena& arena,
+               Write32Completer::Sync& completer) override;
 
   void DdkRelease() { delete this; }
-  zx_status_t DdkGetProtocol(uint32_t proto_id, void* out) {
-    if (proto_id != ZX_PROTOCOL_PCIROOT) {
-      return ZX_ERR_NOT_SUPPORTED;
-    }
-
-    auto* proto = static_cast<ddk::AnyProtocol*>(out);
-    proto->ops = &pciroot_protocol_ops_;
-    proto->ctx = this;
-    return ZX_OK;
-  }
 
  private:
-  AcpiPciroot(acpi::PciRootInfo info, zx_device_t* parent);
-  virtual ~AcpiPciroot() = default;
+  AcpiPciRoot(acpi::PciRootInfo info, zx_device_t* parent, fdf_dispatcher_t* dispatcher)
+      : AcpiPciRootType(parent), info_(std::move(info)), outgoing_(dispatcher) {}
+
+  bool serves_config() const { return !info_.ecam.has_value() && info_.segment_group == 0; }
 
   acpi::PciRootInfo info_;
-  // Banjo copies of |info_| for PcirootGetPciPlatformInfo, which hands out pointers into them.
-  // Interrupt and VMO handles in them are borrowed from |info_|.
-  std::vector<pci_legacy_irq_t> banjo_legacy_irqs_;
-  std::vector<pci_irq_routing_entry_t> banjo_routing_;
-  std::vector<pci_bdf_t> banjo_acpi_bdfs_;
+  fidl::ServerBindingGroup<fuchsia_hardware_pci_root::Root> root_bindings_;
+  fdf::ServerBindingGroup<fuchsia_hardware_pci_root::Config> config_bindings_;
+  // Declared last so it is torn down first, as it dispatches connections to the bindings above.
+  fdf::OutgoingDirectory outgoing_;
 };
 
 namespace acpi {

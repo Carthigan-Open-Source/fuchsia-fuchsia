@@ -4,16 +4,17 @@
 //
 #include "pci.h"
 
-#include <fuchsia/hardware/pciroot/c/banjo.h>
 #include <inttypes.h>
 #include <lib/ddk/debug.h>
+#include <lib/ddk/driver.h>
 #include <lib/pci/constants.h>
-#include <lib/pci/pio.h>
+#include <lib/zx/iommu.h>
 #include <lib/zx/resource.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 #include <zircon/status.h>
+#include <zircon/syscalls/iommu.h>
 #include <zircon/syscalls/resource.h>
 #include <zircon/types.h>
 
@@ -31,7 +32,6 @@
 #include "src/devices/board/lib/acpi/manager.h"
 #include "src/devices/board/lib/acpi/pci-internal.h"
 #include "src/devices/board/lib/acpi/resources.h"
-#include "third_party/acpica/src/source/include/actypes.h"
 
 struct ResourceContext {
   acpi::PciRootWindows* windows;
@@ -354,9 +354,15 @@ static zx::result<acpi::PciRootInfo> discover_pci_root(
   // If we find _BBN / _SEG we will use those, but if we don't we can fall
   // back on having an ecam from mcfg allocations.
   acpi::PciRootInfo info{};
-  info.iommu = manager->iommu_manager();
   // ACPI names are stored as 4 bytes in a u32
   memcpy(info.name, &device_info->Name, ACPI_NAMESEG_SIZE);
+  zx_iommu_desc_stub_t stub{};
+  if (zx_status_t status = zx::iommu::create(*zx::unowned_resource(get_iommu_resource(parent)),
+                                             ZX_IOMMU_TYPE_STUB, &stub, sizeof(stub), &info.iommu);
+      status != ZX_OK) {
+    zxlogf(WARNING, "Couldn't create stub IOMMU for %s: %s", info.name,
+           zx_status_get_string(status));
+  }
 
   info.acpi_bdfs.reserve(acpi_bdfs.size());
   for (const ACPI_PCI_ID& bdf : acpi_bdfs) {
@@ -389,7 +395,7 @@ static zx::result<acpi::PciRootInfo> discover_pci_root(
   return zx::ok(std::move(info));
 }
 
-zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
+zx_status_t pci_init(zx_device_t* parent, async_dispatcher_t* dispatcher, ACPI_HANDLE object,
                      acpi::UniquePtr<ACPI_DEVICE_INFO> info, acpi::Manager* manager,
                      std::vector<ACPI_PCI_ID> acpi_bdfs) {
   zx::result root_info =
@@ -402,7 +408,7 @@ zx_status_t pci_init(zx_device_t* parent, ACPI_HANDLE object,
   char name[ZX_DEVICE_NAME_MAX] = {0};
   memcpy(name, root_info->name, sizeof(root_info->name));
 
-  zx_status_t status = AcpiPciroot::Create(std::move(*root_info), parent, name);
+  zx_status_t status = AcpiPciRoot::Create(std::move(*root_info), parent, dispatcher);
   if (status != ZX_OK) {
     zxlogf(ERROR, "failed to add pciroot device for '%s': %d", name, status);
   } else {
