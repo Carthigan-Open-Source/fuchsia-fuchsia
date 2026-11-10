@@ -4344,9 +4344,8 @@ impl ComputationContext {
                     Ok(None)
                 }
             }
-            JumpType::LooseComparaison | JumpType::StrictComparaison | JumpType::Unknown => {
-                Ok(None)
-            }
+            JumpType::LooseComparaison | JumpType::StrictComparaison => Ok(None),
+            JumpType::Unknown => Err(()),
         }
     }
 
@@ -4366,8 +4365,16 @@ impl ComputationContext {
             Ok(t) => t,
             Err(err) => return Err(err),
         };
+        if let (Type::ScalarValue(data1), Type::ScalarValue(data2)) = (inner1, inner2) {
+            return match cond_op.eval(*data1, *data2) {
+                Ok(v) => Ok(v),
+                Err(()) => Err(VerifierErrorKind::InvalidComparison),
+            };
+        }
+        if matches!(jump_type, JumpType::Unknown) {
+            return Err(VerifierErrorKind::InvalidComparison);
+        }
         let res = match (jump_width, inner1, inner2) {
-            (_, Type::ScalarValue(data1), Type::ScalarValue(data2)) => cond_op.eval(*data1, *data2),
             (JumpWidth::W64, Type::ScalarValue(data), Type::NullOr { .. }) if data.is_zero() => {
                 Ok(None)
             }
@@ -4418,16 +4425,16 @@ impl ComputationContext {
                     x.max() <= bound && y.max() <= bound,
                 )
             }
-            (JumpWidth::W64, Type::PtrToArray { id: id1, .. }, Type::PtrToEndArray { id: id2 })
-                if id1 == id2 =>
-            {
-                Ok(None)
-            }
-            (JumpWidth::W64, Type::PtrToEndArray { id: id1 }, Type::PtrToArray { id: id2, .. })
-                if id1 == id2 =>
-            {
-                Ok(None)
-            }
+            (
+                JumpWidth::W64,
+                Type::PtrToArray { id: id1, offset: x },
+                Type::PtrToEndArray { id: id2 },
+            ) if id1 == id2 && x.is_fully_initialized() => Ok(None),
+            (
+                JumpWidth::W64,
+                Type::PtrToEndArray { id: id1 },
+                Type::PtrToArray { id: id2, offset: y },
+            ) if id1 == id2 && y.is_fully_initialized() => Ok(None),
             _ => Err(()),
         };
         match res {
