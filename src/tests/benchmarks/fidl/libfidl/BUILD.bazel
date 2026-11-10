@@ -64,7 +64,6 @@ fx_component(
 
 fx_package(
     name = "fidl_microbenchmarks_libfidl",
-    package_name = "fidl_microbenchmarks_libfidl",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

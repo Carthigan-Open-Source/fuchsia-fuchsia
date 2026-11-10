@@ -23,6 +23,8 @@ set -euo pipefail
 #        inline unit tests are not enabled)
 #      * output_name = "<x>" or out = "<x>" when identical to target name (and
 #        unsupported output_name on go_binary / go_binary_host_tool)
+#      * package_name = "<x>" on fx_package, fx_unittest_package, or
+#        fx_bootfs_files_package when identical to target name
 #      * unsupported manifest attributes (`component_name`, `manifest`, `includes`,
 #        `restricted_features`) passed to `fx_component` or `fx_test_component`
 #        instead of `fx_component_manifest`
@@ -5896,6 +5898,19 @@ for rel_path, full_path in bazel_files:
                     f"Remove `gn_output_name = \"{out_val}\"` from `{target_name}` in '{rel_path}' "
                     "(use `binary_name` on `fx_packaged_binary` when customizing the packaged binary path).",
                 )
+
+        # Redundant package_name matching name on Fuchsia package macros.
+        if (
+            rule_name in ("fx_package", "fx_unittest_package", "fx_bootfs_files_package")
+            and "package_name" in kw_map
+            and target_name
+        ):
+            pkg_name, lineno = kw_map["package_name"]
+            if pkg_name == target_name and not is_preexisting_target_attr(
+                rule_name, target_name, f'package_name="{pkg_name}"'
+            ):
+                _emit(findings, "redundant_default_attribute", "error", rel_path, lineno, f"Target '{target_name}' ({rule_name}) specifies redundant `package_name = \"{pkg_name}\"`, "
+                        "which is already the default derived from `name`.", "Remove `package_name` from BUILD.bazel and re-run `fx bazel2gn` if dual-building.")
 
         # 3c. Legacy host-tool macros (go_binary_host_tool, py_binary_host_tool) require
         #     caller package visibility on //build/bazel/versioning:is_api_level_PLATFORM.

@@ -132,7 +132,6 @@ fx_component(
 
 fx_package(
     name = "fake_factory_store_providers",
-    package_name = "fake_factory_store_providers",
     components = [
         ":fake_alpha_comp",
         ":fake_cast_comp",

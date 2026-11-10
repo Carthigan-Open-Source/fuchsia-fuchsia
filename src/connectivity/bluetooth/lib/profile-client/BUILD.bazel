@@ -77,6 +77,5 @@ rustc_library(
 
 fx_unittest_package(
     name = "profile-client-tests",
-    package_name = "profile-client-tests",
     unit_tests = [":profile-client_test"],
 )

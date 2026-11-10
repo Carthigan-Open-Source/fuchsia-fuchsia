@@ -270,7 +270,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 ### 6. Tests
 - **Default unit test packaging**: Use `fx_unittest_package`
   (`//build/bazel/rules/testing:fx_unittest_package.bzl`) or `fx_unittest_component` when no custom
-  `.cml` is needed (put GN `expect_includes` deps in the test binary's `aspect_hints`).
+  `.cml` is needed (put GN `expect_includes` deps in the test binary's `aspect_hints`). On
+  `fx_unittest_package`, `fx_package`, and `fx_bootfs_files_package`, omit `package_name` when it
+  matches `name`.
 - **C++ test binaries**: Migrate GN `test("<name>")` and `cc_test_executable("<name>")` to
   `fx_cc_test_binary` (never `fx_cc_binary(testonly = True)`; set `disable_lto = False` only if GN
   set `disable_lto = false`). For a GN `test()` built on host (`:<name>($host_toolchain)` in a GN

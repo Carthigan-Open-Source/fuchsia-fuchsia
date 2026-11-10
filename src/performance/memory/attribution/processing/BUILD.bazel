@@ -69,6 +69,5 @@ rustc_test(
 
 fx_unittest_package(
     name = "attribution-processing-tests",
-    package_name = "attribution-processing-tests",
     unit_tests = [":processing_test"],
 )

@@ -60,7 +60,6 @@ fx_component(
 
 fx_package(
     name = "hello_starnix",
-    package_name = "hello_starnix",
     components = [":component"],
 )
 

@@ -81,7 +81,6 @@ fx_component(
 
 fx_package(
     name = "fake-suspend-pkg",
-    package_name = "fake-suspend-pkg",
     components = [":fake-suspend"],
     visibility = ["//bundles/assembly:__subpackages__"],
 )

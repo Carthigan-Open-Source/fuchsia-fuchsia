@@ -36,6 +36,5 @@ rustc_test(
 
 fx_unittest_package(
     name = "char_set_tests",
-    package_name = "char_set_tests",
     unit_tests = [":char_set_test"],
 )

@@ -113,7 +113,6 @@ fx_test_component(
 
 fx_package(
     name = "developer-console-integration-test",
-    package_name = "developer-console-integration-test",
     components = [
         ":developer-console-test-support",
         "//src/bringup/bin/ptysvc:component",

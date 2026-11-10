@@ -175,7 +175,6 @@ fx_component(
 
 fx_package(
     name = "wlanix",
-    package_name = "wlanix",
     components = [":component"],
     visibility = ["//bundles/assembly:__subpackages__"],
 )

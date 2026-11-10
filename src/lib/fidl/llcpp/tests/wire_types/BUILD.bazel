@@ -82,7 +82,6 @@ fx_test_component(
 
 fx_package(
     name = "fidl_llcpp_wire_type_api_tests",
-    package_name = "fidl_llcpp_wire_type_api_tests",
     testonly = True,
     test_components = [":fidl_llcpp_wire_type_api_tests_component"],
 )

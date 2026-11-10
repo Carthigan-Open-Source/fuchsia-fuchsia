@@ -94,7 +94,6 @@ host_rustc_test(
 
 fx_unittest_package(
     name = "heapdump-snapshot-tests",
-    package_name = "heapdump-snapshot-tests",
     unit_tests = [":heapdump_snapshot_test"],
     visibility = ["//src/performance/memory:__pkg__"],
 )

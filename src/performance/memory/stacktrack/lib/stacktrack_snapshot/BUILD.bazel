@@ -82,7 +82,6 @@ host_rustc_test(
 
 fx_unittest_package(
     name = "stacktrack-snapshot-tests",
-    package_name = "stacktrack-snapshot-tests",
     unit_tests = [":stacktrack_snapshot_test"],
     visibility = ["//src/performance/memory:__pkg__"],
 )

@@ -45,6 +45,5 @@ fx_packaged_binary(
 
 fx_package(
     name = "factoryctl",
-    package_name = "factoryctl",
     resources = [":factoryctl_packaged_bin"],
 )

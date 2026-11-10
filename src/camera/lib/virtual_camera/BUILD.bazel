@@ -92,7 +92,6 @@ fx_test_component(
 
 fx_package(
     name = "virtual_camera_unittest",
-    package_name = "virtual_camera_unittest",
     test_components = [":virtual_camera_unittest_component"],
 )
 

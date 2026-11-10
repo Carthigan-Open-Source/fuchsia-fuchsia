@@ -218,7 +218,6 @@ resource(
 # allowed_in = ["eng"], so assembly keeps it out of production builds.
 fx_package(
     name = "disable-executability-restrictions",
-    package_name = "disable-executability-restrictions",
     resources = [":disable-executability-restrictions-resource"],
     visibility = ["//bundles/assembly:__subpackages__"],
 )

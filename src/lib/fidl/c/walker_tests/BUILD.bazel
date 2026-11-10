@@ -155,7 +155,6 @@ fx_test_component(
 
 fx_package(
     name = "fidl-handle-closing-tests",
-    package_name = "fidl-handle-closing-tests",
     testonly = True,
     test_components = [":fidl-handle-closing-tests-component"],
     visibility = ["//src/lib/fidl/c:__pkg__"],

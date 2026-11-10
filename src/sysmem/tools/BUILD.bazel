@@ -89,7 +89,6 @@ fx_test_component(
 
 fx_package(
     name = "sysmem-memory-pressure-test",
-    package_name = "sysmem-memory-pressure-test",
     testonly = True,
     test_components = [":memory-pressure-test-component"],
 )

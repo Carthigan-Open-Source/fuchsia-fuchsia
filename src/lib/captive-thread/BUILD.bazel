@@ -82,7 +82,6 @@ fx_cc_binary(
 
 fx_unittest_package(
     name = "captive-thread-tests",
-    package_name = "captive-thread-tests",
     unit_tests = [":captive-thread-unittests"],
     visibility = ["//visibility:private"],
 )

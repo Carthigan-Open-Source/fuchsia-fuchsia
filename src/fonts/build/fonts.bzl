@@ -537,7 +537,6 @@ def font_packages(name = "packages", visibility = None):
         all_packages.append(":" + package_name)
         fx_package(
             name = package_name,
-            package_name = package_name,
             resources = [":" + resource_target],
             visibility = visibility,
         )

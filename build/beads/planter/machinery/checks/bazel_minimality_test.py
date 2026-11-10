@@ -342,6 +342,70 @@ class BazelMinimalityLintConfigTest(unittest.TestCase):
             self.assertIn("Target '<unnamed>'", findings[1]["message"])
 
 
+class BazelMinimalityPackageNameTest(unittest.TestCase):
+    def test_redundant_package_name(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"README.md": "init\n"})
+            rel = "src/foo/BUILD.bazel"
+            full = os.path.join(tmpdir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n'
+                    + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n\n'
+                    + "fx_package(\n"
+                    + '    name = "foo",\n'
+                    + '    package_name = "foo",\n'
+                    + '    components = [":foo_component"],\n'
+                    + ")\n\n"
+                    + "fx_package(\n"
+                    + '    name = "foo_renamed",\n'
+                    + '    package_name = "foo-renamed",\n'
+                    + '    components = [":foo_component"],\n'
+                    + ")\n\n"
+                    + "fx_unittest_package(\n"
+                    + '    name = "foo_tests",\n'
+                    + '    package_name = "foo_tests",\n'
+                    + '    unit_tests = [":foo_test"],\n'
+                    + ")\n"
+                )
+            findings = _run_minimality(tmpdir, base, "src/foo", [rel])
+            self.assertEqual(
+                [(f["category"], f["line"]) for f in findings],
+                [
+                    ("redundant_default_attribute", 10),
+                    ("redundant_default_attribute", 22),
+                ],
+                findings,
+            )
+            self.assertIn("(fx_package)", findings[0]["message"])
+            self.assertIn("(fx_unittest_package)", findings[1]["message"])
+
+    def test_preexisting_redundant_package_name(self):
+        rel = "src/foo/BUILD.bazel"
+        content = (
+            HEADER
+            + 'load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")\n\n'
+            + "fx_package(\n"
+            + '    name = "foo",\n'
+            + '    package_name = "foo",\n'
+            + '    components = [":foo_component"],\n'
+            + ")\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {rel: content})
+            with open(os.path.join(tmpdir, rel), "a", encoding="utf-8") as f:
+                f.write(
+                    "\nfx_package(\n"
+                    + '    name = "bar",\n'
+                    + '    components = [":bar_component"],\n'
+                    + ")\n"
+                )
+            findings = _run_minimality(tmpdir, base, "src/foo", [rel])
+            self.assertEqual(findings, [], findings)
+
+
 class BazelMinimalitySquashedLessonsTest(unittest.TestCase):
     def test_unsynced_rust_test_crate_name_and_stale_comment(self):
         with tempfile.TemporaryDirectory() as tmpdir:

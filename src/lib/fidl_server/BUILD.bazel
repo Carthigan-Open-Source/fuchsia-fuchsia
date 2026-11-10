@@ -58,7 +58,6 @@ rustc_test(
 # @bazel2gn:skip
 fx_unittest_package(
     name = "fidl-server-tests",
-    package_name = "fidl-server-tests",
     unit_tests = [":fidl_server_tests"],
     visibility = ["//src/lib:__pkg__"],
 )

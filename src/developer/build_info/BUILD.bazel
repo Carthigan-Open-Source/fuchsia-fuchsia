@@ -85,7 +85,6 @@ fx_component(
 
 fx_package(
     name = "build-info-service",
-    package_name = "build-info-service",
     components = [
         ":build-info-component",
     ],

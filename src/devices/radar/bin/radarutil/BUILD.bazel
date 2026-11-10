@@ -50,7 +50,6 @@ fx_packaged_binary(
 
 fx_package(
     name = "radarutil",
-    package_name = "radarutil",
     resources = [":radarutil_packaged_bin"],
 )
 

@@ -42,6 +42,5 @@ rustc_library(
 
 fx_unittest_package(
     name = "vmo-fifo-tests",
-    package_name = "vmo-fifo-tests",
     unit_tests = [":vmo-fifo_test"],
 )

@@ -123,7 +123,6 @@ fx_cc_binary(
 # @bazel2gn:skip
 fx_unittest_package(
     name = "fidl_llcpp_manual_conformance_tests",
-    package_name = "fidl_llcpp_manual_conformance_tests",
     unit_tests = [":fidl_llcpp_manual_conformance_tests_bin"],
     visibility = ["//src/lib:__pkg__"],
 )
@@ -148,7 +147,6 @@ fx_cc_binary(
 # @bazel2gn:skip
 fx_unittest_package(
     name = "fidl_llcpp_request_response_tests",
-    package_name = "fidl_llcpp_request_response_tests",
     unit_tests = [":fidl_llcpp_request_response_tests_bin"],
     visibility = ["//src/lib:__pkg__"],
 )

@@ -68,7 +68,6 @@ fx_component(
 
 fx_package(
     name = "fake_factory_items",
-    package_name = "fake_factory_items",
     components = [":fake_factory_items_comp"],
 )
 

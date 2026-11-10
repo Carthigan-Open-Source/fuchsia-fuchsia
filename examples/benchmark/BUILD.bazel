@@ -50,6 +50,5 @@ fx_component(
 
 fx_package(
     name = "benchmark",
-    package_name = "benchmark",
     components = [":benchmark-component"],
 )

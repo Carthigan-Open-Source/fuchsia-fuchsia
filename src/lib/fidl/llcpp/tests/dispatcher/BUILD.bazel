@@ -150,7 +150,6 @@ fx_test_component(
 
 fx_package(
     name = "fidl_llcpp_endpoints_tests",
-    package_name = "fidl_llcpp_endpoints_tests",
     testonly = True,
     test_components = [":fidl_llcpp_endpoints_tests_component"],
 )

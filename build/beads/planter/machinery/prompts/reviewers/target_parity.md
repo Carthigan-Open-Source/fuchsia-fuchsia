@@ -235,7 +235,8 @@ emit findings to re-litigate rules owned by passing checks:
      that GN built on host also needs a Bazel `host_test()` wrapping the same `fx_cc_test_binary`
      (reject a `host_cc_test` that duplicates its sources) and a hand-written GN `host_test()` that
      runs the generated binary.
-   - Preserve `package_name`, `max_log_severity`, `min_log_severity`, test `args` (`test_args` on
+   - Preserve the effective package name (set `package_name` only when it differs from the Bazel
+     `name`), `max_log_severity`, `min_log_severity`, test `args` (`test_args` on
      `host_*_test`), and host vs. device execution. For host tests with `host_test_data`, stage files via
      `host_test_data_files`/`host_test_data_map` passed in `test_data` (never `data`) on
      `host_rustc_test` and `host_cc_test`, or in `data` on `host_test`; `host_rustc_test` is

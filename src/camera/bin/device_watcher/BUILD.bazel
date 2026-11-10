@@ -120,7 +120,6 @@ fx_component(
 
 fx_package(
     name = "camera_device_watcher",
-    package_name = "camera_device_watcher",
     components = [":camera_device_watcher_cmp"],
     package_repository_name = "fuchsia.com",
     visibility = ["//bundles/assembly:__subpackages__"],
@@ -170,7 +169,6 @@ fx_test_component(
 # @bazel2gn:skip
 fx_package(
     name = "camera_device_watcher_unittest",
-    package_name = "camera_device_watcher_unittest",
     components = [":camera_device_watcher_cmp"],
     test_components = [":camera_device_watcher_unittest_component"],
 )

@@ -43,6 +43,5 @@ rustc_test(
 
 fx_unittest_package(
     name = "bt-repl-tests",
-    package_name = "bt-repl-tests",
     unit_tests = [":bt_repl_lib_test"],
 )

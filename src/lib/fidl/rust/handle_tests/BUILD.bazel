@@ -33,7 +33,6 @@ rustc_test(
 
 fx_unittest_package(
     name = "fidl_rust_handle_tests",
-    package_name = "fidl_rust_handle_tests",
     unit_tests = [":fidl_rust_handle_tests_bin"],
     visibility = ["//src/lib:__pkg__"],
 )

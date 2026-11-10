@@ -134,7 +134,6 @@ fx_test_component(
 
 fx_package(
     name = "audio_ffx_daemon_unittests",
-    package_name = "audio_ffx_daemon_unittests",
     test_components = [":unittests_component"],
 )
 

@@ -143,7 +143,6 @@ fx_component(
 
 fx_package(
     name = "fidl_microbenchmarks_rust",
-    package_name = "fidl_microbenchmarks_rust",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

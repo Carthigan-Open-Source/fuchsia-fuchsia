@@ -120,7 +120,9 @@ fx_bootfs_files_package = macro(
     """,
     attrs = {
         "package_name": attr.string(
-            doc = """An optional name to use for this package, defaults to target `name`.""",
+            doc = """An optional name to use for this package, defaults to target `name`.
+
+            Only set this when it differs from `name`.""",
             configurable = False,
         ),
         # Hide internal or non-applicable `COMMON_BUILD_FUCHSIA_PACKAGE_ATTRIBUTES` attributes.

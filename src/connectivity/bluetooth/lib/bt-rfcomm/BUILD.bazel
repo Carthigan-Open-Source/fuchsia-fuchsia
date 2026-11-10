@@ -62,6 +62,5 @@ rustc_test(
 
 fx_unittest_package(
     name = "bt-rfcomm-lib-tests",
-    package_name = "bt-rfcomm-lib-tests",
     unit_tests = [":bt-rfcomm_test"],
 )

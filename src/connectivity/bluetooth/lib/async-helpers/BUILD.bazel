@@ -61,6 +61,5 @@ rustc_library(
 
 fx_unittest_package(
     name = "async-helpers-tests",
-    package_name = "async-helpers-tests",
     unit_tests = [":async_helpers_lib_test"],
 )

@@ -59,7 +59,6 @@ fx_component(
 
 fx_package(
     name = "fidlc_microbenchmarks",
-    package_name = "fidlc_microbenchmarks",
     testonly = True,
     components = [":fidlc_microbenchmarks_component"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

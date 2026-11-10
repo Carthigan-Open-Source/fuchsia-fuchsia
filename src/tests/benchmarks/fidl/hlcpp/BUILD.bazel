@@ -106,7 +106,6 @@ fx_component(
 
 fx_package(
     name = "fidl_microbenchmarks_hlcpp",
-    package_name = "fidl_microbenchmarks_hlcpp",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

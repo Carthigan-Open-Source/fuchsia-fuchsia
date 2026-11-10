@@ -206,7 +206,8 @@ fx_package = macro(
             doc = """An optional name to use for this package, defaults to target name.
 
             Defaults to `name` to match the behavior of the GN `fuchsia_package()` template.
-            Note that this is different from the Bazel SDK behavior.""",
+            Note that this is different from the Bazel SDK behavior. Only set
+            this when it differs from `name`.""",
             # Otherwise an unset value reaches the impl as an always-truthy
             # select(), and the `name` fallback never applies.
             configurable = False,

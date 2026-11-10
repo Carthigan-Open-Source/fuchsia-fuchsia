@@ -45,6 +45,5 @@ fx_cc_binary(
 
 fx_unittest_package(
     name = "pkg_url_unittests",
-    package_name = "pkg_url_unittests",
     unit_tests = [":tests"],
 )

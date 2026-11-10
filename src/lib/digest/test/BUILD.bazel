@@ -77,7 +77,6 @@ fx_test_component(
 
 fx_package(
     name = "digest-unit-tests",
-    package_name = "digest-unit-tests",
     testonly = True,
     test_components = [":digest-unit-tests-component"],
 )

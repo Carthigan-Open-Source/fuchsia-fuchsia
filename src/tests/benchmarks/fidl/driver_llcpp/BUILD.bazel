@@ -91,7 +91,6 @@ fx_packaged_binary(
 
 fx_package(
     name = "driver_llcpp",
-    package_name = "driver_llcpp",
     testonly = True,
     resources = [":bin_packaged"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],
@@ -116,7 +115,6 @@ fx_component(
 
 fx_package(
     name = "fidl_microbenchmarks_driver_llcpp",
-    package_name = "fidl_microbenchmarks_driver_llcpp",
     testonly = True,
     components = [":benchmark"],
     visibility = ["//src/tests/benchmarks:__subpackages__"],

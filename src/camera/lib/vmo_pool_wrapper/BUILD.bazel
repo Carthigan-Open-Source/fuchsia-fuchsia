@@ -71,7 +71,6 @@ fx_test_component(
 
 fx_package(
     name = "vmo_pool_wrapper_unittest",
-    package_name = "vmo_pool_wrapper_unittest",
     testonly = True,
     test_components = [":vmo_pool_wrapper_unittest_component"],
 )
