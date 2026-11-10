@@ -97,6 +97,9 @@ class OtRadioDevice : public DeviceType {
   bool ShouldRetryReset();
   bool IsHardResetting();
   void SetMaxInboundAllowance();
+  void SetInboundFrameAvailableForTest(bool available) {
+    inbound_frame_available_.store(available);
+  }
 
   zx::port port_;
   zx::interrupt interrupt_;
