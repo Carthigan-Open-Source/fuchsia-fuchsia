@@ -353,7 +353,7 @@ def annotate_corrupted_worktree_review_diff(findings_list):
 annotate_corrupted_worktree_review_diff(all_findings)
 
 # Downgrade unamendable commit-message and corrupted working-tree findings when a
-# workspace write error occurred, or when build_verification built `test` during the run.
+# workspace write error occurred.
 def _downgrade_unwritable_workspace_findings(findings_list):
     if not any(f["category"] == "workspace_write_error" for f in findings_list):
         return
@@ -377,13 +377,6 @@ def _downgrade_unwritable_workspace_findings(findings_list):
 
 
 _downgrade_unwritable_workspace_findings(all_findings)
-if not builds_skipped and not any(f["category"] == "unbuilt_fx_test_tool" for f in all_findings):
-    for f in all_findings:
-        if (
-            f["source"] == "commit_message_format"
-            and f["category"] == "test_footer_fx_test_tool_not_built"
-        ):
-            f["severity"] = "INFO"
 
 blocking_findings = [f for f in all_findings if pcl.is_blocking_finding(f)]
 exit_code = 1 if blocking_findings else 0
