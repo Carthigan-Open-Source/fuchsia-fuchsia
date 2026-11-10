@@ -366,7 +366,7 @@ def _should_retry_remote_action(status: cl_utils.SubprocessResult) -> bool:
         return False
 
     # Reproxy is now required to be running, so it is not possible
-    # to "forget" to run reproxy (via fuchsia.REPROXY_WRAP).
+    # to "forget" to run reproxy (via reproxy_wrap.REPROXY_WRAP).
     # It makes sense to retry rewrapper now.
     if any(_matches_fail_to_dial(line) for line in status.stderr):
         return True
@@ -532,13 +532,15 @@ def _diagnose_fail_to_dial(line: str) -> None:
     # Check connection to reproxy.
     if "Fail to dial" in line:
         print(line)
+        from build.rbe import reproxy_wrap
+
         msg(
             f""""Fail to dial" could indicate that reproxy is not running.
 `reproxy` is launched automatically by `fx build`.
 If you are manually running a remote-wrapped build step,
 you may need to wrap your build command with:
 
-  {fuchsia.REPROXY_WRAP} -- command...
+  {reproxy_wrap.REPROXY_WRAP} -- command...
 
 'Proxy started successfully.' indicates that reproxy is running.
 """
@@ -1991,7 +1993,7 @@ exec "${{cmd[@]}}"
         )
 
     def _generate_remote_command_prefix(self) -> Iterable[str]:
-        # No need to prepend with fuchsia.REPROXY_WRAP here,
+        # No need to prepend with reproxy_wrap.REPROXY_WRAP here,
         # because auto_relaunch_with_reproxy() does that.
         yield from self._generate_rewrapper_command_prefix()
         yield "--"
@@ -3335,16 +3337,20 @@ def auto_relaunch_with_reproxy(
         # Ok for caller to proceed and eventually invoke rewrapper
         return
 
-    python = cl_utils.relpath(Path(sys.executable), start=Path(os.curdir))
-    relaunch_args = ["--", str(python), "-S", str(script), *argv]
-    # Wrap verbosely when auto-re-launching with reproxy wrapper, because
-    # this is typically used for one-off commands during debug.
-    # Normal builds should already be wrapped, and should not require auto-re-launching.
-    reproxy_wrap = [cl_utils.qualify_tool_path(fuchsia.REPROXY_WRAP), "-v"]
+    # Reproxy is missing: lazy import reproxy_wrap to handle the auto-relaunch
+    # with zero import overhead on the normal build fast-path.
+    from build.rbe import reproxy_wrap
 
-    cmd_str = cl_utils.command_quoted_str(reproxy_wrap + relaunch_args)
+    relaunch_cmd, relaunch_env = reproxy_wrap.relaunch_cmd_and_env(
+        script=script,
+        argv=argv,
+        fuchsia_dir=PROJECT_ROOT,
+        env=os.environ,
+        verbose=True,
+    )
+    cmd_str = cl_utils.command_quoted_str(relaunch_cmd)
     msg(f"Automatically re-launching: {cmd_str}")
-    cl_utils.exec_relaunch(reproxy_wrap + relaunch_args)
+    cl_utils.exec_relaunch(relaunch_cmd, env=relaunch_env)
     assert False, "exec_relaunch() should never return"
 
 

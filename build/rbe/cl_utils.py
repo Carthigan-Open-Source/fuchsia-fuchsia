@@ -727,7 +727,9 @@ def qualify_tool_path(path: Path) -> str:
     return str(path)
 
 
-def exec_relaunch(command: Sequence[str]) -> None:
+def exec_relaunch(
+    command: Sequence[str], env: Mapping[str, str] | None = None
+) -> None:
     """Re-launches a command without returning.
 
     Works like an os.exec*() call, by replacing the current process with
@@ -740,6 +742,7 @@ def exec_relaunch(command: Sequence[str]) -> None:
     Args:
       command: command to execute.  Must start with an executable, specified
         with a relative or absolute path.
+      env: optional environment dictionary to pass to the subprocess.
 
     Returns: (it does not return)
     """
@@ -748,7 +751,7 @@ def exec_relaunch(command: Sequence[str]) -> None:
     # os.execv(command[0], command[1:])
 
     # Workaround: fork a subprocess
-    sys.exit(subprocess.call(command))
+    sys.exit(subprocess.call(command, env=env))
     assert False, "exec_relaunch() should never return"
 
 

@@ -22,6 +22,7 @@ import tempfile
 import time
 from typing import Mapping, Sequence, TextIO
 
+from build.rbe import reproxy_wrap
 from build.resultstore import rsproxy_wrap
 from build.scripts import python_subprocess
 from build.tui import build_tui_wrap
@@ -33,9 +34,7 @@ _PROFILE_WRAPPER: pathlib.Path = pathlib.Path("build/profile/profile_wrap.sh")
 _HARDWARE_PROFILER: pathlib.Path = pathlib.Path(
     "build/profile/hardware_profiler.py"
 )
-_REPROXY_WRAPPER: pathlib.Path = pathlib.Path(
-    "build/rbe/fuchsia-reproxy-wrap.sh"
-)
+_REPROXY_WRAPPER: pathlib.Path = reproxy_wrap.REPROXY_WRAP
 _RSPROXY_WRAPPER: pathlib.Path = pathlib.Path(
     "build/resultstore/rsproxy_wrap.py"
 )
@@ -60,10 +59,10 @@ _SYSTEM_PROFILE_JSON: str = "system_profile.json"
 _HARDWARE_PROFILE_JSON: str = "hardware_profile.json"
 _HARDWARE_PROFILE_CACHE_JSON: str = "hardware_profile.cache.json"
 
-_REPROXY_LOGS_DIR: str = "reproxy_logs"
-_REPROXY_TMPDIRS_DIR: str = ".reproxy_tmpdirs"
-_RBE_METRICS_TXT: str = "rbe_metrics.txt"
-_REPROXY_RRPL: str = "reproxy.rrpl"
+_REPROXY_LOGS_DIR: str = reproxy_wrap.LOGS_SUBDIR
+_REPROXY_TMPDIRS_DIR: str = reproxy_wrap.TMPDIRS_SUBDIR
+_RBE_METRICS_TXT: str = reproxy_wrap.METRICS_TXT_NAME
+_REPROXY_RRPL: str = reproxy_wrap.RRPL_NAME
 
 _RSPROXY_LOGS_DIR: str = rsproxy_wrap.LOGS_SUBDIR
 
@@ -312,13 +311,14 @@ class WrapContext:
             self.config.build_dir / _REPROXY_TMPDIRS_DIR / self.log_dir.name
         )
 
-        cmd = [
-            str(self.source_dir / _REPROXY_WRAPPER),
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _REPROXY_WRAPPER,
             "--logdir",
             str(reproxy_log_dir),
             "--tmpdir",
             str(reproxy_tmpdir),
-        ]
+        )
         if self.config.rbe_auth_type:
             cmd.extend(["--auth-type", self.config.rbe_auth_type])
         if self.config.use_machine_credentials:
@@ -338,10 +338,7 @@ class WrapContext:
             name="rbe",
             prefix=cmd,
             log_dir=reproxy_log_dir,
-            artifacts={
-                "metrics": metrics_file,
-                "rrpl": rrpl_file,
-            },
+            artifacts=reproxy_wrap.reproxy_artifacts(reproxy_log_dir),
             post_build_uploads=uploads,
         )
 

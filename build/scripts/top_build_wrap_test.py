@@ -36,6 +36,9 @@ class TopBuildWrapTest(unittest.TestCase):
         self.reproxy_wrapper = str(
             self.tmp_path / top_build_wrap._REPROXY_WRAPPER
         )
+        self.reproxy_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._REPROXY_WRAPPER
+        )
         self.rsproxy_wrapper = str(
             self.tmp_path / top_build_wrap._RSPROXY_WRAPPER
         )
@@ -376,8 +379,8 @@ class TopBuildWrapTest(unittest.TestCase):
         )
         self.assertEqual(
             layer.prefix,
-            [
-                self.reproxy_wrapper,
+            self.reproxy_cmd
+            + [
                 "--logdir",
                 str(layer.log_dir),
                 "--tmpdir",

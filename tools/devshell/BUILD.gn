@@ -179,6 +179,7 @@ host_script_test_data("fx_bash_tests") {
         "//build/profile/profile_wrap.sh",
         "//build/python/modules/serialization/serialization.py",
         "//build/rbe/fuchsia-reproxy-wrap.sh",
+        "//build/rbe/reproxy_wrap.py",
         "//build/rbe/profiles/default.json",
         "//build/regenerator",
         "//build/resultstore/fuchsia-rsproxy-wrap.sh",

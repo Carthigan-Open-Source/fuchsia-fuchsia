@@ -1262,7 +1262,6 @@ class RemoteActionMainParserTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         mock_run.assert_not_called()
 
-    @mock.patch.object(fuchsia, "REPROXY_WRAP", "/path/to/reproxy-wrap.sh")
     def test_auto_reproxy(self) -> None:
         # --auto-reproxy is now obsolete, and will be removed in the future
         p = self._make_main_parser()
@@ -4420,13 +4419,16 @@ class MainTests(unittest.TestCase):
         mock_relaunch.assert_called_once()
         args, kwargs = mock_relaunch.call_args_list[0]
         relaunch_cmd = args[0]
-        self.assertEqual(relaunch_cmd[0], str(fuchsia.REPROXY_WRAP))
-        cmd_slices = cl_utils.split_into_subsequences(relaunch_cmd[1:], "--")
-        reproxy_args, self_script, wrapped_command = cmd_slices
-        self.assertEqual(reproxy_args, ["-v"])
+        self.assertIn("python", relaunch_cmd[0])
+        self.assertEqual(relaunch_cmd[1], "-S")
+        self.assertTrue(relaunch_cmd[2].endswith("reproxy_wrap.py"))
+        cmd_slices = cl_utils.split_into_subsequences(relaunch_cmd, "--")
+        reproxy_prefix, self_script, wrapped_command = cmd_slices
+        self.assertIn("-v", reproxy_prefix)
         self.assertIn("python", self_script[0])
         self.assertTrue(self_script[-1].endswith("remote_action.py"))
         self.assertEqual(wrapped_command, command[1:])
+        self.assertIn("PYTHONPATH", kwargs["env"])
 
     def test_main_args_remote_inputs(self) -> None:
         command = ["--inputs", "src/in.txt", "--", "echo", "hello"]

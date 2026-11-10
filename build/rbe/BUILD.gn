@@ -33,6 +33,7 @@ group("tests") {
     ":relativize_args_test($host_toolchain)",
     ":remote_action_test($host_toolchain)",
     ":remotetool_test($host_toolchain)",
+    ":reproxy_wrap_test($host_toolchain)",
     ":rustc_remote_wrapper_test($host_toolchain)",
     ":rustc_test($host_toolchain)",
     ":tablefmt_test($host_toolchain)",
@@ -207,6 +208,7 @@ if (is_host) {
       ":output_leak_scanner",
       ":rbe_profile",
       ":remotetool",
+      ":reproxy_wrap",
       ":textpb",
     ]
   }
@@ -411,5 +413,20 @@ if (is_host) {
       "upload_reproxy_logs.py",
       "upload_reproxy_logs_test.py",
     ]
+  }
+
+  python_library("reproxy_wrap") {
+    sources = [ "reproxy_wrap.py" ]
+    library_deps = [
+      ":build_summary",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess_lib",
+      "//build/scripts:signal_utils_lib",
+    ]
+  }
+
+  python_build_time_tests("reproxy_wrap_test") {
+    tests = [ "reproxy_wrap_test.py" ]
+    deps = [ ":reproxy_wrap" ]
   }
 }
