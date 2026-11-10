@@ -1050,9 +1050,13 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         """Testcase for FuchsiaDevice.health_check() when transport is set to
         Fuchsia-Controller"""
         self.fd_fc_obj.health_check()
-        mock_ffx_check_connection.assert_called_once_with(self.fd_fc_obj.ffx)
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
         mock_fc_check_connection.assert_called_once_with(
-            self.fd_fc_obj.fuchsia_controller
+            self.fd_fc_obj.fuchsia_controller,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
 
     @mock.patch.object(
@@ -1092,7 +1096,10 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             err_msg,
             r"\[leg=ffx \| ffx=FAIL\(\d+\.\ds\)\] FfxConnectionError: ffx connection error$",
         )
-        mock_ffx_check_connection.assert_called_once_with(self.fd_fc_obj.ffx)
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
         mock_fc_check_connection.assert_not_called()
         mock_serial_send_and_recv.assert_called_once_with(
             self.fd_fc_obj.serial,
@@ -1187,9 +1194,13 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             err_msg,
             r"\[leg=fc \| ffx=ok\(\d+\.\ds\) fc=FAIL\(\d+\.\ds\)\] FuchsiaControllerConnectionError: fc connection error$",
         )
-        mock_ffx_check_connection.assert_called_once_with(self.fd_fc_obj.ffx)
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
         mock_fc_check_connection.assert_called_once_with(
-            self.fd_fc_obj.fuchsia_controller
+            self.fd_fc_obj.fuchsia_controller,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
 
     @parameterized.expand(

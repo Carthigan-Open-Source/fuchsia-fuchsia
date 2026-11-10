@@ -505,7 +505,9 @@ class AdbTests(unittest.TestCase):
                 ffx_transport=self.mock_ffx,
                 run_isolated_server=False,
             )
-        mock_check.assert_called_once()
+        mock_check.assert_called_once_with(
+            timeout=adb._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
         mock_cache.assert_called_once()
 
     def test_on_device_boot(self) -> None:
@@ -520,7 +522,9 @@ class AdbTests(unittest.TestCase):
             mock.patch.object(adb.Adb, "_cache_adbd_pid") as mock_cache,
         ):
             self.adb_obj.on_device_boot()
-            mock_check.assert_called_once_with()
+            mock_check.assert_called_once_with(
+                timeout=adb._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             mock_cache.assert_called_once_with()
 
         self.assertFalse(self.adb_obj.is_root)
@@ -546,24 +550,6 @@ class AdbTests(unittest.TestCase):
             self._check_connection_patcher.start()
 
     @mock.patch.object(adb.Adb, "run", autospec=True)
-    def test_check_connection_default_timeout(
-        self,
-        mock_run: mock.Mock,
-    ) -> None:
-        """Test check_connection uses default timeout of 300.0s when not specified."""
-        self._check_connection_patcher.stop()
-        try:
-            self.adb_obj.check_connection()
-            mock_run.assert_called_once_with(
-                self.adb_obj,
-                ["wait-for-device"],
-                timeout=300.0,
-                attempts=adb._DEFAULT_RUN_ATTEMPTS,
-            )
-        finally:
-            self._check_connection_patcher.start()
-
-    @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_check_connection_failure_wait_for_device(
         self, mock_run: mock.Mock
     ) -> None:
@@ -574,7 +560,7 @@ class AdbTests(unittest.TestCase):
                 "wait-for-device failed"
             )
             with self.assertRaises(adb_errors.AdbConnectionError):
-                self.adb_obj.check_connection()
+                self.adb_obj.check_connection(timeout=10.0)
         finally:
             self._check_connection_patcher.start()
 
@@ -784,7 +770,7 @@ class AdbTests(unittest.TestCase):
         self._check_connection_patcher.stop()
         try:
             with self.assertRaises(signals.TestAbortAll):
-                self.adb_obj.check_connection()
+                self.adb_obj.check_connection(timeout=10.0)
         finally:
             self._check_connection_patcher.start()
 
@@ -823,7 +809,7 @@ class AdbTests(unittest.TestCase):
         self._check_connection_patcher.stop()
         try:
             with self.assertRaises(adb_errors.AdbUnauthorizedError):
-                self.adb_obj.check_connection()
+                self.adb_obj.check_connection(timeout=10.0)
         finally:
             self._check_connection_patcher.start()
 
@@ -893,27 +879,35 @@ class AdbTests(unittest.TestCase):
         self, mock_sleep: mock.Mock, mock_host_shell_run: mock.Mock
     ) -> None:
         """Test run retries on connection error and succeeds."""
-        # Set a mocked ADB server
-        mock_server = mock.Mock()
-        mock_server.host.return_value = "127.0.0.1"
-        mock_server.port.return_value = 12345
-        self.adb_obj._adb_server = mock_server
-
-        # 1. First attempt: fail with "device not found"
-        # 2. _recover_adb_server -> _cache_adbd_pid() runs "shell pidof adbd"
-        # 3. Second attempt: succeed
-        mock_host_shell_run.side_effect = [
-            errors.HostCmdError("error: device not found"),
-            "5555\n",
-            "success_output",
+        retriable_errors = [
+            "error: device not found",
+            "adb: error: failed to read copy response: EOF",
+            "adb: error: protocol fault (couldn't read status)",
         ]
+        for err_msg in retriable_errors:
+            with self.subTest(err_msg=err_msg):
+                mock_sleep.reset_mock()
+                mock_host_shell_run.reset_mock()
+                mock_server = mock.Mock()
+                mock_server.host.return_value = "127.0.0.1"
+                mock_server.port.return_value = 12345
+                self.adb_obj._adb_server = mock_server
 
-        output = self.adb_obj.run(["shell", "some_cmd"])
+                # 1. First attempt: fail with retriable error
+                # 2. _recover_adb_server -> _cache_adbd_pid() runs "shell pidof adbd"
+                # 3. Second attempt: succeed
+                mock_host_shell_run.side_effect = [
+                    errors.HostCmdError(err_msg),
+                    "5555\n",
+                    "success_output",
+                ]
 
-        self.assertEqual(output, "success_output")
-        self.assertEqual(mock_host_shell_run.call_count, 3)
-        mock_server.restart.assert_called_once()
-        mock_sleep.assert_any_call(10)
+                output = self.adb_obj.run(["shell", "some_cmd"])
+
+                self.assertEqual(output, "success_output")
+                self.assertEqual(mock_host_shell_run.call_count, 3)
+                mock_server.restart.assert_called_once()
+                mock_sleep.assert_any_call(10)
 
     @mock.patch.object(host_shell, "run", autospec=True)
     @mock.patch("time.sleep", autospec=True)
@@ -1111,7 +1105,7 @@ class AdbTests(unittest.TestCase):
         self._check_connection_patcher.stop()
         try:
             with self.assertRaises(adb_errors.AdbConnectionError) as context:
-                self.adb_obj.check_connection()
+                self.adb_obj.check_connection(timeout=10.0)
         finally:
             self._check_connection_patcher.start()
 

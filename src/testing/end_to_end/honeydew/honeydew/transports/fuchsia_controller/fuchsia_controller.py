@@ -160,8 +160,12 @@ class FuchsiaController:
             ) from err
 
     @decorators.liveness_check
-    def check_connection(self) -> None:
+    def check_connection(self, timeout: int = 0) -> None:
         """Checks the Fuchsia-Controller connection from host to Fuchsia device.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the connection.
+                Defaults to 0 (waits indefinitely).
 
         Raises:
             FuchsiaControllerConnectionError
@@ -172,7 +176,7 @@ class FuchsiaController:
                 "connection from host to %s...",
                 self._target_name,
             )
-            self.ctx.target_wait(timeout=0)
+            self.ctx.target_wait(timeout=timeout)
             _LOGGER.info(
                 "Fuchsia-Controller completed the connection check from host "
                 "to %s...",

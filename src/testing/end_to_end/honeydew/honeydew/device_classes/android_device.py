@@ -54,6 +54,7 @@ _DEFAULT_TCP_ADB_SERIAL: str = (
     f"{_DEFAULT_TCP_ADB_HOST}:{_DEFAULT_TCP_ADB_PORT}"
 )
 _PONTIS_STATUS_TIMEOUT_SECS: float = 5.0
+_SCREEN_SIZE_ADB_TIMEOUT_SECS: float = 30.0
 
 _WAIT_FOR_DISCONNECT_TIMEOUT_SECS: float = 10.0
 _BOOT_SETUP_CMD_TIMEOUT_SECS: float = 10.0
@@ -500,13 +501,13 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         self.register_for_on_device_close(adb_obj.close)
         return adb_obj
 
-    def _check_connections(self) -> None:
+    def _check_connections(self, timeout: int) -> None:
         """Checks health of all device transports including ADB."""
-        super()._check_connections()
+        super()._check_connections(timeout=timeout)
 
         try:
             with self._health_check_leg("adb"):
-                self.adb.check_connection()
+                self.adb.check_connection(timeout=timeout)
         except errors.NotEnabledError:
             _LOGGER.info(
                 "ADB is not enabled on %s, so skipping the ADB connection check.",
@@ -1052,7 +1053,10 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             return self._screen_size_cache
 
         try:
-            output = self.adb.run(["shell", "wm", "size"])
+            output = self.adb.run(
+                ["shell", "wm", "size"],
+                timeout=_SCREEN_SIZE_ADB_TIMEOUT_SECS,
+            )
             override_match = re.search(r"Override size:\s*(\d+)x(\d+)", output)
             physical_match = re.search(r"Physical size:\s*(\d+)x(\d+)", output)
             match = override_match or physical_match

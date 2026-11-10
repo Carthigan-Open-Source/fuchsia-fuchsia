@@ -1224,11 +1224,18 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
 
         self.ad_obj.health_check()
 
-        mock_ffx_check_connection.assert_called_once_with(self.ad_obj.ffx)
-        mock_fc_check_connection.assert_called_once_with(
-            self.ad_obj.fuchsia_controller
+        mock_ffx_check_connection.assert_called_once_with(
+            self.ad_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
-        mock_adb_check_connection.assert_called_once_with(self.ad_obj.adb)
+        mock_fc_check_connection.assert_called_once_with(
+            self.ad_obj.fuchsia_controller,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
+        mock_adb_check_connection.assert_called_once_with(
+            self.ad_obj.adb,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
 
         self.ad_obj.__dict__.pop("adb", None)
 
@@ -1254,9 +1261,13 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(errors.NotSupportedError):
             self.ad_obj.health_check()
 
-        mock_ffx_check_connection.assert_called_once_with(self.ad_obj.ffx)
+        mock_ffx_check_connection.assert_called_once_with(
+            self.ad_obj.ffx,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
         mock_fc_check_connection.assert_called_once_with(
-            self.ad_obj.fuchsia_controller
+            self.ad_obj.fuchsia_controller,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
         mock_adb_verify_supported.assert_called_once()
         self.ad_obj.__dict__.pop("adb", None)
@@ -1312,9 +1323,13 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.ad_obj.health_check()
 
-            mock_ffx_check_connection.assert_called_once_with(self.ad_obj.ffx)
+            mock_ffx_check_connection.assert_called_once_with(
+                self.ad_obj.ffx,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
             mock_fc_check_connection.assert_called_once_with(
-                self.ad_obj.fuchsia_controller
+                self.ad_obj.fuchsia_controller,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
             )
             mock_host_shell_run.assert_called_once()
             mock_adb_verify_supported.assert_called_once()
@@ -1348,9 +1363,13 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.ad_obj.health_check()
 
-            mock_ffx_check_connection.assert_called_once_with(self.ad_obj.ffx)
+            mock_ffx_check_connection.assert_called_once_with(
+                self.ad_obj.ffx,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
             mock_fc_check_connection.assert_called_once_with(
-                self.ad_obj.fuchsia_controller
+                self.ad_obj.fuchsia_controller,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
             )
             self.assertEqual(
                 self.ad_obj._health_check_leg_statuses[-1], "adb=skipped"
@@ -1752,7 +1771,10 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_adb_check_connection.reset_mock()
         await self.ad_obj.on_device_boot()
         mock_adb_on_device_boot.assert_called_once_with(self.ad_obj.adb)
-        mock_adb_check_connection.assert_called_once_with(self.ad_obj.adb)
+        mock_adb_check_connection.assert_called_once_with(
+            self.ad_obj.adb,
+            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+        )
         mock_on_boot_complete.assert_called_once_with(self.ad_obj)
         self.ad_obj.__dict__.pop("adb", None)
 
@@ -2138,10 +2160,15 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
 
     def test_screen_size_query_and_precedence(self) -> None:
         """Verifies wm size Physical/Override query and fallback."""
+        self.mock_adb.run.reset_mock()
         self.mock_adb.run.return_value = (
             "Physical size: 500x1000\nOverride size: 400x800"
         )
         self.assertEqual(self.device.screen_size(), ui_types.Size(400, 800))
+        self.mock_adb.run.assert_called_once_with(
+            ["shell", "wm", "size"],
+            timeout=android_device._SCREEN_SIZE_ADB_TIMEOUT_SECS,
+        )
         self.assertEqual(
             self.device._screen_size_cache, ui_types.Size(400, 800)
         )

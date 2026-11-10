@@ -39,7 +39,9 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
     def test_verify_supported_and_check_connection(self) -> None:
         """Test case for ADB.verify_supported() and check_connection()."""
         self.adb.verify_supported()
-        self.adb.check_connection()
+        self.adb.check_connection(
+            timeout=adb_transport._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
 
     async def test_adb_server_log_collected(self) -> None:
         """Verifies adb_server_N_log.txt is created in artifacts dir."""

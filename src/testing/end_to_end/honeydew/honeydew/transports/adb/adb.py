@@ -413,7 +413,9 @@ class Adb:
             # For TCP targets, `check_connection()` invokes `_connect_tcp()`
             # before running `wait-for-device` (both during `__init__` and
             # after device reboots in `on_device_boot()`).
-            self.check_connection()
+            self.check_connection(
+                timeout=_DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             # Cache the remote adbd PID upon initial connection so FFX can kill
             # a wedged adbd out-of-band if ADB later becomes unresponsive.
             self._cache_adbd_pid()
@@ -452,6 +454,15 @@ class Adb:
             return None
         return (self._adb_server.host(), self._adb_server.port())
 
+    @property
+    def attempts(self) -> int:
+        """Returns the maximum number of attempts for ADB commands.
+
+        Returns:
+            The maximum number of attempts for ADB commands.
+        """
+        return self._attempts
+
     def on_device_boot(self) -> None:
         """Takes actions after the Fuchsia device reboots.
 
@@ -465,7 +476,7 @@ class Adb:
             self._rooted_by_context = False
             self._root_ref_count = 0
             self._cached_adbd_pid = None
-        self.check_connection()
+        self.check_connection(timeout=_DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS)
         # A device reboot spawns a fresh adbd process in Starnix with a new PID;
         # update the cached PID so FFX can kill it if ADB later wedges.
         self._cache_adbd_pid()
@@ -865,14 +876,13 @@ class Adb:
 
     def check_connection(
         self,
-        timeout: float | None = _DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
+        timeout: float,
         attempts: int | None = None,
     ) -> None:
         """Checks the ADB connection from host to Fuchsia device.
 
         Args:
             timeout: Maximum amount of time in seconds to wait for connection.
-                Defaults to 300.0 seconds.
             attempts: Maximum number of attempts to run the `wait-for-device`
                 command. Defaults to the instance's configured default attempts.
 
@@ -1017,6 +1027,9 @@ class Adb:
                         "no route to host",
                         "network is unreachable",
                         "connection timed out",
+                        # Include the leading ": " (e.g. "failed to read copy response: EOF")
+                        # to avoid matching "eof" inside ordinary words or shell syntax errors.
+                        ": eof",
                     ]
                 )
                 if is_retriable and attempt < attempts:

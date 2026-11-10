@@ -140,6 +140,7 @@ _USB_CLI_STOP_TOKENS: tuple[str, ...] = (
     "not found",
 )
 _USB_CLI_HEALTH_TIMEOUT_SECS: float = 5.0
+_CHECK_CONNECTIONS_TIMEOUT_SECS: int = 300
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -801,7 +802,7 @@ class FuchsiaDevice(
                     self.device_name,
                 )
 
-                self._check_connections()
+                self._check_connections(timeout=_CHECK_CONNECTIONS_TIMEOUT_SECS)
 
                 leg_summary: str = " ".join(self._health_check_leg_statuses)
                 _LOGGER.info(
@@ -883,14 +884,14 @@ class FuchsiaDevice(
         self._current_health_check_leg = None
         self._health_check_leg_statuses.append(f"{leg_name}=ok({elapsed:.1f}s)")
 
-    def _check_connections(self) -> None:
+    def _check_connections(self, timeout: int) -> None:
         """Checks health of all device transports."""
         # Note - FFX is invoked first to verify connectivity
         with self._health_check_leg("ffx"):
-            self.ffx.check_connection()
+            self.ffx.check_connection(timeout=timeout)
 
         with self._health_check_leg("fc"):
-            self.fuchsia_controller.check_connection()
+            self.fuchsia_controller.check_connection(timeout=timeout)
 
     def get_inspect_data(
         self,
