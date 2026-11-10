@@ -233,6 +233,7 @@ test_suite(
         "//src/developer/ffx/tools/efi:ffx-efi_test",
         "//src/developer/ffx/tools/monitor:host_tests",
         "//src/developer/ffx/tools/speedtest/common:speedtest_fdomain_test",
+        "//src/developer/ffx/tools/storage:lib_test",
         "//src/developer/ffx/tools/triage:ffx_triage_lib_test",
         "//src/developer/ffx/tools/uart:host_tests",
         "//src/developer/ffx/tools/uart_driver:host_tests",

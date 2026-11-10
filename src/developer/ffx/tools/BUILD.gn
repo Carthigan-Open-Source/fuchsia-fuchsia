@@ -79,6 +79,7 @@ group("tests") {
     "//src/developer/ffx/plugins/wlan",
     "efi",
     "monitor",
+    "storage",
     "triage",
     "uart",
     "uart_driver",
