@@ -90,13 +90,7 @@ fuchsia_component("component") {
   component_name = "dns_resolver"
   manifest = "meta/dns_resolver.cml"
   deps = [ ":bin" ]
-  visibility = [
-    ":*",
-
-    # TODO(https://fxbug.dev/581840882): Remove once third_party/crashpad is
-    # migrated to subpackages.
-    "//third_party/crashpad/*",
-  ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_package("package") {
