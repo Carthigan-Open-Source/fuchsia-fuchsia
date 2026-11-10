@@ -162,7 +162,7 @@ accomplish through the `CapabilityRequested` event.
 [ffx-target-snapshot-ref]: https://fuchsia.dev/reference/tools/sdk/ffx#ffx_target_snapshot
 [`LogSink`]: https://fuchsia.dev/reference/fidl/fuchsia.logger#LogSink
 [debuglog]: /docs/reference/kernel_objects/debuglog.md
-[128kb buffer in the kernel]: /zircon/kernel/lib/debuglog/debuglog.cc
+[128kb buffer in the kernel]: /zircon/kernel/lib/debuglog/debuglog.rs
 [buffer in the archivist]: /src/diagnostics/archivist/src/logs/mod.rs
 [recording]: /docs/development/diagnostics/logs/recording.md
 [viewing]: /docs/development/diagnostics/logs/viewing.md

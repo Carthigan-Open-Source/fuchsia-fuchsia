@@ -249,7 +249,7 @@ reproducing the recipe step locally.
 [debuglog]: /docs/reference/kernel_objects/debuglog.md
 [logs-storage-concepts]: /docs/concepts/components/diagnostics/README.md#log-storage
 [`log_listener`]: /src/diagnostics/log_listener/README.md
-[kernel-console]: /zircon/kernel/lib/debuglog/debuglog.cc
+[kernel-console]: /zircon/kernel/lib/debuglog/debuglog.rs
 [`netsvc`]: /src/bringup/bin/netsvc/debuglog.cc
 [`dlog`]: /src/bringup/bin/dlog/README.md
 [botanist]: /tools/botanist/cmd/main.go
