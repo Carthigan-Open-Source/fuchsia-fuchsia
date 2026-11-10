@@ -1847,6 +1847,8 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
         let lock_method_ident = format_ident!("lock_{mu_ident}", span = mu_ident.span());
         let lock_policy_method_ident =
             format_ident!("lock_{mu_ident}_policy", span = mu_ident.span());
+        let try_lock_policy_method_ident =
+            format_ident!("try_lock_{mu_ident}_policy", span = mu_ident.span());
         let guard_method_ident = format_ident!("guard_{mu_ident}", span = mu_ident.span());
         let guard_mut_method_ident = format_ident!("guard_{mu_ident}_mut", span = mu_ident.span());
 
@@ -2113,6 +2115,18 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                     })
                 }
                 #[inline]
+                #struct_vis fn #try_lock_policy_method_ident<
+                    P: ::ksync::TryLockPolicy<#mutex_type>,
+                >(
+                    &self,
+                    args: P::AcquireArgs,
+                ) -> impl pin_init::PinInit<#guard_ident #policy_return_ty_generics, ()> {
+                    pin_init::pin_init!(#guard_ident {
+                        parent: self,
+                        inner <- ::ksync::KMutexGuard::try_new_with_args(&self.#mu_ident, args),
+                    }? ())
+                }
+                #[inline]
                 #struct_vis fn #lock_aliased_method_ident<
                     'a,
                     AliasClass: ::ksync::LockClass,
@@ -2244,6 +2258,17 @@ fn guarded_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
                         parent: self,
                         inner <- ::ksync::KMutexGuard::new_with_args(&self.#mu_ident, args),
                     })
+                }
+                #[inline]
+                #struct_vis fn #try_lock_policy_method_ident<
+                    P: ::ksync::TryLockPolicy<#mutex_type, AcquireArgs = ()>,
+                >(
+                    &self,
+                ) -> impl pin_init::PinInit<#guard_ident #policy_return_ty_generics, ()> {
+                    pin_init::pin_init!(#guard_ident {
+                        parent: self,
+                        inner <- ::ksync::KMutexGuard::try_new(&self.#mu_ident),
+                    }? ())
                 }
                 #[inline]
                 #struct_vis fn #lock_aliased_method_ident<

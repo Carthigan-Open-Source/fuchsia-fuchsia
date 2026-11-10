@@ -124,6 +124,18 @@ impl<T> Drop for GuardSlot<T> {
     }
 }
 
+/// Attempts to lock a mutex without blocking, binding `guard` to `Result<Pin<&mut Guard>, ()>`.
+#[macro_export]
+macro_rules! try_lock {
+    (let mut $guard:ident = $lock_init:expr) => {
+        $crate::pin_init::stack_try_pin_init!(let $guard = $lock_init);
+        let mut $guard = $guard;
+    };
+    (let $guard:ident = $lock_init:expr) => {
+        $crate::pin_init::stack_try_pin_init!(let $guard = $lock_init);
+    };
+}
+
 /// A static C-string tag identifying the source location (`"file:line"`) where a lock is acquired.
 ///
 /// Used with `TrackedMonitoredSpinlock` to pass critical section names to the kernel lockup
@@ -225,7 +237,7 @@ pub use lockdep_tracked::{
 pub use phantom_mutex::PhantomMutex;
 pub use raw_lock::{
     ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock, RawSharedLock,
-    RawUntrackedIrqLock, RawUntrackedLock,
+    RawUntrackedIrqLock, RawUntrackedLock, TryLockPolicy,
 };
 pub use singleton::SingletonMutex;
 

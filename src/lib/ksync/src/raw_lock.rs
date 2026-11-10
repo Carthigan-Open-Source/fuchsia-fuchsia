@@ -162,6 +162,28 @@ pub unsafe trait LockPolicy<L: RawLock> {
 /// [`release`](LockPolicy::release).
 pub unsafe trait ExclusiveLockPolicy<L: RawLock>: LockPolicy<L> {}
 
+/// Extension of [`ExclusiveLockPolicy`] for policies that support non-blocking exclusive lock
+/// acquisition (`try_lock`).
+///
+/// # Safety
+///
+/// Implementors must guarantee that when [`try_acquire`](Self::try_acquire) returns `true`,
+/// exclusive mutual exclusion on `lock` is established until the matching
+/// [`release`](LockPolicy::release) call completes, and when it returns `false`, `state` holds no
+/// acquired lock or active lockdep registration.
+pub unsafe trait TryLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
+    /// Attempts to acquire the raw synchronization lock without blocking.
+    ///
+    /// Returns `true` if the lock was acquired (initializing `state`), or `false` if the lock was
+    /// already held.
+    ///
+    /// # Safety
+    ///
+    /// Same safety requirements as [`LockPolicy::acquire`]. If `false` is returned, the caller
+    /// does not need to call [`LockPolicy::release`].
+    unsafe fn try_acquire(lock: &L, state: &mut Self::GuardState, args: Self::AcquireArgs) -> bool;
+}
+
 /// Trait defining a raw, un-instrumented synchronization lock abstraction.
 ///
 /// Implementors of `RawLock` supply the platform-specific lock storage, in-place pinning

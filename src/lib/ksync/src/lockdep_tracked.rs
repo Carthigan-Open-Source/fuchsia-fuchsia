@@ -4,6 +4,7 @@
 
 use crate::raw_lock::{
     ConstRawLock, ExclusiveLockPolicy, LockPolicy, RawAssertHeldLock, RawLock, RawSharedLock,
+    TryLockPolicy,
 };
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -549,6 +550,47 @@ unsafe impl<
 {
 }
 
+impl<L: RawLock, P: TryLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
+    LockdepTracked<L, P, LOCK_FLAGS>
+{
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn try_acquire_inner<LP: ExclusiveLockPolicy<L>>(
+        lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
+        state: &mut LockdepTrackedGuardState<P::GuardState>,
+        args: P::AcquireArgs,
+    ) -> bool {
+        // SAFETY: Caller upholds the `TryLockPolicy::try_acquire` contract.
+        let acquired = unsafe { P::try_acquire(&lock.lock, &mut state.state, args) };
+        if acquired {
+            #[cfg(feature = "lock_dep")]
+            // SAFETY: `lock` is initialized, `state.entry` is freshly `Default`-initialized per
+            // the `TryLockPolicy::try_acquire` contract, and the caller guarantees `state` is
+            // pinned on the stack for the duration of the lock hold.
+            unsafe {
+                lockdep_acquire(lock, &state.entry, 0, false);
+            }
+        }
+        acquired
+    }
+}
+
+// SAFETY: `LockdepTracked` delegates non-blocking lock acquisition to `P` (which implements
+// `TryLockPolicy<L>`) and records lockdep acquisition only when `P::try_acquire` succeeds.
+// Requiring the target lock's default policy to match `P` mirrors `ExclusiveLockPolicy`.
+unsafe impl<L: RawLock, P: TryLockPolicy<L>, const LOCK_FLAGS: lockdep::LockFlags>
+    TryLockPolicy<LockdepTracked<L, P, LOCK_FLAGS>> for LockdepTracked<L, P, LOCK_FLAGS>
+{
+    #[inline]
+    unsafe fn try_acquire(
+        lock: &LockdepTracked<L, P, LOCK_FLAGS>,
+        state: &mut Self::GuardState,
+        args: Self::AcquireArgs,
+    ) -> bool {
+        // SAFETY: Caller upholds the `TryLockPolicy::try_acquire` contract.
+        unsafe { Self::try_acquire_inner(lock, state, args) }
+    }
+}
 /// Implements `LockPolicy<LockdepTracked<L, LP, LOCK_FLAGS>>` and
 /// `ExclusiveLockPolicy<LockdepTracked<L, LP, LOCK_FLAGS>>` for a concrete policy type `$policy`
 /// by delegating to `LockdepTracked<L, $policy, LOCK_FLAGS>`.
@@ -712,6 +754,31 @@ macro_rules! impl_lockdep_tracked_lock_policy {
         $crate::impl_lockdep_tracked_lock_policy!(
             @impl $policy, [L: $crate::RawLock, LP: $crate::ExclusiveLockPolicy<L>,], L, LP
         );
+
+        // SAFETY: Delegates to `LockdepTracked<L, $policy, LOCK_FLAGS>`, and `$policy` guarantees
+        // exclusive mutual exclusion on `L` when `try_acquire` returns `true`.
+        unsafe impl<
+            L: $crate::RawLock,
+            LP: $crate::ExclusiveLockPolicy<L>,
+            const LOCK_FLAGS: $crate::LockFlags,
+        > $crate::TryLockPolicy<$crate::LockdepTracked<L, LP, LOCK_FLAGS>> for $policy
+        where
+            $policy: $crate::TryLockPolicy<L>,
+        {
+            #[inline]
+            unsafe fn try_acquire(
+                lock: &$crate::LockdepTracked<L, LP, LOCK_FLAGS>,
+                state: &mut Self::GuardState,
+                args: Self::AcquireArgs,
+            ) -> bool {
+                // SAFETY: Caller upholds the `TryLockPolicy::try_acquire` contract.
+                unsafe {
+                    <$crate::LockdepTracked<L, $policy, LOCK_FLAGS>>::try_acquire_inner(
+                        lock, state, args,
+                    )
+                }
+            }
+        }
     };
     ($policy:ty, $lock:ty, $default_policy:ty $(,)?) => {
         $crate::impl_lockdep_tracked_lock_policy!(

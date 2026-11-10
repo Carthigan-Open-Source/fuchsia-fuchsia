@@ -4,7 +4,7 @@
 
 use crate::{
     ExclusiveLockPolicy, LockPolicy, LockToken, RawAssertHeldLock, RawLock, RawUntrackedIrqLock,
-    RawUntrackedLock,
+    RawUntrackedLock, TryLockPolicy,
 };
 use core::marker::PhantomData;
 use core::pin::Pin;
@@ -328,6 +328,64 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> KMutexGuard<'a
                 core::ptr::write(state_addr, P::GuardState::default());
 
                 P::acquire(&mutex.mutex, &mut *state_addr, args);
+
+                let token_addr = addr_of_mut!((*this).token);
+                core::ptr::write(token_addr, LockToken::new());
+
+                Ok(())
+            })
+        }
+    }
+
+    /// Attempts to create a new stack-pinned validation guard without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` if the lock cannot be immediately acquired.
+    pub fn try_new(mutex: &'a KMutex<Class, M>) -> impl PinInit<Self, ()>
+    where
+        P: TryLockPolicy<M, AcquireArgs = ()>,
+    {
+        Self::try_new_with_args(mutex, ())
+    }
+
+    /// Attempts to create a new stack-pinned validation guard with policy acquire arguments
+    /// without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` if the lock cannot be immediately acquired.
+    pub fn try_new_with_args(
+        mutex: &'a KMutex<Class, M>,
+        args: P::AcquireArgs,
+    ) -> impl PinInit<Self, ()>
+    where
+        P: TryLockPolicy<M>,
+    {
+        const {
+            lockdep::validate_lock_flags(Class::FLAGS);
+            assert!(
+                !P::EXTERNAL_ORDER || (Class::FLAGS & lockdep::LOCK_FLAGS_NESTABLE) != 0,
+                "Externally ordered lock policies require a nestable lock class"
+            );
+        }
+
+        // SAFETY: The closure initializes all fields of `KMutexGuard` when returning `Ok(())`,
+        // and drops `state` before returning `Err(())` when `try_acquire` fails.
+        unsafe {
+            pin_init_from_closure(move |this: *mut Self| -> Result<(), ()> {
+                // SAFETY: `this` is a valid pointer to uninitialized memory allocated and pinned
+                // in place for `KMutexGuard`.
+                let state_addr = addr_of_mut!((*this).state);
+                core::ptr::write(state_addr, P::GuardState::default());
+
+                if !P::try_acquire(&mutex.mutex, &mut *state_addr, args) {
+                    core::ptr::drop_in_place(state_addr);
+                    return Err(());
+                }
+
+                let mutex_addr = addr_of_mut!((*this).mutex);
+                core::ptr::write(mutex_addr, Some(mutex));
 
                 let token_addr = addr_of_mut!((*this).token);
                 core::ptr::write(token_addr, LockToken::new());
@@ -1943,5 +2001,33 @@ mod tests {
         // SAFETY: `token` witnesses `tracked.mu` on `tracked`.
         assert_eq!(*unsafe { tracked.guard_mu(&token) }.val(), 123);
         assert_eq!(*guard.val(), 123);
+    }
+
+    #[test]
+    fn test_try_lock_policy_macro() {
+        type DefaultMutexPolicy = <crate::RawMutex as crate::RawLock>::DefaultPolicy;
+
+        stack_pin_init!(let s = pin_init!(MyGuardedStruct {
+            mu <- KMutex::init(),
+            data1: 7.into(),
+            data2: 8.into(),
+        }));
+
+        crate::try_lock!(let g = s.try_lock_mu_policy::<DefaultMutexPolicy>());
+        let mut g = g.expect("uncontested try_lock_mu_policy should succeed");
+        assert_eq!(*g.data1(), 7);
+        *g.as_mut().data1_mut() = 9;
+        assert_eq!(*g.data1(), 9);
+
+        // A second non-blocking acquisition while `g` holds `s.mu` must fail with `Err(())`.
+        crate::try_lock!(let g2 = s.try_lock_mu_policy::<DefaultMutexPolicy>());
+        assert!(g2.is_err());
+
+        g.release();
+
+        // After releasing `g`, `try_lock_mu_policy` succeeds again.
+        crate::try_lock!(let g3 = s.try_lock_mu_policy::<DefaultMutexPolicy>());
+        let g3 = g3.expect("try_lock_mu_policy after release should succeed");
+        assert_eq!(*g3.data1(), 9);
     }
 }
