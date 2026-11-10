@@ -183,8 +183,9 @@ BaseCapturer::InitializeSourceLink(const AudioObject& source,
       // For now, "loop in" (direct client-to-client) routing is unsupported.
       // For now, device clocks should not be adjustable.
       FX_CHECK(!source_stream->reference_clock()->adjustable());
-      return fpromise::ok(
-          std::make_pair(mix_stage_->AddInput(std::move(source_stream)), &mix_domain()));
+      return fpromise::ok(std::make_pair(
+          mix_stage_->AddInput(std::move(source_stream), std::nullopt, resampler_type()),
+          &mix_domain()));
 
     // If we are shut down, then I'm not sure why new links are being added, but
     // just go ahead and reject this one. We will be going away shortly.

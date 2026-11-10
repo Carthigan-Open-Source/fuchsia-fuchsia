@@ -63,5 +63,60 @@ TEST(CoefficientTableTest, ReadSlice) {
   }
 }
 
+// Verifies high-pass table spectral inversion against low-pass/all-pass tables and wing symmetry.
+TEST(SincFilterCoefficientTableTest, HighPassSymmetryAndSpectralInversion) {
+  auto hp_inputs = SincFilterCoefficientTable::MakeHighPassInputs(96000, kUltrasoundMinFrequencyHz);
+  EXPECT_TRUE(hp_inputs.high_pass);
+  EXPECT_EQ(hp_inputs.side_length, SincFilterCoefficientTable::kFracHighPassSideLength);
+
+  auto hp_table = SincFilterCoefficientTable::Create(hp_inputs);
+  ASSERT_NE(hp_table, nullptr);
+  EXPECT_EQ(hp_table->raw_table().size(), 28u * (1u << Fixed::Format::FractionalBits));
+  EXPECT_NE(hp_table->ReadSlice(0, 28), nullptr);
+
+  auto lp_inputs = SincFilterCoefficientTable::Inputs{
+      .side_length = hp_inputs.side_length,
+      .num_frac_bits = hp_inputs.num_frac_bits,
+      .rate_conversion_ratio = hp_inputs.rate_conversion_ratio,
+      .high_pass = false,
+  };
+  auto lp_table = SincFilterCoefficientTable::Create(lp_inputs);
+  ASSERT_NE(lp_table, nullptr);
+
+  auto ap_inputs = SincFilterCoefficientTable::Inputs{
+      .side_length = hp_inputs.side_length,
+      .num_frac_bits = hp_inputs.num_frac_bits,
+      .rate_conversion_ratio = 1.0,
+      .high_pass = false,
+  };
+  auto ap_table = SincFilterCoefficientTable::Create(ap_inputs);
+  ASSERT_NE(ap_table, nullptr);
+
+  // Spectral inversion must hold across all raw table indices: hp == ap - lp.
+  for (int64_t idx = 0; idx < hp_inputs.side_length; ++idx) {
+    EXPECT_FLOAT_EQ((*hp_table)[idx], (*ap_table)[idx] - (*lp_table)[idx]);
+  }
+
+  // At integer index 0: all_pass has 1.0f at index 0, so HP[0] == 1.0f - LP[0].
+  EXPECT_NEAR((*hp_table)[0], 1.0f - (*lp_table)[0], 1e-6f);
+
+  // At integer indices k > 0: all_pass is 0.0f, so HP[k << 13] == -LP[k << 13].
+  for (int64_t k = 1; k < 28; ++k) {
+    int64_t idx = k << Fixed::Format::FractionalBits;
+    EXPECT_NEAR((*hp_table)[idx], -(*lp_table)[idx], 1e-6f) << "tap k=" << k;
+  }
+
+  // Verify fractional slices are well-formed and match table lookups and spectral inversion.
+  for (int64_t frac = 1; frac < kFracOneFrame; ++frac) {
+    auto slice = hp_table->ReadSlice(frac, 28);
+    ASSERT_NE(slice, nullptr);
+    for (int64_t k = 0; k < 28; ++k) {
+      int64_t idx = frac + (k << Fixed::Format::FractionalBits);
+      EXPECT_FLOAT_EQ(slice[k], (*hp_table)[idx]);
+      EXPECT_FLOAT_EQ(slice[k], (*ap_table)[idx] - (*lp_table)[idx]);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace media_audio

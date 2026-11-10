@@ -99,7 +99,11 @@ audio_core_api_test_component("audio-capturer-error-test") {
 
 audio_core_api_test_component("audio-capturer-pipeline-test") {
   source = "audio_capturer_pipeline_test.cc"
-  executable_deps = [ "//sdk/lib/media/audio/cpp" ]
+  executable_deps = [
+    ":audio_api_test_shared",
+    "//sdk/lib/media/audio/cpp",
+    "//src/media/audio/lib/analysis",
+  ]
   test_type = "system"
 }
 
