@@ -1179,7 +1179,6 @@
                 "Syscall32Bit.Int80",
                 "Syscall32Bit.Syscall",
                 "Call32Bit.Disallowed",
-                "ChrootTest.ProcMemSelfMapsNoEscapeProcOpen",
                 "ConcurrencyTest.MultiProcessConcurrency",
                 "ElfTest.PIE",
                 "ElfTest.PIENonZeroStart",
@@ -1353,9 +1352,6 @@
 
                 // TODO(https://fxbug.dev/353534690) deflake
                 "AllInetTests/RawPacketTest.SendFrom*/*",
-
-                // TODO(https://fxbug.dev/358451956) deflake
-                "ChrootTest.ProcMountsMountinfoNoEscape",
 
                 // TODO(https://fxbug.dev/358452019) deflake
                 "SigstopTest.Correctness",
