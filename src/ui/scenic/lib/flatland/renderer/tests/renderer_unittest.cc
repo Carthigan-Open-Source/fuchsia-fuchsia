@@ -9,6 +9,7 @@
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
 #include <lib/fit/defer.h>
+#include <zircon/syscalls.h>
 
 #include <cstdint>
 #include <functional>
@@ -3320,7 +3321,8 @@ class VkRendererGpuSlotTest : public RendererTest {
     auto wait_result = out->collection_ptr->WaitForAllBuffersAllocated();
     ASSERT_TRUE(wait_result.is_ok());
     out->info = std::move(wait_result->buffer_collection_info().value());
-    out->per_buffer_bytes = out->info.settings()->buffer_settings()->size_bytes().value();
+    out->per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
+        out->info.settings()->buffer_settings()->size_bytes().value());
   }
 
   static void FillSolidRgbaBuffer(fuchsia_sysmem2::BufferCollectionInfo& info, uint32_t vmo_index,
@@ -3862,7 +3864,8 @@ VK_TEST_F(VkRendererGpuSlotTest,
   ASSERT_TRUE(client_wait.is_ok());
   const auto& client_info = client_wait->buffer_collection_info().value();
   ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
-  const uint64_t per_buffer_bytes = client_info.settings()->buffer_settings()->size_bytes().value();
+  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
+      client_info.settings()->buffer_settings()->size_bytes().value());
 
   const ImageMetadata protected_meta = {.collection_id = client_col_id,
                                         .identifier = allocation::GenerateUniqueImageId(),
@@ -3995,6 +3998,47 @@ VK_TEST_F(VkRendererGpuSlotTest, ConcurrentCreateGpuImageOnSameCollectionSucceed
       EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
     } else if (x >= 8 && x < 12 && y < 4) {
       EXPECT_EQ(pixel, glm::ivec4(0, 255, 0, 255));
+    } else {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
+    }
+  });
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageImportsAndRenders1x1Image) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  ASSERT_TRUE(InitRenderer());
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget());
+
+  // Vulkan's memory requirements for a 1x1 image can exceed sysmem's `size_bytes` (e.g. 256 vs 64
+  // bytes on Intel and Lavapipe). The import must succeed because the image still fits in the VMO.
+  AllocatedClientCollection client_col;
+  ASSERT_NO_FATAL_FAILURE(
+      AllocateClientCollection(&client_col, /*image_count=*/1, /*width=*/1, /*height=*/1));
+  EXPECT_EQ(client_col.per_buffer_bytes % zx_system_get_page_size(), 0u);
+  EXPECT_GE(client_col.per_buffer_bytes,
+            client_col.info.settings()->buffer_settings()->size_bytes().value());
+  const uint8_t kRed[] = {255u, 0u, 0u, 255u};
+  FillSolidRgbaBuffer(client_col.info, /*vmo_index=*/0, /*width=*/1, /*height=*/1, kRed);
+
+  const ImageMetadata meta = {.collection_id = client_col.id,
+                              .identifier = allocation::GenerateUniqueImageId(),
+                              .vmo_index = 0,
+                              .width = 1,
+                              .height = 1};
+  auto res =
+      renderer_->CreateGpuImage(meta, *client_col.gpu_collection, client_col.per_buffer_bytes);
+  ASSERT_TRUE(res.is_ok()) << "error " << static_cast<uint32_t>(res.error_value());
+
+  auto imported_collection = MakeGpuOnlyCollection(client_col);
+  auto img = MakeReadyImage(meta, imported_collection, std::move(res.value()));
+
+  const std::vector<ResolvedLayer> layers = {MakeImageLayer(img.get(), 0.f, 0.f, 4.f, 4.f)};
+  renderer_->Render(render_target_, layers, {});
+  renderer_->WaitIdle();
+
+  ForEachLinearTargetPixel([&](uint32_t x, uint32_t y, glm::ivec4 pixel) {
+    if (x < 4 && y < 4) {
+      EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
     } else {
       EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
     }

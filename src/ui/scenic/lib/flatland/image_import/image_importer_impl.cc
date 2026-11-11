@@ -1025,7 +1025,8 @@ void ImageImporterImpl::StartCollectionAllocationWaits(
               const auto& settings = info.settings().value();
               if (settings.buffer_settings().has_value() &&
                   settings.buffer_settings()->size_bytes().has_value()) {
-                collection->per_buffer_bytes_ = settings.buffer_settings()->size_bytes().value();
+                collection->per_buffer_bytes_ = ImportedCollection::VmoBytesPerBuffer(
+                    settings.buffer_settings()->size_bytes().value());
               }
               if (settings.image_format_constraints().has_value()) {
                 const auto& ic = settings.image_format_constraints().value();

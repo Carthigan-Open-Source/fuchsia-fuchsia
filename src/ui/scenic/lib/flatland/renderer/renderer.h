@@ -52,7 +52,9 @@ class Renderer : public allocation::BufferCollectionImporter {
 
   // Safe from any thread. Creates and memory-binds a client GPU image without
   // touching main-thread Escher state, rejecting images whose Vulkan memory
-  // requirements exceed `per_buffer_bytes` before allocation.
+  // requirements exceed `per_buffer_bytes` before allocation. `per_buffer_bytes`
+  // is the size of each buffer's VMO (`ImportedCollection::VmoBytesPerBuffer()`),
+  // not sysmem's `size_bytes`.
   //
   // Preconditions: `collection` must come from this `Renderer`, sysmem
   // allocation for `collection` must be complete, `metadata.collection_id` must

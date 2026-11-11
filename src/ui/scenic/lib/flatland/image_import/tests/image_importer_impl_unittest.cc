@@ -25,6 +25,7 @@
 #include <lib/zx/event.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
+#include <zircon/syscalls.h>
 #include <zircon/syscalls/object.h>
 
 #include <array>
@@ -1137,6 +1138,43 @@ TEST(ParseImageImportPolicyTest, RejectsMalformedOrUnknownOverrides) {
 TEST(ParseImageImportPolicyDeathTest, AbortsOnInvalidPolicy) {
   ImageImporterImpl::Config cfg;
   EXPECT_DEATH(ParseImageImportPolicy("kinds=bogus", cfg), "Unknown kinds");
+}
+
+TEST_F(ImageImporterImplTest, PerBufferBytesIsSysmemSizeRoundedUpToPage) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  // A 1x1 RGBA buffer's `size_bytes` (64) can be smaller than Vulkan's memory requirements for the
+  // image, but the VMO is a whole page, so the renderer must be given the page-rounded size.
+  std::atomic<uint64_t> renderer_per_buffer_bytes{0};
+  renderer_->SetCreateGpuImageHook([&](ControllableRenderer& r,
+                                       const allocation::ImageMetadata& meta,
+                                       uint64_t per_buffer_bytes) {
+    renderer_per_buffer_bytes.store(per_buffer_bytes);
+    return r.MakeTrackedImage(meta.identifier);
+  });
+
+  auto coll = RegisterCollection(CollectionSpec{
+      .display_branch_succeeds = false,
+      .buffer_count = 1,
+      .per_buffer_bytes = 64,
+  });
+  ASSERT_TRUE(coll.registered_ok);
+  auto img = importer_->ImportImage(MakeMetadata(coll.id, /*vmo_index=*/0, 1, 1),
+                                    ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ASSERT_NE(img, nullptr);
+  RunLoopUntil([&] { return img->gpu_state() == ImportState::kReady; });
+
+  const uint64_t page_size = zx_system_get_page_size();
+  EXPECT_EQ(img->collection()->per_buffer_bytes(), page_size);
+  EXPECT_EQ(renderer_per_buffer_bytes.load(), page_size);
+  renderer_->SetCreateGpuImageHook(nullptr);
+
+  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(0), 0u);
+  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(1), page_size);
+  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(page_size), page_size);
+  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(page_size + 1), 2 * page_size);
 }
 
 TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMatrix) {

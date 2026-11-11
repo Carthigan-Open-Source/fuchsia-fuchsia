@@ -64,8 +64,16 @@ class ImportedCollection final {
   // Valid once `state()` is `kDisplayCapable`.
   uint32_t tiling_type() const;
 
-  // Valid once `state()` leaves `kRegistered` for `kDisplayCapable` or `kGpuOnly`.
+  // Valid once `state()` leaves `kRegistered` for `kDisplayCapable` or `kGpuOnly`. The size of each
+  // buffer's VMO (see `VmoBytesPerBuffer()`), which bounds the memory a GPU image may bind.
   uint64_t per_buffer_bytes() const;
+
+  // Returns the size of each buffer VMO in a sysmem collection whose `buffer_settings.size_bytes`
+  // is `sysmem_size_bytes`: the most memory an image in that buffer may bind. Sysmem VMOs are whole
+  // pages and `vmo_usable_start` is always 0, so this is `sysmem_size_bytes` rounded up to the page
+  // size. Vulkan's memory requirements for a small image can exceed `size_bytes` (e.g. 256 bytes
+  // for a 1x1 RGBA image whose `size_bytes` is 64) while still fitting in the VMO.
+  static uint64_t VmoBytesPerBuffer(uint64_t sysmem_size_bytes);
 
   // Returns the renderer's per-collection slot. Valid from main-thread
   // registration (`kRegistered`, `kDisplayCapable`, `kGpuOnly`, or `kFailed`

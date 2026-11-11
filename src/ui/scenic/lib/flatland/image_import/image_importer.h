@@ -28,7 +28,7 @@ enum class ImportImageError : uint32_t {
   kUnknownCollection = 1,
   kInvalidVmoIndex = 2,
   // Image extents fall outside sysmem's `[min_size, max_size]`, or Vulkan's
-  // `memory_requirements.size` exceeds sysmem's `per_buffer_bytes`.
+  // `memory_requirements.size` exceeds the collection's `per_buffer_bytes()`.
   kImageTooLarge = 3,
   kCollectionFailed = 4,
   kGpuImportFailed = 5,

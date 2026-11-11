@@ -128,9 +128,11 @@ and `ImportedImage` hold:
 - **`CreateGpuImage()`** (any thread, so GPU imports can run on workers) must
   not touch single-threaded Escher state (`EscherWeakPtr`,
   `ResourceRecycler`); an implementation copies what it needs from Escher on
-  main at construction. It checks the image against the collection's buffer
-  size and returns an image with memory already bound, so everything that can
-  fail happens here.
+  main at construction. It checks the image's Vulkan memory requirements
+  against the size of the collection's buffer VMOs (sysmem's `size_bytes`
+  rounded up to whole pages, because small images can need more than
+  `size_bytes`) and returns an image with memory already bound, so everything
+  that can fail happens here.
 - **Lazy texture wrap** (main thread only): the first `Render()` that samples
   a `kReady` image wraps it in an Escher texture. Wrapping cannot fail, so GPU
   `kReady` is terminal.

@@ -472,7 +472,7 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   }
   if (memory_requirements.size > per_buffer_bytes) {
     FX_LOGS(ERROR) << "Image memory requirements (" << memory_requirements.size
-                   << ") exceed sysmem buffer size (" << per_buffer_bytes << ").";
+                   << ") exceed buffer VMO size (" << per_buffer_bytes << ").";
     return fit::error(ImportImageError::kImageTooLarge);
   }
 
