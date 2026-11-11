@@ -316,10 +316,9 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
         self.fd_fc_obj._device_info = custom_types.DeviceInfo(
             name=_INPUT_ARGS["device_name"],
-            serial_number=None,
+            serial_number="12345678",
             address=None,
             serial_socket=None,
-            fastboot_node_id="12345678",
         )
 
         self.assertIsInstance(
@@ -355,7 +354,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_fastboot_init: mock.Mock,
     ) -> None:
         """Test case to make sure fuchsia_device falls back to FFX serial_number
-        for fastboot when fastboot_node_id and serial_number are not in device_info.
+        for fastboot when serial_number is not in device_info.
         """
         device_info: custom_types.DeviceInfo = self.fd_fc_obj._device_info
 
@@ -364,7 +363,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             serial_number=None,
             address=None,
             serial_socket=None,
-            fastboot_node_id=None,
         )
 
         self.assertIsInstance(
@@ -394,7 +392,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_serial_number: mock.Mock,
     ) -> None:
         """Test case to make sure fuchsia_device raises FuchsiaDeviceError when
-        accessing fastboot without fastboot_node_id/serial_number and FFX fails.
+        accessing fastboot without serial_number and FFX fails.
         """
         device_info: custom_types.DeviceInfo = self.fd_fc_obj._device_info
 
@@ -403,7 +401,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             serial_number=None,
             address=None,
             serial_socket=None,
-            fastboot_node_id=None,
         )
 
         with self.assertRaises(errors.FuchsiaDeviceError):
@@ -433,7 +430,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             serial_number=None,
             address=None,
             serial_socket=None,
-            fastboot_node_id=None,
         )
 
         with self.assertRaises(signals.TestAbortAll):
