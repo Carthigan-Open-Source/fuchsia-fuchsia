@@ -1142,23 +1142,56 @@ def gen_and_load():
         return {"error": f"cannot read <build dir>/tests.json: {e}"}
 
 
-# Check whether a GN group root label still has a BUILD.gn file on disk
-# (Case 1 full BUILD.gn removal deletes an off-CQ leaf package's BUILD.gn).
+# Check whether a GN group root label still has its BUILD.gn file and target
+# on disk (full BUILD.gn removal or wrapper-only BUILD.gn retention deletes
+# an off-CQ leaf package's `group("tests")`).
 def _gn_root_pkg_has_build_gn(lbl):
     if not lbl.startswith("//"):
         return True
-    rel_pkg = lbl[2:].split(":", 1)[0].strip("/")
+    rel_pkg, sep, raw_tgt = lbl[2:].partition(":")
+    rel_pkg = rel_pkg.strip("/")
+    tgt_name = (
+        raw_tgt.split("(", 1)[0].strip()
+        if sep
+        else os.path.basename(rel_pkg)
+    )
     gn_p = (
         os.path.join(workdir, rel_pkg, "BUILD.gn")
         if rel_pkg
         else os.path.join(workdir, "BUILD.gn")
     )
-    if os.path.isfile(gn_p):
+    if (
+        not os.path.isfile(gn_p)
+        and rel_pkg
+        and not rel_pkg.startswith("build/secondary/")
+    ):
+        gn_p = os.path.join(workdir, "build", "secondary", rel_pkg, "BUILD.gn")
+    if not os.path.isfile(gn_p):
+        return False
+    if rel_pkg not in touched_dirs or not tgt_name:
         return True
-    if rel_pkg and not rel_pkg.startswith("build/secondary/"):
-        return os.path.isfile(
-            os.path.join(workdir, "build", "secondary", rel_pkg, "BUILD.gn")
-        )
+    try:
+        with open(gn_p, encoding="utf-8", errors="replace") as fh:
+            gn_clean = vtp._blank_gn_comments(fh.read())
+    except OSError:
+        return False
+    if re.search(
+        r'\b[A-Za-z_]\w*\(\s*"' + re.escape(tgt_name) + r'"\s*\)', gn_clean
+    ):
+        return True
+    if re.search(r"\bstandardized_test_groups\s*\(", gn_clean):
+        return True
+    for suffix, tmpl_re in (
+        ("_test", r"rustc_library|rustc_binary|rustc_proc_macro"),
+        ("_tests", r"ffx_plugin"),
+    ):
+        if tgt_name.endswith(suffix) and len(tgt_name) > len(suffix):
+            owner = tgt_name[: -len(suffix)]
+            if re.search(
+                r"\b(?:" + tmpl_re + r')\(\s*"' + re.escape(owner) + r'"\s*\)',
+                gn_clean,
+            ):
+                return True
     return False
 
 
@@ -1377,28 +1410,11 @@ def is_stale_planter_managed_restore_failure(gen_err):
 
 
 # Regenerate with original `args.gn` whenever files or `args.gn` were swapped so
-# Ninja sees the exact post-change build graph. Ignore failures caused solely by
-# pre-refresh `# planter-managed` test labels in `args.gn` when post-change
-# product-root `fx gen` already succeeded.
-if ran_revert_or_custom_args:
-    restore_gen_err = run_gen()
-    if restore_gen_err is not None:
-        if is_stale_planter_managed_restore_failure(restore_gen_err):
-            add(
-                "tests_json_parity_planter_args_stale",
-                "INFO",
-                "`fx gen` succeeded with CQ product roots; restoring pre-refresh "
-                f"`# planter-managed` `args.gn` labels reported: {restore_gen_err}",
-            )
-        else:
-            add(
-                "tests_json_parity_fx_gen_failed",
-                "ERROR",
-                f"`fx gen` after restoring the change and args.gn failed "
-                f"({restore_gen_err}).",
-                remediation=FX_GEN_REMEDIATION,
-            )
-            finish()
+# Ninja sees the exact post-change build graph, then report any baseline or
+# post-change product-root `fx gen` failure before inspecting `restore_gen_err`
+# so pre-refresh `# planter-managed` labels in `args.gn` never mask real build
+# graph errors.
+restore_gen_err = run_gen() if ran_revert_or_custom_args else None
 
 if baseline.get("error") is not None:
     add(
@@ -1420,6 +1436,24 @@ if after is None or after.get("error") is not None:
         remediation=FX_GEN_REMEDIATION,
     )
     finish()
+
+if restore_gen_err is not None:
+    if is_stale_planter_managed_restore_failure(restore_gen_err):
+        add(
+            "tests_json_parity_planter_args_stale",
+            "INFO",
+            "`fx gen` succeeded with CQ product roots; restoring pre-refresh "
+            f"`# planter-managed` `args.gn` labels reported: {restore_gen_err}",
+        )
+    else:
+        add(
+            "tests_json_parity_fx_gen_failed",
+            "ERROR",
+            f"`fx gen` after restoring the change and args.gn failed "
+            f"({restore_gen_err}).",
+            remediation=FX_GEN_REMEDIATION,
+        )
+        finish()
 
 package_states = {}
 for d in sorted(touched_dirs):

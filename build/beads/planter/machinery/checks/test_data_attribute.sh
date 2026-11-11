@@ -1112,44 +1112,341 @@ def check_runtime_test_data_path_probing(bazel_text, d, change_base):
         )
 
 
+_starlark_env_cache = {}
+
+
+# Evaluate simple Starlark constant, list, dict, string-op, and comprehension AST nodes.
+def _eval_starlark_expr(node, env):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out = []
+        for elt in node.elts:
+            val = _eval_starlark_expr(elt, env)
+            if isinstance(val, str):
+                out.append(val)
+            elif isinstance(val, list):
+                out.extend(x for x in val if isinstance(x, str))
+        return out
+    if isinstance(node, ast.Dict):
+        out = {}
+        for k_node, v_node in zip(node.keys, node.values):
+            if k_node is None:
+                continue
+            k_val = _eval_starlark_expr(k_node, env)
+            v_val = _eval_starlark_expr(v_node, env)
+            if isinstance(k_val, str):
+                out[k_val] = v_val if isinstance(v_val, str) else ""
+        return out
+    if isinstance(node, ast.BinOp):
+        left = _eval_starlark_expr(node.left, env)
+        right = _eval_starlark_expr(node.right, env)
+        if isinstance(node.op, ast.Add):
+            if isinstance(left, str) and isinstance(right, str):
+                return left + right
+            if isinstance(left, list) and isinstance(right, list):
+                return left + right
+        if isinstance(node.op, ast.BitOr):
+            if isinstance(left, dict) and isinstance(right, dict):
+                merged = dict(left)
+                merged.update(right)
+                return merged
+        if isinstance(node.op, ast.Mod) and isinstance(left, str):
+            sub = right if isinstance(right, str) else "__placeholder__"
+            try:
+                return left % sub
+            except TypeError:
+                return re.sub(r"%s", sub, left)
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id == "select" and node.args:
+            sel_dict = node.args[0]
+            if isinstance(sel_dict, ast.Dict):
+                merged_dict = {}
+                merged_list = []
+                saw_dict = False
+                for v_node in sel_dict.values:
+                    v_val = _eval_starlark_expr(v_node, env)
+                    if isinstance(v_val, dict):
+                        saw_dict = True
+                        merged_dict.update(v_val)
+                    elif isinstance(v_val, list):
+                        merged_list.extend(v_val)
+                return merged_dict if saw_dict else merged_list
+        if isinstance(node.func, ast.Attribute):
+            recv = _eval_starlark_expr(node.func.value, env)
+            args = [_eval_starlark_expr(a, env) for a in node.args]
+            if isinstance(recv, str) and all(isinstance(a, str) for a in args):
+                meth = node.func.attr
+                if meth == "removeprefix" and len(args) == 1:
+                    return recv[len(args[0]) :] if recv.startswith(args[0]) else recv
+                if meth == "removesuffix" and len(args) == 1:
+                    return (
+                        recv[: len(recv) - len(args[0])]
+                        if args[0] and recv.endswith(args[0])
+                        else recv
+                    )
+                if meth == "replace" and len(args) == 2:
+                    return recv.replace(args[0], args[1])
+                if meth in ("strip", "lstrip", "rstrip") and len(args) <= 1:
+                    return getattr(recv, meth)(*args)
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if isinstance(gen.target, ast.Name) and not gen.ifs:
+            seq = _eval_starlark_expr(gen.iter, env)
+            if isinstance(seq, list):
+                out = []
+                for item in seq:
+                    sub_env = dict(env)
+                    sub_env[gen.target.id] = item
+                    val = _eval_starlark_expr(node.elt, sub_env)
+                    if isinstance(val, str):
+                        out.append(val)
+                return out
+    if isinstance(node, ast.DictComp) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if isinstance(gen.target, ast.Name) and not gen.ifs:
+            seq = _eval_starlark_expr(gen.iter, env)
+            if isinstance(seq, list):
+                out = {}
+                for item in seq:
+                    sub_env = dict(env)
+                    sub_env[gen.target.id] = item
+                    k_val = _eval_starlark_expr(node.key, sub_env)
+                    v_val = _eval_starlark_expr(node.value, sub_env)
+                    if isinstance(k_val, str):
+                        out[k_val] = v_val if isinstance(v_val, str) else ""
+                return out
+    return None
+
+
+# Build a cached map of top-level Starlark variable bindings for `<pkg>/BUILD.bazel`.
+def _starlark_env_for_pkg(pkg, fallback_text=None):
+    if pkg and pkg in _starlark_env_cache:
+        return _starlark_env_cache[pkg]
+    txt = fallback_text
+    if txt is None and pkg is not None:
+        bz = os.path.join(workdir, pkg, "BUILD.bazel")
+        if os.path.isfile(bz):
+            try:
+                txt = open(bz, encoding="utf-8", errors="ignore").read()
+            except OSError:
+                txt = ""
+    env = {}
+    if txt:
+        try:
+            tree = ast.parse(txt)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for stmt in tree.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    tgt = stmt.targets[0]
+                    if isinstance(tgt, ast.Name):
+                        val = _eval_starlark_expr(stmt.value, env)
+                        if val is not None:
+                            env[tgt.id] = val
+    if pkg:
+        _starlark_env_cache[pkg] = env
+    return env
+
+
+# Parse a Starlark rule call block into `(rule_name, evaluated_kwargs_dict)`.
+def _parse_rule_block_kwargs(blk, env):
+    try:
+        mod = ast.parse(blk.strip())
+    except SyntaxError:
+        return "", {}
+    if len(mod.body) != 1 or not isinstance(mod.body[0], ast.Expr):
+        return "", {}
+    call = mod.body[0].value
+    if not isinstance(call, ast.Call):
+        return "", {}
+    rname = call.func.id if isinstance(call.func, ast.Name) else ""
+    kwargs = {}
+    for kw in call.keywords:
+        if kw.arg:
+            val = _eval_starlark_expr(kw.value, env)
+            if val is not None:
+                kwargs[kw.arg] = val
+    return rname, kwargs
+
+
+# Parse an in-repo Bazel label into `(pkg, target_name)` relative to `cur_pkg`.
+def _parse_inrepo_bazel_label(label, cur_pkg):
+    lbl = label[1:] if label.startswith("@//") else label
+    if lbl.startswith(":"):
+        return cur_pkg, lbl[1:]
+    if lbl.startswith("//"):
+        body = lbl[2:]
+        if ":" in body:
+            pkg, tname = body.split(":", 1)
+        else:
+            pkg = body.strip("/")
+            tname = os.path.basename(pkg)
+        return pkg.strip("/"), tname
+    return None
+
+
+# Resolve staged artifact basenames produced by a `srcs` entry in `host_test_data_files`.
+def _resolve_bazel_src_staged_basenames(src_entry, cur_pkg, fallback_text=None):
+    names = set()
+    direct = os.path.basename(src_entry.split(":", 1)[-1].strip().rstrip("/"))
+    if direct:
+        names.add(direct)
+    if cur_pkg is None:
+        return names
+    parsed = _parse_inrepo_bazel_label(src_entry, cur_pkg)
+    seen = set()
+    while parsed and parsed not in seen and len(seen) < 4:
+        seen.add(parsed)
+        tpkg, tname = parsed
+        fb = fallback_text if tpkg == cur_pkg else None
+        rblk = _pkg_rule_blocks(tpkg, fallback_text=fb).get(tname)
+        if not rblk:
+            break
+        env = _starlark_env_for_pkg(tpkg, fallback_text=fb)
+        rkind, rkwargs = _parse_rule_block_kwargs(rblk, env)
+        if rkind == "alias":
+            actual = rkwargs.get("actual")
+            parsed = (
+                _parse_inrepo_bazel_label(actual, tpkg)
+                if isinstance(actual, str)
+                else None
+            )
+            continue
+        if rkind == "cipd_prebuilt_file":
+            out_or_path = rkwargs.get("out") or rkwargs.get("path")
+            if isinstance(out_or_path, str):
+                b = os.path.basename(out_or_path.strip().rstrip("/"))
+                if b:
+                    names.add(b)
+        elif rkind == "genrule":
+            outs = rkwargs.get("outs")
+            if isinstance(outs, list) and outs:
+                b = os.path.basename(outs[0].strip().rstrip("/"))
+                if b:
+                    names.add(b)
+        elif rkind in ("copy_file", "write_file"):
+            out_val = rkwargs.get("out")
+            if isinstance(out_val, str):
+                b = os.path.basename(out_val.strip().rstrip("/"))
+                if b:
+                    names.add(b)
+        for out_attr in ("output_name", "binary_name", "tool_output_name"):
+            oval = rkwargs.get(out_attr)
+            if isinstance(oval, str) and oval.strip():
+                ob = os.path.basename(oval.strip().rstrip("/"))
+                if ob:
+                    names.add(ob)
+                    if rkind in ("fx_cc_shared_library", "cc_shared_library"):
+                        names.add(f"lib{ob}.so")
+        if rkind in ("fx_cc_shared_library", "cc_shared_library"):
+            names.add(f"lib{tname}.so")
+        break
+    return names
+
+
 # Map each `test_data/<subdir>` destination of a host_test_data_map / host_test_data_files
 # rule block to the basenames it stages there.
-def host_test_data_dest_entries(rule_kind, blk):
+def host_test_data_dest_entries(rule_kind, blk, pkg="", pkg_text=None):
     dests = {}
+    env = _starlark_env_for_pkg(pkg, fallback_text=pkg_text)
+    _, kwargs = _parse_rule_block_kwargs(blk, env)
     if rule_kind == "host_test_data_map":
-        fm_m = re.search(r"^\s*files_map\s*=\s*\{(.*?)\}", blk, re.M | re.S)
-        if fm_m:
-            for dest_key, _ in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', fm_m.group(1)):
-                parts = dest_key.strip("/").split("/")
-                if len(parts) >= 3 and parts[0] == "test_data":
-                    dests.setdefault(f"{parts[0]}/{parts[1]}", set()).add(parts[-1])
+        fmap = kwargs.get("files_map")
+        dest_keys = list(fmap.keys()) if isinstance(fmap, dict) else []
+        if not dest_keys:
+            fm_m = re.search(r"^\s*files_map\s*=\s*\{(.*?)\}", blk, re.M | re.S)
+            if fm_m:
+                dest_keys = [
+                    dk
+                    for dk, _ in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', fm_m.group(1))
+                ]
+        for dest_key in dest_keys:
+            if dest_key.startswith(("//", "@", ":")):
+                continue
+            parts = dest_key.strip("/").split("/")
+            if len(parts) >= 3 and parts[0] == "test_data":
+                dests.setdefault(f"{parts[0]}/{parts[1]}", set()).add(parts[-1])
     else:
-        dm = re.search(r'^\s*dest_dir\s*=\s*"([^"]+)"', blk, re.M)
-        if dm:
-            parts = dm.group(1).strip("/").split("/")
-            if len(parts) >= 2 and parts[0] == "test_data":
-                names = dests.setdefault(f"{parts[0]}/{parts[1]}", set())
-                for src in list_attr(blk, "srcs") or []:
-                    bname = os.path.basename(src.split(":", 1)[-1]).strip()
-                    if bname:
-                        names.add(bname)
+        dd_val = kwargs.get("dest_dir")
+        if not isinstance(dd_val, str):
+            dm = re.search(r'^\s*dest_dir\s*=\s*"([^"]+)"', blk, re.M)
+            dd_val = dm.group(1) if dm else ""
+        parts = dd_val.strip("/").split("/") if dd_val else []
+        if len(parts) >= 2 and parts[0] == "test_data":
+            names = dests.setdefault(f"{parts[0]}/{parts[1]}", set())
+            srcs = kwargs.get("srcs")
+            if not isinstance(srcs, list):
+                srcs = list_attr(blk, "srcs") or []
+            for src in srcs:
+                for bname in _resolve_bazel_src_staged_basenames(
+                    src, pkg, fallback_text=pkg_text
+                ):
+                    names.add(bname)
     return dests
+
+
+GN_HOST_TEST_DATA_OUT_RE = re.compile(
+    r"^\$\{?root_out_dir\}?/(test_data/[^/\"${}]+)/(.+)$"
+)
+
+
+# Expand GN copy/host_test_data source placeholders (`{{source_file_part}}`,
+# `{{source_name_part}}`, `{{source_extension}}`) in an output filename pattern.
+def _expand_gn_source_output_basename(out_base, src_path):
+    src_base = os.path.basename(src_path.strip().rstrip("/"))
+    if not src_base or "$" in src_base or "{" in src_base or "}" in src_base:
+        return ""
+    dot = src_base.rfind(".")
+    if dot > 0:
+        src_name = src_base[:dot]
+        src_ext = src_base[dot + 1 :]
+    else:
+        src_name = src_base
+        src_ext = ""
+    expanded = (
+        out_base.replace("{{source_file_part}}", src_base)
+        .replace("{{source_name_part}}", src_name)
+        .replace("{{source_extension}}", src_ext)
+    )
+    if not expanded or "$" in expanded or "{" in expanded or "}" in expanded:
+        return ""
+    return expanded
+
+
+# Extract string literal sources from a GN `host_test_data` block (including `sources +=`
+# and local list variable references in the enclosing `BUILD.gn`).
+def _extract_gn_host_test_data_sources(blk, full_code):
+    src_lits = []
+    for sm in re.finditer(r"\bsources\s*\+?=\s*\[(.*?)\]", blk, re.S):
+        src_body = re.sub(r"get_label_info\([^)]*\)", "", sm.group(1))
+        src_lits.extend(re.findall(r'"([^"]+)"', src_body))
+    if not src_lits:
+        vm = re.search(r"\bsources\s*=\s*([A-Za-z_]\w*)\b", blk)
+        if vm:
+            vpat = r"\b" + re.escape(vm.group(1)) + r"\s*\+?=\s*\[(.*?)\]"
+            for lm in re.finditer(vpat, full_code, re.S):
+                lbody = re.sub(r"get_label_info\([^)]*\)", "", lm.group(1))
+                src_lits.extend(re.findall(r'"([^"]+)"', lbody))
+    return src_lits
 
 
 # Collect GN host_test_data staged basenames per destination directory across migrated
 # packages (current and change-base `BUILD.gn`).
 def _collect_gn_host_test_data_by_dest(pkgs, change_base):
     by_dest = {}
-    out_re = re.compile(
-        r"\$root_out_dir/(test_data/[^/\"{}]+)/(?:\{\{source_file_part\}\}|([^\"{}]+))"
-    )
     for pkg in pkgs:
         gn_path = os.path.join(workdir, pkg, "BUILD.gn")
         codes = []
         if os.path.isfile(gn_path):
             try:
                 codes.append(
-                    strip_gn_comments(open(gn_path, encoding="utf-8", errors="ignore").read())
+                    strip_gn_comments(
+                        open(gn_path, encoding="utf-8", errors="ignore").read()
+                    )
                 )
             except OSError:
                 pass
@@ -1163,27 +1460,36 @@ def _collect_gn_host_test_data_by_dest(pkgs, change_base):
                 htd_name = m.group(2)
                 open_b = m.end() - 1
                 blk = code[open_b : gn_closing_brace(code, open_b) + 1]
-                outs = list_attr(blk, "outputs") or []
+                outs = [
+                    s
+                    for om in re.finditer(r"\boutputs\s*\+?=\s*\[([^\]]*)\]", blk, re.S)
+                    for s in re.findall(r'"([^"]+)"', om.group(1))
+                ]
+                src_lits = None
                 for out_str in outs:
-                    om = out_re.search(out_str)
+                    om = GN_HOST_TEST_DATA_OUT_RE.match(out_str.strip())
                     if not om:
                         continue
                     dest_dir = om.group(1).strip("/")
-                    explicit_file = om.group(2)
+                    rel_out = om.group(2).strip("/")
+                    out_base = os.path.basename(rel_out)
+                    if not out_base:
+                        continue
                     dest_map = by_dest.setdefault(dest_dir, {})
                     origin = f"//{pkg}:{htd_name}"
-                    if explicit_file:
-                        bname = os.path.basename(explicit_file.strip("/"))
+                    if "{{" not in out_base:
+                        if (
+                            "$" not in out_base
+                            and "{" not in out_base
+                            and "}" not in out_base
+                        ):
+                            dest_map.setdefault(out_base, origin)
+                        continue
+                    if src_lits is None:
+                        src_lits = _extract_gn_host_test_data_sources(blk, code)
+                    for s_lit in src_lits:
+                        bname = _expand_gn_source_output_basename(out_base, s_lit)
                         if bname:
-                            dest_map.setdefault(bname, origin)
-                        continue
-                    src_m = re.search(r"^\s*sources\s*=\s*\[(.*?)\]", blk, re.M | re.S)
-                    if not src_m:
-                        continue
-                    src_body = re.sub(r"get_label_info\([^)]*\)", "", src_m.group(1))
-                    for s_lit in re.findall(r'"([^"]+)"', src_body):
-                        bname = os.path.basename(s_lit.strip().rstrip("/"))
-                        if bname and not bname.startswith(("$", "{")):
                             dest_map.setdefault(bname, origin)
     return by_dest
 
@@ -1201,7 +1507,10 @@ def _collect_bazel_host_test_data_by_dest(pkgs):
             continue
         for hm in HOST_TEST_DATA_RULE_RE.finditer(text):
             blk = block_at(text, hm.end() - 1)
-            for dest_dir, names in host_test_data_dest_entries(hm.group(1), blk).items():
+            entries = host_test_data_dest_entries(
+                hm.group(1), blk, pkg=pkg, pkg_text=text
+            )
+            for dest_dir, names in entries.items():
                 by_dest.setdefault(dest_dir, set()).update(names)
     return by_dest
 
@@ -1217,7 +1526,9 @@ def check_omitted_host_test_data_entries(text, d, gn_by_dest, bazel_by_dest):
         blk = block_at(text, hm.end() - 1)
         nm = re.search(r'^\s+name\s*=\s*"([^"]+)"', blk, re.M)
         tname = nm.group(1) if nm else "?"
-        target_dests = set(host_test_data_dest_entries(rule_kind, blk))
+        target_dests = set(
+            host_test_data_dest_entries(rule_kind, blk, pkg=d, pkg_text=text)
+        )
         for dest_dir in sorted(target_dests):
             gn_entries = gn_by_dest.get(dest_dir, {})
             staged = bazel_by_dest.get(dest_dir, set())
@@ -1225,7 +1536,7 @@ def check_omitted_host_test_data_entries(text, d, gn_by_dest, bazel_by_dest):
                 b
                 for b in sorted(gn_entries)
                 if b not in staged
-                and not re.search(r"\b" + re.escape(b) + r"\b", comments_blob)
+                and not re.search(r"(?<!\w)" + re.escape(b) + r"(?!\w)", comments_blob)
             ]
             if not missing:
                 continue

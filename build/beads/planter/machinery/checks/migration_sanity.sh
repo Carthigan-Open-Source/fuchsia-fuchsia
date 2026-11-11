@@ -572,6 +572,352 @@ def find_uncollected_rust_dylib_dep(pdir, seed_names):
     return None
 
 
+_3p_repo_map_cache = {}
+_bazel_pkg_license_cache = {}
+_HOST_SELECT_KEYS = frozenset(
+    {
+        "@platforms//os:linux",
+        "@platforms//os:macos",
+        "@platforms//os:windows",
+        "//build/bazel/platforms:is_host",
+        "//build/bazel/platforms:is_linux",
+        "//build/bazel/platforms:is_mac",
+    }
+)
+_NON_SHIPPING_LICENSE_RULES = frozenset(
+    {
+        "alias",
+        "config_setting",
+        "package_group",
+        "license",
+        "package_info",
+        "test_suite",
+        "fuchsia_scrutiny_config",
+        "fuchsia_debug_symbols",
+        "current_py_toolchain",
+        "_fuchsia_assembly_developer_overrides_list",
+    }
+)
+
+
+# Map external Bazel repository names backed by third_party/ or prebuilt/ directories
+# in build/bazel/toplevel.MODULE.bazel (excluding collection_policy.bzl ignored repos).
+def _load_3p_bazel_repo_map():
+    if "map" in _3p_repo_map_cache:
+        return _3p_repo_map_cache["map"]
+    ignored_ws = set()
+    policy_path = os.path.join(
+        workdir,
+        "build",
+        "bazel_sdk",
+        "bazel_rules_fuchsia",
+        "fuchsia",
+        "private",
+        "licenses",
+        "collection_policy.bzl",
+    )
+    try:
+        pol_txt = open(policy_path, encoding="utf-8").read()
+        ws_m = re.search(r"\bworkspaces\s*=\s*(.*?)\n\s*\bpackages\s*=", pol_txt, re.S)
+        if ws_m:
+            for raw_tok in re.findall(r'"([^"]+)"', ws_m.group(1)):
+                ws_name = raw_tok.lstrip("@").split("//", 1)[0].split(":", 1)[0]
+                if ws_name:
+                    ignored_ws.add(ws_name)
+    except OSError:
+        pass
+    repo_map = {}
+    mod_path = os.path.join(workdir, "build", "bazel", "toplevel.MODULE.bazel")
+    try:
+        mod_tree = ast.parse(open(mod_path, encoding="utf-8").read(), filename=mod_path)
+    except Exception:
+        _3p_repo_map_cache["map"] = repo_map
+        return repo_map
+    mod_to_repo = {}
+    for node in mod_tree.body:
+        if not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+        ):
+            continue
+        fn = node.value.func.id
+        kws = {
+            kw.arg: kw.value.value
+            for kw in node.value.keywords
+            if kw.arg
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        }
+        if fn == "bazel_dep" and "name" in kws:
+            mname = kws["name"]
+            mod_to_repo[mname] = kws.get("repo_name", mname)
+        elif fn == "local_path_override" and "module_name" in kws and "path" in kws:
+            mname = kws["module_name"]
+            rel_p = kws["path"].strip("/")
+            if rel_p.startswith("fuchsia_build_generated/"):
+                gen_sub = rel_p.split("/", 1)[1]
+                for cand in (f"third_party/{gen_sub}/src", f"third_party/{gen_sub}"):
+                    if os.path.isdir(os.path.join(workdir, cand)):
+                        rel_p = cand
+                        break
+            if rel_p.startswith(("third_party/", "prebuilt/")):
+                for rname in (mname, mod_to_repo.get(mname, mname)):
+                    if rname and rname not in ignored_ws:
+                        repo_map[rname] = (rel_p, "")
+        elif fn == "new_local_repository" and "name" in kws and "path" in kws:
+            rname = kws["name"]
+            rel_p = kws["path"].strip("/")
+            if rel_p.startswith(("third_party/", "prebuilt/")) and rname not in ignored_ws:
+                repo_map[rname] = (rel_p, kws.get("build_file", ""))
+    _3p_repo_map_cache["map"] = repo_map
+    return repo_map
+
+
+# Extract non-host Bazel target label references from an attribute AST value.
+def _extract_non_host_bazel_refs(node, var_strs):
+    refs = []
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "select"
+        and node.args
+        and isinstance(node.args[0], ast.Dict)
+    ):
+        sel_dict = node.args[0]
+        str_keys = [
+            k.value
+            for k in sel_dict.keys
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        ]
+        has_fuchsia_key = any("fuchsia" in k for k in str_keys)
+        for k_node, v_node in zip(sel_dict.keys, sel_dict.values):
+            if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                ks = k_node.value
+                if ks in _HOST_SELECT_KEYS:
+                    continue
+                if has_fuchsia_key and ks == "//conditions:default":
+                    continue
+            refs.extend(_extract_non_host_bazel_refs(v_node, var_strs))
+        return refs
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if node.value.startswith((":", "//", "@")):
+            refs.append(node.value)
+        return refs
+    if isinstance(node, ast.Name) and node.id in var_strs:
+        refs.extend(var_strs[node.id])
+        return refs
+    for child in ast.iter_child_nodes(node):
+        refs.extend(_extract_non_host_bazel_refs(child, var_strs))
+    return refs
+
+
+# Parse package-level and per-target Bazel license metadata and dependency edges.
+def _parse_bazel_pkg_license_info(bpath):
+    if bpath in _bazel_pkg_license_cache:
+        return _bazel_pkg_license_cache[bpath]
+    if not os.path.isfile(bpath):
+        _bazel_pkg_license_cache[bpath] = None
+        return None
+    try:
+        tree = ast.parse(open(bpath, encoding="utf-8").read(), filename=bpath)
+    except Exception:
+        _bazel_pkg_license_cache[bpath] = None
+        return None
+    var_strs = {}
+    license_targets = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            var_strs[node.targets[0].id] = [
+                sub.value
+                for sub in ast.walk(node.value)
+                if isinstance(sub, ast.Constant)
+                and isinstance(sub.value, str)
+                and sub.value.startswith((":", "//", "@"))
+            ]
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "license"
+        ):
+            for kw in node.value.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    license_targets.add(kw.value.value)
+
+    def _has_license_metadata(val_node):
+        for lbl in _extract_non_host_bazel_refs(val_node, var_strs):
+            if lbl.startswith(":") and lbl[1:] in license_targets:
+                return True
+            if lbl.startswith(("//", "@")) and (
+                lbl.endswith((":license", "_license", ".license")) or ":license" in lbl
+            ):
+                return True
+        return False
+
+    skip_ref_attrs = {
+        "name",
+        "visibility",
+        "package_name",
+        "component_name",
+        "test_deps",
+        "test_compile_data",
+        "applicable_licenses",
+        "package_metadata",
+        "target_compatible_with",
+        "exec_compatible_with",
+        "toolchains",
+        "features",
+        "_sdk_coverage_shard",
+        "_fuchsia_sdk_debug_symbols",
+    }
+    pkg_has_lic = False
+    targets = {}
+    for node in tree.body:
+        if not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+        ):
+            continue
+        fn = node.value.func.id
+        kws = {kw.arg: kw.value for kw in node.value.keywords if kw.arg}
+        if fn == "package":
+            if "default_applicable_licenses" in kws and _extract_non_host_bazel_refs(
+                kws["default_applicable_licenses"], var_strs
+            ):
+                pkg_has_lic = True
+            if "default_package_metadata" in kws and _has_license_metadata(
+                kws["default_package_metadata"]
+            ):
+                pkg_has_lic = True
+        n_node = kws.get("name")
+        if not (isinstance(n_node, ast.Constant) and isinstance(n_node.value, str)):
+            continue
+        has_t_lic = False
+        if "applicable_licenses" in kws and _extract_non_host_bazel_refs(
+            kws["applicable_licenses"], var_strs
+        ):
+            has_t_lic = True
+        if "package_metadata" in kws and _has_license_metadata(kws["package_metadata"]):
+            has_t_lic = True
+        refs = []
+        for k_arg, v_node in kws.items():
+            if k_arg not in skip_ref_attrs:
+                refs.extend(_extract_non_host_bazel_refs(v_node, var_strs))
+        targets[n_node.value] = (fn, has_t_lic, refs)
+    res = (pkg_has_lic, targets)
+    _bazel_pkg_license_cache[bpath] = res
+    return res
+
+
+# Find third_party, prebuilt, or external-repository Bazel targets in the transitive
+# closure of `seed_names` in `pdir` that lack `applicable_licenses` / `LicenseInfo`
+# metadata required by `fuchsia_licenses_collection` (`verify_licenses_collection`).
+def find_unlicensed_3p_bazel_deps(pdir, seed_names):
+    repo_map = _load_3p_bazel_repo_map()
+    queue = [
+        ("", pdir, name.lstrip(":"))
+        for name in seed_names
+        if name and not name.startswith(("//", "@"))
+    ]
+    visited = set()
+    visited_pkgs = set()
+    unlicensed = []
+    while queue:
+        repo, cur_pkg, cur_name = queue.pop(0)
+        if (repo, cur_pkg, cur_name) in visited:
+            continue
+        visited.add((repo, cur_pkg, cur_name))
+        visited_pkgs.add((repo, cur_pkg))
+        if len(visited_pkgs) > 600:
+            break
+        if repo:
+            if repo not in repo_map:
+                continue
+            base_p, bf_lbl = repo_map[repo]
+            if bf_lbl and not cur_pkg:
+                bf_body = bf_lbl[2:] if bf_lbl.startswith("//") else bf_lbl
+                bp, bt = bf_body.split(":", 1) if ":" in bf_body else ("", bf_body)
+                bpath = os.path.join(workdir, bp, bt)
+            elif cur_pkg:
+                bpath = os.path.join(workdir, base_p, cur_pkg, "BUILD.bazel")
+            else:
+                bpath = os.path.join(workdir, base_p, "BUILD.bazel")
+        else:
+            bpath = os.path.join(workdir, cur_pkg, "BUILD.bazel")
+        info = _parse_bazel_pkg_license_info(bpath)
+        if not info or cur_name not in info[1]:
+            continue
+        pkg_has_lic, targets = info
+        rule, has_t_lic, refs = targets[cur_name]
+        is_3p = (
+            bool(repo)
+            or (
+                "third_party" in cur_pkg
+                and not cur_pkg.startswith("third_party/rust_crates/empty/")
+            )
+            or ("prebuilt" in cur_pkg)
+        )
+        if cur_pkg.startswith("bundles/assembly/bazel_inputs"):
+            is_3p = False
+        if (
+            is_3p
+            and rule not in _NON_SHIPPING_LICENSE_RULES
+            and not (pkg_has_lic or has_t_lic)
+        ):
+            lbl = f"@{repo}//{cur_pkg}:{cur_name}" if repo else f"//{cur_pkg}:{cur_name}"
+            if lbl not in unlicensed:
+                unlicensed.append(lbl)
+        for r in refs:
+            if r.startswith(":"):
+                queue.append((repo, cur_pkg, r[1:]))
+            elif r.startswith("@@//") or (not repo and r.startswith("//")):
+                body = r[4:] if r.startswith("@@//") else r[2:]
+                if body.startswith(("conditions:", "build/", "sdk/fidl/")):
+                    continue
+                if ":" in body:
+                    sp, st = body.split(":", 1)
+                else:
+                    sp = body.strip("/")
+                    st = os.path.basename(sp)
+                sp = sp.strip("/")
+                if sp:
+                    queue.append(("", sp, st))
+            elif repo and r.startswith("//"):
+                body = r[2:]
+                if body.startswith("conditions:"):
+                    continue
+                if ":" in body:
+                    sp, st = body.split(":", 1)
+                else:
+                    sp = body.strip("/")
+                    st = os.path.basename(sp) if sp else repo
+                queue.append((repo, sp.strip("/"), st))
+            elif r.startswith("@"):
+                r_clean = r.lstrip("@")
+                if "//" not in r_clean:
+                    continue
+                r_repo, r_rest = r_clean.split("//", 1)
+                if r_repo not in repo_map:
+                    continue
+                if ":" in r_rest:
+                    sp, st = r_rest.split(":", 1)
+                else:
+                    sp = r_rest.strip("/")
+                    st = os.path.basename(sp) if sp else r_repo
+                queue.append((r_repo, sp.strip("/"), st))
+    return unlicensed
+
+
 _system_stub_shlib_cache = {}
 _REAL_BAZEL_SHLIB_RULES = (
     "idk_cc_shared_library",
@@ -5444,6 +5790,45 @@ for pkg_dir in sorted(candidate_dirs):
                 )
                 _emit(findings, "gn_fuchsia_package_kept_for_rust_dylib_debug_symbols", "INFO", grel, gline, info_msg, info_rem)
                 continue
+            # Keep fuchsia_package in BUILD.gn when its transitive Bazel dependency
+            # closure reaches third_party, prebuilt, or external-repository targets
+            # lacking Bazel applicable_licenses metadata (which fails
+            # verify_licenses_collection on release product builders).
+            unlicensed_deps = find_unlicensed_3p_bazel_deps(pdir, dep_locals)
+            if unlicensed_deps:
+                unlic_str = ", ".join(f"`{d}`" for d in unlicensed_deps[:4])
+                findings[:] = [
+                    f
+                    for f in findings
+                    if not (
+                        f.get("category") == "gn_package_kept_above_sentinel"
+                        and f.get("file") == grel
+                        and f.get("line") == gline
+                    )
+                ]
+                info_msg = (
+                    f'GN `{gtmpl}("{gname}")` in \'{grel}\' stays above '
+                    "`## BAZEL2GN SENTINEL` because its transitive Bazel dependency "
+                    "closure reaches third-party or external-repository target(s) "
+                    f"({unlic_str}) without Bazel `applicable_licenses` metadata, "
+                    "which fails `verify_licenses_collection` on release builders."
+                )
+                info_rem = (
+                    f'Keep `{gtmpl}("{gname}")` above `## BAZEL2GN SENTINEL` in '
+                    f"'{grel}' bridged via `//bundles/assembly/bazel_inputs/{pdir}` "
+                    "until those transitive dependencies declare Bazel "
+                    "`applicable_licenses` metadata."
+                )
+                _emit(
+                    findings,
+                    "gn_fuchsia_package_kept_for_unlicensed_3p_deps",
+                    "INFO",
+                    grel,
+                    gline,
+                    info_msg,
+                    info_rem,
+                )
+                continue
             pkg_attr = (
                 f'package_name = "{gn_pkg_name}", ' if gn_pkg_name != gname else ""
             )
@@ -5643,8 +6028,83 @@ for pkg_dir in sorted(candidate_dirs):
                 )
             return found_dylib
 
+        # Reject assembled non-test fx_package targets whose transitive Bazel closure
+        # reaches third-party, prebuilt, or external-repository targets without
+        # applicable_licenses metadata (which fails verify_licenses_collection in CQ).
+        def check_fx_package_unlicensed_3p_deps(f_pkgs, brel, grel, pdir):
+            found_unlicensed = False
+            bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
+            has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
+                git_lines(["show", f"{change_base}:{bridge_rel}"])
+            )
+            for fpkg in f_pkgs:
+                if fpkg.get("testonly"):
+                    continue
+                vis = fpkg.get("vis_items") or []
+                is_assembled = has_pkg_bridge or any(
+                    v.startswith("//bundles/assembly") for v in vis
+                )
+                if not is_assembled:
+                    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
+                    if os.path.isfile(asm_bz):
+                        try:
+                            asm_txt = open(asm_bz, encoding="utf-8").read()
+                            is_assembled = f'"//{pdir}' in asm_txt
+                        except OSError:
+                            pass
+                if not is_assembled:
+                    continue
+                seeds = [fpkg["name"]] + sorted(fpkg.get("dep_refs", ()))
+                unlicensed_deps = find_unlicensed_3p_bazel_deps(pdir, seeds)
+                if not unlicensed_deps:
+                    continue
+                found_unlicensed = True
+                pname = fpkg["name"]
+                unlic_str = ", ".join(f"`{d}`" for d in unlicensed_deps[:4])
+                msg = (
+                    f'Assembled `fx_package(name = "{pname}")` in \'{brel}\' '
+                    "transitively depends on third-party or external-repository "
+                    f"Bazel target(s) ({unlic_str}) that lack `applicable_licenses` "
+                    "metadata. Switching this package from its "
+                    f"`//bundles/assembly/bazel_inputs/{pdir}` bridge to a native "
+                    "Bazel `fx_package` fails `verify_licenses_collection` on "
+                    "release product builders."
+                )
+                rem = (
+                    f'Do NOT dispute this finding in `disputed_findings`. Remove '
+                    f'`fx_package(name = "{pname}")` (and any `fx_packaged_binary` or '
+                    f"`fx_package` load left unused by `fx_component` targets) from "
+                    f"'{brel}', keep `fuchsia_package(\"{pname}\")` above "
+                    f"`## BAZEL2GN SENTINEL` in '{grel}' (while keeping `fx_component`, "
+                    "`fx_component_manifest`, and component-referenced "
+                    f"`fx_packaged_binary` targets in '{brel}'), keep or restore the "
+                    f"`//bundles/assembly/bazel_inputs/{pdir}` bridge in "
+                    "`bundles/assembly/BUILD.bazel`, "
+                    "`bundles/assembly/bazel_inputs/BUILD.gn`, and "
+                    f"`bundles/assembly/bazel_inputs/{pdir}/BUILD.{{gn,bazel}}`, "
+                    f"remove `Bazel-Migration-Target: //{pdir}:{pname}` from commit "
+                    "footers, and note the `verify_licenses_collection` blocker in "
+                    "the commit message."
+                )
+                _emit(
+                    findings,
+                    "fx_package_unlicensed_3p_deps",
+                    "error",
+                    brel,
+                    fpkg["line"],
+                    msg,
+                    rem,
+                )
+            return found_unlicensed
+
         has_uncollected_dylib_fx_pkg = check_fx_package_rust_dylib_debug_symbols(
             fx_pkgs, bazel_rel, gn_rel, pkg_dir
+        )
+        has_unlicensed_3p_fx_pkg = check_fx_package_unlicensed_3p_deps(
+            fx_pkgs, bazel_rel, gn_rel, pkg_dir
+        )
+        has_blocked_assembled_fx_pkg = (
+            has_uncollected_dylib_fx_pkg or has_unlicensed_3p_fx_pkg
         )
         bazel_text_raw = open(bazel_abs, encoding="utf-8").read()
         migrated_pkg_names = {t["name"] for t in bazel_targets} | {t["package_name"] for t in fx_pkgs}
@@ -5911,7 +6371,7 @@ for pkg_dir in sorted(candidate_dirs):
                         for other_n, (other_t, _, other_b) in gn_info["pre_targets"].items()
                     )
                 )
-                if (is_dup_pkg or is_dup_bin) and not has_uncollected_dylib_fx_pkg:
+                if (is_dup_pkg or is_dup_bin) and not has_blocked_assembled_fx_pkg:
                     if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_has_external_gn_callers(pkg_dir, gname):
                         drop_sentinel_note = (
                             f", delete the `## BAZEL2GN SENTINEL` section and generated targets "
@@ -6008,7 +6468,7 @@ for pkg_dir in sorted(candidate_dirs):
         if (
             (has_bridge_files or in_assembly_bazel or in_assembly_inputs_gn)
             and not bridge_kept
-            and not has_uncollected_dylib_fx_pkg
+            and not has_blocked_assembled_fx_pkg
         ):
             _emit(findings, "stale_assembly_bazel_inputs_bridge", "error", bridge_gn_rel if has_bridge_files else (assembly_bazel_rel if in_assembly_bazel else assembly_inputs_gn_rel), 1, (
                     f"Package '//{pkg_dir}:{fx_pkg_name}' is defined as `fx_package` in '{bazel_rel}', "
