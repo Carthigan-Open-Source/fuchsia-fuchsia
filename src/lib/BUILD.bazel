@@ -130,6 +130,7 @@ test_suite(
         "//src/lib/uuid:tests",
         "//src/lib/vmo_store:tests",
         "//src/lib/watch_handler:watch-handler-tests",
+        "//src/lib/webpki-roots-fuchsia:tests",
         "//src/lib/zxc/tests:zxc-tests",
     ],
 )
