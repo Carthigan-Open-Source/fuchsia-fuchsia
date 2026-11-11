@@ -1143,17 +1143,17 @@ mod tests {
             node.get_block::<_, inspect_format::Node>(|node_block| {
                 assert_eq!(node_block.child_count(), 0);
             });
-            assert!(inspector.copy_blob_vmo_data("recorded-0").is_none());
+            assert_eq!(inspector.copy_blob_vmo_data("recorded-0"), Err(crate::Error::VmoMissing));
 
             // Record a second blob property and let `node` drop out of scope.
             node.record_blob_property("recorded2", 16, |blob| {
                 blob.write_at(0, b"dropped").unwrap();
             });
-            assert!(inspector.copy_blob_vmo_data("recorded2-1").is_some());
+            assert!(inspector.copy_blob_vmo_data("recorded2-1").is_ok());
         }
 
         // Dropping `node` drops the recorded `BlobProperty` and removes it from `blobs`.
-        assert!(inspector.copy_blob_vmo_data("recorded2-1").is_none());
+        assert_eq!(inspector.copy_blob_vmo_data("recorded2-1"), Err(crate::Error::VmoMissing));
         let state = inspector.state().unwrap();
         let guard = state.try_lock().unwrap();
         assert!(guard.blobs().is_empty());
