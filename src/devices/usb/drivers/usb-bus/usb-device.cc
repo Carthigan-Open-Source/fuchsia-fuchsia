@@ -1134,25 +1134,28 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
   auto get_descriptor_with_retry = [&](fdescriptor::DescriptorType type, uint8_t index, void* data,
                                        size_t length, size_t* out_actual) -> zx_status_t {
     zx_status_t desc_status = ZX_ERR_INTERNAL;
-    for (size_t attempt = 0; attempt < kMaxInitAttempts; ++attempt) {
+    for (size_t attempt = 0; attempt < kGetDescriptorMaxAttempts; ++attempt) {
       *out_actual = 0;
       desc_status = GetDescriptor(type, index, 0, data, length, out_actual);
-      if (desc_status == ZX_OK && *out_actual == length) {
+      if (desc_status == ZX_OK && *out_actual == length &&
+          static_cast<uint8_t*>(data)[1] == fidl::ToUnderlying(type)) {
         return ZX_OK;
       }
-      // Retry only short reads and STALLs. Control() resets EP0 after a STALL, but other
-      // transfer errors can leave EP0 halted, and a request queued to it never completes.
+      // Retry only short reads, replies carrying the wrong descriptor type, and STALLs. Control()
+      // resets EP0 after a STALL, but other transfer errors can leave EP0 halted, and a request
+      // queued to it never completes.
       if (desc_status == ZX_OK) {
         desc_status = ZX_ERR_IO;
       } else if (desc_status != ZX_ERR_IO_REFUSED) {
         return desc_status;
       }
-      if (attempt + 1 < kMaxInitAttempts) {
+      if (attempt + 1 < kGetDescriptorMaxAttempts) {
         zxlogf(WARNING,
-               "%s: GetDescriptor(type=0x%02x, index=%u, len=%zu) failed (%s, actual=%zu) on "
-               "attempt %zu/%zu; retrying",
+               "%s: GetDescriptor(type=0x%02x, index=%u, len=%zu) failed (%s, actual=%zu, "
+               "bDescriptorType=0x%02x) on attempt %zu/%zu; retrying",
                __func__, fidl::ToUnderlying(type), index, length, zx_status_get_string(desc_status),
-               *out_actual, attempt + 1, kMaxInitAttempts);
+               *out_actual, *out_actual > 1 ? static_cast<uint8_t*>(data)[1] : 0, attempt + 1,
+               kGetDescriptorMaxAttempts);
         zx::nanosleep(zx::deadline_after(zx::msec(10)));
       }
     }
@@ -1257,21 +1260,12 @@ zx_status_t UsbDevice::Init(async_dispatcher_t* dispatcher) {
   // set configuration
   auto* config_desc = reinterpret_cast<usb_configuration_descriptor_t*>(
       config_descs_[current_config_index_].data());
-  for (size_t attempt = 0; attempt < kMaxInitAttempts; ++attempt) {
-    status = UsbControlOut(kStandardDeviceOut,
-                           fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
-                           config_desc->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
-    // Retry only STALLs, for the same reason as in get_descriptor_with_retry above.
-    if (status != ZX_ERR_IO_REFUSED) {
-      break;
-    }
-    if (attempt + 1 < kMaxInitAttempts) {
-      zxlogf(WARNING, "%s: kSetConfiguration(%u) failed (%s) on attempt %zu/%zu; retrying",
-             __func__, config_desc->b_configuration_value, zx_status_get_string(status),
-             attempt + 1, kMaxInitAttempts);
-      zx::nanosleep(zx::deadline_after(zx::msec(10)));
-    }
-  }
+  // Unlike the descriptor reads above, SET_CONFIGURATION is not retried. By this point the device
+  // has answered several EP0 requests, so a STALL here is the device rejecting the configuration
+  // value rather than a transient post-reset failure.
+  status = UsbControlOut(kStandardDeviceOut,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+                         config_desc->b_configuration_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
     zxlogf(ERROR, "%s: kSetConfiguration failed", __func__);
     return status;

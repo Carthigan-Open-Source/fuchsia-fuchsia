@@ -1228,6 +1228,9 @@ class EvilFakeHci : public FakeHci {
           case fdescriptor::DescriptorType::kDevice: {
             usb_device_descriptor_t* descriptor;
             request.Mmap(reinterpret_cast<void**>(&descriptor));
+            descriptor->b_length = sizeof(*descriptor);
+            descriptor->b_descriptor_type =
+                fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
             descriptor->b_num_configurations = 2;
             descriptor->id_vendor = kVendorId;
             descriptor->id_product = kProductId;
@@ -1240,6 +1243,9 @@ class EvilFakeHci : public FakeHci {
           case fdescriptor::DescriptorType::kConfiguration: {
             usb_configuration_descriptor_t* descriptor;
             request.Mmap(reinterpret_cast<void**>(&descriptor));
+            descriptor->b_length = sizeof(*descriptor);
+            descriptor->b_descriptor_type =
+                fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration);
             // Use the config descriptor lengths described in the constructor
             // arguments.
             descriptor->w_total_length =
@@ -1330,10 +1336,11 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorDifferentSizesAreRejected) {
   ASSERT_EQ(result, ZX_ERR_IO);
 }
 
-// Fake HCI implementation that injects a configurable number of initial failures (EP0 STALLs or
-// truncated reads) for each EP0 control request issued during UsbDevice::Init (GET_DESCRIPTOR
-// for the device descriptor, configuration descriptor header, and full configuration descriptor,
-// and SET_CONFIGURATION) before succeeding on subsequent attempts.
+// Fake HCI implementation that injects a configurable number of initial failures (EP0 STALLs,
+// truncated reads, or full-length replies carrying the wrong descriptor type) for each EP0 control
+// request issued during UsbDevice::Init (GET_DESCRIPTOR for the device descriptor, configuration
+// descriptor header, and full configuration descriptor before succeeding on subsequent attempts,
+// and SET_CONFIGURATION).
 class FlakyInitFakeHci : public FakeHci {
  public:
   FlakyInitFakeHci(async_dispatcher_t* dispatcher, size_t device_desc_failures,
@@ -1361,18 +1368,32 @@ class FlakyInitFakeHci : public FakeHci {
       switch (type) {
         case fdescriptor::DescriptorType::kDevice: {
           device_desc_attempts_++;
-          if (device_desc_attempts_ <= device_desc_failures_) {
-            // Alternate between an explicit error and a truncated transfer.
-            if (device_desc_attempts_ % 2 == 1) {
-              request.Complete(ZX_ERR_IO_REFUSED, 0);
-            } else {
-              request.Complete(ZX_OK, 4);
-            }
-            return;
-          }
           void* mapped = nullptr;
           request.Mmap(&mapped);
           auto* descriptor = static_cast<usb_device_descriptor_t*>(mapped);
+          if (device_desc_attempts_ <= device_desc_failures_) {
+            // Inject distinct failure modes across successive attempts to ensure each failure
+            // class (truncated reads, garbage/mismatched descriptor type, and STALLs) is retried.
+            if (device_desc_attempts_ % 3 == 1) {
+              // Case 1: Truncated read (short transfer). Returns fewer bytes than the descriptor
+              // length.
+              request.Complete(ZX_OK, 4);
+              return;
+            } else if (device_desc_attempts_ % 3 == 2) {
+              // Case 2: Full-length reply carrying the wrong descriptor type (e.g. kConfiguration
+              // instead of kDevice).
+              memset(descriptor, 0, sizeof(*descriptor));
+              descriptor->b_length = sizeof(*descriptor);
+              descriptor->b_descriptor_type =
+                  fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration);
+              request.Complete(ZX_OK, sizeof(*descriptor));
+              return;
+            } else {
+              // Case 3: Explicit STALL on EP0 (device rejects the request).
+              request.Complete(ZX_ERR_IO_REFUSED, 0);
+              return;
+            }
+          }
           descriptor->b_length = sizeof(*descriptor);
           descriptor->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
           descriptor->b_num_configurations = 1;
@@ -1462,12 +1483,12 @@ class FlakyInitFakeHci : public FakeHci {
   size_t set_config_attempts_ = 0;
 };
 
-TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorAndSetConfigFailures) {
+TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorFailures) {
   auto flaky_hci = std::make_unique<FlakyInitFakeHci>((*dispatcher_)->async_dispatcher(),
                                                       /*device_desc_failures=*/2,
                                                       /*config_header_failures=*/2,
                                                       /*config_full_failures=*/2,
-                                                      /*set_config_failures=*/2);
+                                                      /*set_config_failures=*/0);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
   timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
     return sync_completion_wait(completion, duration);
@@ -1490,13 +1511,37 @@ TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorAndSetConfigFailures) {
   EXPECT_EQ(flaky_hci->device_desc_attempts(), 3u);
   EXPECT_EQ(flaky_hci->config_header_attempts(), 3u);
   EXPECT_EQ(flaky_hci->config_full_attempts(), 3u);
-  EXPECT_EQ(flaky_hci->set_config_attempts(), 3u);
+  EXPECT_EQ(flaky_hci->set_config_attempts(), 1u);
 
   auto remove_result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(), [&]() {
     raw_device->DdkAsyncRemove();
     mock_ddk::ReleaseFlaggedDevices(root.get());
   });
   ASSERT_TRUE(remove_result.is_ok());
+}
+
+TEST_F(EvilDeviceTest, InitDoesNotRetrySetConfigurationStall) {
+  // A STALL on SET_CONFIGURATION means the device rejected the configuration value, so Init()
+  // fails immediately instead of re-sending it.
+  auto flaky_hci = std::make_unique<FlakyInitFakeHci>((*dispatcher_)->async_dispatcher(),
+                                                      /*device_desc_failures=*/0,
+                                                      /*config_header_failures=*/0,
+                                                      /*config_full_failures=*/0,
+                                                      /*set_config_failures=*/1);
+  fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
+  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
+    return sync_completion_wait(completion, duration);
+  });
+
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
+  auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
+  ASSERT_OK(endpoints);
+  auto device = fbl::MakeRefCounted<UsbDevice>(
+      root.get(), ddk::UsbHciProtocolClient(flaky_hci->proto()), std::move(endpoints->client),
+      kDeviceId, kHubId, kDeviceSpeed, timer, loop.dispatcher());
+  ASSERT_EQ(device->Init(loop.dispatcher()), ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(flaky_hci->set_config_attempts(), 1u);
 }
 
 TEST_F(EvilDeviceTest, InitFailsAfterExhaustingDescriptorRetries) {
