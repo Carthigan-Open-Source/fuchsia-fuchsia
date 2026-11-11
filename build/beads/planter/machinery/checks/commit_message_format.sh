@@ -1318,8 +1318,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         try:
             with open(f"{workdir}/{d}/BUILD.bazel") as fh:
                 own = fh.read()
-            has_tests |= bool(re.search(r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
-                                        r'|^\s*(host_\w*test|rustc_test|fx_test|fx_unittest_package|test_suite)\(', own, re.M))
+            has_tests |= bool(
+                re.search(
+                    r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
+                    r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_test|fx_unittest_package|test_suite)\(",
+                    own,
+                    re.M,
+                )
+            )
         except OSError:
             pass
         parts = d.split("/")
@@ -2253,89 +2259,262 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "(parent BUILD files, `*.gni` lists) need no mention. Keep the body in "
                 "sync as changes are added or removed during review. First confirm the shared edit is needed at "
                 "all (e.g. test-only files belong in `test_data`, not in a rule edit forwarding `data`).")
-    # Collect target names defined in current or pre-migration BUILD.bazel / BUILD.gn files
-    # so target names like `rustc_test("rust_test")` or `:cc_test` are not mistaken for rules.
-    def collect_package_target_names(pkg_dirs):
-        names = set()
+    # Collect target names and path segments defined in current or pre-migration build files
+    # so target, crate, binary, or directory names are not mistaken for Bazel rules.
+    def collect_package_target_names(pkg_dirs, extra_paths):
+        names = {
+            seg
+            for p in list(pkg_dirs) + list(extra_paths)
+            for seg in p.replace(".", "/").split("/")
+            if seg
+        }
         gn_target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)')
-        bz_name_re = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.M)
+        bz_attr_re = re.compile(
+            r'\b(?:name|crate_name|binary_name|gn_output_name)\s*=\s*"([^"]+)"'
+        )
         for pkg_d in pkg_dirs:
-            try:
-                with open(f"{workdir}/{pkg_d}/BUILD.bazel", encoding="utf-8") as fh:
-                    bz_txt = fh.read()
-            except OSError:
-                bz_txt = ""
-            if bz_txt:
-                bz_names = bz_name_re.findall(bz_txt)
+            base_bz = git("show", f"{base_rev}:{pkg_d}/BUILD.bazel") if base_rev else ""
+            cur_bz = read_committed_or_wt(f"{pkg_d}/BUILD.bazel", base_bz)
+            for bz_txt in (cur_bz, base_bz):
+                if not bz_txt:
+                    continue
+                bz_names = bz_attr_re.findall(bz_txt)
                 names.update(bz_names)
-                if re.search(r"\bwith_(?:host_)?unit_tests\b", bz_txt):
-                    names.update(f"{n}_test" for n in bz_names)
-            gn_sources = []
-            try:
-                with open(f"{workdir}/{pkg_d}/BUILD.gn", encoding="utf-8") as fh:
-                    gn_sources.append(fh.read())
-            except OSError:
-                pass
-            if base_rev:
-                gn_sources.append(git("show", f"{base_rev}:{pkg_d}/BUILD.gn"))
-            for gn_txt in gn_sources:
+                names.update(f"{n}_test" for n in bz_names)
+            base_gn = git("show", f"{base_rev}:{pkg_d}/BUILD.gn") if base_rev else ""
+            cur_gn = read_committed_or_wt(f"{pkg_d}/BUILD.gn", base_gn)
+            for gn_txt in (cur_gn, base_gn):
                 if not gn_txt:
                     continue
-                has_unit_tests = bool(re.search(r"\bwith_unit_tests\s*=\s*true\b", gn_txt))
                 for tmpl, tname in gn_target_re.findall(gn_txt):
                     if tmpl == "import":
                         continue
                     names.add(tname)
-                    if has_unit_tests and tmpl.startswith("rustc_"):
-                        names.add(f"{tname}_test")
+                    names.add(f"{tname}_test")
         return names
 
-    # Check commit body for uncalled raw rules while ignoring target labels and target names.
-    def find_uncalled_body_rules(body_text, called_rules, pkg_target_names):
+    # Lazily load public Starlark symbols (.bzl) and GN templates (.gni) from the checkout
+    # when the commit body mentions a rule-like token not called in BUILD.bazel.
+    _repo_rule_catalog_cache = {}
+
+    def load_repo_rule_catalog():
+        if "data" in _repo_rule_catalog_cache:
+            return _repo_rule_catalog_cache["data"]
+        bzl_syms = set()
+        gn_tmpls = {
+            "action",
+            "action_foreach",
+            "copy",
+            "executable",
+            "generated_file",
+            "group",
+            "loadable_module",
+            "rust_library",
+            "rust_proc_macro",
+            "shared_library",
+            "source_set",
+            "static_library",
+            "test",
+        }
+        bzl_paths = git("ls-files", "*.bzl").splitlines()
+        untracked_bzl = git(
+            "ls-files", "--others", "--exclude-standard", "*.bzl"
+        ).splitlines()
+        sym_re = re.compile(
+            r"(?m)^([A-Za-z][A-Za-z0-9_]*)\s*=|^def\s+([A-Za-z][A-Za-z0-9_]*)\s*\("
+        )
+        for rel in dict.fromkeys(bzl_paths + untracked_bzl):
+            if not rel or rel.startswith("third_party/"):
+                continue
+            try:
+                with open(
+                    os.path.join(workdir, rel), encoding="utf-8", errors="replace"
+                ) as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            for m_s in sym_re.finditer(txt):
+                bzl_syms.add(m_s.group(1) or m_s.group(2))
+        gni_paths = git("ls-files", "*.gni").splitlines()
+        tmpl_re = re.compile(r'(?m)^\s*template\(\s*"([^"$]+)"\s*\)')
+        for rel in gni_paths:
+            if not rel or rel.startswith("third_party/"):
+                continue
+            try:
+                with open(
+                    os.path.join(workdir, rel), encoding="utf-8", errors="replace"
+                ) as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            gn_tmpls.update(tmpl_re.findall(txt))
+        _repo_rule_catalog_cache["data"] = (bzl_syms, gn_tmpls)
+        return _repo_rule_catalog_cache["data"]
+
+    # Locate the 1-based commit message body line containing a rule token.
+    def find_body_token_line(msg_lines, token):
+        tok_re = re.compile(r"(?<![\w.:/-])" + re.escape(token) + r"(?![\w.{-])")
+        for idx, raw in enumerate(msg_lines[1:], start=2):
+            if footer_line_re.match(raw):
+                break
+            if tok_re.search(raw):
+                return idx
+        return 1
+
+    # Check commit body for nonexistent Bazel macros and uncalled rules while ignoring
+    # target labels, target/crate/path names, and GN retention rationale clauses.
+    def check_body_rule_names(
+        msg_lines, body_text, called_rules, before_called_rules, pkg_target_names
+    ):
         raw_rule_re = re.compile(
             r"(?<![\w.:/])"
             r"(rust_(?:library|binary|test|proc_macro)|cc_(?:library|binary|test))"
             r"(?![\w.])"
         )
+        fuchs_rule_cand_re = re.compile(
+            r"(?<![\w.:/-])"
+            r"(fx_[a-z][a-z0-9_]*|host_[a-z0-9_]+_test|idk_[a-z][a-z0-9_]*"
+            r"|rustc_[a-z0-9_]*_(?:library|binary|test|macro|staticlib|cdylib|dylib))"
+            r"(?![\w.{-])"
+        )
+        bazel_only_rule_re = re.compile(
+            r"(?<![\w.:/-])"
+            r"(fx_[a-z][a-z0-9_]*|host_(?:cc|rustc|go|py|shac)_test|wrap_host_rust_test)"
+            r"(?![\w.{-])"
+        )
+        positive_mig_sent_re = re.compile(
+            r"^(?:[-*]\s+)?(?:this\s+(?:cl|change|commit|patch)\s+)?"
+            r"(?:migrates?|converts?|moves?|switches?|ports?|defines?|adds?|wraps?"
+            r"|packages?|uses?)\b",
+            re.I,
+        )
+        rationale_split_re = re.compile(
+            r"\b(?:because|since|while\s+keeping|keeping|retaining|omitting|without"
+            r"|instead\s+of|rather\s+than|from)\b",
+            re.I,
+        )
         call_arg_prefix_re = re.compile(r"""[A-Za-z_]\w*\(\s*["'`]?$""")
         target_kw_prefix_re = re.compile(r"""(?:\btarget|\bname\s*=)\s*["'`]?$""", re.I)
-        explicit_rule_suffix_re = re.compile(r"""^(?:\s*\(|["'`]?\s+(?:rule|macro)s?\b)""", re.I)
-        bad_rules = set()
+        explicit_rule_suffix_re = re.compile(
+            r"""^(?:\s*\(|["'`]?\s+(?:rule|macro)s?\b)""", re.I
+        )
+
+        meta_calls = {"load", "package", "exports_files", "glob", "select"}
+        shown_called = sorted(r for r in called_rules if r not in meta_calls)
+        called_hint = (
+            " (`BUILD.bazel` calls " + ", ".join(f"`{r}`" for r in shown_called) + ")"
+            if shown_called
+            else ""
+        )
+
+        def is_ignored_target_mention(text_blob, match_obj):
+            cand = match_obj.group(1)
+            prefix = text_blob[max(0, match_obj.start() - 64) : match_obj.start()]
+            suffix = text_blob[match_obj.end() : match_obj.end() + 24]
+            if call_arg_prefix_re.search(prefix) or target_kw_prefix_re.search(prefix):
+                return True
+            if cand in pkg_target_names and not explicit_rule_suffix_re.search(suffix):
+                return True
+            return False
+
+        nonexistent_rules = set()
+        for m in fuchs_rule_cand_re.finditer(body_text):
+            cand = m.group(1)
+            if cand in called_rules or cand in before_called_rules:
+                continue
+            if is_ignored_target_mention(body_text, m):
+                continue
+            bzl_syms, gn_tmpls = load_repo_rule_catalog()
+            if cand not in bzl_syms and cand not in gn_tmpls:
+                nonexistent_rules.add(cand)
+
+        for rule in sorted(nonexistent_rules):
+            ln_no = find_body_token_line(msg_lines, rule)
+            ne_msg = (
+                f"The commit body names `{rule}`, which does not exist as a Bazel rule "
+                f"or macro in the checkout{called_hint}."
+            )
+            ne_rem = (
+                f"Replace `{rule}` in the commit message body (and `CoderReport.summary`) "
+                "with the exact rule or macro name called in `BUILD.bazel`"
+                + (
+                    f" (such as {', '.join(f'`{r}`' for r in shown_called)})."
+                    if shown_called
+                    else "."
+                )
+            )
+            add("commit_body_nonexistent_bazel_rule", ln_no, ne_msg, ne_rem, severity="error")
+
+        bad_uncalled = set()
         for m in raw_rule_re.finditer(body_text):
             cand = m.group(1)
-            if cand in called_rules:
+            if cand in called_rules or cand in before_called_rules or cand in nonexistent_rules:
                 continue
-            prefix = body_text[max(0, m.start() - 64) : m.start()]
-            suffix = body_text[m.end() : m.end() + 24]
-            if call_arg_prefix_re.search(prefix) or target_kw_prefix_re.search(prefix):
+            if is_ignored_target_mention(body_text, m):
                 continue
-            if cand in pkg_target_names and not explicit_rule_suffix_re.search(suffix):
-                continue
-            bad_rules.add(cand)
-        return sorted(bad_rules)
+            bad_uncalled.add(cand)
 
-    # Body: name only the rules/macros actually called in the migrated BUILD.bazel files.
-    called = set()
-    for d in dirs:
-        try:
-            with open(f"{workdir}/{d}/BUILD.bazel") as fh:
-                called |= set(re.findall(r"^\s*([A-Za-z_]\w*)\(", fh.read(), re.M))
-        except OSError:
-            pass
-    if dirs and called:
-        pkg_target_names = collect_package_target_names(dirs)
-        for rule in find_uncalled_body_rules(body, called, pkg_target_names):
+        for _, _, para in body_paragraphs(msg_lines):
+            for sent in re.split(r"(?<!\be\.g)(?<!\bi\.e)(?<=[.;])\s+", para):
+                if not positive_mig_sent_re.match(sent):
+                    continue
+                lead_clause = rationale_split_re.split(sent, maxsplit=1)[0]
+                for m in bazel_only_rule_re.finditer(lead_clause):
+                    cand = m.group(1)
+                    if (
+                        cand in called_rules
+                        or cand in before_called_rules
+                        or cand in nonexistent_rules
+                    ):
+                        continue
+                    if is_ignored_target_mention(lead_clause, m):
+                        continue
+                    bad_uncalled.add(cand)
+
+        for rule in sorted(bad_uncalled):
+            ln_no = find_body_token_line(msg_lines, rule)
             uncalled_msg = (
-                f"The commit body names `{rule}`, which no migrated BUILD.bazel calls directly."
+                f"The commit body claims `{rule}`, which no migrated `BUILD.bazel` "
+                f"calls{called_hint}."
             )
             uncalled_rem = (
-                "Name only the rules/macros that define targets in BUILD.bazel, written as "
-                "`rustc_library()`; say which attribute generates implicit targets (e.g. "
-                '`with_host_unit_tests = True` generates "lib_test"). Refer to targets by '
-                'name and give the crate name separately when different (target "lib" '
-                '(crate name "foo")); put identifiers in backticks or quotes.'
+                f"Update `{rule}` in the commit message body (and `CoderReport.summary`) "
+                "to name only the rules/macros actually called in `BUILD.bazel`"
+                + (
+                    f" ({', '.join(f'`{r}`' for r in shown_called)}). "
+                    if shown_called
+                    else ". "
+                )
+                + "Say which attribute generates implicit targets (e.g. "
+                '`with_host_unit_tests = True` generates "lib_test"), and refer to '
+                'targets by name (giving `crate_name` separately when different).'
             )
-            add("commit_body_uncalled_rule", 1, uncalled_msg, uncalled_rem)
+            add("commit_body_uncalled_rule", ln_no, uncalled_msg, uncalled_rem, severity="error")
+
+    # Body: name only existing rules/macros actually called in the migrated BUILD.bazel files.
+    rule_scan_dirs = list(dict.fromkeys(dirs + all_cand_dirs))
+    bz_scan_files = list(
+        dict.fromkeys(
+            [f"{d}/BUILD.bazel" for d in rule_scan_dirs]
+            + [
+                f
+                for f in changed
+                if os.path.basename(f) in ("BUILD.bazel", "BUILD")
+            ]
+        )
+    )
+    called = set()
+    before_called = set()
+    for bz_rel in bz_scan_files:
+        base_bz_txt = git("show", f"{base_rev}:{bz_rel}") if base_rev else ""
+        cur_bz_txt = read_committed_or_wt(bz_rel, base_bz_txt)
+        if cur_bz_txt:
+            called |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", cur_bz_txt))
+        if base_bz_txt:
+            before_called |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", base_bz_txt))
+    if rule_scan_dirs and called:
+        pkg_target_names = collect_package_target_names(rule_scan_dirs, changed)
+        check_body_rule_names(lines, body, called, before_called, pkg_target_names)
     # Body: a crate_name that differs from its target name must not be presented as a target name.
     crates = {}
     for d in dirs:
@@ -2674,6 +2853,49 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         requires_bmt_footer = bool(
             dirs or migrated_targets or required_bmt_targets or m_tag or m_none
         )
+        # Require at least one Bazel build/test verification footer when targets are migrated.
+        def check_bazel_verification_test_footer():
+            if nothing_migrated or not (required_bmt_targets or migrated_targets):
+                return
+            has_bazel_cmd = any(
+                re.search(r"\bfx\s+bazel\s+(?:build|test)\b", raw_tl)
+                for _, raw_tl in test_lines
+            )
+            if has_bazel_cmd:
+                return
+            if has_tests and any(
+                re.search(r"\bfx\s+(?:-t\s+\S+\s+)?test\b", raw_tl)
+                for _, raw_tl in test_lines
+            ):
+                return
+            has_gn_bazel_bridge = any(
+                re.search(
+                    r"\bbazel_(?:host_tool|ffx_tool|fuchsia_package|action)\s*\(",
+                    read_committed_or_wt(f"{d_pkg}/BUILD.gn"),
+                )
+                for d_pkg in bmt_dirs
+            )
+            if has_gn_bazel_bridge and any(
+                re.search(r"\bfx\s+build\b", raw_tl) for _, raw_tl in test_lines
+            ):
+                return
+            sample_dirs = [f"@//{d_pkg}" for d_pkg in bmt_dirs[:4]] or [f"@//{first}"]
+            sample_cmd = "fx bazel build --config=fuchsia_platform " + " ".join(sample_dirs)
+            msg_text = (
+                "Commit message migrates Bazel target(s) without any `Test: fx bazel "
+                "build ...` or `Test: fx bazel test ...` footer verifying the migrated "
+                "Bazel target(s) (`fx build` on a `bazel2gn`-generated GN target only "
+                "compiles the GN copy)."
+            )
+            rem_text = (
+                f"Add a `Test:` footer that builds or tests the migrated Bazel target(s) "
+                f"(e.g. `Test: {sample_cmd}`, or `--config=host` / `fx bazel test "
+                "--config=host` for host targets/tests), alongside any GN `fx build` "
+                "consumer verification and ending with `Test: fx lint`."
+            )
+            add("missing_bazel_test_footer", footer_ln, msg_text, rem_text, severity="error")
+
+        check_bazel_verification_test_footer()
         if not bmt_lines and requires_bmt_footer and not nothing_migrated:
             add(
                 "missing_bazel_migration_target_footer",
@@ -3047,6 +3269,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "rust_test",
                 "cc_test",
                 "fx_cc_test",
+                "fx_cc_test_binary",
                 "go_test",
                 "py_test",
                 "host_test",
