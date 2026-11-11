@@ -45,5 +45,10 @@ if (is_host) {
     ]
     enable_mypy = false
     source_root = "jellyfish/python/jellyfish"
+    stubs_root = "stubs"
+    stubs = [
+      "__init__.pyi",
+      "_jellyfish.pyi",
+    ]
   }
 }

@@ -14,4 +14,5 @@ Added README.fuchsia.
 Added BUILD.gn.
 Added METADATA.textproto
 Added OWNERS
+Added stubs/ with Fuchsia-authored mypy type stubs for jellyfish._jellyfish.
 Checked out tag v0.10.1.
