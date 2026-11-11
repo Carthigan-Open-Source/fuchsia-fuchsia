@@ -159,12 +159,7 @@ struct NetworkData {
 impl From<NetworkEventMetadata> for NetworkData {
     fn from(metadata: NetworkEventMetadata) -> Self {
         let NetworkEventMetadata { id, name, transport, is_fuchsia_provisioned, .. } = metadata;
-        Self {
-            id: id,
-            name: name.unwrap_or_else(|| "unknown".to_string()),
-            transport: format!("{:?}", transport),
-            is_fuchsia_provisioned,
-        }
+        Self { id, name, transport: format!("{:?}", transport), is_fuchsia_provisioned }
     }
 }
 
@@ -281,7 +276,7 @@ mod tests {
     fn log_network_events<S: InspectSender>(processor: &mut NetworkPropertiesProcessor<S>) {
         let eth_metadata = NetworkEventMetadata {
             id: 0,
-            name: Some("eth0".to_string()),
+            name: "eth0".to_string(),
             transport: fnp_properties::NetworkType::Ethernet,
             is_fuchsia_provisioned: true,
             connectivity_state: None,
@@ -289,7 +284,7 @@ mod tests {
 
         let wlan_metadata = NetworkEventMetadata {
             id: 1,
-            name: Some("wlan0".to_string()),
+            name: "wlan0".to_string(),
             transport: fnp_properties::NetworkType::Wifi,
             is_fuchsia_provisioned: false,
             connectivity_state: None,
@@ -340,7 +335,7 @@ mod tests {
 
         let eth_metadata = NetworkEventMetadata {
             id: 0,
-            name: Some("eth0".to_string()),
+            name: "eth0".to_string(),
             transport: fnp_properties::NetworkType::Ethernet,
             is_fuchsia_provisioned: true,
             connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
@@ -348,7 +343,7 @@ mod tests {
 
         let wlan_metadata = NetworkEventMetadata {
             id: 1,
-            name: Some("wlan0".to_string()),
+            name: "wlan0".to_string(),
             transport: fnp_properties::NetworkType::Wifi,
             is_fuchsia_provisioned: false,
             connectivity_state: Some(fnp_properties::ConnectivityState::LocalConnectivity),
@@ -385,7 +380,7 @@ mod tests {
 
         let eth_metadata = NetworkEventMetadata {
             id: 0,
-            name: Some("eth0".to_string()),
+            name: "eth0".to_string(),
             transport: fnp_properties::NetworkType::Ethernet,
             is_fuchsia_provisioned: true,
             connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
@@ -509,7 +504,7 @@ mod tests {
         for i in 0..16 {
             let metadata = NetworkEventMetadata {
                 id: i as u64,
-                name: Some(format!("eth{}", i)),
+                name: format!("eth{}", i),
                 transport: fnp_properties::NetworkType::Ethernet,
                 is_fuchsia_provisioned: true,
                 connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
@@ -534,7 +529,7 @@ mod tests {
         // Log a 17th network. This should trigger eviction of slot 0 (network 0).
         let metadata = NetworkEventMetadata {
             id: 16,
-            name: Some("eth16".to_string()),
+            name: "eth16".to_string(),
             transport: fnp_properties::NetworkType::Ethernet,
             is_fuchsia_provisioned: true,
             connectivity_state: Some(fnp_properties::ConnectivityState::LocalConnectivity),

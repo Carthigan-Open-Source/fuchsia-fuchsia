@@ -661,6 +661,9 @@ async fn discovered_starnix_networks_dns(name: &str, check_type: DnsCheckType) {
             v6: Some(vec![]),
             ..Default::default()
         }),
+        name: Some("network1".to_string()),
+        network_type: Some(fnp_properties::NetworkType::Ethernet),
+        connectivity: Some(fnp_properties::ConnectivityState::FullConnectivity),
         ..Default::default()
     };
     assert_matches::assert_matches!(network_registry.add(&network1).await, Ok(Ok(())));
@@ -699,6 +702,9 @@ async fn discovered_starnix_networks_dns(name: &str, check_type: DnsCheckType) {
             v6: Some(vec![fidl_ip_v6!("2001:db8::2222")]),
             ..Default::default()
         }),
+        name: Some("network2".to_string()),
+        network_type: Some(fnp_properties::NetworkType::Ethernet),
+        connectivity: Some(fnp_properties::ConnectivityState::FullConnectivity),
         ..Default::default()
     };
     assert_matches::assert_matches!(network_registry.add(&network2).await, Ok(Ok(())));
@@ -770,6 +776,9 @@ async fn discovered_starnix_fuchsia_networks_dns(name: &str, check_type: DnsChec
             v6: Some(vec![]),
             ..Default::default()
         }),
+        name: Some("starnix_network".to_string()),
+        network_type: Some(fnp_properties::NetworkType::Ethernet),
+        connectivity: Some(fnp_properties::ConnectivityState::FullConnectivity),
         ..Default::default()
     };
     assert_matches::assert_matches!(network_registry.add(&starnix_network).await, Ok(Ok(())));

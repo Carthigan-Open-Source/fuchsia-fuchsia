@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Debug)]
 pub struct NetworkEventMetadata {
     pub id: u64,
-    pub name: Option<String>,
+    pub name: String,
     pub transport: fnp_properties::NetworkType,
     pub is_fuchsia_provisioned: bool,
     pub connectivity_state: Option<fnp_properties::ConnectivityState>,

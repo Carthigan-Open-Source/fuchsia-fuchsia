@@ -253,16 +253,27 @@ impl NetworksClient {
     }
 }
 
-#[derive(Debug, PartialEq, Default, Clone)]
+#[derive(Debug, PartialEq, Clone)]
 struct NetworkProperties {
     delegated: Option<DelegatedNetworkProperties>,
     dns_servers: Vec<fnet_name::DnsServer_>,
-    // TODO(https://fxbug.dev/567965129): Remove the following optional fields for shared
-    // Fuchsia/Starnix networks once all networks received from Starnix are required to
-    // have these fields.
+    // TODO(https://fxbug.dev/487288886): Remove the optional connectivity_state field for shared
+    // Fuchsia/Starnix networks once all Fuchsia-provisioned networks pass connectivity_state.
     connectivity_state: Option<fnp_properties::ConnectivityState>,
-    name: Option<String>,
-    network_type: Option<fnp_properties::NetworkType>,
+    name: String,
+    network_type: fnp_properties::NetworkType,
+}
+
+impl Default for NetworkProperties {
+    fn default() -> Self {
+        Self {
+            delegated: None,
+            dns_servers: Vec::new(),
+            connectivity_state: None,
+            name: String::new(),
+            network_type: fnp_properties::NetworkType::Unknown,
+        }
+    }
 }
 
 impl NetworkProperties {
@@ -276,12 +287,7 @@ impl std::fmt::Display for NetworkProperties {
         let NetworkProperties { name, network_type, connectivity_state, delegated, dns_servers } =
             self;
 
-        if let Some(name) = name {
-            write!(f, "name={name}")?;
-        }
-        if let Some(network_type) = network_type {
-            write!(f, ", type={}", network_type.as_str())?;
-        }
+        write!(f, "name={name}, type={}", network_type.as_str())?;
         if let Some(connectivity_state) = connectivity_state {
             write!(f, ", state={}", connectivity_state.as_str())?;
         }
@@ -610,12 +616,8 @@ impl RegisteredNetworks {
             };
 
             node.record_child(network_node_name, |net_node| {
-                if let Some(name) = &properties.name {
-                    net_node.record_string("name", name);
-                }
-                if let Some(network_type) = &properties.network_type {
-                    net_node.record_string("network_type", network_type.as_str());
-                }
+                net_node.record_string("name", &properties.name);
+                net_node.record_string("network_type", properties.network_type.as_str());
                 if let Some(connectivity_state) = &properties.connectivity_state {
                     net_node.record_string("connectivity_state", connectivity_state.as_str());
                 }
@@ -832,7 +834,7 @@ pub struct DelegatedNetworkProperties {
 }
 
 /// An event representing the properties that changed for a network.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct NetworkPropertiesChange {
     /// When true, this is a new network being added. Otherwise, this is an
     /// update to an existing network.
@@ -844,9 +846,22 @@ pub struct NetworkPropertiesChange {
     /// The new connectivity state of the network.
     pub connectivity_state: Option<fnp_properties::ConnectivityState>,
     /// The name of the network.
-    pub name: Option<String>,
+    pub name: String,
     /// The transport type of the network.
-    pub network_type: Option<fnp_properties::NetworkType>,
+    pub network_type: fnp_properties::NetworkType,
+}
+
+impl Default for NetworkPropertiesChange {
+    fn default() -> Self {
+        Self {
+            added: false,
+            delegated: None,
+            dns_servers: None,
+            connectivity_state: None,
+            name: String::new(),
+            network_type: fnp_properties::NetworkType::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -884,8 +899,8 @@ enum UpdateApplied {
         added: bool,
         changed_marks: bool,
         changed_dns: bool,
-        name: Option<String>,
-        network_type: Option<fnp_properties::NetworkType>,
+        name: String,
+        network_type: fnp_properties::NetworkType,
     },
 
     /// Network was removed, contains the NetworkId of the removed network.
@@ -921,9 +936,9 @@ struct ValidatedNetwork {
     network_id: NetworkId,
     delegated: DelegatedNetworkProperties,
     dns_servers: Vec<fnet_name::DnsServer_>,
-    connectivity: Option<fnp_properties::ConnectivityState>,
-    name: Option<String>,
-    network_type: Option<fnp_properties::NetworkType>,
+    connectivity: fnp_properties::ConnectivityState,
+    name: String,
+    network_type: fnp_properties::NetworkType,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -969,13 +984,19 @@ impl TryFrom<fnp_properties::Network> for ValidatedNetwork {
         let dns_servers =
             NetpolNetworksService::extract_dns_servers(&network.dns_servers, raw_network_id.into());
 
+        let connectivity =
+            network.connectivity.ok_or(NetworkValidationError::MissingNetworkInfo)?;
+        let name = network.name.ok_or(NetworkValidationError::MissingNetworkInfo)?;
+        let network_type =
+            network.network_type.ok_or(NetworkValidationError::MissingNetworkInfo)?;
+
         Ok(Self {
             network_id,
             delegated: DelegatedNetworkProperties { marks, starnix_handle },
             dns_servers,
-            connectivity: network.connectivity,
-            name: network.name,
-            network_type: network.network_type,
+            connectivity,
+            name,
+            network_type,
         })
     }
 }
@@ -1853,7 +1874,7 @@ impl NetpolNetworksService {
                                     added: true,
                                     delegated: Some(valid.delegated),
                                     dns_servers: Some(valid.dns_servers),
-                                    connectivity_state: valid.connectivity,
+                                    connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
                                 }),
@@ -1885,7 +1906,7 @@ impl NetpolNetworksService {
                                     added: false,
                                     delegated: Some(valid.delegated),
                                     dns_servers: Some(valid.dns_servers),
-                                    connectivity_state: valid.connectivity,
+                                    connectivity_state: Some(valid.connectivity),
                                     name: valid.name,
                                     network_type: valid.network_type,
                                 }),
@@ -2184,9 +2205,7 @@ impl NetpolNetworksService {
                     telemetry.send(TelemetryEvent::NetworkChanged(NetworkEventMetadata {
                         id: network_id.get().get(),
                         name: props.name.clone(),
-                        transport: props
-                            .network_type
-                            .unwrap_or(fnp_properties::NetworkType::Unknown),
+                        transport: props.network_type,
                         is_fuchsia_provisioned: network_id.is_fuchsia(),
                         connectivity_state: props.connectivity_state,
                     }));
@@ -2285,9 +2304,7 @@ impl NetpolNetworksService {
                             NetworkEventMetadata {
                                 id: default_network.get().get(),
                                 name: props.name.clone(),
-                                transport: props
-                                    .network_type
-                                    .unwrap_or(fnp_properties::NetworkType::Unknown),
+                                transport: props.network_type,
                                 is_fuchsia_provisioned: default_network.is_fuchsia(),
                                 connectivity_state: props.connectivity_state,
                             },
@@ -2375,8 +2392,8 @@ mod tests {
         fn added(&self, added: bool) -> NetworkPropertiesChange {
             NetworkPropertiesChange {
                 added,
-                name: Some(self.name.to_string()),
-                network_type: Some(self.network_type),
+                name: self.name.to_string(),
+                network_type: self.network_type,
                 ..Default::default()
             }
         }
@@ -2394,8 +2411,8 @@ mod tests {
                     .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
                 dns_servers,
                 connectivity_state,
-                name: Some(self.name.to_string()),
-                network_type: Some(self.network_type),
+                name: self.name.to_string(),
+                network_type: self.network_type,
             }
         }
 
@@ -2406,8 +2423,8 @@ mod tests {
                 added,
                 changed_marks,
                 changed_dns,
-                name: Some(self.name.to_string()),
-                network_type: Some(self.network_type),
+                name: self.name.to_string(),
+                network_type: self.network_type,
             }
         }
     }
@@ -2456,12 +2473,18 @@ mod tests {
                 marks: test_marks(),
                 ..Default::default()
             }),
+            name: NAME_1.to_string(),
+            network_type: fnp_properties::NetworkType::Ethernet,
             ..Default::default()
         }
     }
 
     fn fuchsia_properties() -> NetworkProperties {
-        NetworkProperties::default()
+        NetworkProperties {
+            name: NAME_1.to_string(),
+            network_type: fnp_properties::NetworkType::Ethernet,
+            ..Default::default()
+        }
     }
 
     fn added_properties(name: &str) -> NetworkPropertiesChange {
@@ -2470,8 +2493,8 @@ mod tests {
             delegated: None,
             dns_servers: None,
             connectivity_state: None,
-            name: Some(name.to_string()),
-            network_type: Some(fnp_properties::NetworkType::Ethernet),
+            name: name.to_string(),
+            network_type: fnp_properties::NetworkType::Ethernet,
         }
     }
 
@@ -2528,8 +2551,8 @@ mod tests {
                     .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
                 dns_servers: dns1,
                 connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
-                name: Some(net.name.to_string()),
-                network_type: Some(net.network_type),
+                name: net.name.to_string(),
+                network_type: net.network_type,
             }
         );
 
@@ -2553,8 +2576,8 @@ mod tests {
                     .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
                 dns_servers: dns2.clone(),
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
-                name: Some(net.name.to_string()),
-                network_type: Some(net.network_type),
+                name: net.name.to_string(),
+                network_type: net.network_type,
             }
         );
 
@@ -2581,8 +2604,8 @@ mod tests {
                     .map(|marks| DelegatedNetworkProperties { marks, ..Default::default() }),
                 dns_servers: dns2,
                 connectivity_state: Some(fnp_properties::ConnectivityState::NoConnectivity),
-                name: Some(net.name.to_string()),
-                network_type: Some(net.network_type),
+                name: net.name.to_string(),
+                network_type: net.network_type,
             }
         );
     }
@@ -3302,6 +3325,9 @@ mod tests {
                 ..Default::default()
             }
         )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Err(NetworkValidationError::MissingNetworkId);
         "missing network_id"
     )]
@@ -3314,18 +3340,27 @@ mod tests {
                 ..Default::default()
             }
         )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Err(NetworkValidationError::MissingNetworkId);
         "zero network_id"
     )]
     #[test_case(
         Some(1),
         None,
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Err(NetworkValidationError::MissingNetworkInfo);
         "missing network_info"
     )]
     #[test_case(
         Some(1),
         Some(fnp_properties::NetworkInfo::Fuchsia(Default::default())),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Err(NetworkValidationError::MissingNetworkInfo);
         "fuchsia network_info"
     )]
@@ -3338,6 +3373,9 @@ mod tests {
                 ..Default::default()
             }
         )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Err(NetworkValidationError::MissingNetworkInfo);
         "missing starnix handle"
     )]
@@ -3350,15 +3388,73 @@ mod tests {
                 ..Default::default()
             }
         )),
+        None,
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
+        Err(NetworkValidationError::MissingNetworkInfo);
+        "missing connectivity"
+    )]
+    #[test_case(
+        Some(1),
+        Some(fnp_properties::NetworkInfo::Starnix(
+            fnp_properties::StarnixNetworkInfo {
+                mark: Some(123),
+                handle: Some(1),
+                ..Default::default()
+            }
+        )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        None,
+        Some(fnp_properties::NetworkType::Ethernet),
+        Err(NetworkValidationError::MissingNetworkInfo);
+        "missing name"
+    )]
+    #[test_case(
+        Some(1),
+        Some(fnp_properties::NetworkInfo::Starnix(
+            fnp_properties::StarnixNetworkInfo {
+                mark: Some(123),
+                handle: Some(1),
+                ..Default::default()
+            }
+        )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        None,
+        Err(NetworkValidationError::MissingNetworkInfo);
+        "missing network_type"
+    )]
+    #[test_case(
+        Some(1),
+        Some(fnp_properties::NetworkInfo::Starnix(
+            fnp_properties::StarnixNetworkInfo {
+                mark: Some(123),
+                handle: Some(1),
+                ..Default::default()
+            }
+        )),
+        Some(fnp_properties::ConnectivityState::FullConnectivity),
+        Some(NAME_1.to_string()),
+        Some(fnp_properties::NetworkType::Ethernet),
         Ok(NetworkId::delegated(InterfaceId::new(1).unwrap()));
         "valid starnix network"
     )]
     fn test_validated_network_validation(
         network_id: Option<u32>,
         info: Option<fnp_properties::NetworkInfo>,
+        connectivity: Option<fnp_properties::ConnectivityState>,
+        name: Option<String>,
+        network_type: Option<fnp_properties::NetworkType>,
         expected: Result<NetworkId, NetworkValidationError>,
     ) {
-        let net = fnp_properties::Network { network_id, info, ..Default::default() };
+        let net = fnp_properties::Network {
+            network_id,
+            info,
+            connectivity,
+            name,
+            network_type,
+            ..Default::default()
+        };
         let result = ValidatedNetwork::try_from(net).map(|v| v.network_id);
         assert_eq!(result, expected);
     }
@@ -3371,6 +3467,9 @@ mod tests {
                 handle: Some(id.into()),
                 ..Default::default()
             })),
+            connectivity: Some(fnp_properties::ConnectivityState::FullConnectivity),
+            name: Some(NAME_1.to_string()),
+            network_type: Some(fnp_properties::NetworkType::Ethernet),
             ..Default::default()
         }
     }
@@ -3730,8 +3829,8 @@ mod tests {
                 FUCHSIA_ID_2,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
-                    name: Some("wlan0".to_string()),
-                    network_type: Some(fnp_properties::NetworkType::Wifi),
+                    name: "wlan0".to_string(),
+                    network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                     ..Default::default()
                 }),
@@ -3750,8 +3849,8 @@ mod tests {
                         marks: marks.clone(),
                         ..Default::default()
                     }),
-                    name: Some("eth0".to_string()),
-                    network_type: Some(fnp_properties::NetworkType::Ethernet),
+                    name: "eth0".to_string(),
+                    network_type: fnp_properties::NetworkType::Ethernet,
                     connectivity_state: Some(fnp_properties::ConnectivityState::LocalConnectivity),
                     ..Default::default()
                 }),
@@ -3797,8 +3896,8 @@ mod tests {
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: false,
                     delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
-                    name: Some("eth0_updated".to_string()),
-                    network_type: Some(fnp_properties::NetworkType::Ethernet),
+                    name: "eth0_updated".to_string(),
+                    network_type: fnp_properties::NetworkType::Ethernet,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                     ..Default::default()
                 }),
@@ -4283,8 +4382,8 @@ mod tests {
                 FUCHSIA_ID_2,
                 NetworkUpdate::Properties(NetworkPropertiesChange {
                     added: true,
-                    name: Some("wlan0".to_string()),
-                    network_type: Some(fnp_properties::NetworkType::Wifi),
+                    name: "wlan0".to_string(),
+                    network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                     ..Default::default()
                 }),
@@ -4308,8 +4407,8 @@ mod tests {
                     added: true,
                     delegated: Some(DelegatedNetworkProperties { marks, ..Default::default() }),
                     dns_servers: Some(vec![socketproxy_dns]),
-                    name: Some("wlan0".to_string()),
-                    network_type: Some(fnp_properties::NetworkType::Wifi),
+                    name: "wlan0".to_string(),
+                    network_type: fnp_properties::NetworkType::Wifi,
                     connectivity_state: Some(fnp_properties::ConnectivityState::FullConnectivity),
                 }),
             ))

@@ -63,6 +63,9 @@ fn network(network_id: u32, mark: Option<u32>) -> fnp_properties::Network {
             handle: Some(network_id.into()),
             ..Default::default()
         })),
+        name: Some(format!("net{network_id}")),
+        network_type: Some(fnp_properties::NetworkType::Ethernet),
+        connectivity: Some(fnp_properties::ConnectivityState::FullConnectivity),
         ..Default::default()
     }
 }

@@ -590,8 +590,8 @@ impl InterfaceState {
                         delegated: None,
                         dns_servers: None,
                         connectivity_state: None,
-                        name: Some(properties.name.clone()),
-                        network_type: Some((*device_class).into()),
+                        name: properties.name.clone(),
+                        network_type: (*device_class).into(),
                     }),
                 ))
                 .await;
@@ -2137,8 +2137,8 @@ impl<'a> NetCfg<'a> {
                                                     delegated: None,
                                                     dns_servers: None,
                                                     connectivity_state: None,
-                                                    name: Some(name.clone()),
-                                                    network_type: Some((*device_class).into()),
+                                                    name: name.clone(),
+                                                    network_type: (*device_class).into(),
                                                 },
                                             ),
                                         ))
