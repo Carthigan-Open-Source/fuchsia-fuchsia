@@ -106,4 +106,5 @@ source_set("tests") {
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
   ]
+  public_deps = [ "//src/developer/debug/zxdb/console:test_support" ]
 }

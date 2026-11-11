@@ -188,6 +188,7 @@ fx_cc_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/developer/debug/zxdb/client:__pkg__",
+        "//src/developer/debug/zxdb/console:__pkg__",
         "//src/developer/debug/zxdb/expr:__pkg__",
         "//src/developer/debug/zxdb/format:__pkg__",
         "//tools/symbolizer:__pkg__",

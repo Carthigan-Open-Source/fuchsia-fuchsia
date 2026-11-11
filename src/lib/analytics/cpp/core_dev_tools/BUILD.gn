@@ -109,6 +109,7 @@ static_library("core_dev_tools") {
   visibility = [
     ":*",
     "//src/developer/debug/zxdb/client:*",
+    "//src/developer/debug/zxdb/console:*",
     "//tools/fidlcat:*",
     "//tools/fidlcat/lib:*",
     "//tools/symbolizer:*",

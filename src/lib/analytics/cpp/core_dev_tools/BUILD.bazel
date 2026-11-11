@@ -52,6 +52,7 @@ fx_cc_library(
     ],
     visibility = [
         "//src/developer/debug/zxdb/client:__pkg__",
+        "//src/developer/debug/zxdb/console:__pkg__",
         "//tools/fidlcat:__pkg__",
         "//tools/fidlcat/lib:__pkg__",
         "//tools/symbolizer:__pkg__",
