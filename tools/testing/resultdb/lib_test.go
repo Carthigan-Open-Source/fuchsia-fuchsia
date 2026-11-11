@@ -641,6 +641,68 @@ func TestTestCaseProperties(t *testing.T) {
 	}
 }
 
+func TestTestCaseProperties_DoesNotInheritSuiteExonerationTags(t *testing.T) {
+	detail := &runtests.TestDetails{
+		Name:        "foo",
+		GNLabel:     "//src/foo:foo_test(//build/toolchain:x64)",
+		SourceLabel: "//src/foo:foo_test",
+		Tags: []build.TestTag{
+			{Key: "cpu", Value: "x64"},
+			{Key: "luci_exoneration_v2_dry_run", Value: "false"},
+		},
+	}
+
+	// 1. A failing case with its own exoneration tags should only have its
+	// case-level exoneration tags, not the suite's "false" tag.
+	failedCaseTags := []build.TestTag{
+		{Key: "luci_exoneration_v2_dry_run", Value: "true"},
+		{Key: "luci_exoneration_v2_flake_rate", Value: "true"},
+	}
+	gotProps, gotTags := testCaseProperties("Rust", failedCaseTags, detail, nil)
+	wantProps := mustParseProperties(t, `{
+		"gn_label": "//src/foo:foo_test(//build/toolchain:x64)",
+		"source_label": "//src/foo:foo_test",
+		"affected": false,
+		"format": "Rust",
+		"tags": {
+			"cpu": "x64",
+			"luci_exoneration_v2_dry_run": "true",
+			"luci_exoneration_v2_flake_rate": "true"
+		}
+	}`)
+	if diff := cmp.Diff(wantProps, gotProps, protocmp.Transform()); diff != "" {
+		t.Errorf("Failed case properties differ (-want +got):\n%s", diff)
+	}
+	var dryRunTagValues []string
+	for _, tag := range gotTags {
+		if tag.Key == "luci_exoneration_v2_dry_run" {
+			dryRunTagValues = append(dryRunTagValues, tag.Value)
+		}
+	}
+	if diff := cmp.Diff([]string{"true"}, dryRunTagValues); diff != "" {
+		t.Errorf("Failed case luci_exoneration_v2_dry_run tags differ (-want +got):\n%s", diff)
+	}
+
+	// 2. A passing/skipped case with no case-level exoneration tags should not
+	// inherit any luci_exoneration_v2_* tags from the suite.
+	gotPassProps, gotPassTags := testCaseProperties("Rust", nil, detail, nil)
+	wantPassProps := mustParseProperties(t, `{
+		"gn_label": "//src/foo:foo_test(//build/toolchain:x64)",
+		"source_label": "//src/foo:foo_test",
+		"affected": false,
+		"format": "Rust",
+		"tags": {"cpu": "x64"}
+	}`)
+	if diff := cmp.Diff(wantPassProps, gotPassProps, protocmp.Transform()); diff != "" {
+		t.Errorf("Passing case properties differ (-want +got):\n%s", diff)
+	}
+	for _, tag := range gotPassTags {
+		if strings.HasPrefix(tag.Key, "luci_exoneration_v2_") {
+			t.Errorf("Passing case unexpectedly inherited suite exoneration tag: %+v", tag)
+		}
+	}
+}
+
 func TestPropertiesFreeFormTags(t *testing.T) {
 	// Tags are reported as a repeated list, so the same key may appear more
 	// than once, and keys may be empty.

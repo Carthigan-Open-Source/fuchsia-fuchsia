@@ -898,7 +898,14 @@ func testCaseProperties(format string, caseTags []build.TestTag, testDetail *run
 	}
 
 	customTags := make([]build.TestTag, 0, len(testDetail.Tags)+len(caseTags))
-	customTags = append(customTags, testDetail.Tags...)
+	for _, tag := range testDetail.Tags {
+		// Suite-level stability exoneration tags describe the aggregate suite
+		// outcome; failing test cases carry their own case-level tags in
+		// caseTags, and passing/skipped test cases should not inherit them.
+		if !strings.HasPrefix(tag.Key, "luci_exoneration_v2_") {
+			customTags = append(customTags, tag)
+		}
+	}
 	customTags = append(customTags, caseTags...)
 
 	addCommonProperties(fields, &tags, testDetail.Metadata.Owners, customTags, buildTags)
