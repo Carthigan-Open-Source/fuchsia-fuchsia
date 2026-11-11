@@ -13,9 +13,6 @@ fx_cc_library(
     name = "udp_serde",
     srcs = ["udp_serde.cc"],
     hdrs = ["udp_serde.h"],
-    implementation_deps = [
-        "//sdk/lib/zxio:udp_socket_private",
-    ],
     visibility = [
         "//sdk/lib/fdio/tests:__pkg__",
         "//sdk/lib/zxio:__pkg__",
@@ -49,7 +46,6 @@ fx_cc_binary(
     deps = [
         ":udp_serde",
         ":udp_serde_test_util",
-        "//sdk/lib/fidl/cpp/wire",
         "//src/lib/fxl/test:gtest_main",
     ],
 )

@@ -40,7 +40,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("udp_serde") {
   sources = [ "udp_serde.cc" ]
   public = [ "udp_serde.h" ]
-  deps = [ "//sdk/lib/zxio:udp_socket_private" ]
   visibility = [
     ":*",
     "//sdk/lib/fdio/tests:*",
@@ -67,7 +66,6 @@ executable("udp_serde_cpp_test") {
   deps = [
     ":udp_serde",
     ":udp_serde_test_util",
-    "//sdk/lib/fidl/cpp/wire",
     "//src/lib/fxl/test:gtest_main",
   ]
 }
