@@ -398,8 +398,8 @@ func PreserveOrder(shards []*Shard, modMatches []ModifierMatch) []*Shard {
 // PartitionShards splits a set of shards in two using the given partition
 // function.
 func PartitionShards(shards []*Shard, partitionFunc func(Test) bool, prefix string) ([]*Shard, []*Shard) {
-	matchingShards := make([]*Shard, 0, len(shards))
-	nonmatchingShards := make([]*Shard, 0, len(shards))
+	var matchingShards []*Shard
+	var nonmatchingShards []*Shard
 	for _, shard := range shards {
 		var matching []Test
 		var nonmatching []Test
@@ -690,11 +690,7 @@ func shardByTime(shard *Shard, testDurations TestDurationsMap, numNewShards int)
 
 	var h subshardHeap
 	for i := 0; i < numNewShards; i++ {
-		// Initialize each subshard to have an empty list of tests so that it will
-		// be properly outputted in the json output file as a list instead of a nil
-		// value if the shard ends up with zero tests.
-		s := subshard{tests: []Test{}, targetStartupDuration: getTargetStartupDuration(shard.Env)}
-		h = append(h, s)
+		h = append(h, subshard{targetStartupDuration: getTargetStartupDuration(shard.Env)})
 	}
 
 	for _, test := range shard.Tests {

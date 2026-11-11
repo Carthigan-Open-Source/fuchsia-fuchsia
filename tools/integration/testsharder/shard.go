@@ -385,7 +385,7 @@ func MakeShards(specs []build.TestSpec, testListEntries map[string]build.TestLis
 		}
 	}
 
-	shards := []*Shard{}
+	var shards []*Shard
 	for envKey, e := range envs {
 		deviceType := e.Dimensions.DeviceType()
 		os := e.Dimensions.OS()
@@ -412,7 +412,6 @@ func MakeShards(specs []build.TestSpec, testListEntries map[string]build.TestLis
 				}
 				shard = &Shard{
 					Name:              name,
-					Tests:             []Test{},
 					ProductBundle:     spec.ProductBundle,
 					BootupTimeoutSecs: spec.BootupTimeoutSecs,
 					ExpectsSSH:        spec.ExpectsSSH,
