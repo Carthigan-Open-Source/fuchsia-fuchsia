@@ -20,6 +20,7 @@ use linux_uapi::{
     vfs_cap_data__bindgen_ty_1, vfs_ns_cap_data, vfs_ns_cap_data__bindgen_ty_1,
 };
 use starnix_logging::log_trace;
+use starnix_syscalls::SyscallResult;
 use starnix_uapi::auth::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_LINUX_IMMUTABLE,
     CAP_MAC_OVERRIDE, CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_RAWIO, Capabilities,
@@ -29,7 +30,11 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::MountFlags;
 use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
 use starnix_uapi::user_address::UserAddress;
-use starnix_uapi::{errno, error, uid_t};
+use starnix_uapi::{
+    PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER,
+    PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_KEEPCAPS, PR_GET_SECUREBITS,
+    PR_SET_KEEPCAPS, PR_SET_SECUREBITS, errno, error, uid_t,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
@@ -375,6 +380,112 @@ pub(super) fn task_fix_setuid(
     }
 
     Ok(())
+}
+
+/// Handles capability-related `prctl(2)` options, returning `Ok(None)` if `option` is not
+/// handled by the common capabilities LSM.
+///
+/// Corresponds to the `task_prctl()` LSM hook.
+pub(super) fn task_prctl(
+    current_task: &CurrentTask,
+    option: u32,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> Result<Option<SyscallResult>, Errno> {
+    match option {
+        PR_CAPBSET_READ => {
+            let cap = Capabilities::try_from(arg2)?;
+            Ok(Some(current_task.current_creds().cap_bounding.contains(cap).into()))
+        }
+        PR_CAPBSET_DROP => {
+            security::check_task_capable(current_task, CAP_SETPCAP)?;
+            let cap = Capabilities::try_from(arg2)?;
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.cap_bounding.remove(cap);
+            current_task.set_creds(creds);
+            Ok(Some(().into()))
+        }
+        PR_GET_SECUREBITS => Ok(Some(current_task.current_creds().securebits.bits().into())),
+        PR_SET_SECUREBITS => {
+            // Observed: Linux returns EPERM (not EINVAL) when unrecognized bits are set in flags,
+            // and checks CAP_SETPCAP in the caller's effective set directly without invoking
+            // other LSMs' `capable` hooks.
+            let flags = u32::try_from(arg2).map_err(|_| errno!(EPERM))?;
+            let securebits = SecureBits::from_bits(flags).ok_or_else(|| errno!(EPERM))?;
+
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.set_securebits(securebits)?;
+            creds_capable(&creds, CAP_SETPCAP)?;
+            current_task.set_creds(creds);
+            Ok(Some(().into()))
+        }
+        PR_GET_KEEPCAPS => {
+            Ok(Some(current_task.current_creds().securebits.contains(SecureBits::KEEP_CAPS).into()))
+        }
+        PR_SET_KEEPCAPS => {
+            if arg2 > 1 {
+                return error!(EINVAL);
+            }
+            // From <https://man7.org/linux/man-pages/man2/PR_SET_KEEPCAPS.2const.html>:
+            //
+            //   EPERM  The caller's SECBIT_KEEP_CAPS_LOCKED flag is set.
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            if creds.securebits.contains(SecureBits::KEEP_CAPS_LOCKED) {
+                return error!(EPERM);
+            }
+            creds.securebits.set(SecureBits::KEEP_CAPS, arg2 != 0);
+            current_task.set_creds(creds);
+            Ok(Some(().into()))
+        }
+        PR_CAP_AMBIENT => {
+            if arg4 != 0 || arg5 != 0 {
+                return error!(EINVAL);
+            }
+            let Ok(operation) = u32::try_from(arg2) else {
+                return error!(EINVAL);
+            };
+            if operation == PR_CAP_AMBIENT_CLEAR_ALL {
+                if arg3 != 0 {
+                    return error!(EINVAL);
+                }
+                let mut creds = Credentials::clone(&current_task.current_creds());
+                creds.cap_ambient = Capabilities::empty();
+                current_task.set_creds(creds);
+                return Ok(Some(().into()));
+            }
+
+            let capability_arg = Capabilities::try_from(arg3)?;
+            match operation {
+                PR_CAP_AMBIENT_RAISE => {
+                    let mut creds = Credentials::clone(&current_task.current_creds());
+                    if !(creds.cap_permitted.contains(capability_arg)
+                        && creds.cap_inheritable.contains(capability_arg))
+                    {
+                        return error!(EPERM);
+                    }
+                    if creds.securebits.contains(SecureBits::NO_CAP_AMBIENT_RAISE) {
+                        return error!(EPERM);
+                    }
+                    creds.cap_ambient.insert(capability_arg);
+                    current_task.set_creds(creds);
+                    Ok(Some(().into()))
+                }
+                PR_CAP_AMBIENT_LOWER => {
+                    let mut creds = Credentials::clone(&current_task.current_creds());
+                    creds.cap_ambient.remove(capability_arg);
+                    current_task.set_creds(creds);
+                    Ok(Some(().into()))
+                }
+                PR_CAP_AMBIENT_IS_SET => Ok(Some(
+                    current_task.current_creds().cap_ambient.contains(capability_arg).into(),
+                )),
+                _ => error!(EINVAL),
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Corresponds to the `inode_setxattr()` LSM hook.

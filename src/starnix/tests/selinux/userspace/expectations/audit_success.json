@@ -388,6 +388,12 @@
             ]
         },
         {
+            "name": "CapabilitiesTest/PrctlCapbsetDropTest.Drop/Denied",
+            "audit_expectations": [
+                "avc:  denied  { setpcap } for capability=8  scontext=test_u:test_r:test_deny_setpcap_t:s0 tcontext=test_u:test_r:test_deny_setpcap_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "ExecModTest.ForkPreservesCowModifiedInChild",
             "audit_expectations": [
                 "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"

@@ -63,6 +63,7 @@ use linux_uapi::{
 };
 use selinux::{FileSystemMountOptions, InitialSid, SecurityPermission, SecurityServer, TaskAttrs};
 use starnix_logging::{CATEGORY_STARNIX_SECURITY, log_debug};
+use starnix_syscalls::SyscallResult;
 use starnix_uapi::arc_key::WeakKey;
 use starnix_uapi::auth::{CAP_SETUID, Capabilities, Credentials, PtraceAccessMode};
 use starnix_uapi::device_id::DeviceId;
@@ -1877,6 +1878,22 @@ pub fn task_fix_setuid(
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.task_fix_setuid");
     common_cap::task_fix_setuid(new_creds, old_creds, flags)
+}
+
+/// Handles security-module-specific `prctl(2)` options, returning `Ok(None)` if `option` is not
+/// handled by any LSM.
+///
+/// Corresponds to the `task_prctl()` LSM hook.
+pub fn task_prctl(
+    current_task: &CurrentTask,
+    option: u32,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> Result<Option<SyscallResult>, Errno> {
+    track_hook_duration!("security.hooks.task_prctl");
+    common_cap::task_prctl(current_task, option, arg2, arg3, arg4, arg5)
 }
 
 /// Checks if sending a signal is allowed.

@@ -23,8 +23,8 @@ use starnix_logging::{log_error, log_info, log_trace, track_stub};
 use starnix_syscalls::SyscallResult;
 use starnix_types::time::timeval_from_duration;
 use starnix_uapi::auth::{
-    CAP_SETGID, CAP_SETPCAP, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_NICE, CAP_SYS_RESOURCE,
-    CAP_SYS_TTY_CONFIG, Capabilities, Credentials, PTRACE_MODE_READ_REALCREDS, SecureBits,
+    CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_NICE, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG,
+    Capabilities, Credentials, PTRACE_MODE_READ_REALCREDS,
 };
 use starnix_uapi::errors::{ENAMETOOLONG, Errno};
 use starnix_uapi::kcmp::KcmpResource;
@@ -40,15 +40,13 @@ use starnix_uapi::{
     __user_cap_data_struct, __user_cap_header_struct, _LINUX_CAPABILITY_VERSION_1,
     _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW,
     BPF_MAXINSNS, CLONE_ARGS_SIZE_VER0, CLONE_ARGS_SIZE_VER1, CLONE_ARGS_SIZE_VER2, CLONE_FILES,
-    CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS, CLONE_SETTLS, CLONE_VFORK, NGROUPS_MAX, PR_CAP_AMBIENT,
-    PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER, PR_CAP_AMBIENT_RAISE,
-    PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_CHILD_SUBREAPER, PR_GET_DUMPABLE, PR_GET_KEEPCAPS,
-    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_SECUREBITS,
-    PR_GET_TIMERSLACK, PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_SET_NAME,
-    PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_SECUREBITS,
-    PR_SET_TIMERSLACK, PR_SET_VMA, PR_SET_VMA_ANON_NAME, PRIO_PROCESS, PTRACE_ATTACH, PTRACE_SEIZE,
-    PTRACE_TRACEME, RUSAGE_CHILDREN, SCHED_ATTR_SIZE_VER0, SCHED_ATTR_SIZE_VER1,
-    SCHED_FLAG_KEEP_ALL, SCHED_FLAG_KEEP_PARAMS, SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RESET_ON_FORK,
+    CLONE_FS, CLONE_NEWNS, CLONE_NEWUTS, CLONE_SETTLS, CLONE_VFORK, NGROUPS_MAX,
+    PR_GET_CHILD_SUBREAPER, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG,
+    PR_GET_SECCOMP, PR_GET_TIMERSLACK, PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_TIMERSLACK,
+    PR_SET_VMA, PR_SET_VMA_ANON_NAME, PRIO_PROCESS, PTRACE_ATTACH, PTRACE_SEIZE, PTRACE_TRACEME,
+    RUSAGE_CHILDREN, SCHED_ATTR_SIZE_VER0, SCHED_ATTR_SIZE_VER1, SCHED_FLAG_KEEP_ALL,
+    SCHED_FLAG_KEEP_PARAMS, SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP, SCHED_FLAG_UTIL_CLAMP_MAX, SCHED_FLAG_UTIL_CLAMP_MIN,
     SCHED_RESET_ON_FORK, SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER,
     SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
@@ -1133,6 +1131,10 @@ pub fn sys_prctl(
     arg4: u64,
     arg5: u64,
 ) -> Result<SyscallResult, Errno> {
+    if let Some(result) = security::task_prctl(current_task, option, arg2, arg3, arg4, arg5)? {
+        return Ok(result);
+    }
+
     match option {
         PR_SET_VMA => {
             if arg2 != PR_SET_VMA_ANON_NAME as u64 {
@@ -1233,23 +1235,6 @@ pub fn sys_prctl(
             current_task.thread_group().write().allowed_ptracers = allowed_ptracers;
             Ok(().into())
         }
-        PR_GET_KEEPCAPS => {
-            Ok(current_task.current_creds().securebits.contains(SecureBits::KEEP_CAPS).into())
-        }
-        PR_SET_KEEPCAPS => {
-            if arg2 != 0 && arg2 != 1 {
-                return error!(EINVAL);
-            }
-            // Per PR_SET_KEEPCAPS(2const):
-            //   EPERM: The caller's SECBIT_KEEP_CAPS_LOCKED flag is set.
-            if current_task.current_creds().securebits.contains(SecureBits::KEEP_CAPS_LOCKED) {
-                return error!(EPERM);
-            }
-            let mut creds = Credentials::clone(&current_task.current_creds());
-            creds.securebits.set(SecureBits::KEEP_CAPS, arg2 != 0);
-            current_task.set_creds(creds);
-            Ok(().into())
-        }
         PR_SET_NO_NEW_PRIVS => {
             // If any args are set other than arg2 to 1, this should return einval
             if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -1291,78 +1276,6 @@ pub fn sys_prctl(
         PR_SET_CHILD_SUBREAPER => {
             current_task.thread_group().write().is_child_subreaper = arg2 != 0;
             Ok(().into())
-        }
-        PR_GET_SECUREBITS => Ok(current_task.current_creds().securebits.bits().into()),
-        PR_SET_SECUREBITS => {
-            security::check_task_capable(current_task, CAP_SETPCAP)?;
-
-            // Observed: Linux returns EPERM (not EINVAL) when unrecognized bits are set in flags.
-            let flags = u32::try_from(arg2).map_err(|_| errno!(EPERM))?;
-            let securebits = SecureBits::from_bits(flags).ok_or_else(|| errno!(EPERM))?;
-
-            let mut creds = Credentials::clone(&current_task.current_creds());
-            creds.set_securebits(securebits)?;
-            current_task.set_creds(creds);
-            Ok(().into())
-        }
-        PR_CAPBSET_READ => {
-            let cap = Capabilities::try_from(arg2)?;
-            Ok(current_task.current_creds().cap_bounding.contains(cap).into())
-        }
-        PR_CAPBSET_DROP => {
-            let mut creds = Credentials::clone(&current_task.current_creds());
-            security::check_task_capable(current_task, CAP_SETPCAP)?;
-
-            creds.cap_bounding.remove(Capabilities::try_from(arg2)?);
-            current_task.set_creds(creds);
-            Ok(().into())
-        }
-        PR_CAP_AMBIENT => {
-            let operation = arg2 as u32;
-            let capability_arg = Capabilities::try_from(arg3)?;
-            if arg4 != 0 || arg5 != 0 {
-                return error!(EINVAL);
-            }
-
-            // TODO(security): We don't currently validate capabilities, but this should return an
-            // error if the capability_arg is invalid.
-            match operation {
-                PR_CAP_AMBIENT_RAISE => {
-                    let mut creds = Credentials::clone(&current_task.current_creds());
-                    if !(creds.cap_permitted.contains(capability_arg)
-                        && creds.cap_inheritable.contains(capability_arg))
-                    {
-                        return error!(EPERM);
-                    }
-                    if creds.securebits.contains(SecureBits::NO_CAP_AMBIENT_RAISE) {
-                        return error!(EPERM);
-                    }
-
-                    creds.cap_ambient.insert(capability_arg);
-                    current_task.set_creds(creds);
-                    Ok(().into())
-                }
-                PR_CAP_AMBIENT_LOWER => {
-                    let mut creds = Credentials::clone(&current_task.current_creds());
-                    creds.cap_ambient.remove(capability_arg);
-                    current_task.set_creds(creds);
-                    Ok(().into())
-                }
-                PR_CAP_AMBIENT_IS_SET => {
-                    Ok(current_task.current_creds().cap_ambient.contains(capability_arg).into())
-                }
-                PR_CAP_AMBIENT_CLEAR_ALL => {
-                    if arg3 != 0 {
-                        return error!(EINVAL);
-                    }
-
-                    let mut creds = Credentials::clone(&current_task.current_creds());
-                    creds.cap_ambient = Capabilities::empty();
-                    current_task.set_creds(creds);
-                    Ok(().into())
-                }
-                _ => error!(EINVAL),
-            }
         }
         PR_SET_TIMERSLACK => {
             current_task.write().set_timerslack_ns(arg2);
@@ -2230,7 +2143,7 @@ mod tests {
     use starnix_sync::Mutex;
     use starnix_syscalls::SUCCESS;
     use starnix_task_command::TaskCommand;
-    use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
+    use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials, SecureBits};
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::uapi::{kcmp_type_KCMP_SYSVSEM, kcmp_type_KCMP_TYPES, kcmp_type_KCMP_VM};
     use starnix_uapi::{SCHED_BATCH, SCHED_FIFO, SCHED_FLAG_KEEP_ALL, SCHED_NORMAL};

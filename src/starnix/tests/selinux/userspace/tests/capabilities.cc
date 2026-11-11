@@ -4,11 +4,13 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/securebits.h>
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -342,5 +344,39 @@ TEST(CapabilitiesTest, CreateFileInSgidDirRequiresFsetid) {
     close(fd);
   }));
 }
+
+/// `PR_SET_SECUREBITS` checks `CAP_SETPCAP` directly without invoking SELinux `capability { setpcap
+/// }`.
+TEST(CapabilitiesTest, PrctlSetSecurebitsDoesNotCheckSetpcap) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_deny_setpcap_t:s0", [&] {
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS, 0, 0, 0), SyscallSucceeds());
+  }));
+}
+
+class PrctlCapbsetDropTest : public ::testing::TestWithParam<bool> {};
+
+/// When `capability { setpcap }` is granted, `PR_CAPBSET_DROP` succeeds; when denied, it fails
+/// with `EPERM`.
+TEST_P(PrctlCapbsetDropTest, Drop) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const bool allowed = GetParam();
+  const char* domain =
+      allowed ? "test_u:test_r:test_allow_setpcap_t:s0" : "test_u:test_r:test_deny_setpcap_t:s0";
+
+  ASSERT_TRUE(RunSubprocessAs(domain, [allowed] {
+    if (allowed) {
+      EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0), SyscallSucceeds());
+    } else {
+      EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0), SyscallFailsWithErrno(EPERM));
+    }
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, PrctlCapbsetDropTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Allowed" : "Denied";
+                         });
 
 }  // namespace

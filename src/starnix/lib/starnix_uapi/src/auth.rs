@@ -91,7 +91,7 @@ impl std::convert::TryFrom<u64> for Capabilities {
     type Error = Errno;
 
     fn try_from(capability_num: u64) -> Result<Self, Self::Error> {
-        match 1u64.checked_shl(capability_num as u32) {
+        match u32::try_from(capability_num).ok().and_then(|n| 1u64.checked_shl(n)) {
             Some(mask) => {
                 let caps = Self::from_bits_truncate(mask);
                 if caps.is_empty() { error!(EINVAL) } else { Ok(caps) }
@@ -502,5 +502,9 @@ mod tests {
         assert_eq!(Capabilities::try_from(uapi::CAP_BLOCK_SUSPEND as u64), Ok(capabilities));
 
         assert_eq!(Capabilities::try_from(200000), error!(EINVAL));
+        assert_eq!(
+            Capabilities::try_from((1u64 << 32) | (uapi::CAP_BLOCK_SUSPEND as u64)),
+            error!(EINVAL)
+        );
     }
 }

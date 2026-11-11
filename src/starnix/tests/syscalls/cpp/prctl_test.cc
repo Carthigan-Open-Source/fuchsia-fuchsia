@@ -585,6 +585,40 @@ TEST(PrctlTest, AmbientCapabilitiesBasicOperations) {
   });
 }
 
+struct PrctlCapInvalidArgCase {
+  const char *name;
+  int option;
+  unsigned long arg2;
+  unsigned long arg3;
+  unsigned long arg4;
+  unsigned long arg5;
+};
+
+class PrctlCapInvalidArgTest : public ::testing::TestWithParam<PrctlCapInvalidArgCase> {};
+
+TEST_P(PrctlCapInvalidArgTest, FailsWithEinval) {
+  const PrctlCapInvalidArgCase &param = GetParam();
+  EXPECT_THAT(prctl(param.option, param.arg2, param.arg3, param.arg4, param.arg5),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+constexpr PrctlCapInvalidArgCase kPrctlCapInvalidArgCases[] = {
+    {"AmbientClearAllNonZeroArg3", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 1, 0, 0},
+    {"AmbientClearAllNonZeroArg4", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 1, 0},
+    {"AmbientClearAllNonZeroArg5", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 1},
+#if defined(__LP64__)
+    {"AmbientHighOpBits", PR_CAP_AMBIENT, (1UL << 32) | PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0},
+    {"AmbientHighCapBits", PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, (1UL << 32) | CAP_CHOWN, 0, 0},
+    {"CapbsetReadHighCapBits", PR_CAPBSET_READ, (1UL << 32) | CAP_CHOWN, 0, 0, 0},
+#endif  // defined(__LP64__)
+};
+
+INSTANTIATE_TEST_SUITE_P(PrctlTest, PrctlCapInvalidArgTest,
+                         ::testing::ValuesIn(kPrctlCapInvalidArgCases),
+                         [](const ::testing::TestParamInfo<PrctlCapInvalidArgCase> &info) {
+                           return info.param.name;
+                         });
+
 TEST(PrctlTest, Dumpable) {
   test_helper::ForkHelper helper;
 
