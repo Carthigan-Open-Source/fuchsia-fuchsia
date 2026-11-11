@@ -82,15 +82,13 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - Set `alwayslink = True` on `fx_cc_library` iff the GN target was a non-header-only `source_set()`
   (omit for `static_library()` and header-only targets), and `gn_output_name = "<out>"` on
   `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
-  Case 1, where `fx_packaged_binary(binary_name)` names it). Add `"//sdk/lib/fdio"` to
-  `fx_cc_binary` `deps`.
+  Case 1, where `fx_packaged_binary(binary_name)` names it). `fx_cc_binary` links fdio by
+  default: add `//sdk/lib/fdio` only if its sources include fdio headers.
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
-- **GN `shared_library` is never `fx_cc_binary(linkshared = True)`**: In-tree C/C++ is built
-  statically. Mapping to `fx_cc_binary(linkshared = True)` drops `CcInfo` headers and breaks Bazel
-  dependents. Map in-tree libraries to `fx_cc_library`, system libraries to `cc_shared_library_zx`,
-  and drivers to `fuchsia_cc_driver`. Only standalone test fixture `.so` files loaded via `dlopen()`
-  may use `fx_cc_binary(linkshared = True)`.
+- **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
+  map in-tree libraries to `fx_cc_library`, system libraries to `cc_shared_library_zx`, drivers to
+  `fuchsia_cc_driver`. Only test fixture `.so` files loaded via `dlopen()` may use `linkshared`.
 - **Platform constraints**: Guarded `if (is_fuchsia)`/`assert(is_fuchsia)` targets or unguarded
   Zircon/FIDL headers (comment why) set `target_compatible_with = ["@platforms//os:fuchsia"]`.
   Guarded `if (is_host)`/`assert(is_host)` targets (including `{go,py}_binary_host_tool`, not
