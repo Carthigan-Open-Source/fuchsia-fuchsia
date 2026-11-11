@@ -109,6 +109,7 @@ test_suite(
         "//tools/pretty_serial:host_tests",
         "//tools/qemu:qemu_tests",
         "//tools/readme_fuchsia:tests",
+        "//tools/revert:host_tests",
         "//tools/rfc:host_tests",
         "//tools/rust-unsafe-analyzer:rust-unsafe-analyzer-test",
         "//tools/rust_extract:rust_extract_tests",
