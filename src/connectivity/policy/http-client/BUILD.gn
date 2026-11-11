@@ -170,37 +170,25 @@ rustc_test("http_client_bin_test") {
 fuchsia_component_manifest("manifest") {
   component_name = "http-client"
   manifest = "meta/http_client.cml"
-  visibility = [
-    ":*",
-    "//vendor/google/*",
-  ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("component") {
   cm_label = ":manifest"
-  visibility = [
-    ":*",
-    "//vendor/google/*",
-  ]
   deps = [ ":http_client" ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_component_manifest("google_manifest") {
   component_name = "google-http-client"
   manifest = "meta/google_http_client.cml"
-  visibility = [
-    ":*",
-    "//vendor/google/*",
-  ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_component("google_component") {
   cm_label = ":google_manifest"
-  visibility = [
-    ":*",
-    "//vendor/google/*",
-  ]
   deps = [ ":http_client" ]
+  visibility = [ ":*" ]
 }
 
 fuchsia_structured_config_rust_lib("http_client_config") {
