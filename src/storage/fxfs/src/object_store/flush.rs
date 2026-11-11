@@ -1856,6 +1856,8 @@ impl tree::MajorCompactable<ObjectKey, ObjectValue> for LSMTree<ObjectKey, Objec
             ItemRef { value: ObjectValue::Extent(ExtentValue::None), .. } => false,
             _ => true,
         })
+        .await?
+        .coalesce()
         .await
     }
 
@@ -1873,6 +1875,8 @@ impl tree::MajorCompactable<ObjectKey, ObjectValue> for LSMTree<ObjectKey, Objec
             }
             _ => true,
         })
+        .await?
+        .coalesce()
         .await
     }
 }

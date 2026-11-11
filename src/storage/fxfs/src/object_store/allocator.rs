@@ -95,8 +95,8 @@ use crate::filesystem::{ApplyContext, ApplyMode, FxFilesystem, JournalingObject,
 use crate::log::*;
 use crate::lsm_tree::skip_list_layer::SkipListLayer;
 use crate::lsm_tree::types::{
-    FuzzyHash, Item, ItemRef, Layer, LayerIterator, LayerKey, MergeType, OrdLowerBound,
-    OrdUpperBound, SortByU64, Value,
+    Coalesce, CoalescingIterator, FuzzyHash, Item, ItemRef, Layer, LayerIterator, LayerKey,
+    MergeType, OrdLowerBound, OrdUpperBound, SortByU64, Value,
 };
 use crate::lsm_tree::{LSMTree, Query, compact_with_iterator, layer_from_handle, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle};
@@ -121,7 +121,6 @@ use fprint::TypeFingerprint;
 use fuchsia_inspect::HistogramProperty;
 use fuchsia_sync::Mutex;
 use futures::FutureExt;
-use futures::future::BoxFuture;
 use fxfs_macros::SerializeKey;
 use merge::{filter_marked_for_deletion, filter_tombstones, merge};
 use serde::{Deserialize, Serialize};
@@ -2046,68 +2045,27 @@ impl JournalingObject for Allocator {
     }
 }
 
-// The merger is unable to merge extents that exist like the following:
-//
-//     |----- +1 -----|
-//                    |----- -1 -----|
-//                    |----- +2 -----|
-//
-// It cannot coalesce them because it has to emit the +1 record so that it can move on and merge the
-// -1 and +2 records. To address this, we add another stage that applies after merging which
-// coalesces records after they have been emitted.  This is a bit simpler than merging because the
-// records cannot overlap, so it's just a question of merging adjacent records if they happen to
-// have the same delta and object_id.
-
-pub struct CoalescingIterator<I> {
-    iter: I,
-    item: Option<AllocatorItem>,
-}
-
-impl<I: LayerIterator<AllocatorKey, AllocatorValue>> CoalescingIterator<I> {
-    pub async fn new(iter: I) -> Result<CoalescingIterator<I>, Error> {
-        let mut iter = Self { iter, item: None };
-        iter.advance().await?;
-        Ok(iter)
+impl Coalesce<AllocatorValue> for AllocatorKey {
+    fn may_coalesce(_item: ItemRef<'_, Self, AllocatorValue>) -> bool {
+        true
     }
-}
 
-impl<I: LayerIterator<AllocatorKey, AllocatorValue>> LayerIterator<AllocatorKey, AllocatorValue>
-    for CoalescingIterator<I>
-{
-    async fn advance(&mut self) -> Result<(), Error> {
-        self.item = self.iter.get().map(|x| x.cloned());
-        if self.item.is_none() {
-            return Ok(());
+    fn coalesce(
+        left: ItemRef<'_, Self, AllocatorValue>,
+        right: ItemRef<'_, Self, AllocatorValue>,
+    ) -> Result<Option<Item<Self, AllocatorValue>>, Error> {
+        // Adjacent records from a merged stream cannot overlap.
+        ensure!(left.key.device_range.end <= right.key.device_range.start, FxfsError::Inconsistent);
+        // We can only coalesce records if they are touching and have the same value.
+        if left.key.device_range.end < right.key.device_range.start || left.value != right.value {
+            return Ok(None);
         }
-        let left = self.item.as_mut().unwrap();
-        loop {
-            self.iter.advance().await?;
-            match self.iter.get() {
-                None => return Ok(()),
-                Some(right) => {
-                    // The two records cannot overlap.
-                    ensure!(
-                        left.key.device_range.end <= right.key.device_range.start,
-                        FxfsError::Inconsistent
-                    );
-                    // We can only coalesce records if they are touching and have the same value.
-                    if left.key.device_range.end < right.key.device_range.start
-                        || left.value != *right.value
-                    {
-                        return Ok(());
-                    }
-                    left.key.device_range.end = right.key.device_range.end;
-                }
-            }
-        }
-    }
-
-    fn advance_dyn<'a>(&'a mut self) -> Result<Option<BoxFuture<'a, Result<(), Error>>>, Error> {
-        Ok(Some(Box::pin(self.advance())))
-    }
-
-    fn get(&self) -> Option<ItemRef<'_, AllocatorKey, AllocatorValue>> {
-        self.item.as_ref().map(|x| x.as_item_ref())
+        Ok(Some(Item::new(
+            AllocatorKey {
+                device_range: Extent(left.key.device_range.start..right.key.device_range.end),
+            },
+            left.value.clone(),
+        )))
     }
 }
 
@@ -2286,12 +2244,14 @@ mod tests {
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
     use crate::fsck::fsck;
     use crate::lsm_tree::skip_list_layer::SkipListLayer;
-    use crate::lsm_tree::types::{FuzzyHash as _, Item, ItemRef, LayerIterator, LayerKey as _};
+    use crate::lsm_tree::types::{
+        CoalescingIterator, FuzzyHash as _, Item, ItemRef, LayerIterator, LayerKey as _,
+    };
     use crate::lsm_tree::{LSMTree, Query};
     use crate::object_handle::ObjectHandle;
     use crate::object_store::allocator::merge::merge;
     use crate::object_store::allocator::{
-        Allocator, AllocatorKey, AllocatorValue, CoalescingIterator, EXTENT_HASH_BUCKET_SIZE,
+        Allocator, AllocatorKey, AllocatorValue, EXTENT_HASH_BUCKET_SIZE,
     };
     use crate::object_store::extent::MIN_BLOCK_SIZE;
     use crate::object_store::transaction::{
@@ -2496,10 +2456,14 @@ mod tests {
     async fn collect_allocations(allocator: &Allocator) -> Vec<Range<u64>> {
         let layer_set = allocator.tree.layer_set();
         let mut merger = layer_set.merger();
-        let mut iter = allocator
-            .filter(merger.query(Query::FullScan).await.expect("seek failed"), false)
-            .await
-            .expect("build iterator");
+        let mut iter = CoalescingIterator::new(
+            allocator
+                .filter(merger.query(Query::FullScan).await.expect("seek failed"), false)
+                .await
+                .expect("build iterator"),
+        )
+        .await
+        .expect("coalesce failed");
         let mut allocations: Vec<Range<u64>> = Vec::new();
         while let Some(ItemRef { key: AllocatorKey { device_range }, .. }) = iter.get() {
             if let Some(r) = allocations.last() {

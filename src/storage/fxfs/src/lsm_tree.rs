@@ -45,8 +45,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use storage_units::BlockSize;
 use types::{
-    Existence, Item, ItemRef, Key, Layer, LayerIterator, LayerKey, LayerWriter, MaybeContainsKey,
-    MergeType, MergeableKey, OrdLowerBound, Value,
+    Coalesce, Existence, Item, ItemRef, Key, Layer, LayerIterator, LayerKey, LayerWriter,
+    MaybeContainsKey, MergeType, MergeableKey, OrdLowerBound, Value,
 };
 
 pub use merge::Query;
@@ -411,7 +411,10 @@ impl<'tree, K: MergeableKey, V: Value> LSMTree<K, V> {
     }
 
     /// Merges the given item into the mutable layer.
-    pub fn merge_into(&self, item: Item<K, V>, lower_bound: &K) {
+    pub fn merge_into(&self, item: Item<K, V>, lower_bound: &K)
+    where
+        K: Coalesce<V>,
+    {
         let _measure = DurationMeasureScope::new(&crate::metrics::lsm_tree_metrics().merge_into);
 
         let key = if self.is_cacheable(&item.key) { Some(item.key.clone()) } else { None };

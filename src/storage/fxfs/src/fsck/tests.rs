@@ -7,9 +7,11 @@ use crate::fsck::errors::{FsckError, FsckFatal, FsckIssue, FsckWarning};
 use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
 use crate::lsm_tree::Query;
 use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
-use crate::lsm_tree::types::{Item, ItemRef, Key, LayerIterator, LayerWriter, Value};
+use crate::lsm_tree::types::{
+    CoalescingIterator, Item, ItemRef, Key, LayerIterator, LayerWriter, Value,
+};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle, WriteObjectHandle};
-use crate::object_store::allocator::{AllocatorKey, AllocatorValue, CoalescingIterator};
+use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
 use crate::object_store::data_object_handle::OverwriteOptions;
 use crate::object_store::directory::{
     self, Directory, MutableAttributesInternal, encrypt_filename,
