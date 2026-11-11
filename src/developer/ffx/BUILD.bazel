@@ -110,6 +110,7 @@ test_suite(
         "//src/developer/ffx/plugins/config:ffx_config_plugin_args_test",
         "//src/developer/ffx/plugins/config:ffx_config_plugin_test",
         "//src/developer/ffx/plugins/coverage:ffx_coverage_test",
+        "//src/developer/ffx/plugins/debug/connect:tests",
         "//src/developer/ffx/plugins/debug/limbo:ffx_debug_limbo_test",
         "//src/developer/ffx/plugins/debug/symbol-index:ffx_debug_symbol_index_test",
         "//src/developer/ffx/plugins/doctor:host_tests",
