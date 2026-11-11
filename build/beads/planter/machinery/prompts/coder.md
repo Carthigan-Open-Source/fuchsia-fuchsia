@@ -59,8 +59,20 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
      `"//<subsystem>:__subpackages__"` rollup, reuse it instead of appending another leaf package.
    - Never `# @bazel2gn:skip` a `visibility` attribute (the GN copy becomes public). If a GN
      `group("tests")` in another package needs the target, add that package to `visibility`.
-**Build-only scope**: Edit only build files (`BUILD.gn`, `BUILD.bazel`, `*.gni`, `*.bzl`, plus a
-new custom test `.cml` when required). Never edit `.rs`/`.cc`/`.h` sources except narrow
+**Build-only scope**: Edit only `BUILD.gn` and `BUILD.bazel` files (plus a new custom test `.cml`
+when required). Planter must NEVER modify `//zircon/vdso/**` or `//build/**` (except
+`//build/beads/**` and removing allowlist entries from
+`build/bazel/rules/rust/generate_unit_tests.bzl`), and must NEVER add or modify macros or rules in
+`.bzl` or `.gni` files. Note that needing to modify `//build/config/**` should be rare and Planter
+does not handle it well, which can lead to lots of dispute comments; if a human tells Planter to
+continue, `//build/config/**` changes must be separated into a separate CL and not treated as a
+migration. If a migration requires modifying `//build/` (such as `//build/config/**`,
+`//build/bazel/BUILD.gn`, or `//build/bazel/rules/**`), `//zircon/vdso/**`, or adding/modifying
+macros or rules in `.bzl`/`.gni` files, abort the migration immediately, revert all workspace
+changes (`modified_files: []`), and set `"macro_change_needed": true` and
+`"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport` detailing the
+exact prerequisite changes needed so another agent or developer can pick it up. Never edit
+`.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
 `<sdk/lib/...>` include fixes, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
 updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
@@ -70,9 +82,9 @@ use `570694755` for general Bazel migration tech debt) and leave dead code unmig
 `summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
 mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
 `LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
-`"%s/..." % "prebuilt"`); fix the cause or use the check's documented allowlist flow (for
-`//prebuilt` files: `exports_files(...)` in `build/bazel/toplevel.BUILD.bazel`, then
-`build/prebuilt/on_demand_migration/scripts/ratchet/ratchet.py --update-allowlists`).
+`"%s/..." % "prebuilt"`); if a target requires changes under `//build/` (such as
+`build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_needed: true` and
+`macro_handoff_markdown`.
 
 ## Target & Language Recipes
 
@@ -139,10 +151,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **FIDL & structured config**: Use `fidl_library` (exposes
   `:<lib>_rust{,_flex,_fdomain,_fdomain_flex,_next}` at the same labels as GN),
   `zither_fidl_library`, and `fuchsia_structured_config_rust_lib`.
-- **GN `declare_args()`**: Keep `declare_args()` in `.gni` above the sentinel with
-  `# LINT.IfChange` / `# LINT.ThenChange(//build/bazel/BUILD.gn:<arg>)`, export via
-  `gn_build_variables_for_bazel` in `//build/bazel/BUILD.gn`, and
-  `load("@fuchsia_build_info//:args.bzl", "<arg>")` in `BUILD.bazel`.
+- **GN `declare_args()`**: If a GN `declare_args()` variable is already exported in
+  `gn_build_variables_for_bazel` in `//build/bazel/BUILD.gn`, `load("@fuchsia_build_info//:args.bzl", "<arg>")`
+  in `BUILD.bazel`. If it is not yet exported in `//build/bazel/BUILD.gn`, do NOT modify
+  `//build/bazel/BUILD.gn` or `.gni` files; abort the migration (`modified_files: []`,
+  `"macro_change_needed": true`, `"macro_handoff_markdown": "..."`).
 
 ### 3. Dependency Labels & Edge Kinds
 - **Preserve labels & edge kinds**: Restore differing GN labels with `# @bazel2gn:path_overwrite:<gn_label>`
@@ -364,11 +377,10 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   migrate `<dir>` (`target_blocked_by_unmigrated_deps`; see Workflow step 1, and report any
   unavoidable local exception in `disputed_findings`).
 - For `//third_party/rust_crates` Bazel failures, never hand-edit the generated
-  `vendor/*/BUILD.bazel` files (`fx update-rustc-third-party` regenerates them). Add
-  `crate.annotation(...)` in `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl`
-  (plus any `compat/<crate>-<ver>/BUILD.bazel`, or `postprocess_crates_vendor.py` for edits
-  annotations can't express), run `fx update-rustc-third-party`, and note
-  `Also fixed third-party Bazel build: <crate> (needed by //target)` in `summary`.
+  `vendor/*/BUILD.bazel` files (`fx update-rustc-third-party` regenerates them) and never modify
+  `//build/bazel/update-rustc-third-party/**`. If a migration requires updating
+  `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl`, abort the migration with
+  `"macro_change_needed": true` and `"macro_handoff_markdown": "..."`.
 
 ## Verification, `Test:` Footers & `CoderReport`
 1. Never leave `## BAZEL2GN SENTINEL` unsynced (`fx bazel2gn -d <dir>`). Run `run_checks.sh --skip-build`
@@ -402,4 +414,4 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 
 Always output a final JSON block matching CoderReport (`cutover_phase` and `cutover_dispositions`
 only for a package cutover, see **Package cutover (two phases)**):
-{"summary": "...", "modified_files": ["..."], "migration_case": "case1_full_removal|case2_dual_build", "test_footers": ["..."], "disputed_findings": [], "cutover_phase": "", "cutover_dispositions": []}
+{"summary": "...", "modified_files": ["..."], "migration_case": "case1_full_removal|case2_dual_build", "test_footers": ["..."], "disputed_findings": [], "cutover_phase": "", "cutover_dispositions": [], "macro_change_needed": false, "macro_handoff_markdown": ""}

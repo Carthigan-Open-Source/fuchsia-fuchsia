@@ -118,19 +118,36 @@ target_dirs = _with_overlaid_target_dirs(
     ]
 )
 
+# IMPORTANT: Agents must NEVER modify this list. Changes require explicit human
+# review and approval.
 ALLOWED_GLOBAL_PREFIXES = (
-    "build/bazel2gn",
-    "build/tools/bazel2gn/",
-    "build/bazel/",
-    "build/bazel_sdk/",
-    "build/rust/",
-    "build/config/rust/lints/",
     "bundles/assembly/",
-    "build/images/",
-    "sdk/history/",
 )
 
+# IMPORTANT: Agents must NEVER modify this list. Changes require explicit human
+# review and approval.
+ALLOWED_GLOBAL_FILES = (
+    # Top-level test registration and aggregation.
+    "tools/BUILD.gn",
+    "tools/BUILD.bazel",
+    "src/BUILD.gn",
+    # Fuchsia IDK atom, molecule, and test registration.
+    "sdk/BUILD.gn",
+    "sdk/BUILD.bazel",
+    "sdk/atom_lists.bzl",
+    "sdk/fidl/BUILD.gn",
+    "sdk/fidl/category_lists.bzl",
+)
+
+# IMPORTANT: Agents must NEVER modify this prefix. Changes require explicit
+# human review and approval.
 RUST_CRATES = "third_party/rust_crates/"
+
+# IMPORTANT: Agents must NEVER modify this list. Changes require explicit human
+# review and approval.
+ALLOWED_BAZEL_RULES_ALLOWLIST_FILES = (
+    "build/bazel/rules/rust/generate_unit_tests.bzl",
+)
 
 SHARED_BAZEL_RULE_PREFIXES = (
     "build/bazel/rules/",
@@ -1437,6 +1454,31 @@ def is_host_os_constraints_upgrade_edit(norm: str) -> bool:
     return bool(base_norm is not None and base_norm == cur_norm)
 
 
+def is_allowed_bazel_rules_allowlist_removal(norm: str) -> bool:
+    """Only removing allowlist entries from build/bazel/rules/rust/generate_unit_tests.bzl is allowed."""
+    if norm not in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES:
+        return False
+    base_bzl = git_out(["show", f"{change_base}:{norm}"])
+    if not base_bzl or not os.path.isfile(os.path.join(workdir, norm)):
+        return False
+    diff_lines = [
+        dl
+        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        if dl[:1] in ("+", "-") and not dl.startswith(("+++", "---"))
+    ]
+    if not diff_lines:
+        return True
+    for dl in diff_lines:
+        body = dl[1:].strip()
+        if not body or body.startswith("#"):
+            continue
+        if dl.startswith("+"):
+            return False
+        if not re.fullmatch(r'"[^"]+"\s*(?::\s*True)?\s*,?', body):
+            return False
+    return True
+
+
 # Check whether an upstream transitive dependency package only received narrow
 # AST-verified collateral BUILD.bazel edits (visibility, test_suite, or HOST_OS_CONSTRAINTS).
 def is_collateral_upstream_bazel_update(pkg_dir: str) -> bool:
@@ -2260,9 +2302,24 @@ in_scope_module_repo_files = collect_in_scope_module_repo_files()
 
 
 def is_allowed_scope(path: str) -> bool:
+    norm = path.strip("/")
+    if norm.startswith("zircon/vdso/"):
+        return False
+    if norm.startswith("build/"):
+        if norm.startswith("build/beads/"):
+            return True
+        if norm.startswith("build/secondary/"):
+            pass
+        elif norm in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES:
+            return is_allowed_bazel_rules_allowlist_removal(norm)
+        else:
+            return False
+    if norm in ALLOWED_GLOBAL_FILES:
+        return True
+    if norm.endswith((".bzl", ".gni")):
+        return False
     if not target_dirs:
         return True
-    norm = path.strip("/")
     pkg_dir = os.path.dirname(norm)
     for td in list(target_dirs) + sorted(dependency_dirs):
         if norm == td or norm.startswith(td + "/"):
@@ -2270,10 +2327,7 @@ def is_allowed_scope(path: str) -> bool:
         if (
             pkg_dir
             and td.startswith(pkg_dir + "/")
-            and (
-                os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel")
-                or norm.endswith((".bzl", ".gni"))
-            )
+            and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel")
         ):
             return True
     if is_host_os_constraints_upgrade_edit(norm):
@@ -2295,7 +2349,7 @@ def is_allowed_scope(path: str) -> bool:
         return True
     if (
         os.path.basename(norm) in ("BUILD.bazel", "BUILD", "BUILD.gn")
-        or norm.endswith((".bzl", ".gni", ".cml"))
+        or norm.endswith(".cml")
     ) and references_in_scope_package_at_base(norm):
         # Collateral updates to an existing caller's BUILD.gn/BUILD.bazel (e.g. visibility,
         # test_suite registration, or bazel_host_tool wiring) are allowed, but full migration of
@@ -2358,28 +2412,12 @@ def is_allowed_scope(path: str) -> bool:
         and is_collateral_existing_bazel_edit(pkg_dir)
     ):
         return True
-    if norm in allowed_gni_files:
-        return True
-    if is_relative_name_registration_edit(norm):
-        return True
     if pkg_dir in allowed_lint_pkgs and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel"):
         return True
     for prefix in ALLOWED_GLOBAL_PREFIXES:
         if norm.startswith(prefix):
             return True
-    if norm in (
-        "build/BUILD.gn",
-        "build/BUILD.bazel",
-        "tools/BUILD.gn",
-        "tools/BUILD.bazel",
-        "src/BUILD.gn",
-        "src/BUILD.bazel",
-        "sdk/BUILD.gn",
-        "sdk/BUILD.bazel",
-        "sdk/atom_lists.bzl",
-        "sdk/fidl/BUILD.gn",
-        "sdk/fidl/category_lists.bzl",
-    ):
+    if norm in ALLOWED_GLOBAL_FILES:
         return True
     # Allow ancestor BUILD.gn / BUILD.bazel files of a collateral-modified package
     # (e.g. wiring a pre-existing test in a dependency package into its ancestor
@@ -2401,22 +2439,16 @@ def is_allowed_scope(path: str) -> bool:
     # Build files under bundles/ wire migrated targets and tests into CQ (test groups,
     # tests_barrier / bazel_target_test_suite_barrier of builder groups), which migrations
     # may need so exported bazel_test_suite tests reach tests.json only with their bundle.
-    if norm.startswith("bundles/") and (
-        os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel") or norm.endswith(".gni")
-    ):
+    if norm.startswith("bundles/") and os.path.basename(norm) in ("BUILD.gn", "BUILD.bazel"):
         return True
     return is_rust_crates_build_file(norm)
-
-
-RUST_CRATES = "third_party/rust_crates/"
 
 
 def is_rust_crates_build_file(norm: str) -> bool:
     """The in-tree build of the vendored Rust crates, which migrations may fix.
 
-    Their build files (generated from crate annotations under build/bazel/, already
-    allowed), Cargo.toml/Cargo.lock, and compat/ shims are maintained in-tree. Vendored
-    crate sources are not.
+    Their build files, Cargo.toml/Cargo.lock, and compat/ shims are maintained in-tree.
+    Vendored crate sources are not.
     """
     if not norm.startswith(RUST_CRATES):
         return False
@@ -2430,48 +2462,106 @@ findings = []
 
 for path in sorted(changed):
     if not is_allowed_scope(path):
-        if is_shared_bazel_rule_file(path.strip("/")):
-            if path.strip("/") == "build/bazel/debug_symbols/aspects.bzl":
-                shared_rem = (
-                    f"Revert '{path}' (`git checkout {change_base} -- {path}`). When "
-                    "`export_last_build_debug_symbols` fails because an assembled "
-                    "`fx_package` packages a binary that depends on a `rustc_dylib` "
-                    "(`rust_dylib_library`), do not edit `build/bazel/debug_symbols/aspects.bzl`; "
-                    "instead remove the assembled `fx_package` target from the package's "
-                    "`BUILD.bazel`, keep `fuchsia_package` above `## BAZEL2GN SENTINEL` in "
-                    "`BUILD.gn` (while keeping `fx_component`, `fx_component_manifest`, and "
-                    "`fx_packaged_binary` in `BUILD.bazel`), keep its "
-                    "`//bundles/assembly/bazel_inputs/<dir>` bridge in "
-                    "`bundles/assembly/BUILD.bazel` and `bundles/assembly/bazel_inputs/BUILD.gn`, "
-                    "and remove the package target from `Bazel-Migration-Target:` footers and "
-                    "commit-body migration claims."
-                )
-            else:
-                shared_rem = (
-                    f"Revert '{path}' (`git checkout {change_base} -- {path}`). If a migrated "
-                    "target calls a legacy host-tool macro (`go_binary_host_tool`, "
-                    "`py_binary_host_tool`) and fails visibility on "
-                    "`//build/bazel/versioning:is_api_level_PLATFORM`, add `\"//<dir>:__pkg__\"` "
-                    "to `is_api_level_PLATFORM`'s `visibility` list in "
-                    "'build/bazel/versioning/BUILD.bazel' instead of editing "
-                    f"'{path}'. If a target passes a redundant or unsupported attribute (such as "
-                    "`output_name` matching `name` on `go_binary_host_tool`), omit or fix the "
-                    "attribute in the target's BUILD.bazel."
-                )
+        norm = path.strip("/")
+        if norm.startswith("zircon/vdso/"):
             _emit(
                 findings,
-                "out_of_scope_package_modified",
+                "zircon_vdso_modification_forbidden",
                 "error",
                 path,
                 1,
                 (
-                    f"File '{path}' is a shared Bazel rule or macro definition outside the "
-                    f"assigned target directory scope ({', '.join(target_dirs)}). Package "
-                    "migrations must never modify shared rules or macros under '//build/bazel/' "
-                    "(such as loading private rule definitions, wrapping macros, editing debug "
-                    "symbol aspects, or adding custom attributes)."
+                    f"Planter must not modify files under '//zircon/vdso/' ('{path}'). "
+                    "Changes to '//zircon/vdso/' are disallowed in Planter migrations."
                 ),
-                shared_rem,
+                (
+                    f"Revert '{path}' (`git checkout {change_base} -- {path}`). If this migration "
+                    "cannot proceed without modifying '//zircon/vdso/', abort the migration by "
+                    "setting `macro_change_needed: true` and `macro_handoff_markdown` in "
+                    "`CoderReport` and returning `modified_files: []`."
+                ),
+            )
+        elif norm.startswith("build/config/"):
+            _emit(
+                findings,
+                "build_config_modification_forbidden",
+                "error",
+                path,
+                1,
+                (
+                    f"Planter must not modify files under '//build/config/' ('{path}'). "
+                    "Needing to modify '//build/config/' during a migration should be rare, and "
+                    "Planter does not handle it well, which can lead to lots of dispute comments. "
+                    "If a human tells Planter to continue, Planter should separate '//build/config/' "
+                    "changes into a separate CL and not treat them as a migration."
+                ),
+                (
+                    f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "
+                    "If this migration genuinely requires changes under '//build/config/', abort "
+                    "the migration by setting `macro_change_needed: true` and "
+                    "`macro_handoff_markdown` in `CoderReport` and returning `modified_files: []`."
+                ),
+            )
+        elif norm.startswith("build/bazel/rules/"):
+            allowlist_desc = ", ".join(
+                f"'{p}'" for p in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES
+            )
+            _emit(
+                findings,
+                "bazel_rules_modification_forbidden",
+                "error",
+                path,
+                1,
+                (
+                    f"Planter must not modify files in 'build/bazel/rules/' ('{path}') except "
+                    f"removing allowlist entries from {allowlist_desc}."
+                ),
+                (
+                    f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "
+                    "If this migration requires adding or modifying a Bazel rule or macro, set "
+                    "`macro_change_needed: true` and `macro_handoff_markdown` in `CoderReport` and "
+                    "abort the migration (`modified_files: []`)."
+                ),
+            )
+        elif norm.startswith("build/") and not norm.startswith(("build/beads/", "build/secondary/")):
+            allowlist_desc = ", ".join(
+                f"'{p}'" for p in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES
+            )
+            _emit(
+                findings,
+                "build_directory_modification_forbidden",
+                "error",
+                path,
+                1,
+                (
+                    f"Planter must not modify files under '//build/' ('{path}') except "
+                    f"'//build/beads/**' and removing allowlist entries from "
+                    f"{allowlist_desc}."
+                ),
+                (
+                    f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "
+                    "If this migration cannot proceed without modifying '//build/', set "
+                    "`macro_change_needed: true` and `macro_handoff_markdown` in `CoderReport` and "
+                    "abort the migration (`modified_files: []`)."
+                ),
+            )
+        elif norm.endswith((".bzl", ".gni")):
+            _emit(
+                findings,
+                "macro_or_rule_modification_forbidden",
+                "error",
+                path,
+                1,
+                (
+                    f"Planter must not add or modify macros or rules in '.bzl' or '.gni' files "
+                    f"('{path}')."
+                ),
+                (
+                    f"Revert '{path}' (`git checkout {change_base} -- {path}` or `rm -f {path}`). "
+                    "If this migration requires modifying or adding a macro or rule, set "
+                    "`macro_change_needed: true` and `macro_handoff_markdown` in `CoderReport` and "
+                    "abort the migration (`modified_files: []`)."
+                ),
             )
         else:
             out_msg = (

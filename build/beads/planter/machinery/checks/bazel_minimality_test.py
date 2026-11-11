@@ -201,11 +201,23 @@ class BazelMinimalityLintConfigTest(unittest.TestCase):
                 "src/foo,build/config/rust/lints",
                 [rel, lints_rel],
             )
-            names = [f["message"] for f in findings]
-            self.assertEqual(len(findings), 3, findings)
+            redundant = [
+                f
+                for f in findings
+                if f["category"] == "redundant_default_attribute"
+            ]
+            names = [f["message"] for f in redundant]
+            self.assertEqual(len(redundant), 3, redundant)
             self.assertTrue(any("prod_lib" in m for m in names))
             self.assertTrue(any("prod_idk_tool" in m for m in names))
             self.assertTrue(any("local_testonly" in m for m in names))
+            config_forbidden = [
+                f
+                for f in findings
+                if f["category"] == "build_config_modification_forbidden"
+            ]
+            self.assertEqual(len(config_forbidden), 1, findings)
+            self.assertEqual(config_forbidden[0]["file"], lints_rel)
 
     def test_inline_unit_tests_exempt_from_production_default(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -5021,6 +5033,162 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                     i["status"] == "export_needed"
                     for i in insp_rel["inputs_status"]
                 )
+            )
+
+
+class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
+    def test_restricted_directories_and_allowlists(self):
+        gen_rel = "build/bazel/rules/rust/generate_unit_tests.bzl"
+        gen_footer = (
+            "\n\ndef is_allowed(pkg):\n    return pkg in _ALLOWED_PACKAGES\n"
+        )
+        gen_base = (
+            HEADER
+            + '"""Unit test allowlist."""\n\n'
+            + "_ALLOWED_PACKAGES = {\n"
+            + '    "src/keep": True,\n'
+            + '    "src/remove": True,\n'
+            + "}"
+            + gen_footer
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "README.md": "init\n",
+                    gen_rel: gen_base,
+                    "sdk/history/NEXT/foo.api_summary.json": "{}\n",
+                    "zircon/vdso/zx.fidl": "library zx;\n",
+                    "build/config/foo/BUILD.gn": 'config("foo") {}\n',
+                    "build/bazel/rules/foo.bzl": HEADER
+                    + '"""Rules."""\n\nX = []\n',
+                    "build/foo/BUILD.gn": 'group("foo") {}\n',
+                    "build/beads/planter/doc.md": "# Doc\n",
+                    "sdk/atom_lists.bzl": HEADER + '"""Atoms."""\n\nA = []\n',
+                    "sdk/fidl/category_lists.bzl": HEADER
+                    + '"""FIDL."""\n\nF = []\n',
+                },
+            )
+            edits = {
+                "sdk/history/NEXT/foo.api_summary.json": '{"v": 1}\n',
+                "zircon/vdso/zx.fidl": "library zx;\n// edit\n",
+                "build/config/foo/BUILD.gn": 'config("foo") { defines = ["A"] }\n',
+                "build/bazel/rules/foo.bzl": HEADER
+                + '"""Rules."""\n\nX = ["a"]\n',
+                "build/foo/BUILD.gn": 'group("foo") { testonly = true }\n',
+                "build/beads/planter/doc.md": "# Updated\n",
+                "sdk/atom_lists.bzl": HEADER
+                + '"""Atoms."""\n\nA = ["//src/foo:foo_idk"]\n',
+                "sdk/fidl/category_lists.bzl": HEADER
+                + '"""FIDL."""\n\nF = ["//src/foo:foo_idk"]\n',
+                gen_rel: (
+                    HEADER
+                    + '"""Unit test allowlist."""\n\n'
+                    + "_ALLOWED_PACKAGES = {\n"
+                    + '    "src/keep": True,\n'
+                    + "}"
+                    + gen_footer
+                ),
+            }
+            for rel, content in edits.items():
+                with open(
+                    os.path.join(tmpdir, rel), "w", encoding="utf-8"
+                ) as f:
+                    f.write(content)
+            _git(tmpdir, "add", ".")
+            _git(tmpdir, "commit", "-q", "-m", "[bazel_migration] edits")
+
+            findings = _run_minimality(
+                tmpdir, base, "src/foo", list(edits.keys())
+            )
+            by_file = {f["file"]: f["category"] for f in findings}
+            self.assertEqual(
+                by_file,
+                {
+                    "sdk/history/NEXT/foo.api_summary.json": "out_of_scope_package_modified",
+                    "zircon/vdso/zx.fidl": "zircon_vdso_modification_forbidden",
+                    "build/config/foo/BUILD.gn": "build_config_modification_forbidden",
+                    "build/bazel/rules/foo.bzl": "bazel_rules_modification_forbidden",
+                    "build/foo/BUILD.gn": "build_directory_modification_forbidden",
+                },
+            )
+
+    def test_generate_unit_tests_additions_forbidden(self):
+        gen_rel = "build/bazel/rules/rust/generate_unit_tests.bzl"
+        gen_footer = (
+            "\n\ndef is_allowed(pkg):\n    return pkg in _ALLOWED_PACKAGES\n"
+        )
+        gen_base = (
+            HEADER
+            + '"""Unit test allowlist."""\n\n'
+            + "_ALLOWED_PACKAGES = {\n"
+            + '    "src/keep": True,\n'
+            + "}"
+            + gen_footer
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {gen_rel: gen_base})
+            with open(
+                os.path.join(tmpdir, gen_rel), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    HEADER
+                    + '"""Unit test allowlist."""\n\n'
+                    + "_ALLOWED_PACKAGES = {\n"
+                    + '    "src/add": True,\n'
+                    + '    "src/keep": True,\n'
+                    + "}"
+                    + gen_footer
+                )
+            _git(tmpdir, "add", ".")
+            _git(
+                tmpdir,
+                "commit",
+                "-q",
+                "-m",
+                "[bazel_migration] add allowlist entry",
+            )
+
+            findings = _run_minimality(tmpdir, base, "src/add", [gen_rel])
+            self.assertEqual(
+                [(f["file"], f["category"]) for f in findings],
+                [(gen_rel, "bazel_rules_modification_forbidden")],
+            )
+
+    def test_macro_and_rule_modifications_forbidden(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/defs.bzl": HEADER + '"""Macros."""\n',
+                    "src/foo/defs.gni": 'import("//build/config/clang/clang.gni")\n',
+                },
+            )
+            edits = {
+                "src/foo/defs.bzl": HEADER
+                + '"""Macros."""\n\n'
+                + "def my_macro(name):\n"
+                + "    native.filegroup(name = name)\n",
+                "src/foo/defs.gni": 'import("//build/config/clang/clang.gni")\n'
+                + 'template("my_tpl") { group(target_name) {} }\n',
+            }
+            for rel, content in edits.items():
+                with open(
+                    os.path.join(tmpdir, rel), "w", encoding="utf-8"
+                ) as f:
+                    f.write(content)
+            _git(tmpdir, "add", ".")
+            _git(tmpdir, "commit", "-q", "-m", "[bazel_migration] macros")
+
+            findings = _run_minimality(
+                tmpdir, base, "src/foo", list(edits.keys())
+            )
+            self.assertEqual(
+                {f["file"]: f["category"] for f in findings},
+                {
+                    "src/foo/defs.bzl": "macro_or_rule_modification_forbidden",
+                    "src/foo/defs.gni": "macro_or_rule_modification_forbidden",
+                },
             )
 
 
