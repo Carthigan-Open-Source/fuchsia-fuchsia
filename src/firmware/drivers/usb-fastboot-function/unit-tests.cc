@@ -659,17 +659,6 @@ TEST_F(UsbFastbootFunctionTest, SetConfiguredFalseWithPendingSendDrainsAndCancel
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
 
-TEST_F(UsbFastbootFunctionTest, SetConfiguredFalseIdempotentWhenAlreadyUnconfigured) {
-  // Device starts unconfigured. Calling SetConfigured(false) should succeed immediately.
-  fidl::Result result = function_client_->SetConfigured({{
-      .configured = false,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined,
-  }});
-  ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-
-  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
-}
-
 TEST_F(UsbFastbootFunctionTest, ConfigureEndpointsRollsBackOnPartialFailure) {
   driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
     // Cause ConfigureEndpoint to fail on the second endpoint (bulk IN).

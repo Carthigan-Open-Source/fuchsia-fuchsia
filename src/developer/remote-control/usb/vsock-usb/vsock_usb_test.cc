@@ -1208,13 +1208,6 @@ TEST_F(VsockUsbTest, MultipleShutdownCallbacks) {
   EXPECT_TRUE(shutdown_done_post->load());
 }
 
-TEST_F(VsockUsbTest, UnconfigureAlreadyUnconfigured) {
-  driver_test().RunInDriverContext([](VsockUsb& driver) {
-    zx_status_t status = VsockUsbTestHelper::UnconfigureEndpoints(driver);
-    EXPECT_EQ(status, ZX_OK);
-  });
-}
-
 // Tests error propagation when DisableEndpoint() returns ZX_ERR_BAD_STATE.
 TEST_F(VsockUsbTest, UnconfigureEndpointsDisableBadStateError) {
   ConfigureDevice();

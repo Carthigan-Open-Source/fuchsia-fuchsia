@@ -1356,57 +1356,6 @@ TEST_F(UsbAdbTest, OfflineTxQueuedAndFlushedOnline) {
   driver_test_.runtime().RunUntil([&]() { return tx_completed.load(); });
 }
 
-TEST_F(UsbAdbTest, UsbFunctionBindingReconfigure) {
-  // Establish an initial ADB connection
-  auto [client_end1, server_end1] = fidl::Endpoints<fadb::UsbAdbImpl>::Create();
-  auto result1 = client_->StartAdb(std::move(server_end1));
-  ASSERT_TRUE(result1.ok());
-
-  // Wait for iface_client_ to become valid
-  ASSERT_NO_FATAL_FAILURE(EnsureIfaceBound());
-
-  auto config_result_first = iface_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(config_result_first.is_ok());
-
-  auto deconfig_result = iface_client_->SetConfigured({{
-      .configured = false,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(deconfig_result.is_ok());
-
-  // SetConfigured(false) must transition cleanly to kAwaitingUsbConnection without tearing down
-  // usb_function_binding_ or calling Deconfigure().
-  WaitForState(State::kAwaitingUsbConnection);
-  driver_test_.RunInEnvironmentTypeContext(
-      [](UsbAdbEnvironment& env) { EXPECT_EQ(env.fake_dev_->deconfigure_count(), 0u); });
-
-  // Re-configuring on the same iface_client_ must succeed.
-  auto config_result = iface_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(config_result.is_ok());
-
-  driver_test_.runtime().RunUntilIdle();
-
-  // Verify that driver is online AND usb_function_binding_ remains bound.
-  driver_test_.RunInDriverContext([&](UsbAdbDevice& dev) {
-    EXPECT_EQ(UsbAdbTestHelper::state(dev), State::kOnline);
-    EXPECT_TRUE(UsbAdbTestHelper::has_usb_function_binding(dev));
-  });
-
-  // Verify the channel to usb_function_binding_ is still live by making a synchronous call.
-  auto ping_result = iface_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  EXPECT_TRUE(ping_result.is_ok());
-  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
-}
-
 TEST_F(UsbAdbTest, DisconnectTransitionsToStoppingState) {
   auto usb_impl = NormalStartAdb();
   EventHandler handler;

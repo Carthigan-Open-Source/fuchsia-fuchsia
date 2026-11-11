@@ -431,7 +431,9 @@ void UsbFastbootFunction::SetInterface(SetInterfaceRequest& request,
   uint8_t interface = request.interface();
   uint8_t alt_setting = request.alt_setting();
   fdf::info("interface - {}  alt_setting - {}.", interface, alt_setting);
-  if (interface != descriptors_.fastboot_intf.b_interface_number || alt_setting != 0) {
+  if ((interface != descriptors_.fastboot_intf.b_interface_number &&
+       interface != descriptors_.placeholder_intf.b_interface_number) ||
+      alt_setting != 0) {
     completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
     return;
   }

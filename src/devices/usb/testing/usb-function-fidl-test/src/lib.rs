@@ -391,6 +391,104 @@ pub async fn verify_endpoint_closure_resilience(
     verify_control_unsupported(proxy).await;
 }
 
+/// Verifies SetConfigured(false) idempotency when already unconfigured, reconfiguration across
+/// SetConfigured(false) -> SetConfigured(true), soft reset via SetConfigured(true) when already
+/// configured, and SetInterface(iface, 0) on default interfaces while configured.
+pub async fn verify_set_configured_idempotency_and_reconfigure(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let default_endpoints = parsed_config.default_endpoints();
+
+    // 1. SetConfigured(false) when already unconfigured (idempotent unconfiguration).
+    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_ok(), "Idempotent SetConfigured(false) failed");
+
+    // 2. Reconfiguration: SetConfigured(true) after SetConfigured(false) must re-enable all
+    // default endpoints before replying.
+    let reconfig_start_idx = {
+        let mut state = mock.state.lock();
+        state.events.push(MockEvent::SetConfiguredSend { configured: true });
+        state.events.len() - 1
+    };
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_ok(), "Reconfiguration SetConfigured(true) failed");
+    let reconfig_reply_idx = {
+        let mut state = mock.state.lock();
+        state.events.push(MockEvent::SetConfiguredReply { configured: true });
+        state.events.len() - 1
+    };
+
+    {
+        let state = mock.state.lock();
+        for addr in &default_endpoints {
+            assert!(
+                state.configured_endpoints.contains_key(addr),
+                "Endpoint 0x{:02x} not in configured_endpoints after reconfiguration",
+                addr
+            );
+            let configured_during_call = state.events[reconfig_start_idx + 1..reconfig_reply_idx]
+                .iter()
+                .any(|e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr));
+            assert!(
+                configured_during_call,
+                "ConfigureEndpoint for 0x{:02x} not called during reconfiguration SetConfigured(true)",
+                addr
+            );
+        }
+    }
+
+    // 3. Soft reset: SetConfigured(true) while already configured must succeed and leave default
+    // endpoints configured.
+    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_ok(), "Soft-reset SetConfigured(true) while configured failed");
+    {
+        let state = mock.state.lock();
+        for addr in &default_endpoints {
+            assert!(
+                state.configured_endpoints.contains_key(addr),
+                "Endpoint 0x{:02x} not configured after soft-reset SetConfigured(true)",
+                addr
+            );
+        }
+    }
+
+    // 4. Default SetInterface(iface, 0) while configured must succeed for interfaces with
+    // alternate settings, and may either succeed or return ZX_ERR_NOT_SUPPORTED (STALL per
+    // USB 2.0 §9.4.10) if the interface only supports the default setting.
+    let mut interfaces: Vec<u8> = parsed_config.all_interfaces().into_iter().collect();
+    interfaces.sort_unstable();
+    assert!(!interfaces.is_empty(), "No interfaces found in configuration descriptor");
+    for interface in interfaces {
+        let has_alt_settings = parsed_config
+            .interfaces
+            .iter()
+            .any(|i| i.interface_num == interface && i.alt_setting > 0);
+        let result = proxy.set_interface(interface, 0).await;
+        assert!(result.is_ok(), "SetInterface({}, 0) FIDL call failed", interface);
+        match result.unwrap() {
+            Ok(()) => {}
+            Err(raw) if !has_alt_settings && Status::err_from_raw(raw) == Status::NOT_SUPPORTED => {
+            }
+            Err(raw) => panic!(
+                "SetInterface({}, 0) failed with {:?} (has_alt_settings={})",
+                interface,
+                Status::err_from_raw(raw),
+                has_alt_settings
+            ),
+        }
+    }
+
+    // 5. Return to unconfigured state cleanly.
+    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_ok(), "SetConfigured(false) after reconfigure test failed");
+}
+
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying.
 pub async fn verify_set_interface_lifecycle(
     mock: &MockUsbFunction,

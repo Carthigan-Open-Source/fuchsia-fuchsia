@@ -1270,50 +1270,6 @@ TEST_F(UsbCdcTest, QueueRxSpaceBeforeStartOrAfterStopReturnsImmediately) {
   });
 }
 
-// Validates that reconfiguring the device re-enables and configures the Interrupt IN endpoint
-// across configuration sessions. Requires driver to reset completed endpoint tracking on
-// re-configuration.
-TEST_F(UsbCdcTest, ReconfigurationReenablesInterruptEndpoint) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Simulate a rapid host reset by deconfiguring.
-  {
-    ASSERT_TRUE(function_client_.is_valid());
-    fidl::Result result = function_client_->SetConfigured({{
-        .configured = false,
-        .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined,
-    }});
-    ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-  }
-
-  // Re-configure the device (second configuration session).
-  // This should successfully re-enable and configure the Interrupt IN endpoint
-  // instead of bypassing!
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Verify that the driver is fully online and configured!
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-}
-
-// Validates that a host-initiated soft reset (SetConfigured(true) when already configured) safely
-// drains previous session state and reconfigures endpoints without error.
-TEST_F(UsbCdcTest, SoftResetReconfiguresEndpoints) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // Host sends SetConfigured(true) while already configured (soft reset).
-  ASSERT_TRUE(function_client_.is_valid());
-  fidl::Result result = function_client_->SetConfigured({{
-      .configured = true,
-      .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-  }});
-  ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-
-  // Driver should remain configured.
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.configured()); });
-}
-
 // Validates that rapidly toggling SetConfigured(true) followed immediately by
 // SetConfigured(false) leaves the driver in the unconfigured state as requested.
 TEST_F(UsbCdcTest, RapidToggleConfigured) {

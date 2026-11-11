@@ -18,7 +18,8 @@ use std::sync::Arc;
 use usb_function_fidl_test::mock::MockUsbFunction;
 use usb_function_fidl_test::{
     fusb_descriptor, parsed_config, verify_control_latency, verify_control_unsupported,
-    verify_endpoint_closure_resilience, verify_initialization, verify_set_configured_lifecycle,
+    verify_endpoint_closure_resilience, verify_initialization,
+    verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
     verify_set_interface_lifecycle, verify_set_interface_unsupported,
 };
 
@@ -125,6 +126,8 @@ async fn run_fidl_test() -> Result<()> {
     }
 
     verify_set_configured_lifecycle(&mock, &interface_proxy, &default_endpoints).await;
+    verify_set_configured_idempotency_and_reconfigure(&mock, &interface_proxy, &parsed_config)
+        .await;
 
     let alt_interfaces: Vec<_> = parsed_config
         .interfaces
