@@ -65,8 +65,6 @@ test_suite(
         "//src/connectivity/network/drivers:target_tests",
         "//src/connectivity/network/lib/net_interfaces/cpp:tests",
         "//src/connectivity/network/lib/netfilter:netfilter-tests",
-        "//src/connectivity/network/lib/udp_serde:udp_serde-unittests",
-        "//src/connectivity/network/lib/udp_serde:udp_serde_c_compilation-unittest",
         "//src/connectivity/network/mdns/util:tests",
         "//src/connectivity/network/net-cli:tests",
         "//src/connectivity/network/netstack3:target_tests",

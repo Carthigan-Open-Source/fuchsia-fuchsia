@@ -1035,7 +1035,6 @@ config("Wno-vla-cxx-extension") {
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
     "//src/connectivity/ethernet/drivers/gvnic:*",
-    "//src/connectivity/network/lib/udp_serde:*",
     "//src/connectivity/network/tests/external_network:*",
     "//src/connectivity/network/tests/socket:*",
     "//src/connectivity/wlan/drivers/lib/log/cpp/test:*",

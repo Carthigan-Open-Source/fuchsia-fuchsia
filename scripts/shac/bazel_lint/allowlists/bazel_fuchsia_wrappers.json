@@ -254,13 +254,6 @@
             ]
         },
         {
-            "path": "src/connectivity/network/lib/udp_serde/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "udp_serde"
-            ]
-        },
-        {
             "path": "src/connectivity/wlan/drivers/lib-iwlwifi/fake-bti/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

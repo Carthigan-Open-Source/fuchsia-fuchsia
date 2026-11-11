@@ -626,13 +626,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/network/lib/udp_serde/BUILD.bazel",
-            "targets": [
-                "udp_serde"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/network/netstack3/core/lock-order/BUILD.bazel",
             "targets": [
                 "lock-order-test-package",
