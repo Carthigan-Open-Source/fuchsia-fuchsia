@@ -43,18 +43,9 @@ group("cpp") {
 }
 
 static_library("net-interfaces") {
-  sources = [
-    "net_interfaces.cc",
-    "reachability.cc",
-  ]
-  public = [
-    "net_interfaces.h",
-    "reachability.h",
-  ]
-  deps = [
-    "//sdk/lib/sys/cpp",
-    "//src/lib/fxl",
-  ]
+  sources = [ "net_interfaces.cc" ]
+  public = [ "net_interfaces.h" ]
+  deps = [ "//src/lib/fxl" ]
   deps += [
     "//src/connectivity/network/lib/net_interfaces:net_interfaces_includes",
   ]
@@ -75,11 +66,7 @@ cc_test_executable("net_interfaces_test") {
   ]
   deps = [
     ":cpp",
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/sys/cpp/testing:cpp",
-    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/loop_fixture",
     "//src/lib/testing/predicates",
   ]
   testonly = true
