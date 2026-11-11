@@ -6,7 +6,7 @@
 //! found in markdown documentation in the Fuchsia project.
 
 use crate::md_element::{CowStr, Element, LinkType, Tag};
-use crate::path_ext::normalize_path;
+use crate::path_ext::{is_reference_path, normalize_path};
 use crate::{DocCheck, DocCheckError, DocCheckerArgs, DocLine, DocPathExt, ReachabilityGraph};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -74,9 +74,8 @@ const VALID_PROJECTS: [&str; 23] = [
 /// Links to other locations have to be allowed by adding the source doc
 /// page to FILES_ALLOWED_TO_LINK_TO_PUBLISHED_DOCS.
 /// "" - is the root of fuchsia.dev
-/// "reference" is the generated reference documentation.
 /// "schema" is the schema URLs used for parsing.
-const PUBLISHED_LINKS_ALLOWED: [&str; 3] = ["", "reference", "schema"];
+const PUBLISHED_LINKS_ALLOWED: [&str; 2] = ["", "schema"];
 
 /// A link (URL, or file path) and it location in the markdown.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
@@ -98,6 +97,7 @@ struct LinkChecker {
     links: Vec<LinkReference>,
     reachability_graph: ReachabilityGraph,
     reference_docs_root: Option<PathBuf>,
+    reference_folder: PathBuf,
     pub(crate) glossary_terms: Option<HashSet<String>>,
 }
 
@@ -142,9 +142,9 @@ impl LinkChecker {
             } else {
                 link_to_check = url.to_string();
             }
-        } else if link.starts_with("/reference") {
-            // Generated reference docs are in /reference, and are
-            // treated as external since they are not part of the source tree.
+        } else if is_reference_path(link, &self.reference_folder) {
+            // Generated reference docs live under the configured reference folder and
+            // are treated as external since they are not part of the source tree.
             link_to_check = format!("https://{}{}", PUBLISHED_DOCS_HOST, link);
         } else if link.starts_with('/') {
             // paths are used as-is.
@@ -353,6 +353,7 @@ impl DocCheck for LinkChecker {
                     &link_to_check,
                     &self.project,
                     self.allow_fuchsia_src_links,
+                    &self.reference_folder,
                 )
                 .map_err(|err| errors.push(err))
                 .is_err();
@@ -540,6 +541,7 @@ pub(crate) fn do_check_link(
     link: &str,
     project_being_checked: &str,
     allow_fuchsia_src_links: bool,
+    reference_folder: &Path,
 ) -> Result<(), DocCheckError> {
     match link.parse::<Uri>() {
         Ok(uri) => {
@@ -550,7 +552,13 @@ pub(crate) fn do_check_link(
                 },
                 None => return Ok(()),
             }
-            check_link_authority(doc_line, &uri, project_being_checked, allow_fuchsia_src_links)?;
+            check_link_authority(
+                doc_line,
+                &uri,
+                project_being_checked,
+                allow_fuchsia_src_links,
+                reference_folder,
+            )?;
 
             // Check for host language parameter on google owned urls.
             if uri
@@ -644,6 +652,7 @@ fn check_link_authority(
     uri: &Uri,
     project_being_checked: &str,
     allow_fuchsia_src_links: bool,
+    reference_folder: &Path,
 ) -> Result<(), DocCheckError> {
     let link_to_fuchsia_gerrit_host = match uri.authority() {
         Some(a) => *a == GERRIT_HOST,
@@ -707,7 +716,10 @@ fn check_link_authority(
       There is also a list of exceptions of files that can link via https, these allow gtiles to
       point to fuchsia.dev, and could be removed at some point in the future.
     */
-    if link_to_published_docs_host && !PUBLISHED_LINKS_ALLOWED.contains(&project) {
+    if link_to_published_docs_host
+        && !PUBLISHED_LINKS_ALLOWED.contains(&project)
+        && !is_reference_path(uri.path(), reference_folder)
+    {
         let base_name = doc_line
             .file_name
             .file_name()
@@ -1024,6 +1036,7 @@ pub(crate) fn register_markdown_checks(
         allow_fuchsia_src_links: opt.allow_fuchsia_src_links,
         reachability_graph,
         reference_docs_root: opt.reference_docs_root.clone(),
+        reference_folder: opt.reference_folder.clone(),
         glossary_terms,
     };
     Ok(vec![Box::new(checker)])
@@ -1032,7 +1045,7 @@ pub(crate) fn register_markdown_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DocContext;
+    use crate::{DEFAULT_REFERENCE_FOLDER, DocContext};
 
     #[test]
     fn test_make_link_to_check() -> Result<()> {
@@ -1045,6 +1058,7 @@ mod tests {
             allow_fuchsia_src_links: false,
             reachability_graph: Default::default(),
             reference_docs_root: None,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
             glossary_terms: None,
         };
         let filename = PathBuf::from("/my/root/fuchsia/docs/index.md");
@@ -1085,6 +1099,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
 
         let mut checks = register_markdown_checks(&opt, Default::default())?;
@@ -1234,7 +1249,14 @@ mod tests {
             "https://fuchsia.googlesource.com/cobalt/+/HEAD",
         ] {
             assert!(
-                do_check_link(&doc_line, ok_link, "cobalt", false).is_ok(),
+                do_check_link(
+                    &doc_line,
+                    ok_link,
+                    "cobalt",
+                    false,
+                    Path::new(DEFAULT_REFERENCE_FOLDER),
+                )
+                .is_ok(),
                 "expected ok: {ok_link}"
             );
         }
@@ -1246,8 +1268,14 @@ mod tests {
             "https://fuchsia.googlesource.com/cobalt/+/master/docs/README.md",
             "https://fuchsia.googlesource.com/cobalt/+/abc123/docs/README.md",
         ] {
-            let err = do_check_link(&doc_line, bad_link, "cobalt", false)
-                .expect_err(&format!("expected non-main branch error: {bad_link}"));
+            let err = do_check_link(
+                &doc_line,
+                bad_link,
+                "cobalt",
+                false,
+                Path::new(DEFAULT_REFERENCE_FOLDER),
+            )
+            .expect_err(&format!("expected non-main branch error: {bad_link}"));
             assert!(err.message.contains("Invalid link to non-main branch"), "{}", err.message);
             assert_eq!(err.help_suggestion.as_deref(), Some("filepath: /docs/README.md"));
         }
@@ -1266,6 +1294,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
 
         let mut checks = register_markdown_checks(&opt, Default::default())?;
@@ -1534,6 +1563,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
         let mut checks = register_markdown_checks(&opt, Default::default())?;
         let file = PathBuf::from("/docs/README.md");
@@ -1572,6 +1602,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
 
         let mut checks = register_markdown_checks(&opt, Default::default())?;
@@ -1666,6 +1697,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
 
         let mut checks = register_markdown_checks(&opt, Default::default())?;
@@ -1726,6 +1758,7 @@ mod tests {
             allow_fuchsia_src_links: false,
             reachability_graph: Default::default(),
             reference_docs_root: None,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
             glossary_terms: Some(glossary_terms),
         };
 
@@ -1871,6 +1904,7 @@ mod tests {
             reference_docs_root: None,
             skip_link_check: false,
             allow_unreferenced_hidden: false,
+            reference_folder: PathBuf::from(DEFAULT_REFERENCE_FOLDER),
         };
         let mut checks = register_markdown_checks(&opt, Default::default())?;
         let checker = checks.first_mut().unwrap();
@@ -1984,6 +2018,58 @@ mod tests {
             1,
             "Expected 1 error outside reference_docs_root: {docs_errs:?}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_reference_folder() -> Result<()> {
+        let mut checker = LinkChecker {
+            root_dir: PathBuf::from("/my/root/fuchsia"),
+            project: "fuchsia".to_string(),
+            docs_folder: PathBuf::from("docs"),
+            check_remote_links: true,
+            links: vec![],
+            allow_fuchsia_src_links: false,
+            reachability_graph: Default::default(),
+            reference_docs_root: None,
+            reference_folder: PathBuf::from("/api_docs"),
+            glossary_terms: None,
+        };
+        let filename = PathBuf::from("/my/root/fuchsia/docs/index.md");
+
+        assert_eq!(
+            checker
+                .make_link_to_check(&filename, &CowStr::Borrowed("/api_docs/fidl/fuchsia.io.md"))?,
+            "https://fuchsia.dev/api_docs/fidl/fuchsia.io.md"
+        );
+        // Component-wise matching must not match a sibling prefix or the unconfigured default.
+        assert_eq!(
+            checker.make_link_to_check(&filename, &CowStr::Borrowed("/api_docs_extra/page.md"))?,
+            "/api_docs_extra/page.md"
+        );
+        assert_eq!(
+            checker.make_link_to_check(&filename, &CowStr::Borrowed("/reference/missing.md"))?,
+            "/reference/missing.md"
+        );
+
+        let file = PathBuf::from("/docs/README.md");
+        let input = "See [api](/api_docs/missing.md) and [legacy](/reference/missing.md) and \
+                     [bypass](https://fuchsia.dev/api_docs/../fuchsia-src/doc.md).";
+        let mut messages = vec![];
+        for ele in DocContext::new(file, input, None::<&mut fn(_) -> _>) {
+            if let Some(errs) = checker.check(&ele)? {
+                messages.extend(errs.into_iter().map(|e| e.message));
+            }
+        }
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("/reference/missing.md could not be found"), "{messages:?}");
+        assert!(
+            messages[1].contains("https://fuchsia.dev/fuchsia-src/doc.md via https"),
+            "{messages:?}"
+        );
+        assert_eq!(checker.links.len(), 1);
+        assert_eq!(checker.links[0].link, "https://fuchsia.dev/api_docs/missing.md");
 
         Ok(())
     }

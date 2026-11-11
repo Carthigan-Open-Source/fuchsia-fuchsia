@@ -12,7 +12,8 @@ use crate::link_checker::{
 };
 use crate::path_ext::{DocPathExt, normalize_path};
 use crate::{
-    DocCheckError, DocCheckerArgs, DocLine, DocYamlCheck, ExemptionSet, ReachabilityGraph,
+    DEFAULT_REFERENCE_FOLDER, DocCheckError, DocCheckerArgs, DocLine, DocYamlCheck, ExemptionSet,
+    ReachabilityGraph,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -902,7 +903,13 @@ pub(crate) fn check_yaml_link(
     allow_fuchsia_src_links: bool,
     context: LinkContext<'_>,
 ) -> Result<(), DocCheckError> {
-    do_check_link(doc_line, link, project, allow_fuchsia_src_links)?;
+    do_check_link(
+        doc_line,
+        link,
+        project,
+        allow_fuchsia_src_links,
+        Path::new(DEFAULT_REFERENCE_FOLDER),
+    )?;
 
     match is_intree_link(project, root_dir, docs_folder, link) {
         Ok(Some(in_tree_path)) if in_tree_path.starts_with("/reference") => {
@@ -1235,7 +1242,13 @@ fn validate_redirect_to(
                 entry.from, entry.to
             ));
         }
-        if let Err(e) = do_check_link(doc_line, link_to_check, project, allow_fuchsia_src_links) {
+        if let Err(e) = do_check_link(
+            doc_line,
+            link_to_check,
+            project,
+            allow_fuchsia_src_links,
+            Path::new(DEFAULT_REFERENCE_FOLDER),
+        ) {
             return Some(e);
         }
         return match is_intree_link(project, root_dir, docs_folder, link_to_check) {
@@ -2126,7 +2139,13 @@ fn queue_external_link(
     external_links: &mut Vec<LinkReference>,
 ) -> Result<(), DocCheckError> {
     let doc_line = DocLine { line_num: 1, file_name: filename.to_path_buf() };
-    do_check_link(&doc_line, link, project, allow_fuchsia_src_links)?;
+    do_check_link(
+        &doc_line,
+        link,
+        project,
+        allow_fuchsia_src_links,
+        Path::new(DEFAULT_REFERENCE_FOLDER),
+    )?;
     external_links.push(LinkReference { link: normalize_external_link(link), location: doc_line });
     Ok(())
 }
