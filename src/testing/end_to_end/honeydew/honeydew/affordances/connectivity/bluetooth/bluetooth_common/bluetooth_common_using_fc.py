@@ -207,7 +207,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
                     delegate=tx.take(),
                 )
                 _LOGGER.debug("Pairing Delegate has been set.")
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete _accept_pairing FIDL call on {self._device_name}."
             ) from e
@@ -238,7 +238,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
             # TODO(https://fxbug.dev/342432248): Reduce sleep values to minimum stables values
             self._async_op_count += 1
             await asyncio.sleep(10)
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Bluetooth connect FIDL call on {self._device_name}."
             ) from e
@@ -262,7 +262,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
                 self._access_controller_proxy.forget(id_=identifier),
                 timeout_sec,
             )
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Bluetooth forget FIDL call on {self._device_name}."
             ) from e
@@ -288,7 +288,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
             return await asyncio.wait_for(
                 self._get_active_address(), timeout_sec
             )
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete _get_active_address FIDL call on {self._device_name}."
             ) from e
@@ -402,7 +402,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
             # TODO: b/342432248 - Reduce sleep values to minimum stables values
             self._async_op_count += 1
             await asyncio.sleep(10)
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Bluetooth pair FIDL call on {self._device_name}."
             ) from e
@@ -431,7 +431,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
             await self._access_controller_proxy.start_discovery(
                 token=server.take()
             )
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Bluetooth start_discovery FIDL call on {self._device_name}."
             ) from e
@@ -465,7 +465,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
             await self._access_controller_proxy.make_discoverable(
                 token=server.take()
             )
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Bluetooth make_discoverable FIDL call on {self._device_name}."
             ) from e
@@ -490,7 +490,7 @@ class BluetoothCommonUsingFc(bluetooth_common.BluetoothCommon):
         self._async_op_count += 1
         try:
             await asyncio.wait_for(self._pairing_delegate_server, timeout_sec)
-        except Exception as e:
+        except bluetooth_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bluetooth_errors.BluetoothError(
                 f"Failed to complete Pairing Delegate Server calls on {self._device_name}."
             ) from e

@@ -237,7 +237,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
             )
             # TODO: b/342432248 - Reduce sleep values to minimum stables values
             await asyncio.sleep(5)
-        except Exception as e:  # pylint: disable=broad-except
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete BLE connect FIDL on {self._device_name}."
             ) from e
@@ -253,7 +253,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
         """
         try:
             await self._advertise(appearance, name)
-        except Exception as e:
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete BLE advertise FIDL call on {self._device_name}."
             ) from e
@@ -343,7 +343,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
                 client=server.take()
             )  # bind server end of gatt2 client
             self._gatt_client = gatt_client
-        except Exception as e:
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete Request Gatt client FIDL call on {self._device_name}."
             ) from e
@@ -396,7 +396,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
             )
             remote_client = f_gatt_controller.RemoteServiceClient(client.take())
             self._remote_service_client = remote_client
-        except Exception as e:
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete connect_to_service FIDL call on {self._device_name}."
             ) from e
@@ -415,7 +415,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
                 return (
                     await self._remote_service_client.discover_characteristics()
                 ).characteristics
-        except Exception as e:
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete discover_characteristics FIDL call on {self._device_name}."
             ) from e
@@ -447,7 +447,7 @@ class LEUsingFc(le.LE, bluetooth_common_using_fc.BluetoothCommonUsingFc):
                         handle=handle, options=read_options
                     )
                 ).unwrap()
-        except Exception as e:
+        except bt_errors.BLUETOOTH_FIDL_ERRORS as e:
             raise bt_errors.BluetoothError(
                 f"Failed to complete read_characteristics FIDL call on {self._device_name}."
             ) from e

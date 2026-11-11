@@ -25,6 +25,7 @@ from honeydew.affordances.connectivity.bluetooth.utils import types as bt_types
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
+from mobly import signals
 from parameterized import param, parameterized
 
 _SAMPLE_LE_KNOWN_DEVICES_OUTPUT: list[f_ble_controller.Peer] = [
@@ -347,6 +348,43 @@ class BluetoothLEAsyncTest(unittest.IsolatedAsyncioTestCase):
             handle=mock_handle,
             options=mock_read_options,
         )
+
+    async def test_read_characteristic_wraps_expected_errors(self) -> None:
+        """Test for BluetoothLE.read_characteristic() wrapping FIDL errors,
+        timeouts and a missing remote service client in BluetoothError."""
+        for err in [
+            fc.ZxStatus(fc.ZxStatus.ZX_ERR_PEER_CLOSED),
+            TimeoutError(),
+        ]:
+            with self.subTest(err=err):
+                self.bluetooth_le_obj._remote_service_client = mock.AsyncMock()
+                self.bluetooth_le_obj._remote_service_client.read_characteristic.side_effect = (
+                    err
+                )
+                with self.assertRaises(bluetooth_errors.BluetoothError):
+                    await self.bluetooth_le_obj.read_characteristic(
+                        handle=f_gatt_controller.Handle(value=1)
+                    )
+        with self.subTest(err="no remote service client"):
+            self.bluetooth_le_obj._remote_service_client = None
+            with self.assertRaises(bluetooth_errors.BluetoothError):
+                await self.bluetooth_le_obj.read_characteristic(
+                    handle=f_gatt_controller.Handle(value=1)
+                )
+
+    async def test_read_characteristic_propagates_unexpected_exceptions(
+        self,
+    ) -> None:
+        """Test for BluetoothLE.read_characteristic() propagating unexpected
+        exceptions (e.g. Mobly signals) raised by the FIDL call."""
+        self.bluetooth_le_obj._remote_service_client = mock.AsyncMock()
+        self.bluetooth_le_obj._remote_service_client.read_characteristic.side_effect = signals.TestAbortAll(
+            "abort"
+        )
+        with self.assertRaises(signals.TestAbortAll):
+            await self.bluetooth_le_obj.read_characteristic(
+                handle=f_gatt_controller.Handle(value=1)
+            )
 
 
 if __name__ == "__main__":

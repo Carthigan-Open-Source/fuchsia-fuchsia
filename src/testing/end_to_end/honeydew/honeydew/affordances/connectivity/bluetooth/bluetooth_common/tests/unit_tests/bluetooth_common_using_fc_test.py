@@ -28,6 +28,7 @@ from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
 from honeydew.typing.custom_types import MacAddress
+from mobly import signals
 from parameterized import param, parameterized
 
 BluetoothAcceptPairing = bluetooth_types.BluetoothAcceptPairing
@@ -218,6 +219,39 @@ class BluetoothCommonFCTests(unittest.IsolatedAsyncioTestCase):
             id_=fake_identifier
         )
         self.assertEqual(self.bluetooth_common_fc_obj._async_op_count, 2)
+
+    async def test_connect_device_wraps_expected_errors(self) -> None:
+        """Test for BluetoothGap.connect_device() wrapping FIDL errors and
+        timeouts in BluetoothError."""
+        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        for err in [
+            fc.ZxStatus(fc.ZxStatus.ZX_ERR_PEER_CLOSED),
+            TimeoutError(),
+        ]:
+            with self.subTest(err=err):
+                self.bluetooth_common_fc_obj._access_controller_proxy.connect.side_effect = (
+                    err
+                )
+                with self.assertRaises(bluetooth_errors.BluetoothError):
+                    await self.bluetooth_common_fc_obj.connect_device(
+                        identifier=f_bt.PeerId(value=0),
+                        connection_type=BluetoothConnectionType.CLASSIC,
+                    )
+
+    async def test_connect_device_propagates_unexpected_exceptions(
+        self,
+    ) -> None:
+        """Test for BluetoothGap.connect_device() propagating unexpected
+        exceptions (e.g. Mobly signals) raised by the FIDL call."""
+        self.bluetooth_common_fc_obj._access_controller_proxy = mock.AsyncMock()
+        self.bluetooth_common_fc_obj._access_controller_proxy.connect.side_effect = signals.TestAbortAll(
+            "abort"
+        )
+        with self.assertRaises(signals.TestAbortAll):
+            await self.bluetooth_common_fc_obj.connect_device(
+                identifier=f_bt.PeerId(value=0),
+                connection_type=BluetoothConnectionType.CLASSIC,
+            )
 
     async def test_forget_device(self) -> None:
         """Test for BluetoothGap.forget_device() method."""
