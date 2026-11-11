@@ -6,6 +6,7 @@
 //! for correctness.
 
 use super::{LinkContext, check_yaml_link};
+use crate::DEFAULT_REFERENCE_FOLDER;
 use crate::checker::{DocCheckError, DocLine};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,7 @@ impl TocEntryChecker<'_> {
                     self.project,
                     &path_to_check,
                     self.allow_fuchsia_src_links,
+                    Path::new(DEFAULT_REFERENCE_FOLDER),
                     LinkContext::Navigation,
                 ) {
                     errors.push(e);
