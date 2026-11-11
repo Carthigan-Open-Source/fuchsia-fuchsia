@@ -63,7 +63,7 @@ for all supported CPUs, not just $target_cpu.
 
 **Current value (from the default):** `false`
 
-From //zircon/kernel/phys/BUILD.gn:22
+From //zircon/kernel/phys/BUILD.gn:21
 
 ### all_font_file_paths
 
@@ -4115,15 +4115,21 @@ From //src/media/lib/ffmpeg/ffmpeg_args.gni:37
 
 ### ffx_build_dual_mode_plugins_as_subtools
 
-DEPRECATED: The dual-mode ffx plugins are always built as separate
-subtools, and setting this to false is no longer supported.
+Build any ffx plugins that can be built either as built-in or as separate
+subtools as subtools.
 
-This declaration remains only until builder configurations and other
-repositories stop setting or reading it: TODO(b/287779902)
+Note that if you change this and don't `fx clean` you may wind up with stale
+copies of either the main `ffx` binary (with all the plugins built in) or
+the separately compiled ones, and that might produce confusing `ffx help`
+or `ffx commands` output.
+
+When all subtools that will be migrated to the SDK have been migrated,
+this config flag will be set to true by default, deprecated, and eventually
+removed: TODO(b/287779902)
 
 **Current value (from the default):** `true`
 
-From //src/developer/ffx/config.gni:13
+From //src/developer/ffx/config.gni:19
 
 ### fidl_api_coverage
 
