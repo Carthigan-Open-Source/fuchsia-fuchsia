@@ -1242,11 +1242,16 @@ pub fn default_mmap(
         let base_prot_flags = (prot_flags | ProtectionFlags::READ) - ProtectionFlags::WRITE;
         let memory =
             file.ops.get_memory(file, current_task, Some(min_memory_size), base_prot_flags)?;
-        if !prot_flags.contains(ProtectionFlags::WRITE) {
-            fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetPrivateReadOnlyVmo");
-            // Read-only private mapping: Avoid eagerly creating a child VMO clone.
-            // Map the underlying file VMO directly. If the mapping is later made writable
-            // via mprotect(PROT_WRITE), it will be lazily cloned in MemoryManager::protect().
+        // Writable private mappings of plain VMOs are mapped lazily too. Unmodified private file
+        // mappings lack `WRITE` in the user VMAR (see `Mapping::vmar_flags()`), so the first write
+        // faults and the memory manager creates the copy-on-write child then. Mappings that are
+        // never written, including in forked processes, never need one.
+        let can_map_lazy = !prot_flags.contains(ProtectionFlags::WRITE)
+            || (!options.contains(MappingOptions::ANONYMOUS) && memory.as_vmo().is_some());
+        if can_map_lazy {
+            fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetPrivateLazyVmo");
+            // Map the file VMO directly. The memory manager moves the mapping onto a copy-on-write
+            // child when it is first written or made writable with mprotect(PROT_WRITE).
             options |= MappingOptions::LAZY_PRIVATE_FILE;
             let write_rights = zx::Rights::WRITE | zx::Rights::RESIZE;
             if memory.get_rights().intersects(write_rights) {

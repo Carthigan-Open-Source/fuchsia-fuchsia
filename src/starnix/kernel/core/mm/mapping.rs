@@ -526,10 +526,11 @@ bitflags! {
         const WIPEONFORK        = 1 <<  9;
         const DONT_SPLIT        = 1 << 10;
         const DONT_EXPAND       = 1 << 11;
-        /// A read-only `MAP_PRIVATE` file mapping that is still backed directly by the file's
-        /// VMO, through a handle without `WRITE` rights. It must be promoted to a copy-on-write
-        /// child VMO before it can become writable (see
-        /// `MemoryManagerState::promote_to_private_child`).
+        /// A `MAP_PRIVATE` file mapping that is still backed directly by the file's VMO, through
+        /// a handle without `WRITE` rights. It must be promoted to a copy-on-write child VMO
+        /// before it is written or becomes writable (see
+        /// `MemoryManagerState::promote_to_private_child`). Writable ones are mapped without
+        /// `WRITE` in the user VMAR, so that the first write faults.
         const LAZY_PRIVATE_FILE = 1 << 12;
         const LOCKED            = 1 << 13;
         const UFFD              = 1 << 14;

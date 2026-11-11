@@ -2428,8 +2428,15 @@ TEST_F(MMapProcTest, PrivateFileMappingMremapMovePreservesCowModified) {
 }
 
 // Verify that when part of an unmodified private file mapping is moved to a second location via
-// `mremap()` and then modified, both the moved mapping and the original mapping reflect the
-// copy-on-write modified state and can coalesce again.
+// `mremap()` and then modified:
+// - If the mapping was already promoted onto a shared copy-on-write child VMO before `mremap()`
+//   (via `mprotect(PROT_READ | PROT_WRITE)` on a `PROT_READ` mapping), modifying the moved piece
+//   updates the copy-on-write modified state on the stationary pieces too so they coalesce again on
+//   Starnix.
+// - If the mapping was created writable (`PROT_READ | PROT_WRITE`) so copy-on-write child VMO
+//   creation is deferred until the first write, modifying the moved piece only promotes that piece
+//   while the non-contiguous stationary pieces stay backed by the file VMO and remain separate when
+//   the moved piece is remapped back into the gap.
 TEST_F(MMapProcTest, PrivateFileMappingMremapModifyMovedUpdatesOriginalCowModified) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
 
@@ -2451,41 +2458,97 @@ TEST_F(MMapProcTest, PrivateFileMappingMremapModifyMovedUpdatesOriginalCowModifi
     }
   };
 
-  auto mapping = test_helper::ScopedMMap::MMap(
-      /* addr = */ nullptr, page_size * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(),
-      /* offset = */ 0);
-  ASSERT_THAT(mapping, SyscallResultIsOk());
-  uintptr_t src_addr = reinterpret_cast<uintptr_t>(mapping->mapping());
+  auto expect_split_mappings = [&](uintptr_t addr) {
+    std::string maps;
+    EXPECT_TRUE(files::ReadFileToString(proc_path() + "/self/maps", &maps));
+    for (size_t i = 0; i < 3; ++i) {
+      auto report = test_helper::find_memory_mapping(addr + i * page_size, maps);
+      EXPECT_NE(report, std::nullopt);
+      if (report.has_value()) {
+        EXPECT_EQ(report->start, addr + i * page_size);
+        EXPECT_EQ(report->end, addr + (i + 1) * page_size);
+        EXPECT_EQ(report->perms, "rw-p");
+      }
+    }
+  };
 
-  // Move the middle page of the unmodified mapping to `dst_addr`, leaving `page 0` and `page 2`
-  // at `src_addr` separated by an unmapped gap.
-  void* dst_addr = mmap(/* addr = */ nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
-                        /* fd = */ -1, /* offset = */ 0);
-  ASSERT_NE(dst_addr, MAP_FAILED) << strerror(errno);
-  auto cleanup_dst = fit::defer([&] { SAFE_SYSCALL(munmap(dst_addr, page_size)); });
+  {
+    // Map `PROT_READ` and promote to `PROT_READ | PROT_WRITE` via `mprotect()` so all 3 pages share
+    // an unmodified copy-on-write child VMO before `mremap()` splits the mapping.
+    auto mapping = test_helper::ScopedMMap::MMap(
+        /* addr = */ nullptr, page_size * 3, PROT_READ, MAP_PRIVATE, fd.get(),
+        /* offset = */ 0);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    uintptr_t src_addr = reinterpret_cast<uintptr_t>(mapping->mapping());
+    SAFE_SYSCALL(
+        mprotect(reinterpret_cast<void*>(src_addr), page_size * 3, PROT_READ | PROT_WRITE));
 
-  void* moved = mremap(reinterpret_cast<void*>(src_addr + page_size), page_size, page_size,
-                       MREMAP_MAYMOVE | MREMAP_FIXED, dst_addr);
-  ASSERT_EQ(moved, dst_addr) << strerror(errno);
+    // Move the middle page of the unmodified mapping to `dst_addr`, leaving `page 0` and `page 2`
+    // at `src_addr` separated by an unmapped gap.
+    void* dst_addr = mmap(/* addr = */ nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                          /* fd = */ -1, /* offset = */ 0);
+    ASSERT_NE(dst_addr, MAP_FAILED) << strerror(errno);
+    auto cleanup_dst = fit::defer([&] { SAFE_SYSCALL(munmap(dst_addr, page_size)); });
 
-  // Modify the moved mapping at `dst_addr`, then move it back into the middle gap: the moved
-  // page retains its modification (without altering the underlying file), and on Starnix both the
-  // moved piece and the stationary pieces share the same copy-on-write state and coalesce back into
-  // a single 3-page mapping.
-  reinterpret_cast<volatile uint8_t*>(dst_addr)[0] = 0xAB;
-  void* restored = mremap(dst_addr, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED,
-                          reinterpret_cast<void*>(src_addr + page_size));
-  ASSERT_EQ(restored, reinterpret_cast<void*>(src_addr + page_size)) << strerror(errno);
-  cleanup_dst.cancel();
-  if (test_helper::IsStarnix()) {
-    expect_single_mapping(src_addr, page_size * 3, "rw-p");
+    void* moved = mremap(reinterpret_cast<void*>(src_addr + page_size), page_size, page_size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, dst_addr);
+    ASSERT_EQ(moved, dst_addr) << strerror(errno);
+
+    // Modify the moved mapping at `dst_addr`, then move it back into the middle gap: the moved
+    // page retains its modification (without altering the underlying file), and on Starnix both the
+    // moved piece and the stationary pieces share the same copy-on-write state and coalesce back
+    // into a single 3-page mapping.
+    reinterpret_cast<volatile uint8_t*>(dst_addr)[0] = 0xAB;
+    void* restored = mremap(dst_addr, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED,
+                            reinterpret_cast<void*>(src_addr + page_size));
+    ASSERT_EQ(restored, reinterpret_cast<void*>(src_addr + page_size)) << strerror(errno);
+    cleanup_dst.cancel();
+    if (test_helper::IsStarnix()) {
+      expect_single_mapping(src_addr, page_size * 3, "rw-p");
+    } else {
+      expect_split_mappings(src_addr);
+    }
+    EXPECT_EQ(reinterpret_cast<volatile uint8_t*>(src_addr + page_size)[0], 0xAB);
+
+    uint8_t file_byte = 0xFF;
+    ASSERT_THAT(pread(fd.get(), &file_byte, 1, static_cast<off_t>(page_size)),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(file_byte, 0);
   }
-  EXPECT_EQ(reinterpret_cast<volatile uint8_t*>(src_addr + page_size)[0], 0xAB);
 
-  uint8_t file_byte = 0xFF;
-  ASSERT_THAT(pread(fd.get(), &file_byte, 1, static_cast<off_t>(page_size)),
-              SyscallSucceedsWithValue(1));
-  EXPECT_EQ(file_byte, 0);
+  {
+    // Map directly with `PROT_READ | PROT_WRITE` so copy-on-write child VMO creation is deferred
+    // until the first write. Moving the middle page before any write and then modifying it promotes
+    // only the moved page, leaving the non-contiguous stationary pages backed by the file VMO so
+    // the 3 pages remain separate mappings when the middle page is moved back.
+    auto mapping = test_helper::ScopedMMap::MMap(
+        /* addr = */ nullptr, page_size * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(),
+        /* offset = */ 0);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    uintptr_t src_addr = reinterpret_cast<uintptr_t>(mapping->mapping());
+
+    void* dst_addr = mmap(/* addr = */ nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                          /* fd = */ -1, /* offset = */ 0);
+    ASSERT_NE(dst_addr, MAP_FAILED) << strerror(errno);
+    auto cleanup_dst = fit::defer([&] { SAFE_SYSCALL(munmap(dst_addr, page_size)); });
+
+    void* moved = mremap(reinterpret_cast<void*>(src_addr + page_size), page_size, page_size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, dst_addr);
+    ASSERT_EQ(moved, dst_addr) << strerror(errno);
+
+    reinterpret_cast<volatile uint8_t*>(dst_addr)[0] = 0xCD;
+    void* restored = mremap(dst_addr, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED,
+                            reinterpret_cast<void*>(src_addr + page_size));
+    ASSERT_EQ(restored, reinterpret_cast<void*>(src_addr + page_size)) << strerror(errno);
+    cleanup_dst.cancel();
+    expect_split_mappings(src_addr);
+    EXPECT_EQ(reinterpret_cast<volatile uint8_t*>(src_addr + page_size)[0], 0xCD);
+
+    uint8_t file_byte = 0xFF;
+    ASSERT_THAT(pread(fd.get(), &file_byte, 1, static_cast<off_t>(page_size)),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(file_byte, 0);
+  }
 }
 
 // Verify that modifying a private file mapping does not mark a second independent private mapping

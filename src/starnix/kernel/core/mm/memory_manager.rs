@@ -1229,12 +1229,15 @@ impl MemoryManagerState {
     /// (updating the mapping covering `addr`), whereas `length: Some(len)` updates all mappings
     /// intersecting the range `addr..(addr + len)`. Returns `true` if any mappings were updated in
     /// the user VMAR.
+    ///
+    /// For writing, writable `LAZY_PRIVATE_FILE` mappings are first moved onto a copy-on-write
+    /// child of their file VMO.
     fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &mut self,
         ranges: I,
         access: MappingAccess,
         context: &MappingContext,
-        _released_mappings: &mut ReleasedMappings,
+        released_mappings: &mut ReleasedMappings,
     ) -> Result<bool, Errno>
     where
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
@@ -1332,6 +1335,10 @@ impl MemoryManagerState {
         }
 
         for start_addr in cow_addrs {
+            // Writable `LAZY_PRIVATE_FILE` mappings are backed directly by the file VMO, so move
+            // them onto a copy-on-write child first. This maps them `Eager`, so the loop over
+            // `ranges_to_update` below skips them.
+            self.promote_lazy_private_for_write(context, start_addr, released_mappings)?;
             self.set_private_file_cow_modified(context, start_addr)?;
         }
 
@@ -2056,7 +2063,7 @@ impl MemoryManagerState {
     }
 
     /// Returns whether `mapping` is a `LAZY_PRIVATE_FILE` mapping that should be promoted to a
-    /// copy-on-write child VMO before changing its protection.
+    /// copy-on-write child VMO before changing its protection or writing to it.
     ///
     /// Mappings whose memory lacks `EXECUTE` rights are promoted too: making them executable then
     /// maps the child through an executable handle, if allowed (see
@@ -2084,7 +2091,8 @@ impl MemoryManagerState {
     /// through leaves the address space consistent.
     ///
     /// `kernel` is needed to move mlock pins. Without it, locked neighbors are left out of the
-    /// run, and `mapping` must not be locked.
+    /// run, and `mapping` must not be locked. `mlock()` promotes writable `LAZY_PRIVATE_FILE`
+    /// mappings before locking them, so the first write to a mapping never needs to move a pin.
     fn promote_to_private_child(
         &mut self,
         kernel: Option<&Kernel>,
@@ -2166,7 +2174,7 @@ impl MemoryManagerState {
     /// following it that share the same underlying file VMO (`koid`), `EXECUTE` handle right,
     /// mapping name, and contiguous file offsets, in address order.
     ///
-    /// These are typically pieces of a single read-only `MAP_PRIVATE` file mapping that were split
+    /// These are typically pieces of a single `MAP_PRIVATE` file mapping that were split
     /// into multiple entries by `mprotect` or `madvise`. Promoting them together ensures they keep
     /// sharing a single backing VMO. Locked neighbors are left out unless `include_locked`.
     fn collect_lazy_private_run(
@@ -2221,6 +2229,29 @@ impl MemoryManagerState {
             run.push((next_range.clone(), next_mapping.clone()));
         }
         run
+    }
+
+    /// Moves the writable `LAZY_PRIVATE_FILE` mapping covering `addr`, if any, onto a copy-on-write
+    /// child of its file VMO, which must never be written in place. This must be done before
+    /// writing to the mapping, whether from userspace or from Starnix.
+    ///
+    /// The child is mapped without `WRITE` in the user VMAR, as the mapping is still unmodified;
+    /// callers record the write with `set_private_file_cow_modified()`.
+    fn promote_lazy_private_for_write(
+        &mut self,
+        context: &MappingContext,
+        addr: UserAddress,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<(), Errno> {
+        let Some((range, mapping)) = self.mappings.get(addr) else {
+            return Ok(());
+        };
+        if !mapping.can_write() || !Self::can_promote_lazy_private(mapping) {
+            return Ok(());
+        }
+        let (range, mapping) = (range.clone(), mapping.clone());
+        let _ = self.promote_to_private_child(None, context, range, mapping, released_mappings)?;
+        Ok(())
     }
 
     /// Applies `madvise(2)` advice that mutates [`MappingFlags`] in `self.mappings`.
@@ -2481,45 +2512,18 @@ impl MemoryManagerState {
         let start_addr = round_down_to_system_page_size(desired_addr)?;
         let end_addr = round_up_to_system_page_size(desired_end_addr)?;
 
-        let mut updates = vec![];
         let mut bytes_mapped_in_range = 0;
         let mut num_new_locked_bytes = 0;
-        let mut failed_to_lock = false;
+        let mut lazy_writable_addrs = SmallVec::<[UserAddress; 1]>::new();
         for (range, mapping) in self.mappings.range(start_addr..end_addr) {
-            let mut range = range.clone();
-            let mut mapping = mapping.clone();
-
-            // Handle mappings that start before the region to be locked.
-            range.start = std::cmp::max(range.start, start_addr);
-            // Handle mappings that extend past the region to be locked.
-            range.end = std::cmp::min(range.end, end_addr);
-
-            bytes_mapped_in_range += (range.end - range.start) as u64;
-
-            // PROT_NONE mappings generate ENOMEM but are left locked.
-            if !mapping
-                .flags()
-                .intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXEC)
-            {
-                failed_to_lock = true;
-            }
-
+            let clamped_start = std::cmp::max(range.start, start_addr);
+            let clamped_end = std::cmp::min(range.end, end_addr);
+            bytes_mapped_in_range += (clamped_end - clamped_start) as u64;
             if !mapping.flags().contains(MappingFlags::LOCKED) {
-                num_new_locked_bytes += (range.end - range.start) as u64;
-                let shadow_mapping = match current_task.kernel().features.mlock_pin_flavor {
-                    // Pin the memory by mapping the backing memory into the high priority vmar.
-                    MlockPinFlavor::ShadowProcess => Some(self.pin_in_mlock_shadow_process(
-                        current_task.kernel(),
-                        context,
-                        &range,
-                        &mapping,
-                    )?),
-
-                    // Relying on VMAR-level operations means just flags are set per-mapping.
-                    MlockPinFlavor::Noop | MlockPinFlavor::VmarAlwaysNeed => None,
-                };
-                mapping.set_mlock();
-                updates.push((range, mapping, shadow_mapping));
+                num_new_locked_bytes += (clamped_end - clamped_start) as u64;
+            }
+            if mapping.can_write() && Self::can_promote_lazy_private(mapping) {
+                lazy_writable_addrs.push(range.start);
             }
         }
 
@@ -2538,6 +2542,64 @@ impl MemoryManagerState {
             if crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_err() {
                 let code = if memlock_rlimit > 0 { errno!(ENOMEM) } else { errno!(EPERM) };
                 return Err(code);
+            }
+        }
+
+        // The first write to a writable `LAZY_PRIVATE_FILE` mapping moves it onto a copy-on-write
+        // child of the file VMO, and the write paths can't move an mlock pin. Move these mappings
+        // before locking them instead. Userspace can't observe the difference.
+        for addr in lazy_writable_addrs {
+            // A mapping may already have been promoted along with an adjacent one.
+            let Some((range, mapping)) = self.mappings.get(addr) else {
+                continue;
+            };
+            if !Self::can_promote_lazy_private(mapping) {
+                continue;
+            }
+            let (range, mapping) = (range.clone(), mapping.clone());
+            let _ = self.promote_to_private_child(
+                Some(current_task.kernel()),
+                context,
+                range,
+                mapping,
+                released_mappings,
+            )?;
+        }
+
+        let mut updates = vec![];
+        let mut failed_to_lock = false;
+        for (range, mapping) in self.mappings.range(start_addr..end_addr) {
+            let mut range = range.clone();
+            let mut mapping = mapping.clone();
+
+            // Handle mappings that start before the region to be locked.
+            range.start = std::cmp::max(range.start, start_addr);
+            // Handle mappings that extend past the region to be locked.
+            range.end = std::cmp::min(range.end, end_addr);
+
+            // PROT_NONE mappings generate ENOMEM but are left locked.
+            if !mapping
+                .flags()
+                .intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXEC)
+            {
+                failed_to_lock = true;
+            }
+
+            if !mapping.flags().contains(MappingFlags::LOCKED) {
+                let shadow_mapping = match current_task.kernel().features.mlock_pin_flavor {
+                    // Pin the memory by mapping the backing memory into the high priority vmar.
+                    MlockPinFlavor::ShadowProcess => Some(self.pin_in_mlock_shadow_process(
+                        current_task.kernel(),
+                        context,
+                        &range,
+                        &mapping,
+                    )?),
+
+                    // Relying on VMAR-level operations means just flags are set per-mapping.
+                    MlockPinFlavor::Noop | MlockPinFlavor::VmarAlwaysNeed => None,
+                };
+                mapping.set_mlock();
+                updates.push((range, mapping, shadow_mapping));
             }
         }
 
@@ -3503,6 +3565,35 @@ impl MemoryManagerState {
         Ok(())
     }
 
+    /// Moves any writable `LAZY_PRIVATE_FILE` mappings among the contiguous writable mappings
+    /// starting at `addr` (up to `length` bytes) onto copy-on-write children of their file VMOs,
+    /// so that they can be written through their backing memory.
+    fn promote_lazy_private_mappings_for_write(
+        &mut self,
+        addr: UserAddress,
+        length: usize,
+        context: &MappingContext,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<(), Errno> {
+        let mut addrs = SmallVec::<[UserAddress; 1]>::new();
+        let mut cur_addr = addr;
+        for (mapping, len) in self.get_contiguous_mappings_at(addr, length, context)? {
+            if !mapping.can_write() {
+                break;
+            }
+            if Self::can_promote_lazy_private(mapping) {
+                addrs.push(cur_addr);
+            }
+            cur_addr = (cur_addr + len)?;
+        }
+        // Promoting a mapping may also promote the adjacent ones (see
+        // `collect_lazy_private_run`), which are then skipped.
+        for start_addr in addrs {
+            self.promote_lazy_private_for_write(context, start_addr, released_mappings)?;
+        }
+        Ok(())
+    }
+
     /// Returns the memory backing `mapping`.
     fn mapping_memory<'a>(context: &'a MappingContext, mapping: &'a Mapping) -> &'a MemoryObject {
         match mapping.get_backing_internal() {
@@ -4085,21 +4176,35 @@ impl MemoryManager {
                 {
                     std::mem::drop(state);
                     let mut state = self.state.write();
-                    let flow = transfer_fn(&state, cur_addr, copied)?;
-                    let (ControlFlow::Continue(num_copied) | ControlFlow::Break(num_copied)) = flow;
-                    if num_copied > 0 {
-                        if let Err(e) = state.record_writable_private_file_mappings_modified(
+                    // Writable `LAZY_PRIVATE_FILE` mappings are backed directly by the file VMO,
+                    // which can't be written, so move them onto a copy-on-write child first.
+                    let mut released_mappings = ReleasedMappings::default();
+                    let res = (|| {
+                        state.promote_lazy_private_mappings_for_write(
                             cur_addr,
-                            num_copied,
+                            len - copied,
                             &self.mapping_context,
-                        ) {
-                            log_error!(
-                                "Failed to record private file CoW modification after write: {e}"
-                            );
-                            return Ok(copied + num_copied);
+                            &mut released_mappings,
+                        )?;
+                        let flow = transfer_fn(&state, cur_addr, copied)?;
+                        let (ControlFlow::Continue(num_copied) | ControlFlow::Break(num_copied)) =
+                            flow;
+                        if num_copied > 0 {
+                            if let Err(e) = state.record_writable_private_file_mappings_modified(
+                                cur_addr,
+                                num_copied,
+                                &self.mapping_context,
+                            ) {
+                                log_error!(
+                                    "Failed to record private file CoW modification after write: {e}"
+                                );
+                                return Ok(ControlFlow::Break(num_copied));
+                            }
                         }
-                    }
-                    flow
+                        Ok(flow)
+                    })();
+                    released_mappings.finalize(state);
+                    res?
                 } else {
                     transfer_fn(&state, cur_addr, copied)?
                 }
@@ -4902,7 +5007,13 @@ impl MemoryManager {
                             let memory_obj = backing.memory();
                             let options = mapping.flags().options();
                             let mut rights = memory_obj.get_rights();
-                            if mapping.flags().contains(MappingFlags::WRITE) {
+                            // `LAZY_PRIVATE_FILE` mappings stay on the file VMO, which the target
+                            // shares, so they keep a handle without `WRITE` rights. Each process
+                            // moves its mapping onto its own copy-on-write child on its first
+                            // write.
+                            if mapping.flags().contains(MappingFlags::WRITE)
+                                && !mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE)
+                            {
                                 rights |= zx::Rights::WRITE;
                             }
                             clone_cache
@@ -5721,17 +5832,71 @@ impl MemoryManager {
         addr: UserAddress,
         perms: ProtectionFlags,
     ) -> Result<(Arc<MemoryObject>, u64), Errno> {
-        let state = self.state.read();
-        let (_, mapping) = state.mappings.get(addr).ok_or_else(|| errno!(EFAULT))?;
-        if !mapping.flags().access_flags().contains(perms) {
-            return error!(EACCES);
+        // Move a writable `LAZY_PRIVATE_FILE` mapping onto its copy-on-write child first, even
+        // when only reading. Its memory is the file VMO, which must not be written. Also, the
+        // first write moves the mapping to the child anyway, so returning the file VMO here would
+        // give callers memory that the mapping is about to stop using. For example, a shared futex
+        // keyed on the file VMO would never be woken by a `FUTEX_WAKE` after that write. Linux
+        // does the same: `get_futex_key()` breaks CoW on writable private mappings by getting the
+        // page with `FOLL_WRITE` first.
+        //
+        // Other mappings are looked up under a single read lock. Their memory doesn't depend on
+        // whether they are mapped in the user VMAR, so lazy ones are left unmapped.
+        {
+            let state = self.state.read();
+            let (_, mapping) = state.mappings.get(addr).ok_or_else(|| errno!(EFAULT))?;
+            if !mapping.flags().access_flags().contains(perms) {
+                return error!(EACCES);
+            }
+            let needs_promotion =
+                mapping.can_write() && MemoryManagerState::can_promote_lazy_private(mapping);
+            let needs_cow_modified =
+                perms.contains(ProtectionFlags::WRITE) && mapping.is_unmodified_private_file();
+            if !needs_promotion && !needs_cow_modified {
+                return Ok(self.mapping_memory_at(&state, mapping, addr));
+            }
         }
+
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        let res = (|| {
+            let (_, mapping) = state.mappings.get(addr).ok_or_else(|| errno!(EFAULT))?;
+            if !mapping.flags().access_flags().contains(perms) {
+                return error!(EACCES);
+            }
+            if mapping.can_write() && MemoryManagerState::can_promote_lazy_private(mapping) {
+                state.promote_lazy_private_for_write(
+                    &self.mapping_context,
+                    addr,
+                    &mut released_mappings,
+                )?;
+            }
+            if perms.contains(ProtectionFlags::WRITE) {
+                state.set_private_file_cow_modified(&self.mapping_context, addr)?;
+            }
+            let (_, mapping) = state
+                .mappings
+                .get(addr)
+                .expect("mapping remains present while holding the state write lock");
+            Ok(self.mapping_memory_at(&state, mapping, addr))
+        })();
+        released_mappings.finalize(state);
+        res
+    }
+
+    /// Returns the memory object backing `mapping` and the offset of `addr` into it.
+    fn mapping_memory_at(
+        &self,
+        state: &MemoryManagerState,
+        mapping: &Mapping,
+        addr: UserAddress,
+    ) -> (Arc<MemoryObject>, u64) {
         match state.get_mapping_backing(mapping) {
             MappingBacking::Memory(backing) => {
-                Ok((Arc::clone(backing.memory()), mapping.address_to_offset(addr)))
+                (Arc::clone(backing.memory()), mapping.address_to_offset(addr))
             }
             MappingBacking::PrivateAnonymous => {
-                Ok((Arc::clone(&self.mapping_context.private_anonymous.backing), addr.ptr() as u64))
+                (Arc::clone(&self.mapping_context.private_anonymous.backing), addr.ptr() as u64)
             }
         }
     }
@@ -9832,6 +9997,301 @@ mod tests {
             assert!(child_mm.ensure_range_mapped_in_user_vmar(read_addr, Some(page_size)).unwrap());
             assert!(child_mm.ensure_range_mapped_in_user_vmar(exec_addr, Some(page_size)).unwrap());
         })
+        .await;
+    }
+
+    /// Maps a 3-page memfd read-write and `MAP_PRIVATE`, returning the fd and mapping address.
+    fn map_private_writable_memfd(current_task: &CurrentTask) -> (FdNumber, UserAddress) {
+        let file =
+            new_memfd(current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                .unwrap();
+        file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE * 3).unwrap();
+        let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+        let addr = do_mmap(
+            current_task,
+            UserAddress::default(),
+            *PAGE_SIZE as usize * 3,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        )
+        .expect("mmap failed");
+        (fd, addr)
+    }
+
+    /// Returns the koid of the memory of the file behind `fd`.
+    fn file_memory_koid(current_task: &CurrentTask, fd: FdNumber) -> zx::Koid {
+        let addr = do_mmap(
+            current_task,
+            UserAddress::default(),
+            *PAGE_SIZE as usize,
+            PROT_READ,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+        .expect("shared mmap failed");
+        let koid = mapping_memory_koid(&current_task.mm().unwrap(), addr);
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).expect("munmap failed");
+        koid
+    }
+
+    /// Returns whether the mapping at `addr` is a `LAZY_PRIVATE_FILE` mapping.
+    fn is_lazy_private_file(mm: &MemoryManager, addr: UserAddress) -> bool {
+        let state = mm.state.read();
+        let (_, mapping) = state.mappings.get(addr).expect("address should be mapped");
+        mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE)
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_write_is_private() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let last_page = (addr + *PAGE_SIZE * 2).unwrap();
+            let mm = current_task.mm().unwrap();
+
+            // The unwritten mapping is backed directly by the file's memory.
+            assert!(is_lazy_private_file(&mm, addr));
+            let file_koid = file_memory_koid(current_task, fd);
+            assert_eq!(mapping_memory_koid(&mm, addr), file_koid);
+
+            // The first write moves the mapping onto a private copy-on-write child.
+            fill_page(current_task, addr, 'a');
+            check_page_eq(current_task, addr, 'a');
+            assert!(!is_lazy_private_file(&mm, addr));
+            assert_ne!(mapping_memory_koid(&mm, addr), file_koid);
+            assert!(mm.state.read().mappings.get(addr).unwrap().1.has_cow_modifications());
+
+            // The write is private: other pages and the file are unchanged.
+            check_page_eq(current_task, last_page, '\0');
+            check_file_unmodified(current_task, fd);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_syscall_write_and_zero_are_private() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let middle_page = (addr + *PAGE_SIZE).unwrap();
+            let mm = current_task.mm().unwrap();
+
+            // Write to the file through a shared mapping, so that zeroing is observable.
+            let shared_addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size * 3,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+            .expect("shared mmap failed");
+            let shared_middle_page = (shared_addr + *PAGE_SIZE).unwrap();
+            fill_page(current_task, shared_middle_page, 'f');
+            check_page_eq(current_task, middle_page, 'f');
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // Writes from Starnix, e.g. for process_vm_writev(), move the mapping onto a private
+            // copy-on-write child.
+            assert_eq!(mm.syscall_write_memory(addr, b"private"), Ok(7));
+            assert!(!is_lazy_private_file(&mm, addr));
+            assert_eq!(&current_task.read_memory_to_vec(addr, 7).unwrap(), b"private");
+            assert_eq!(mm.syscall_zero(middle_page, page_size), Ok(page_size));
+            check_page_eq(current_task, middle_page, '\0');
+
+            // The file is unchanged.
+            check_page_eq(current_task, shared_addr, '\0');
+            check_page_eq(current_task, shared_middle_page, 'f');
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_write_fault_is_private() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let mm = current_task.mm().unwrap();
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // The mapping is read-only in the user VMAR, so the first write faults.
+            let report = PageFaultExceptionReport {
+                faulting_address: addr.ptr() as u64,
+                not_present: false,
+                is_write: true,
+                is_execute: false,
+            };
+            assert!(matches!(
+                mm.handle_page_fault(report, zx::Status::ACCESS_DENIED),
+                ExceptionResult::Handled
+            ));
+            {
+                let state = mm.state.read();
+                let (_, mapping) = state.mappings.get(addr).unwrap();
+                assert!(!mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+                assert!(mapping.vmar_flags().contains(MappingFlags::WRITE));
+            }
+            fill_page(current_task, addr, 'w');
+            check_file_unmodified(current_task, fd);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_memory_is_stable_across_write() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let file_koid = file_memory_koid(current_task, fd);
+            let mm = current_task.mm().unwrap();
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // Requesting disallowed permissions fails without promoting the mapping.
+            assert_eq!(mm.get_mapping_memory(addr, ProtectionFlags::EXEC), error!(EACCES));
+            assert!(is_lazy_private_file(&mm, addr));
+            assert_eq!(mapping_memory_koid(&mm, addr), file_koid);
+
+            // Shared futexes are keyed on the memory returned here, so it must not change when
+            // the mapping is first written. Getting it moves the mapping onto its copy-on-write
+            // child, even for reading, without marking the mapping modified until it is written.
+            let (memory, offset) =
+                mm.get_mapping_memory(addr, ProtectionFlags::READ).expect("get_mapping_memory");
+            assert_eq!(offset, 0);
+            assert!(!is_lazy_private_file(&mm, addr));
+            assert_ne!(memory.get_koid(), file_koid);
+            assert_eq!(memory.get_koid(), mapping_memory_koid(&mm, addr));
+            assert!(!mm.state.read().mappings.get(addr).unwrap().1.has_cow_modifications());
+
+            current_task.write_memory(addr, b"futex").unwrap();
+            assert!(mm.state.read().mappings.get(addr).unwrap().1.has_cow_modifications());
+            let (memory_after_write, _) =
+                mm.get_mapping_memory(addr, ProtectionFlags::READ).expect("get_mapping_memory");
+            assert_eq!(memory_after_write.get_koid(), memory.get_koid());
+            check_file_unmodified(current_task, fd);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_fork_shares_file_memory() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let file_koid = file_memory_koid(current_task, fd);
+            let writing_child = current_task.clone_task_for_test(0, None);
+            let idle_child = current_task.clone_task_for_test(0, None);
+
+            // Forking doesn't clone the memory of the unwritten mapping.
+            assert_eq!(mapping_memory_koid(&writing_child.mm().unwrap(), addr), file_koid);
+            assert_eq!(mapping_memory_koid(&idle_child.mm().unwrap(), addr), file_koid);
+            assert!(is_lazy_private_file(&writing_child.mm().unwrap(), addr));
+
+            // One child writes to its mapping.
+            Task::write_memory(&writing_child, addr, b"childmod").unwrap();
+            assert_eq!(&Task::read_memory_to_vec(&writing_child, addr, 8).unwrap(), b"childmod");
+            assert_ne!(mapping_memory_koid(&writing_child.mm().unwrap(), addr), file_koid);
+
+            // Neither the parent nor the file see the write.
+            check_page_eq(current_task, addr, '\0');
+            check_file_unmodified(current_task, fd);
+
+            // The parent then writes to its own mapping.
+            current_task.write_memory(addr, b"parentmod").unwrap();
+            assert_eq!(&current_task.read_memory_to_vec(addr, 9).unwrap(), b"parentmod");
+
+            // The parent's write is isolated from both children and the file.
+            assert_eq!(&Task::read_memory_to_vec(&writing_child, addr, 8).unwrap(), b"childmod");
+            assert_eq!(Task::read_memory_to_vec(&idle_child, addr, 9).unwrap(), vec![0u8; 9]);
+            assert_eq!(mapping_memory_koid(&idle_child.mm().unwrap(), addr), file_koid);
+            check_file_unmodified(current_task, fd);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_mlock_moves_shadow_process_pin() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let (fd, addr) = map_private_writable_memfd(current_task);
+                let file_koid = file_memory_koid(current_task, fd);
+                let mm = current_task.mm().unwrap();
+
+                // A failing mlock (extending past the 3-page mapping into an unmapped gap) must
+                // validate the range before promoting the mapping.
+                assert_eq!(mm.mlock(current_task, addr, page_size * 4, false), error!(ENOMEM));
+                assert!(is_lazy_private_file(&mm, addr));
+                assert_eq!(mapping_memory_koid(&mm, addr), file_koid);
+
+                // Locking the mapping moves it onto a child first, so that writing to it later
+                // doesn't need to move the pin.
+                mm.mlock(current_task, addr, page_size, false).expect("mlock failed");
+                assert!(!is_lazy_private_file(&mm, addr));
+                let child_koid = mapping_memory_koid(&mm, addr);
+                assert_ne!(child_koid, file_koid);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [child_koid]
+                );
+
+                assert_eq!(mm.syscall_write_memory(addr, b"locked"), Ok(6));
+                assert_eq!(mapping_memory_koid(&mm, addr), child_koid);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [child_koid]
+                );
+                check_file_unmodified(current_task, fd);
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_private_writable_file_mapping_write_skips_locked_read_only_neighbor() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let (fd, addr) = map_private_writable_memfd(current_task);
+                let second_page = (addr + *PAGE_SIZE).unwrap();
+                let third_page = (addr + *PAGE_SIZE * 2).unwrap();
+                let file_koid = file_memory_koid(current_task, fd);
+                let mm = current_task.mm().unwrap();
+
+                // Split the first page into a locked read-only neighbor that stays backed by the
+                // file VMO, and split the third page so that pages 1 and 2 are separate entries.
+                mm.protect(current_task, addr, page_size, ProtectionFlags::READ)
+                    .expect("protect first page failed");
+                mm.mlock(current_task, addr, page_size, false).expect("mlock first page failed");
+                mm.protect(current_task, third_page, page_size, ProtectionFlags::READ)
+                    .expect("protect third page failed");
+                assert!(is_lazy_private_file(&mm, addr));
+                assert!(is_lazy_private_file(&mm, second_page));
+                assert!(is_lazy_private_file(&mm, third_page));
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [file_koid]
+                );
+
+                // Writing to the middle page promotes unlocked neighbors onto a shared child VMO,
+                // while leaving the locked read-only first page on the file VMO.
+                fill_page(current_task, second_page, 'b');
+                assert!(is_lazy_private_file(&mm, addr));
+                assert_eq!(mapping_memory_koid(&mm, addr), file_koid);
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    [file_koid]
+                );
+
+                assert!(!is_lazy_private_file(&mm, second_page));
+                assert!(!is_lazy_private_file(&mm, third_page));
+                let child_koid = mapping_memory_koid(&mm, second_page);
+                assert_ne!(child_koid, file_koid);
+                assert_eq!(mapping_memory_koid(&mm, third_page), child_koid);
+                check_file_unmodified(current_task, fd);
+            },
+            mlock_features(MlockPinFlavor::ShadowProcess),
+        )
         .await;
     }
 
