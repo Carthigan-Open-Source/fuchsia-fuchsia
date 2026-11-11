@@ -1,7 +1,7 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for honeydew.transports.serial_using_unix_socket.py."""
+"""Unit tests for honeydew.transports.serial.serial."""
 
 import socket
 import time
@@ -9,29 +9,27 @@ import unittest
 from unittest import mock
 
 from honeydew.transports.serial import errors as serial_errors
-from honeydew.transports.serial import serial_using_unix_socket
+from honeydew.transports.serial import serial
 
 
-class FastbootTests(unittest.TestCase):
-    """Unit tests for honeydew.transports.serial_using_unix_socket.py."""
+class SerialTests(unittest.TestCase):
+    """Unit tests for honeydew.transports.serial.serial."""
 
     def setUp(self) -> None:
         super().setUp()
 
-        self.serial_obj: serial_using_unix_socket.SerialUsingUnixSocket = (
-            serial_using_unix_socket.SerialUsingUnixSocket(
-                device_name="device_name",
-                socket_path="socket_path",
-            )
+        self.serial_obj: serial.Serial = serial.Serial(
+            device_name="device_name",
+            socket_path="socket_path",
         )
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
     def test_read(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial_using_unix_socket.Socket.read()"""
+        """Test case for serial.Serial.read()"""
         # Configure the mock to return a real byte string from recv().
         # The code under test will then call the real .decode() on this byte string.
         mock_socket.socket.return_value.__enter__.return_value.recv.return_value = (
@@ -43,12 +41,12 @@ class FastbootTests(unittest.TestCase):
         mock_socket.socket.assert_called()
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
     def test_read_error(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial_using_unix_socket.Socket.read() raising exception"""
+        """Test case for serial.Serial.read() raising exception"""
         mock_socket.timeout = socket.timeout
         mock_socket.error = socket.error
         mock_socket.socket.side_effect = socket.error
@@ -57,22 +55,22 @@ class FastbootTests(unittest.TestCase):
         mock_socket.socket.assert_called()
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
     def test_send(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial_using_unix_socket.Socket.send()"""
+        """Test case for serial.Serial.send()"""
         self.serial_obj.send(cmd="echo hello")
         mock_socket.socket.assert_called()
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
     def test_send_error(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial_using_unix_socket.Socket.send() raising exception"""
+        """Test case for serial.Serial.send() raising exception"""
         mock_socket.error = socket.error
         mock_socket.socket.side_effect = socket.error
         with self.assertRaises(serial_errors.SerialError):
@@ -80,12 +78,12 @@ class FastbootTests(unittest.TestCase):
         mock_socket.socket.assert_called()
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
     def test_send_and_recv(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial_using_unix_socket.Socket.send_and_recv()."""
+        """Test case for serial.Serial.send_and_recv()."""
         mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         mock_ctx.recv.side_effect = [
@@ -106,7 +104,7 @@ class FastbootTests(unittest.TestCase):
         self.assertEqual(mock_ctx.recv.call_count, 2)
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
@@ -133,7 +131,7 @@ class FastbootTests(unittest.TestCase):
 
     @mock.patch.object(time, "monotonic")
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
@@ -166,7 +164,7 @@ class FastbootTests(unittest.TestCase):
         self.assertEqual(mock_ctx.recv.call_count, 2)
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
@@ -179,7 +177,7 @@ class FastbootTests(unittest.TestCase):
         mock_socket.socket.assert_called()
 
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )
@@ -198,12 +196,12 @@ class FastbootTests(unittest.TestCase):
         self.assertEqual(mock_ctx.recv.call_count, 2)
 
     @mock.patch.object(
-        serial_using_unix_socket._LOGGER,
+        serial._LOGGER,  # pylint: disable=protected-access
         "debug",
         autospec=True,
     )
     @mock.patch.object(
-        serial_using_unix_socket,
+        serial,
         "socket",
         autospec=True,
     )

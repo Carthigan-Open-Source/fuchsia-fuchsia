@@ -22,6 +22,7 @@ from importlib import resources
 from pathlib import Path
 
 from honeydew import errors
+from honeydew.transports import transport
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.adb.adb_server import AdbServer
 from honeydew.transports.ffx import ffx
@@ -331,7 +332,7 @@ class _AdbRootContextManager(
         self.__exit__(exc_type, exc_val, exc_tb)
 
 
-class Adb:
+class Adb(transport.Transport):
     """Provides methods for Host-(Fuchsia)Target interactions via ADB.
 
     Note: The USB detection logic (`verify_supported()`) relies on Linux-specific

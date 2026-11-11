@@ -211,7 +211,7 @@ python_library("honeydew_no_testonly") {
     "transports/serial/__init__.py",
     "transports/serial/errors.py",
     "transports/serial/serial.py",
-    "transports/serial/serial_using_unix_socket.py",
+    "transports/transport.py",
     "typing/__init__.py",
     "typing/custom_types.py",
     "utils/__init__.py",

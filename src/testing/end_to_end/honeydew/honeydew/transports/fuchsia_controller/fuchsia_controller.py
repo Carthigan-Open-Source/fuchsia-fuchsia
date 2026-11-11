@@ -8,6 +8,7 @@ import logging
 import fuchsia_controller_py as fuchsia_controller
 from honeydew import errors
 from honeydew.affordances_capable import FuchsiaDeviceAddressChange
+from honeydew.transports import transport
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.typing import custom_types
@@ -31,7 +32,7 @@ _CONTROLLER_ERRORS: tuple[type[Exception], ...] = errors.FIDL_ERRORS + (
 )
 
 
-class FuchsiaController:
+class FuchsiaController(transport.Transport):
     """Provides Host-(Fuchsia)Target interactions via Fuchsia-Controller.
 
     Args:
@@ -79,8 +80,13 @@ class FuchsiaController:
 
         self.ctx: fuchsia_controller.Context
 
+        self.verify_supported()
         self.create_context()
         self.check_connection()
+
+    def verify_supported(self) -> None:
+        """Verifies that Fuchsia-Controller transport is supported by the Fuchsia device."""
+        # All Fuchsia devices support Fuchsia-Controller transport.
 
     def create_context(self) -> None:
         """Creates the fuchsia-controller context.

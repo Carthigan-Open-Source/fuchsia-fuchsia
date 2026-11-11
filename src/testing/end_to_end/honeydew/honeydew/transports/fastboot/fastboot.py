@@ -16,6 +16,7 @@ from honeydew import affordances_capable, errors
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
+from honeydew.transports import transport
 from honeydew.transports.fastboot import errors as fastboot_errors
 from honeydew.transports.fastboot import types as fastboot_types
 from honeydew.transports.ffx import errors as ffx_errors
@@ -73,7 +74,7 @@ def _get_fastboot_binary() -> str:
     return bin_path
 
 
-class Fastboot:
+class Fastboot(transport.Transport):
     """Provides methods for Host-(Fuchsia)Target interactions via Fastboot.
 
     Args:

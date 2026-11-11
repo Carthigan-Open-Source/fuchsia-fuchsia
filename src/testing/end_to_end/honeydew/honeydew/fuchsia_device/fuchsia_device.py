@@ -99,8 +99,7 @@ from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
-from honeydew.transports.serial import serial as serial_transport_interface
-from honeydew.transports.serial import serial_using_unix_socket
+from honeydew.transports.serial import serial as serial_transport
 from honeydew.typing import custom_types
 from honeydew.utils import common, properties
 
@@ -445,7 +444,7 @@ class FuchsiaDevice(
         return fastboot_obj
 
     @properties.Transport
-    def serial(self) -> serial_transport_interface.Serial:
+    def serial(self) -> serial_transport.Serial:
         """Returns the Serial transport object.
 
         Returns:
@@ -456,11 +455,9 @@ class FuchsiaDevice(
                 "'serial_socket' arg need to be provided during the init to use Serial affordance"
             )
 
-        serial_obj: serial_transport_interface.Serial = (
-            serial_using_unix_socket.SerialUsingUnixSocket(
-                device_name=self.device_name,
-                socket_path=self._device_info.serial_socket,
-            )
+        serial_obj: serial_transport.Serial = serial_transport.Serial(
+            device_name=self.device_name,
+            socket_path=self._device_info.serial_socket,
         )
         return serial_obj
 

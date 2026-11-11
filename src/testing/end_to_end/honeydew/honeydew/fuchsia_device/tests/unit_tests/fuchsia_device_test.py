@@ -56,8 +56,7 @@ from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
-from honeydew.transports.serial import serial as serial_interface
-from honeydew.transports.serial import serial_using_unix_socket
+from honeydew.transports.serial import serial as serial_transport
 from honeydew.typing import custom_types
 from honeydew.utils import common
 from mobly import signals
@@ -508,7 +507,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         """Test case to make sure fuchsia_device supports serial transport."""
         self.assertIsInstance(
             self.fd_fc_obj.serial,
-            serial_using_unix_socket.SerialUsingUnixSocket,
+            serial_transport.Serial,
         )
 
     def test_serial_transport_error(self) -> None:
@@ -528,7 +527,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             errors.FuchsiaDeviceError,
             "'serial_socket' arg need to be provided during the init to use Serial affordance",
         ):
-            _: serial_interface.Serial = self.fd_fc_obj.serial
+            _: serial_transport.Serial = self.fd_fc_obj.serial
 
         self.fd_fc_obj._device_info = device_info
 
@@ -1060,7 +1059,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        serial_using_unix_socket.SerialUsingUnixSocket,
+        serial_transport.Serial,
         "send_and_recv",
         return_value="USB Policy: OK\n[usb-cli:DONE]",
         autospec=True,
@@ -1109,7 +1108,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     @mock.patch.object(
-        serial_using_unix_socket.SerialUsingUnixSocket,
+        serial_transport.Serial,
         "send_and_recv",
         return_value="USB Policy: OK\n[usb-cli:DONE]",
         autospec=True,
@@ -1149,7 +1148,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj._device_info = orig_device_info
 
     @mock.patch.object(
-        serial_using_unix_socket.SerialUsingUnixSocket,
+        serial_transport.Serial,
         "send_and_recv",
         side_effect=errors.HoneydewError("serial failed"),
         autospec=True,
