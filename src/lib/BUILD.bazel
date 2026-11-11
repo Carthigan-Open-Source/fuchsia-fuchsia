@@ -20,6 +20,7 @@ test_suite(
         "//src/lib/fidl/rust/external_tests:host_tests",
         "//src/lib/fidl/rust/fidl_test_util:fidl_test_util_host_test",
         "//src/lib/fidl/rust/handle_tests:fidl_rust_handle_tests_host_test",
+        "//src/lib/fidl/rust_next/fidl_next:host_tests",
         "//src/lib/fuchsia-emulated-handle:fuchsia-emulated-handle-shutdown-test",
         "//src/lib/fuchsia-emulated-handle:fuchsia-emulated-handle_test",
         "//src/lib/fuchsia-url:host_tests",
