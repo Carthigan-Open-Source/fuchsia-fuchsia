@@ -57,8 +57,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# LINT.IfChange
-
 # @bazel2gn:skip
 _GIDL_OUTPUT_PREFIX = "conformance_suite__"
 
@@ -119,5 +117,3 @@ host_cc_test(
     visibility = ["//sdk/ctf/tests/pkg/fidl:__subpackages__"],
     deps = ["//zircon/system/ulib/zxtest"] + _GIDL_DEPS,
 )
-
-# LINT.ThenChange(BUILD.gn)
