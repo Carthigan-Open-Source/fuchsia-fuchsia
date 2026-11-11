@@ -104,6 +104,8 @@ python_mobly_test("firmware_power_modes_test") {
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_pm_mode_performance.txt",
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_pm_mode_ultra_low_power.txt",
   ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("phy_existence_test") {
@@ -178,6 +180,8 @@ python_mobly_test("scan_test") {
   ]
   data_package_name = "test_data"
   data_sources = [ "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_scan_while_connected.txt" ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("driver_restart_test") {
@@ -207,6 +211,8 @@ python_mobly_test("throughput_test") {
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_wpa2_channel_1_20mhz.txt",
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_wpa2_channel_36_80mhz.txt",
   ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("phy_compliance_ac_test") {

@@ -87,6 +87,8 @@ python_mobly_test("sched_scan_test") {
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_start_sched_scan_with_frequency_filter_no_match.txt",
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_start_sched_scan_with_scan_plans.txt",
   ]
+
+  produces_perf_results = true
 }
 
 # TODO(https://fxbug.dev/490145504): Plumb this test through to a builder with performance capture enabled.
@@ -103,6 +105,8 @@ python_mobly_test("create_client_iface_benchmark_test") {
     "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.wlanix.txt",
   ]
   data_package_name = "test_data"
+
+  produces_perf_results = true
 }
 
 # This is a helper group so developers can easily add all tests to their build.
