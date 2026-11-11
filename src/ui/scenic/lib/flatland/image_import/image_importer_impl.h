@@ -12,6 +12,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/fit/function.h>
+#include <lib/fit/result.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -61,6 +63,9 @@ class alignas(64) ImageImporterImpl final : public ImageImporter,
                                             public allocation::BufferCollectionImporter,
                                             public std::enable_shared_from_this<ImageImporterImpl> {
  public:
+  // Defaults match the policy keys listed in
+  // `src/ui/scenic/bin/meta/config.shard.cml` (DESIGN.md#config).
+  // LINT.IfChange(config)
   struct Config {
     bool enable_direct_to_display = true;
     ImportKinds import_kinds = ImportKinds::kPredictedKindFirst;
@@ -75,9 +80,12 @@ class alignas(64) ImageImporterImpl final : public ImageImporter,
     uint8_t worker_pool_size = 1;
     bool display_reply_thread = false;
   };
+  // LINT.ThenChange(/src/ui/scenic/bin/meta/config.shard.cml:image_import_policy)
 
   // Factory method guaranteeing `std::shared_ptr` ownership.
-  // Main thread only. Requires:
+  // Main thread only. The `image_import_policy` keys that set `config` fields,
+  // with their values and defaults, are listed in
+  // `src/ui/scenic/bin/meta/config.shard.cml`. Requires:
   // - `main_dispatcher` is non-null, `renderer` is non-null;
   // - `config.display_import_cap >= 1`, `config.idle_after >= zx::duration{0}`;
   // - `coordinator` is non-null when `config.enable_direct_to_display` is true, and whenever
@@ -485,9 +493,20 @@ class alignas(64) ImageImporterImpl final : public ImageImporter,
 };
 
 // Parses comma-separated `key=value` overrides from `image_import_policy` into
-// `config`, `FX_CHECK`-failing on unknown keys or malformed values so startup
-// or test typos fail immediately (DESIGN.md#config).
+// `config`, returning an error naming the problem on unknown or duplicate keys,
+// leading zeros on multi-digit `uint32` values, or malformed values (validated
+// at build time by assembly). Keys and values:
+// `src/ui/scenic/bin/meta/config.shard.cml`.
+fit::result<std::string> TryParseImageImportPolicy(std::string_view policy,
+                                                   ImageImporterImpl::Config& config);
+
+// Like `TryParseImageImportPolicy()`, `FX_CHECK`-failing with its error message
+// when `policy` is invalid.
 void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& config);
+
+// Formats the resolved policy fields of `config` in canonical `key=value` order
+// for startup logging and diagnostics.
+std::string FormatImageImportPolicy(const ImageImporterImpl::Config& config);
 
 }  // namespace flatland
 

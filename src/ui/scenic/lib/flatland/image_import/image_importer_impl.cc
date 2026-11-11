@@ -90,15 +90,21 @@ constexpr const char* NeverShownImportsString(NeverShownImports mode) {
   return "unknown";
 }
 
-uint32_t ParseStrictUint32(std::string_view key, std::string_view value) {
-  FX_CHECK(!value.empty() && std::isdigit(static_cast<unsigned char>(value.front())) &&
-           (value.size() == 1 || value.front() != '0'))
-      << "Invalid uint32 value '" << value << "' for image_import_policy key '" << key << "'";
+fit::result<std::string, uint32_t> ParseStrictUint32(std::string_view key, std::string_view value) {
+  auto err = [&]() {
+    return fit::error(std::string("Invalid uint32 value '") + std::string(value) +
+                      "' for image_import_policy key '" + std::string(key) + "'");
+  };
+  if (value.empty() || !std::isdigit(static_cast<unsigned char>(value.front())) ||
+      (value.size() > 1 && value.front() == '0')) {
+    return err();
+  }
   uint32_t parsed = 0;
   const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
-  FX_CHECK(ec == std::errc{} && ptr == value.data() + value.size())
-      << "Invalid uint32 value '" << value << "' for image_import_policy key '" << key << "'";
-  return parsed;
+  if (ec != std::errc{} || ptr != value.data() + value.size()) {
+    return err();
+  }
+  return fit::ok(parsed);
 }
 
 std::optional<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> DuplicateTokenSync(
@@ -277,24 +283,40 @@ void ImageImporterImpl::SysmemParticipants::Abandon() {
   }
 }
 
-void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& config) {
+// LINT.IfChange
+// Parses the comma-separated `key=value` `image_import_policy` grammar.
+// Product assembly formats typed `ImageImportConfig` fields into this grammar at build time;
+// Scenic rejects any malformed string at startup.
+fit::result<std::string> TryParseImageImportPolicy(std::string_view policy,
+                                                   ImageImporterImpl::Config& config) {
   if (policy.empty()) {
-    return;
+    return fit::ok();
   }
 
+  std::unordered_set<std::string_view> seen_keys;
   size_t pos = 0;
   while (pos <= policy.size()) {
     const size_t comma = policy.find(',', pos);
     const std::string_view token =
         comma == std::string_view::npos ? policy.substr(pos) : policy.substr(pos, comma - pos);
-    FX_CHECK(!token.empty()) << "Empty token in image_import_policy: '" << policy << "'";
+    if (token.empty()) {
+      return fit::error(std::string("Empty token in image_import_policy: '") + std::string(policy) +
+                        "'");
+    }
 
     const size_t eq = token.find('=');
-    FX_CHECK(eq != std::string_view::npos && eq > 0 && eq + 1 < token.size())
-        << "Malformed key=value token '" << token << "' in image_import_policy";
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= token.size()) {
+      return fit::error(std::string("Malformed key=value token '") + std::string(token) +
+                        "' in image_import_policy");
+    }
 
     const std::string_view key = token.substr(0, eq);
     const std::string_view value = token.substr(eq + 1);
+
+    if (!seen_keys.insert(key).second) {
+      return fit::error(std::string("Duplicate key '") + std::string(key) +
+                        "' in image_import_policy");
+    }
 
     if (key == "kinds") {
       if (value == "predicted_kind_first") {
@@ -302,7 +324,8 @@ void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& 
       } else if (value == "concurrent") {
         config.import_kinds = ImportKinds::kConcurrent;
       } else {
-        FX_CHECK(false) << "Unknown kinds value '" << value << "' in image_import_policy";
+        return fit::error(std::string("Unknown kinds value '") + std::string(value) +
+                          "' in image_import_policy");
       }
     } else if (key == "off_screen") {
       if (value == "most_recent_first") {
@@ -310,7 +333,8 @@ void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& 
       } else if (value == "least_recent_first") {
         config.off_screen_order = OffScreenOrder::kLeastRecentFirst;
       } else {
-        FX_CHECK(false) << "Unknown off_screen value '" << value << "' in image_import_policy";
+        return fit::error(std::string("Unknown off_screen value '") + std::string(value) +
+                          "' in image_import_policy");
       }
     } else if (key == "never_shown") {
       if (value == "when_idle") {
@@ -320,24 +344,36 @@ void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& 
       } else if (value == "never") {
         config.never_shown_imports = NeverShownImports::kNever;
       } else {
-        FX_CHECK(false) << "Unknown never_shown value '" << value << "' in image_import_policy";
+        return fit::error(std::string("Unknown never_shown value '") + std::string(value) +
+                          "' in image_import_policy");
       }
     } else if (key == "idle_ms") {
-      config.idle_after = zx::msec(ParseStrictUint32(key, value));
+      auto parsed = ParseStrictUint32(key, value);
+      if (parsed.is_error()) {
+        return parsed.take_error();
+      }
+      config.idle_after = zx::msec(parsed.value());
     } else if (key == "display_cap") {
-      const uint32_t cap = ParseStrictUint32(key, value);
-      FX_CHECK(cap >= 1) << "display_cap in image_import_policy must be >= 1";
-      config.display_import_cap = cap;
+      auto parsed = ParseStrictUint32(key, value);
+      if (parsed.is_error()) {
+        return parsed.take_error();
+      }
+      if (parsed.value() < 1) {
+        return fit::error("display_cap in image_import_policy must be >= 1");
+      }
+      config.display_import_cap = parsed.value();
     } else if (key == "reply_thread") {
       if (value == "false") {
         config.display_reply_thread = false;
       } else if (value == "true") {
         config.display_reply_thread = true;
       } else {
-        FX_CHECK(false) << "Unknown reply_thread value '" << value << "' in image_import_policy";
+        return fit::error(std::string("Unknown reply_thread value '") + std::string(value) +
+                          "' in image_import_policy");
       }
     } else {
-      FX_CHECK(false) << "Unknown key '" << key << "' in image_import_policy";
+      return fit::error(std::string("Unknown key '") + std::string(key) +
+                        "' in image_import_policy");
     }
 
     if (comma == std::string_view::npos) {
@@ -345,7 +381,26 @@ void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& 
     }
     pos = comma + 1;
   }
+  return fit::ok();
 }
+
+void ParseImageImportPolicy(std::string_view policy, ImageImporterImpl::Config& config) {
+  auto result = TryParseImageImportPolicy(policy, config);
+  FX_CHECK(result.is_ok()) << result.error_value();
+}
+
+std::string FormatImageImportPolicy(const ImageImporterImpl::Config& config) {
+  return std::string("kinds=") + ImportKindsString(config.import_kinds) +
+         ",off_screen=" + OffScreenOrderString(config.off_screen_order) +
+         ",never_shown=" + NeverShownImportsString(config.never_shown_imports) +
+         ",idle_ms=" + std::to_string(config.idle_after.to_msecs()) +
+         ",display_cap=" + std::to_string(config.display_import_cap) +
+         ",reply_thread=" + (config.display_reply_thread ? "true" : "false");
+}
+// LINT.ThenChange(/src/lib/assembly/platform_configuration/src/subsystems/ui.rs,
+// /src/lib/assembly/config_schema/src/platform_settings/ui_config.rs,
+// /src/ui/scenic/bin/meta/config.shard.cml:image_import_policy,
+// /src/ui/scenic/lib/flatland/image_import/tests/image_importer_impl_unittest.cc:policy_test_cases)
 
 // static
 std::shared_ptr<ImageImporterImpl> ImageImporterImpl::New(

@@ -41,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/fsl/handles/object_info.h"
@@ -949,51 +950,193 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
   std::shared_ptr<ImageImporterImpl> importer_;
 };
 
-TEST(ParseImageImportPolicyTest, ParsesAllSupportedOverrides) {
-  ImageImporterImpl::Config cfg;
-  ParseImageImportPolicy("", cfg);
-  EXPECT_EQ(cfg.never_shown_imports, NeverShownImports::kWhenIdle);
+// Each `policy` here must also appear in assembly's inline cases in `ui.rs`, which check that
+// product assembly formats the matching `ImageImportConfig` to exactly that string.
+// LINT.IfChange(policy_test_cases)
+struct PolicyTestCase {
+  const char* policy;
+  ImportKinds kinds;
+  OffScreenOrder off_screen;
+  NeverShownImports never_shown;
+  uint32_t idle_ms;
+  uint32_t display_cap;
+  bool reply_thread;
+  // `FormatImageImportPolicy()` of the parsed `Config`.
+  const char* formatted;
+};
 
+constexpr PolicyTestCase kPolicyTestCases[] = {
+    {
+        .policy = "",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kMostRecentFirst,
+        .never_shown = NeverShownImports::kWhenIdle,
+        .idle_ms = 100,
+        .display_cap = 1,
+        .reply_thread = false,
+        .formatted =
+            "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=when_idle,"
+            "idle_ms=100,display_cap=1,reply_thread=false",
+    },
+    {
+        .policy = "kinds=concurrent,off_screen=least_recent_first,never_shown=when_free,"
+                  "idle_ms=250,display_cap=3,reply_thread=true",
+        .kinds = ImportKinds::kConcurrent,
+        .off_screen = OffScreenOrder::kLeastRecentFirst,
+        .never_shown = NeverShownImports::kWhenFree,
+        .idle_ms = 250,
+        .display_cap = 3,
+        .reply_thread = true,
+        .formatted = "kinds=concurrent,off_screen=least_recent_first,never_shown=when_free,"
+                     "idle_ms=250,display_cap=3,reply_thread=true",
+    },
+    {
+        .policy = "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=never,"
+                  "reply_thread=false",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kMostRecentFirst,
+        .never_shown = NeverShownImports::kNever,
+        .idle_ms = 100,
+        .display_cap = 1,
+        .reply_thread = false,
+        .formatted = "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=never,"
+                     "idle_ms=100,display_cap=1,reply_thread=false",
+    },
+    {
+        .policy = "never_shown=when_idle",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kMostRecentFirst,
+        .never_shown = NeverShownImports::kWhenIdle,
+        .idle_ms = 100,
+        .display_cap = 1,
+        .reply_thread = false,
+        .formatted =
+            "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=when_idle,"
+            "idle_ms=100,display_cap=1,reply_thread=false",
+    },
+    {
+        .policy = "idle_ms=0",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kMostRecentFirst,
+        .never_shown = NeverShownImports::kWhenIdle,
+        .idle_ms = 0,
+        .display_cap = 1,
+        .reply_thread = false,
+        .formatted =
+            "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=when_idle,"
+            "idle_ms=0,display_cap=1,reply_thread=false",
+    },
+    {
+        .policy = "idle_ms=4294967295,display_cap=1",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kMostRecentFirst,
+        .never_shown = NeverShownImports::kWhenIdle,
+        .idle_ms = 4294967295,
+        .display_cap = 1,
+        .reply_thread = false,
+        .formatted =
+            "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=when_idle,"
+            "idle_ms=4294967295,display_cap=1,reply_thread=false",
+    },
+    {
+        .policy = "kinds=predicted_kind_first,off_screen=least_recent_first,never_shown=when_idle,"
+                  "idle_ms=4294967295,display_cap=4294967295,reply_thread=false",
+        .kinds = ImportKinds::kPredictedKindFirst,
+        .off_screen = OffScreenOrder::kLeastRecentFirst,
+        .never_shown = NeverShownImports::kWhenIdle,
+        .idle_ms = 4294967295,
+        .display_cap = 4294967295,
+        .reply_thread = false,
+        .formatted =
+            "kinds=predicted_kind_first,off_screen=least_recent_first,never_shown=when_idle,"
+            "idle_ms=4294967295,display_cap=4294967295,reply_thread=false",
+    },
+};
+// LINT.ThenChange(/src/lib/assembly/platform_configuration/src/subsystems/ui.rs:policy_test_cases)
+
+TEST(ParseImageImportPolicyTest, ParsesAllSupportedOverrides) {
+  for (const PolicyTestCase& test_case : kPolicyTestCases) {
+    SCOPED_TRACE(test_case.policy);
+
+    ImageImporterImpl::Config cfg;
+    ParseImageImportPolicy(test_case.policy, cfg);
+    EXPECT_EQ(cfg.import_kinds, test_case.kinds);
+    EXPECT_EQ(cfg.off_screen_order, test_case.off_screen);
+    EXPECT_EQ(cfg.never_shown_imports, test_case.never_shown);
+    EXPECT_EQ(cfg.idle_after, zx::msec(test_case.idle_ms));
+    EXPECT_EQ(cfg.display_import_cap, test_case.display_cap);
+    EXPECT_EQ(cfg.display_reply_thread, test_case.reply_thread);
+
+    const std::string formatted = FormatImageImportPolicy(cfg);
+    EXPECT_EQ(formatted, test_case.formatted);
+
+    ImageImporterImpl::Config round_trip;
+    ParseImageImportPolicy(formatted, round_trip);
+    EXPECT_EQ(FormatImageImportPolicy(round_trip), formatted);
+  }
+
+  // Also check partial overrides onto a non-default `Config` and non-canonical key order.
+  ImageImporterImpl::Config cfg;
   ParseImageImportPolicy(
       "kinds=concurrent,off_screen=least_recent_first,never_shown=when_free,"
       "idle_ms=250,display_cap=3,reply_thread=true",
       cfg);
-  EXPECT_EQ(cfg.import_kinds, ImportKinds::kConcurrent);
-  EXPECT_EQ(cfg.off_screen_order, OffScreenOrder::kLeastRecentFirst);
-  EXPECT_EQ(cfg.never_shown_imports, NeverShownImports::kWhenFree);
-  EXPECT_EQ(cfg.idle_after, zx::msec(250));
-  EXPECT_EQ(cfg.display_import_cap, 3u);
-  EXPECT_TRUE(cfg.display_reply_thread);
-
   ParseImageImportPolicy(
       "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=never,"
       "idle_ms=0,reply_thread=false",
       cfg);
-  EXPECT_EQ(cfg.import_kinds, ImportKinds::kPredictedKindFirst);
-  EXPECT_EQ(cfg.off_screen_order, OffScreenOrder::kMostRecentFirst);
-  EXPECT_EQ(cfg.never_shown_imports, NeverShownImports::kNever);
-  EXPECT_EQ(cfg.idle_after, zx::msec(0));
-  EXPECT_FALSE(cfg.display_reply_thread);
+  EXPECT_EQ(FormatImageImportPolicy(cfg),
+            "kinds=predicted_kind_first,off_screen=most_recent_first,never_shown=never,"
+            "idle_ms=0,display_cap=3,reply_thread=false");
 
-  ParseImageImportPolicy("never_shown=when_idle", cfg);
-  EXPECT_EQ(cfg.never_shown_imports, NeverShownImports::kWhenIdle);
+  ParseImageImportPolicy("display_cap=1,idle_ms=4294967295", cfg);
+  EXPECT_EQ(cfg.display_import_cap, 1u);
+  EXPECT_EQ(cfg.idle_after, zx::msec(4294967295));
 }
 
-TEST(ParseImageImportPolicyDeathTest, RejectsMalformedOrUnknownOverrides) {
+TEST(ParseImageImportPolicyTest, RejectsMalformedOrUnknownOverrides) {
+  struct InvalidCase {
+    std::string_view policy;
+    std::string_view error;
+  };
+  static constexpr InvalidCase kInvalidCases[] = {
+      {.policy = "timing=eager", .error = "Unknown key"},
+      {.policy = "kinds=x", .error = "Unknown kinds"},
+      {.policy = "kinds=bogus", .error = "Unknown kinds"},
+      {.policy = "off_screen=x", .error = "Unknown off_screen"},
+      {.policy = "off_screen=bogus", .error = "Unknown off_screen"},
+      {.policy = "never_shown=x", .error = "Unknown never_shown"},
+      {.policy = "never_shown=bogus", .error = "Unknown never_shown"},
+      {.policy = "predictor=last_frame_content", .error = "Unknown key"},
+      {.policy = "reply_thread=x", .error = "Unknown reply_thread"},
+      {.policy = "reply_thread=bogus", .error = "Unknown reply_thread"},
+      {.policy = "display_cap=0", .error = "must be >= 1"},
+      {.policy = "idle_ms=+5", .error = "Invalid uint32"},
+      {.policy = "idle_ms=abc", .error = "Invalid uint32"},
+      {.policy = "idle_ms=4294967296", .error = "Invalid uint32"},
+      {.policy = "display_cap=4294967296", .error = "Invalid uint32"},
+      {.policy = "kinds=concurrent,", .error = "Empty token in image_import_policy:"},
+      {.policy = "kinds", .error = "Malformed"},
+      {.policy = "=concurrent", .error = "Malformed"},
+      {.policy = "kinds=", .error = "Malformed"},
+      {.policy = "unknown_key=1", .error = "Unknown key"},
+      {.policy = "kinds=concurrent,kinds=concurrent", .error = "Duplicate key"},
+      {.policy = "idle_ms=01", .error = "Invalid uint32"},
+      {.policy = "idle_ms=10ms", .error = "Invalid uint32"},
+  };
+
+  for (const auto& tc : kInvalidCases) {
+    SCOPED_TRACE(tc.policy);
+    ImageImporterImpl::Config cfg;
+    auto r = TryParseImageImportPolicy(tc.policy, cfg);
+    ASSERT_TRUE(r.is_error());
+    EXPECT_THAT(r.error_value(), testing::HasSubstr(tc.error));
+  }
+}
+
+TEST(ParseImageImportPolicyDeathTest, AbortsOnInvalidPolicy) {
   ImageImporterImpl::Config cfg;
-  EXPECT_DEATH(ParseImageImportPolicy("unknown_key=1", cfg), "Unknown key");
-  EXPECT_DEATH(ParseImageImportPolicy("predictor=last_frame_content", cfg), "Unknown key");
   EXPECT_DEATH(ParseImageImportPolicy("kinds=bogus", cfg), "Unknown kinds");
-  EXPECT_DEATH(ParseImageImportPolicy("off_screen=bogus", cfg), "Unknown off_screen");
-  EXPECT_DEATH(ParseImageImportPolicy("never_shown=bogus", cfg), "Unknown never_shown");
-  EXPECT_DEATH(ParseImageImportPolicy("reply_thread=bogus", cfg), "Unknown reply_thread");
-  EXPECT_DEATH(ParseImageImportPolicy("display_cap=0", cfg), "display_cap");
-  EXPECT_DEATH(ParseImageImportPolicy("display_cap=4294967296", cfg), "Invalid uint32");
-  EXPECT_DEATH(ParseImageImportPolicy("idle_ms=01", cfg), "Invalid uint32");
-  EXPECT_DEATH(ParseImageImportPolicy("idle_ms=abc", cfg), "Invalid uint32");
-  EXPECT_DEATH(ParseImageImportPolicy("idle_ms=10ms", cfg), "Invalid uint32");
-  EXPECT_DEATH(ParseImageImportPolicy("kinds=concurrent,", cfg), "Empty token");
-  EXPECT_DEATH(ParseImageImportPolicy("kinds", cfg), "Malformed");
 }
 
 TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMatrix) {

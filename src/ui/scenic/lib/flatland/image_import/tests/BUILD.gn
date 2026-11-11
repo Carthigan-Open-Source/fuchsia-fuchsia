@@ -38,6 +38,7 @@ cc_test_executable("unittests") {
     "//src/ui/scenic/lib/flatland/image_import:testing",
     "//src/ui/scenic/lib/flatland/renderer",
     "//src/ui/scenic/lib/utils",
+    "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync:sync-cpp",

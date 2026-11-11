@@ -387,9 +387,11 @@ Ties break by creation order.
 ### Configuration fields and policy string {#config}
 
 Each knob controls a tradeoff that depends on the product's hardware and
-workload. Values and defaults are on `ImageImporterImpl::Config`, and
-`ParseImageImportPolicy()` parses the policy keys; a new knob adds a row here
-saying what it trades.
+workload. The `image_import_policy` keys, values, and defaults are documented
+with the structured config in `src/ui/scenic/bin/meta/config.shard.cml`; every
+other copy of the grammar is tied to it by a `LINT.IfChange` block, so adding or
+changing a key updates all of them. A new knob adds a row here saying what it
+trades.
 
 | `Config` field | Trades |
 |---|---|
@@ -402,8 +404,13 @@ saying what it trades.
 | `display_import_cap` | Idle-window display import throughput vs. coordinator work in flight when a frame starts |
 | `display_reply_thread` | Reply-handling delay on main vs. an extra deadline thread |
 
-Once routed from structured config (`#pending`), the policy string is parsed
-once at startup and any malformed string is fatal.
+The policy string is parsed once at startup and any malformed string is fatal.
+Product assembly exposes typed optional fields and formats whichever are set
+into the `image_import_policy` string, so invalid product configurations fail at
+schema deserialization instead of Scenic's boot. Scenic's parser tests
+(`kPolicyTestCases` in `image_importer_impl_unittest.cc`) and assembly's
+formatter tests (`ui.rs`) use the same policy strings, kept in sync with
+`LINT.IfChange`; a new policy key or value adds cases to both.
 
 ## Tracing and Inspect {#metrics}
 
@@ -431,7 +438,8 @@ The following parts land with the session and engine cutover:
 - Session, engine, and app cutover: `Flatland` session wiring (`kOptimistic`
   for trusted sessions, `FX_CHECK`ed to run on main, `kWaitForImports` for
   untrusted), `DisplayCompositor::RenderFrame()` direct-to-display and
-  released-layer integration, structured config routing, and removal of
+  released-layer integration, passing the structured config parsed at `App`
+  startup to `ImageImporterImpl` in `App::InitializeGraphics()`, and removal of
   `DisplayCompositor::lock_` and legacy client-image maps.
 
 This section is deleted by the CL that lands the last of these parts
