@@ -73,21 +73,25 @@ fn common_fs_node_permissions_from_flags(flags: PermissionFlags) -> CommonFsNode
     result
 }
 
-/// Returns the set of `Permissions` on `class`, corresponding to the specified `flags`.
-fn permissions_from_flags(flags: PermissionFlags, class: FsNodeClass) -> KernelPermissionSet {
-    let result = common_fs_node_permissions_from_flags(flags - PermissionFlags::EXEC);
+impl ForClass<FsNodeClass> for PermissionFlags {
+    type Output = KernelPermissionSet;
 
-    if let FsNodeClass::File(class) = class {
-        if flags.contains(PermissionFlags::EXEC) {
-            if class == FileClass::Dir {
-                return (DirPermissionSet::from(result) | DirPermission::Search).into();
-            } else {
-                return (CommonFilePermissionSet::from(result) | CommonFilePermission::Execute)
-                    .for_class(class);
+    /// Returns the set of permissions on `class` corresponding to these flags.
+    fn for_class(&self, class: FsNodeClass) -> KernelPermissionSet {
+        let result = common_fs_node_permissions_from_flags(*self - PermissionFlags::EXEC);
+
+        if let FsNodeClass::File(class) = class {
+            if self.contains(PermissionFlags::EXEC) {
+                if class == FileClass::Dir {
+                    return (DirPermissionSet::from(result) | DirPermission::Search).into();
+                } else {
+                    return (CommonFilePermissionSet::from(result) | CommonFilePermission::Execute)
+                        .for_class(class);
+                }
             }
         }
+        result.for_class(class)
     }
-    result.for_class(class)
 }
 
 fn is_internal_operation(current_task: &CurrentTask) -> bool {
@@ -237,7 +241,7 @@ fn has_fs_node_permissions_dontaudit(
     _current_task: &CurrentTask,
     subject_sid: SecurityId,
     fs_node: NonPrivateFsNode<'_>,
-    permissions: impl ForClass<FsNodeClass, Output = KernelPermissionSet>,
+    permissions: impl ForClass<FsNodeClass, Output: Into<KernelPermissionSet>>,
 ) -> Result<(), Errno> {
     fuchsia_trace::duration!(
         CATEGORY_STARNIX_SECURITY,
@@ -245,7 +249,7 @@ fn has_fs_node_permissions_dontaudit(
     );
 
     let target = fs_node_effective_sid_and_class(fs_node);
-    let permissions = permissions.for_class(target.class);
+    let permissions = permissions.for_class(target.class).into();
     if permissions.is_empty() {
         return Ok(());
     }
@@ -263,13 +267,13 @@ fn has_fs_node_permissions(
     current_task: &CurrentTask,
     subject_sid: SecurityId,
     fs_node: NonPrivateFsNode<'_>,
-    permissions: impl ForClass<FsNodeClass, Output = KernelPermissionSet>,
+    permissions: impl ForClass<FsNodeClass, Output: Into<KernelPermissionSet>>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     fuchsia_trace::duration!(CATEGORY_STARNIX_SECURITY, "security.selinux.has_fs_node_permissions");
 
     let target = fs_node_effective_sid_and_class(fs_node);
-    let permissions = permissions.for_class(target.class);
+    let permissions = permissions.for_class(target.class).into();
     if permissions.is_empty() {
         return Ok(());
     }

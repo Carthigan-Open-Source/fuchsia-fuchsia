@@ -10,8 +10,7 @@ use super::{
     Auditable, FileSystem, FsNodeSidAndClass, NonPrivateDirEntry, NonPrivateFsNode,
     PermissionFlags, build_permission_check, check_permission, check_permissions,
     current_task_state, fs_node_effective_sid_and_class, fs_node_ensure_class,
-    has_fs_node_permissions, has_fs_node_permissions_dontaudit, permissions_from_flags,
-    set_cached_sid,
+    has_fs_node_permissions, has_fs_node_permissions_dontaudit, set_cached_sid,
 };
 use crate::task::CurrentTask;
 use crate::vfs::{DirEntry, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize, XattrOp};
@@ -932,7 +931,7 @@ pub(in crate::security) fn check_fs_node_read_link_access(
         current_task,
         current_sid,
         fs_node,
-        &[CommonFsNodePermission::Read],
+        CommonFsNodePermission::Read,
         current_task.into(),
     )
 }
@@ -963,7 +962,6 @@ pub(in crate::security) fn fs_node_permission(
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
     let current_sid = current_task_state(current_task).current_sid;
-    let fs_node_class = fs_node_effective_sid_and_class(fs_node).class;
     let audit_context = [current_task.into(), audit_context];
 
     if permission_flags.contains(PermissionFlags::ACCESS) {
@@ -974,7 +972,7 @@ pub(in crate::security) fn fs_node_permission(
                 current_task,
                 current_sid,
                 fs_node,
-                &permissions_from_flags(permission_flags, fs_node_class),
+                permission_flags,
             );
         }
     }
@@ -984,7 +982,7 @@ pub(in crate::security) fn fs_node_permission(
         current_task,
         current_sid,
         fs_node,
-        &permissions_from_flags(permission_flags, fs_node_class),
+        permission_flags,
         (&audit_context).into(),
     )
 }
@@ -1000,7 +998,7 @@ pub(in crate::security) fn check_fs_node_getattr_access(
         current_task,
         current_sid,
         fs_node,
-        &[CommonFsNodePermission::GetAttr],
+        CommonFsNodePermission::GetAttr,
         current_task.into(),
     )
 }
@@ -1070,9 +1068,9 @@ pub(in crate::security) fn check_fs_node_setattr_access(
         || attributes.change_time
         || attributes.casefold
     {
-        [CommonFsNodePermission::SetAttr]
+        CommonFsNodePermission::SetAttr
     } else {
-        [CommonFsNodePermission::Write]
+        CommonFsNodePermission::Write
     };
 
     has_fs_node_permissions(
@@ -1080,7 +1078,7 @@ pub(in crate::security) fn check_fs_node_setattr_access(
         current_task,
         current_sid,
         fs_node,
-        &permissions,
+        permissions,
         current_task.into(),
     )
 }
@@ -1109,7 +1107,7 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
             current_task,
             current_sid,
             fs_node,
-            &[CommonFsNodePermission::SetAttr],
+            CommonFsNodePermission::SetAttr,
             current_task.into(),
         );
     }
@@ -1187,7 +1185,7 @@ pub(in crate::security) fn check_fs_node_getxattr_access(
         current_task,
         current_sid,
         fs_node,
-        &[CommonFsNodePermission::GetAttr],
+        CommonFsNodePermission::GetAttr,
         current_task.into(),
     )
 }
@@ -1203,7 +1201,7 @@ pub(in crate::security) fn check_fs_node_listxattr_access(
         current_task,
         current_sid,
         fs_node,
-        &[CommonFsNodePermission::GetAttr],
+        CommonFsNodePermission::GetAttr,
         current_task.into(),
     )
 }
@@ -1225,7 +1223,7 @@ pub(in crate::security) fn check_fs_node_removexattr_access(
         current_task,
         current_sid,
         fs_node,
-        &[CommonFsNodePermission::SetAttr],
+        CommonFsNodePermission::SetAttr,
         current_task.into(),
     )
 }

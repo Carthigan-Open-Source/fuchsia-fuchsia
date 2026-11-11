@@ -282,14 +282,6 @@ pub trait ForClass<T> {
     fn for_class(&self, class: T) -> Self::Output;
 }
 
-impl<T, U: ForClass<T> + ?Sized> ForClass<T> for &U {
-    type Output = U::Output;
-
-    fn for_class(&self, class: T) -> Self::Output {
-        (*self).for_class(class)
-    }
-}
-
 subset_enum! {
     /// Covers the set of classes that inherit from the common "cap" symbol (e.g. "capability" for
     /// now and "cap_userns" after Starnix gains user namespacing support).
@@ -424,15 +416,6 @@ impl<T: Into<KernelClass>> ForClass<T> for KernelPermission {
     }
 }
 
-impl<T: Into<KernelClass>> ForClass<T> for KernelPermissionSet {
-    type Output = KernelPermissionSet;
-
-    fn for_class(&self, class: T) -> KernelPermissionSet {
-        assert_eq!(self.class(), class.into());
-        *self
-    }
-}
-
 /// Set of permissions of a single permission type `P` (such as [`DirPermission`] or
 /// [`CommonFsNodePermission`]).
 ///
@@ -464,12 +447,6 @@ impl<P> PermissionSet<P> {
     pub fn is_empty(&self) -> bool {
         self.access_vector == AccessVector::NONE
     }
-
-    /// Adds `permission` to this set.
-    #[inline]
-    pub fn insert(&mut self, permission: impl Into<Self>) {
-        *self |= permission;
-    }
 }
 
 impl<P> Default for PermissionSet<P> {
@@ -493,22 +470,6 @@ impl<P, T: Into<Self>> BitOrAssign<T> for PermissionSet<P> {
     #[inline]
     fn bitor_assign(&mut self, other: T) {
         self.access_vector |= other.into().access_vector;
-    }
-}
-
-impl<P, T: Into<Self>> Extend<T> for PermissionSet<P> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, permissions: I) {
-        for permission in permissions {
-            self.insert(permission);
-        }
-    }
-}
-
-impl<P, T: Into<Self>> FromIterator<T> for PermissionSet<P> {
-    fn from_iter<I: IntoIterator<Item = T>>(permissions: I) -> Self {
-        let mut set = Self::empty();
-        set.extend(permissions);
-        set
     }
 }
 
@@ -646,32 +607,6 @@ macro_rules! class_permission_enum {
                     access_vector: AccessVector::from(1u32 << (permission as u8)),
                     _marker: std::marker::PhantomData,
                 }
-            }
-        }
-
-        impl<const N: usize> From<[$name; N]> for PermissionSet<$name> {
-            #[inline]
-            fn from(permissions: [$name; N]) -> Self {
-                permissions.into_iter().collect()
-            }
-        }
-
-        impl<const N: usize> From<&[$name; N]> for PermissionSet<$name> {
-            #[inline]
-            fn from(permissions: &[$name; N]) -> Self {
-                permissions.iter().copied().collect()
-            }
-        }
-
-        impl<T, const N: usize> ForClass<T> for [$name; N]
-        where
-            PermissionSet<$name>: ForClass<T>,
-        {
-            type Output = <PermissionSet<$name> as ForClass<T>>::Output;
-
-            #[inline]
-            fn for_class(&self, class: T) -> Self::Output {
-                PermissionSet::<$name>::from(self).for_class(class)
             }
         }
 
@@ -1582,17 +1517,6 @@ mod tests {
                 DirPermission::Read | DirPermission::Write | DirPermission::Open
             )
         );
-    }
-
-    #[test]
-    fn permission_set_extend() {
-        let mut permissions = BpfPermissionSet::empty();
-        permissions.extend([BpfPermission::MapWrite, BpfPermission::MapRead]);
-        assert_eq!(permissions, BpfPermission::MapRead | BpfPermission::MapWrite);
-
-        // Adding a permission that is already in the set has no effect.
-        permissions.insert(BpfPermission::MapRead);
-        assert_eq!(permissions, BpfPermission::MapRead | BpfPermission::MapWrite);
     }
 
     #[test]
