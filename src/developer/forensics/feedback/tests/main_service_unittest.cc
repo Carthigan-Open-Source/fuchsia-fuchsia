@@ -54,7 +54,7 @@ class MainServiceTest : public UnitTestFixture {
                               .reboot_log = RebootLog(FinalShutdownInfo(FinalShutdownReason::kCold,
                                                                         /*uptime=*/zx::sec(100),
                                                                         /*runtime=*/zx::sec(90)),
-                                                      "reboot log"),
+                                                      "reboot log", /*uptime_from_logs=*/false),
                               .oom_crash_reporting_delay = zx::sec(1),
                           },
                           CrashReports::Options{
@@ -308,7 +308,7 @@ TEST_F(MainServiceShutdownTest, WritesGracefulShutdownInfo) {
               .reboot_log = RebootLog(FinalShutdownInfo(FinalShutdownReason::kCold,
                                                         /*uptime=*/zx::sec(100),
                                                         /*runtime=*/zx::sec(90)),
-                                      "reboot log"),
+                                      "reboot log", /*uptime_from_logs=*/false),
               .oom_crash_reporting_delay = zx::sec(1),
           },
           CrashReports::Options{

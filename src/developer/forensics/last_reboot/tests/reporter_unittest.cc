@@ -110,7 +110,8 @@ class ReporterTest : public UnitTestFixture, public testing::WithParamInterface<
   void ReportOnRebootLog() {
     const feedback::RebootLog reboot_log = feedback::RebootLog::ParseRebootLog(
         zircon_reboot_log_path_, graceful_shutdown_info_path_, legacy_graceful_reboot_log_path_,
-        /*previous_system_time_path=*/"", /*previous_boot_kernel_log_path=*/"",
+        /*previous_system_time_path=*/"", /*last_log_timestamp=*/std::nullopt,
+        /*previous_boot_kernel_log_path=*/"",
         /*final_shutdown_info_path=*/"", not_a_fdr_,
         /*supports_user_initiated_poweroffs=*/false, /*first_component_instance=*/true,
         redactor_.get());
@@ -147,7 +148,8 @@ TEST_F(GenericReporterTest, Succeed_WellFormedRebootLog) {
   const feedback::RebootLog reboot_log(
       final_shutdown_info,
       "HW REBOOT REASON (WARM BOOT)\n\n"
-      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072");
+      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-kernel-panic",
@@ -176,7 +178,8 @@ TEST_F(GenericReporterTest, Succeed_RootJobTerminationRebootLog) {
       final_shutdown_info,
       "HW REBOOT REASON (WARM BOOT)\n\n"
       "ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072\n"
-      "ROOT JOB TERMINATED BY CRITICAL PROCESS DEATH: foo (1)");
+      "ROOT JOB TERMINATED BY CRITICAL PROCESS DEATH: foo (1)",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-reboot-foo-terminated",
@@ -257,7 +260,8 @@ TEST_F(GenericReporterTest, Succeed_NoUptime) {
   const feedback::FinalShutdownInfo final_shutdown_info(
       feedback::FinalShutdownReason::kKernelPanic);
   const feedback::RebootLog reboot_log(
-      final_shutdown_info, "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n");
+      final_shutdown_info, "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-kernel-panic",
@@ -283,7 +287,8 @@ TEST_F(GenericReporterTest, Succeed_NoRuntime) {
                                                         /*critical_process=*/std::nullopt);
   const feedback::RebootLog reboot_log(
       final_shutdown_info,
-      "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002");
+      "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-kernel-panic",
@@ -322,7 +327,8 @@ TEST_F(GenericReporterTest, Succeed_RedactsData) {
   const feedback::FinalShutdownInfo final_shutdown_info(
       feedback::FinalShutdownReason::kKernelPanic);
   const feedback::RebootLog reboot_log(
-      final_shutdown_info, "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n");
+      final_shutdown_info, "HW REBOOT REASON (WARM BOOT)\n\nZIRCON REBOOT REASON (KERNEL PANIC)\n",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-kernel-panic",
@@ -351,7 +357,8 @@ TEST_F(GenericReporterTest, Succeed_NoCrashReportFiledCleanReboot) {
   const feedback::RebootLog reboot_log(
       final_shutdown_info,
       "HW REBOOT REASON (WARM BOOT)\n\n"
-      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072");
+      "ZIRCON REBOOT REASON (NO CRASH)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporter>(stubs::CrashReporter::Expectations{
       .crash_signature = "fuchsia-shutdown-undetermined-userspace-reason",
@@ -372,7 +379,7 @@ TEST_F(GenericReporterTest, Succeed_NoCrashReportFiledCleanReboot) {
 
 TEST_F(GenericReporterTest, Succeed_NoCrashReportFiledColdReboot) {
   const feedback::FinalShutdownInfo final_shutdown_info(feedback::FinalShutdownReason::kCold);
-  const feedback::RebootLog reboot_log(final_shutdown_info, "");
+  const feedback::RebootLog reboot_log(final_shutdown_info, "", /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
@@ -394,7 +401,8 @@ TEST_F(GenericReporterTest, Fail_CrashReporterFailsToFile) {
   const feedback::RebootLog reboot_log(
       final_shutdown_info,
       "HW REBOOT REASON (WARM BOOT)\n\n"
-      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072");
+      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072",
+      /*uptime_from_logs=*/false);
   SetUpCrashReporter(std::make_unique<stubs::CrashReporterAlwaysReturnsError>());
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
 
@@ -416,7 +424,8 @@ TEST_F(GenericReporterTest, Succeed_DoesNothingIfAlreadyReportedOn) {
   const feedback::RebootLog reboot_log(
       final_shutdown_info,
       "HW REBOOT REASON (WARM BOOT)\n\n"
-      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072");
+      "ZIRCON REBOOT REASON (KERNEL PANIC)\n\nUPTIME (ms)\n74715002\nRUNTIME (ms)\n73415072",
+      /*uptime_from_logs=*/false);
 
   SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
   SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));

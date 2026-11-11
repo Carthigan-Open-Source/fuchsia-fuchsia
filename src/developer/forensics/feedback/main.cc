@@ -116,16 +116,23 @@ int main() {
   std::unique_ptr<RedactorBase> redactor =
       RedactorFromConfig(component.InspectRoot(), feedback_config->build_type_config);
 
+  std::optional<zx::time_boot> last_log_timestamp;
+  if (component.IsFirstInstance()) {
+    last_log_timestamp =
+        CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size);
+  }
+
   RebootLog reboot_log = RebootLog::ParseRebootLog(
       "/boot/log/last-panic.txt", kPreviousGracefulShutdownInfoFile,
-      kLegacyPreviousGracefulRebootReasonFile, kPreviousSystemTimePath, kPreviousBootKernelLogPath,
-      kFinalShutdownInfoPath, TestAndSetNotAFdr(),
+      kLegacyPreviousGracefulRebootReasonFile, kPreviousSystemTimePath, last_log_timestamp,
+      kPreviousBootKernelLogPath, kFinalShutdownInfoPath, TestAndSetNotAFdr(),
       feedback_config->supports_user_initiated_poweroffs, component.IsFirstInstance(),
       redactor.get());
 
-  if (component.IsFirstInstance()) {
-    CreatePreviousLogsFile(cobalt.get(), feedback_config->persisted_logs_total_size,
-                           reboot_log.GetFinalShutdownInfo().Uptime());
+  // Skip the delta if the uptime came from the logs because it would always be 0.
+  if (component.IsFirstInstance() && !reboot_log.IsUptimeFromLogs()) {
+    LogPreviousBootLogLastTimestampDelta(cobalt.get(), last_log_timestamp,
+                                         reboot_log.GetFinalShutdownInfo().Uptime());
   }
 
   std::optional<std::string> local_device_id_path = kDeviceIdPath;
