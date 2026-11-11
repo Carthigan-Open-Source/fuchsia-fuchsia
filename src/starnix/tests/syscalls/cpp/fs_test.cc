@@ -2669,4 +2669,117 @@ TEST(FsTest, Openat2EmptyPathAndSymlinkTargetFailsWithEnoent) {
               SyscallFailsWithErrno(ENOENT));
 }
 
+TEST(FsTest, Openat2AbsolutePathIgnoresDirFdAndEnforcesResolveNoXdev) {
+  test_helper::ScopedTempDir temp_dir;
+  const std::string file_path = temp_dir.path() + "/file";
+  ASSERT_TRUE(files::WriteFile(file_path, "data"));
+
+  fbl::unique_fd file_fd(open(file_path.c_str(), O_RDONLY));
+  ASSERT_THAT(file_fd.get(), SyscallSucceeds());
+  fbl::unique_fd proc_fd(open("/proc/self", O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(proc_fd.get(), SyscallSucceeds());
+
+  // For absolute paths without `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH`, `dir_fd` is ignored (even
+  // if it is a non-directory) and `RESOLVE_NO_XDEV` confines resolution to the mount of `/`.
+  fbl::unique_fd root_fd(static_cast<int>(
+      Openat2Call(file_fd.get(), "/", open_how{.flags = O_RDONLY, .resolve = RESOLVE_NO_XDEV})));
+  ASSERT_THAT(root_fd.get(), SyscallSucceeds());
+  EXPECT_THAT(Openat2Call(proc_fd.get(), "/proc/self/stat",
+                          open_how{.flags = O_RDONLY, .resolve = RESOLVE_NO_XDEV}),
+              SyscallFailsWithErrno(EXDEV));
+}
+
+TEST(FsTest, Openat2ResolveInRootChecksDirFdForRootPath) {
+  test_helper::ScopedTempDir temp_dir;
+  const std::string file_path = temp_dir.path() + "/file";
+  ASSERT_TRUE(files::WriteFile(file_path, "data"));
+  const std::string no_exec_dir = temp_dir.path() + "/no_exec";
+  ASSERT_THAT(mkdir(no_exec_dir.c_str(), 0444), SyscallSucceeds());
+
+  fbl::unique_fd dir_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+  fbl::unique_fd file_fd(open(file_path.c_str(), O_RDONLY));
+  ASSERT_THAT(file_fd.get(), SyscallSucceeds());
+  fbl::unique_fd no_exec_fd(open(no_exec_dir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(no_exec_fd.get(), SyscallSucceeds());
+
+  // Passing `/` or `//` with `RESOLVE_IN_ROOT` on a non-directory `dir_fd` fails with `ENOTDIR`.
+  EXPECT_THAT(
+      Openat2Call(file_fd.get(), "/", open_how{.flags = O_RDONLY, .resolve = RESOLVE_IN_ROOT}),
+      SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(
+      Openat2Call(file_fd.get(), "//", open_how{.flags = O_RDONLY, .resolve = RESOLVE_IN_ROOT}),
+      SyscallFailsWithErrno(ENOTDIR));
+
+  // Passing `/` or `//` with `RESOLVE_IN_ROOT` on a directory `dir_fd` succeeds.
+  fbl::unique_fd root_in_dir_fd(static_cast<int>(Openat2Call(
+      dir_fd.get(), "/", open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT})));
+  ASSERT_THAT(root_in_dir_fd.get(), SyscallSucceeds());
+  fbl::unique_fd double_slash_in_dir_fd(static_cast<int>(Openat2Call(
+      dir_fd.get(), "//", open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT})));
+  ASSERT_THAT(double_slash_in_dir_fd.get(), SyscallSucceeds());
+
+  // `/` and `//` do not require execute (search) permission on `dir_fd`, whereas `/.` does.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::DropAllCapabilities();
+
+    fbl::unique_fd slash_fd(static_cast<int>(
+        Openat2Call(no_exec_fd.get(), "/",
+                    open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT})));
+    ASSERT_THAT(slash_fd.get(), SyscallSucceeds());
+    fbl::unique_fd double_slash_fd(static_cast<int>(
+        Openat2Call(no_exec_fd.get(), "//",
+                    open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT})));
+    ASSERT_THAT(double_slash_fd.get(), SyscallSucceeds());
+    EXPECT_THAT(Openat2Call(no_exec_fd.get(), "/.",
+                            open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT}),
+                SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(FsTest, Openat2ResolveInRootWithAtFdcwd) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_TRUE(files::WriteFile(temp_dir.path() + "/inside", "inside"));
+
+  struct stat expected_dir_stat = {};
+  ASSERT_THAT(stat(temp_dir.path().c_str(), &expected_dir_stat), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(chdir(temp_dir.path().c_str()), SyscallSucceeds());
+
+    fbl::unique_fd cwd_root_fd(static_cast<int>(Openat2Call(
+        AT_FDCWD, "/", open_how{.flags = O_RDONLY | O_DIRECTORY, .resolve = RESOLVE_IN_ROOT})));
+    ASSERT_THAT(cwd_root_fd.get(), SyscallSucceeds());
+    struct stat actual_dir_stat = {};
+    ASSERT_THAT(fstat(cwd_root_fd.get(), &actual_dir_stat), SyscallSucceeds());
+    EXPECT_EQ(actual_dir_stat.st_dev, expected_dir_stat.st_dev);
+    EXPECT_EQ(actual_dir_stat.st_ino, expected_dir_stat.st_ino);
+
+    fbl::unique_fd inside_fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, "/inside", open_how{.flags = O_RDONLY, .resolve = RESOLVE_IN_ROOT})));
+    ASSERT_THAT(inside_fd.get(), SyscallSucceeds());
+    char buf[16] = {};
+    ASSERT_THAT(read(inside_fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(6));
+    EXPECT_EQ(std::string(buf, 6), "inside");
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(FsTest, Openat2ResolveBeneathAndInRootFailsWithEinval) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_TRUE(files::WriteFile(temp_dir.path() + "/file", "data"));
+  fbl::unique_fd dir_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  const open_how how{
+      .flags = O_RDONLY,
+      .resolve = static_cast<uint64_t>(RESOLVE_BENEATH) | static_cast<uint64_t>(RESOLVE_IN_ROOT)};
+  EXPECT_THAT(Openat2Call(dir_fd.get(), "/", how), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(Openat2Call(dir_fd.get(), "file", how), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(Openat2Call(-1, "", how), SyscallFailsWithErrno(EINVAL));
+}
+
 }  // namespace

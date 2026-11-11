@@ -703,7 +703,9 @@ impl CurrentTask {
             if flags.contains(ResolveFlags::BENEATH) {
                 return error!(EXDEV);
             }
-            path = &path[1..];
+            while path.starts_with(b"/") {
+                path = &path[1..];
+            }
         }
 
         let dir = if path_is_absolute && !flags.contains(ResolveFlags::IN_ROOT) {
@@ -724,16 +726,18 @@ impl CurrentTask {
             file.name.to_passive()
         };
 
-        if !path.is_empty() {
-            let result = if !dir.entry.node.is_dir() {
-                error!(ENOTDIR)
-            } else {
-                dir.check_access(self, AccessCheck::for_internal(Access::EXEC))
-            };
-            if let Err(e) = result {
-                confirm_fs_syscall_trace_if(|| dir.entry.node.fs().is_storage_backed());
-                return Err(e);
-            }
+        // `AT_EMPTY_PATH` is the only case where both `path_is_absolute` and `!path.is_empty()`
+        // are false; `!path.is_empty()` alone is not sufficient because `/` strips to empty.
+        let result = if (path_is_absolute || !path.is_empty()) && !dir.entry.node.is_dir() {
+            error!(ENOTDIR)
+        } else if !path.is_empty() {
+            dir.check_access(self, AccessCheck::for_internal(Access::EXEC))
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            confirm_fs_syscall_trace_if(|| dir.entry.node.fs().is_storage_backed());
+            return Err(e);
         }
         Ok((dir, path.into()))
     }

@@ -860,6 +860,10 @@ pub fn sys_openat2(
         ResolveFlags::from_bits(how.resolve.try_into().map_err(|_| errno!(EINVAL))?)
             .ok_or_else(|| errno!(EINVAL))?;
 
+    if resolve_flags.contains(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT) {
+        return error!(EINVAL);
+    }
+
     if resolve_flags.contains(ResolveFlags::CACHED) {
         track_stub!(TODO("https://fxbug.dev/326474574"), "openat2: RESOLVE_CACHED");
         return error!(EAGAIN);
