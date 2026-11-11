@@ -26,6 +26,7 @@ test_suite(
         "//src/media/audio/services/ffxdaemon:tests",
         "//src/media/audio/tools/audio-driver-ctl:tests",
         "//src/media/codec/codecs/test:timestamp_extrapolator_tests",
+        "//src/media/drivers/amlogic_decoder/tests/runner:tests",
         "//src/media/haptics:haptics_system_test",
         "//src/media/lib/blocking_mpsc_queue:blocking_mpsc_queue_unittests",
         "//src/media/lib/extend_bits/unit_tests:tests",

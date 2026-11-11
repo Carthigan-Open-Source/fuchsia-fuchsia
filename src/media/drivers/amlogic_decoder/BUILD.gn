@@ -58,10 +58,7 @@ if (target_cpu == "arm64") {
     }
   }
 
-  test_list += [
-    "tests/runner:amlogic_decoder_integration_tests",
-    "tests/unit_tests:amlogic-decoder-unittest",
-  ]
+  test_list += [ "tests/unit_tests:amlogic-decoder-unittest" ]
 
   fuchsia_cc_driver("amlogic_video_decoder-driver") {
     legacy = true
