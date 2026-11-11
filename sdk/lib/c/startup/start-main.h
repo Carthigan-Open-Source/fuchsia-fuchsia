@@ -20,7 +20,7 @@ namespace LIBC_NAMESPACE_DECL {
 // This must use only the basic machine ABI because it's called in phase one
 // from StartCompilerAbi (startup-trampoline.h).
 PageRoundedSize InitialStackSize()
-    // TODO(https://fxbug.dev/342469121): The asm linkage is only needed while
+    // TODO(https://fxbug.dev/349433421): The asm linkage is only needed while
     // the legacy and new implementations coexist in the build.  This function
     // will be directly included into the hermetic_source_set() when there
     // aren't two different versions of it.

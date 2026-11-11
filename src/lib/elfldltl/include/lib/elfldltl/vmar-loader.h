@@ -293,9 +293,6 @@ class VmarLoader {
       //    * Mapping zero-fill pages, including the intersecting page, to the
       //    * end of the segment.
       //
-      // TODO(https://fxbug.dev/42172744): Support mapping objects into VMAR from out of
-      // process.
-      //
       // After the second mapping, the VmarLoader then reads in the partial
       // file data into the intersecting page.
       //

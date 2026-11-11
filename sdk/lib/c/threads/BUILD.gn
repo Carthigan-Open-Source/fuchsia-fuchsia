@@ -97,7 +97,7 @@ libc_source_set("thread-storage") {
     "//src/lib/elfldltl:headers",
     "//zircon/system/ulib/zx",
 
-    # TODO(https://fxbug.dev/342469121): remove when :musl-tls is removed
+    # TODO(https://fxbug.dev/349433421): remove when :musl-tls is removed
     "..:asm-linkage",
   ]
   sources = [ "thread-storage.cc" ]
@@ -177,7 +177,7 @@ libc_source_set("musl-glue") {
 libc_source_set("musl-tls") {
   visibility = [ ":*" ]
 
-  # TODO(https://fxbug.dev/342469121): When this goes away, all the
+  # TODO(https://fxbug.dev/349433421): When this goes away, all the
   # asm-linkage shenanigans can be removed from thread-storage.h.
   basic_abi = true
   global_symbols = [

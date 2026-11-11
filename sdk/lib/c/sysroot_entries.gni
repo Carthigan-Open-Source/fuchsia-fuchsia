@@ -74,8 +74,8 @@ sysroot_uninstrumented_libc_entries = [
         # in files that ensure the target API level is unstable.
         "zircon/syscalls/gen/cdecls-next.inc",
 
-        # Note: Most of zircon/device is excluded from SDKs.
-        # TODO(https://fxbug.dev/42155967,https://fxbug.dev/42107431): remove this allowlist.
+        # Note: Most of zircon/device is excluded from SDKs; audio.h is still
+        # exported for legacy audio definitions.
         "zircon/device/audio.h",
       ]
 
@@ -252,7 +252,8 @@ foreach(variant, sysroot_variants) {
     _libc_unstripped = rebase_path(_libc_unstripped, root_build_dir)
   }
 
-  # TODO(https://fxbug.dev/42052732): Correctly set link, debug, dist and deps here.
+  # TODO(https://fxbug.dev/576695947): Correctly set link, debug, dist and deps
+  # here.
   sysroot_instrumented_libc_entries += [
     {
       sdk = {
